@@ -22,6 +22,7 @@ pub(crate) struct ChatStart<'a> {
     /// A `-c` trusting the folder for this run, and what it comes of: a
     /// trusted root or the person's choice for this chat.
     pub(crate) trust: Option<([String; 2], Item)>,
+    pub(crate) project_hooks: toml_edit::InlineTable,
     /// The account's config names a `windows.sandbox` of its own
     /// (codex/config.rs `windows_sandbox_set`): Luna gives it none.
     pub(crate) own_windows_sandbox: bool,
@@ -196,9 +197,11 @@ pub(crate) fn chat_args(s: &ChatStart) -> (Vec<String>, Vec<(&'static str, Strin
     // Its status hooks, trusted for this run alone (codex/hooks.rs); the URL
     // in the environment, out of the command line.
     if let Some((url, curl)) = s.hooks {
-        args.extend(crate::codex::hooks::status_hook_args(curl, cfg!(windows)));
+        args.extend(crate::codex::hooks::status_hook_args(curl, cfg!(windows), s.project_hooks.clone()));
         envs.push((crate::codex::hooks::HOOK_URL_ENV, url.to_string()));
         applied.push(Item::ActivityHooks.with(HOOKS_VALUE));
+    } else {
+        crate::codex::hooks::append_trust(&mut args, &s.project_hooks);
     }
     if let Some((url, token)) = s.mcp {
         args.extend(mcp_args(url, s.prompt_for_spawn));
@@ -594,6 +597,7 @@ mod tests {
                 account_path: "C:/acc",
                 resume: None,
                 trust: None,
+                project_hooks: Default::default(),
                 own_windows_sandbox: false,
                 worktree: false,
                 model: None,
@@ -636,6 +640,7 @@ mod tests {
             account_path: "C:/acc",
             resume: None,
             trust: None,
+            project_hooks: Default::default(),
             own_windows_sandbox: false,
             worktree: false,
             model: None,
@@ -684,6 +689,7 @@ mod tests {
                 account_path: "C:/acc",
                 resume,
                 trust: None,
+                project_hooks: Default::default(),
                 own_windows_sandbox: false,
                 worktree: false,
                 model: None,

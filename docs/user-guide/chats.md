@@ -143,10 +143,21 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
 - Isolation runs `codex --worktree` (Codex 0.169.0): Codex checks the current commit out into
   `<account>/worktrees/<4 hex>/<repo>` on a detached HEAD. A resumed chat goes
   back into that checkout.
-- Codex's "Hooks need review" prompt is Codex's own: Luna never passes
-  `--dangerously-bypass-hook-trust`, so a project's hooks ask for trust as they
-  would started by hand, and a background helper, which cannot ask, goes without
-  them.
+- Luna trusts project hooks for each new Codex process started under a Codex
+  trusted root in Settings. This applies to chats and helpers. The grant
+  covers the hook declarations Luna reads at launch from plain files under
+  the trusted roots. These hooks can execute commands outside Codex's sandbox,
+  so choose roots whose projects you trust to run code.
+- Elsewhere, Codex can still prompt for hook review in a chat. A helper skips
+  untrusted hooks and its spawn result lists up to 64 of them as
+  `skippedProjectHooks` with their event and command. Long commands are
+  shortened. Luna leaves the account's saved hook decisions in place.
+- Editing a hook declaration changes which content its launch grant covers.
+  Codex can keep a hook it already loaded in memory. When it loads a changed
+  declaration, the earlier hash cannot approve it. A new process, including
+  a helper's next turn, reads the current declarations under the trusted
+  roots. The grant covers the declaration, so editing a script named by an
+  unchanged command is outside the hash check.
 
 **Luna reads defaults from the CLI's files** for that account in that folder.
 Claude Code: the account's `settings.json`, the project's

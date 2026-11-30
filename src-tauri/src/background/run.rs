@@ -6,7 +6,13 @@ use super::*;
 /// Starts a helper on its opening prompt, in the place promised to the spawn
 /// `promise` it came of (places.rs `promise_place`), which its first turn
 /// takes over in the hold that makes it: counted once, as a helper at work.
-pub fn start_on(id: &str, spec: Spec, prompt: &str, promise: Option<u64>) -> Result<(), String> {
+/// Returns any skipped project hooks from that first launch.
+pub(crate) fn start_on(
+    id: &str,
+    spec: Spec,
+    prompt: &str,
+    promise: Option<u64>,
+) -> Result<Vec<crate::codex::project_hooks::SkippedHook>, String> {
     let mut e = Entry {
         spec,
         started_ms: crate::throttle::now_ms(),
@@ -57,13 +63,14 @@ pub fn start_on(id: &str, spec: Spec, prompt: &str, promise: Option<u64>) -> Res
         }
         r.entries.insert(id.to_string(), e);
     }
-    if let Err(e) = run_turn(id, prompt) {
+    let mut skipped = Vec::new();
+    if let Err(e) = run_turn_with(id, None, || spawn_turn(id, prompt, Some(&mut skipped))) {
         lock().entries.remove(id);
         changed();
         return Err(e);
     }
     changed();
-    Ok(())
+    Ok(skipped)
 }
 
 /// Starts the next turn's process with `prompt` on its stdin, on a run
@@ -75,7 +82,7 @@ pub(super) fn run_turn(id: &str, prompt: &str) -> Result<(), String> {
 }
 
 pub(super) fn run_turn_for(id: &str, prompt: &str, reporting_to_send: Option<&str>) -> Result<(), String> {
-    run_turn_with(id, reporting_to_send, || spawn_turn(id, prompt))
+    run_turn_with(id, reporting_to_send, || spawn_turn(id, prompt, None))
 }
 
 pub(super) fn run_turn_with(id: &str, reporting_to_send: Option<&str>, start: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
@@ -665,7 +672,7 @@ fn stops_background(line: &str) -> bool {
 /// answers (pty/start.rs `MCP_TOOL_TIMEOUT_MS`).
 const FIRST_INSTALL_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
+fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::project_hooks::SkippedHook>>) -> Result<(), String> {
     // Refused before anything of the turn is built while the start gate is
     // closed (`crate::starts`); asked again just before the process, below,
     // after the activity stamp a power-off's decision reads.
@@ -696,7 +703,7 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
     // person's, read from disk.
     let texts = crate::library::role_texts(role);
     let compact_tokens = crate::settings::delegate_auto_compact_tokens(crate::settings::get().delegate_auto_compact_tokens);
-    let (args, dir, envs, provider, on_stdin, line, account, open, effort, applied) = {
+    let (mut args, dir, envs, provider, on_stdin, line, account, open, effort, applied, folder) = {
         let r = lock();
         if r.closed {
             return Err("Luna is stopping".into());
@@ -719,6 +726,7 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
             open,
             e.spec.effort.clone(),
             applied,
+            e.spec.folder.clone(),
         )
     };
     // The top chat hears of a change in the folder-skills failure, off the
@@ -727,6 +735,14 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
     crate::agents::turn_folder_skills(id, skills_off);
     if !std::path::Path::new(&dir).is_dir() {
         return Err(format!("{dir} does not exist"));
+    }
+    if provider == Provider::Codex {
+        let key = crate::codex::trust::override_key(&folder);
+        let hooks = crate::codex::project_hooks::for_run(&account, &dir, Some(&key), skipped.is_some());
+        crate::codex::hooks::append_trust(&mut args, &hooks.state);
+        if let Some(skipped) = skipped {
+            *skipped = hooks.skipped;
+        }
     }
     // Its version directory held until the process has exited (cli.rs `launch`).
     let (exe, on_version) = crate::cli::launch(provider, Some(id))?;
@@ -1083,7 +1099,7 @@ mod tests {
         // a process that may start one says.
         crate::elevation::refuse_here(Some(crate::elevation::ADMIN));
         let why = crate::elevation::refusal().map(String::from);
-        let refused = spawn_turn("no-such-helper", "hi");
+        let refused = spawn_turn("no-such-helper", "hi", None);
         crate::elevation::refuse_here(None);
         assert_eq!(refused.err(), why);
     }

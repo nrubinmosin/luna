@@ -240,7 +240,7 @@ pub(in crate::agents) fn spawn_background(
     in_worktree: Option<String>,
     request: u64,
     constraints: Vec<crate::agents::Constraint>,
-    start: impl FnOnce(&str, crate::background::Spec, &str, Option<u64>) -> Result<(), String>,
+    start: impl FnOnce(&str, crate::background::Spec, &str, Option<u64>) -> Result<Vec<crate::codex::project_hooks::SkippedHook>, String>,
 ) -> Result<Spawned, String> {
     let provider = if params.provider.as_deref() == Some("codex") { Provider::Codex } else { Provider::Claude };
     let project = params.folder.clone().unwrap_or_default();
@@ -311,10 +311,7 @@ pub(in crate::agents) fn spawn_background(
         forget(&id);
         return Err(e);
     }
-    if let Err(e) = start(&id, spec, &params.prompt, Some(request)) {
-        forget(&id);
-        return Err(e);
-    }
+    let skipped_project_hooks = start(&id, spec, &params.prompt, Some(request)).inspect_err(|_| forget(&id))?;
     crate::agentlog::spawned(&crate::agentlog::Spawn {
         id: &id,
         parent: caller,
@@ -331,7 +328,7 @@ pub(in crate::agents) fn spawn_background(
     let same_folder = count_neighbors(&run_in, caller, &[caller, &id]);
     shown(caller, &id, 0);
     owe_asked(caller, &id, 0, 0, &Asked { text: &params.prompt, key: params.request_key.as_deref(), reply: true });
-    Ok(Spawned { id, same_folder, mode_from, account_choice: None })
+    Ok(Spawned { id, same_folder, mode_from, account_choice: None, skipped_project_hooks })
 }
 
 #[cfg(test)]
@@ -364,7 +361,7 @@ mod tests {
                 |id, spec, prompt, promise| {
                     assert_eq!((spec.mode.as_str(), prompt, promise), (mode, "review", Some(request)));
                     assert_eq!(reg().lock().unwrap().known[id].settings["modeFrom"], echo);
-                    Ok(())
+                    Ok(Vec::new())
                 },
             )
             .unwrap();

@@ -14,7 +14,7 @@ fn same_project(a: &str, b: &str) -> bool {
     crate::paths::path_key(a) == crate::paths::path_key(b)
 }
 
-fn native(folder: &str) -> String {
+pub(crate) fn native(folder: &str) -> String {
     #[cfg(windows)]
     {
         Path::new(&folder.replace('/', "\\")).components().as_path().to_string_lossy().into_owned()
@@ -100,7 +100,7 @@ impl Decisions {
 /// The trust decisions one layer's `[projects]` saves, each by its key as
 /// written: trusted or not. A file that does not read or parse saves none.
 fn projects_in(file: &Path) -> Vec<(String, bool)> {
-    let doc = config::read_or_empty(file);
+    let doc = config::read(file).unwrap_or_default();
     let Some(projects) = doc.get("projects").and_then(Item::as_table_like) else { return Vec::new() };
     projects
         .iter()
@@ -124,7 +124,7 @@ fn repo_root_of(folder: &str) -> Option<String> {
 }
 
 /// The nearest Git checkout, if there is one.
-fn checkout_of(folder: &str) -> Option<String> {
+pub(crate) fn checkout_of(folder: &str) -> Option<String> {
     Path::new(folder)
         .ancestors()
         .find(|dir| {

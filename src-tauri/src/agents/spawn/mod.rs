@@ -387,6 +387,8 @@ pub struct Spawned {
     /// With `account` as a list: the one taken, and why not the ones before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_choice: Option<AccountChoice>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) skipped_project_hooks: Vec<crate::codex::project_hooks::SkippedHook>,
 }
 
 /// Starts a helper in the background on what was asked; returns once its first
@@ -636,7 +638,8 @@ mod tests {
 
     #[test]
     fn a_spawn_result_is_an_id_and_count_for_one_account() {
-        let mut spawned = Spawned { id: "helper".into(), same_folder: 0, mode_from: None, account_choice: None };
+        let mut spawned =
+            Spawned { id: "helper".into(), same_folder: 0, mode_from: None, account_choice: None, skipped_project_hooks: Vec::new() };
         assert_eq!(serde_json::json!(spawned), serde_json::json!({ "id": "helper", "sameFolder": 0 }));
         for mode in ["cli", "closed", "luna"] {
             spawned.mode_from = Some(mode);

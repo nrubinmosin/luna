@@ -224,7 +224,7 @@ The goldens run the real start, not the builders alone.
   for it, and what it applied (`Started::applied`, placeholders in). Cases:
   chats, permission modes, resume only with a transcript, worktrees by name,
   login, no guard or hook-trust bypass in any start and a Codex chat's status
-  hooks alone trusted, chats with tools (Luna's
+  hooks trusted, chats with tools (Luna's
   MCP, role; none of a helper's items), a `windows.sandbox` of the user's kept, Codex
   approval / sandbox pairs, library folders (skills, instructions, plugins,
   hidden skills, the other added folders' memory left out).
@@ -283,8 +283,7 @@ layers in its system prompt, is given neither the variable nor these
 patterns. A chat with tools gets one more rule there: `permissions.allow`
 `Read(//<data>/agents/**)`, its notes folder (`notes_allow`).
 
-A Claude Code helper's settings file holds no hooks (its stream says it all),
-and a Codex helper's `app-server` gets none. A Codex chat gets Luna's status hooks as
+Luna gets a helper's status from its stream. A Codex chat gets Luna's status hooks as
 `-c hooks.<Event>` overrides, each trusted for that run alone by a `-c
 hooks.state` entry of its key and the hash Codex computes for it
 (`codex/hooks.rs`), their URL in `LUNA_HOOK_URL` rather than on the command
@@ -299,10 +298,19 @@ with paths that can stand bare in a shell. The version probe
 Windows. Discovery has a three-second deadline and budgets one second
 per candidate. A verdict is reused while file identity, modification time and
 size match, and a failure is retried after 30 seconds. No such curl and
-a chat of either CLI gets no hooks, its status read off its files and screen;
-`luna.log` says so once. Luna never passes `--dangerously-bypass-hook-trust`, so Codex asks for the
-trust of the hooks a project brings as it would started by hand. The wait guard Luna had until 0.19 (a PreToolUse hook refusing `tail -f`
-without a deadline) is gone with the bypass it needed on Codex.
+a chat of either CLI uses its files and screen for status. `luna.log` says so
+once.
+
+`codex/project_hooks.rs` discovers project hooks from `hooks.json` and
+`config.toml` for each process. The working folder and the declaration's
+source must both be under a configured trusted root by directory identity.
+Held directory handles and relative opens refuse links and junctions in the
+source path. Each grant binds a source path, event and handler position to a
+hash of its normalized declaration. The chat combines project and status
+trust in a single `-c hooks.state` table. The helper puts project trust on
+the app-server command line for each turn and returns the skipped hooks from
+its first launch plan. Codex compares the hashes again when it loads hooks.
+Luna passes the entries as argv and leaves persistence to Codex.
 
 ## Scrollback and terminal state
 

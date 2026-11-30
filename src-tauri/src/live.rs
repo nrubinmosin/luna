@@ -566,6 +566,92 @@ fn codex_a_chat_runs_in_a_folder_without_git() {
     a_chat_runs_in_a_folder_without_git(Provider::Codex);
 }
 
+#[test]
+#[ignore = "live: needs LUNA_LIVE=1 and a throwaway Codex account"]
+fn codex_project_hooks_run_in_a_chat_and_helper() {
+    let Some(live) = live(Provider::Codex) else { return };
+    live.luna();
+    let id = format!("live-project-hooks-{}", crate::background::mint_id());
+    let folder = live.work_folder(&id);
+    let project = Path::new(&folder);
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(project.join(".codex")).unwrap();
+    let marker = project.join("project-hook-marker");
+    let command = if cfg!(windows) { r#"cmd.exe /d /c "echo hook>project-hook-marker""# } else { "touch project-hook-marker" };
+    std::fs::write(
+        project.join(".codex/hooks.json"),
+        json!({"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":command}]}]}}).to_string(),
+    )
+    .unwrap();
+    let old_roots = crate::settings::get().codex_trusted_roots;
+    struct Cleanup(String, String, Vec<String>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            crate::pty::manager().delete(&self.0);
+            crate::agents::forget(&self.0);
+            let _ = std::fs::remove_dir_all(&self.1);
+            let _ = crate::settings::update(|s| s.codex_trusted_roots = std::mem::take(&mut self.2));
+        }
+    }
+    let _cleanup = Cleanup(id.clone(), folder.clone(), old_roots);
+    crate::settings::update(|s| s.codex_trusted_roots = vec![folder.clone()]).unwrap();
+    let account = live.account.to_string_lossy().into_owned();
+    let config = live.account.join("config.toml");
+    // Codex itself can update unrelated settings, such as TUI onboarding.
+    let state = || {
+        let doc = crate::codex::config::read(&config).expect("the account config");
+        doc.get("hooks").and_then(|hooks| hooks.get("state")).map(ToString::to_string)
+    };
+    let before = state();
+    crate::runtime::block_on(crate::pty::ensure_codex_session(
+        id.clone(),
+        folder.clone(),
+        account,
+        Some("gpt-5.5".into()),
+        "low".into(),
+        "never".into(),
+        "read-only".into(),
+        Some(false),
+        None,
+        false,
+        Some(false),
+        None,
+        None,
+        None,
+        None,
+    ))
+    .expect("starting the chat");
+    let pty = crate::pty::manager();
+    let wait_in_chat = |what, until: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + time_box();
+        while !until() {
+            assert!(pty.alive(&id) && Instant::now() < deadline, "{what} did not appear: {}", pty.screen(&id).unwrap_or_default());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    wait_in_chat("the Codex composer", &|| pty.composer(&id).is_some());
+    let typing = crate::power::typing().expect("typing into the test chat");
+    pty.paste_in(&id, "Say hello.", &typing).unwrap();
+    let prompt_visible = || pty.composer(&id).is_some_and(|c| c.text.contains("Say hello."));
+    wait_in_chat("the typed prompt", &prompt_visible);
+    std::thread::sleep(Duration::from_millis(400));
+    pty.write_in(&id, b"\r", &typing).unwrap();
+    drop(typing);
+    std::thread::sleep(Duration::from_secs(3));
+    if prompt_visible() {
+        pty.write(&id, b"\r").unwrap();
+    }
+    wait_in_chat("the chat's project hook marker", &|| marker.is_file());
+    eprintln!("Codex chat created the project hook marker");
+    pty.delete(&id);
+    std::fs::remove_file(&marker).unwrap();
+    let _helper = spawn_in(&live, folder.clone(), json!({"approval":"never"}), "Say hello.");
+    wait_for("the helper's project hook marker", || marker.is_file());
+    eprintln!("Codex helper created the project hook marker");
+    assert_eq!(before, state(), "per-run trust did not change hooks.state in config.toml");
+}
+
 /// A Claude Code chat's status hooks, Codex's curl command (claude/launch.rs
 /// `hook_command`), reach the hub and say each of its states: a prompt in
 /// (works), a permission asked, by `PermissionRequest` and the

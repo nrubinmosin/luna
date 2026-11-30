@@ -94,7 +94,7 @@ pub(super) fn tools_as(persons: bool) -> Value {
         },
         {
             "name": "luna_session_spawn",
-            "description": "Start a background helper. Returns id, sameFolder count, modeFrom if defaulted. First turn: wait with afterTurn 0 or omit it. See luna_guide_get for spawn rules.",
+            "description": "Start a background helper. Returns id, sameFolder count, modeFrom if defaulted, and skippedProjectHooks (event and command) when Codex project hooks lack trust for the run. First turn: wait with afterTurn 0 or omit it. See luna_guide_get for spawn rules.",
             "inputSchema": s(json!({
                 "prompt": string,
                 "provider": provider,

@@ -786,6 +786,20 @@ fn plain_dirs(path: &Path, missing_tail: bool) -> io::Result<Vec<crate::held::Di
     Ok(dirs)
 }
 
+/// Opens a local directory through plain, held ancestors and checks the
+/// configured roots against those same handles.
+pub(crate) fn project_dir(path: &Path, roots: &[String]) -> Option<(crate::held::Dir, bool)> {
+    let path = registration_absolute(path)?;
+    let mut dirs = plain_dirs(&path, false).ok()?;
+    let inside = roots.iter().any(|root| {
+        registration_absolute(Path::new(root))
+            .and_then(|root| plain_dirs(&root, false).ok())
+            .and_then(|mut root| root.pop())
+            .is_some_and(|root| dirs.iter().any(|dir| dir.same_directory(&root)))
+    });
+    dirs.pop().map(|dir| (dir, inside))
+}
+
 #[cfg(test)]
 type ComparisonOpen = (PathBuf, Box<dyn FnOnce()>);
 

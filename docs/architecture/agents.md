@@ -290,7 +290,9 @@ spawn on disk (`SpawnUnderWay`), registers the helper with its parent
 `sameFolder` (a count of other live sessions in reach working in the same
 directory). Wait uses turn 0 as the initial baseline, which spawn records
 on the debt. An account list returns `accountChoice`, and an omitted mode
-returns its source in `modeFrom`. Luna makes,
+returns its source in `modeFrom`. A Codex spawn also returns
+`skippedProjectHooks` when its first launch finds project hook declarations
+without a grant. Luna makes,
 inspects and removes no worktree
 ([ADR-0030](../adr/0030-scope-of-0-20.md)): a caller that wants isolation
 makes one with `git worktree add` and passes it as `folder`, and `luna_session_spawn`
