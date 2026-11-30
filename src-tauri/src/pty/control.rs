@@ -344,8 +344,9 @@ enum Left {
     /// Gone: it quit, or it was killed with its tree.
     Gone,
     /// Claude Code is removing its worktree (`removing`), and nothing has
-    /// ended it: it is for `see_removal_out` to let finish.
-    Removing(Session),
+    /// ended it: it is for `see_removal_out` to let finish. Boxed: a
+    /// session is large and `Gone` holds nothing.
+    Removing(Box<Session>),
 }
 
 /// Asks the CLI to quit, and kills it only if it does not.
@@ -397,7 +398,7 @@ fn shut_down(mut s: Session, grace: std::time::Duration, quit: Quit) -> Left {
     }
     // Right before the kill: the line may have come since the last look.
     if !exited() && removing(&s) {
-        return Left::Removing(s);
+        return Left::Removing(Box::new(s));
     }
     if !exited() {
         crate::log::warn("pty", &format!("pid {:?} did not quit when asked within {grace:?}; killing it", s.pid));
@@ -656,7 +657,7 @@ impl PtyManager {
                 false
             }
             Left::Removing(s) => {
-                see_removal_out(id, s, Box::new(move |_| ended()));
+                see_removal_out(id, *s, Box::new(move |_| ended()));
                 true
             }
         }
@@ -728,10 +729,7 @@ fn removing_refusal() -> Option<String> {
         return None;
     }
     let names: Vec<String> = removals.into_iter().map(|(id, name)| name.map_or_else(|| id.clone(), |n| format!("\"{n}\""))).collect();
-    Some(format!(
-        "the update waits for Claude Code to finish removing the worktree of {}: install it once that is done",
-        names.join(", ")
-    ))
+    Some(format!("the update waits for Claude Code to finish removing the worktree of {}: install it once that is done", names.join(", ")))
 }
 
 /// What an update's stop is refused with where it would stop a session the
@@ -1178,7 +1176,7 @@ impl PtyManager {
         crate::log::warn("pty", &format!("{id} started after an update's stop had taken its snapshot; asking it to quit"));
         crate::cli::session_stopped(id);
         if let Left::Removing(s) = shut_down(s, GRACE, Quit::Stop) {
-            see_removal_out(id, s, Box::new(|_| {}));
+            see_removal_out(id, *s, Box::new(|_| {}));
         }
         Err(crate::starts::updating())
     }
@@ -1212,7 +1210,7 @@ impl PtyManager {
             .map(|(id, s)| {
                 std::thread::spawn(move || {
                     if let Left::Removing(s) = shut_down(s, grace, Quit::Stop) {
-                        see_removal_out(&id, s, Box::new(|_| {}));
+                        see_removal_out(&id, *s, Box::new(|_| {}));
                     }
                 })
             })
