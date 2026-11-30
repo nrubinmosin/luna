@@ -13,8 +13,10 @@ use super::colors::{self, ForegroundContrast, Rgb24, TermPalette};
 use super::io::{Io, PtySize};
 use super::parser::Shared;
 use crate::font::FAMILY;
+use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point as GridPoint};
+use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
@@ -315,7 +317,20 @@ impl TermElement {
             b.borrow_mut().copying(cols, rows);
         }
 
-        let p = self.palette;
+        let snapshot = Snap::read(&term, self.palette, focused);
+        drop(term);
+        #[cfg(feature = "shots")]
+        if let Some(b) = &self.bench {
+            b.borrow_mut().lock(got - asked, got.elapsed());
+        }
+        snapshot
+    }
+}
+
+impl Snap {
+    fn read(term: &Term<impl EventListener>, p: &TermPalette, focused: bool) -> Self {
+        let cols = term.columns();
+        let rows = term.screen_lines();
         let content = term.renderable_content();
         let offset = content.display_offset;
         let overrides = content.colors;
@@ -333,50 +348,57 @@ impl TermElement {
         let grid = term.grid();
         let mut cells = Vec::with_capacity(cols * rows);
         let mut zerowidth = Vec::new();
-        let mut contrast = ForegroundContrast::default();
+        let mut contrast = ForegroundContrast::new(p);
         for r in 0..rows {
             let line = Line(r as i32 - offset as i32);
             let row = &grid[line];
             for c in 0..cols {
                 let cell = &row[Column(c)];
-                let flags = cell.flags;
+                let mut flags = cell.flags;
+                let original_fg = p.resolve(cell.fg, overrides);
                 let mut fg = match (flags.contains(Flags::DIM), cell.fg) {
                     (true, Color::Named(n)) if (n as usize) < 8 => p.resolve(Color::Named(dim_named(n)), overrides),
-                    (true, color) => colors::dim(p.resolve(color, overrides), default_bg),
-                    (false, color) => p.resolve(color, overrides),
+                    (true, _) => colors::dim(original_fg, default_bg),
+                    (false, _) => original_fg,
                 };
                 let mut bg = p.resolve(cell.bg, overrides);
-                if flags.contains(Flags::INVERSE) {
+                let undimmed_fg = if flags.contains(Flags::INVERSE) {
                     std::mem::swap(&mut fg, &mut bg);
-                }
+                    fg
+                } else {
+                    original_fg
+                };
                 let selected = selection.as_ref().is_some_and(|s| s.contains(GridPoint::new(line, Column(c))));
                 if selected {
                     (fg, bg) = (p.selection_fg, p.selection_bg);
                 }
-                let zw = cell.zerowidth();
+                let (ch, zw) = if flags.contains(Flags::HIDDEN) {
+                    flags.remove(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+                    (' ', None)
+                } else {
+                    (cell.c, cell.zerowidth().filter(|zw| !zw.is_empty()))
+                };
                 if block_cursor && cursor.is_some_and(|(cc, cr, _)| cc == c && cr == r) {
                     fg = bg;
                     bg = cursor_color;
                 } else if !selected
-                    && ((cell.c != ' ' && cell.c != '\0') || zw.is_some() || flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT))
+                    && !boxdraw::is_block(ch)
+                    && ((ch != ' ' && ch != '\0') || zw.is_some() || flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT))
                 {
-                    fg = contrast.apply(cell, fg, bg);
+                    fg = contrast.apply(cell, fg, bg, undimmed_fg);
                 }
                 let ul = cell.underline_color().map(|u| p.resolve(u, overrides)).unwrap_or(fg);
                 if let Some(zw) = zw {
                     zerowidth.push((cells.len(), zw.to_vec()));
                 }
-                cells.push(SCell { c: cell.c, fg, bg, ul, flags });
+                cells.push(SCell { c: ch, fg, bg, ul, flags });
             }
         }
-        drop(term);
-        #[cfg(feature = "shots")]
-        if let Some(b) = &self.bench {
-            b.borrow_mut().lock(got - asked, got.elapsed());
-        }
-        Snap { cols, rows, cells, zerowidth, cursor, cursor_color, default_bg, default_fg }
+        Self { cols, rows, cells, zerowidth, cursor, cursor_color, default_bg, default_fg }
     }
+}
 
+impl TermElement {
     fn build(&self, s: &Snap, bounds: Bounds<Pixels>, m: Metrics, focused: bool, window: &mut Window) -> PaintState {
         let scale = m.scale;
         let ox = bounds.origin.x.as_f32();
@@ -459,9 +481,6 @@ impl TermElement {
             for (col, cell) in row.iter().enumerate() {
                 let idx = r * s.cols + col;
                 let f = cell.flags;
-                if f.contains(Flags::HIDDEN) {
-                    continue;
-                }
                 // Underline and strikethrough, merged per run of equal kind and color.
                 let kind = if f.contains(Flags::UNDERCURL) {
                     3
@@ -611,5 +630,99 @@ fn dim_named(n: NamedColor) -> NamedColor {
         NamedColor::Magenta => NamedColor::DimMagenta,
         NamedColor::Cyan => NamedColor::DimCyan,
         _ => NamedColor::DimWhite,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::term::bench::replay;
+    use crate::term::colors::{DARK, LIGHT, contrast_ratio};
+    use alacritty_terminal::index::Side;
+    use alacritty_terminal::selection::{Selection, SelectionType};
+
+    #[test]
+    fn the_snapshot_repairs_theme_collisions_in_both_color_depths() {
+        let term = replay(b"\x1b[38;5;231mA\x1b[38;2;248;248;248mB\x1b[0;7;38;5;231mC\x1b[0;38;5;16mD\x1b[38;2;7;7;7mE", &[]);
+        let light = Snap::read(&term, &LIGHT, false);
+        for cell in &light.cells[..3] {
+            assert_eq!((cell.fg, cell.bg), (LIGHT.fg, LIGHT.bg));
+        }
+        let dark = Snap::read(&term, &DARK, false);
+        for cell in &dark.cells[3..5] {
+            assert_eq!((cell.fg, cell.bg), (DARK.fg, DARK.bg));
+        }
+        assert_eq!(dark.cells[0].fg, 0xffffff, "white already reads on black");
+    }
+
+    #[test]
+    fn the_snapshot_preserves_block_art_and_repairs_text_against_its_own_fill() {
+        let term = replay(
+            concat!(
+                "\x1b[38;2;190;220;190;48;2;210;240;210m▀▄█░▒▓T",
+                "\x1b[38;2;36;36;36;48;2;32;32;32mU",
+                "\x1b[38;2;32;32;32mV",
+                "\x1b[0;7;48;5;16mR",
+            )
+            .as_bytes(),
+            &[],
+        );
+        let snap = Snap::read(&term, &LIGHT, false);
+        for cell in &snap.cells[..6] {
+            assert_eq!((cell.fg, cell.bg), (0xbedcbe, 0xd2f0d2));
+        }
+        let [text_on_light, text_on_dark, equal, reverse] = &snap.cells[6..10] else { unreachable!() };
+        assert_eq!(text_on_light.bg, 0xd2f0d2);
+        assert!(text_on_light.fg < 0xbedcbe);
+        assert!(contrast_ratio(text_on_light.fg, text_on_light.bg) >= 4.5);
+        assert_eq!(text_on_dark.bg, 0x202020);
+        assert!(text_on_dark.fg > 0x242424);
+        assert!(contrast_ratio(text_on_dark.fg, text_on_dark.bg) >= 4.5);
+        assert_eq!((equal.fg, equal.bg), (0x202020, 0x202020));
+        assert_eq!(reverse.bg, LIGHT.fg);
+        assert!(contrast_ratio(reverse.fg, reverse.bg) >= 4.5);
+    }
+
+    #[test]
+    fn the_snapshot_respects_selection_cursor_blanks_and_conceal() {
+        let mut term = replay(
+            concat!(
+                "\x1b[38;2;255;255;255mSC \x1b[4m ",
+                "\x1b[8;9;48;2;224;224;224;58;2;255;0;0mH\u{301}",
+                "\x1b[0;4;38;2;255;255;255;58;2;255;0;0mU",
+                "\x1b[2 q\x1b[1;2H",
+            )
+            .as_bytes(),
+            &[],
+        );
+        let start = GridPoint::new(Line(0), Column(0));
+        let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+        selection.update(start, Side::Right);
+        term.selection = Some(selection);
+        let snap = Snap::read(&term, &LIGHT, true);
+        let [selected, cursor, blank, underlined_blank, hidden, underlined] = &snap.cells[..6] else { unreachable!() };
+        assert_eq!((selected.fg, selected.bg), (LIGHT.selection_fg, LIGHT.selection_bg));
+        assert_eq!(snap.cursor, Some((1, 0, CursorShape::Block)));
+        assert_eq!((cursor.fg, cursor.bg), (LIGHT.bg, LIGHT.cursor));
+        assert_eq!((blank.c, blank.fg), (' ', LIGHT.bg));
+        assert!(underlined_blank.flags.contains(Flags::UNDERLINE));
+        assert_eq!((underlined_blank.c, underlined_blank.ul), (' ', LIGHT.fg));
+        assert_eq!(hidden.c, ' ');
+        assert_eq!(hidden.bg, 0xe0e0e0);
+        assert!(!hidden.flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT));
+        assert!(snap.zerowidth.is_empty(), "the concealed combining mark cannot paint");
+        assert_eq!((underlined.fg, underlined.ul), (LIGHT.fg, 0xff0000));
+    }
+
+    #[test]
+    fn the_snapshot_uses_a_lower_floor_after_dimming() {
+        let term = replay(b"\x1b[38;2;224;224;224mN\x1b[2mD\x1b[0;38;5;231mN\x1b[2mD", &[]);
+        let snap = Snap::read(&term, &LIGHT, false);
+        let [normal, dimmed, fallback, dimmed_fallback] = &snap.cells[..4] else { unreachable!() };
+        assert!(contrast_ratio(normal.fg, normal.bg) >= 4.5);
+        assert!((3.0..4.5).contains(&contrast_ratio(dimmed.fg, dimmed.bg)));
+        assert!(dimmed.fg > normal.fg, "dimmed text fades toward the white background");
+        assert_eq!(fallback.fg, LIGHT.fg);
+        assert_eq!(dimmed_fallback.fg, colors::dim(LIGHT.fg, LIGHT.bg));
     }
 }

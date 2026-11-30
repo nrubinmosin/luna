@@ -1,6 +1,6 @@
 //! A cell's colors: the pane's 16-color ramps and defaults, one per theme in
 //! the window's retro high-contrast look, the xterm 256-color cube and gray
-//! ramp, truecolor with a foreground contrast floor, and OSC 4/10/11 overrides.
+//! ramp, truecolor, a foreground contrast floor, and OSC 4/10/11 overrides.
 
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
@@ -130,7 +130,10 @@ pub fn dim(c: Rgb24, ground: Rgb24) -> Rgb24 {
 }
 
 /// WCAG's minimum for normal text. Black or white can meet it on any ground.
-const MIN_TRUECOLOR_CONTRAST: f32 = 4.5;
+const MIN_TEXT_CONTRAST: f32 = 4.5;
+const MIN_DIM_CONTRAST: f32 = 3.0;
+/// An almost invisible color on the theme's ground reads like ordinary text.
+const THEME_FALLBACK_CONTRAST: f32 = 1.2;
 
 static LINEAR_SRGB: LazyLock<[f32; 256]> = LazyLock::new(|| {
     std::array::from_fn(|i| {
@@ -149,9 +152,8 @@ fn contrast(a: f32, b: f32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-fn readable_foreground(fg: Rgb24, bg: Rgb24) -> Rgb24 {
-    let ground = luminance(bg);
-    if contrast(luminance(fg), ground) >= MIN_TRUECOLOR_CONTRAST {
+fn readable_foreground(fg: Rgb24, ground: f32, minimum: f32) -> Rgb24 {
+    if contrast(luminance(fg), ground) >= minimum {
         return fg;
     }
 
@@ -168,7 +170,7 @@ fn readable_foreground(fg: Rgb24, bg: Rgb24) -> Rgb24 {
     let (mut lo, mut hi) = (1, 255);
     while lo < hi {
         let mid = (lo + hi) / 2;
-        if contrast(luminance(blend(mid)), ground) >= MIN_TRUECOLOR_CONTRAST {
+        if contrast(luminance(blend(mid)), ground) >= minimum {
             hi = mid;
         } else {
             lo = mid + 1;
@@ -177,32 +179,51 @@ fn readable_foreground(fg: Rgb24, bg: Rgb24) -> Rgb24 {
     blend(lo)
 }
 
-/// The last eligible pair in this snapshot, reused across runs of text.
-#[derive(Default)]
-pub(super) struct ForegroundContrast {
-    last: Option<((Rgb24, Rgb24), Rgb24)>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ContrastInput {
+    fg: Rgb24,
+    bg: Rgb24,
+    undimmed_fg: Rgb24,
+    dimmed: bool,
 }
 
-impl ForegroundContrast {
-    /// `fg` and `bg` are the colors after dim and reverse video.
+/// The last eligible colors in this snapshot, reused across runs of text.
+pub(super) struct ForegroundContrast<'a> {
+    palette: &'a TermPalette,
+    last: Option<(ContrastInput, Rgb24)>,
+}
+
+impl<'a> ForegroundContrast<'a> {
+    pub fn new(palette: &'a TermPalette) -> Self {
+        Self { palette, last: None }
+    }
+
+    /// All three colors are in their painted roles, including in reverse video.
     #[inline]
-    pub fn apply(&mut self, cell: &Cell, fg: Rgb24, bg: Rgb24) -> Rgb24 {
-        let uses_truecolor =
-            matches!(cell.fg, Color::Spec(_)) || (cell.flags.contains(Flags::INVERSE) && matches!(cell.bg, Color::Spec(_)));
-        if !uses_truecolor || cell.flags.contains(Flags::HIDDEN) {
+    pub fn apply(&mut self, cell: &Cell, fg: Rgb24, bg: Rgb24, undimmed_fg: Rgb24) -> Rgb24 {
+        let extended = |color| matches!(color, Color::Spec(_) | Color::Indexed(16..=255));
+        if !(extended(cell.fg) || (cell.flags.contains(Flags::INVERSE) && extended(cell.bg))) {
             return fg;
         }
         // Equal, explicitly supplied colors can be used to paint solid blocks.
         if fg == bg && cell.fg != Color::Named(NamedColor::Foreground) && cell.bg != Color::Named(NamedColor::Background) {
             return fg;
         }
-        let key = (fg, bg);
+        let dimmed = cell.flags.contains(Flags::DIM);
+        let key = ContrastInput { fg, bg, undimmed_fg, dimmed };
         if let Some((last, adjusted)) = self.last
             && last == key
         {
             return adjusted;
         }
-        let adjusted = readable_foreground(fg, bg);
+        let ground = luminance(bg);
+        // Use the unfaded color for this decision so dimming a near miss
+        // cannot switch it to the stronger theme fallback.
+        let adjusted = if bg == self.palette.bg && contrast(luminance(undimmed_fg), ground) <= THEME_FALLBACK_CONTRAST {
+            if dimmed { dim(self.palette.fg, bg) } else { self.palette.fg }
+        } else {
+            readable_foreground(fg, ground, if dimmed { MIN_DIM_CONTRAST } else { MIN_TEXT_CONTRAST })
+        };
         self.last = Some((key, adjusted));
         adjusted
     }
@@ -213,56 +234,13 @@ pub fn hsla(c: Rgb24) -> gpui::Hsla {
 }
 
 #[cfg(test)]
+pub(super) fn contrast_ratio(a: Rgb24, b: Rgb24) -> f32 {
+    contrast(luminance(a), luminance(b))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn ratio(a: Rgb24, b: Rgb24) -> f32 {
-        contrast(luminance(a), luminance(b))
-    }
-
-    fn rgb(c: Rgb24) -> Color {
-        Color::Spec(Rgb { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8 })
-    }
-
-    #[test]
-    fn truecolor_on_both_theme_backgrounds() {
-        let mut contrast = ForegroundContrast::default();
-        for p in [&LIGHT, &DARK] {
-            let mut cell = Cell { fg: rgb(p.bg), ..Cell::default() };
-            let adjusted = contrast.apply(&cell, p.bg, p.bg);
-            assert!(ratio(adjusted, p.bg) >= MIN_TRUECOLOR_CONTRAST);
-            cell.fg = rgb(p.fg);
-            assert_eq!(contrast.apply(&cell, p.fg, p.bg), p.fg);
-        }
-    }
-
-    #[test]
-    fn truecolor_uses_the_painted_background() {
-        let mut contrast = ForegroundContrast::default();
-        let (fg, bg) = (0x767576, 0x777777);
-        let mut cell = Cell { fg: rgb(fg), bg: rgb(bg), ..Cell::default() };
-        assert_eq!(contrast.apply(&cell, fg, LIGHT.bg), fg);
-        assert!(ratio(contrast.apply(&cell, fg, bg), bg) >= MIN_TRUECOLOR_CONTRAST);
-        cell.flags.insert(Flags::INVERSE);
-        cell.fg = Color::Named(NamedColor::Foreground);
-        cell.bg = rgb(0x111111);
-        assert!(ratio(contrast.apply(&cell, 0x111111, LIGHT.fg), LIGHT.fg) >= MIN_TRUECOLOR_CONTRAST);
-        cell.bg = Color::Named(NamedColor::Background);
-        cell.fg = rgb(LIGHT.bg);
-        assert!(ratio(contrast.apply(&cell, LIGHT.bg, LIGHT.bg), LIGHT.bg) >= MIN_TRUECOLOR_CONTRAST);
-    }
-
-    #[test]
-    fn explicit_equal_pairs_and_conceal_bypass_the_floor() {
-        let mut contrast = ForegroundContrast::default();
-        let mut cell = Cell { fg: rgb(LIGHT.bg), ..Cell::default() };
-        assert_ne!(contrast.apply(&cell, LIGHT.bg, LIGHT.bg), LIGHT.bg);
-        cell.flags.insert(Flags::HIDDEN);
-        assert_eq!(contrast.apply(&cell, LIGHT.bg, LIGHT.bg), LIGHT.bg);
-        cell.flags.remove(Flags::HIDDEN);
-        cell.bg = rgb(LIGHT.bg);
-        assert_eq!(contrast.apply(&cell, LIGHT.bg, LIGHT.bg), LIGHT.bg);
-    }
 
     #[test]
     fn the_256_color_table() {
@@ -301,12 +279,12 @@ mod tests {
     #[test]
     fn colors_are_legible_on_their_ground() {
         for p in [&DARK, &LIGHT] {
-            assert!(ratio(p.fg, p.bg) >= 7.0, "{p:?}");
+            assert!(contrast_ratio(p.fg, p.bg) >= 7.0, "{p:?}");
             for i in (1..7).chain(9..15) {
-                assert!(ratio(p.ansi[i], p.bg) >= 5.0, "{i} in {p:?}");
+                assert!(contrast_ratio(p.ansi[i], p.bg) >= 5.0, "{i} in {p:?}");
             }
-            assert!(ratio(p.selection_fg, p.selection_bg) >= 7.0, "{p:?}");
-            assert!(ratio(p.cursor, p.bg) >= 7.0, "{p:?}");
+            assert!(contrast_ratio(p.selection_fg, p.selection_bg) >= 7.0, "{p:?}");
+            assert!(contrast_ratio(p.cursor, p.bg) >= 7.0, "{p:?}");
         }
     }
 }

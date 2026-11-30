@@ -451,6 +451,8 @@ pub fn term_output(demo: TermDemo) -> String {
             s += "\r\n\x1b[38;2;217;119;87m✻\x1b[0m Thinking... \x1b[2m(esc to interrupt)\x1b[0m\r\n\r\n> ";
             s += "\r\n\x1b[1m\x1b[38;2;255;255;255mWhich option should we use?\x1b[0m";
             s += "\r\n\x1b[38;2;20;24;20mDark text\x1b[0m  \x1b[48;2;210;240;210;38;2;190;220;190mAdded line\x1b[0m";
+            s += "\r\n\x1b[38;5;231mIndexed white\x1b[0m  \x1b[38;2;224;224;224mOrdinary \x1b[2mdim\x1b[0m";
+            s += "\r\n\x1b[48;2;210;240;210;38;2;190;220;190m▀▄█░▒▓\x1b[0m";
         }
         TermDemo::Boxes => {
             s += "\x1b[38;2;215;119;87m╭──────────────────────────────────────────────╮\x1b[0m\r\n";
