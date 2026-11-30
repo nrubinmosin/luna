@@ -21,12 +21,12 @@ pub fn end(pid: u32, started: u64) -> bool {
 }
 
 /// Nothing tells a window here: none is spared.
-pub fn windowed() -> std::collections::HashSet<u32> {
-    Default::default()
+pub fn windowed() -> Option<std::collections::HashSet<u32>> {
+    Some(Default::default())
 }
 
-pub fn parents() -> Vec<(u32, u32)> {
-    Vec::new()
+pub fn parents() -> Option<Vec<(u32, u32)>> {
+    Some(Vec::new())
 }
 
 /// What the job holds now, by pid, start and name; None where the process

@@ -598,6 +598,12 @@ fn see_removal_out_within(
 /// What the tree kill cannot reach goes too: a process whose parent left
 /// first is in the session's job but under nobody.
 pub(super) fn end_leftovers(s: &Session) {
+    let mut child = s.child.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(child.try_wait(), Ok(None)) {
+        // A confirmed exit has already applied the chat's cleanup policy.
+        // An uncertain exit gives us no reason to run another sweep.
+        return;
+    }
     if let Some(job) = &s.job {
         let ended = crate::procs::end_leftovers(job, s.pid);
         if !ended.is_empty() {
@@ -1341,7 +1347,7 @@ impl PtyManager {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::spawn::{capture, exit_word, reader_exited, said, spawn, Attached, Launch, ADOPTED_GONE};
+    use super::super::spawn::{capture, exit_word, reader_exited, said, spawn, Attached, ChatExit, Launch, ADOPTED_GONE};
     use super::super::{InputTx, ReaderEnd};
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -1513,7 +1519,7 @@ pub(super) mod tests {
             reader_end,
             input_tx: Arc::new(input_tx),
             killer: child.clone_killer(),
-            child: Arc::new(Mutex::new(child)),
+            child: Arc::new(Mutex::new(ChatExit::new(child, id, None, false))),
             scrollback: Arc::new(Mutex::new(super::super::screen::Scrollback::with_capacity(0))),
             drawn: Arc::new(Mutex::new(super::super::screen::Drawn::default())),
             modes: Arc::new(Mutex::new(super::super::screen::Modes::default())),
@@ -2042,7 +2048,7 @@ pub(super) mod tests {
         let signaled = Arc::new(AtomicBool::new(false));
         let child = Reaped { signaled: Arc::clone(&signaled) };
         session.killer = portable_pty::ChildKiller::clone_killer(&child);
-        session.child = Arc::new(Mutex::new(Box::new(child)));
+        session.child = Arc::new(Mutex::new(ChatExit::new(Box::new(child), "or-reaped", None, false)));
         assert!(matches!(shut_down(session, Duration::from_millis(50), Quit::Exit), Left::Gone));
         assert_eq!(signaled.load(Ordering::SeqCst), cfg!(windows));
         quit.store(true, Ordering::SeqCst);

@@ -8,6 +8,16 @@ means seen across the versions Luna has shipped with and not tied to one.
 When a CLI update breaks something, add the observation here with the version,
 and check the other CLI for the same behavior (AGENTS.md, "Both providers").
 
+## Chat exit cleanup
+
+| CLI version | Graceful exit |
+| --- | --- |
+| Claude Code 2.1.332 | The Windows binary's graceful task cleanup kills active tracked shell tasks and cleans their handles. Its exit handoff can exempt background shells carried into the next session. |
+| Codex 0.172.0 | The [TUI's normal exit](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/tui/src/app/event_dispatch.rs#L4448-L4493) asks for thread shutdown with a time limit. [Session teardown](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/session/handlers.rs#L369-L403) shuts down tracked unified-exec processes, the code-mode service, and MCP. |
+
+These paths clean up tracked work during graceful shutdown. Luna's PTY exit
+watch sweeps the chat's job for anything still running after the CLI exits.
+
 ## Provider account refusals
 
 On November 30, 2026, a Claude Code 2.1.332 transcript recorded

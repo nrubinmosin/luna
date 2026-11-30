@@ -220,10 +220,35 @@ Only a helper's job is tied to the core (`procs::tie`,
 a core dies, a helper's has none and would run on unowned. Every orderly exit
 lets go first (`let_go`, `Drop for Job`); only a core's death kills windows a
 helper's turn opened. When a session goes (delete, kill, Quit, a respawn),
-`procs::end_leftovers` ends what is still in its job, sparing windowed programs
-(`listed_to_end`: the one place a window is looked for, since a program with one
-is the user's to keep; liveness counts it, so what is spared still holds the
-session active until it is closed).
+the cleanup ends what is still in its job, sparing visible Windows programs
+and their descendants. Liveness still counts a spared program for as long as
+the session tracks it.
+
+Each chat launch has one reaper shared by the process watch, PTY reader,
+and explicit stop. The first to confirm exit sweeps the job and caches the
+CLI's status. The process watch can do this while a leftover holds the PTY
+open. Login skips the exit sweep so its browser can remain open.
+
+Windows spares visible windows and their descendants and rechecks job
+membership on the handle it terminates. A failed job, window, or parent
+listing skips the pass. Unix sweeps before reaping, while the CLI's PID
+still identifies its group and session. It also looks for each launch's
+distinct environment mark on detached processes and follows descendants
+through fresh parent, group, and session links. A detached process with
+a display address (`DISPLAY` or `WAYLAND_DISPLAY`) is treated as a GUI
+program, even if it is headless. Membership and start time are checked
+again before stopping or killing a candidate. Unix freezes parents
+before their descendants, looks again for new children, and signals
+descendants before ending their parents.
+
+The 500 ms budget limits repeated scans and admission of new stop or
+kill signals. An in-flight system query or termination attempt, a final
+diagnostic scan, or restoring a stopped process can finish after the
+deadline.
+This work holds only that launch's wait lock and can delay its exit
+notice, without blocking the session map or other chats. Luna logs
+remaining candidates or a failed listing. A helper keeps its job and
+any leftovers between turns.
 
 Off Windows the tie is the **keeper** (`keeper/`): this exe with `--keep-ties`,
 one per core once a helper has a turn, reading a pipe only the core writes; EOF
