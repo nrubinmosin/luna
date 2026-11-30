@@ -53,6 +53,10 @@ or its organization is refused, the row shows **blocked** with the reason.
 Luna refuses new chats and helpers on that account and skips it when choosing
 by usage. Agents see the reason and when Luna last observed it in
 `luna_account_list` and `luna_account_get`.
+An already running helper can finish its current turn. A later turn that
+needs to start a new CLI process is refused. If Luna restarts and tries to
+resume a helper on the blocked account, that attempt fails and the pending
+batch is reported as undelivered.
 
 After resolving the refusal with the provider, send a prompt in an existing
 Claude Code chat on the account. You can also use **Sign in** on the blocked

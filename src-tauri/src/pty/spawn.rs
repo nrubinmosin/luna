@@ -136,6 +136,7 @@ fn resolved_permission(id: &str) -> Option<luna_window::dto::ResolvedPermission>
 /// Everything a spawn needs that is not the provider's business to work out.
 pub(super) struct Launch {
     pub(super) provider: Provider,
+    pub(super) account_sign_in: bool,
     /// Where the process starts: the project folder, `--worktree` and all, or
     /// a worktree the CLI made earlier that a resumed session goes back to.
     pub(super) cwd: String,
@@ -362,7 +363,8 @@ pub(super) async fn spawn(
     // Before the launch, whose registration clears the chat's last exit: an
     // earlier session's exit is said by now or never (`next_generation`).
     let generation = state.next_generation(&id);
-    // Finished here, so a test's capture holds the process as it will run.
+    // Capture the configured launch. A fresh Claude conversation gets its
+    // process-local transcript ID below.
     let launch = launch()?.finished();
     let skills_unhidden = launch.skills_unhidden;
     let permission = resolved_permission(&id);
@@ -373,7 +375,7 @@ pub(super) async fn spawn(
     let Some(launch) = capture::keep(&id, launch) else {
         return Ok(Attached::fresh(generation, permission, skills_unhidden));
     };
-    let Launch { provider, cwd, account_path, args, envs, resume, describe, reserved, .. } = launch;
+    let Launch { provider, account_sign_in, cwd, account_path, args, envs, resume, describe, reserved, .. } = launch;
 
     // portable-pty starts a process whose cwd is not there in the user
     // profile instead, without a word: a chat whose worktree had been removed
@@ -408,6 +410,17 @@ pub(super) async fn spawn(
     let (exe, on_version) = crate::cli::launch(provider, Some(&id))?;
     let mut cmd = CommandBuilder::new(exe);
     cmd.args(&args);
+    // An exiting Claude process removes its registry entry. Give a fresh
+    // conversation a UUID we can still resolve when no hook or poll saw it.
+    let claude_thread = (provider == Provider::Claude).then(|| {
+        let thread = resume.clone().unwrap_or_else(|| {
+            let h = crate::secret::random_hex(16);
+            let thread = format!("{}-{}-4{}-8{}-{}", &h[..8], &h[8..12], &h[13..16], &h[17..20], &h[20..]);
+            cmd.args(["--session-id", &thread]);
+            thread
+        });
+        Arc::new(Mutex::new(thread))
+    });
     // A throwaway account of the test build's may ask for a stand-in instead
     // of its CLI (stand_in.rs).
     #[cfg(luna_test)]
@@ -458,8 +471,17 @@ pub(super) async fn spawn(
     // is under way: past its wait the launch is refused here, before any CLI
     // runs that would then have to be asked to quit (`Launching::create`).
     let created = launching
-        .create(|| pair.slave.spawn_command(cmd))
-        .inspect_err(|why| crate::log::warn("pty", &format!("not starting {id}: {why}")))?;
+        .create(|| {
+            if !account_sign_in {
+                crate::account_blocks::check_identity(provider, account_dir.as_deref())?;
+            }
+            Ok(pair.slave.spawn_command(cmd))
+        })
+        .and_then(|attempt| attempt)
+        .inspect_err(|why| {
+            crate::cli::session_stopped(&id);
+            crate::log::warn("pty", &format!("not starting {id}: {why}"));
+        })?;
     let child = created.map_err(|e| {
         crate::log::error("pty", &format!("spawn failed for {id} in {cwd}: {e}"));
         e.to_string()
@@ -558,6 +580,7 @@ pub(super) async fn spawn(
         let child = Arc::clone(&child);
         let size = Arc::clone(&size);
         let reader_end = Arc::clone(&reader_end);
+        let claude_thread = claude_thread.clone().map(|thread| (thread, account_path.clone(), account_dir.clone(), cwd.clone()));
 
         // The reader hands bytes to an emitter thread instead of emitting them
         // itself. A repainting TUI produces a steady stream of small reads, and
@@ -667,6 +690,13 @@ pub(super) async fn spawn(
                 return;
             };
             let code = exit_code(&child);
+            if code.is_some() {
+                crate::cli::session_exited(&id);
+            }
+            if let Some((thread, path, dir, cwd)) = claude_thread {
+                let thread = thread.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                observe_claude_exit(&id, &thread, &path, &cwd, dir.as_deref(), spawned_at_ms);
+            }
             drop(on_account);
             drop(on_version);
             // For the canary over a new CLI version's first sessions, with the
@@ -752,6 +782,7 @@ pub(super) async fn spawn(
             spawned_at_ms,
             codex_compaction,
             resume,
+            claude_thread,
             account_path,
             account_dir,
             job,
@@ -936,6 +967,16 @@ fn let_go_of_output(scrollback: &Mutex<Scrollback>, drawn: &Mutex<Drawn>) {
 /// it said as it gave up on a start, for the canary (cli/canary.rs).
 fn last_screen(output: &[u8], rows: u16, cols: u16) -> String {
     render_screen(&output[output.len().saturating_sub(LAST_SCREEN)..], rows, cols)
+}
+
+pub(crate) fn observe_claude_exit(id: &str, thread: &str, account: &str, cwd: &str, dir: Option<&str>, started: u128) {
+    if dir.is_none() || crate::accounts::folder_identity(account).as_deref() != dir {
+        return;
+    }
+    if let Some(health) = crate::claude::session::bound_account_health(account, cwd, thread, started) {
+        crate::account_blocks::observe(dir, health);
+        crate::cli::session_account_observed(id, health);
+    }
 }
 
 /// How much of the end of a CLI's output `last_screen` draws: far more than a

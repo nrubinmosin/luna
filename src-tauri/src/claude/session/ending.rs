@@ -110,9 +110,7 @@ pub(super) struct Ending {
 fn account_health_in(text: &str) -> Option<crate::account_blocks::Observation> {
     text.lines().rev().filter(|line| line.contains("\"assistant\"")).find_map(|line| {
         let v = serde_json::from_str(line).ok()?;
-        let blocked = crate::account_blocks::claude_assistant(&v)?;
-        let at = u64::try_from(v["timestamp"].as_str()?.parse::<jiff::Timestamp>().ok()?.as_millisecond()).ok()?;
-        Some(crate::account_blocks::Observation { at, blocked })
+        crate::account_blocks::claude_observation(&v)
     })
 }
 
@@ -135,7 +133,7 @@ pub(super) fn ending(path: &Path) -> Ending {
     }
     let mut end = Ending::default();
     let mut error_known = false;
-    for max in [128 * 1024, 1024 * 1024, 8 * 1024 * 1024] {
+    for (piece, max) in [128 * 1024, 1024 * 1024, 8 * 1024 * 1024].into_iter().enumerate() {
         let Some(text) = crate::pty::tail(path, max) else { break };
         if end.context.is_none() {
             end.context = context_in(&text);
@@ -149,10 +147,10 @@ pub(super) fn ending(path: &Path) -> Ending {
                 error_known = true;
             }
         }
-        if end.account_health.is_none() {
+        if piece == 0 {
             end.account_health = account_health_in(&text);
         }
-        if (end.context.is_some() && end.model.is_some() && error_known && end.account_health.is_some()) || len <= max {
+        if (end.context.is_some() && end.model.is_some() && error_known) || len <= max {
             break;
         }
     }

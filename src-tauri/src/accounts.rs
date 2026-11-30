@@ -63,9 +63,18 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
 /// root that is a file) is an error: an empty list would stop the page's and
 /// the window's retries and leave every chat without an account to start on.
 pub fn list_accounts() -> Result<Vec<AccountInfo>, String> {
+    let snapshot = crate::settings::get();
+    let root = match &snapshot.accounts_root {
+        Some(path) => PathBuf::from(path),
+        None => default_root(crate::paths::is_test(), &crate::paths::data_dir(), dirs::document_dir())?,
+    };
     let mut out = vec![];
     for provider in Provider::ALL {
-        out.extend(list_in(&provider_root(provider)?, provider)?);
+        out.extend(list_in(&root.join(provider.accounts_dir()), provider)?);
+    }
+    // An unavailable root says nothing about accounts on it.
+    if root.is_dir() {
+        crate::account_blocks::prune(&out, &snapshot);
     }
     out.sort_by(|a, b| a.provider.index().cmp(&b.provider.index()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(out)

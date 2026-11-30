@@ -126,8 +126,39 @@ pub fn last_api_error(pid: Option<u32>, resume: Option<&str>, cwd: &str, spawned
 
 /// Evidence from this process, excluding a resumed transcript's old turns.
 pub(crate) fn account_health(p: &crate::pty::ActivityProbe) -> Option<crate::account_blocks::Observation> {
-    let path = transcript_of(p.pid, p.resume.as_deref(), &p.cwd, p.spawned_at_ms, &p.account_path)?;
-    ending(&path).account_health.filter(|o| u128::from(o.at) >= p.spawned_at_ms)
+    let bound = p.claude_thread.as_ref()?;
+    let exact = p.pid.and_then(|pid| {
+        let entry = parse_session_file(&Path::new(&p.account_path).join("sessions").join(format!("{pid}.json")))?;
+        let started = entry["startedAt"].as_u64()?;
+        let thread = entry["sessionId"].as_str()?;
+        (u128::from(started) >= p.spawned_at_ms && valid_thread(thread)).then(|| thread.to_owned())
+    });
+    let thread = {
+        let mut bound = bound.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(thread) = exact {
+            *bound = thread;
+        }
+        bound.clone()
+    };
+    let health = bound_account_health(&p.account_path, &p.cwd, &thread, p.spawned_at_ms)?;
+    (p.account_dir.is_some() && crate::accounts::folder_identity(&p.account_path) == p.account_dir).then_some(health)
+}
+
+fn valid_thread(id: &str) -> bool {
+    id.len() == 36 && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+}
+
+pub(crate) fn bound_account_health(
+    account: &str,
+    cwd: &str,
+    thread: &str,
+    spawned_at_ms: u128,
+) -> Option<crate::account_blocks::Observation> {
+    if !valid_thread(thread) {
+        return None;
+    }
+    let path = located_transcript(account, cwd, thread);
+    ending(&path).account_health.filter(|o| u128::from(o.at) >= spawned_at_ms)
 }
 
 /// The transcript file of a live session, once the registry knows it.

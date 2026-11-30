@@ -758,7 +758,8 @@ pub async fn ensure_claude_session(
         // A login session runs in the account folder itself (the providers'
         // `loginSession`).
         let login = same_dir(&folder, &account_path);
-        if !login || !id.starts_with("login:claude:") {
+        let account_sign_in = login && id.starts_with("login:claude:");
+        if !account_sign_in {
             crate::account_blocks::check(Provider::Claude, &account_path)?;
         }
         // A folder its CLI could not start in, refused before anything of the
@@ -897,6 +898,7 @@ pub async fn ensure_claude_session(
         applied.extend(copy_on_select);
         Ok(Launch {
             provider: Provider::Claude,
+            account_sign_in,
             cwd: folder,
             account_path,
             args,
@@ -949,6 +951,7 @@ pub async fn ensure_codex_session(
             let describe = "login".into();
             return Ok(Launch {
                 provider: Provider::Codex,
+                account_sign_in: true,
                 cwd: folder,
                 account_path,
                 args,
@@ -1067,6 +1070,7 @@ pub async fn ensure_codex_session(
         let describe = format!("model {} effort {effort} approval {approval} sandbox {sandbox}", model.as_deref().unwrap_or("default"));
         Ok(Launch {
             provider: Provider::Codex,
+            account_sign_in: false,
             cwd: folder,
             account_path,
             args,

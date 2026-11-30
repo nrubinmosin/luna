@@ -228,7 +228,9 @@ and has no core endpoint or MCP route.
 
 Provider account admission uses structured Claude Code evidence from the
 bound session's transcript or assistant stream. A hook alone cannot change
-account admission. The stored reason is an allowlisted code and timestamp
+account admission. An OAuth hold is recorded only after matching the account
+folder and credentials against those used for the refresh request.
+The stored reason is an allowlisted code and timestamp
 keyed to the launch's account folder identity. The window and MCP receive a
 fixed reason and time through existing account listings. Transcript text,
 verification URLs and organization identifiers are excluded. An actor who

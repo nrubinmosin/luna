@@ -343,10 +343,7 @@ fn take_frame(
     }
     let Some(e) = r.entries.get_mut(id) else { return (false, false) };
     e.observed.event_ms = crate::throttle::now_ms();
-    let health = (provider == Provider::Claude)
-        .then(|| crate::account_blocks::claude_assistant(frame.ok()?))
-        .flatten()
-        .map(|blocked| crate::account_blocks::Observation { at: e.observed.event_ms, blocked });
+    let health = (provider == Provider::Claude).then(|| crate::account_blocks::claude_observation(frame.ok()?)).flatten();
     let unnamed = e.session.is_none();
     let drained = e.drained.len();
     let held = e.held.len();
@@ -374,9 +371,7 @@ fn take_frame(
     let asks_moved = r.entries.get(id).is_some_and(|e| e.held.len() != held);
     drop(r);
     if let Some(health) = health {
-        if health.blocked.is_some() {
-            crate::cli::session_account_refused(id);
-        }
+        crate::cli::session_account_observed(id, health);
         crate::account_blocks::observe(account_dir, health);
     }
     if let Some((account, start, compaction)) = heard.compaction {
@@ -1008,6 +1003,36 @@ pub(super) fn stdin_took(e: &mut Entry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claude_stream_json_refusal_records_its_original_timestamp() {
+        let id = "helper-verification-fixture";
+        let account = crate::paths::data_dir().join(format!("helper-block-test-{}", crate::secret::random_hex(8)));
+        std::fs::create_dir(&account).unwrap();
+        let path = account.to_string_lossy();
+        let dir = crate::accounts::folder_identity(&path).unwrap();
+        let mut e = entry(Provider::Claude);
+        e.spec.account_path = path.to_string();
+        e.run = Some(Run::claimed(Some(1), 0));
+        lock().entries.insert(id.to_owned(), e);
+        // 2.1.332's root assistant serializer forwards error and timestamp.
+        // It does not serialize the transcript-only isApiErrorMessage field.
+        let frame = serde_json::json!({
+            "type":"assistant", "parent_tool_use_id":null, "session_id":"9b7c8f62-34f2-46d9-8227-2e35de021062",
+            "uuid":"194653d6-546b-43c4-99bd-791fba11aebc", "timestamp":"2025-01-01T00:00:00Z", "error":"verification_required",
+            "message":{"model":"<synthetic>", "content":[{"type":"text", "text":crate::account_blocks::CLAUDE_VERIFICATION}]}
+        });
+        assert!(take_frame(id, Provider::Claude, &OutReader::default(), Ok(&frame), std::time::Instant::now(), Some(&dir)).0);
+        let health = crate::settings::get().provider_account_health[&dir];
+        assert_eq!(health.at, 1_735_689_600_000);
+        assert_eq!(health.blocked, Some(crate::account_blocks::Reason::VerificationRequired));
+        lock().entries.remove(id);
+        crate::settings::update(|s| {
+            s.provider_account_health.remove(&dir);
+        })
+        .unwrap();
+        std::fs::remove_dir(account).unwrap();
+    }
 
     #[test]
     fn codex_startup_stdout_rejects_oversized_malformed_and_unterminated_frames() {

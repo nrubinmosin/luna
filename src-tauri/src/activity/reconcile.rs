@@ -63,9 +63,7 @@ fn read(p: &crate::pty::ActivityProbe) -> Read {
         Provider::Claude => {
             if let Some(health) = crate::claude::session::account_health(p) {
                 crate::account_blocks::observe(p.account_dir.as_deref(), health);
-                if health.blocked.is_some() {
-                    crate::cli::session_account_refused(&p.id);
-                }
+                crate::cli::session_account_observed(&p.id, health);
             }
             let registry = crate::claude::session::status(p.pid, p.resume.as_deref(), &p.cwd, p.spawned_at_ms, &p.account_path)
                 .map(|(word, at, shells)| (turn_of(&word), at, shells));
@@ -330,6 +328,7 @@ pub(crate) fn lives_without_evidence_for_test() -> Vec<SessionLife> {
         resume: None,
         account_path: account.to_string_lossy().into_owned(),
         account_dir: None,
+        claude_thread: None,
         job: None,
     };
     let account = |tag: &str| {
@@ -474,6 +473,7 @@ mod tests {
             resume: None,
             account_path: String::new(),
             account_dir: None,
+            claude_thread: None,
             job: None,
         }
     }

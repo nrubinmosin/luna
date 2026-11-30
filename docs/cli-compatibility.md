@@ -18,6 +18,13 @@ Verification Portal with an organization-specific URL. Luna records the
 reason and time, refuses new sessions on the account, and excludes the
 refusal from the canary.
 
+The Claude Code 2.1.332 binary's root `stream-json` assistant serializer
+forwards the message, `timestamp`, and `error`, with
+`parent_tool_use_id: null`. The transcript's `isApiErrorMessage` field is
+absent from that frame. Luna uses the original timestamp for helper
+account evidence and supplies the supported `--session-id <uuid>` flag
+for fresh terminal conversations so their transcripts can be read on exit.
+
 Strings in the Codex 0.172.0 Windows binary include `is_deactivated` among
 workspace metadata fields and “a Windows sandbox account is disabled” for
 the local sandbox. “User verification is required. Please respond in the
