@@ -45,36 +45,17 @@ impl KeeperRelease {
     }
 }
 
-/// Windows supplies an identifier for this kernel boot. Unlike an estimated
-/// boot timestamp, it does not change when the wall clock is adjusted.
-fn boot_id() -> Option<u128> {
-    #[link(name = "ntdll")]
-    extern "system" {
-        fn NtQuerySystemInformation(class: u32, buffer: *mut std::ffi::c_void, len: u32, returned: *mut u32) -> i32;
-    }
-    const SYSTEM_BOOT_ENVIRONMENT_INFORMATION: u32 = 90;
-    #[repr(C)]
-    struct Boot {
-        id: windows::core::GUID,
-        firmware: u32,
-        flags: u64,
-    }
-    let mut boot = Boot { id: windows::core::GUID::default(), firmware: 0, flags: 0 };
-    // SAFETY: this class writes the boot environment record into the aligned
-    // buffer. An unavailable class or empty identifier proves nothing.
-    let status = unsafe {
-        NtQuerySystemInformation(
-            SYSTEM_BOOT_ENVIRONMENT_INFORMATION,
-            (&raw mut boot).cast(),
-            size_of::<Boot>() as u32,
-            std::ptr::null_mut(),
-        )
-    };
-    let id = boot.id.to_u128();
-    (status >= 0 && id != 0).then_some(id)
+/// The OS loader increments KUSER_SHARED_DATA.BootId on each boot attempt.
+/// It is independent of clock changes and of the boot-loader entry GUID.
+pub fn boot_id() -> u32 {
+    const SHARED_DATA: usize = 0x7ffe_0000;
+    const BOOT_ID_OFFSET: usize = 0x2c4;
+    // SAFETY: Windows maps KUSER_SHARED_DATA read-only at this address in
+    // user-mode processes. BootId is an aligned ULONG at offset 0x2c4.
+    unsafe { std::ptr::read_volatile((SHARED_DATA + BOOT_ID_OFFSET) as *const u32) }
 }
 
-fn another_boot(saved: Option<u128>, current: Option<u128>) -> bool {
+fn another_boot(saved: Option<u32>, current: Option<u32>) -> bool {
     matches!((saved, current), (Some(saved), Some(current)) if saved != current)
 }
 
@@ -179,7 +160,7 @@ impl KeptJob {
             // The duplicate exists before the core drops its own handle.
             // The child cannot write its empty receipt until it reads the
             // value, so the handoff record always comes first.
-            writeln!(receipt, "{} {started} {copy} {release} {:032x}", child.id(), boot_id().unwrap_or_default())?;
+            writeln!(receipt, "{} {started} {copy} {release} boot:{}", child.id(), boot_id())?;
             writeln!(child.stdin.take().expect("piped stdin"), "{copy} {release}")
         })();
         if let Err(error) = result {
@@ -192,10 +173,10 @@ impl KeptJob {
     }
 
     pub fn pickup(&self) -> Pickup {
-        self.pickup_on(boot_id())
+        self.pickup_on(Some(boot_id()))
     }
 
-    fn pickup_on(&self, current_boot: Option<u128>) -> Pickup {
+    fn pickup_on(&self, current_boot: Option<u32>) -> Pickup {
         let Some(path) = self.existing_path() else { return Pickup::Unknown };
         let Ok(Some(bytes)) = crate::secret::read_own_private(&path, 128) else { return Pickup::Unknown };
         let Ok(text) = std::str::from_utf8(&bytes) else { return Pickup::Unknown };
@@ -235,7 +216,7 @@ struct Header {
     started: u64,
     value: usize,
     release: usize,
-    boot: Option<u128>,
+    boot: Option<u32>,
 }
 
 impl Header {
@@ -245,7 +226,7 @@ impl Header {
         let started = fields.next()?.parse().ok()?;
         let value = fields.next()?.parse().ok()?;
         let release = fields.next()?.parse().ok()?;
-        let boot = fields.next().and_then(|s| u128::from_str_radix(s, 16).ok()).filter(|id| *id != 0);
+        let boot = fields.next().and_then(|s| s.strip_prefix("boot:")).and_then(|s| s.parse().ok());
         (fields.next().is_none() && value != 0 && release != 0).then_some(Self { pid, started, value, release, boot })
     }
 }
@@ -418,14 +399,15 @@ mod tests {
 
     #[test]
     fn a_receipt_from_another_windows_boot_proves_the_job_is_empty() {
-        let current = boot_id().expect("Windows exposes its boot identifier");
-        assert_eq!(boot_id(), Some(current));
+        let current = boot_id();
+        assert_eq!(boot_id(), current);
+        assert!(another_boot(Some(0), Some(1)), "a first boot's sequence is valid");
         let kept = KeptJob(crate::secret::random_hex(16));
         let path = kept.path().unwrap();
         crate::secret::private_dir(path.parent().unwrap()).unwrap();
         let mut receipt = crate::secret::create_private(&path).unwrap();
         crate::secret::acl::own_for_test(&path).unwrap();
-        writeln!(receipt, "0 1 1 1 {current:032x}").unwrap();
+        writeln!(receipt, "0 1 1 1 boot:{current}").unwrap();
         drop(receipt);
 
         assert!(matches!(kept.pickup_on(Some(current)), Pickup::Unknown));

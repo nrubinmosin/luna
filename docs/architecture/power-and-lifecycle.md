@@ -234,9 +234,11 @@ next core verifies the process, duplicates the job handle, and asks the
 keeper to release it. It lists the job immediately and observes the
 keeper's exit during later activity reads so it can finish the tie.
 When the job empties before then, the keeper writes an empty receipt and
-exits. A receipt from another boot also proves the job ended. A failed
-handoff with neither proof leaves activity unknown. A confirmed empty job
-and pending walks for turns outside the job are tracked independently.
+exits. A receipt or helper snapshot from a prior Windows boot proves the
+job ended, including if shutdown interrupted the handoff. A failed handoff
+with neither proof leaves activity unknown. Within a boot, a confirmed
+empty job and pending walks for turns outside the job are tracked
+independently.
 
 Off Windows the tie is the **keeper** (`keeper/`): this exe with `--keep-ties`,
 one per core once a helper has a turn, reading a pipe only the core writes; EOF

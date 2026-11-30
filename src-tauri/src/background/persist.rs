@@ -46,6 +46,11 @@ pub(super) struct Saved {
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) kept_job: Option<crate::procs::KeptJob>,
+    /// The kernel boot this snapshot describes, including an incomplete
+    /// handoff for which there is no receipt yet.
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) boot: Option<u32>,
     /// Parent walks still owed when a Windows job is reopened.
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -243,6 +248,8 @@ pub(super) fn snapshot() -> Vec<Saved> {
             #[cfg(windows)]
             kept_job: e.kept_job.clone(),
             #[cfg(windows)]
+            boot: Some(crate::procs::boot_id()),
+            #[cfg(windows)]
             outside: e.outside.clone(),
             unsure: e.unsure,
             cli: e.cli,
@@ -288,10 +295,12 @@ pub fn restore() {
     let mut picked_up = Vec::new();
     let last_ties = crate::procs::end_last_ties();
     for mut s in saved {
+        #[cfg(windows)]
+        picked_up.extend(settle_previous_boot(&mut s, crate::procs::boot_id()));
         s.tied = s.tied && last_ties.held(&s.id);
         // Whether its turn ended is separate from the job's listing: the
         // turn's own CLI, gone, says its turn is over.
-        s.cli_gone = cli_gone(s.cli);
+        s.cli_gone |= cli_gone(s.cli);
         s.unsure = s.unsure && !last_ties.confirmed(&s.id) && !s.cli_gone;
         let (account, session) = (s.spec.account_path.clone(), s.session.clone());
         settle_lines(&mut s, &|line| {
@@ -328,6 +337,17 @@ pub fn restore() {
         std::thread::sleep(SAVE_EVERY);
         save();
     });
+}
+
+#[cfg(windows)]
+fn settle_previous_boot(s: &mut Saved, current: u32) -> Option<crate::procs::KeptJob> {
+    if s.boot.is_none_or(|saved| saved == current) {
+        return None;
+    }
+    s.left_seen_out = true;
+    s.outside.clear();
+    s.cli_gone = true;
+    s.kept_job.take()
 }
 
 #[cfg(windows)]
@@ -856,6 +876,20 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_saved_helper_from_another_windows_boot_is_empty_without_a_receipt() {
+        let mut s = with_lines(false);
+        s.boot = Some(0);
+        s.outside.push((42, 1));
+        s.unsure = true;
+        assert!(settle_previous_boot(&mut s, 0).is_none());
+        assert!(!s.cli_gone && !s.left_seen_out && !s.outside.is_empty());
+
+        assert!(settle_previous_boot(&mut s, 1).is_none());
+        assert!(s.cli_gone && s.left_seen_out && s.outside.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_reopened_windows_job_names_leftovers_and_clears_activity_for_both_providers() {
         use crate::procs::testkit::{idler, Kids};
         use std::time::{Duration, Instant};
@@ -982,6 +1016,8 @@ mod tests {
             left_seen_out: false,
             #[cfg(windows)]
             kept_job: None,
+            #[cfg(windows)]
+            boot: None,
             #[cfg(windows)]
             outside: Vec::new(),
             unsure: false,
@@ -1317,6 +1353,8 @@ mod tests {
                 left_seen_out: false,
                 #[cfg(windows)]
                 kept_job: None,
+                #[cfg(windows)]
+                boot: None,
                 #[cfg(windows)]
                 outside: Vec::new(),
                 unsure: false,

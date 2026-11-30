@@ -157,6 +157,8 @@ pub fn take_up_for_test(id: &str, folder: &str, turns_ended: u32, queue: &[&str]
         #[cfg(windows)]
         kept_job: None,
         #[cfg(windows)]
+        boot: None,
+        #[cfg(windows)]
         outside: Vec::new(),
         unsure: false,
         cli: None,
