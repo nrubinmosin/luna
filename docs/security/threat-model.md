@@ -226,6 +226,15 @@ and has no core endpoint or MCP route.
 
 ### B4. Core to CLI child processes (`pty/`, `background/`)
 
+Provider account admission uses structured Claude Code evidence from the
+bound session's transcript or assistant stream. A hook alone cannot change
+account admission. The stored reason is an allowlisted code and timestamp
+keyed to the launch's account folder identity. The window and MCP receive a
+fixed reason and time through existing account listings. Transcript text,
+verification URLs and organization identifiers are excluded. An actor who
+can write a CLI's transcript can affect admission on that account, within the
+account-folder trust boundary (B5).
+
 | STRIDE | Threat | Status |
 | --- | --- | --- |
 | D | The power-off barrier fires after the notifier claims an eligible place refusal but before its write enters power admission | mitigated: the outstanding refusal remains pending through the typing claim (`agents/notifier/mod.rs` `places_pending`), and admission counts the write itself (`power/admission.rs`). Test: `an_unread_answer_allows_countdown_but_a_place_refusal_holds_it` |

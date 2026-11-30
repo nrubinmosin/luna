@@ -1177,6 +1177,25 @@ fn account_of(f: &mut Fixture<'_>, a: &Entity<AccountsPanel>, i: usize) -> crate
     a.read_with(f.cx, |v, _| v.accounts.clone().unwrap()[i].clone())
 }
 
+#[gpui::test]
+fn the_accounts_panel_reloads_a_provider_refusal_and_its_recovery(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let panel = f.accounts();
+    let mut accounts = demo::accounts();
+    accounts[0]["blocked"] = json!({ "reason": "Verification required.", "lastSeenAtMs": 1000 });
+    f.host.answer(cmd::LIST_ACCOUNTS, accounts);
+    assert!(f.mailbox.event(super::event::ACCOUNT_HEALTH, Value::Null));
+    f.cx.run_until_parked();
+    let blocked = account_of(&mut f, &panel, 0).blocked.unwrap();
+    assert_eq!(blocked.reason, "Verification required.");
+    assert_eq!(blocked.last_seen_at_ms, 1000);
+
+    f.host.answer(cmd::LIST_ACCOUNTS, demo::accounts());
+    assert!(f.mailbox.event(super::event::ACCOUNT_HEALTH, Value::Null));
+    f.cx.run_until_parked();
+    assert!(account_of(&mut f, &panel, 0).blocked.is_none());
+}
+
 fn exit_of(f: &mut Fixture<'_>, id: &str, code: u32) {
     assert!(f.mailbox.event(crate::event::PTY_EXIT, json!({ "id": id, "code": code, "generation": 1 })));
     f.cx.run_until_parked();

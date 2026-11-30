@@ -140,6 +140,16 @@ pub fn on_hook_about(chat_id: &str, ev: HookEvent, subject: Option<String>) {
     // Which CLI's: a Codex chat's turns are counted off its rollout. Asked
     // before the lock, as a read does.
     let provider = crate::pty::manager().provider(chat_id);
+    if let HookEvent::Failed(kind) = &ev {
+        if let Some(reason) = crate::account_blocks::Reason::from_claude(kind) {
+            if let Some(p) = crate::pty::manager().probe(chat_id).filter(|p| p.provider == Provider::Claude) {
+                if let Some(health) = crate::claude::session::account_health(&p).filter(|o| o.blocked == Some(reason)) {
+                    crate::cli::session_account_refused(chat_id);
+                    crate::account_blocks::observe(p.account_dir.as_deref(), health);
+                }
+            }
+        }
+    }
     // The first prompt, if no submit into its pane was seen to go in first:
     // what its job holds now came up with its CLI. Only then: by a later hook
     // (a `PostToolUse` with the prompt's own hook missed) a tool may have

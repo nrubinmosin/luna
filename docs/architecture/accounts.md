@@ -15,6 +15,7 @@
 | Path | What it holds |
 | --- | --- |
 | `accounts.rs` | folders under `<accounts root>/{anthropic,openai}/<name>`; nothing written into a new one |
+| `account_blocks.rs` | provider refusal and recovery, shared by launch admission and account listings |
 | `settings.rs` | `<data>/settings.json` (accounts root, defaults, library reaches, `codexTrustedRoots`, `copyOnSelect`, helpers' places) |
 | `claude/limits.rs`, `codex/limits.rs`, `throttle.rs` | usage windows and the shared 429 cool-off |
 | `claude/oauth.rs` | access-token refresh |
@@ -72,6 +73,25 @@ helper runs on it, an idle or restored helper included
 (`background::uses_account`) and a start waiting for its library pass
 (`library::lay_out_for`), asked again under the library's lock. A rename and a
 delete hold that lock throughout, and are refused without it.
+
+## Provider refusals
+
+Luna reads account evidence from live Claude Code transcripts and helper
+assistant streams. A root `StopFailure` prompts an immediate transcript
+check. Luna records
+`verification_required`, `account_on_hold` and `oauth_org_not_allowed`
+against the launch's account folder identity, so a rename follows the same
+account. Deleting the account drops that record. Luna keeps only the reason
+code and observation time in its private settings. The MCP account rows
+expose `blocked: { reason, lastSeenAtMs }`
+while the account is blocked. The Accounts panel reloads on the core's
+`accounts://health` event.
+
+A later real assistant response on the same account clears the block. Old
+resumed turns, nested-agent output, usage reads, and login alone do not clear
+it. The usual sign-in terminal remains available for a person to confirm
+recovery. The canary gives the watch back when it hears a structured refusal
+or recognizes the refusal in an early exit's failure text.
 
 ## Limits
 

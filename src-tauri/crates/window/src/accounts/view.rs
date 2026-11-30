@@ -580,6 +580,7 @@ impl AccountsPanel {
         let limits = self.limits.get(&a.path).cloned().unwrap_or(LimitsState::Loading);
         let refreshing = self.refreshing.contains_key(&a.path);
         let (dot, state) = match &limits {
+            _ if a.blocked.is_some() => (p.error, "blocked".to_owned()),
             LimitsState::Loading => (p.surface, "loading...".to_owned()),
             LimitsState::Failed(_) => (p.error, "limits unavailable".to_owned()),
             LimitsState::Got(l) if !l.signed_in => (p.error, "signed out".to_owned()),
@@ -609,8 +610,9 @@ impl AccountsPanel {
             _ => div().min_w_0().truncate().font_weight(FontWeight::BOLD).child(a.name.clone()).into_any_element(),
         };
         let (rename, refresh, delete, sign_in) = (a.clone(), a.clone(), a.clone(), a.clone());
-        // As the page's: offered where there are no usable credentials.
-        let signed_out = matches!(&limits, LimitsState::Got(l) if !l.signed_in) || matches!(&limits, LimitsState::Failed(_));
+        // The Claude sign-in terminal can confirm recovery with a model reply.
+        let can_sign_in =
+            a.blocked.is_some() || matches!(&limits, LimitsState::Got(l) if !l.signed_in) || matches!(&limits, LimitsState::Failed(_));
         let head = div()
             .flex()
             .items_center()
@@ -620,7 +622,7 @@ impl AccountsPanel {
             .child(name)
             .child(div().flex_1())
             .child(div().flex_none().text_color(p.text_dim).child(state))
-            .children(signed_out.then(|| {
+            .children(can_sign_in.then(|| {
                 ui::primary(
                     &format!("accounts-signin-{i}"),
                     p,
@@ -675,7 +677,13 @@ impl AccountsPanel {
         );
         let mut card = div().flex().flex_col().gap(u(2.)).p(u(6.)).border_1().border_color(p.frame).bg(p.surface).child(head);
         card = card.child(div().flex().items_center().gap(u(12.)).child(div().flex_1().min_w_0().child(place)).child(switch));
-        if let LimitsState::Got(l) = &limits {
+        if let Some(block) = &a.blocked {
+            let text = chrono::DateTime::from_timestamp_millis(block.last_seen_at_ms).map_or_else(
+                || block.reason.clone(),
+                |at| format!("{} Last seen {}.", block.reason, at.with_timezone(&chrono::Local).format("%b %-d, %Y at %-I:%M %p")),
+            );
+            card = card.child(ui::alert(p, Tone::Trouble, text));
+        } else if let LimitsState::Got(l) = &limits {
             if l.have_usage {
                 for (n, w) in l.windows.iter().enumerate() {
                     card = card.child(limit_bar(p, &format!("accounts-limit-{i}-{n}"), w));

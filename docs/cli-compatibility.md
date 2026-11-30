@@ -8,6 +8,25 @@ means seen across the versions Luna has shipped with and not tied to one.
 When a CLI update breaks something, add the observation here with the version,
 and check the other CLI for the same behavior (AGENTS.md, "Both providers").
 
+## Provider account refusals
+
+On November 30, 2026, a Claude Code 2.1.332 transcript recorded
+`verification_required` on a synthetic assistant message with
+`isApiErrorMessage: true`. Its text began “API Error: Your account can't
+receive replies from Claude right now.” It then pointed to the Anthropic
+Verification Portal with an organization-specific URL. Luna records the
+reason and time, refuses new sessions on the account, and excludes the
+refusal from the canary.
+
+Strings in the Codex 0.172.0 Windows binary include `is_deactivated` among
+workspace metadata fields and “a Windows sandbox account is disabled” for
+the local sandbox. “User verification is required. Please respond in the
+app.” is next to `user_verification_notice` and content-filter prompt
+templates. `workspace_restriction` is an OAuth login callback error.
+This inspection found no dedicated refusal from a Codex inference request
+that establishes a provider account block. Luna continues to handle Codex
+sign-in failures and usage limits according to their existing rules.
+
 ## Claude Code
 
 ### Flags and launch (all)

@@ -60,6 +60,7 @@ const NOT_THE_VERSION: &[(&str, &str)] = &[
 const SIGN_IN: &str = "a sign-in missing or expired";
 const LIMIT: &str = "a usage limit";
 const SERVICE: &str = "the network or the provider's service";
+const ACCOUNT_REFUSED: &str = "the provider blocked the account";
 
 /// What a CLI gives as the failure a turn ended on, for want of a sign-in,
 /// of usage left, or of the network or the API: none of it the version's
@@ -125,6 +126,13 @@ pub(crate) fn cause_outside(words: &LastWords) -> Option<&'static str> {
     });
     start.or_else(|| {
         let failure = without_escapes(words.failure.as_deref()?).to_lowercase().replace('\u{2019}', "'");
+        if crate::account_blocks::Reason::from_claude(failure.trim()).is_some()
+            || failure
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '⎿')
+                .starts_with(&format!("api error: {}", crate::account_blocks::CLAUDE_VERIFICATION.to_ascii_lowercase()))
+        {
+            return Some(ACCOUNT_REFUSED);
+        }
         OUTSIDE_ANYWHERE.iter().find(|(words, _)| failure.contains(words)).map(|&(_, cause)| cause)
     })
 }
@@ -449,6 +457,18 @@ pub fn session_stopped(session: &str) {
         settled(s.provider, &s.root, &s.watch);
     } else if let Err(e) = unwatch_in(&s.root, &s.watch) {
         crate::log::warn("cli", &format!("canary: {e}"));
+    }
+}
+
+/// A structured refusal is outside the version's control even if the CLI
+/// stays open or exits cleanly after reporting it.
+pub(crate) fn session_account_refused(session: &str) {
+    let watched = watching().lock().unwrap_or_else(|e| e.into_inner()).remove(session);
+    if let Some(s) = watched {
+        crate::log::info("cli", &format!("canary: {} {}: {session}: {ACCOUNT_REFUSED}; not counted", s.provider.as_str(), s.watch.version));
+        if let Err(e) = unwatch_in(&s.root, &s.watch) {
+            crate::log::warn("cli", &format!("canary: {e}"));
+        }
     }
 }
 
@@ -862,6 +882,24 @@ mod tests {
         }
         let c = read_in(&root).unwrap();
         assert_eq!((c.watched, c.failures.len(), c.warned), (0, 0, false), "{c:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn account_refusals_return_the_watch_without_settling_or_failing_it() {
+        let root = scratch("account-refused");
+        reset_in(&root, "2.0.0").unwrap();
+        session_started(Provider::Claude, &root, "2.0.0", "canary-block-hook");
+        session_account_refused("canary-block-hook");
+        session_ended("canary-block-hook", false, || panic!("the refusal already released the watch"));
+        session_started(Provider::Claude, &root, "2.0.0", "canary-block-exit");
+        let failure = format!(
+            "API Error: {} You can find the next step in the Anthropic Verification Portal.",
+            crate::account_blocks::CLAUDE_VERIFICATION
+        );
+        session_ended("canary-block-exit", true, || LastWords::of_screen(failure));
+        let c = read_in(&root).unwrap();
+        assert_eq!((c.watched, c.settled, c.failures.len(), c.warned), (0, 0, 0, false), "{c:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

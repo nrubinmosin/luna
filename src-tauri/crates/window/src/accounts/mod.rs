@@ -25,6 +25,14 @@ pub struct Account {
     pub provider: Provider,
     pub name: String,
     pub path: String,
+    pub blocked: Option<Block>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Block {
+    pub reason: String,
+    pub last_seen_at_ms: i64,
 }
 
 /// An account's folder as the Delete... question names it

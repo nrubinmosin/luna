@@ -473,14 +473,29 @@ fn delete_in(provider: Provider, name: &str, named: Option<(&str, &str)>) -> Res
     }
     // A folder gone already still has what Luna keeps of it cleaned up: a
     // deletion that failed after the folder went is finished by another.
+    let removed_id = std::cell::OnceCell::new();
     crate::library::delete_account_held(
         provider,
         &dir,
         name,
         // The root sampled above, looked at again under the lock the deletion
         // goes under: Settings may have moved it meanwhile.
-        || remove_under_root(accounts_root()?, &root, &dir, named.map(|(_, id)| id)),
-        |library| crate::settings::update(|s| library(&mut s.library)),
+        || {
+            let id = named.map(|(_, id)| id.to_owned()).or_else(|| identity_in(&root, &dir).ok());
+            remove_under_root(accounts_root()?, &root, &dir, id.as_deref())?;
+            if let Some(id) = id {
+                let _ = removed_id.set(id);
+            }
+            Ok(())
+        },
+        |library| {
+            crate::settings::update(|s| {
+                library(&mut s.library);
+                if let Some(id) = removed_id.get() {
+                    s.provider_account_health.remove(id);
+                }
+            })
+        },
     )
 }
 

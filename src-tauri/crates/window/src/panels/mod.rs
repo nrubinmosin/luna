@@ -187,13 +187,21 @@ pub mod event {
     /// A CLI's versions moved outside its pass: the canary's rollback, a
     /// version through its canary, Roll back (cli.rs, cli/canary.rs).
     pub const CLI_CANARY: &str = "cli://canary";
+    /// An account's provider refusal or recovery was recorded in settings.
+    pub const ACCOUNT_HEALTH: &str = "accounts://health";
 
-    pub const ALL: &[&str] = &[CLI_STATUS, CLI_CANARY];
+    pub const ALL: &[&str] = &[CLI_STATUS, CLI_CANARY, ACCOUNT_HEALTH];
 }
 
 /// One of the panels' events, to the open panel it is about.
 pub(crate) fn on_event(name: &str, payload: &Value, cx: &mut App) {
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+    if name == event::ACCOUNT_HEALTH {
+        if let Some(Open::Accounts(a)) = layer.read(cx).open.clone() {
+            a.update(cx, |a, cx| a.load(cx));
+        }
+        return;
+    }
     let Some(Open::Settings(s)) = layer.read(cx).open.clone() else { return };
     match name {
         event::CLI_STATUS => s.update(cx, |s, cx| s.cli_status(payload.clone(), cx)),

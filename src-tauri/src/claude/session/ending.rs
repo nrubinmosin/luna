@@ -104,6 +104,16 @@ pub(super) struct Ending {
     pub(super) context: Option<ContextRead>,
     pub(super) model: Option<String>,
     pub(super) api_error: Option<serde_json::Value>,
+    pub(super) account_health: Option<crate::account_blocks::Observation>,
+}
+
+fn account_health_in(text: &str) -> Option<crate::account_blocks::Observation> {
+    text.lines().rev().filter(|line| line.contains("\"assistant\"")).find_map(|line| {
+        let v = serde_json::from_str(line).ok()?;
+        let blocked = crate::account_blocks::claude_assistant(&v)?;
+        let at = u64::try_from(v["timestamp"].as_str()?.parse::<jiff::Timestamp>().ok()?.as_millisecond()).ok()?;
+        Some(crate::account_blocks::Observation { at, blocked })
+    })
 }
 
 /// The transcript's `Ending`, read back from the end in growing pieces: after
@@ -139,7 +149,10 @@ pub(super) fn ending(path: &Path) -> Ending {
                 error_known = true;
             }
         }
-        if (end.context.is_some() && end.model.is_some() && error_known) || len <= max {
+        if end.account_health.is_none() {
+            end.account_health = account_health_in(&text);
+        }
+        if (end.context.is_some() && end.model.is_some() && error_known && end.account_health.is_some()) || len <= max {
             break;
         }
     }

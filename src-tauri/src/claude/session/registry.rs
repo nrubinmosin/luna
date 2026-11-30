@@ -124,6 +124,12 @@ pub fn last_api_error(pid: Option<u32>, resume: Option<&str>, cwd: &str, spawned
     Some(crate::activity::api_error_kind(v["error"].as_str().unwrap_or("")))
 }
 
+/// Evidence from this process, excluding a resumed transcript's old turns.
+pub(crate) fn account_health(p: &crate::pty::ActivityProbe) -> Option<crate::account_blocks::Observation> {
+    let path = transcript_of(p.pid, p.resume.as_deref(), &p.cwd, p.spawned_at_ms, &p.account_path)?;
+    ending(&path).account_health.filter(|o| u128::from(o.at) >= p.spawned_at_ms)
+}
+
 /// The transcript file of a live session, once the registry knows it.
 pub fn transcript_of(pid: Option<u32>, resume: Option<&str>, cwd: &str, spawned_at_ms: u128, account_path: &str) -> Option<PathBuf> {
     let dir = Path::new(account_path).join("sessions");

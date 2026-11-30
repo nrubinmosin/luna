@@ -758,6 +758,9 @@ pub async fn ensure_claude_session(
         // A login session runs in the account folder itself (the providers'
         // `loginSession`).
         let login = same_dir(&folder, &account_path);
+        if !login || !id.starts_with("login:claude:") {
+            crate::account_blocks::check(Provider::Claude, &account_path)?;
+        }
         // A folder its CLI could not start in, refused before anything of the
         // start is made (folder.rs): `--worktree` needs a git repository.
         if let Some(why) = (!login).then(|| folder_refusal(&folder, worktree)).flatten() {
@@ -957,6 +960,7 @@ pub async fn ensure_codex_session(
                 reserved: None,
             });
         }
+        crate::account_blocks::check(Provider::Codex, &account_path)?;
         // A folder Codex could not start in, refused before anything of the
         // start is made (folder.rs): `--worktree` goes only to a new session.
         let resume = resume.as_deref().map(crate::codex::launch::thread_to_resume).transpose()?;
@@ -1449,6 +1453,30 @@ mod tests {
         crate::agents::forget(id);
         assert!(launch.is_none(), "{id}: a launch was built");
         got.expect_err("refused")
+    }
+
+    #[test]
+    fn a_provider_block_refuses_a_chat_before_its_launch_is_built() {
+        use crate::account_blocks::{self, Observation, Reason};
+        let account = crate::paths::data_dir().join(format!("blocked-chat-test-{}", crate::secret::random_hex(8)));
+        std::fs::create_dir(&account).unwrap();
+        let path = account.to_string_lossy().into_owned();
+        let dir = crate::accounts::folder_identity(&path).unwrap();
+        account_blocks::observe(Some(&dir), Observation { at: 1, blocked: Some(Reason::VerificationRequired) });
+
+        let id = "blocked-chat";
+        let why = refused(id, ClaudeAsk { account: path.clone(), tools: Some(true), ..ClaudeAsk::chat() }.ensure(id));
+        assert!(why.contains("verification"), "{why}");
+        // A chat whose project is the account folder still needs permission
+        // to start. The account panel's dedicated sign-in stays available.
+        let why = refused(id, ClaudeAsk { folder: path.clone(), account: path, ..ClaudeAsk::chat() }.ensure(id));
+        assert!(why.contains("verification"), "{why}");
+
+        crate::settings::update(|s| {
+            s.provider_account_health.remove(&dir);
+        })
+        .unwrap();
+        std::fs::remove_dir(account).unwrap();
     }
 
     /// A folder the CLI could not start in is refused by either CLI's start

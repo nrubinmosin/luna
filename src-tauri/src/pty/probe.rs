@@ -135,6 +135,7 @@ pub struct ActivityProbe {
     pub spawned_at_ms: u128,
     pub resume: Option<String>,
     pub account_path: String,
+    pub account_dir: Option<String>,
     pub job: Option<Arc<crate::procs::Job>>,
 }
 
@@ -167,6 +168,7 @@ fn activity_probe(id: &str, s: &Session) -> ActivityProbe {
         spawned_at_ms: s.spawned_at_ms,
         resume: s.resume.clone(),
         account_path: s.account_path.clone(),
+        account_dir: s.account_dir.clone(),
         job: s.job.clone(),
     }
 }

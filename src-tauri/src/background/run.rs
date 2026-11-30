@@ -7,6 +7,7 @@ use super::*;
 /// `promise` it came of (places.rs `promise_place`), which its first turn
 /// takes over in the hold that makes it: counted once, as a helper at work.
 pub fn start_on(id: &str, spec: Spec, prompt: &str, promise: Option<u64>) -> Result<(), String> {
+    crate::account_blocks::check(spec.provider, &spec.account_path)?;
     let mut e = Entry {
         spec,
         started_ms: crate::throttle::now_ms(),
@@ -325,16 +326,27 @@ impl OutReader {
 /// the next one. Whether to go on reading: not once the helper is gone.
 #[cfg(test)]
 fn take_event(id: &str, provider: Provider, reader: &OutReader, v: &Value) -> bool {
-    take_frame(id, provider, reader, Ok(v), std::time::Instant::now()).0
+    take_frame(id, provider, reader, Ok(v), std::time::Instant::now(), None).0
 }
 
-fn take_frame(id: &str, provider: Provider, reader: &OutReader, frame: Result<&Value, &str>, received: std::time::Instant) -> (bool, bool) {
+fn take_frame(
+    id: &str,
+    provider: Provider,
+    reader: &OutReader,
+    frame: Result<&Value, &str>,
+    received: std::time::Instant,
+    account_dir: Option<&str>,
+) -> (bool, bool) {
     let mut r = lock();
     if reader.over.load(std::sync::atomic::Ordering::SeqCst) {
         return (true, false);
     }
     let Some(e) = r.entries.get_mut(id) else { return (false, false) };
     e.observed.event_ms = crate::throttle::now_ms();
+    let health = (provider == Provider::Claude)
+        .then(|| crate::account_blocks::claude_assistant(frame.ok()?))
+        .flatten()
+        .map(|blocked| crate::account_blocks::Observation { at: e.observed.event_ms, blocked });
     let unnamed = e.session.is_none();
     let drained = e.drained.len();
     let held = e.held.len();
@@ -361,6 +373,12 @@ fn take_frame(id: &str, provider: Provider, reader: &OutReader, frame: Result<&V
     }
     let asks_moved = r.entries.get(id).is_some_and(|e| e.held.len() != held);
     drop(r);
+    if let Some(health) = health {
+        if health.blocked.is_some() {
+            crate::cli::session_account_refused(id);
+        }
+        crate::account_blocks::observe(account_dir, health);
+    }
     if let Some((account, start, compaction)) = heard.compaction {
         let estimate = crate::codex::compact::at_launch_from_config(id, &account, compaction);
         if let Some(launch) = lock().entries.get_mut(id).and_then(|e| e.compaction.as_mut()).filter(|launch| launch.start == start) {
@@ -728,6 +746,7 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
     if !std::path::Path::new(&dir).is_dir() {
         return Err(format!("{dir} does not exist"));
     }
+    crate::account_blocks::check(provider, &account)?;
     // Its version directory held until the process has exited (cli.rs `launch`).
     let (exe, on_version) = crate::cli::launch(provider, Some(id))?;
     let mut cmd = std::process::Command::new(exe);
@@ -767,6 +786,7 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
     let (hand, take) = std::sync::mpsc::channel::<Pipes>();
     {
         let id = id.to_string();
+        let account_dir = (provider == Provider::Claude).then(|| crate::accounts::folder_identity(&account)).flatten();
         std::thread::Builder::new()
             .name(format!("luna-bg-{id}"))
             .spawn(move || {
@@ -781,7 +801,9 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
                     let (helper, on_it) = (id.clone(), reader.clone());
                     let read = std::thread::Builder::new().name(format!("luna-bg-out-{id}")).spawn(move || {
                         let _drained = drained;
-                        on_it.read_turn_events(out, provider, |frame, received| take_frame(&helper, provider, &on_it, frame, received));
+                        on_it.read_turn_events(out, provider, |frame, received| {
+                            take_frame(&helper, provider, &on_it, frame, received, account_dir.as_deref())
+                        });
                     });
                     if let Err(e) = read {
                         crate::log::warn("background", &format!("cannot read what {} says: {e}", crate::agents::label(&id)));
@@ -838,6 +860,7 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
     // closed the gate after this lists the turn and stops it.
     crate::activity::touch();
     crate::starts::open_or_refuse(id)?;
+    crate::account_blocks::check(provider, &account)?;
     // Ahead of the process: what it starts is born after this (`turn_over`).
     let started_ms = crate::throttle::now_ms();
     let mut child = cmd.spawn().map_err(|e| {
