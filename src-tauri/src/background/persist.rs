@@ -43,6 +43,21 @@ pub(super) struct Saved {
     /// See `Entry::left_seen_out`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) left_seen_out: bool,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) kept_job: Option<crate::procs::KeptJob>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) prior_keepers: Vec<crate::procs::KeptJob>,
+    /// The Windows boot and logon this snapshot describes, including an incomplete
+    /// handoff for which there is no receipt yet.
+    #[cfg(windows)]
+    #[serde(flatten)]
+    pub(super) job_session: crate::procs::JobSession,
+    /// Parent walks still owed when a Windows job is reopened.
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) outside: Vec<(u32, u64)>,
     /// See `Entry::unsure`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) unsure: bool,
@@ -180,59 +195,73 @@ static RESTORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// delete, a question asked). Not to be called with the registry's lock or the
 /// agent layer's held.
 pub fn save() {
-    use std::sync::atomic::Ordering;
-    static LAST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-    if !RESTORED.load(Ordering::SeqCst) {
-        return;
+    save_helpers();
+}
+
+/// Whether the next core can read this snapshot as saved.
+pub(super) fn save_helpers() -> bool {
+    save_with(|_| {})
+}
+
+#[derive(Default)]
+struct SavedState {
+    bytes: Vec<u8>,
+    #[cfg(windows)]
+    retired: Vec<crate::procs::KeptJob>,
+}
+
+impl SavedState {
+    /// Unlink receipts only after a snapshot no longer names them. Keep the
+    /// pending work if writing that snapshot fails.
+    fn publish(&mut self, bytes: Vec<u8>, write: impl FnOnce(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+        if self.bytes != bytes {
+            write(&bytes)?;
+            self.bytes = bytes;
+        }
+        #[cfg(windows)]
+        self.retired.drain(..).for_each(crate::procs::KeptJob::discard);
+        Ok(())
     }
+}
+
+fn save_with(update: impl FnOnce(&mut SavedState)) -> bool {
+    use std::sync::atomic::Ordering;
+    static LAST: std::sync::LazyLock<Mutex<SavedState>> = std::sync::LazyLock::new(|| Mutex::new(SavedState::default()));
     // Held from before the reading: a save that read the registry ahead of a
     // delete and wrote behind that delete's own save would bring the helper
     // back, for a core killed before the next one.
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    update(&mut last);
+    if !RESTORED.load(Ordering::SeqCst) {
+        return false;
+    }
     // The chats' ties go by the same beat, in a file of their own.
     crate::agents::save_chats();
-    let Ok(bytes) = serde_json::to_vec_pretty(&snapshot()) else { return };
-    if *last == bytes {
-        return;
-    }
+    let Ok(bytes) = serde_json::to_vec_pretty(&snapshot()) else { return false };
     let path = saved_file();
-    match crate::secret::write_private(&path, &bytes) {
-        Ok(()) => *last = bytes,
-        Err(e) => crate::log::warn("background", &format!("could not save the helpers to {}: {e}", path.display())),
+    match last.publish(bytes, |bytes| crate::secret::write_private(&path, bytes)) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::log::warn("background", &format!("could not save the helpers to {}: {e}", path.display()));
+            false
+        }
     }
 }
 
 /// The registry as `helpers.json` keeps it.
 pub(super) fn snapshot() -> Vec<Saved> {
+    #[cfg(windows)]
+    let job_session = crate::procs::JobSession::current();
     let mut saved: Vec<Saved> = lock()
         .entries
         .iter()
-        .map(|(id, e)| Saved {
-            id: id.clone(),
-            spec: e.spec.clone(),
-            started_ms: e.started_ms,
-            session: e.session.clone(),
-            cwd: e.cwd.clone(),
-            turns_ended: e.turns_ended,
-            running: e.run.is_some(),
-            queued: !e.queue.is_empty(),
-            queue: Some(e.queue.clone()),
-            in_flight: e.in_flight.clone(),
-            fed: e.fed.clone(),
-            undelivered: e.undelivered.clone(),
-            tied: e.tied,
-            left_seen_out: e.left_seen_out,
-            unsure: e.unsure,
-            cli: e.cli,
-            cli_gone: false,
-            opening: e.opening.clone().filter(|_| e.session.is_none()),
-            opening_id: e.opening_id.clone().filter(|_| e.session.is_none()),
-            promoting_since: e.promoting.then_some(e.promoting_since),
-            cut_short: e.cut_short,
-            observed: e.observed.clone(),
-            ties: Default::default(),
-            retired_switch: None,
-            no_handoff: true,
+        .map(|(id, e)| {
+            snapshot_entry(
+                id,
+                e,
+                #[cfg(windows)]
+                job_session,
+            )
         })
         .collect();
     // The agent layer's lock after this one is let go: it is the one taken
@@ -244,6 +273,54 @@ pub(super) fn snapshot() -> Vec<Saved> {
     }
     saved.sort_by_key(|s| s.started_ms);
     saved
+}
+
+fn snapshot_entry(id: &str, e: &Entry, #[cfg(windows)] job_session: crate::procs::JobSession) -> Saved {
+    Saved {
+        id: id.to_owned(),
+        spec: e.spec.clone(),
+        started_ms: e.started_ms,
+        session: e.session.clone(),
+        cwd: e.cwd.clone(),
+        turns_ended: e.turns_ended,
+        running: e.run.is_some(),
+        queued: !e.queue.is_empty(),
+        queue: Some(e.queue.clone()),
+        in_flight: e.in_flight.clone(),
+        fed: e.fed.clone(),
+        undelivered: e.undelivered.clone(),
+        tied: e.tied,
+        left_seen_out: saved_left_seen_out(e),
+        #[cfg(windows)]
+        kept_job: e.kept_job.as_ref().map(|keeper| keeper.receipt.clone()),
+        #[cfg(windows)]
+        prior_keepers: e.prior_keepers.iter().map(|keeper| keeper.receipt.clone()).collect(),
+        #[cfg(windows)]
+        job_session,
+        #[cfg(windows)]
+        outside: e.outside.clone(),
+        unsure: e.unsure,
+        cli: e.cli,
+        cli_gone: false,
+        opening: e.opening.clone().filter(|_| e.session.is_none()),
+        opening_id: e.opening_id.clone().filter(|_| e.session.is_none()),
+        promoting_since: e.promoting.then_some(e.promoting_since),
+        cut_short: e.cut_short,
+        observed: e.observed.clone(),
+        ties: Default::default(),
+        retired_switch: None,
+        no_handoff: true,
+    }
+}
+
+fn saved_left_seen_out(e: &Entry) -> bool {
+    // A helper for which adoption never succeeded has no job to recover.
+    // Its pending parent walks account for that work independently.
+    #[cfg(windows)]
+    if e.job.is_none() && !e.left_unlisted && !e.has_keeper() {
+        return true;
+    }
+    e.left_seen_out
 }
 
 /// Takes up the helpers the last core left, and keeps them saved from here
@@ -262,12 +339,18 @@ pub fn restore() {
         Err(_) => Vec::new(),
     };
     let mut back = Vec::new();
+    #[cfg(windows)]
+    let mut picked_up = Vec::new();
+    #[cfg(windows)]
+    let job_session = crate::procs::JobSession::current();
     let last_ties = crate::procs::end_last_ties();
     for mut s in saved {
+        #[cfg(windows)]
+        picked_up.extend(settle_previous_session(&mut s, job_session));
         s.tied = s.tied && last_ties.held(&s.id);
-        // On Windows no record says what became of an untied job: the turn's
-        // own CLI, gone, is what says its turn is over, there as elsewhere.
-        s.cli_gone = cli_gone(s.cli);
+        // Whether its turn ended is separate from the job's listing: the
+        // turn's own CLI, gone, says its turn is over.
+        s.cli_gone |= cli_gone(s.cli);
         s.unsure = s.unsure && !last_ties.confirmed(&s.id) && !s.cli_gone;
         let (account, session) = (s.spec.account_path.clone(), s.session.clone());
         settle_lines(&mut s, &|line| {
@@ -286,6 +369,14 @@ pub fn restore() {
         let mut e = taken_up(s);
         e.spec.token = token;
         seen_when_taken_up(&mut e, seen_out);
+        #[cfg(windows)]
+        {
+            picked_up.extend(finish_job_handoff(&id, &mut e));
+            if let Some(job) = e.job.as_deref() {
+                let read = crate::procs::left_in(job);
+                note_left(&mut e, read);
+            }
+        }
         lock().entries.insert(id.clone(), e);
         back.push(format!("{}{}", crate::agents::label(&id), if running { " (stopped mid-turn)" } else { "" }));
     }
@@ -294,11 +385,89 @@ pub fn restore() {
         crate::log::warn("background", &format!("took up {} helper(s) the last core left: {}", back.len(), back.join(", ")));
         changed();
     }
+    #[cfg(windows)]
+    save_and_discard(picked_up);
+    #[cfg(not(windows))]
     save();
     let _ = std::thread::Builder::new().name("luna-bg-save".into()).spawn(|| loop {
         std::thread::sleep(SAVE_EVERY);
         save();
     });
+}
+
+#[cfg(windows)]
+fn settle_previous_session(s: &mut Saved, current: crate::procs::JobSession) -> Vec<crate::procs::KeptJob> {
+    if !s.job_session.ended_before(current) {
+        return Vec::new();
+    }
+    s.left_seen_out = true;
+    s.outside.clear();
+    s.cli_gone = true;
+    s.prior_keepers.extend(s.kept_job.take());
+    std::mem::take(&mut s.prior_keepers)
+}
+
+#[cfg(windows)]
+pub(super) fn save_and_discard(receipts: Vec<crate::procs::KeptJob>) {
+    save_with(|saved| saved.retired.extend(receipts));
+}
+
+#[cfg(windows)]
+fn poll_keeper(
+    id: &str,
+    e: &mut Entry,
+    mut keeper: JobHandoff,
+    newest: bool,
+    retired: &mut Vec<crate::procs::KeptJob>,
+) -> Option<JobHandoff> {
+    use crate::procs::Pickup;
+    if keeper.release.is_none() {
+        match keeper.receipt.pickup() {
+            Pickup::Open { job, release } => {
+                if e.job.is_none() {
+                    e.job = Some(std::sync::Arc::new(job));
+                } else {
+                    job.close_handle();
+                }
+                keeper.release = Some(release);
+            }
+            Pickup::Empty => {
+                // An earlier keeper may have seen zero before subsequent
+                // turns joined. Only the latest receipt can prove emptiness.
+                if newest && e.job.is_none() {
+                    seen_when_taken_up(e, true);
+                }
+            }
+            Pickup::Unknown { keeper_alive: true } => return Some(keeper),
+            Pickup::Unknown { keeper_alive: false } => {
+                if newest && e.job.is_none() {
+                    crate::log::warn("background", &format!("{id}: could not reopen its job from the last core"));
+                }
+            }
+        }
+    }
+    if keeper.release.as_ref().is_some_and(|release| !release.finished()) {
+        return Some(keeper);
+    }
+    retired.push(keeper.receipt);
+    None
+}
+
+/// A later shutdown can start a new keeper before one already signaled
+/// exits. Keep every outstanding receipt until its keeper is done.
+#[cfg(windows)]
+pub(super) fn finish_job_handoff(id: &str, e: &mut Entry) -> Vec<crate::procs::KeptJob> {
+    let mut retired = Vec::new();
+    if !e.has_keeper() {
+        return retired;
+    }
+    e.kept_job = e.kept_job.take().and_then(|keeper| poll_keeper(id, e, keeper, true, &mut retired));
+    e.prior_keepers =
+        std::mem::take(&mut e.prior_keepers).into_iter().filter_map(|keeper| poll_keeper(id, e, keeper, false, &mut retired)).collect();
+    if !e.has_keeper() {
+        e.tied = e.job.as_deref().is_some_and(|job| crate::procs::tie(job, id)) && e.outside.is_empty();
+    }
+    retired
 }
 
 /// The helpers a core took up stopped mid-turn that were spawned with
@@ -548,9 +717,8 @@ pub(super) fn settle_stopped(e: &mut Entry, reached: &dyn Fn(&str) -> Option<boo
 /// for its sender.
 /// What its turns left under the last core is in no job this one has: gone
 /// with that core's tie, or seen out as it left (`seen_out`), or not known.
-/// Not known is active, until its next turn's job says what it holds. Known
-/// gone, it stays so through every core after until a turn begins (queue.rs
-/// `claim`): a core that leaves has no job of it to look in (`left_seen_out`).
+/// The initial activity state before any retained job is opened. Known gone,
+/// it stays so through later cores until a turn begins (queue.rs `claim`).
 pub(super) fn seen_when_taken_up(e: &mut Entry, seen_out: bool) {
     e.left_unlisted = !seen_out && e.turns_ended > 0;
     e.left_seen_out = seen_out;
@@ -590,9 +758,16 @@ pub(super) fn taken_up(mut s: Saved) -> Entry {
         opening: None,
         opening_id: None,
         job: None,
+        #[cfg(windows)]
+        kept_job: s.kept_job.map(Into::into),
+        #[cfg(windows)]
+        prior_keepers: s.prior_keepers.into_iter().map(Into::into).collect(),
         left_running: false,
         left_unlisted: false,
+        #[cfg(not(windows))]
         outside: Vec::new(),
+        #[cfg(windows)]
+        outside: s.outside,
         left_seen_out: false,
         left: Vec::new(),
         ending_left: false,
@@ -782,6 +957,181 @@ pub fn never_started(id: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn a_saved_helper_from_another_windows_boot_is_empty_without_a_receipt() {
+        use crate::procs::JobSession;
+        let mut s = with_lines(false);
+        let before = JobSession { boot: Some(0), logon: Some(1) };
+        s.job_session = before;
+        s.outside.push((42, 1));
+        s.unsure = true;
+        assert!(settle_previous_session(&mut s, before).is_empty());
+        assert!(!s.cli_gone && !s.left_seen_out && !s.outside.is_empty());
+
+        assert!(settle_previous_session(&mut s, JobSession { boot: Some(1), logon: Some(1) }).is_empty());
+        assert!(s.cli_gone && s.left_seen_out && s.outside.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn signing_out_empties_the_saved_job_even_without_a_boot_change_or_receipt() {
+        use crate::procs::JobSession;
+        let mut s = with_lines(false);
+        let before = JobSession { boot: Some(42), logon: Some(9) };
+        s.job_session = before;
+        s.outside.push((123, 1));
+        s.unsure = true;
+        assert!(settle_previous_session(&mut s, before).is_empty());
+        assert!(!s.cli_gone && !s.left_seen_out && !s.outside.is_empty());
+
+        let after = JobSession { logon: Some(10), ..before };
+        assert!(settle_previous_session(&mut s, after).is_empty(), "there was no keeper receipt");
+        assert!(s.cli_gone && s.left_seen_out && s.outside.is_empty(), "sign-out ends the old user's processes");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reopened_windows_job_names_leftovers_and_clears_activity_for_both_providers() {
+        use crate::procs::testkit::{idler, Kids};
+        use std::time::{Duration, Instant};
+        for provider in [Provider::Claude, Provider::Codex] {
+            let mut kids = Kids(vec![idler(30)]);
+            let pid = kids.0[0].id();
+            let job = crate::procs::adopt(pid).unwrap();
+            let kept = crate::procs::keep_job(&job).unwrap().unwrap();
+            drop(job);
+
+            let mut e = entry(provider);
+            e.turns_ended = 1;
+            seen_when_taken_up(&mut e, false);
+            let without_handle = life_of(&e);
+            assert!(without_handle.active() && without_handle.background.unlisted, "{provider:?}");
+            e.hand_off_job(kept);
+            wait_until(|| {
+                finish_job_handoff("restored", &mut e).into_iter().for_each(crate::procs::KeptJob::discard);
+                !e.has_keeper()
+            });
+            let read = crate::procs::left_in(e.job.as_deref().unwrap());
+            note_left(&mut e, read);
+
+            let with_handle = life_of(&e);
+            assert!(with_handle.active() && !with_handle.background.unlisted, "{provider:?}");
+            let expected = format!("ping.exe (pid {pid})");
+            assert!(with_handle.background.names.iter().any(|name| name.eq_ignore_ascii_case(&expected)));
+            kids.0[0].kill().unwrap();
+            kids.0[0].wait().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while life_of(&e).active() && Instant::now() < deadline {
+                let read = crate::procs::left_in(e.job.as_deref().unwrap());
+                note_left(&mut e, read);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(!life_of(&e).active(), "{provider:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn back_to_back_windows_restarts_wait_for_every_keeper_before_recording_a_tie() {
+        use crate::procs::testkit::{idler, Kids};
+        let kids = Kids(vec![idler(30)]);
+        let pid = kids.0[0].id();
+        let gate = crate::paths::data_dir().join(format!("keeper-exit-{}", crate::secret::random_hex(16)));
+        let job = crate::procs::adopt(pid).unwrap();
+        let old = crate::procs::KeptJob::with_exit_gate(&job, &gate);
+        drop(job);
+
+        let id = "back-to-back-windows-keepers";
+        let mut second = entry(Provider::Claude);
+        second.hand_off_job(old.clone());
+        assert!(finish_job_handoff(id, &mut second).is_empty());
+        assert!(second.kept_job.as_ref().unwrap().release.is_some(), "the second core asked the first keeper to leave");
+        let new = crate::procs::keep_job(second.job.as_deref().unwrap()).unwrap().unwrap();
+        second.hand_off_job(new.clone());
+        let saved = round_trip_entry(id, second);
+        assert_eq!(saved.prior_keepers.len(), 1, "the next core gets the first keeper's identity too");
+
+        let mut third = taken_up(saved);
+        wait_until(|| {
+            finish_job_handoff(id, &mut third).into_iter().for_each(crate::procs::KeptJob::discard);
+            third.kept_job.is_none()
+        });
+        assert!(!new.receipt_exists(), "the latest keeper has already exited");
+        assert!(old.receipt_exists() && !third.tied, "the first keeper still pins the job");
+        let job = third.job.as_deref().unwrap();
+        assert!(crate::procs::left_in(job).unwrap().iter().any(|(p, _)| p.pid == pid));
+
+        std::fs::write(&gate, b"exit").unwrap();
+        wait_until(|| {
+            finish_job_handoff(id, &mut third).into_iter().for_each(crate::procs::KeptJob::discard);
+            third.tied
+        });
+        assert!(!third.has_keeper() && !old.receipt_exists(), "only now may the successor record the tie");
+        std::fs::remove_file(gate).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_helper_that_never_had_a_job_settles_when_its_last_walk_ends() {
+        let mut e = entry(Provider::Codex);
+        e.turns_ended = 1;
+        e.outside.push((42, 1));
+        assert!(e.job.is_none() && !e.left_seen_out);
+        let mut saved = round_trip_entry("outside-only-windows-helper", e);
+        let session = saved.job_session;
+        assert!(settle_previous_session(&mut saved, session).is_empty(), "same boot and logon");
+        let seen_out = saved.left_seen_out;
+        assert!(seen_out, "the snapshot separately records that there is no job to recover");
+        let mut restored = taken_up(saved);
+        seen_when_taken_up(&mut restored, seen_out);
+        assert!(life_of(&restored).active(), "the outstanding walk still counts");
+        assert!(see_outside(&mut restored, vec![((42, 1), Some(Vec::new()))]));
+        assert!(!restored.left_unlisted && !life_of(&restored).active());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_helper_save_keeps_receipt_cleanup_for_the_next_success() {
+        use crate::procs::testkit::{idler, Kids};
+        let kids = Kids(vec![idler(30)]);
+        let job = crate::procs::adopt(kids.0[0].id()).unwrap();
+        let kept = crate::procs::keep_job(&job).unwrap().unwrap();
+        let crate::procs::Pickup::Open { job: copy, release } = kept.pickup() else { panic!("the test keeper must open") };
+        copy.close_handle();
+        wait_until(|| release.finished());
+        let mut state = SavedState { bytes: serde_json::to_vec(&kept).unwrap(), retired: vec![kept.clone()] };
+
+        let fail = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(state.publish(b"[]".to_vec(), |_| Err(fail)).is_err());
+        assert_eq!(state.retired.len(), 1);
+        assert!(kept.receipt_exists(), "the last written snapshot still names the receipt");
+
+        state
+            .publish(b"[]".to_vec(), |bytes| {
+                assert_eq!(bytes, b"[]");
+                Ok(())
+            })
+            .unwrap();
+        assert!(state.retired.is_empty() && !kept.receipt_exists(), "the successful save drains the pending cleanup");
+    }
+
+    #[cfg(windows)]
+    fn round_trip_entry(id: &str, e: Entry) -> Saved {
+        let saved = snapshot_entry(id, &e, crate::procs::JobSession::current());
+        serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap()
+    }
+
+    #[cfg(windows)]
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "Windows keeper did not finish");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     /// A helper as an older core saved it, with the tokens and cost it counted
     /// then: it comes back all the same, with what is still kept.
     #[test]
@@ -861,6 +1211,14 @@ mod tests {
             undelivered: Vec::new(),
             tied: false,
             left_seen_out: false,
+            #[cfg(windows)]
+            kept_job: None,
+            #[cfg(windows)]
+            prior_keepers: Vec::new(),
+            #[cfg(windows)]
+            job_session: Default::default(),
+            #[cfg(windows)]
+            outside: Vec::new(),
             unsure: false,
             cli: None,
             cli_gone: false,
@@ -1162,9 +1520,13 @@ mod tests {
             e = next;
         }
         assert!(seen);
-        // A turn in no job is nothing this core ended.
+        // A turn in no job is accounted for separately.
         e.outside.push((1, 2));
-        assert!(!left_seen_out(&e, true));
+        assert!(left_seen_out(&e, true));
+        seen_when_taken_up(&mut e, true);
+        assert!(life_of(&e).active());
+        assert!(see_outside(&mut e, vec![((1, 2), Some(Vec::new()))]));
+        assert!(!life_of(&e).active());
     }
 
     #[test]
@@ -1188,6 +1550,14 @@ mod tests {
                 undelivered: Vec::new(),
                 tied: true,
                 left_seen_out: false,
+                #[cfg(windows)]
+                kept_job: None,
+                #[cfg(windows)]
+                prior_keepers: Vec::new(),
+                #[cfg(windows)]
+                job_session: Default::default(),
+                #[cfg(windows)]
+                outside: Vec::new(),
                 unsure: false,
                 cli: None,
                 cli_gone: false,

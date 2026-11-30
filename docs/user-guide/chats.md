@@ -29,10 +29,32 @@ has gone since says so in its pane instead of starting.
 make their worktree with git, so outside one the box is not there and the chat
 starts in the folder itself. Ticked, it is a flag passed to the CLI
 (`claude --worktree`, `codex --worktree`) and nothing more: **Luna does not
-create or remove worktrees.** The CLI makes the worktree and leaves it where it
-is; deleting the chat leaves it too. To isolate work some other way, create a
-worktree yourself with `git worktree add`, open the chat in it as its folder,
-and remove it when you are done.
+create or remove worktrees.** The CLI makes the worktree, and what becomes of it
+is the CLI's:
+
+- **Quit, an update, a core restart, the PC shutting down:** the worktree and
+  everything in it stay, worktrees nested in it and their uncommitted files
+  included, and the chat resumes in it at the next start. Luna ends Claude Code
+  with a signal rather than its quit keys, so it runs its exit hooks and leaves
+  its worktree alone.
+- **Deleting a running chat:** Claude Code leaves as it would on your own
+  Ctrl+C. A worktree git sees as clean (no change to a tracked file, no new
+  file git would add, no commit) in a session you never named is removed, its
+  branch with it, and what git ignores in it goes too: nested worktrees under
+  its `.claude/worktrees/` among them. Anything else is kept: its "Exiting
+  worktree session" question is answered Keep. To keep a clean worktree,
+  commit to it, or leave a file git would add in it, before you delete the
+  chat. A removal is never cut short: the delete dialog closes, a notice says
+  whose worktree Claude Code is removing until it is done, and Luna waits for
+  it before it quits, and an update waits too.
+- **Deleting a chat that is not running:** nothing is removed. No Claude Code
+  runs to leave, and Luna does not start one only to delete its worktree:
+  remove it yourself with `git worktree remove` if you no longer want it.
+- **Codex** keeps its worktree whichever way the chat ends: Codex removes one
+  only when you pick Remove in its own worktree picker.
+
+To isolate work some other way, create a worktree yourself with `git worktree
+add`, open the chat in it as its folder, and remove it when you are done.
 
 **A folder without git** is a folder like any other. Nothing in Luna needs a
 repository: chats, helpers and leads run there on both CLIs, the Git worktree
@@ -143,10 +165,30 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
 - Isolation runs `codex --worktree` (Codex 0.169.0): Codex checks the current commit out into
   `<account>/worktrees/<4 hex>/<repo>` on a detached HEAD. A resumed chat goes
   back into that checkout.
-- Codex's "Hooks need review" prompt is Codex's own: Luna never passes
-  `--dangerously-bypass-hook-trust`, so a project's hooks ask for trust as they
-  would started by hand, and a background helper, which cannot ask, goes without
-  them.
+- Luna approves project hook declarations at the first start of a Codex chat
+  or helper under a Codex trusted root in Settings. The session keeps those
+  approvals across turns, resumes, and Luna restarts. These hooks can execute
+  commands outside Codex's sandbox, so choose roots whose projects you trust
+  to run code.
+- When Codex creates a new worktree at chat startup, Luna withholds automatic
+  hook grants because Codex chooses the destination. That chat keeps its empty
+  grant set on resume. Other resumed chats can use their saved grants only when
+  the known saved directory matches the requested directory.
+- Codex can prompt for hook review in a chat. A helper skips
+  untrusted hooks and its spawn result lists up to 64 of them as
+  `skippedProjectHooks` with their event and command. Long commands are
+  shortened. The result includes a `reason` entry when Luna cannot inspect
+  a path, file or declaration. Later skips appear when `luna_session_get`
+  includes `settings`. Luna leaves the account's saved decisions in place.
+- A new session can pick up added or edited hooks. When an existing session
+  inspects those declarations again, it reports them as skipped with the
+  reason `added after the session started` or `changed since the session
+  started`. Codex can keep a hook already loaded in memory. The declaration
+  hash covers its command text. The script that text invokes can change
+  independently.
+- Luna's New Chat creates a new session and checks its hook declarations
+  again. Codex's `/new` opens another thread inside the running process and
+  keeps the pane's existing grant set.
 
 **Luna reads defaults from the CLI's files** for that account in that folder.
 Claude Code: the account's `settings.json`, the project's
@@ -199,6 +241,30 @@ Titles are the CLI's own. Claude Code names a session from its opening exchange
 `session_index.jsonl`. The opening prompt stands in until a title exists. Rename
 with **Rename** on the selected sidebar row or in the pane's **…** menu.
 Luna keeps the name you set.
+
+## Going on with a chat on another account
+
+Luna moves no chat between accounts (that went in 0.20). To carry on with one
+on another account, say when its account nears a limit, do it by hand:
+
+1. Have the old chat write down where the work stands, in a file in the
+   project, with the paths of what the new chat will need, its own
+   scratchpad included (Claude Code keeps one per session, under the system's
+   temp folder).
+2. Start a new chat on the other account in the same folder, and point it at
+   that file.
+3. Let the old chat's helpers finish, or stop them, then delete the old chat
+   with them: in its Delete dialog, tick **Also delete the N helpers its
+   agent runs**.
+
+What does not come along:
+
+- **Helpers.** They stay on the old account and answer only the old chat: the
+  new one cannot send to them, wait on them or read them as its own. Their
+  transcripts stay in the old account's folder.
+- **The scratchpad.** It stays where it was, under the old session's id, and
+  nothing deletes it with the chat; the new chat has a scratchpad of its own
+  and finds the old one only at the path it is given.
 
 ## Terminal input and clipboard
 

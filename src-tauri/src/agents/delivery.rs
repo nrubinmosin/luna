@@ -274,6 +274,10 @@ pub struct Sent {
     /// end is the answer (background/places.rs).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub waits_for_place: bool,
+    /// Of `joined`, a Claude Code helper's: the tool call its turn is in,
+    /// which the text waits behind (background `waits_behind_tool`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behind_tool: Option<BehindTool>,
     /// A turn began on the text within SEND_TIMEOUT. False on a session that
     /// was not working means the text did not become a prompt: `screen`
     /// shows where it went.
@@ -284,6 +288,32 @@ pub struct Sent {
     pub turns_ended: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screen: Option<String>,
+}
+
+/// The tool a Claude Code helper's turn is in, which text sent to it waits
+/// for: the CLI takes it in at its next tool boundary, however long the tool
+/// (a build, a subagent) runs. With what lets the caller cut that short.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BehindTool {
+    pub tool: String,
+    /// Since the call started: its permission's answer or its task's start
+    /// where the CLI's stream says, else the call itself.
+    pub since_sec: u64,
+    pub hint: &'static str,
+}
+
+/// `BehindTool::hint`. An interrupt only asks: the CLI may not stop (the
+/// send is then `queued`), and the next turn starts on what was queued
+/// before it (control.rs `interrupt`, events.rs `sort_out_untaken`).
+const BEHIND_TOOL_HINT: &str =
+    "taken in once that tool ends; interrupt: true asks to stop the turn instead, and the next starts on what is queued";
+
+/// What text `qid` sent to helper `id` waits behind, if it is a Claude Code
+/// helper in a tool call and the text is still to be taken in.
+fn behind_tool(id: &str, qid: &str) -> Option<BehindTool> {
+    let (tool, ms) = crate::background::waits_behind_tool(id, qid)?;
+    Some(BehindTool { tool, since_sec: ms / 1000, hint: BEHIND_TOOL_HINT })
 }
 
 /// Types text into a session and presses Enter after it; returns whether a
@@ -453,11 +483,14 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
         // since, ahead of the debt (background/events.rs `feed_queued`), and
         // that process be over already: the debt ends with that process then.
         if placed == Placed::Queued {
-            if let Some(n) = crate::agents::moved_onto_stdin(id, &[qid]) {
+            if let Some(n) = crate::agents::moved_onto_stdin(id, std::slice::from_ref(&qid)) {
                 baseline = baseline.min(n);
             }
         }
         seen(caller, id, baseline);
+        // What it waits behind, unless the caller has already asked to cut
+        // that short. Text queued, not joined, waits for the turn's end.
+        let behind_tool = if !interrupt && placed == Placed::Joined { behind_tool(id, &qid) } else { None };
         return Ok(Sent {
             ok: true,
             state_before,
@@ -466,6 +499,7 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
             interrupted,
             held: false,
             waits_for_place,
+            behind_tool,
             started: !queued,
             turns_ended: baseline,
             screen: None,
@@ -508,6 +542,7 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
             interrupted: false,
             held: true,
             waits_for_place: false,
+            behind_tool: None,
             started: false,
             turns_ended: baseline,
             screen: None,
@@ -535,7 +570,7 @@ pub(super) fn put_in(
     // Before the text goes in: `type_in` waits for the turn to start, and a
     // short one is over, and written, by then.
     let cursor = send_cursor(id);
-    let Some(started) = type_text(pty, id, text, turn_before, baseline)? else { return Ok(None) };
+    let Some(started) = type_text(pty, id, text, &[], turn_before, baseline)? else { return Ok(None) };
     let started = started && !queued;
     if turn_before == Some(crate::activity::Turn::Waiting) {
         reg().lock().unwrap_or_else(|e| e.into_inner()).answered.insert((caller.to_string(), id.to_string()), now_ms());
@@ -555,6 +590,7 @@ pub(super) fn put_in(
         interrupted: false,
         held: false,
         waits_for_place: false,
+        behind_tool: None,
         started,
         turns_ended: baseline,
         screen,
@@ -563,22 +599,39 @@ pub(super) fn put_in(
 
 /// Types text in as a prompt (`type_in`) — around a person's draft where
 /// there is one and the CLI can put it aside (`stash_and_type`). Ok(None):
-/// a draft is in the way, and nothing was typed.
+/// a draft is in the way, and nothing was typed. A notice's job footers
+/// (`jobs`) are read again right before the paste (`with_fresh_jobs`), the
+/// draft put aside first.
 pub(super) fn type_text(
     pty: &crate::pty::PtyManager,
     id: &str,
     text: &str,
+    jobs: &[crate::background::JobFooter],
     turn_before: Option<crate::activity::Turn>,
     baseline: u32,
 ) -> Result<Option<bool>, String> {
     let hold = pty.hold_keys(id).ok_or("no such session")?;
     if !pty.has_draft(id) {
-        return type_in(pty, id, text, turn_before, baseline, hold).map(Some);
+        return type_in(pty, id, &fresh_jobs(text, jobs), turn_before, baseline, hold).map(Some);
     }
     if !puts_draft_aside(pty.provider(id)) {
         return Ok(None);
     }
-    stash_and_type(pty, id, text, turn_before, baseline, hold)
+    stash_and_type(pty, id, text, jobs, turn_before, baseline, hold)
+}
+
+/// `text` with its job footers as the jobs hold now; as it was where there
+/// are none, or where what they hold would not go in as plain text.
+fn fresh_jobs(text: &str, jobs: &[crate::background::JobFooter]) -> String {
+    if jobs.is_empty() {
+        return text.to_string();
+    }
+    let fresh = crate::background::with_fresh_jobs(text, jobs);
+    if plain_text(&fresh).is_ok() {
+        fresh
+    } else {
+        text.to_string()
+    }
 }
 
 /// Whether the CLI puts a draft aside and brings it back: Claude Code does
@@ -605,6 +658,7 @@ fn stash_and_type(
     pty: &crate::pty::PtyManager,
     id: &str,
     text: &str,
+    jobs: &[crate::background::JobFooter],
     turn_before: Option<crate::activity::Turn>,
     baseline: u32,
     hold: crate::pty::KeyHold,
@@ -652,6 +706,7 @@ fn stash_and_type(
         crate::log::warn("agents", &format!("{}: Ctrl+S did not put the draft aside; the text waits", label(id)));
         return Ok(None);
     }
+    let text = &fresh_jobs(text, jobs);
     pty.paste_in(id, text, &typing)?;
     std::thread::sleep(ENTER_GAP);
     pty.write_in(id, b"\r", &typing)?;
@@ -869,6 +924,96 @@ mod tests {
         assert!(!crate::background::background_stopped(id), "everyone it concerned has had it");
         crate::background::remove(id);
         for id in [id, me, later] {
+            forget(id);
+        }
+    }
+
+    /// Text for a Claude Code helper in a tool call waits for that call to
+    /// end: the result names the tool, since when it has run, and that an
+    /// interrupt asks to stop the turn instead. Not for a call of a
+    /// subagent's, nor once the call is answered, nor once the CLI has taken
+    /// the text in (here between its placing and the result), nor while the
+    /// turn's process is gone or being stopped.
+    #[test]
+    fn a_send_behind_a_running_tool_says_which_and_since_when() {
+        use crate::agents::test_support::stop_at;
+        use crate::background::claude_event_for_test as event;
+        use serde_json::json;
+        let (account, none) = ("C:\\acc\\anthropic\\one", json!({}));
+        let (me, id) = ("bt-me", "bt-kid");
+        register(me, Provider::Claude, "C:\\p", account, None, true, none);
+        register(id, Provider::Claude, "C:\\p", account, Some(me), false, json!({ "background": true }));
+        crate::background::test_helper(id, account, Some("sid"), true);
+        let lines = crate::background::feeding_for_test(id);
+        let sent = |text: &str| send(me, id, text, false, None, true).unwrap();
+        let calls = |parent: serde_json::Value, ids: &[(&str, &str)]| {
+            let content: Vec<_> = ids.iter().map(|(call, name)| json!({ "type": "tool_use", "id": call, "name": name })).collect();
+            json!({ "type": "assistant", "parent_tool_use_id": parent, "message": { "model": "claude-haiku", "content": content } })
+        };
+        let results = |ids: &[&str]| {
+            let content: Vec<_> = ids.iter().map(|call| json!({ "type": "tool_result", "tool_use_id": call, "content": "ok" })).collect();
+            json!({ "type": "user", "parent_tool_use_id": null, "message": { "role": "user", "content": content } })
+        };
+
+        // No tool under way: joined, and nothing to say of a wait.
+        let first = sent("first");
+        assert!(first.joined && first.behind_tool.is_none());
+        assert!(!serde_json::to_string(&first).unwrap().contains("behindTool"));
+
+        // A long Bash call and, later, a subagent beside it: the one running longest.
+        event(id, &calls(json!(null), &[("toolu_bash", "Bash")]));
+        crate::background::tools_older_for_test(id, 340_000);
+        event(id, &calls(json!(null), &[("toolu_agent", "Agent")]));
+        event(id, &calls(json!("toolu_agent"), &[("toolu_inner", "Read")]));
+        let behind = sent("second").behind_tool.expect("it waits behind the Bash call");
+        assert_eq!((behind.tool.as_str(), behind.since_sec), ("Bash", 340));
+        let shown = serde_json::to_value(sent("third")).unwrap();
+        assert_eq!((shown["behindTool"]["tool"].as_str(), shown["behindTool"]["sinceSec"].as_u64()), (Some("Bash"), Some(340)));
+        let hint = shown["behindTool"]["hint"].as_str().unwrap();
+        assert!(hint.contains("interrupt: true asks to stop") && !hint.contains("now"), "{hint}");
+
+        // Bash answered: the subagent is what it waits for now.
+        event(id, &results(&["toolu_bash"]));
+        assert_eq!(sent("fourth").behind_tool.map(|b| b.tool).as_deref(), Some("Agent"));
+        // A subagent's own result ends nothing of its parent's.
+        let inner = json!([{ "type": "tool_result", "tool_use_id": "toolu_agent" }]);
+        event(id, &json!({ "type": "user", "parent_tool_use_id": "toolu_agent", "message": { "content": inner } }));
+        assert!(sent("fifth").behind_tool.is_some());
+        event(id, &results(&["toolu_agent"]));
+        assert!(sent("sixth").behind_tool.is_none(), "between tool calls it takes text at once");
+
+        // Placed behind Bash; before the result is made, Bash ends, the CLI
+        // takes the text in and starts a Read: the Read is not its blocker.
+        event(id, &calls(json!(null), &[("toolu_bash2", "Bash")]));
+        let stop = stop_at("send placed", me);
+        let sending = std::thread::spawn(move || send(me, id, "seventh", false, None, true));
+        stop.wait();
+        let line: serde_json::Value = serde_json::from_str(&lines.try_iter().last().expect("its line, on stdin")).unwrap();
+        event(id, &results(&["toolu_bash2"]));
+        event(id, &json!({ "type": "user", "isReplay": true, "uuid": line["uuid"] }));
+        event(id, &calls(json!(null), &[("toolu_read", "Read")]));
+        stop.go();
+        let seventh = sending.join().unwrap().unwrap();
+        assert!(seventh.joined && seventh.behind_tool.is_none(), "taken in already");
+        assert_eq!(sent("eighth").behind_tool.map(|b| b.tool).as_deref(), Some("Read"), "text that came after it waits on it");
+
+        // Its process gone with the call open, its pipes still draining; then
+        // a turn Luna is stopping.
+        crate::background::run_exited_for_test(id);
+        assert!(sent("ninth").behind_tool.is_none(), "it runs nothing any more");
+        let _restarted = crate::background::feeding_for_test(id);
+        event(id, &calls(json!(null), &[("toolu_bash3", "Bash")]));
+        assert!(sent("tenth").behind_tool.is_some());
+        crate::background::luna_stopped_for_test(id);
+        assert!(sent("eleventh").behind_tool.is_none(), "it is being stopped");
+
+        // A turn's result leaves no call under way.
+        let _last = crate::background::feeding_for_test(id);
+        event(id, &calls(json!(null), &[("toolu_late", "Bash")]));
+        event(id, &json!({ "type": "result", "subtype": "success", "duration_ms": 10 }));
+        assert!(sent("twelfth").behind_tool.is_none());
+        crate::background::remove(id);
+        for id in [id, me] {
             forget(id);
         }
     }

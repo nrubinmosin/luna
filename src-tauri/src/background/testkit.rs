@@ -85,6 +85,15 @@ pub(crate) fn luna_stopped_for_test(id: &str) {
     }
 }
 
+/// Its turn's process has exited, as the thread that waits on it marks it
+/// before its pipes are drained and its turn is over (run.rs).
+#[cfg(test)]
+pub(crate) fn run_exited_for_test(id: &str) {
+    if let Some(run) = lock().entries.get_mut(id).and_then(|e| e.run.as_mut()) {
+        run.exited = true;
+    }
+}
+
 /// Its turn's process exited with `code` (None: killed), as its reader finds it.
 #[cfg(test)]
 pub(crate) fn exited_for_test(id: &str, code: Option<i32>) {
@@ -154,6 +163,14 @@ pub fn take_up_for_test(id: &str, folder: &str, turns_ended: u32, queue: &[&str]
         undelivered: Vec::new(),
         tied: true,
         left_seen_out: false,
+        #[cfg(windows)]
+        kept_job: None,
+        #[cfg(windows)]
+        prior_keepers: Vec::new(),
+        #[cfg(windows)]
+        job_session: Default::default(),
+        #[cfg(windows)]
+        outside: Vec::new(),
         unsure: false,
         cli: None,
         cli_gone: false,
@@ -259,12 +276,30 @@ pub(crate) fn listening_for_test(id: &str) -> std::sync::mpsc::Receiver<String> 
     lines
 }
 
+/// A test helper in a Claude Code turn whose stdin takes text: what is
+/// written to it is at the other end.
+#[cfg(test)]
+pub(crate) fn feeding_for_test(id: &str) -> std::sync::mpsc::Receiver<String> {
+    feeding(lock().entries.get_mut(id).expect("a test helper"))
+}
+
+/// Its turn's tool calls under way as seen `ms` earlier than they were.
+#[cfg(test)]
+pub(crate) fn tools_older_for_test(id: &str, ms: u64) {
+    for t in lock().entries.get_mut(id).and_then(|e| e.run.as_mut()).expect("a turn").open_tools.iter_mut() {
+        t.since_ms = t.since_ms.saturating_sub(ms);
+    }
+}
+
 /// An event of its Claude Code process, as the reader of its stdout takes it
 /// (run.rs `take_event`), its queue moved onto stdin told to the debts.
 #[cfg(test)]
 pub(crate) fn claude_event_for_test(id: &str, v: &Value) {
     let moved = {
         let mut r = lock();
+        if v["type"] == "result" {
+            refresh_queued(&mut r, id);
+        }
         let e = r.entries.get_mut(id).expect("a test helper");
         let drained = e.drained.len();
         on_claude_event(e, v);
@@ -337,6 +372,7 @@ pub fn test_helper(id: &str, account_path: &str, session: Option<&str>, busy: bo
             parent: None,
             connectors: false,
             constraints: Vec::new(),
+            project_hook_grants: None,
             token: None,
         },
         started_ms: 0,
@@ -363,6 +399,10 @@ pub fn test_helper(id: &str, account_path: &str, session: Option<&str>, busy: bo
         opening: None,
         opening_id: None,
         job: None,
+        #[cfg(windows)]
+        kept_job: None,
+        #[cfg(windows)]
+        prior_keepers: Vec::new(),
         left_running: false,
         left_unlisted: false,
         outside: Vec::new(),
@@ -409,6 +449,7 @@ pub(super) fn entry(provider: Provider) -> Entry {
             parent: None,
             connectors: false,
             constraints: Vec::new(),
+            project_hook_grants: None,
             token: None,
         },
         started_ms: 0,
@@ -435,6 +476,10 @@ pub(super) fn entry(provider: Provider) -> Entry {
         opening: None,
         opening_id: None,
         job: None,
+        #[cfg(windows)]
+        kept_job: None,
+        #[cfg(windows)]
+        prior_keepers: Vec::new(),
         left_running: false,
         left_unlisted: false,
         outside: Vec::new(),
@@ -591,4 +636,32 @@ pub(crate) fn codex_turn_for_test(id: &str) -> (bool, bool) {
     let rpc = r.entries.get(id).and_then(|e| e.run.as_ref()).and_then(|run| run.rpc.as_ref());
     let running = rpc.is_some_and(|rpc| rpc.open_items.iter().any(|(_, what)| what.starts_with("command")));
     (rpc.is_some_and(|rpc| rpc.steerable().is_some()), running)
+}
+
+/// What a helper's job is read as holding for a notice's footer (control.rs
+/// `job_footer`), set by a test: `Some(None)` a job that will not list, each
+/// process by name and pid; None to go back to its job.
+#[cfg(test)]
+pub(crate) fn job_for_test(id: &str, read: Option<Option<&[(&str, u32)]>>) {
+    let mut jobs = job_reads().lock().unwrap_or_else(|e| e.into_inner());
+    match read {
+        Some(read) => {
+            let left = read.map(|left| left.iter().map(|(exe, pid)| Leftover { pid: *pid, exe: exe.to_string(), started_ms: 1 }).collect());
+            jobs.insert(id.to_string(), left);
+        }
+        None => {
+            jobs.remove(id);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn job_read_for_test(id: &str) -> Option<Option<Vec<Leftover>>> {
+    job_reads().lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+}
+
+#[cfg(test)]
+fn job_reads() -> &'static Mutex<HashMap<String, Option<Vec<Leftover>>>> {
+    static READS: OnceLock<Mutex<HashMap<String, Option<Vec<Leftover>>>>> = OnceLock::new();
+    READS.get_or_init(Default::default)
 }

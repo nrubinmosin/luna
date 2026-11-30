@@ -192,12 +192,12 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   the job (`procs::adopt` or, on Windows, `join` refused: `Entry::outside`),
   from its end until a walk below its CLI by parent links, of processes born
   since the turn began, finds nothing left (`procs::left_below`; off Windows
-  there is no such walk, and it stays not known). Taken up after a core
-  restart, what its turns left under the last core is in no job this core
-  has: seen out with that core's tie, or by `stop_all` as it left (saved as
-  `left_seen_out`), it is known gone, and stays so through every core after
-  until its next turn (`seen_when_taken_up`, `left_seen_out`); else it is not
-  known, and active, until its next turn's job says what it holds.
+  there is no such walk, and it stays not known). On Windows the next core
+  reopens a job kept by the one that left, and reads what it holds right away.
+  Work seen out with the previous core's tie, by `stop_all`, or by the job
+  keeper is known gone. It stays so through later cores until the next turn.
+  Older records for untied jobs had no way to recover the handle. Work those
+  records could not account for still reads as unknown and active.
 
 ### Views
 
@@ -220,10 +220,56 @@ Only a helper's job is tied to the core (`procs::tie`,
 a core dies, a helper's has none and would run on unowned. Every orderly exit
 lets go first (`let_go`, `Drop for Job`); only a core's death kills windows a
 helper's turn opened. When a session goes (delete, kill, Quit, a respawn),
-`procs::end_leftovers` ends what is still in its job, sparing windowed programs
-(`listed_to_end`: the one place a window is looked for, since a program with one
-is the user's to keep; liveness counts it, so what is spared still holds the
-session active until it is closed).
+the cleanup ends what is still in its job, sparing visible Windows programs
+and their descendants. Liveness still counts a spared program for as long as
+the session tracks it.
+
+Each chat launch has one reaper shared by the process watch, PTY reader,
+and explicit stop. The first to confirm exit sweeps the job and caches the
+CLI's status. The process watch can do this while a leftover holds the PTY
+open. Login skips the exit sweep so its browser can remain open.
+
+Windows spares visible windows and their descendants and rechecks job
+membership on the handle it terminates. A failed job, window, or parent
+listing skips the pass. Unix sweeps before reaping, while the CLI's PID
+still identifies its group and session. It also looks for each launch's
+distinct environment mark on detached processes and follows descendants
+through fresh parent, group, and session links. A detached process with
+a display address (`DISPLAY` or `WAYLAND_DISPLAY`) is treated as a GUI
+program, even if it is headless. Membership and start time are checked
+again before stopping or killing a candidate. Unix freezes parents
+before their descendants, looks again for new children, and signals
+descendants before ending their parents.
+
+The 500 ms budget limits repeated scans and admission of new stop or
+kill signals. An in-flight system query or termination attempt, a final
+diagnostic scan, or restoring a stopped process can finish after the
+deadline.
+This work holds only that launch's wait lock and can delay its exit
+notice, without blocking the session map or other chats. Luna logs
+remaining candidates or a failed listing. A helper keeps its job and
+any leftovers between turns.
+
+An orderly Windows core exit blocks new turns and saves the jobs as untied
+before clearing their kernel ties. It hands jobs with surviving members to
+detached copies of the core executable (`procs/win/keep.rs`), even while a
+turn reader is finishing. Each private receipt in `kept-jobs/` records the
+keeper's pid, exact creation time, handle values, Windows boot identifier,
+and the user's logon-session LUID. The next core verifies the process,
+duplicates the job handle, and asks the keeper to release it. It lists the
+job immediately. It retains earlier keeper identities across another
+handoff and waits until every tracked keeper has exited before it records
+the tie. A failed attempt can be retried while the keeper's identity
+still matches. A turn that starts while Luna is still trying to reopen its
+job is tracked by a parent walk until that turn's processes are gone.
+
+When the job empties before a handoff, the keeper writes an empty receipt
+and exits. A different Windows boot or logon-session LUID in the receipt
+or helper snapshot confirms the old session's job ended. Signing out
+changes the LUID, including when Fast Startup logs the user off and
+preserves the kernel boot. A failed handoff without one of these proofs
+leaves activity unknown. An empty or absent job and pending walks for
+turns outside the job are tracked independently.
 
 Off Windows the tie is the **keeper** (`keeper/`): this exe with `--keep-ties`,
 one per core once a helper has a turn, reading a pipe only the core writes; EOF

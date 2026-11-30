@@ -682,7 +682,18 @@ struct Asked {
 /// confirmed.
 pub(super) fn update_download(args: Value) -> Result<Value, String> {
     let Asked { generation } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
+    check_update_elevation()?;
     download_with(&UPDATES, &updater::Config::luna(), &crate::paths::data_dir(), Some(generation))
+}
+
+/// Setup refuses elevation. Check before staging too, because the window can
+/// stop sessions and save its state after download, before `update_install`.
+fn check_update_elevation() -> Result<(), String> {
+    #[cfg(windows)]
+    if crate::elevation::refusal().is_some() {
+        return Err("Restart Luna normally to update.".into());
+    }
+    Ok(())
 }
 
 /// What an install's refusal begins with when what Luna holds (the chat
@@ -725,6 +736,7 @@ pub(super) fn update_install(args: Value) -> Result<Value, String> {
         keep: bool,
     }
     let Args { generation, reason, anyway, core, keep } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
+    check_update_elevation()?;
     let install = Install { generation: Some(generation), reason, anyway, core, keep };
     install_with(&UPDATES, install, super::flush_for_install, start_setup, quit_app)
 }
@@ -1085,6 +1097,20 @@ mod tests {
         assert!(update_install(json!({ "reason": "x" })).unwrap_err().starts_with("bad arguments"));
         let unnamed = update_install(json!({ "generation": confirmed, "reason": "x", "anyway": false })).unwrap_err();
         assert!(unnamed.starts_with("bad arguments"), "an install names its core: {unnamed}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn elevated_updates_are_refused_before_download_or_install() {
+        crate::elevation::refuse_here(Some("test elevation"));
+        let download = update_download(json!({ "generation": 1 }));
+        let install = update_install(json!({
+            "generation": 1, "reason": "test", "anyway": true, "core": core_id(1), "keep": false,
+        }));
+        crate::elevation::refuse_here(None);
+        for result in [download, install] {
+            assert_eq!(result, Err("Restart Luna normally to update.".into()));
+        }
     }
 
     /// An install of the core `pid`, of the offer on offer.

@@ -104,6 +104,8 @@ const OWN_NAMES: &[&str] = &[
     "handoffs",
     "helpers.json",
     "hooks",
+    #[cfg(windows)]
+    crate::procs::KEPT_JOBS_DIR,
     "library",
     "library-backups",
     // 0.19's, taken out at the library's first pass (library/files.rs).
@@ -155,6 +157,10 @@ const OWN_NAMES: &[&str] = &[
 #[cfg_attr(not(windows), allow(dead_code))]
 fn lunas_own(name: &str, exe: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    #[cfg(windows)]
+    if lower.strip_prefix("kept-job-").is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return true;
+    }
     lower == exe.to_ascii_lowercase()
         || lower == "uninstall.exe"
         || lower.starts_with(".luna-write-probe-")
@@ -188,6 +194,12 @@ fn scope(dir: &Path) -> Scope {
         Scope::Own(items, why)
     };
     if local_dir().is_some_and(|l| same_dir(&l, dir)) {
+        #[cfg(windows)]
+        if crate::secret::acl::private_directory(dir, true).unwrap_or(false)
+            && std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|e| is_repair_backup(&e.file_name().to_string_lossy())))
+        {
+            return own("Windows permission repair backups are present".into());
+        }
         return Scope::Whole;
     }
     if dir.parent().is_none() {
@@ -211,6 +223,31 @@ fn scope(dir: &Path) -> Scope {
     } else {
         own(format!("{} also holds what is not Luna's: {}", dir.display(), foreign.join(", ")))
     }
+}
+
+/// The archived log and dated names made by repair-windows-data.ps1. Where
+/// the data root is already protected, leave those objects alone.
+#[cfg(windows)]
+fn is_repair_backup(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name == "luna.log.old" {
+        return true;
+    }
+    let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let (base, suffix) = match name.strip_prefix(".agents-repair-") {
+        Some(stage) => ("agents", stage),
+        None => match name.split_once(".old-") {
+            Some(parts) => parts,
+            None => return false,
+        },
+    };
+    let Some((date, id)) = suffix.split_once('-') else { return false };
+    matches!(base, "agents" | "claude-cli" | "codex-cli")
+        && hex(id, 8)
+        && date
+            .strip_suffix('z')
+            .and_then(|s| s.split_once('t'))
+            .is_some_and(|(day, time)| day.len() == 8 && time.len() == 6 && day.bytes().chain(time.bytes()).all(|b| b.is_ascii_digit()))
 }
 
 /// Written in the data dir's `core/` once a full pass has verified every
@@ -247,6 +284,16 @@ pub fn protect_data_dir() -> Result<(), String> {
         };
         remove_handoff_drafts(&dir);
         let done = make_private(&targets, &label, &verified_marker());
+        let exposed = provider_storage_problems(&dir);
+        let done = if exposed.is_empty() {
+            done
+        } else {
+            let exposed = format!("managed CLI storage still exposed: {}", exposed.join("; "));
+            Err(match done {
+                Ok(_) => exposed,
+                Err(e) => format!("{e}. {exposed}"),
+            })
+        };
         match &done {
             Ok(Pass::Held) => {}
             Ok(Pass::Done(odd)) => {
@@ -255,7 +302,14 @@ pub fn protect_data_dir() -> Result<(), String> {
                     crate::log::warn("app", &format!("data folder: {what}"));
                 }
             }
-            Err(e) => crate::log::warn("app", e),
+            Err(e) => crate::log::warn(
+                "app",
+                &format!(
+                    "{e}. For the one-time Windows permission repair for {}, see {}/blob/master/docs/user-guide/settings.md#repairing-windows-data-folder-permissions",
+                    dir.display(),
+                    env!("CARGO_PKG_REPOSITORY")
+                ),
+            ),
         }
         let result = done.as_ref().map(|_| ()).map_err(String::clone);
         let kept = done.map(|pass| match pass {
@@ -267,6 +321,45 @@ pub fn protect_data_dir() -> Result<(), String> {
     }
     #[cfg(not(windows))]
     Ok(())
+}
+
+/// The provider's storage may still hold an old, open inherited DACL even
+/// when the rest of the privacy pass failed first or accepted inheritance.
+#[cfg(windows)]
+fn provider_storage_problems(dir: &Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    if dir.ancestors().any(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| crate::boundary::is_link(&meta))) {
+        return problems;
+    }
+    let mut check = |path: &Path| match crate::secret::acl::private_directory(path, false) {
+        Ok(true) => true,
+        Ok(false) => {
+            problems.push(path.display().to_string());
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            problems.push(format!("{} ({e})", path.display()));
+            false
+        }
+    };
+    for name in ["claude-cli", "codex-cli"] {
+        let provider = dir.join(name);
+        if !check(&provider) {
+            continue;
+        }
+        check(&provider.join("in-use"));
+        check(&provider.join("staging"));
+        let versions = provider.join("versions");
+        if check(&versions) {
+            for entry in std::fs::read_dir(versions).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir() || kind.is_symlink()) {
+                    check(&entry.path());
+                }
+            }
+        }
+    }
+    problems
 }
 
 /// What `make_private` came to: it held as the last pass left it, or a pass
@@ -554,6 +647,36 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn repair_backups_stay_out_of_lunas_own_entries() {
+        for name in [
+            "claude-cli.old-20261130T112233Z-01234567",
+            "agents.old-20261130T112233Z-abcde012",
+            ".agents-repair-20261130T112233Z-01234567",
+            "luna.log.old",
+        ] {
+            assert!(is_repair_backup(name), "{name}");
+            assert!(!lunas_own(name, "luna.exe"), "{name}");
+        }
+        assert!(!is_repair_backup("codex-cli.old-backup"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_storage_check_finds_exposure_under_an_otherwise_private_provider() {
+        let root = data_dir().join(format!("storage-privacy-{}", std::process::id()));
+        crate::secret::private_dir(&root).unwrap();
+        let versions = root.join("codex-cli").join("versions");
+        let version = versions.join("1.0.0");
+        std::fs::create_dir_all(&version).unwrap();
+        assert!(provider_storage_problems(&root).is_empty());
+        let grant = std::process::Command::new("icacls").arg(&version).args(["/grant", "*S-1-5-11:(OI)(CI)M"]).output().unwrap();
+        assert!(grant.status.success(), "{}", String::from_utf8_lossy(&grant.stderr));
+        assert_eq!(provider_storage_problems(&root), [version.display().to_string()]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Every file the installer puts in its folder is Luna's, so that an
     /// install outside `local_dir` is made private whole.
     #[test]
@@ -585,6 +708,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let install = base.join("Luna");
         std::fs::create_dir_all(install.join("webview")).unwrap();
+        let receipts = install.join(crate::procs::KEPT_JOBS_DIR);
+        std::fs::create_dir_all(&receipts).unwrap();
+        std::fs::write(receipts.join("0123456789abcdef0123456789abcdef"), "").unwrap();
         for f in [exe.as_str(), "uninstall.exe", "settings.json"] {
             std::fs::write(install.join(f), "").unwrap();
         }

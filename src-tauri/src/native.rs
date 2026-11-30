@@ -54,7 +54,16 @@ const OWN: &[(&str, Command)] = &[
     ("core_restart", core_restart),
     ("window_state", window_state),
     ("flush_window_state", flush_window_state),
-    ("list_accounts", |_| serde_json::to_value(crate::accounts::list_accounts()?).map_err(|e| e.to_string())),
+    ("list_accounts", |_| {
+        let listed: Vec<_> = crate::accounts::list_accounts()?
+            .into_iter()
+            .map(|a| {
+                let blocked = crate::account_blocks::for_account(a.provider, &a.path);
+                json!({ "provider": a.provider, "name": a.name, "path": a.path, "blocked": blocked })
+            })
+            .collect();
+        Ok(Value::Array(listed))
+    }),
     ("saved_title", saved_title),
     ("update_check", desktop::update_check),
     ("update_download", desktop::update_download),
@@ -892,7 +901,10 @@ mod tests {
         assert!(include_str!("cli.rs").contains(&format!("\"{}\"", luna_window::status::event::CLI_STATUS)));
         // The panels', where they are sent.
         for event in luna_window::panels::event::ALL {
-            assert!(include_str!("cli.rs").contains(&format!("\"{event}\"")), "{event} is sent nowhere");
+            assert!(
+                [include_str!("cli.rs"), include_str!("account_blocks.rs")].iter().any(|s| s.contains(&format!("\"{event}\""))),
+                "{event} is sent nowhere"
+            );
         }
         let output = luna_window::event::PTY_OUTPUT;
         assert!(include_str!("pty/spawn.rs").contains(&format!("\"{output}\"")), "{output} is sent nowhere");

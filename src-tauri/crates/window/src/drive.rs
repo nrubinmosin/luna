@@ -19,6 +19,8 @@
 //! - `close`: the window closes, as its close button would.
 //! - `quit`: the app is asked to quit, as the host's `Request::Quit` asks
 //!   (workspace.rs `quit`), without the tray's stop of the core.
+//! - `notices`: the notices above the board, each key with its text, into
+//!   Luna's log.
 //! - `notice save retry`: a notice's button pressed (`retry`, `ok`, or
 //!   `quit` for Quit anyway, or a choice of its own: `notice gsync
 //!   turn-off`).
@@ -215,6 +217,11 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
             "close" => window.remove_window(),
             "panels" => log::warn!("drive: {}", crate::panels::describe(cx)),
             "dialogs" => log::warn!("drive: {}", crate::dialogs::describe(cx)),
+            "notices" => {
+                let ws = view.read(cx).models().workspace.clone();
+                let notices: Vec<(&str, String)> = ws.read(cx).notices().into_iter().map(|n| (n.key, n.text)).collect();
+                log::warn!("drive: notices {notices:?}");
+            }
             "quit" => crate::workspace::quit(cx),
             "notice" => {
                 let ws = view.read(cx).models().workspace.clone();

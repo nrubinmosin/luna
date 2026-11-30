@@ -1,0 +1,732 @@
+//! Per-process trust for project hook declarations. Codex still discovers and
+//! runs the hooks. Luna contributes only the keys and hashes it observed.
+
+use super::{config, hooks, trust};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use toml_edit::{InlineTable, Item};
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum SkippedHook {
+    Hook {
+        event: &'static str,
+        command: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'static str>,
+    },
+    Diagnostic {
+        reason: String,
+    },
+}
+
+/// The approval can be kept independently of the launch arguments. The
+/// directory must still be eligible each time a process uses the snapshot.
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(crate) struct GrantSet {
+    /// Effective directory for the current launch only.
+    #[serde(skip)]
+    cwd: Option<PathBuf>,
+    entries: BTreeMap<String, String>,
+}
+
+impl GrantSet {
+    pub(crate) fn launch_state(&self) -> InlineTable {
+        let mut state = InlineTable::new();
+        for (key, hash) in &self.entries {
+            hooks::trust(&mut state, key, hash.clone());
+        }
+        state
+    }
+
+    pub(crate) fn launch_cwd(&self) -> Option<&str> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        self.cwd.as_deref()?.to_str()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProjectHooks {
+    pub(crate) grants: GrantSet,
+    pub(crate) skipped: Vec<SkippedHook>,
+}
+
+impl ProjectHooks {
+    fn diagnostic(&mut self, reason: impl std::fmt::Display) {
+        if self.skipped.len() < 64 {
+            self.skipped.push(SkippedHook::Diagnostic { reason: format!("hooks not inspected: {reason}") });
+        }
+    }
+}
+
+pub(crate) fn for_run(account: &str, cwd: &str, trust_key: Option<&str>, report_skipped: bool) -> ProjectHooks {
+    plan(account, cwd, trust_key, report_skipped, None)
+}
+
+pub(crate) fn for_pinned_run(account: &str, cwd: &str, trust_key: Option<&str>, pinned: &GrantSet) -> ProjectHooks {
+    plan(account, cwd, trust_key, true, Some(pinned))
+}
+
+fn plan(account: &str, cwd: &str, trust_key: Option<&str>, report_skipped: bool, pinned: Option<&GrantSet>) -> ProjectHooks {
+    for_roots(account, cwd, trust_key, &crate::settings::get().codex_trusted_roots, report_skipped, pinned)
+}
+
+/// Codex can choose a different worktree after Luna has supplied argv.
+/// A resumed chat can also choose its remembered folder. Only consider a
+/// resume when the requested folder matches the known rollout folder.
+pub(crate) fn for_chat(
+    account: &str,
+    cwd: &str,
+    trust_key: Option<&str>,
+    new_worktree: bool,
+    resume_cwd: Option<Option<&str>>,
+    pinned: Option<&GrantSet>,
+) -> ProjectHooks {
+    if !chat_stays_in(cwd, new_worktree, resume_cwd) {
+        return ProjectHooks::default();
+    }
+    match pinned {
+        Some(pinned) => for_pinned_run(account, cwd, trust_key, pinned),
+        None => for_run(account, cwd, trust_key, false),
+    }
+}
+
+fn chat_stays_in(cwd: &str, new_worktree: bool, resume_cwd: Option<Option<&str>>) -> bool {
+    !new_worktree
+        && resume_cwd.is_none_or(|saved| saved.is_some_and(|saved| crate::checkout::same_plain_place(Path::new(saved), Path::new(cwd))))
+}
+
+fn within(dirs: &[crate::held::Dir], roots: &[crate::held::Dir]) -> bool {
+    roots.iter().any(|root| dirs.iter().any(|dir| dir.same_directory(root)))
+}
+
+fn for_roots(
+    account: &str,
+    cwd: &str,
+    trust_key: Option<&str>,
+    roots: &[String],
+    report_skipped: bool,
+    pinned: Option<&GrantSet>,
+) -> ProjectHooks {
+    let mut result = ProjectHooks::default();
+    if !report_skipped && roots.is_empty() {
+        return result;
+    }
+    let mut checked_roots = Vec::new();
+    for root in roots {
+        match crate::checkout::hook_dirs(Path::new(root)) {
+            Ok(mut dirs) => checked_roots.extend(dirs.pop()),
+            Err(reason) if report_skipped => result.diagnostic(format_args!("a configured trusted root was refused ({reason})")),
+            Err(_) => {}
+        }
+    }
+    let asked = Path::new(cwd);
+    let dirs = match crate::checkout::hook_dirs(asked) {
+        Ok(dirs) => dirs,
+        Err(reason) => {
+            if report_skipped {
+                result.diagnostic(format_args!("working directory: {reason}"));
+            }
+            return result;
+        }
+    };
+    let cwd_inside = within(&dirs, &checked_roots);
+    if !report_skipped && !cwd_inside {
+        return result;
+    }
+    let Some(effective) = crate::checkout::hook_path(asked, dirs.last().unwrap()) else {
+        if report_skipped {
+            result.diagnostic("the working directory could not be resolved to its effective path");
+        }
+        return result;
+    };
+    result.grants.cwd = Some(effective.clone());
+    let cwd = effective.to_str().expect("checked Unicode path");
+    let Ok((root, layers)) = config::project_root_and_dirs(account, cwd) else {
+        if report_skipped {
+            result.diagnostic("Codex project layer settings could not be read");
+        }
+        return result;
+    };
+    let decisions = trust::Decisions::of(account, cwd, trust_key);
+    let saved = match config::read(&Path::new(account).join("config.toml")) {
+        Ok(saved) => saved,
+        Err(_) => {
+            if report_skipped {
+                result.diagnostic("the account's hook state could not be read");
+            }
+            return result;
+        }
+    };
+    let saved_state = saved.get("hooks").and_then(|h| h.get("state")).and_then(Item::as_table_like);
+    let linked =
+        trust::checkout_of(cwd).and_then(|checkout| crate::checkout::registered_repo_of_linked(&checkout).map(|repo| (checkout, repo)));
+    let account_dir = crate::held::Dir::open_followed(Path::new(account)).ok();
+    for dir in layers {
+        let dir_text = dir.to_str().expect("checked Unicode path");
+        let local = match hook_directory(dir, &checked_roots) {
+            Ok(Some(local)) => local,
+            Ok(None) => continue,
+            Err(reason) => {
+                if report_skipped {
+                    result.diagnostic(reason);
+                }
+                continue;
+            }
+        };
+        if account_dir.as_ref().is_some_and(|account| account.same_directory(&local.dir)) {
+            continue;
+        }
+        // 0.172.0 redirects a registered linked worktree's layer to the
+        // corresponding hook source in the main checkout.
+        let redirected = linked.as_ref().and_then(|(checkout, repo)| Some(Path::new(repo).join(dir.strip_prefix(checkout).ok()?)));
+        let HookDirectory { dir: dot_codex, source, inside } = match redirected {
+            None => local,
+            Some(dir) => match hook_directory(&dir, &checked_roots) {
+                Ok(Some(main)) => main,
+                Ok(None) => continue,
+                Err(reason) => {
+                    if report_skipped {
+                        result.diagnostic(reason);
+                    }
+                    continue;
+                }
+            },
+        };
+        let loaded = decisions.layer_trusted(dir_text, &root.to_string_lossy(), cwd);
+        if !report_skipped && (!inside || !loaded) {
+            continue;
+        }
+        for name in ["hooks.json", "config.toml"] {
+            let events = match read_events(&dot_codex, name) {
+                Ok(events) => events,
+                Err(reason) => {
+                    if report_skipped {
+                        result.diagnostic(format_args!("{name}: {reason}"));
+                    }
+                    continue;
+                }
+            };
+            let path = source.join(name);
+            let Some(path) = path.to_str() else { continue };
+            for ((event, label, matcher_applies, context_applies), groups) in events {
+                for (g, group) in groups.into_iter().enumerate() {
+                    let matcher = group.matcher.filter(|_| matcher_applies);
+                    for (h, handler) in group.hooks.into_iter().enumerate() {
+                        let (command, normalized) = match handler.normalize(event, context_applies) {
+                            Ok(hook) => hook,
+                            Err(reason) => {
+                                if report_skipped {
+                                    result.diagnostic(format_args!("{name} {event} handler {}.{}: {reason}", g + 1, h + 1));
+                                }
+                                continue;
+                            }
+                        };
+                        let key = format!("{path}:{label}:{g}:{h}");
+                        let mut identity = json!({"event_name": label, "hooks": [normalized]});
+                        if let Some(matcher) = &matcher {
+                            identity["matcher"] = json!(matcher);
+                        }
+                        let hash = hooks::identity_hash(identity);
+                        let saved = saved_state.and_then(|state| state.get(&key));
+                        if saved.and_then(|s| s.get("enabled")).and_then(Item::as_bool) == Some(false) {
+                            continue;
+                        }
+                        if loaded && saved.and_then(|s| s.get("trusted_hash")).and_then(Item::as_str) == Some(hash.as_str()) {
+                            continue;
+                        }
+                        let eligible = loaded && cwd_inside && inside;
+                        let reason = pinned.filter(|_| eligible).and_then(|pin| match pin.entries.get(&key) {
+                            None => Some("added after the session started"),
+                            Some(saved) if saved != &hash => Some("changed since the session started"),
+                            _ => None,
+                        });
+                        if eligible && reason.is_none() && add_entry(&mut result.grants, key, hash) {
+                            continue;
+                        }
+                        if report_skipped && result.skipped.len() < 64 {
+                            let command = match command.char_indices().nth(512) {
+                                Some((end, _)) => format!("{}…", &command[..end]),
+                                None => command,
+                            };
+                            result.skipped.push(SkippedHook::Hook { event, command, reason });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+struct HookDirectory {
+    dir: crate::held::Dir,
+    source: PathBuf,
+    inside: bool,
+}
+
+fn hook_directory(dir: &Path, roots: &[crate::held::Dir]) -> Result<Option<HookDirectory>, &'static str> {
+    let dirs = crate::checkout::hook_dirs(dir)?;
+    let parent = dirs.last().unwrap();
+    let hooks = match parent.comparison_child(".codex") {
+        Ok(hooks) => hooks,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("the .codex directory is linked, inaccessible or not a directory"),
+    };
+    let source = crate::checkout::hook_path(dir, parent).ok_or("the .codex source path could not be resolved")?.join(".codex");
+    Ok(Some(HookDirectory { dir: hooks, source, inside: within(&dirs, roots) }))
+}
+
+fn add_entry(grants: &mut GrantSet, key: String, hash: String) -> bool {
+    grants.entries.insert(key.clone(), hash);
+    // Leave room for the other Windows arguments, including status hooks.
+    if grants.launch_state().to_string().len() <= 8192 {
+        return true;
+    }
+    grants.entries.remove(&key);
+    false
+}
+
+type Event = (&'static str, &'static str, bool, bool);
+type Events = Vec<(Event, Vec<Group>)>;
+
+#[derive(Default)]
+struct HookEvents(Events);
+
+impl<'de> Deserialize<'de> for HookEvents {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EventsVisitor;
+        impl<'de> serde::de::Visitor<'de> for EventsVisitor {
+            type Value = HookEvents;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a table of hook events")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut groups = BTreeMap::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    if let Some(index) = EVENTS.iter().position(|event| event.0 == name) {
+                        if groups.insert(index, map.next_value::<Vec<Group>>()?).is_some() {
+                            return Err(serde::de::Error::custom("duplicate hook event"));
+                        }
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(HookEvents(groups.into_iter().map(|(index, groups)| (EVENTS[index], groups)).collect()))
+            }
+        }
+        deserializer.deserialize_map(EventsVisitor)
+    }
+}
+
+fn read_events(dir: &crate::held::Dir, name: &str) -> Result<Events, &'static str> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        #[serde(rename = "description")]
+        _description: Option<String>,
+        #[serde(default)]
+        hooks: HookEvents,
+    }
+    let mut text = String::new();
+    let cap = crate::boundary::SETTINGS_MAX;
+    let Some(file) = dir.open_file(name).map_err(|_| "the file is linked, inaccessible or not a plain file")? else { return Ok(vec![]) };
+    if file.take(cap + 1).read_to_string(&mut text).map_err(|_| "the file could not be read as UTF-8")? as u64 > cap {
+        return Err("the file is over the inspection size limit");
+    }
+    // Codex deserializes all known events as one object before discovering any handler.
+    if name == "hooks.json" {
+        return serde_json::from_str::<File>(&text)
+            .map(|file| file.hooks.0)
+            .map_err(|_| "invalid hooks JSON, an unknown top-level field or a malformed event");
+    }
+    let doc = text.parse::<toml_edit::DocumentMut>().map_err(|_| "invalid project TOML")?;
+    let Some(hooks) = doc.get("hooks") else { return Ok(vec![]) };
+    let table = hooks.as_table_like().ok_or("the hooks value is not a table")?;
+    let events: serde_json::Map<String, Value> =
+        EVENTS.into_iter().filter_map(|(event, ..)| Some((event.to_owned(), toml_json(table.get(event)?)))).collect();
+    HookEvents::deserialize(Value::Object(events)).map(|events| events.0).map_err(|_| "a malformed event invalidates the whole hook file")
+}
+
+fn toml_json(item: &Item) -> Value {
+    if let Some(table) = item.as_table_like() {
+        return toml_json_table(table);
+    }
+    if let Some(array) = item.as_array_of_tables() {
+        return Value::Array(array.iter().map(|table| toml_json_table(table)).collect());
+    }
+    item.as_value().map_or(Value::Null, toml_json_value)
+}
+
+fn toml_json_table(table: &dyn toml_edit::TableLike) -> Value {
+    Value::Object(table.iter().map(|(key, item)| (key.to_owned(), toml_json(item))).collect())
+}
+
+fn toml_json_value(value: &toml_edit::Value) -> Value {
+    match value {
+        toml_edit::Value::InlineTable(table) => toml_json_table(table),
+        toml_edit::Value::Array(array) => Value::Array(array.iter().map(toml_json_value).collect()),
+        toml_edit::Value::String(value) => json!(value.value()),
+        toml_edit::Value::Integer(value) => json!(value.value()),
+        toml_edit::Value::Float(value) => json!(value.value()),
+        toml_edit::Value::Boolean(value) => json!(value.value()),
+        _ => Value::Null,
+    }
+}
+
+// Event name, Codex's trust label, and whether the runtime uses the
+// declaration's matcher and additional-context limit.
+const EVENTS: [Event; 14] = [
+    ("PreModelRequest", "pre_model_request", false, false),
+    ("PostModelRequest", "post_model_request", false, false),
+    ("PreToolUse", "pre_tool_use", true, true),
+    ("PermissionRequest", "permission_request", true, false),
+    ("PostToolUse", "post_tool_use", true, true),
+    ("PreCompact", "pre_compact", true, false),
+    ("PostCompact", "post_compact", true, false),
+    ("SessionStart", "session_start", true, true),
+    ("SessionEnd", "session_end", true, false),
+    ("UserPromptSubmit", "user_prompt_submit", false, true),
+    ("SubagentStart", "subagent_start", true, true),
+    ("SubagentStop", "subagent_stop", true, false),
+    ("Stop", "stop", false, false),
+    ("Interrupt", "interrupt", false, false),
+];
+
+#[derive(Deserialize)]
+struct Group {
+    matcher: Option<String>,
+    #[serde(default)]
+    hooks: Vec<Handler>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+enum Handler {
+    Command {
+        command: String,
+        #[serde(alias = "command_windows")]
+        command_windows: Option<String>,
+        timeout: Option<u64>,
+        #[serde(default)]
+        r#async: bool,
+        status_message: Option<String>,
+        additional_context_limit: Option<usize>,
+    },
+    McpTool {
+        server: String,
+        tool: String,
+        #[serde(default, deserialize_with = "mcp_input")]
+        input: BTreeMap<String, Value>,
+        timeout: Option<u64>,
+        status_message: Option<String>,
+    },
+    Prompt {},
+    Agent {},
+}
+
+fn mcp_input<'de, D: serde::Deserializer<'de>>(input: D) -> Result<BTreeMap<String, Value>, D::Error> {
+    fn representable(value: &Value) -> bool {
+        match value {
+            Value::Null => false,
+            Value::Number(number) => !number.is_u64() || number.as_i64().is_some(),
+            Value::Array(values) => values.iter().all(representable),
+            Value::Object(values) => values.values().all(representable),
+            _ => true,
+        }
+    }
+    let input = BTreeMap::<String, Value>::deserialize(input)?;
+    if !input.values().all(representable) {
+        return Err(serde::de::Error::custom("MCP hook input is not representable as TOML"));
+    }
+    Ok(input)
+}
+
+impl Handler {
+    fn normalize(self, event: &str, context_applies: bool) -> Result<(String, Value), &'static str> {
+        let timeout_sec = |timeout: Option<u64>| match event {
+            "SessionEnd" | "Interrupt" => timeout.unwrap_or(1).clamp(1, 3),
+            _ => timeout.unwrap_or(600).max(1),
+        };
+        let (command, mut normalized, status) = match self {
+            Self::Command { command, command_windows, timeout, r#async, status_message, additional_context_limit } => {
+                let command = if cfg!(windows) { command_windows.unwrap_or(command) } else { command };
+                if command.trim().is_empty() {
+                    return Err("empty command");
+                }
+                let mut value = json!({"type": "command", "command": &command, "timeout": timeout_sec(timeout), "async": r#async});
+                if let Some(limit) = additional_context_limit.filter(|limit| context_applies && *limit != 2500) {
+                    value["additionalContextLimit"] = json!(limit);
+                }
+                (command, value, status_message)
+            }
+            Self::McpTool { server, tool, input, timeout, status_message }
+                if event != "SessionEnd" && !server.trim().is_empty() && !tool.trim().is_empty() =>
+            {
+                let value = json!({"type": "mcp_tool", "server": &server, "tool": &tool, "input": input, "timeout": timeout_sec(timeout)});
+                (format!("{server}/{tool}"), value, status_message)
+            }
+            Self::McpTool { .. } if event == "SessionEnd" => return Err("Codex does not support an MCP tool hook on SessionEnd"),
+            Self::McpTool { .. } => return Err("empty MCP server or tool name"),
+            Self::Prompt {} => return Err("Codex does not support prompt hooks"),
+            Self::Agent {} => return Err("Codex does not support agent hooks"),
+        };
+        if let Some(status) = status {
+            normalized["statusMessage"] = json!(status);
+        }
+        Ok((command, normalized))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            config::use_empty_machine_layers_for_test();
+            let base = std::env::temp_dir().canonicalize().unwrap();
+            // The test config takes the ordinary absolute path syntax.
+            let base = base.to_str().unwrap().trim_start_matches(r"\\?\");
+            let base = Path::new(base).join(format!("luna-project-hooks-{}", crate::secret::random_hex(8)));
+            fs::create_dir_all(base.join("account")).unwrap();
+            Self(base)
+        }
+
+        fn plan(&self, path: &Path, roots: &[String]) -> ProjectHooks {
+            self.with_pin(path, roots, None)
+        }
+
+        fn with_pin(&self, path: &Path, roots: &[String], pinned: Option<&GrantSet>) -> ProjectHooks {
+            let cwd = path.to_str().unwrap();
+            for_roots(self.0.join("account").to_str().unwrap(), cwd, Some(&trust::override_key(cwd)), roots, true, pinned)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_hook_edit_needs_a_new_hash_and_keeps_the_account_file_untouched() {
+        let fixture = Fixture::new();
+        let project = fixture.0.join("project");
+        let dot = project.join(".codex");
+        fs::create_dir_all(&dot).unwrap();
+        let account_config = fixture.0.join("account/config.toml");
+        fs::write(&account_config, "# kept byte for byte\n").unwrap();
+        let root = vec![fixture.0.to_str().unwrap().to_owned()];
+        let json = dot.join("hooks.json");
+        let write = |cmd| {
+            fs::write(
+                &json,
+                serde_json::to_vec(&json!({"hooks":{"UserPromptSubmit":[{
+                    "matcher": "*", "hooks":[{"type":"command","command":cmd}]
+                }]}}))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        let config = dot.join("config.toml");
+        fs::write(&config, "[[hooks.SessionEnd]]\n[[hooks.SessionEnd.hooks]]\ntype = 'command'\ncommand = 'end'\n").unwrap();
+        let command = r#"cmd.exe /d /c "echo prompt>codex-prompt-marker""#;
+        write(command);
+        let before = fixture.plan(&project, &root).grants.launch_state();
+        let key = format!("{}:user_prompt_submit:0:0", json.display());
+        let end = format!("{}:session_end:0:0", config.display());
+        let hash = |state: &InlineTable, key| {
+            state.get(key).unwrap().as_inline_table().unwrap().get("trusted_hash").unwrap().as_str().unwrap().to_owned()
+        };
+        assert_eq!(before.len(), 2);
+        // Codex 0.172.0 hooks/list hashes the command with the default
+        // timeout and leaves the UserPromptSubmit matcher out.
+        assert_eq!(hash(&before, &key), "sha256:44405804d849555aa8a6ac2b735317a37474038fbe50351321ba1627aef3ee52");
+        assert_eq!(hash(&before, &end), hooks::trusted_hash("session_end", "end", 1));
+        write("different command");
+        let after = fixture.plan(&project, &root).grants.launch_state();
+        assert_ne!(hash(&before, &key), hash(&after, &key));
+        assert_eq!(hash(&before, &end), hash(&after, &end));
+        assert_eq!(fs::read_to_string(account_config).unwrap(), "# kept byte for byte\n");
+
+        let outside = fixture.plan(&project, &[]);
+        assert!(outside.grants.launch_state().is_empty());
+        assert_eq!(
+            serde_json::to_value(outside.skipped).unwrap(),
+            json!([
+                {"event":"UserPromptSubmit","command":"different command"}, {"event":"SessionEnd","command":"end"}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_nested_repo_gets_its_own_hooks_and_a_linked_hook_dir_earns_no_trust() {
+        let fixture = Fixture::new();
+        let outer = fixture.0.join("outer");
+        let nested = outer.join("nested");
+        let outside = fixture.0.join("outer-other").join(".codex");
+        let roots = [outer.to_str().unwrap().to_owned()];
+        #[cfg(windows)]
+        let roots = roots.map(|root| root.to_lowercase().replace('\\', "/"));
+        for project in [&outer, &nested] {
+            fs::create_dir_all(project.join(".git")).unwrap();
+            fs::write(project.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        }
+        for dir in [&outer.join(".codex"), &nested.join(".codex"), &outside] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("hooks.json"), r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"report"}]}]}}"#).unwrap();
+        }
+        let plan = fixture.plan(&nested, &roots);
+        let state = plan.grants.launch_state();
+        assert_eq!(state.len(), 1);
+        assert!(state.contains_key(&format!("{}:stop:0:0", nested.join(".codex").join("hooks.json").display())));
+        assert!(fixture.plan(outside.parent().unwrap(), &roots).grants.launch_state().is_empty(), "a sibling with the same path prefix");
+        let dot = nested.join(".codex");
+        fs::remove_dir_all(&dot).unwrap();
+        crate::checkout::link_dir(&dot, &outside);
+        let plan = fixture.plan(&nested, &roots);
+        assert!(plan.grants.launch_state().is_empty());
+        let report = serde_json::to_value(plan.skipped).unwrap();
+        assert_eq!(report, json!([{"reason": "hooks not inspected: the .codex directory is linked, inaccessible or not a directory"}]));
+    }
+
+    #[test]
+    fn malformed_hook_files_are_rejected_whole_and_unhandled_hooks_are_reported() {
+        let fixture = Fixture::new();
+        let dot = fixture.0.join(".codex");
+        fs::create_dir(&dot).unwrap();
+        let roots = [fixture.0.to_str().unwrap().to_owned()];
+        let file = dot.join("hooks.json");
+        for text in [
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"valid"}]}],"SessionStart":false}}"#,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"valid"}]}]},"unknown":true}"#,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"mcp_tool","server":"s","tool":"t","input":{"value":null}}]}],"SessionStart":[{"hooks":[{"type":"command","command":"valid"}]}]}}"#,
+        ] {
+            fs::write(&file, text).unwrap();
+            let plan = fixture.plan(&fixture.0, &roots);
+            assert!(plan.grants.launch_state().is_empty());
+            assert!(matches!(plan.skipped.as_slice(), [SkippedHook::Diagnostic { .. }]));
+        }
+        fs::write(&file, r#"{"hooks":{"Stop":[{"hooks":[{"type":"prompt"},{"type":"agent"}]}],"SessionEnd":[{"hooks":[{"type":"mcp_tool","server":"s","tool":"t"}]}]}}"#).unwrap();
+        let plan = fixture.plan(&fixture.0, &roots);
+        assert_eq!(plan.skipped.len(), 3);
+        assert!(plan.skipped.iter().all(|item| matches!(item, SkippedHook::Diagnostic { .. })));
+        fs::write(dot.join("config.toml"), "[hooks]\nStop = [{hooks=[{type='command',command='valid'}]}]\nSessionStart = 7\n").unwrap();
+        assert!(fixture.plan(&fixture.0, &roots).grants.launch_state().is_empty());
+    }
+
+    #[test]
+    fn a_worktree_launch_or_resume_with_an_unknown_or_changed_destination_has_no_chat_grant() {
+        let fixture = Fixture::new();
+        let other = fixture.0.join("account");
+        let path = fixture.0.to_str().unwrap();
+        assert!(chat_stays_in(path, false, None));
+        assert!(!chat_stays_in(path, true, None));
+        assert!(!chat_stays_in(path, false, Some(None)));
+        assert!(!chat_stays_in(path, false, Some(other.to_str())));
+        assert!(chat_stays_in(path, false, Some(Some(path))));
+    }
+
+    #[test]
+    fn a_session_keeps_its_original_grants_after_a_turn_or_a_restart() {
+        let fixture = Fixture::new();
+        let cwd = &fixture.0;
+        let roots = [cwd.to_str().unwrap().to_owned()];
+        let dot = cwd.join(".codex");
+        fs::create_dir(&dot).unwrap();
+        let write = |commands: &[&str]| {
+            let hooks: Vec<_> = commands.iter().map(|command| json!({"type":"command","command":command})).collect();
+            fs::write(dot.join("hooks.json"), json!({"hooks":{"Stop":[{"hooks":hooks}]}}).to_string()).unwrap();
+        };
+        write(&["first", "kept"]);
+        let first = fixture.plan(cwd, &roots).grants;
+        assert_eq!(first.entries.len(), 2);
+        write(&["edited", "kept", "later"]);
+        let restored: GrantSet = serde_json::from_value(serde_json::to_value(&first).unwrap()).unwrap();
+        for pin in [&first, &restored] {
+            let carried = fixture.with_pin(cwd, &roots, Some(pin));
+            assert_eq!(carried.grants.entries.len(), 1);
+            let (key, hash) = carried.grants.entries.first_key_value().unwrap();
+            assert!(key.ends_with(":stop:0:1"));
+            assert_eq!(first.entries.get(key), Some(hash));
+            assert_eq!(
+                serde_json::to_value(carried.skipped).unwrap(),
+                json!([
+                    {"event":"Stop", "command":"edited", "reason":"changed since the session started"},
+                    {"event":"Stop", "command":"later", "reason":"added after the session started"}
+                ])
+            );
+        }
+        let fresh = fixture.plan(cwd, &roots);
+        assert_eq!(fresh.grants.entries.len(), 3);
+        assert!(fresh.skipped.is_empty());
+    }
+
+    #[test]
+    fn the_linked_checkout_uses_the_main_checkout_hook_key() {
+        let fixture = Fixture::new();
+        let main = fixture.0.join("main");
+        let worktree = fixture.0.join("registered-worktree");
+        let admin = main.join(".git").join("worktrees").join("linked");
+        fs::create_dir_all(&admin).unwrap();
+        for folder in [&main, &worktree] {
+            let hooks = folder.join(".codex");
+            fs::create_dir_all(&hooks).unwrap();
+            fs::write(hooks.join("hooks.json"), r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"marker"}]}]}}"#).unwrap();
+        }
+        fs::write(worktree.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        fs::write(admin.join("gitdir"), format!("{}\n", worktree.join(".git").display())).unwrap();
+        let plan = fixture.plan(&worktree, &[fixture.0.to_str().unwrap().into()]);
+        let state = plan.grants.launch_state();
+        assert_eq!(state.len(), 1);
+        assert!(state.contains_key(&format!("{}:stop:0:0", main.join(".codex").join("hooks.json").display())));
+        for only in [&main, &worktree] {
+            assert!(fixture.plan(&worktree, &[only.to_str().unwrap().into()]).grants.launch_state().is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_aliased_launch_uses_the_long_hook_key_and_refuses_special_paths() {
+        let fixture = Fixture::new();
+        let project = fixture.0.join("Long Project With Spaces");
+        let dot = project.join(".codex");
+        fs::create_dir_all(&dot).unwrap();
+        fs::write(dot.join("hooks.json"), r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"marker"}]}]}}"#).unwrap();
+        let roots = [fixture.0.to_str().unwrap().into()];
+        // Case and separators always exercise resolution. Add an actual DOS
+        // alias where the test volume assigns short names.
+        let alternate = PathBuf::from(project.to_str().unwrap().to_lowercase().replace('\\', "/"));
+        for alias in std::iter::once(alternate).chain(crate::checkout::short_alias(&project)) {
+            let grants = fixture.plan(&alias, &roots).grants;
+            assert_eq!(grants.launch_cwd(), project.to_str());
+            assert!(grants.launch_state().contains_key(&format!("{}:stop:0:0", dot.join("hooks.json").display())));
+            let project_key = trust::override_key(alias.to_str().unwrap());
+            let [_, flag] = trust::trust_override(&project_key);
+            let parsed: toml_edit::DocumentMut = flag.parse().unwrap();
+            assert_eq!(parsed["projects"].as_inline_table().unwrap().iter().next().unwrap().0, project.to_str().unwrap());
+        }
+        for path in [format!(r"\\?\{}", project.display()), format!("{}.", project.display()), r"\\example\share".into()] {
+            let plan = fixture.plan(Path::new(&path), &roots);
+            assert!(plan.grants.launch_state().is_empty());
+            assert!(matches!(plan.skipped.as_slice(), [SkippedHook::Diagnostic { .. }]));
+        }
+        let link = fixture.0.join("root-link");
+        crate::checkout::link_dir(&link, &project);
+        let plan = fixture.plan(&project, &[link.to_str().unwrap().into()]);
+        assert!(plan.grants.launch_state().is_empty());
+        assert!(matches!(plan.skipped.first(), Some(SkippedHook::Diagnostic { reason }) if reason.contains("configured trusted root")));
+    }
+}

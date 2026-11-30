@@ -367,6 +367,17 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
                 Err(e) => log::warn!("{name}: {e}"),
             }
         }
+        event::PTY_REMOVING => {
+            let core = crate::status::event::core_of(&payload);
+            let rows = match payload {
+                Value::Object(mut o) => o.remove(crate::status::event::ROWS).unwrap_or_default(),
+                rows => rows,
+            };
+            match serde_json::from_value::<Vec<crate::workspace::Removing>>(rows) {
+                Ok(rows) => models.workspace.update(cx, |w, cx| w.on_removing(rows, core, cx)),
+                Err(e) => log::warn!("{name}: {e}"),
+            }
+        }
         event::NOTIFY => match serde_json::from_value::<CoreNotice>(payload) {
             Ok(n) => models.workspace.update(cx, |w, _| w.on_notice(n.title, n.body, n.chat_id)),
             Err(e) => log::warn!("{name}: {e}"),

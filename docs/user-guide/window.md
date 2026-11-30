@@ -325,6 +325,15 @@ left alone. Esc closes a panel.
 Each chat's pane shows its CLI in the native window's terminal and takes its
 input.
 
+Luna adjusts low-contrast 24-bit and 256-color terminal text against the
+cell's background in either theme. The minimum is 4.5:1 for ordinary text
+and 3:1 for text the CLI marks as dim. Text that nearly matches the theme's
+background uses the theme's text color, with dimming applied when requested.
+With reverse video, Luna checks the swapped colors and can adjust the
+displayed foreground even when it comes from the theme. Concealed text
+stays hidden. Block graphics and matching colors set explicitly for both
+foreground and background keep their colors.
+
 - **Copy:** select with the mouse (drag; a double-click takes a word, a
   triple-click a line). Ctrl+C over a selection copies it and clears it; with
   nothing selected it interrupts the CLI. Ctrl+Shift+C and Ctrl+Insert also

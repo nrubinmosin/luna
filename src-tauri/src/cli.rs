@@ -54,6 +54,7 @@ mod state;
 
 #[cfg(test)]
 pub(crate) use canary::cause_outside;
+pub(crate) use canary::session_account_observed;
 pub use canary::{
     session_awaits_start, session_ended, session_exited, session_running, session_start_through, session_stopped, Canary, LastWords,
 };
@@ -1672,7 +1673,11 @@ fn prune_in(root: &Path, bin_rel: &str) {
     }
     // A hold's file whose directory went another way (a crash mid-sweep).
     for entry in fs::read_dir(root.join("in-use")).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name();
+        if crate::secret::is_set_aside(&name) {
+            continue;
+        }
+        let name = name.to_string_lossy().into_owned();
         if plain_name(&name) && fs::symlink_metadata(versions.join(&name)).is_err() {
             if let Some(sweeping) = in_use::try_sweep(root, &name) {
                 sweeping.done();
@@ -2062,6 +2067,45 @@ mod tests {
         assert_eq!(dirs(&root), ["3.0.0", "4.0.0"]);
         assert_eq!(entries(&root.join(in_use::DIR)), 4, "the lock files stay, unlocked, one per directory promoted (cli/in_use.rs)");
         let _ = remove_tree(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_orphan_lock_scan_skips_set_aside_names() {
+        let root = crate::paths::data_dir().join(format!("orphan-lock-test-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        update_in(&root, BIN, pointer("1.0.0"), &mut whole).unwrap();
+        let dir = root.join(in_use::DIR);
+        let aside = dir.join("0.9.0.untrusted-1234567890abcdef");
+        fs::write(&aside, b"preserved").unwrap();
+        let granted = std::process::Command::new("icacls").arg(&aside).args(["/grant", "*S-1-5-11:R"]).output().unwrap();
+        assert!(granted.status.success(), "{}", String::from_utf8_lossy(&granted.stderr));
+        let before = crate::secret::acl::dacl_sddl(&aside).unwrap();
+        assert!(!crate::secret::acl::is_private(&aside).unwrap());
+
+        for _ in 0..2 {
+            prune(&root);
+        }
+        assert_eq!(crate::secret::acl::dacl_sddl(&aside).unwrap(), before);
+        assert_eq!(fs::read(&aside).unwrap(), b"preserved");
+        assert_eq!(entries(&dir), 2);
+        remove_tree(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_provider_tree_inherits_the_private_data_acl_on_install() {
+        let data = crate::paths::data_dir().join(format!("private-cli-install-{}", std::process::id()));
+        crate::secret::private_dir(&data).unwrap();
+        for name in ["claude-cli", "codex-cli"] {
+            let root = data.join(name);
+            assert!(!root.exists());
+            update_in(&root, BIN, pointer("1.0.0"), &mut whole).unwrap();
+            for path in [&root, &root.join("in-use"), &root.join("staging"), &root.join("versions/1.0.0")] {
+                assert!(crate::secret::acl::private_directory(path, false).unwrap(), "{}", path.display());
+            }
+        }
+        remove_tree(&data).unwrap();
     }
 
     /// A start the sweep could not see would let it take the folder from under

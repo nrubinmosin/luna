@@ -20,6 +20,10 @@ pub fn handles(c: char) -> bool {
     ('\u{2500}'..='\u{259f}').contains(&c)
 }
 
+pub fn is_block(c: char) -> bool {
+    ('\u{2580}'..='\u{259f}').contains(&c)
+}
+
 const NONE: u8 = 0;
 const LIGHT: u8 = 1;
 const HEAVY: u8 = 2;
@@ -113,7 +117,7 @@ pub fn draw(c: char, x0: f32, y0: f32, x1: f32, y1: f32, scale: f32, out: &mut V
         scale,
     };
     let code = c as u32;
-    if code >= 0x2580 {
+    if is_block(c) {
         block(code, &cell, out);
         return true;
     }

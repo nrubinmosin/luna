@@ -23,6 +23,7 @@ mod control;
 pub(crate) use control::tests::notice_terminal;
 pub(crate) mod folder;
 pub(crate) mod probe;
+mod removal;
 mod screen;
 mod spawn;
 #[cfg(any(test, luna_test))]
@@ -31,7 +32,7 @@ mod start;
 
 pub(crate) use control::{
     delete_session, kill_orphan, kill_session, kill_tree, orphan_live, orphan_sessions, resize_session, stop_all_sessions,
-    update_called_off, write_session, KeyHold, GRACE,
+    update_called_off, write_session, KeyHold, GRACE, REMOVAL_WAIT,
 };
 pub(crate) use folder::folder_refusal;
 pub(crate) use probe::{
@@ -39,6 +40,8 @@ pub(crate) use probe::{
     sessions_meta, tail, ActivityProbe, MetaAsk,
 };
 pub(crate) use screen::{sane_title, session_modes, title_from_prompt, CliTitle, Composer, SessionMeta};
+#[cfg(test)]
+pub(crate) use spawn::observe_claude_exit;
 pub(crate) use spawn::{clean_env, finish_spec};
 // The golden starts expect what a start finds of curl.
 #[cfg(test)]
@@ -254,7 +257,7 @@ struct Session {
     killer: Box<dyn ChildKiller + Send + Sync>,
     /// For asking whether the process is still there without blocking on it;
     /// the reader thread shares it to collect the exit code.
-    child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
+    child: Arc<Mutex<spawn::ChatExit>>,
     scrollback: Arc<Mutex<Scrollback>>,
     /// Its screen as last drawn from that output (see `Drawn`).
     drawn: Arc<Mutex<Drawn>>,
@@ -275,6 +278,8 @@ struct Session {
     /// The session id this was resumed with, if any: Codex is found on disk
     /// by it.
     resume: Option<String>,
+    /// The Claude conversation bound to this launch, kept after registry exit.
+    claude_thread: Option<Arc<Mutex<String>>>,
     /// Kept so a session that has lost its chat row can still be described:
     /// its title and status live under this account.
     account_path: String,
@@ -304,6 +309,10 @@ struct Session {
     /// The person has pressed Claude Code's Ctrl+S, and a draft of theirs may
     /// be stashed, to come back unasked (see `has_draft`).
     stashing: Arc<AtomicBool>,
+    /// Claude Code has said it is removing its worktree on its way out,
+    /// latched by the reader as the line came (`removal::ExitLine`): ending
+    /// it now would leave the tree half deleted (control.rs `shut_down`).
+    removing: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -325,6 +334,19 @@ pub struct PtyManager {
     /// it under the same lock (`next_generation`, `retire`): an exit said
     /// late cannot land on the session after it, and none is said twice.
     generations: Mutex<HashMap<String, u64>>,
+    /// Every session taken out of the map to be ended (control.rs
+    /// `take_out`), by its spawn's number, from before it leaves the map
+    /// until its CLI is gone and what follows its end has run: being asked
+    /// to quit, by a delete, a stop or the orphan line's Kill, or let finish
+    /// removing its worktree (`Away::removing`, `see_removal_out`). Put in
+    /// under this lock and the map's at once, so a session is never in
+    /// neither: a core leaving waits for these (`wait_for_removals`), and an
+    /// update's stop refuses while any is (`pending`).
+    outside: Mutex<HashMap<u64, Away>>,
+    /// Held while the list of removals is read and sent, to the windows
+    /// (`publish_removals`) or to one asking (`worktree_removals`): two sent
+    /// at once cannot land in the other order.
+    publishing: Mutex<()>,
 }
 
 /// This core's own mark, random and new in every core run: with a session's
@@ -390,6 +412,42 @@ pub fn manager() -> &'static PtyManager {
     M.get_or_init(PtyManager::default)
 }
 
+/// The event naming the chats whose worktrees are being removed
+/// (`PtyManager::publish_removals`): `[{ id, name }]`, every time it changes.
+pub(crate) const REMOVING_EVENT: &str = "pty://removing";
+
+/// A session out of the map (`PtyManager::outside`): its chat, and whether
+/// its Claude Code is removing its worktree, or still being asked to quit.
+pub(super) struct Away {
+    pub(super) id: String,
+    /// The chat's name as it stood when it was taken out: a deleted chat's
+    /// leaves the window's list at once, and the notice still names it.
+    pub(super) name: Option<String>,
+    pub(super) removing: bool,
+}
+
+/// One of `PtyManager::pending`.
+pub(super) struct Pending {
+    pub(super) id: String,
+    pub(super) name: Option<String>,
+    pub(super) removing: bool,
+}
+
+/// The rows of `REMOVING_EVENT` and of `worktree_removals`.
+fn removal_rows(removals: Vec<(String, Option<String>)>) -> Vec<serde_json::Value> {
+    removals.into_iter().map(|(id, name)| serde_json::json!({ "id": id, "name": name })).collect()
+}
+
+/// The chats whose worktrees Claude Code is removing now, as `REMOVING_EVENT`
+/// lists them: what a window asks for when a core comes up (workspace.rs),
+/// one opened while a removal runs, or found again, having heard none of the
+/// events before it.
+pub fn worktree_removals() -> Vec<serde_json::Value> {
+    let pm = manager();
+    let _one_at_a_time = pm.publishing.lock().unwrap_or_else(|e| e.into_inner());
+    removal_rows(pm.removals_under_way())
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -451,6 +509,61 @@ impl PtyManager {
     pub fn live_count(&self) -> usize {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions.values().filter(|s| s.alive.load(Ordering::SeqCst)).count()
+    }
+
+    /// Every session out of the map not yet through (`outside`), and every
+    /// one in it whose Claude Code says it is removing its worktree (the
+    /// person's own `/exit`), read under both locks at once: a session taken
+    /// out meanwhile is in one or the other, never in neither.
+    pub(super) fn pending(&self) -> Vec<Pending> {
+        let outside = self.outside.lock().unwrap_or_else(|e| e.into_inner());
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<Pending> =
+            outside.values().map(|a| Pending { id: a.id.clone(), name: a.name.clone(), removing: a.removing }).collect();
+        out.extend(
+            sessions.iter().filter(|(_, s)| s.alive.load(Ordering::SeqCst) && s.removing.load(Ordering::SeqCst)).map(|(id, _)| Pending {
+                id: id.clone(),
+                name: None,
+                removing: true,
+            }),
+        );
+        out
+    }
+
+    /// The chats whose Claude Code is removing its worktree now, each by id
+    /// and name, once each (`pending`).
+    pub fn removals_under_way(&self) -> Vec<(String, Option<String>)> {
+        let mut removing: Vec<Pending> = self.pending().into_iter().filter(|p| p.removing).collect();
+        removing.sort_by(|a, b| a.id.cmp(&b.id).then(b.name.is_some().cmp(&a.name.is_some())));
+        removing.dedup_by(|b, a| a.id == b.id);
+        // One still in the map is named now, with both locks let go: the
+        // agents' registry has its own.
+        removing.into_iter().map(|p| (p.name.or_else(|| crate::agents::chat_name(&p.id)), p.id)).map(|(name, id)| (id, name)).collect()
+    }
+
+    /// Tells the window which chats' worktrees are being removed now
+    /// (`removals_under_way`), shown as a notice until none is.
+    pub(super) fn publish_removals(&self) {
+        let _one_at_a_time = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
+        crate::emit::to_ui(REMOVING_EVENT, removal_rows(self.removals_under_way()));
+    }
+
+    /// What a core leaving waits for (`wait_for_removals`), and what an
+    /// update's stop refuses on: every session out of the map not yet
+    /// through, asked to quit or removing its worktree, and every removal
+    /// under way in it (`pending`).
+    pub fn removals_pending(&self) -> usize {
+        self.pending().len()
+    }
+
+    /// Waits up to `within` for `removals_pending` to be none, and how many
+    /// were left.
+    pub fn wait_for_removals(&self, within: std::time::Duration) -> usize {
+        let deadline = std::time::Instant::now() + within;
+        while self.removals_pending() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        self.removals_pending()
     }
 
     pub fn alive(&self, id: &str) -> bool {
