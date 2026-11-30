@@ -1108,7 +1108,7 @@ mod tests {
             assert!(put_in_job(&mut e, "rearm", kids.0[1].id()), "{provider:?}: the new turn joins");
             assert!(e.tied, "{provider:?}: the Windows tie is armed");
             let job = std::sync::Arc::into_inner(e.job.take().unwrap()).unwrap();
-            let listed = crate::procs::list(&job).unwrap();
+            let listed = crate::procs::left_in(&job).unwrap();
             assert!(kids.0.iter().all(|child| listed.iter().any(|(p, _)| p.pid == child.id())));
 
             crate::procs::close_as_in_a_death(job);

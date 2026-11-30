@@ -1060,7 +1060,7 @@ mod tests {
         assert!(!new.receipt_exists(), "the latest keeper has already exited");
         assert!(old.receipt_exists() && !third.tied, "the first keeper still pins the job");
         let job = third.job.as_deref().unwrap();
-        assert!(crate::procs::list(job).unwrap().iter().any(|(p, _)| p.pid == pid));
+        assert!(crate::procs::left_in(job).unwrap().iter().any(|(p, _)| p.pid == pid));
 
         std::fs::write(&gate, b"exit").unwrap();
         wait_until(|| {
