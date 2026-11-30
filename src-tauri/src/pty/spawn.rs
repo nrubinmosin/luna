@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::io::Read;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 const SCROLLBACK_CAP: usize = 2 * 1024 * 1024;
 /// Let the buffer run this far past the cap before trimming, so the trim costs
@@ -433,9 +433,14 @@ pub(super) async fn spawn(
     }
     // The chat's mark, as a helper's turn has its own: off Windows its job is
     // what carries it too, so a shell that leaves the CLI's tree, group and
-    // session is still the chat's (keeper/ `marked`).
+    // session is still the chat's (keeper/ `marked`). A delayed sweep of an
+    // earlier launch must never match the chat's next CLI.
     #[cfg(unix)]
-    cmd.env(crate::keeper::MARK, crate::keeper::mark_of(&id));
+    let job_id = format!("{id}/{generation}");
+    #[cfg(windows)]
+    let job_id = &id;
+    #[cfg(unix)]
+    cmd.env(crate::keeper::MARK, crate::keeper::mark_of(&job_id));
 
     // Codex 0.171 loads a new worktree's config after creating the checkout
     // (tui/src/worktree_startup.rs). Its project layers are unknown here.
@@ -473,7 +478,7 @@ pub(super) async fn spawn(
     // ever starts is listed with it.
     let job = pid.and_then(crate::procs::adopt).map(Arc::new);
     if let Some(job) = &job {
-        crate::procs::marked(job, &id);
+        crate::procs::marked(job, job_id.as_ref());
     }
     let mut killer = child.clone_killer();
     // Without both ends there is no session to run, and a CLI already started
@@ -487,6 +492,7 @@ pub(super) async fn spawn(
         }
     };
     let child = Arc::new(Mutex::new(child));
+    let chat_exit = Arc::new(ChatExit { child: Arc::clone(&child), job: job.clone(), pid, swept: Once::new() });
 
     // A respawn is a new process and, for Codex, a new rollout file.
     if provider == Provider::Codex {
@@ -555,7 +561,7 @@ pub(super) async fn spawn(
         let modes = Arc::clone(&modes);
         let alive = Arc::clone(&alive);
         let last_output_ms = Arc::clone(&last_output_ms);
-        let child = Arc::clone(&child);
+        let chat_exit = Arc::clone(&chat_exit);
         let size = Arc::clone(&size);
         let reader_end = Arc::clone(&reader_end);
 
@@ -663,10 +669,11 @@ pub(super) async fn spawn(
             // of the session is on its way before the exit event goes out.
             drop(tx);
             let Ok(id) = emitter.join() else {
+                let _ = chat_exit.exit_code(&reading);
                 reader_end.finish(|| {});
                 return;
             };
-            let code = exit_code(&child);
+            let code = chat_exit.exit_code(&id);
             drop(on_account);
             drop(on_version);
             // For the canary over a new CLI version's first sessions, with the
@@ -704,29 +711,20 @@ pub(super) async fn spawn(
     // on Windows the pty's output stays open for as long as the pseudoconsole
     // does — so the reader never saw an end, the chat stayed "alive" and the
     // exit event never came. Watch the process instead, and when it is gone
-    // let go of the input end: the writer thread ends, takes the master and
-    // with it the pseudoconsole, and the reader sees its end as it should.
+    // sweep its job before letting go of the input end. A leftover can hold
+    // the output open, even off Windows. The writer then drops the master
+    // and with it the pseudoconsole, and the reader sees the end.
     {
         let id = id.clone();
-        let child = Arc::clone(&child);
         let alive = Arc::clone(&alive);
         std::thread::spawn(move || {
-            while alive.load(Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                let gone = child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().map(|s| s.is_some()).unwrap_or(true);
-                if !gone {
-                    continue;
-                }
-                // Timed for the canary here, within the second, not once the
-                // output that a process it left may hold open is read out.
-                crate::cli::session_exited(&id);
+            chat_exit.watch(&id, &alive, || {
                 let pm = manager();
                 let mut sessions = pm.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(s) = sessions.get_mut(&id).filter(|s| Arc::ptr_eq(&s.alive, &alive)) {
                     s.input_tx = Arc::new(InputTx::closed(&id));
                 }
-                break;
-            }
+            });
         });
     }
 
@@ -848,20 +846,90 @@ pub(super) fn say_exit(generations: &mut std::collections::HashMap<String, u64>,
     said::note(&format!("exit {id}"));
 }
 
-/// The child's exit code once it has exited, None if that cannot be read.
-/// Asked again and again rather than waited on: a wait holds the child's
-/// lock for as long as the process runs, and a shutdown asking whether it
-/// has exited (control.rs `shut_down`, before its kill) would wait on that
-/// lock for good where the output ended before the process did.
-fn exit_code(child: &Mutex<Box<dyn portable_pty::Child + Send + Sync>>) -> Option<u32> {
-    loop {
-        match child.lock().unwrap_or_else(|e| e.into_inner()).try_wait() {
-            Ok(Some(status)) => return Some(status.exit_code()),
-            Ok(None) => {}
-            Err(_) => return None,
+/// Both the output reader and the process watch can be first to see the
+/// CLI's exit. They share the sweep so it happens before either needs the
+/// terminal's output to end.
+struct ChatExit {
+    child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
+    job: Option<Arc<crate::procs::Job>>,
+    pid: Option<u32>,
+    swept: Once,
+}
+
+impl ChatExit {
+    fn try_wait(&self, id: &str) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        // Off Windows a group still belongs to this CLI while it is
+        // unreaped. Keep the wait lock across the look, sweep and reap.
+        #[cfg(unix)]
+        if let Some(pid) = self.pid.filter(|_| !self.swept.is_completed()) {
+            match exited_unreaped(pid) {
+                Some(false) => return Ok(None),
+                Some(true) => self.sweep(id),
+                None => {}
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let status = child.try_wait()?;
+        #[cfg(windows)]
+        if status.is_some() {
+            self.sweep(id);
+        }
+        Ok(status)
     }
+
+    fn sweep(&self, id: &str) {
+        self.swept.call_once(|| {
+            let who = crate::agents::label(id);
+            let ended = self.job.as_deref().zip(self.pid).and_then(|(job, pid)| crate::procs::end_exited_chat(job, pid));
+            match ended {
+                Some(ended) if !ended.is_empty() => {
+                    crate::log::info("pty", &format!("{who}: ended what its CLI left running: {}", ended.join(", ")));
+                }
+                None => crate::log::warn("pty", &format!("{who}: its CLI exited but its job could not be listed for cleanup")),
+                _ => {}
+            }
+        });
+    }
+
+    /// Poll rather than wait with the lock held: an explicit shutdown needs
+    /// the same lock to decide whether it still has a process to signal.
+    fn exit_code(&self, id: &str) -> Option<u32> {
+        loop {
+            match self.try_wait(id) {
+                Ok(Some(status)) => return Some(status.exit_code()),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn watch(&self, id: &str, alive: &AtomicBool, close_input: impl FnOnce()) {
+        while alive.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if matches!(self.try_wait(id), Ok(None)) {
+                continue;
+            }
+            // Timed for the canary here, within the second, while the last
+            // output may still be on its way.
+            crate::cli::session_exited(id);
+            close_input();
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn exited_unreaped(pid: u32) -> Option<bool> {
+    // SAFETY: waitid writes a siginfo_t. WNOWAIT leaves the child waitable
+    // for portable-pty to collect its status. A non-child is refused.
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    let result = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    if result == 0 {
+        return Some(info.si_signo == libc::SIGCHLD);
+    }
+    // Try again before reaping if the peek was interrupted.
+    (std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted).then_some(false)
 }
 
 /// What the tests' sessions said, in order, across threads: an exit
@@ -964,6 +1032,76 @@ fn split_dsr(carry: &mut Vec<u8>, chunk: &[u8]) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chat_cli_exit_ends_the_child_it_left_in_its_job() {
+        use std::io::Write;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        // Pipe input lets the test start the child only after it has a job
+        // and let the CLI exit only once the child really is in that job.
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/d", "/q", "/c"])
+                .raw_arg("set /p go= & start /b ping.exe -n 30 127.0.0.1 >nul & set /p stop= & exit /b 7")
+                .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            cmd
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            use std::os::unix::process::CommandExt;
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "read go; sleep 30 & read stop; exit 7"]).process_group(0);
+            cmd
+        };
+
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let pid = child.id();
+        let cli_started = crate::procs::started_of(pid).unwrap();
+        let job = Arc::new(crate::procs::adopt(pid).unwrap());
+        let exit =
+            ChatExit { child: Arc::new(Mutex::new(Box::new(child))), job: Some(Arc::clone(&job)), pid: Some(pid), swept: Once::new() };
+        #[cfg(windows)]
+        let mut unrelated = crate::procs::testkit::Kids(vec![crate::procs::testkit::idler(30)]);
+        #[cfg(windows)]
+        let unrelated_job = crate::procs::testkit::job_of(&unrelated.0[0]);
+
+        input.write_all(b"start\r\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let members = || crate::procs::listed(Some(&job), Some(pid)).unwrap();
+        while members().is_empty() {
+            assert!(Instant::now() < deadline, "the CLI must have started a child in its job");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let left = members()[0].0;
+        assert!(matches!(exit.try_wait("exited-child-test"), Ok(None)));
+
+        input.write_all(b"quit\r\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::procs::gone(pid, cli_started) {
+            assert!(Instant::now() < deadline, "the CLI must have exited on its own");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!crate::procs::gone(left.pid, left.started_ms), "the CLI left the child running");
+        let mut closed = false;
+        exit.watch("exited-child-test", &AtomicBool::new(true), || closed = true);
+        assert!(closed);
+        assert_eq!(exit.exit_code("exited-child-test"), Some(7));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::procs::gone(left.pid, left.started_ms) || !members().is_empty() {
+            assert!(Instant::now() < deadline, "the chat's job must be empty after its CLI exits");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        #[cfg(windows)]
+        {
+            assert!(unrelated.0[0].try_wait().unwrap().is_none(), "a process in another job must survive");
+            assert!(!crate::procs::children(Some(&unrelated_job), None).is_empty());
+        }
+    }
 
     /// The output read in pieces of any length and sent in events cut at
     /// any place, with bytes that are not UTF-8 and characters split across

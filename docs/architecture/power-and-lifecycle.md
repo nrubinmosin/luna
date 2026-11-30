@@ -225,6 +225,17 @@ helper's turn opened. When a session goes (delete, kill, Quit, a respawn),
 is the user's to keep; liveness counts it, so what is spared still holds the
 session active until it is closed).
 
+When a chat's CLI exits on its own, the process watch or the PTY reader
+sweeps that launch's job before reporting the exit. A leftover can hold the
+PTY open, so the sweep also runs while the reader is still draining it.
+Windows uses the same window policy as an explicit stop and rechecks
+membership on the process handle before ending it. On Unix the sweep runs
+before reaping the CLI, while its PID still identifies its process group
+and session. Its environment mark also finds processes that left both, and
+each launch has its own mark so the next CLI is outside an earlier sweep.
+If the job cannot be listed, Luna logs a warning. The exit status still
+comes from the CLI. A helper keeps its job and any leftovers between turns.
+
 Off Windows the tie is the **keeper** (`keeper/`): this exe with `--keep-ties`,
 one per core once a helper has a turn, reading a pipe only the core writes; EOF
 is the core's death, on which it ends every job not let go of. It also checks the

@@ -278,6 +278,10 @@ pub fn also_marked(job: &Job, var: &str, value: &str) {
 /// hangs from them, and what carries its mark (`MARK`, `also`). None where
 /// there is nothing to look with: not known is not empty.
 pub fn listed(job: &Job) -> Option<Vec<(u32, u64, String)>> {
+    list_members(job, |_| false)
+}
+
+fn list_members(job: &Job, extra: impl Fn(&Proc) -> bool) -> Option<Vec<(u32, u64, String)>> {
     let pids = os::pids().filter(|pids| !pids.is_empty())?;
     let all: Vec<Proc> = pids.into_iter().filter_map(os::read).collect();
     let (leaders, mark, also) = {
@@ -290,7 +294,21 @@ pub fn listed(job: &Job) -> Option<Vec<(u32, u64, String)>> {
                 .is_some_and(|env| mark.as_deref().is_some_and(|m| holds(&env, m)) || also.as_deref().is_some_and(|a| holds(&env, a)))
     };
     let me = std::process::id() as i32;
-    Some(members(&all, &leaders, me, marked).into_iter().map(|p| (p.pid as u32, p.started, p.name.clone())).collect())
+    Some(members(&all, &leaders, me, |p| extra(p) || marked(p)).into_iter().map(|p| (p.pid as u32, p.started, p.name.clone())).collect())
+}
+
+/// With the exited CLI still unreaped, its pid cannot name another group
+/// or session. This also finds members that cleared the chat's mark.
+/// The caller holds the child's wait lock from observing exit to reaping it.
+pub fn end_exited_chat(job: &Job, pid: u32) -> Option<Vec<String>> {
+    let root = pid as i32;
+    Some(
+        list_members(job, |p| p.group == root || p.session == root)?
+            .into_iter()
+            .filter(|(member, started, _)| *member != pid && end_listed(*member, *started))
+            .map(|(_, _, name)| name)
+            .collect(),
+    )
 }
 
 /// What of the job (`listed`) the turn whose process was `cli` started, read

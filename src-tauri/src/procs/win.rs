@@ -8,9 +8,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread, TerminateProcess,
@@ -274,13 +274,27 @@ pub fn pin(pid: u32) -> Pin {
 /// Ends one process, if it is still the one created at `started_ms`: a
 /// pid read a moment ago may belong to another process by now.
 pub fn end(pid: u32, started_ms: u64) -> bool {
+    end_checked(pid, started_ms, None)
+}
+
+/// Recheck membership on the same handle being ended: a pid from an earlier
+/// snapshot could have been reused before that process's start time was read.
+pub(super) fn end_in_job(job: &Job, pid: u32, started_ms: u64) -> bool {
+    end_checked(pid, started_ms, Some(job))
+}
+
+fn end_checked(pid: u32, started_ms: u64, job: Option<&Job>) -> bool {
     // SAFETY: a process handle opened and closed here; out-params are
     // plain stack structs.
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
         let (mut c, mut x, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
         let same = GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u).is_ok() && filetime_to_unix_ms(c) == started_ms;
-        let ended = same && TerminateProcess(h, 1).is_ok();
+        let member = job.is_none_or(|job| {
+            let mut in_job = false.into();
+            IsProcessInJob(h, Some(job.0), &mut in_job).is_ok() && in_job.as_bool()
+        });
+        let ended = same && member && TerminateProcess(h, 1).is_ok();
         let _ = CloseHandle(h);
         ended
     }

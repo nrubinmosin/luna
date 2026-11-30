@@ -180,6 +180,22 @@ pub fn end_leftovers(job: &Job, keep: Option<u32>) -> Vec<String> {
     end_all(&listed_to_end(Some(job), keep).unwrap_or_default())
 }
 
+/// The same window policy as an explicit stop. A spontaneous exit has
+/// no live CLI to walk from, so an unreadable job is reported to the caller.
+#[cfg(windows)]
+pub fn end_exited_chat(job: &Job, pid: u32) -> Option<Vec<String>> {
+    Some(
+        listed_to_end(Some(job), Some(pid))?
+            .into_iter()
+            .filter(|(p, _)| imp::end_in_job(job, p.pid, p.started_ms))
+            .map(|(_, name)| name)
+            .collect(),
+    )
+}
+
+#[cfg(unix)]
+pub use crate::keeper::end_exited_chat;
+
 /// `end_leftovers` for what a turn started of its own, its CLI (`cli`, started
 /// at `since_ms`) gone: on Windows what in the job descends from it through
 /// parents still there (`tree_by_parents`); elsewhere what is in its process
