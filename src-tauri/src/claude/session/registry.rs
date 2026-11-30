@@ -158,7 +158,7 @@ pub(crate) fn bound_account_health(
         return None;
     }
     let path = located_transcript(account, cwd, thread);
-    ending(&path).account_health.filter(|o| u128::from(o.at) >= spawned_at_ms)
+    transcript_account_health(&path).filter(|o| u128::from(o.at) >= spawned_at_ms)
 }
 
 /// The transcript file of a live session, once the registry knows it.

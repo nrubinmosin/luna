@@ -162,6 +162,21 @@ impl Launch {
     }
 }
 
+fn create_process<T>(
+    launch: &crate::starts::Launching,
+    provider: Provider,
+    account_sign_in: bool,
+    account_dir: Option<&str>,
+    spawn: impl FnOnce() -> T,
+) -> Result<T, String> {
+    launch.create(|| {
+        if !account_sign_in {
+            crate::account_blocks::check_identity(provider, account_dir)?;
+        }
+        Ok(spawn())
+    })?
+}
+
 /// The starts a test has asked to see (`expect`): `spawn` builds their
 /// `Launch`, side effects and all, and hands it here instead of running it.
 #[cfg(test)]
@@ -470,14 +485,7 @@ pub(super) async fn spawn(
     // Created only while an update's stop still waits for this launch, if one
     // is under way: past its wait the launch is refused here, before any CLI
     // runs that would then have to be asked to quit (`Launching::create`).
-    let created = launching
-        .create(|| {
-            if !account_sign_in {
-                crate::account_blocks::check_identity(provider, account_dir.as_deref())?;
-            }
-            Ok(pair.slave.spawn_command(cmd))
-        })
-        .and_then(|attempt| attempt)
+    let created = create_process(&launching, provider, account_sign_in, account_dir.as_deref(), || pair.slave.spawn_command(cmd))
         .inspect_err(|why| {
             crate::cli::session_stopped(&id);
             crate::log::warn("pty", &format!("not starting {id}: {why}"));
@@ -974,7 +982,7 @@ pub(crate) fn observe_claude_exit(id: &str, thread: &str, account: &str, cwd: &s
         return;
     }
     if let Some(health) = crate::claude::session::bound_account_health(account, cwd, thread, started) {
-        crate::account_blocks::observe(dir, health);
+        crate::account_blocks::observe(account, dir, health);
         crate::cli::session_account_observed(id, health);
     }
 }
@@ -1207,5 +1215,30 @@ mod tests {
         clean_env(&mut cmd);
         let got = cmd.get_envs().find(|(k, _)| *k == "CLAUDE_CODE_NO_FLICKER").map(|(_, v)| v.map(|v| v.to_owned()));
         assert_eq!(got, Some(None), "removed from the child's environment, not left set");
+    }
+
+    #[test]
+    fn a_block_during_launch_preparation_refuses_process_creation() {
+        let folder = crate::paths::data_dir().join(format!("prepare-block-test-{}", crate::secret::random_hex(8)));
+        std::fs::create_dir(&folder).unwrap();
+        let account = folder.to_string_lossy();
+        let id = crate::accounts::folder_identity(&account).unwrap();
+        let launch = crate::starts::launching("prepare-block-test").unwrap();
+        assert!(crate::account_blocks::check(Provider::Claude, &account).is_ok(), "initial admission succeeds");
+        crate::account_blocks::observe(
+            &account,
+            Some(&id),
+            crate::account_blocks::Observation { at: 1, blocked: Some(crate::account_blocks::Reason::VerificationRequired) },
+        );
+        let creation: Result<(), _> =
+            create_process(&launch, Provider::Claude, false, Some(&id), || panic!("a blocked chat must not spawn"));
+        let denied = creation.unwrap_err();
+        assert!(denied.contains("verification"), "{denied}");
+        assert_eq!(create_process(&launch, Provider::Claude, true, Some(&id), || "sign-in"), Ok("sign-in"));
+        crate::settings::update(|s| {
+            s.provider_account_health.remove(&id);
+        })
+        .unwrap();
+        std::fs::remove_dir(folder).unwrap();
     }
 }

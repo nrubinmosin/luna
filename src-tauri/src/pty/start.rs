@@ -1466,7 +1466,7 @@ mod tests {
         std::fs::create_dir(&account).unwrap();
         let path = account.to_string_lossy().into_owned();
         let dir = crate::accounts::folder_identity(&path).unwrap();
-        account_blocks::observe(Some(&dir), Observation { at: 1, blocked: Some(Reason::VerificationRequired) });
+        account_blocks::observe(&path, Some(&dir), Observation { at: 1, blocked: Some(Reason::VerificationRequired) });
 
         let id = "blocked-chat";
         let why = refused(id, ClaudeAsk { account: path.clone(), tools: Some(true), ..ClaudeAsk::chat() }.ensure(id));

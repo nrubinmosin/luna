@@ -324,13 +324,13 @@ mod tests {
         let usage = used(&[("first", &[("week", 10.0)]), ("second", &[("week", 80.0)])]);
         let pick = || pick_from_list(&accounts, Provider::Claude, &allowed, &usage, |_| true, 0).unwrap();
 
-        account_blocks::observe(Some(&id), Observation { at: 1, blocked: Some(Reason::VerificationRequired) });
+        account_blocks::observe(&allowed[0].path, Some(&id), Observation { at: 1, blocked: Some(Reason::VerificationRequired) });
         let (picked, choice) = pick();
         assert_eq!(picked.name, "second");
         assert!(choice.skipped[0].why.contains("verification"));
         assert!(account_blocks::check(Provider::Claude, &allowed[0].path).unwrap_err().contains("verification"));
 
-        account_blocks::observe(Some(&id), Observation { at: 2, blocked: None });
+        account_blocks::observe(&allowed[0].path, Some(&id), Observation { at: 2, blocked: None });
         assert_eq!(pick().0.name, "first");
         crate::settings::update(|s| {
             s.provider_account_health.remove(&id);

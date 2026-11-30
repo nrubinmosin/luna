@@ -104,14 +104,61 @@ pub(super) struct Ending {
     pub(super) context: Option<ContextRead>,
     pub(super) model: Option<String>,
     pub(super) api_error: Option<serde_json::Value>,
-    pub(super) account_health: Option<crate::account_blocks::Observation>,
 }
 
-fn account_health_in(text: &str) -> Option<crate::account_blocks::Observation> {
-    text.lines().rev().filter(|line| line.contains("\"assistant\"")).find_map(|line| {
-        let v = serde_json::from_str(line).ok()?;
+fn account_health_in(bytes: &[u8]) -> Option<crate::account_blocks::Observation> {
+    bytes.rsplit(|&b| b == b'\n').find_map(|line| {
+        if !line.windows(b"\"assistant\"".len()).any(|w| w == b"\"assistant\"") {
+            return None;
+        }
+        let v = serde_json::from_slice(line).ok()?;
         crate::account_blocks::claude_observation(&v)
     })
+}
+
+/// Health does not need the context, model, or last user turn. Cache the last
+/// complete line's offset and evidence, so appending metadata only reads the
+/// new bytes. A new or replaced file gets one bounded tail read.
+pub(super) fn transcript_account_health(path: &Path) -> Option<crate::account_blocks::Observation> {
+    use crate::account_blocks::Observation;
+    use crate::stamped::Stamp;
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX: u64 = 8 * 1024 * 1024;
+    #[derive(Clone, Copy)]
+    struct ReadHealth {
+        stamp: Stamp,
+        complete: u64,
+        committed: Option<Observation>,
+        latest: Option<Observation>,
+    }
+    static SEEN: std::sync::LazyLock<Mutex<HashMap<PathBuf, ReadHealth>>> = std::sync::LazyLock::new(Default::default);
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let stamp = Stamp::of(&meta);
+    let floor = meta.len().saturating_sub(MAX);
+    let old = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get(path).copied();
+    if let Some(old) = old.filter(|old| old.stamp == stamp) {
+        return old.latest;
+    }
+    let append = old.filter(|old| stamp.grew_from(old.stamp) && old.complete >= floor);
+    let start = append.map_or(floor, |old| old.complete);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(meta.len() - start).read_to_end(&mut bytes).ok()?;
+    let skip = if append.is_none() && start != 0 { bytes.iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| n + 1) } else { 0 };
+    let body = &bytes[skip..];
+    let complete = body.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1);
+    let committed = account_health_in(&body[..complete]).or_else(|| append.and_then(|old| old.committed));
+    let latest = account_health_in(&body[complete..]).or(committed);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(newer) = seen.get(path).filter(|newer| stamp != newer.stamp && newer.stamp.grew_from(stamp)) {
+        return newer.latest;
+    }
+    if seen.len() >= CACHE_CAP {
+        seen.clear();
+    }
+    seen.insert(path.to_path_buf(), ReadHealth { stamp, complete: start + (skip + complete) as u64, committed, latest });
+    latest
 }
 
 /// The transcript's `Ending`, read back from the end in growing pieces: after
@@ -133,7 +180,7 @@ pub(super) fn ending(path: &Path) -> Ending {
     }
     let mut end = Ending::default();
     let mut error_known = false;
-    for (piece, max) in [128 * 1024, 1024 * 1024, 8 * 1024 * 1024].into_iter().enumerate() {
+    for max in [128 * 1024, 1024 * 1024, 8 * 1024 * 1024] {
         let Some(text) = crate::pty::tail(path, max) else { break };
         if end.context.is_none() {
             end.context = context_in(&text);
@@ -146,9 +193,6 @@ pub(super) fn ending(path: &Path) -> Ending {
                 end.api_error = error;
                 error_known = true;
             }
-        }
-        if piece == 0 {
-            end.account_health = account_health_in(&text);
         }
         if (end.context.is_some() && end.model.is_some() && error_known) || len <= max {
             break;
@@ -675,6 +719,41 @@ mod tests {
         let said = api_error_of(&path).expect("the error, past the snapshot");
         assert!(said.ends_with("Invalid API key · Fix external API key"), "{said}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn trailing_metadata_over_128_kib_hides_neither_a_refusal_nor_a_recovery() {
+        use crate::account_blocks::{self, Reason};
+        use std::io::Write;
+        let account = crate::paths::data_dir().join(format!("transcript-health-test-{}", crate::secret::random_hex(8)));
+        std::fs::create_dir(&account).unwrap();
+        let path = account.join("sample.jsonl");
+        let account_path = account.to_string_lossy();
+        let id = crate::accounts::folder_identity(&account_path).unwrap();
+        let snapshot =
+            format!(r#"{{"type":"attachment","attachment":{{"type":"prompt_snapshot","systemPrompt":["{}"]}}}}"#, "x".repeat(300 * 1024));
+        assert!(snapshot.len() > 128 * 1024);
+        let refusal = r#"{"type":"assistant","timestamp":"2025-01-01T00:00:00Z","message":{"model":"<synthetic>"},"error":"verification_required","isApiErrorMessage":true}"#;
+        let recovery = r#"{"type":"assistant","timestamp":"2025-01-01T00:01:00Z","message":{"model":"claude-sonnet-test"}}"#;
+        std::fs::write(&path, format!("{refusal}\n{snapshot}\n")).unwrap();
+        let blocked = transcript_account_health(&path).expect("the refusal is before the large snapshot");
+        assert_eq!(blocked.blocked, Some(Reason::VerificationRequired));
+        account_blocks::observe(&account_path, Some(&id), blocked);
+        assert!(account_blocks::check_identity(crate::provider::Provider::Claude, Some(&id)).is_err(), "refusal blocks the account");
+
+        writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{recovery}\n{snapshot}").unwrap();
+        let cleared = transcript_account_health(&path).expect("the recovery is before the large snapshot");
+        assert_eq!(cleared.blocked, None);
+        assert!(cleared.at > blocked.at);
+        account_blocks::observe(&account_path, Some(&id), cleared);
+        assert!(account_blocks::check_identity(crate::provider::Provider::Claude, Some(&id)).is_ok(), "recovery clears the account");
+
+        crate::settings::update(|s| {
+            s.provider_account_health.remove(&id);
+        })
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(account).unwrap();
     }
 
     /// The overflow the codex_rollout fuzz target found, here too: a timeout

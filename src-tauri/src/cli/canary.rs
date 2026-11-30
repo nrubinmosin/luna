@@ -165,7 +165,8 @@ fn account_refusal_explains(words: &LastWords, reason: crate::account_blocks::Re
                 Reason::OrganizationNotAllowed => false,
             }
     };
-    let last = words.said.lines().rev().map(normalize).find(|line| !footer(line));
+    let diagnostics = words.account_diagnostics.as_deref().unwrap_or(&words.said);
+    let last = diagnostics.lines().rev().map(normalize).find(|line| !footer(line));
     last.as_deref().is_none_or(refusal)
         && words.failure.as_deref().is_none_or(|line| {
             let line = normalize(line);
@@ -448,6 +449,9 @@ pub fn session_exited(session: &str) {
 pub struct LastWords {
     pub said: String,
     pub failure: Option<String>,
+    /// For a helper with structured evidence, only stderr received after
+    /// that evidence can explain a separate failure.
+    pub account_diagnostics: Option<String>,
 }
 
 impl LastWords {
@@ -455,7 +459,7 @@ impl LastWords {
     /// what a CLI prints as it gives up.
     pub fn of_screen(screen: String) -> LastWords {
         let failure = screen.lines().map(without_escapes).rev().find(|l| !l.trim().is_empty());
-        LastWords { said: screen, failure }
+        LastWords { said: screen, failure, account_diagnostics: None }
     }
 }
 
@@ -874,8 +878,9 @@ mod tests {
         assert_eq!(screen("> is the API overloaded today?\nthread 'main' panicked at src/main.rs:1:1"), None);
         // A helper: only what its stream gave as the turn's failure counts,
         // not what its stderr said on the way.
-        let helper =
-            |said: &str, failure: Option<&str>| cause_outside(&LastWords { said: said.into(), failure: failure.map(str::to_string) });
+        let helper = |said: &str, failure: Option<&str>| {
+            cause_outside(&LastWords { said: said.into(), failure: failure.map(str::to_string), account_diagnostics: None })
+        };
         assert_eq!(helper("Reconnecting... waiting for network\noverloaded, retrying", None), None);
         assert_eq!(helper("overloaded, retrying", Some("thread 'main' panicked")), None);
         assert_eq!(helper("", Some("Not logged in · Please run /login")), Some(SIGN_IN));
@@ -978,6 +983,26 @@ mod tests {
         });
         let c = read_in(&root).unwrap();
         assert_eq!((c.watched, c.settled, c.failures.len(), c.warned), (1, 0, 1, false), "{c:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_helper_warning_from_before_the_refusal_does_not_count_against_the_version() {
+        let root = scratch("helper-warning-before-account-refusal");
+        reset_in(&root, "2.0.0").unwrap();
+        let id = "canary-helper-warning-then-block";
+        session_started(Provider::Claude, &root, "2.0.0", id);
+        session_account_observed(
+            id,
+            crate::account_blocks::Observation { at: 1, blocked: Some(crate::account_blocks::Reason::VerificationRequired) },
+        );
+        session_ended(id, true, || LastWords {
+            said: "Earlier warning: optional cache missing".into(),
+            failure: Some("verification_required".into()),
+            account_diagnostics: Some(String::new()),
+        });
+        let c = read_in(&root).unwrap();
+        assert_eq!((c.watched, c.settled, c.failures.len()), (0, 0, 0), "{c:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

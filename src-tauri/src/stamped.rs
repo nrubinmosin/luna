@@ -44,14 +44,24 @@ type Identity = Option<SystemTime>;
 /// The stamp of the file at `path`, None where it cannot be read.
 pub fn stamp(path: &Path) -> Option<Stamp> {
     let m = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        (m.dev(), m.ino())
-    };
-    #[cfg(not(unix))]
-    let identity = m.created().ok();
-    Some(Stamp { len: m.len(), modified: m.modified().ok(), identity })
+    Some(Stamp::of(&m))
+}
+
+impl Stamp {
+    pub(crate) fn of(m: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        };
+        #[cfg(not(unix))]
+        let identity = m.created().ok();
+        Self { len: m.len(), modified: m.modified().ok(), identity }
+    }
+
+    pub(crate) fn grew_from(self, old: Self) -> bool {
+        self.identity == old.identity && self.len > old.len
+    }
 }
 
 /// How long a file must have stood unchanged for what was read of it to be

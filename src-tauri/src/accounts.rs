@@ -68,13 +68,14 @@ pub fn list_accounts() -> Result<Vec<AccountInfo>, String> {
         Some(path) => PathBuf::from(path),
         None => default_root(crate::paths::is_test(), &crate::paths::data_dir(), dirs::document_dir())?,
     };
+    let root_id = (!snapshot.provider_account_health.is_empty()).then(|| folder_identity(&root.to_string_lossy())).flatten();
     let mut out = vec![];
     for provider in Provider::ALL {
         out.extend(list_in(&root.join(provider.accounts_dir()), provider)?);
     }
     // An unavailable root says nothing about accounts on it.
-    if root.is_dir() {
-        crate::account_blocks::prune(&out, &snapshot);
+    if let Some(id) = root_id.filter(|id| folder_identity(&root.to_string_lossy()).as_ref() == Some(id)) {
+        crate::account_blocks::prune(&id, &out, &snapshot);
     }
     out.sort_by(|a, b| a.provider.index().cmp(&b.provider.index()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(out)

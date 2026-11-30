@@ -406,6 +406,7 @@ fn refresh_with(
         Outcome::Failed(e)
     };
     let account_dir = crate::accounts::folder_identity(account_path);
+    let requested_at = now_ms();
     let resp = match exchange(oauth, &rt) {
         Ok(r) => r,
         // The locks may have lapsed meanwhile, and a CLI taken them and
@@ -438,7 +439,6 @@ fn refresh_with(
         }
         Err(Exchange::Failed(e)) => return fail(e),
         Err(Exchange::AccountOnHold(code)) => {
-            let at = now_ms();
             if reached.elapsed() >= within
                 || account_dir.is_none()
                 || crate::accounts::folder_identity(account_path) != account_dir
@@ -447,8 +447,9 @@ fn refresh_with(
                 return Outcome::Failed("could not confirm the account hold against the current credentials".into());
             }
             crate::account_blocks::observe(
+                account_path,
                 account_dir.as_deref(),
-                crate::account_blocks::Observation { at, blocked: Some(crate::account_blocks::Reason::AccountOnHold) },
+                crate::account_blocks::Observation { at: requested_at, blocked: Some(crate::account_blocks::Reason::AccountOnHold) },
             );
             return fail(format!("{code} account on hold"));
         }
@@ -567,8 +568,18 @@ mod tests {
         assert!(crate::account_blocks::for_account(crate::provider::Provider::Claude, &path).is_none());
         let out = refresh_with(&path, true, SIGN_OUT_WITHIN, |_, _| Err(Exchange::AccountOnHold(400)));
         assert!(matches!(out, Outcome::Failed(_)));
-        assert_eq!(crate::settings::get().provider_account_health[&id].blocked, Some(crate::account_blocks::Reason::AccountOnHold));
+        assert_eq!(
+            crate::settings::get().provider_account_health[&id].observation.blocked,
+            Some(crate::account_blocks::Reason::AccountOnHold)
+        );
         assert_eq!(read(&path).unwrap(), latest);
+        let hold_after_reply = |_: &Value, _: &str| {
+            let success = crate::account_blocks::Observation { at: now_ms() + 50, blocked: None };
+            crate::account_blocks::observe(&path, Some(&id), success);
+            Err(Exchange::AccountOnHold(400))
+        };
+        assert!(matches!(refresh_with(&path, true, SIGN_OUT_WITHIN, hold_after_reply), Outcome::Failed(_)));
+        assert_eq!(crate::settings::get().provider_account_health[&id].observation.blocked, None, "a reply during refresh wins");
         crate::settings::update(|s| {
             s.provider_account_health.remove(&id);
         })
