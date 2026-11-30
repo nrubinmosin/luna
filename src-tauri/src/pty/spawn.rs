@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::io::Read;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 
 const SCROLLBACK_CAP: usize = 2 * 1024 * 1024;
 /// Let the buffer run this far past the cap before trimming, so the trim costs
@@ -491,8 +491,7 @@ pub(super) async fn spawn(
             return Err(e.to_string());
         }
     };
-    let child = Arc::new(Mutex::new(child));
-    let chat_exit = Arc::new(ChatExit { child: Arc::clone(&child), job: job.clone(), pid, swept: Once::new() });
+    let child = Arc::new(Mutex::new(ChatExit::new(child, &id, job.clone(), login)));
 
     // A respawn is a new process and, for Codex, a new rollout file.
     if provider == Provider::Codex {
@@ -561,7 +560,7 @@ pub(super) async fn spawn(
         let modes = Arc::clone(&modes);
         let alive = Arc::clone(&alive);
         let last_output_ms = Arc::clone(&last_output_ms);
-        let chat_exit = Arc::clone(&chat_exit);
+        let child = Arc::clone(&child);
         let size = Arc::clone(&size);
         let reader_end = Arc::clone(&reader_end);
 
@@ -669,11 +668,13 @@ pub(super) async fn spawn(
             // of the session is on its way before the exit event goes out.
             drop(tx);
             let Ok(id) = emitter.join() else {
-                let _ = chat_exit.exit_code(&reading);
+                // The reader cannot publish or let the watcher rely on
+                // `alive` here. It still owes this launch its exit sweep.
+                let _ = exit_code(&child);
                 reader_end.finish(|| {});
                 return;
             };
-            let code = chat_exit.exit_code(&id);
+            let code = exit_code(&child);
             drop(on_account);
             drop(on_version);
             // For the canary over a new CLI version's first sessions, with the
@@ -717,8 +718,9 @@ pub(super) async fn spawn(
     {
         let id = id.clone();
         let alive = Arc::clone(&alive);
+        let child = Arc::clone(&child);
         std::thread::spawn(move || {
-            chat_exit.watch(&id, &alive, || {
+            watch_exit(&child, &id, &alive, || {
                 let pm = manager();
                 let mut sessions = pm.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(s) = sessions.get_mut(&id).filter(|s| Arc::ptr_eq(&s.alive, &alive)) {
@@ -846,90 +848,141 @@ pub(super) fn say_exit(generations: &mut std::collections::HashMap<String, u64>,
     said::note(&format!("exit {id}"));
 }
 
-/// Both the output reader and the process watch can be first to see the
-/// CLI's exit. They share the sweep so it happens before either needs the
-/// terminal's output to end.
-struct ChatExit {
-    child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
+/// The sole reaper for this launch. The output reader, process watch and
+/// explicit stops all poll it under the same lock. Until it has reaped the
+/// CLI its PID cannot belong to another child of the core.
+pub(super) struct ChatExit {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
     job: Option<Arc<crate::procs::Job>>,
-    pid: Option<u32>,
-    swept: Once,
+    id: String,
+    login: bool,
+    status: Option<portable_pty::ExitStatus>,
+    #[cfg(unix)]
+    lost_child: bool,
 }
 
 impl ChatExit {
-    fn try_wait(&self, id: &str) -> std::io::Result<Option<portable_pty::ExitStatus>> {
-        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+    pub(super) fn new(
+        child: Box<dyn portable_pty::Child + Send + Sync>,
+        id: &str,
+        job: Option<Arc<crate::procs::Job>>,
+        login: bool,
+    ) -> Self {
+        Self {
+            child,
+            job,
+            id: id.to_string(),
+            login,
+            status: None,
+            #[cfg(unix)]
+            lost_child: false,
+        }
+    }
+
+    pub(super) fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        if let Some(status) = &self.status {
+            return Ok(Some(status.clone()));
+        }
         // Off Windows a group still belongs to this CLI while it is
-        // unreaped. Keep the wait lock across the look, sweep and reap.
+        // unreaped. Holding the launch lock also keeps stop signals on the
+        // original child, whether they are sent by keys or by signal.
         #[cfg(unix)]
-        if let Some(pid) = self.pid.filter(|_| !self.swept.is_completed()) {
-            match exited_unreaped(pid) {
-                Some(false) => return Ok(None),
-                Some(true) => self.sweep(id),
-                None => {}
+        if let Some(pid) = self.child.process_id() {
+            if self.lost_child {
+                return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
             }
+            match exited_unreaped(pid) {
+                Ok(false) => return Ok(None),
+                Ok(true) => self.sweep(Some(pid)),
+                Err(err) => {
+                    self.lost_child = err.raw_os_error() == Some(libc::ECHILD);
+                    return Err(err);
+                }
+            }
+            let status = self.child.wait().inspect_err(|_| self.lost_child = true)?;
+            self.status = Some(status.clone());
+            return Ok(Some(status));
         }
-        let status = child.try_wait()?;
-        #[cfg(windows)]
+        let status = self.child.try_wait()?;
         if status.is_some() {
-            self.sweep(id);
+            self.sweep(self.child.process_id());
         }
+        self.status = status.clone();
         Ok(status)
     }
 
-    fn sweep(&self, id: &str) {
-        self.swept.call_once(|| {
-            let who = crate::agents::label(id);
-            let ended = self.job.as_deref().zip(self.pid).and_then(|(job, pid)| crate::procs::end_exited_chat(job, pid));
-            match ended {
-                Some(ended) if !ended.is_empty() => {
-                    crate::log::info("pty", &format!("{who}: ended what its CLI left running: {}", ended.join(", ")));
-                }
-                None => crate::log::warn("pty", &format!("{who}: its CLI exited but its job could not be listed for cleanup")),
-                _ => {}
+    fn sweep(&self, pid: Option<u32>) {
+        if self.login {
+            return;
+        }
+        let who = &self.id;
+        let Some((job, pid)) = self.job.as_deref().zip(pid) else {
+            crate::log::warn("pty", &format!("{who}: its CLI exited without a job to clean up"));
+            return;
+        };
+        let swept = crate::procs::end_exited_chat(job, pid);
+        if !swept.ended.is_empty() {
+            crate::log::info("pty", &format!("{who}: ended what its CLI left running: {}", swept.ended.join(", ")));
+        }
+        match swept.remaining {
+            Some(remaining) if !remaining.is_empty() => {
+                crate::log::warn("pty", &format!("{who}: its CLI exited with processes still in its job: {}", remaining.join(", ")));
             }
-        });
-    }
-
-    /// Poll rather than wait with the lock held: an explicit shutdown needs
-    /// the same lock to decide whether it still has a process to signal.
-    fn exit_code(&self, id: &str) -> Option<u32> {
-        loop {
-            match self.try_wait(id) {
-                Ok(Some(status)) => return Some(status.exit_code()),
-                Ok(None) => {}
-                Err(_) => return None,
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            None => crate::log::warn("pty", &format!("{who}: its CLI exited but its job could not be listed safely for cleanup")),
+            _ => {}
         }
     }
+}
 
-    fn watch(&self, id: &str, alive: &AtomicBool, close_input: impl FnOnce()) {
-        while alive.load(Ordering::SeqCst) {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            if matches!(self.try_wait(id), Ok(None)) {
-                continue;
-            }
-            // Timed for the canary here, within the second, while the last
-            // output may still be on its way.
-            crate::cli::session_exited(id);
-            close_input();
-            break;
+/// Poll rather than wait with the lock held: an explicit shutdown needs
+/// the same lock to decide whether it still has a process to signal.
+fn exit_code(child: &Mutex<ChatExit>) -> Option<u32> {
+    loop {
+        match child.lock().unwrap_or_else(|e| e.into_inner()).try_wait() {
+            Ok(Some(status)) => return Some(status.exit_code()),
+            Ok(None) => {}
+            Err(_) => return None,
         }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn watch_exit(child: &Mutex<ChatExit>, id: &str, alive: &AtomicBool, close_input: impl FnOnce()) {
+    while alive.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if matches!(child.lock().unwrap_or_else(|e| e.into_inner()).try_wait(), Ok(None)) {
+            continue;
+        }
+        // Timed for the canary here, while the last output may still be on
+        // its way.
+        crate::cli::session_exited(id);
+        close_input();
+        break;
     }
 }
 
 #[cfg(unix)]
-fn exited_unreaped(pid: u32) -> Option<bool> {
+fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
     // SAFETY: waitid writes a siginfo_t. WNOWAIT leaves the child waitable
     // for portable-pty to collect its status. A non-child is refused.
     let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
     let result = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
     if result == 0 {
-        return Some(info.si_signo == libc::SIGCHLD);
+        // SAFETY: waitid fills the PID on an exit. Zero means nothing to reap.
+        let observed = unsafe { info.si_pid() };
+        return match observed {
+            0 => Ok(false),
+            found if found as u32 == pid => Ok(true),
+            _ => Err(std::io::Error::from_raw_os_error(libc::ECHILD)),
+        };
     }
     // Try again before reaping if the peek was interrupted.
-    (std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted).then_some(false)
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::Interrupted {
+        Ok(false)
+    } else {
+        Err(err)
+    }
 }
 
 /// What the tests' sessions said, in order, across threads: an exit
@@ -1063,8 +1116,7 @@ mod tests {
         let pid = child.id();
         let cli_started = crate::procs::started_of(pid).unwrap();
         let job = Arc::new(crate::procs::adopt(pid).unwrap());
-        let exit =
-            ChatExit { child: Arc::new(Mutex::new(Box::new(child))), job: Some(Arc::clone(&job)), pid: Some(pid), swept: Once::new() };
+        let child = Mutex::new(ChatExit::new(Box::new(child), "exited-child-test", Some(Arc::clone(&job)), false));
         #[cfg(windows)]
         let mut unrelated = crate::procs::testkit::Kids(vec![crate::procs::testkit::idler(30)]);
         #[cfg(windows)]
@@ -1078,7 +1130,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         let left = members()[0].0;
-        assert!(matches!(exit.try_wait("exited-child-test"), Ok(None)));
+        assert!(matches!(child.lock().unwrap().try_wait(), Ok(None)));
 
         input.write_all(b"quit\r\n").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1088,9 +1140,9 @@ mod tests {
         }
         assert!(!crate::procs::gone(left.pid, left.started_ms), "the CLI left the child running");
         let mut closed = false;
-        exit.watch("exited-child-test", &AtomicBool::new(true), || closed = true);
+        watch_exit(&child, "exited-child-test", &AtomicBool::new(true), || closed = true);
         assert!(closed);
-        assert_eq!(exit.exit_code("exited-child-test"), Some(7));
+        assert_eq!(exit_code(&child), Some(7));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !crate::procs::gone(left.pid, left.started_ms) || !members().is_empty() {
             assert!(Instant::now() < deadline, "the chat's job must be empty after its CLI exits");
@@ -1101,6 +1153,129 @@ mod tests {
             assert!(unrelated.0[0].try_wait().unwrap().is_none(), "a process in another job must survive");
             assert!(!crate::procs::children(Some(&unrelated_job), None).is_empty());
         }
+    }
+
+    #[cfg(unix)]
+    fn within(mut ready: impl FnMut() -> bool, why: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "{why}");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pty_exit_is_swept_before_the_first_waiter_reaps_it() {
+        use std::io::Write;
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        struct Idler(std::process::Child);
+        impl Drop for Idler {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let marked = |key: &str, has_display| {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30")
+                .env(crate::keeper::MARK, crate::keeper::mark_of(key))
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if has_display {
+                cmd.env("DISPLAY", ":0");
+            }
+            // SAFETY: setsid is async-signal-safe. Each fixture is in its
+            // own session, as if it detached before the CLI went away.
+            unsafe { cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+            Idler(cmd.spawn().unwrap())
+        };
+        let key = "pty-before-reap/1";
+        let mut detached = marked(key, false);
+        let mut graphical = marked(key, true);
+        let mut next_launch = marked("pty-before-reap/2", false);
+
+        let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "trap '' HUP; read go; sleep 30 & read stop; exit 7"]);
+        cmd.env_remove(crate::keeper::MARK);
+        let cli = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let pid = cli.process_id().unwrap();
+        let job = Arc::new(crate::procs::adopt(pid).unwrap());
+        let mut input = pair.master.take_writer().unwrap();
+        input.write_all(b"start\n").unwrap();
+        let mut group_child = None;
+        within(
+            || {
+                group_child = crate::procs::listed(Some(&job), Some(pid)).unwrap().into_iter().next().map(|(process, _)| process);
+                group_child.is_some()
+            },
+            "the CLI started an unmarked process in its PTY session",
+        );
+        let group_child = group_child.unwrap();
+        crate::procs::marked(&job, key);
+        within(
+            || crate::procs::listed(Some(&job), Some(pid)).unwrap().iter().any(|(p, _)| p.pid == detached.0.id()),
+            "the detached process is in the launch's job by its mark",
+        );
+
+        struct CheckedReap {
+            cli: Box<dyn portable_pty::Child + Send + Sync>,
+            group_child: crate::procs::ProcRead,
+        }
+        impl std::fmt::Debug for CheckedReap {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("CheckedReap").field("pid", &self.cli.process_id()).finish()
+            }
+        }
+        impl portable_pty::ChildKiller for CheckedReap {
+            fn kill(&mut self) -> std::io::Result<()> {
+                self.cli.kill()
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                self.cli.clone_killer()
+            }
+        }
+        impl portable_pty::Child for CheckedReap {
+            fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+                panic!("a PTY child is reaped only after the shared exit check");
+            }
+            fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+                assert!(exited_unreaped(self.process_id().unwrap())?);
+                let p = self.group_child;
+                assert!(crate::procs::gone(p.pid, p.started_ms), "the group child was ended before the CLI was reaped");
+                self.cli.wait()
+            }
+            fn process_id(&self) -> Option<u32> {
+                self.cli.process_id()
+            }
+        }
+        let cli = Box::new(CheckedReap { cli, group_child });
+        let child = Mutex::new(ChatExit::new(cli, key, Some(job), false));
+        input.write_all(b"quit\n").unwrap();
+        // An explicit stop wins the first poll, before any reader or watcher.
+        within(
+            || child.lock().unwrap().try_wait().unwrap().is_some_and(|status| status.exit_code() == 7),
+            "the first waiter observed exit code 7",
+        );
+        assert_eq!(exit_code(&child), Some(7), "the reader gets the cached result");
+        assert!(detached.0.try_wait().unwrap().is_some());
+        assert!(graphical.0.try_wait().unwrap().is_none());
+        assert!(next_launch.0.try_wait().unwrap().is_none());
+
+        let login = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let login_job = Arc::new(crate::procs::adopt(login.id()).unwrap());
+        crate::procs::marked(&login_job, "pty-before-reap/2");
+        let login = Mutex::new(ChatExit::new(Box::new(login), "pty-login-exit", Some(login_job), true));
+        assert_eq!(exit_code(&login), Some(0));
+        assert!(next_launch.0.try_wait().unwrap().is_none(), "a login's marked process is left running");
     }
 
     /// The output read in pieces of any length and sent in events cut at

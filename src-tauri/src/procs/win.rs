@@ -2,7 +2,7 @@
 //! its members and what the CLI's walk finds without one, each process's counters,
 //! windows and name, and ending one.
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     TH32CS_SNAPTHREAD, THREADENTRY32,
@@ -301,7 +301,7 @@ fn end_checked(pid: u32, started_ms: u64, job: Option<&Job>) -> bool {
 }
 
 /// The pids that own a visible top-level window.
-pub fn windowed() -> std::collections::HashSet<u32> {
+pub fn windowed() -> Option<std::collections::HashSet<u32>> {
     use windows::Win32::Foundation::{HWND, LPARAM};
     unsafe extern "system" fn each(hwnd: HWND, out: LPARAM) -> windows::core::BOOL {
         // SAFETY: `out` is the set passed below, alive for the whole
@@ -309,7 +309,9 @@ pub fn windowed() -> std::collections::HashSet<u32> {
         unsafe {
             if IsWindowVisible(hwnd).as_bool() {
                 let mut pid = 0u32;
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 {
+                    return windows::core::BOOL(0);
+                }
                 (*(out.0 as *mut std::collections::HashSet<u32>)).insert(pid);
             }
         }
@@ -318,29 +320,31 @@ pub fn windowed() -> std::collections::HashSet<u32> {
     let mut out = std::collections::HashSet::new();
     // SAFETY: the callback only writes into `out`, which outlives the call.
     unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize));
+        EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize)).ok()?;
     }
-    out
+    Some(out)
 }
 
 /// (pid, parent pid) of every process now.
-pub fn parents() -> Vec<(u32, u32)> {
+pub fn parents() -> Option<Vec<(u32, u32)>> {
     let mut edges = Vec::new();
     // SAFETY: as in `descendants`.
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return edges };
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
         let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        if Process32FirstW(snap, &mut e).is_ok() {
+        let listed = if Process32FirstW(snap, &mut e).is_ok() {
             loop {
                 edges.push((e.th32ProcessID, e.th32ParentProcessID));
-                if Process32NextW(snap, &mut e).is_err() {
-                    break;
+                if let Err(err) = Process32NextW(snap, &mut e) {
+                    break err.code() == windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0);
                 }
             }
-        }
+        } else {
+            false
+        };
         let _ = CloseHandle(snap);
+        listed.then_some(edges)
     }
-    edges
 }
 
 /// Every pid in the job right now, the CLI itself included; None when Windows
@@ -380,6 +384,20 @@ fn members(job: &Job) -> Option<Vec<u32>> {
 /// will not list. One gone between the list and the read is left out.
 pub fn list(job: &Job) -> Option<Vec<(super::ProcRead, String)>> {
     Some(named(members(job)?))
+}
+
+/// Ending a job needs every live member's identity to apply the window
+/// policy. A missing name can be reported by PID.
+pub(super) fn list_for_exit(job: &Job, cli: u32) -> Option<Vec<(super::ProcRead, String)>> {
+    let mut all = Vec::new();
+    for pid in members(job)?.into_iter().filter(|pid| *pid != cli) {
+        match read_named(pid) {
+            Some((process, name)) => all.push((process, name.unwrap_or_else(|| format!("pid {pid}")))),
+            None if !members(job)?.contains(&pid) => {}
+            None => return None,
+        }
+    }
+    Some(all)
 }
 
 /// `list` for a CLI that could not be put in a job: the processes below it by

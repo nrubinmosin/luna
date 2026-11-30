@@ -278,10 +278,6 @@ pub fn also_marked(job: &Job, var: &str, value: &str) {
 /// hangs from them, and what carries its mark (`MARK`, `also`). None where
 /// there is nothing to look with: not known is not empty.
 pub fn listed(job: &Job) -> Option<Vec<(u32, u64, String)>> {
-    list_members(job, |_| false)
-}
-
-fn list_members(job: &Job, extra: impl Fn(&Proc) -> bool) -> Option<Vec<(u32, u64, String)>> {
     let pids = os::pids().filter(|pids| !pids.is_empty())?;
     let all: Vec<Proc> = pids.into_iter().filter_map(os::read).collect();
     let (leaders, mark, also) = {
@@ -294,21 +290,60 @@ fn list_members(job: &Job, extra: impl Fn(&Proc) -> bool) -> Option<Vec<(u32, u6
                 .is_some_and(|env| mark.as_deref().is_some_and(|m| holds(&env, m)) || also.as_deref().is_some_and(|a| holds(&env, a)))
     };
     let me = std::process::id() as i32;
-    Some(members(&all, &leaders, me, |p| extra(p) || marked(p)).into_iter().map(|p| (p.pid as u32, p.started, p.name.clone())).collect())
+    Some(members(&all, &leaders, me, marked).into_iter().map(|p| (p.pid as u32, p.started, p.name.clone())).collect())
 }
 
 /// With the exited CLI still unreaped, its pid cannot name another group
 /// or session. This also finds members that cleared the chat's mark.
 /// The caller holds the child's wait lock from observing exit to reaping it.
-pub fn end_exited_chat(job: &Job, pid: u32) -> Option<Vec<String>> {
+pub fn end_exited_chat(job: &Job, pid: u32) -> crate::procs::ExitSweep {
+    use crate::procs::{ExitSweep, EXIT_SWEEP_BUDGET, EXIT_SWEEP_RETRY};
+
     let root = pid as i32;
-    Some(
-        list_members(job, |p| p.group == root || p.session == root)?
-            .into_iter()
-            .filter(|(member, started, _)| *member != pid && end_listed(*member, *started))
-            .map(|(_, _, name)| name)
-            .collect(),
-    )
+    let me = std::process::id() as i32;
+    let mark = job.state().marked_as.as_ref().map(|id| format!("{MARK}={}", mark_of(id)));
+    let member = |p: &Proc| {
+        p.pid > 1
+            && p.pid != root
+            && p.pid != me
+            && (p.group == root || p.session == root || mark.as_deref().is_some_and(|mark| detached_chat_member(p.pid, mark)))
+    };
+    let deadline = Instant::now() + EXIT_SWEEP_BUDGET;
+    let mut ended = Vec::new();
+    let remaining = loop {
+        let Some(pids) = os::pids().filter(|pids| !pids.is_empty()) else { break None };
+        let left: Vec<Proc> = pids.into_iter().filter_map(os::read).filter(&member).collect();
+        if left.is_empty() || Instant::now() >= deadline {
+            break Some(left.into_iter().map(|p| format!("{} (pid {})", p.name, p.pid)).collect());
+        }
+        let Some(stopped) = freeze_and_end_checked(
+            |all| all.iter().filter(|p| member(p)).cloned().collect(),
+            |p, which| os::signal_checked(p, which, member),
+            Some(deadline),
+        ) else {
+            break None;
+        };
+        for p in stopped {
+            if !ended.contains(&p.name) {
+                ended.push(p.name);
+            }
+        }
+        std::thread::sleep(EXIT_SWEEP_RETRY);
+    };
+    ExitSweep { ended, remaining }
+}
+
+/// A browser opened from a chat can keep the mark. A detached process that
+/// also carries a display address is treated as a program the user opened.
+fn detached_chat_member(pid: i32, mark: &str) -> bool {
+    os::environment(pid).is_some_and(|env| {
+        holds(&env, mark)
+            && !env.split(|b| *b == 0).any(|var| {
+                [b"DISPLAY=".as_slice(), b"WAYLAND_DISPLAY=".as_slice()]
+                    .iter()
+                    .any(|prefix| var.strip_prefix(*prefix).is_some_and(|value| !value.is_empty()))
+            })
+    })
 }
 
 /// What of the job (`listed`) the turn whose process was `cli` started, read

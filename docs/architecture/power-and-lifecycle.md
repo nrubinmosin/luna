@@ -220,21 +220,27 @@ Only a helper's job is tied to the core (`procs::tie`,
 a core dies, a helper's has none and would run on unowned. Every orderly exit
 lets go first (`let_go`, `Drop for Job`); only a core's death kills windows a
 helper's turn opened. When a session goes (delete, kill, Quit, a respawn),
-`procs::end_leftovers` ends what is still in its job, sparing windowed programs
-(`listed_to_end`: the one place a window is looked for, since a program with one
-is the user's to keep; liveness counts it, so what is spared still holds the
-session active until it is closed).
+the cleanup ends what is still in its job, sparing visible Windows programs
+and their descendants. Liveness still counts a spared program for as long as
+the session tracks it.
 
-When a chat's CLI exits on its own, the process watch or the PTY reader
-sweeps that launch's job before reporting the exit. A leftover can hold the
-PTY open, so the sweep also runs while the reader is still draining it.
-Windows uses the same window policy as an explicit stop and rechecks
-membership on the process handle before ending it. On Unix the sweep runs
-before reaping the CLI, while its PID still identifies its process group
-and session. Its environment mark also finds processes that left both, and
-each launch has its own mark so the next CLI is outside an earlier sweep.
-If the job cannot be listed, Luna logs a warning. The exit status still
-comes from the CLI. A helper keeps its job and any leftovers between turns.
+Each chat launch has one reaper shared by the process watch, PTY reader,
+and explicit stop. The first to confirm exit sweeps the job and caches the
+CLI's status. The process watch can do this while a leftover holds the PTY
+open. Login skips the exit sweep so its browser can remain open.
+
+Windows spares visible windows and their descendants and rechecks job
+membership on the handle it terminates. A failed job, window, or parent
+listing skips the pass. Unix sweeps before reaping, while the CLI's PID
+still identifies its group and session. It also looks for each launch's
+distinct environment mark on detached processes. A detached process with
+a display address (`DISPLAY` or `WAYLAND_DISPLAY`) is treated as a GUI
+program, even if it is headless. Group membership or the mark is checked
+again before stopping or killing a candidate. Unix freezes eligible
+processes before ending them to catch more of what they fork. Both
+paths re-list within a bounded budget and log candidates still running
+or a failed listing. A helper
+keeps its job and any leftovers between turns.
 
 Off Windows the tie is the **keeper** (`keeper/`): this exe with `--keep-ties`,
 one per core once a helper has a turn, reading a pipe only the core writes; EOF

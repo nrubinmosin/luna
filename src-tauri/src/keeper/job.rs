@@ -63,11 +63,33 @@ fn tree(all: &[Proc], root: i32, me: i32, child_of: Option<i32>) -> Vec<&Proc> {
 /// that finds nothing new counts only if all were still by the time it began.
 /// Returns what it ended; None with nothing to look with.
 fn freeze_and_end(look: impl Fn(&[Proc]) -> Vec<Proc>) -> Option<Vec<Proc>> {
-    let mut frozen: Vec<Proc> = Vec::new();
+    freeze_and_end_checked(look, |p, which| os::signal_checked(p, which, |_| true), None)
+}
+
+/// The chat exit sweep supplies a membership check for both signals. Thaw
+/// what we stopped if a read fails or the process no longer qualifies.
+pub(super) fn freeze_and_end_checked(
+    look: impl Fn(&[Proc]) -> Vec<Proc>,
+    signal: impl Fn(&Proc, i32) -> bool,
+    deadline: Option<Instant>,
+) -> Option<Vec<Proc>> {
+    let mut frozen: Vec<(Proc, bool)> = Vec::new();
     for _ in 0..FREEZE_LOOKS {
-        let all_still = frozen.iter().all(|p| !is_still(p) || os::stopped(p.pid));
-        let all: Vec<Proc> = os::pids()?.into_iter().filter_map(os::read).collect();
-        let new: Vec<Proc> = look(&all).into_iter().filter(|p| !frozen.iter().any(|f| f.pid == p.pid && f.started == p.started)).collect();
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break;
+        }
+        let all_still = frozen.iter().all(|(p, _)| !is_still(p) || os::stopped(p.pid));
+        let Some(all) = os::pids().filter(|pids| !pids.is_empty()) else {
+            for (p, stopped_here) in &frozen {
+                if *stopped_here {
+                    os::signal(p, libc::SIGCONT);
+                }
+            }
+            return None;
+        };
+        let all: Vec<Proc> = all.into_iter().filter_map(os::read).collect();
+        let new: Vec<Proc> =
+            look(&all).into_iter().filter(|p| !frozen.iter().any(|(f, _)| f.pid == p.pid && f.started == p.started)).collect();
         if new.is_empty() {
             if all_still {
                 break;
@@ -75,14 +97,22 @@ fn freeze_and_end(look: impl Fn(&[Proc]) -> Vec<Proc>) -> Option<Vec<Proc>> {
             std::thread::sleep(Duration::from_millis(1));
         }
         for p in new {
-            os::signal(&p, libc::SIGSTOP);
-            frozen.push(p);
+            if os::stopped(p.pid) {
+                frozen.push((p, false));
+            } else if signal(&p, libc::SIGSTOP) {
+                frozen.push((p, true));
+            }
         }
     }
-    for p in &frozen {
-        os::signal(p, libc::SIGKILL);
+    let mut ended = Vec::new();
+    for (p, stopped_here) in frozen {
+        if signal(&p, libc::SIGKILL) {
+            ended.push(p);
+        } else if stopped_here {
+            os::signal(&p, libc::SIGCONT);
+        }
     }
-    Some(frozen)
+    Some(ended)
 }
 
 /// Ends a process and all that hangs from it, the way `taskkill /T` does: what
@@ -144,6 +174,12 @@ pub(super) fn end_job(job: &Record, by_thread: &HashSet<(i32, u64)>, within: Dur
             return (false, ended);
         };
         if found.is_empty() {
+            // A member that refused a signal can still be there.
+            let Some(pids) = os::pids() else { return (false, ended) };
+            let all: Vec<Proc> = pids.into_iter().filter_map(os::read).collect();
+            if !members(&all, &job.leaders, me, marked).is_empty() {
+                return (false, ended);
+            }
             return (true, ended);
         }
         for p in found {

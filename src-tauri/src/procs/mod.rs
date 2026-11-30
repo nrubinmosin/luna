@@ -104,7 +104,7 @@ fn listed_to_end(job: Option<&Job>, root: Option<u32>) -> Option<Vec<(ProcRead, 
     if all.is_empty() {
         return Some(all);
     }
-    Some(unshown(all, &imp::windowed(), &imp::parents()))
+    Some(unshown(all, &imp::windowed()?, &imp::parents()?))
 }
 
 fn unshown(all: Vec<(ProcRead, String)>, windowed: &std::collections::HashSet<u32>, edges: &[(u32, u32)]) -> Vec<(ProcRead, String)> {
@@ -180,17 +180,40 @@ pub fn end_leftovers(job: &Job, keep: Option<u32>) -> Vec<String> {
     end_all(&listed_to_end(Some(job), keep).unwrap_or_default())
 }
 
-/// The same window policy as an explicit stop. A spontaneous exit has
-/// no live CLI to walk from, so an unreadable job is reported to the caller.
+pub struct ExitSweep {
+    pub ended: Vec<String>,
+    /// None if membership or the platform's exclusions could not be read.
+    pub remaining: Option<Vec<String>>,
+}
+
+pub const EXIT_SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+pub const EXIT_SWEEP_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Re-list between passes: a member can fork before its termination takes
+/// effect, and TerminateProcess can return before the process is gone.
 #[cfg(windows)]
-pub fn end_exited_chat(job: &Job, pid: u32) -> Option<Vec<String>> {
-    Some(
-        listed_to_end(Some(job), Some(pid))?
-            .into_iter()
-            .filter(|(p, _)| imp::end_in_job(job, p.pid, p.started_ms))
-            .map(|(_, name)| name)
-            .collect(),
-    )
+pub fn end_exited_chat(job: &Job, pid: u32) -> ExitSweep {
+    let deadline = std::time::Instant::now() + EXIT_SWEEP_BUDGET;
+    let mut ended = Vec::new();
+    let remaining = loop {
+        let Some(all) = imp::list_for_exit(job, pid) else { break None };
+        if all.is_empty() {
+            break Some(Vec::new());
+        }
+        let Some(windows) = imp::windowed() else { break None };
+        let Some(parents) = imp::parents() else { break None };
+        let left = unshown(all, &windows, &parents);
+        if left.is_empty() || std::time::Instant::now() >= deadline {
+            break Some(left.into_iter().map(|(_, name)| name).collect());
+        }
+        for (p, name) in left {
+            if imp::end_in_job(job, p.pid, p.started_ms) && !ended.contains(&name) {
+                ended.push(name);
+            }
+        }
+        std::thread::sleep(EXIT_SWEEP_RETRY);
+    };
+    ExitSweep { ended, remaining }
 }
 
 #[cfg(unix)]
@@ -222,7 +245,7 @@ pub fn end_tree_of(job: &Job, cli: u32, since_ms: u64) -> Vec<String> {
 #[cfg(windows)]
 fn tree_by_parents(job: &Job, cli: u32, since_ms: u64) -> Vec<(ProcRead, String)> {
     let reads = listed_to_end(Some(job), None).unwrap_or_default();
-    let edges = imp::parents();
+    let Some(edges) = imp::parents() else { return Vec::new() };
     let parent_of = |pid: u32| edges.iter().find(|(p, _)| *p == pid).map(|(_, ppid)| *ppid);
     let of_cli = |r: &ProcRead| {
         if r.started_ms < since_ms {
