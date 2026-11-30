@@ -293,7 +293,7 @@ pub fn background_promoted_as(id: String, error: Option<String>, opening: Option
         };
         let (mut count, mut thread) = (None, None);
         #[cfg(windows)]
-        let mut receipt = None;
+        let mut receipts = Vec::new();
         let handed = crate::agents::take_over(&id, || {
             // A pane may start as soon as the helper entry is gone
             // (pty/start.rs `not_a_helper`). Give the chat its grants first.
@@ -304,7 +304,7 @@ pub fn background_promoted_as(id: String, error: Option<String>, opening: Option
             let mut e = lock().entries.remove(&id)?;
             #[cfg(windows)]
             {
-                receipt = e.kept_job.take();
+                receipts = e.take_receipts();
             }
             count = Some(e.turns_ended);
             thread = e.session.clone();
@@ -321,8 +321,8 @@ pub fn background_promoted_as(id: String, error: Option<String>, opening: Option
             return Err(e);
         }
         #[cfg(windows)]
-        if let Some(receipt) = receipt {
-            save_and_discard(vec![receipt]);
+        if !receipts.is_empty() {
+            save_and_discard(receipts);
         }
         // Its count goes on in the chat's track, so a count anyone was shown of it
         // stays one it has passed.
@@ -623,6 +623,7 @@ pub(super) fn note_left(e: &mut Entry, read: Option<Vec<(crate::procs::ProcRead,
 pub fn lives() -> Vec<(String, crate::activity::Life)> {
     lapse_openings(std::time::Instant::now());
     watch_waiting();
+    let mut moved = false;
     #[cfg(windows)]
     {
         let receipts: Vec<_> = {
@@ -630,7 +631,15 @@ pub fn lives() -> Vec<(String, crate::activity::Life)> {
             if r.closed {
                 Vec::new()
             } else {
-                r.entries.iter_mut().filter_map(|(id, e)| finish_job_handoff(id, e)).collect()
+                r.entries
+                    .iter_mut()
+                    .flat_map(|(id, e)| {
+                        let unlisted = e.left_unlisted;
+                        let retired = finish_job_handoff(id, e);
+                        moved |= unlisted != e.left_unlisted;
+                        retired
+                    })
+                    .collect()
             }
         };
         if !receipts.is_empty() {
@@ -639,10 +648,9 @@ pub fn lives() -> Vec<(String, crate::activity::Life)> {
     }
     // Its CLIs' asks on stdout nobody answered in time are refused, and those
     // that can no longer be answered go (ask.rs `expire_asks`).
-    let asks_gone = expire_asks();
+    moved |= expire_asks();
     let jobs: Vec<(String, std::sync::Arc<crate::procs::Job>)> =
         lock().entries.iter().filter(|(_, e)| e.run.is_none()).filter_map(|(id, e)| Some((id.clone(), e.job.clone()?))).collect();
-    let mut moved = asks_gone;
     for (id, job) in jobs {
         // Read with no lock held: it takes a snapshot of every process.
         let read = crate::procs::left_in(&job);

@@ -165,10 +165,11 @@ struct Entry {
     job: Option<std::sync::Arc<crate::procs::Job>>,
     /// An untied Windows job a keeper holds across an orderly core exit.
     #[cfg(windows)]
-    kept_job: Option<crate::procs::KeptJob>,
-    /// A recovered job's keeper may still own another handle to it.
+    kept_job: Option<JobHandoff>,
+    /// Keepers from earlier handoffs of the same job. Any one can still
+    /// hold a handle after the latest keeper lets go.
     #[cfg(windows)]
-    keeper_release: Option<crate::procs::KeeperRelease>,
+    prior_keepers: Vec<JobHandoff>,
     /// Its turns left something running in that job, when last looked: at the
     /// end of its turn and at every read of the records since (`lives`).
     /// Reading a job takes a process snapshot, too much for every
@@ -182,9 +183,8 @@ struct Entry {
     /// started is in no job, and not known (active) until a walk below each
     /// by parent links finds nothing left (`procs::left_below`).
     outside: Vec<(u32, u64)>,
-    /// This core, leaving, ended what its turns left and found its job empty
-    /// after (`stop_all`): saved, so the next core knows nothing of it runs on
-    /// unseen. Cleared as a turn begins.
+    /// Its last job was confirmed empty or gone. This is saved separately
+    /// from outstanding parent walks and cleared as a turn begins.
     left_seen_out: bool,
     /// What that is, process by process, as last read between turns: what
     /// `luna_session_get` names. Its record counts each as a shell running for
@@ -229,6 +229,34 @@ struct Entry {
     /// Cleared as a turn is claimed. Not saved: a core taking it up asks again.
     waits_since: Option<u64>,
     observed: Observed,
+}
+
+#[cfg(windows)]
+struct JobHandoff {
+    receipt: crate::procs::KeptJob,
+    release: Option<crate::procs::KeeperRelease>,
+}
+
+#[cfg(windows)]
+impl From<crate::procs::KeptJob> for JobHandoff {
+    fn from(receipt: crate::procs::KeptJob) -> Self {
+        Self { receipt, release: None }
+    }
+}
+
+#[cfg(windows)]
+impl Entry {
+    fn has_keeper(&self) -> bool {
+        self.kept_job.is_some() || !self.prior_keepers.is_empty()
+    }
+
+    fn hand_off_job(&mut self, receipt: crate::procs::KeptJob) {
+        self.prior_keepers.extend(self.kept_job.replace(receipt.into()));
+    }
+
+    fn take_receipts(&mut self) -> Vec<crate::procs::KeptJob> {
+        self.kept_job.take().into_iter().chain(self.prior_keepers.drain(..)).map(|keeper| keeper.receipt).collect()
+    }
 }
 
 impl Entry {
@@ -424,7 +452,7 @@ pub fn stop_all(reason: crate::agents::Stop) {
         return;
     }
     #[cfg(windows)]
-    let mut replaced = Vec::new();
+    let mut retired = Vec::new();
     let mut seen_out = Vec::new();
     for (id, job) in jobs {
         end_leftovers(&id, Some(&job));
@@ -442,14 +470,12 @@ pub fn stop_all(reason: crate::agents::Stop) {
                 seen_out.push(id.clone());
             }
             let mut r = lock();
-            if let Some(e) = r.entries.get_mut(&id) {
-                if let Ok(kept) = kept {
-                    replaced.extend(e.kept_job.take());
-                    e.kept_job = kept;
-                    e.keeper_release = None;
+            if let Ok(Some(kept)) = kept {
+                if let Some(e) = r.entries.get_mut(&id) {
+                    e.hand_off_job(kept);
+                } else {
+                    retired.push(kept);
                 }
-            } else if let Ok(Some(kept)) = kept {
-                replaced.push(kept);
             }
             continue;
         }
@@ -461,7 +487,7 @@ pub fn stop_all(reason: crate::agents::Stop) {
         e.left_seen_out = left_seen_out(e, seen_out.contains(id));
     }
     #[cfg(windows)]
-    save_and_discard(replaced);
+    save_and_discard(retired);
     #[cfg(not(windows))]
     let _ = reason;
     #[cfg(not(windows))]
@@ -535,7 +561,7 @@ pub fn reopen() {
             e.tied = tied;
             #[cfg(windows)]
             {
-                e.tied &= e.keeper_release.is_none() && e.outside.is_empty();
+                e.tied &= !e.has_keeper() && e.outside.is_empty();
             }
         }
     }

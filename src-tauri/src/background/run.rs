@@ -47,7 +47,7 @@ pub(crate) fn start_on(
         #[cfg(windows)]
         kept_job: None,
         #[cfg(windows)]
-        keeper_release: None,
+        prior_keepers: Vec::new(),
         left_running: false,
         left_unlisted: false,
         outside: Vec::new(),
@@ -957,24 +957,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
             // known, until a walk below it finds nothing (`outside`). Off
             // Windows a refused `join` is a tie the keeper does not have, the
             // turn listed by its pid all the same.
-            let inside = match &e.job {
-                Some(job) => {
-                    #[cfg(windows)]
-                    if !e.tied {
-                        // Arm the job even while a signaled keeper exits.
-                        // Only record a guaranteed tie after its handle is gone.
-                        e.tied = crate::procs::tie(job, id) && e.keeper_release.is_none() && e.outside.is_empty();
-                    }
-                    let joined = crate::procs::join(job, pid);
-                    e.tied = e.tied && joined;
-                    joined || !cfg!(windows)
-                }
-                None => {
-                    e.job = crate::procs::adopt(pid).map(std::sync::Arc::new);
-                    e.tied = e.job.as_deref().is_some_and(|job| crate::procs::tie(job, id));
-                    e.job.is_some()
-                }
-            };
+            let inside = put_in_job(e, id, pid);
             if !inside {
                 crate::log::warn(
                     "background",
@@ -1064,6 +1047,32 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     Ok(())
 }
 
+fn put_in_job(e: &mut Entry, id: &str, pid: u32) -> bool {
+    if let Some(job) = &e.job {
+        #[cfg(windows)]
+        if !e.tied {
+            // Arm the job before joining the new turn. A keeper may still
+            // hold a handle, so record the tie only once all keepers are out.
+            e.tied = crate::procs::tie(job, id) && !e.has_keeper() && e.outside.is_empty();
+        }
+        let joined = crate::procs::join(job, pid);
+        e.tied &= joined;
+        return joined || !cfg!(windows);
+    }
+    #[cfg(windows)]
+    if e.has_keeper() {
+        // The old job may still be recovered. Walk this turn by parent
+        // while its job handle is unavailable.
+        return false;
+    }
+    e.job = crate::procs::adopt(pid).map(std::sync::Arc::new);
+    e.tied = e.job.as_deref().is_some_and(|job| crate::procs::tie(job, id));
+    if e.job.is_some() {
+        e.left_seen_out = false;
+    }
+    e.job.is_some()
+}
+
 /// A turn's arguments as the log keeps them. The chat's hook URL carries its
 /// secret (an argument that held it would be a `-c` override) and goes in as
 /// what it is.
@@ -1084,6 +1093,34 @@ pub(super) fn stdin_took(e: &mut Entry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_new_windows_turn_rearms_its_untied_job_before_joining() {
+        use crate::procs::testkit::{idler, Kids};
+        use std::time::{Duration, Instant};
+        for provider in [Provider::Claude, Provider::Codex] {
+            let mut kids = Kids(vec![idler(30), idler(30)]);
+            let mut e = entry(provider);
+            e.job = crate::procs::adopt(kids.0[0].id()).map(std::sync::Arc::new);
+            assert!(e.job.is_some() && !e.tied, "{provider:?}: the previous job is untied");
+
+            assert!(put_in_job(&mut e, "rearm", kids.0[1].id()), "{provider:?}: the new turn joins");
+            assert!(e.tied, "{provider:?}: the Windows tie is armed");
+            let job = std::sync::Arc::into_inner(e.job.take().unwrap()).unwrap();
+            let listed = crate::procs::list(&job).unwrap();
+            assert!(kids.0.iter().all(|child| listed.iter().any(|(p, _)| p.pid == child.id())));
+
+            crate::procs::close_as_in_a_death(job);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            for child in &mut kids.0 {
+                while child.try_wait().unwrap().is_none() {
+                    assert!(Instant::now() < deadline, "{provider:?}: Windows must end both members on core death");
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_claude_stream_json_refusal_records_its_original_timestamp() {

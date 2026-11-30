@@ -229,16 +229,22 @@ An orderly Windows core exit blocks new turns and saves the jobs as untied
 before clearing their kernel ties. It hands jobs with surviving members to
 detached copies of the core executable (`procs/win/keep.rs`), even while a
 turn reader is finishing. Each private receipt in `kept-jobs/` records the
-keeper's pid, exact creation time, handle values, and boot identifier. The
-next core verifies the process, duplicates the job handle, and asks the
-keeper to release it. It lists the job immediately and observes the
-keeper's exit during later activity reads so it can finish the tie.
-When the job empties before then, the keeper writes an empty receipt and
-exits. A receipt or helper snapshot from a prior Windows boot proves the
-job ended, including if shutdown interrupted the handoff. A failed handoff
-with neither proof leaves activity unknown. Within a boot, a confirmed
-empty job and pending walks for turns outside the job are tracked
-independently.
+keeper's pid, exact creation time, handle values, Windows boot identifier,
+and the user's logon-session LUID. The next core verifies the process,
+duplicates the job handle, and asks the keeper to release it. It lists the
+job immediately. It retains earlier keeper identities across another
+handoff and waits until every tracked keeper has exited before it records
+the tie. A failed attempt can be retried while the keeper's identity
+still matches. A turn that starts while Luna is still trying to reopen its
+job is tracked by a parent walk until that turn's processes are gone.
+
+When the job empties before a handoff, the keeper writes an empty receipt
+and exits. A different Windows boot or logon-session LUID in the receipt
+or helper snapshot confirms the old session's job ended. Signing out
+changes the LUID, including when Fast Startup logs the user off and
+preserves the kernel boot. A failed handoff without one of these proofs
+leaves activity unknown. An empty or absent job and pending walks for
+turns outside the job are tracked independently.
 
 Off Windows the tie is the **keeper** (`keeper/`): this exe with `--keep-ties`,
 one per core once a helper has a turn, reading a pipe only the core writes; EOF

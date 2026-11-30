@@ -11,12 +11,14 @@ use std::os::windows::{
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Security::{GetTokenInformation, TokenStatistics, TOKEN_QUERY, TOKEN_STATISTICS};
 use windows::Win32::System::JobObjects::{
     JobObjectBasicAccountingInformation, QueryInformationJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetProcessTimes, OpenProcess, SetEvent, WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB,
-    CREATE_NO_WINDOW, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    CreateEventW, GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, SetEvent, WaitForSingleObject,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE,
 };
 
 const FLAG: &str = "--keep-job";
@@ -31,7 +33,7 @@ pub struct KeptJob(String);
 pub enum Pickup {
     Open { job: Job, release: KeeperRelease },
     Empty,
-    Unknown,
+    Unknown { keeper_alive: bool },
 }
 
 /// Pins the keeper whose release was requested. A zero-time poll is enough
@@ -47,7 +49,7 @@ impl KeeperRelease {
 
 /// The OS loader increments KUSER_SHARED_DATA.BootId on each boot attempt.
 /// It is independent of clock changes and of the boot-loader entry GUID.
-pub fn boot_id() -> u32 {
+fn boot_id() -> u32 {
     const SHARED_DATA: usize = 0x7ffe_0000;
     const BOOT_ID_OFFSET: usize = 0x2c4;
     // SAFETY: Windows maps KUSER_SHARED_DATA read-only at this address in
@@ -55,8 +57,41 @@ pub fn boot_id() -> u32 {
     unsafe { std::ptr::read_volatile((SHARED_DATA + BOOT_ID_OFFSET) as *const u32) }
 }
 
-fn another_boot(saved: Option<u32>, current: Option<u32>) -> bool {
-    matches!((saved, current), (Some(saved), Some(current)) if saved != current)
+fn logon_id() -> Option<u64> {
+    let mut token = HANDLE::default();
+    let mut stats = TOKEN_STATISTICS::default();
+    let mut returned = 0;
+    // SAFETY: the current process is a pseudo-handle. The opened token is
+    // owned here, and the output matches the fixed-size information class.
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let _token = OwnedHandle::from_raw_handle(token.0);
+        GetTokenInformation(token, TokenStatistics, Some((&raw mut stats).cast()), size_of::<TOKEN_STATISTICS>() as u32, &mut returned)
+            .ok()?;
+    }
+    let id = stats.AuthenticationId;
+    Some((u64::from(id.HighPart as u32) << 32) | u64::from(id.LowPart))
+}
+
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct JobSession {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logon: Option<u64>,
+}
+
+impl JobSession {
+    pub fn current() -> Self {
+        Self { boot: Some(boot_id()), logon: logon_id() }
+    }
+
+    /// Fast Startup can keep the boot identifier, but logs off the user.
+    /// Old receipts and snapshots may have neither identifier.
+    pub fn ended_before(self, current: Self) -> bool {
+        matches!((self.boot, current.boot), (Some(saved), Some(now)) if saved != now)
+            || matches!((self.logon, current.logon), (Some(saved), Some(now)) if saved != now)
+    }
 }
 
 fn created(process: HANDLE) -> windows::core::Result<u64> {
@@ -109,6 +144,22 @@ pub fn keep_job(job: &Job) -> io::Result<Option<KeptJob>> {
 }
 
 impl KeptJob {
+    #[cfg(test)]
+    pub fn with_exit_gate(job: &Job, gate: &std::path::Path) -> Self {
+        Self::start(job, || {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            tests::configure_keeper_child(&mut command);
+            command.env("LUNA_TEST_KEEP_JOB_EXIT_GATE", gate);
+            command
+        })
+        .unwrap()
+    }
+
+    #[cfg(test)]
+    pub fn receipt_exists(&self) -> bool {
+        self.existing_path().is_some_and(|path| path.exists())
+    }
+
     fn path(&self) -> Option<PathBuf> {
         (self.0.len() == 32 && self.0.bytes().all(|b| b.is_ascii_hexdigit()))
             .then(|| crate::paths::data_dir().join(KEPT_JOBS_DIR).join(&self.0))
@@ -160,7 +211,11 @@ impl KeptJob {
             // The duplicate exists before the core drops its own handle.
             // The child cannot write its empty receipt until it reads the
             // value, so the handoff record always comes first.
-            writeln!(receipt, "{} {started} {copy} {release} boot:{}", child.id(), boot_id())?;
+            write!(receipt, "{} {started} {copy} {release} boot:{}", child.id(), boot_id())?;
+            if let Some(logon) = logon_id() {
+                write!(receipt, " logon:{logon:x}")?;
+            }
+            writeln!(receipt)?;
             writeln!(child.stdin.take().expect("piped stdin"), "{copy} {release}")
         })();
         if let Err(error) = result {
@@ -173,24 +228,26 @@ impl KeptJob {
     }
 
     pub fn pickup(&self) -> Pickup {
-        self.pickup_on(Some(boot_id()))
+        self.pickup_on(JobSession::current())
     }
 
-    fn pickup_on(&self, current_boot: Option<u32>) -> Pickup {
-        let Some(path) = self.existing_path() else { return Pickup::Unknown };
-        let Ok(Some(bytes)) = crate::secret::read_own_private(&path, 128) else { return Pickup::Unknown };
-        let Ok(text) = std::str::from_utf8(&bytes) else { return Pickup::Unknown };
-        let Some((header, receipt)) = text.split_once('\n') else { return Pickup::Unknown };
+    fn pickup_on(&self, current: JobSession) -> Pickup {
+        const UNKNOWN: Pickup = Pickup::Unknown { keeper_alive: false };
+        let Some(path) = self.existing_path() else { return UNKNOWN };
+        let Ok(Some(bytes)) = crate::secret::read_own_private(&path, 128) else { return UNKNOWN };
+        let Ok(text) = std::str::from_utf8(&bytes) else { return UNKNOWN };
+        let Some((header, receipt)) = text.split_once('\n') else { return UNKNOWN };
         if receipt == EMPTY {
             return Pickup::Empty;
         }
-        let Some(header) = Header::parse(header) else { return Pickup::Unknown };
-        if another_boot(header.boot, current_boot) {
+        let Some(header) = Header::parse(header) else { return UNKNOWN };
+        if header.session.ended_before(current) {
             return Pickup::Empty;
         }
         match reopen(header) {
             Some((job, release)) => Pickup::Open { job, release },
             None => {
+                let keeper_alive = keeper_alive(header);
                 // It may have written the receipt and exited during the open.
                 if crate::secret::read_own_private(&path, 128)
                     .ok()
@@ -199,7 +256,7 @@ impl KeptJob {
                 {
                     return Pickup::Empty;
                 }
-                Pickup::Unknown
+                Pickup::Unknown { keeper_alive }
             }
         }
     }
@@ -211,12 +268,13 @@ impl KeptJob {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Header {
     pid: u32,
     started: u64,
     value: usize,
     release: usize,
-    boot: Option<u32>,
+    session: JobSession,
 }
 
 impl Header {
@@ -227,20 +285,41 @@ impl Header {
         let value = fields.next()?.parse().ok()?;
         let release = fields.next()?.parse().ok()?;
         let boot = fields.next().and_then(|s| s.strip_prefix("boot:")).and_then(|s| s.parse().ok());
-        (fields.next().is_none() && value != 0 && release != 0).then_some(Self { pid, started, value, release, boot })
+        let logon = fields.next().and_then(|s| s.strip_prefix("logon:")).and_then(|s| u64::from_str_radix(s, 16).ok());
+        (fields.next().is_none() && value != 0 && release != 0).then_some(Self {
+            pid,
+            started,
+            value,
+            release,
+            session: JobSession { boot, logon },
+        })
     }
 }
 
-fn reopen(header: Header) -> Option<(Job, KeeperRelease)> {
+fn open_keeper(header: Header, access: PROCESS_ACCESS_RIGHTS) -> Option<OwnedHandle> {
     // SAFETY: the owner-only handoff names the process the previous core
     // created. Its exact creation time is checked on the same handle used
     // to copy the job and signal the keeper. A reused pid cannot be acted on.
     unsafe {
-        let keeper = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, header.pid).ok()?;
+        let keeper = OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, header.pid).ok()?;
         let pinned = OwnedHandle::from_raw_handle(keeper.0);
-        if created(keeper).ok()? != header.started {
-            return None;
-        }
+        (created(keeper).ok()? == header.started).then_some(pinned)
+    }
+}
+
+fn keeper_alive(header: Header) -> bool {
+    open_keeper(header, PROCESS_ACCESS_RIGHTS::default()).is_some_and(|pinned| {
+        // SAFETY: the process handle is open and has SYNCHRONIZE access.
+        unsafe { WaitForSingleObject(HANDLE(pinned.as_raw_handle()), 0) == WAIT_TIMEOUT }
+    })
+}
+
+fn reopen(header: Header) -> Option<(Job, KeeperRelease)> {
+    let pinned = open_keeper(header, PROCESS_DUP_HANDLE)?;
+    let keeper = HANDLE(pinned.as_raw_handle());
+    // SAFETY: the pinned process's identity has been checked. Duplicated
+    // handles are owned here before use and Windows validates their types.
+    unsafe {
         let here = GetCurrentProcess();
         let event = OwnedHandle::from_raw_handle(duplicate(keeper, HANDLE(header.release as *mut _), here).ok()?.0);
         let copy = OwnedHandle::from_raw_handle(duplicate(keeper, HANDLE(header.value as *mut _), here).ok()?.0);
@@ -302,6 +381,12 @@ mod tests {
             keep_until_empty();
             if std::env::var_os("LUNA_TEST_KEEP_JOB_SLOW_EXIT").is_some() {
                 std::thread::sleep(Duration::from_millis(500));
+            }
+            if let Some(gate) = std::env::var_os("LUNA_TEST_KEEP_JOB_EXIT_GATE") {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !std::path::Path::new(&gate).exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
             }
         }
     }
@@ -369,8 +454,8 @@ mod tests {
     #[test]
     fn a_missing_windows_job_receipt_leaves_membership_unknown() {
         let kept = KeptJob(crate::secret::random_hex(16));
-        assert!(matches!(kept.pickup(), Pickup::Unknown));
-        assert!(matches!(KeptJob("../helpers.json".into()).pickup(), Pickup::Unknown));
+        assert!(matches!(kept.pickup(), Pickup::Unknown { keeper_alive: false }));
+        assert!(matches!(KeptJob("../helpers.json".into()).pickup(), Pickup::Unknown { keeper_alive: false }));
     }
 
     #[test]
@@ -399,20 +484,55 @@ mod tests {
 
     #[test]
     fn a_receipt_from_another_windows_boot_proves_the_job_is_empty() {
-        let current = boot_id();
-        assert_eq!(boot_id(), current);
-        assert!(another_boot(Some(0), Some(1)), "a first boot's sequence is valid");
+        let kept = receipt_with("0 1 1 1 boot:0\n");
+        assert!(matches!(kept.pickup_on(JobSession::default()), Pickup::Unknown { keeper_alive: false }));
+        assert!(matches!(kept.pickup_on(JobSession { boot: Some(0), logon: Some(1) }), Pickup::Unknown { keeper_alive: false }));
+        assert!(matches!(kept.pickup_on(JobSession { boot: Some(1), logon: Some(1) }), Pickup::Empty));
+        kept.discard();
+    }
+
+    #[test]
+    fn fast_startup_with_the_same_boot_and_a_new_logon_empties_the_receipt() {
+        let session = JobSession::current();
+        assert!(session.logon.is_some(), "the primary token exposes its AuthenticationId");
+        assert_eq!(session.logon, JobSession::current().logon);
+        let kept = receipt_with("0 1 1 1 boot:42 logon:123456789\n");
+        assert!(matches!(kept.pickup_on(JobSession { boot: Some(42), logon: Some(0x123456789) }), Pickup::Unknown { keeper_alive: false }));
+        assert!(matches!(kept.pickup_on(JobSession { boot: Some(42), logon: None }), Pickup::Unknown { keeper_alive: false }));
+        assert!(matches!(kept.pickup_on(JobSession { boot: Some(42), logon: Some(0x12345678a) }), Pickup::Empty));
+        kept.discard();
+    }
+
+    #[test]
+    fn a_failed_job_query_keeps_the_receipt_retryable_while_the_keeper_lives() {
+        let kids = Kids(vec![idler(30)]);
+        let job = super::super::adopt(kids.0[0].id()).unwrap();
+        let kept = keep_job(&job).unwrap().unwrap();
+        let path = kept.path().unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        let mut fields: Vec<_> = original.split_whitespace().collect();
+        fields[2] = fields[3]; // The duplicated event cannot be queried as a job.
+        std::fs::write(&path, format!("{}\n", fields.join(" "))).unwrap();
+        assert!(matches!(kept.pickup(), Pickup::Unknown { keeper_alive: true }));
+
+        std::fs::write(&path, original).unwrap();
+        let Pickup::Open { job: copy, release } = kept.pickup() else { panic!("the live keeper can be retried") };
+        copy.close_handle();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !release.finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(release.finished());
+        kept.discard();
+    }
+
+    fn receipt_with(text: &str) -> KeptJob {
         let kept = KeptJob(crate::secret::random_hex(16));
         let path = kept.path().unwrap();
         crate::secret::private_dir(path.parent().unwrap()).unwrap();
         let mut receipt = crate::secret::create_private(&path).unwrap();
         crate::secret::acl::own_for_test(&path).unwrap();
-        writeln!(receipt, "0 1 1 1 boot:{current}").unwrap();
-        drop(receipt);
-
-        assert!(matches!(kept.pickup_on(Some(current)), Pickup::Unknown));
-        assert!(matches!(kept.pickup_on(None), Pickup::Unknown));
-        assert!(matches!(kept.pickup_on(Some(current.wrapping_add(1))), Pickup::Empty));
-        kept.discard();
+        receipt.write_all(text.as_bytes()).unwrap();
+        kept
     }
 }
