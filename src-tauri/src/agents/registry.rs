@@ -30,6 +30,8 @@ pub(super) struct Known {
     pub(super) settings: serde_json::Value,
     /// The person's per-chat Codex trust choice, kept out of MCP listings.
     pub(super) codex_trust: Option<luna_window::dto::ProjectTrust>,
+    /// The chat's original declaration grants, kept out of MCP listings.
+    pub(super) codex_project_hooks: Option<crate::codex::project_hooks::GrantSet>,
     /// Luna's tools were given to it: `tools/list` offers them.
     pub(super) tools: bool,
     /// Known from what the last core saved (`restore_chats`): its CLI has not
@@ -226,6 +228,12 @@ pub fn register(
     let grant = settings.as_object_mut().and_then(|s| s.remove(CODEX_TRUST));
     let codex_trust =
         grant.filter(|_| provider == Provider::Codex && parent.is_none()).and_then(|grant| serde_json::from_value(grant).ok());
+    let hook_grants = settings.as_object_mut().and_then(|s| s.remove(CODEX_PROJECT_HOOKS));
+    let codex_project_hooks = if provider == Provider::Codex && parent.is_none() {
+        previous.as_ref().and_then(|k| k.codex_project_hooks.clone()).or_else(|| hook_grants.and_then(|v| serde_json::from_value(v).ok()))
+    } else {
+        None
+    };
     if let Some(k) = &previous {
         // And what a Codex helper taken over still carries (handover.rs).
         for key in CORE_SETTINGS.into_iter().chain([crate::agents::handover::STARTED_WITH]) {
@@ -244,6 +252,7 @@ pub fn register(
             parent,
             settings,
             codex_trust,
+            codex_project_hooks,
             tools,
             waiting: false,
             orphan,
@@ -471,6 +480,30 @@ pub fn settings_of(id: &str) -> serde_json::Value {
 }
 
 pub(crate) const CODEX_TRUST: &str = "codexTrust";
+pub(crate) const CODEX_PROJECT_HOOKS: &str = "codexProjectHooks";
+
+pub(crate) fn codex_chat_project_hooks(id: &str) -> Option<crate::codex::project_hooks::GrantSet> {
+    reg().lock().unwrap_or_else(|e| e.into_inner()).known.get(id)?.codex_project_hooks.clone()
+}
+
+pub(crate) fn carry_codex_project_hooks(id: &str, grants: crate::codex::project_hooks::GrantSet) {
+    let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(chat) = r.known.get_mut(id).filter(|k| k.provider == Provider::Codex && k.is_persons_chat()) {
+        chat.codex_project_hooks = Some(grants);
+    }
+}
+
+pub(crate) fn project_hook_skips(id: &str, skipped: &[crate::codex::project_hooks::SkippedHook]) {
+    if let Some(session) = reg().lock().unwrap_or_else(|e| e.into_inner()).known.get_mut(id) {
+        if skipped.is_empty() {
+            if let Some(settings) = session.settings.as_object_mut() {
+                settings.remove("skippedProjectHooks");
+            }
+        } else {
+            session.settings["skippedProjectHooks"] = serde_json::json!(skipped);
+        }
+    }
+}
 
 /// The core's launch snapshot can reuse the grant for that chat and start.
 pub(crate) fn codex_chat_trust_key(id: &str, account_path: &str, folder: &str) -> Option<String> {

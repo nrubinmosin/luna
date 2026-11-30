@@ -1004,11 +1004,26 @@ pub async fn ensure_codex_session(
         if new_worktree {
             settings["worktree"] = serde_json::json!(true);
         }
+        let saved_cwd = resume.as_deref().map(|thread| crate::codex::session::thread_cwd(&account_path, thread));
+        // A rollout from before Luna kept the declaration grants starts with
+        // an empty ceiling. Only a new session can discover its initial grants.
+        let pinned = crate::agents::codex_chat_project_hooks(&id).or_else(|| resume.as_ref().map(|_| Default::default()));
+        let project_hooks = crate::codex::project_hooks::for_chat(
+            &account_path,
+            &folder,
+            trust_key,
+            new_worktree,
+            saved_cwd.as_ref().map(|cwd| cwd.as_deref()),
+            pinned.as_ref(),
+        );
+        settings[crate::agents::CODEX_PROJECT_HOOKS] = serde_json::json!(pinned.as_ref().unwrap_or(&project_hooks.grants));
         // The person's own chat: no parent, and its account's servers and apps.
         // Its tools are recorded as given only with the hub's address to give
         // them by (`delivered`).
         let url = delivered(tools, crate::hub::mcp_url);
         let token = crate::agents::register(&id, Provider::Codex, &folder, &account_path, None, url.is_some(), settings);
+        crate::agents::project_hook_skips(&id, &project_hooks.skipped);
+        crate::agents::save_chats();
         let mcp = token.zip(url).map(|(t, url)| (url, t));
         // The skills the library gives sessions in this folder and keeps
         // from them, at every start (library/folders.rs `session_args`).
@@ -1022,12 +1037,14 @@ pub async fn ensure_codex_session(
             crate::log::warn("codex-launch", &format!("copy on select as before, never: Luna's settings do not read: {e}"));
         }
         let copy_on_select = codex_launch::copy_on_select_as_read(read);
+        let launch_folder = project_hooks.grants.launch_cwd().unwrap_or(&folder);
         let (args, envs, mut applied) = codex_launch::chat_args(&codex_launch::ChatStart {
             id: &id,
-            folder: &folder,
+            folder: launch_folder,
             account_path: &account_path,
             resume: resume.as_deref(),
             trust,
+            project_hooks: project_hooks.grants.launch_state(),
             own_windows_sandbox: crate::codex::config::windows_sandbox_set(&account_path),
             worktree: worktree.unwrap_or(false),
             model: chosen_model,
@@ -1071,7 +1088,7 @@ pub async fn ensure_codex_session(
         Ok(Launch {
             provider: Provider::Codex,
             account_sign_in: false,
-            cwd: folder,
+            cwd: launch_folder.to_owned(),
             account_path,
             args,
             envs,
@@ -2339,7 +2356,7 @@ mod tests {
             let projects = doc["projects"].as_inline_table().unwrap();
             let (key, decision) = projects.iter().next().unwrap();
             assert_eq!(projects.len(), 1);
-            assert!(key == FOLDER || crate::paths::path_key(key) == crate::paths::path_key(&golden::project()), "{key}");
+            assert!(key == FOLDER || crate::checkout::same_place(key, &golden::project()), "{key}");
             assert_eq!(decision.as_inline_table().unwrap().get("trust_level").and_then(toml_edit::Value::as_str), Some("trusted"));
             assert_eq!(args, codex_args(head, codex_flags(Some("gpt-5.5"), "medium", "on-request", "workspace-write"), Vec::new()));
             assert_eq!(s.value("session-trust"), Some(format!("-c {trust}").as_str()));
