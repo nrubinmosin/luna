@@ -94,7 +94,7 @@ pub(super) fn tools_as(persons: bool) -> Value {
         },
         {
             "name": "luna_session_spawn",
-            "description": "Start a background helper. Returns id, sameFolder count, modeFrom if defaulted. First turn: wait with afterTurn 0 or omit it. See luna_guide_get for spawn rules.",
+            "description": "Start a background helper. Returns id, sameFolder count, modeFrom if defaulted, and skippedProjectHooks for Codex (event and command for a skipped hook, or reason when inspection was incomplete). Codex pins the first launch's project hook grants. Later skips are in luna_session_get with settings included. First turn: wait with afterTurn 0 or omit it. See luna_guide_get for spawn rules.",
             "inputSchema": s(json!({
                 "prompt": string,
                 "provider": provider,
@@ -112,7 +112,7 @@ pub(super) fn tools_as(persons: bool) -> Value {
                 "autoDelete": { "type": "boolean", "description": "default true: deleted 30 min after its answer reached you" },
                 "resumeOnRestart": flag,
                 "connectors": { "type": "boolean", "description": "its account's MCP servers and connectors too" },
-                "constraints": { "type": "string", "description": "rules it and every session under it keep to, after yours; none removed" },
+                "constraints": { "type": "string", "description": "rules binding it and every session under it for good, after yours; no send or resume lifts them. Invariants only: a one-task ban goes in the prompt" },
                 "requestKey": key
             }), &["prompt"]),
             "annotations": acts

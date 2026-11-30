@@ -121,6 +121,10 @@ pub(in crate::agents) fn pick_from_list(
             skip(format!("no {} account of that name is available to agents", provider.as_str()));
             continue;
         };
+        if let Err(why) = crate::account_blocks::check(provider, &a.path) {
+            skip(why);
+            continue;
+        }
         if !signed_in(a) {
             skip("not signed in".into());
             continue;
@@ -304,6 +308,35 @@ mod tests {
 
     fn account(provider: Provider, name: &str) -> crate::accounts::AccountInfo {
         crate::accounts::AccountInfo { provider, name: name.into(), path: format!("C:\\acc\\{name}") }
+    }
+
+    #[test]
+    fn quota_selection_skips_a_provider_block_even_with_room() {
+        use crate::account_blocks::{self, Observation, Reason};
+        let dir = crate::paths::data_dir().join(format!("account-block-test-{}", crate::secret::random_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let id = crate::accounts::folder_identity(&path).unwrap();
+        let mut blocked = account(Provider::Claude, "first");
+        blocked.path = path;
+        let allowed = [blocked, account(Provider::Claude, "second")];
+        let accounts = names(&["first", "second"]);
+        let usage = used(&[("first", &[("week", 10.0)]), ("second", &[("week", 80.0)])]);
+        let pick = || pick_from_list(&accounts, Provider::Claude, &allowed, &usage, |_| true, 0).unwrap();
+
+        account_blocks::observe(&allowed[0].path, Some(&id), Observation { at: 1, blocked: Some(Reason::VerificationRequired) });
+        let (picked, choice) = pick();
+        assert_eq!(picked.name, "second");
+        assert!(choice.skipped[0].why.contains("verification"));
+        assert!(account_blocks::check(Provider::Claude, &allowed[0].path).unwrap_err().contains("verification"));
+
+        account_blocks::observe(&allowed[0].path, Some(&id), Observation { at: 2, blocked: None });
+        assert_eq!(pick().0.name, "first");
+        crate::settings::update(|s| {
+            s.provider_account_health.remove(&id);
+        })
+        .unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// One window per figure, resetting far ahead.

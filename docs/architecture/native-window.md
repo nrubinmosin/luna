@@ -1276,6 +1276,16 @@ cursor is steady: a block, beam or underline, hollow when the pane is not
 focused. Colors come from two palettes of the window's look (`colors.rs`),
 light and dark, every colored entry at 5:1 or better on its ground (a test
 holds it); the selection is the window's own (white on navy, black on white).
+The snapshot checks truecolor and xterm indexes 16–255 against the painted
+cell background after dim and reverse video. When reverse video swaps in
+a theme color as the foreground, the check can adjust that color too.
+Foregrounds at or below 1.2:1 before dimming on the theme's ground use
+the theme's text color, with dimming applied when requested. Otherwise the
+renderer blends toward black or white to meet 4.5:1 for ordinary text or
+3:1 for dim text. A lookup table supplies sRGB luminance, and the snapshot
+caches the last result. Selection and block cursor colors take precedence.
+Concealed glyphs and decorations, block graphics, and equal resolved
+foreground and background colors supplied by the CLI bypass the check.
 Links are plain text.
 
 **The test build**'s smoke runs drive the window through `LUNA_TEST_DRIVE`

@@ -46,6 +46,24 @@ Luna is passed at every start ([What Luna passes at every start](#what-luna-pass
   on Refresh, and is refused while an update is being installed, like any other
   change to an account.
 
+## Provider blocks
+
+When Claude Code reports that the account is on hold, requires verification,
+or its organization is refused, the row shows **blocked** with the reason.
+Luna refuses new chats and helpers on that account and skips it when choosing
+by usage. Agents see the reason and when Luna last observed it in
+`luna_account_list` and `luna_account_get`.
+An already running helper can finish its current turn. A later turn that
+needs to start a new CLI process is refused. If Luna restarts and tries to
+resume a helper on the blocked account, that attempt fails and the pending
+batch is reported as undelivered.
+
+After resolving the refusal with the provider, send a prompt in an existing
+Claude Code chat on the account. You can also use **Sign in** on the blocked
+row and send a prompt in that terminal once signed in. Luna clears the block
+when it sees a later reply from the model. Usage refreshes and successful
+sign-ins alone do not show that the account can receive replies.
+
 ## Live limits
 
 Limits cost no tokens.

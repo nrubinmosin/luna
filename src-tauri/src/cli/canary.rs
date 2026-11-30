@@ -60,6 +60,7 @@ const NOT_THE_VERSION: &[(&str, &str)] = &[
 const SIGN_IN: &str = "a sign-in missing or expired";
 const LIMIT: &str = "a usage limit";
 const SERVICE: &str = "the network or the provider's service";
+const ACCOUNT_REFUSED: &str = "the provider blocked the account";
 
 /// What a CLI gives as the failure a turn ended on, for want of a sign-in,
 /// of usage left, or of the network or the API: none of it the version's
@@ -125,8 +126,52 @@ pub(crate) fn cause_outside(words: &LastWords) -> Option<&'static str> {
     });
     start.or_else(|| {
         let failure = without_escapes(words.failure.as_deref()?).to_lowercase().replace('\u{2019}', "'");
+        if verification_refusal(&failure) {
+            return Some(ACCOUNT_REFUSED);
+        }
         OUTSIDE_ANYWHERE.iter().find(|(words, _)| failure.contains(words)).map(|&(_, cause)| cause)
     })
+}
+
+fn verification_refusal(line: &str) -> bool {
+    line.trim_start_matches(|c: char| c.is_whitespace() || c == '⎿')
+        .starts_with(&format!("api error: {}", crate::account_blocks::CLAUDE_VERIFICATION.to_ascii_lowercase()))
+}
+
+/// A transcript can explain a short exit even when the screen ends with
+/// the verification instructions or terminal chrome. A distinct diagnostic
+/// after the refusal still counts against the version.
+fn account_refusal_explains(words: &LastWords, reason: crate::account_blocks::Reason) -> bool {
+    use crate::account_blocks::Reason;
+    let normalize = |line: &str| without_escapes(line).to_lowercase().replace('\u{2019}', "'");
+    let footer = |line: &str| {
+        let line = line.trim();
+        line.chars().all(|c| c.is_whitespace() || "─━❯›>".contains(c))
+            || line.starts_with("https://portal.anthropic.com/verify")
+            || line.starts_with("you can find the next step in the")
+            || line.starts_with("anthropic verification portal")
+            || line.starts_with("esc to ")
+            || line.starts_with("? for shortcuts")
+    };
+    let refusal = |line: &str| {
+        let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '⎿');
+        Reason::from_claude(line) == Some(reason)
+            || match reason {
+                Reason::VerificationRequired => verification_refusal(line),
+                Reason::AccountOnHold => {
+                    let line = line.strip_prefix("api error: ").unwrap_or(line);
+                    line.starts_with("your account is on hold") || line == "oauth account is on hold"
+                }
+                Reason::OrganizationNotAllowed => false,
+            }
+    };
+    let diagnostics = words.account_diagnostics.as_deref().unwrap_or(&words.said);
+    let last = diagnostics.lines().rev().map(normalize).find(|line| !footer(line));
+    last.as_deref().is_none_or(refusal)
+        && words.failure.as_deref().is_none_or(|line| {
+            let line = normalize(line);
+            footer(&line) || refusal(&line)
+        })
 }
 
 /// `line` without its escape sequences (a color, a cursor move): CSI ones to
@@ -298,6 +343,7 @@ struct Watched {
     /// not settled by the clock until that is through, and an error before
     /// it counts however late.
     awaiting: bool,
+    account: Option<crate::account_blocks::Observation>,
 }
 
 impl Watched {
@@ -331,7 +377,7 @@ pub(super) fn session_started(provider: Provider, root: &Path, version: &str, se
     let at = Instant::now();
     watching().lock().unwrap_or_else(|e| e.into_inner()).insert(
         session.to_string(),
-        Watched { provider, root: root.to_path_buf(), watch, at, running: false, exited: None, awaiting: false },
+        Watched { provider, root: root.to_path_buf(), watch, at, running: false, exited: None, awaiting: false, account: None },
     );
     // Still running once `EARLY` is up: nothing it does from then on counts,
     // so it settles now rather than whenever it ends. One whose process has
@@ -403,6 +449,9 @@ pub fn session_exited(session: &str) {
 pub struct LastWords {
     pub said: String,
     pub failure: Option<String>,
+    /// For a helper with structured evidence, only stderr received after
+    /// that evidence can explain a separate failure.
+    pub account_diagnostics: Option<String>,
 }
 
 impl LastWords {
@@ -410,7 +459,7 @@ impl LastWords {
     /// what a CLI prints as it gives up.
     pub fn of_screen(screen: String) -> LastWords {
         let failure = screen.lines().map(without_escapes).rev().find(|l| !l.trim().is_empty());
-        LastWords { said: screen, failure }
+        LastWords { said: screen, failure, account_diagnostics: None }
     }
 }
 
@@ -420,12 +469,18 @@ impl LastWords {
 pub fn session_ended(session: &str, error: bool, last_words: impl FnOnce() -> LastWords) {
     let Some(s) = watching().lock().unwrap_or_else(|e| e.into_inner()).remove(session) else { return };
     let ran = s.ran();
-    if !error || (ran >= EARLY && !s.awaiting) {
+    let blocked = s.account.and_then(|o| o.blocked);
+    if (!error && blocked.is_none()) || (ran >= EARLY && !s.awaiting) {
         settled(s.provider, &s.root, &s.watch);
         return;
     }
     let (after, version) = (ran.as_secs(), &s.watch.version);
-    match cause_outside(&last_words()) {
+    let words = last_words();
+    let account = blocked.filter(|&reason| account_refusal_explains(&words, reason));
+    let cause = account
+        .map(|_| ACCOUNT_REFUSED)
+        .or_else(|| error.then(|| cause_outside(&words)).flatten().filter(|&cause| blocked.is_none() || cause != ACCOUNT_REFUSED));
+    match cause {
         Some(cause) => {
             crate::log::info(
                 "cli",
@@ -435,6 +490,7 @@ pub fn session_ended(session: &str, error: bool, last_words: impl FnOnce() -> La
                 crate::log::warn("cli", &format!("canary: {e}"));
             }
         }
+        None if !error => settled(s.provider, &s.root, &s.watch),
         None => failed(s.provider, &s.root, &s.watch, &format!("{session}: exited with an error {after}s after it started")),
     }
 }
@@ -449,6 +505,15 @@ pub fn session_stopped(session: &str) {
         settled(s.provider, &s.root, &s.watch);
     } else if let Err(e) = unwatch_in(&s.root, &s.watch) {
         crate::log::warn("cli", &format!("canary: {e}"));
+    }
+}
+
+/// Keep the watch until exit or until its normal timer settles it.
+pub(crate) fn session_account_observed(session: &str, health: crate::account_blocks::Observation) {
+    if let Some(s) = watching().lock().unwrap_or_else(|e| e.into_inner()).get_mut(session) {
+        if s.account.is_none_or(|old| health.at >= old.at) {
+            s.account = Some(health);
+        }
     }
 }
 
@@ -813,8 +878,9 @@ mod tests {
         assert_eq!(screen("> is the API overloaded today?\nthread 'main' panicked at src/main.rs:1:1"), None);
         // A helper: only what its stream gave as the turn's failure counts,
         // not what its stderr said on the way.
-        let helper =
-            |said: &str, failure: Option<&str>| cause_outside(&LastWords { said: said.into(), failure: failure.map(str::to_string) });
+        let helper = |said: &str, failure: Option<&str>| {
+            cause_outside(&LastWords { said: said.into(), failure: failure.map(str::to_string), account_diagnostics: None })
+        };
         assert_eq!(helper("Reconnecting... waiting for network\noverloaded, retrying", None), None);
         assert_eq!(helper("overloaded, retrying", Some("thread 'main' panicked")), None);
         assert_eq!(helper("", Some("Not logged in · Please run /login")), Some(SIGN_IN));
@@ -862,6 +928,81 @@ mod tests {
         }
         let c = read_in(&root).unwrap();
         assert_eq!((c.watched, c.failures.len(), c.warned), (0, 0, false), "{c:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_quick_exit_reads_its_bound_refusal_with_no_hook_and_a_multiline_screen() {
+        let root = scratch("account-refused");
+        reset_in(&root, "2.0.0").unwrap();
+        let account = root.join("account");
+        let project = account.join("projects").join("sample");
+        fs::create_dir_all(&project).unwrap();
+        let account = account.to_string_lossy();
+        let dir = crate::accounts::folder_identity(&account).unwrap();
+        let thread = "32dbb882-a72e-4d90-860c-1ede4f34ac29";
+        fs::write(
+            project.join(format!("{thread}.jsonl")),
+            r#"{"type":"assistant","timestamp":"2025-01-01T00:00:00Z","message":{"model":"<synthetic>"},"error":"verification_required","isApiErrorMessage":true}"#,
+        )
+        .unwrap();
+        let id = "canary-block-exit";
+        session_started(Provider::Claude, &root, "2.0.0", id);
+        crate::pty::observe_claude_exit(id, thread, &account, "sample", Some(&dir), 1);
+        assert!(crate::account_blocks::check(Provider::Claude, &account).is_err());
+        session_ended(id, true, || LastWords::of_screen(verification_screen()));
+        let c = read_in(&root).unwrap();
+        assert_eq!((c.watched, c.settled, c.failures.len(), c.warned), (0, 0, 0, false), "{c:?}");
+        crate::settings::update(|s| {
+            s.provider_account_health.remove(&dir);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn verification_screen() -> String {
+        format!(
+            "API Error: {}\nYou can find the next step in the Anthropic Verification Portal:\nhttps://portal.anthropic.com/verify\n❯\n? for shortcuts",
+            crate::account_blocks::CLAUDE_VERIFICATION
+        )
+    }
+
+    #[test]
+    fn a_distinct_crash_after_a_refusal_counts_against_the_version() {
+        let root = scratch("crash-after-account-refusal");
+        reset_in(&root, "2.0.0").unwrap();
+        let id = "canary-block-then-crash";
+        session_started(Provider::Claude, &root, "2.0.0", id);
+        session_account_observed(
+            id,
+            crate::account_blocks::Observation { at: 1, blocked: Some(crate::account_blocks::Reason::VerificationRequired) },
+        );
+        assert_eq!(read_in(&root).unwrap().watched, 1);
+        session_ended(id, true, || {
+            LastWords::of_screen(format!("{}\nFatal: corrupted runtime state\n? for shortcuts", verification_screen()))
+        });
+        let c = read_in(&root).unwrap();
+        assert_eq!((c.watched, c.settled, c.failures.len(), c.warned), (1, 0, 1, false), "{c:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_helper_warning_from_before_the_refusal_does_not_count_against_the_version() {
+        let root = scratch("helper-warning-before-account-refusal");
+        reset_in(&root, "2.0.0").unwrap();
+        let id = "canary-helper-warning-then-block";
+        session_started(Provider::Claude, &root, "2.0.0", id);
+        session_account_observed(
+            id,
+            crate::account_blocks::Observation { at: 1, blocked: Some(crate::account_blocks::Reason::VerificationRequired) },
+        );
+        session_ended(id, true, || LastWords {
+            said: "Earlier warning: optional cache missing".into(),
+            failure: Some("verification_required".into()),
+            account_diagnostics: Some(String::new()),
+        });
+        let c = read_in(&root).unwrap();
+        assert_eq!((c.watched, c.settled, c.failures.len()), (0, 0, 0), "{c:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

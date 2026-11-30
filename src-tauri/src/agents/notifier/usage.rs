@@ -235,6 +235,7 @@ mod tests {
             parent: parent.map(str::to_owned),
             settings: serde_json::json!({ "background": parent.is_some() }),
             codex_trust: None,
+            codex_project_hooks: None,
             tools: true,
             waiting: false,
             orphan: false,

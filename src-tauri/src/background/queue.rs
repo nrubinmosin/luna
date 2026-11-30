@@ -88,6 +88,9 @@ pub(super) fn settle_batch(id: &str, mut res: Reservation) -> Option<Batch> {
         let mut dropped = false;
         let step = {
             let mut r = lock();
+            // The batch's text is put together here: its notices' job footers
+            // as the jobs hold now (control.rs `refresh_jobs`).
+            refresh_in_flight(&mut r, id);
             let ours = |e: &Entry| e.run.as_ref().is_some_and(|run| run.claim == res.claim && run.pid.is_none());
             let stopped =
                 |e: &Entry| e.run.as_ref().is_some_and(|run| run.stopped) || !e.in_flight.iter().map(|q| &q.id).eq(res.ids.iter());
@@ -309,8 +312,10 @@ impl Drop for PublishingRequest {
 /// where it went, whether it was queued for a stdin kept open so (events.rs
 /// `keeps_listening`): one its CLI's next `result` takes it onto, within the
 /// process running (events.rs `feed_queued`), unless that goes first.
-pub fn send_notice(id: &str, text: &str) -> Result<(Placed, bool), String> {
-    send_as(id, Queued::new(None, text.to_string()), false)
+/// Its job footers (`jobs`) are brought up to date as it is written, now or
+/// from the queue (control.rs `refresh_jobs`).
+pub fn send_notice(id: &str, text: &str, jobs: Vec<JobFooter>) -> Result<(Placed, bool), String> {
+    send_as(id, Queued { jobs, ..Queued::new(None, text.to_string()) }, false)
 }
 
 /// The text a helper may have queued behind its turn, in bytes, before more
@@ -337,11 +342,15 @@ pub(super) fn room_for(id: &str, e: &Entry, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn send_as(id: &str, q: Queued, may_join: bool) -> Result<(Placed, bool), String> {
-    let text = q.text.clone();
+fn send_as(id: &str, mut q: Queued, may_join: bool) -> Result<(Placed, bool), String> {
     let qid = q.id.clone();
-    let (placed, kept_open) = {
+    let (placed, kept_open, text) = {
         let mut r = lock();
+        // As it goes in, onto stdin or as a turn's start; queued, again then.
+        if !q.jobs.is_empty() {
+            refresh_jobs(&r, &mut q);
+        }
+        let text = q.text.clone();
         // The one check a turn passes for its place, in the hold that claims it.
         let room = room_for_turn(&r, id, q.from.is_none());
         let e = r.entries.get_mut(id).ok_or("no such helper")?;
@@ -359,7 +368,7 @@ fn send_as(id: &str, q: Queued, may_join: bool) -> Result<(Placed, bool), String
         let may_join = (may_join || listening(e)) && crate::starts::open(id);
         let placed = place(e, q, may_join, room);
         let kept_open = e.run.as_ref().is_some_and(|run| run.feed.is_some() && run.listening_since.is_some());
-        (placed, placed == Placed::Queued && kept_open)
+        (placed, placed == Placed::Queued && kept_open, text)
     };
     if placed != Placed::Started {
         // At once: a core that goes hard (power, a crash) writes nothing more.

@@ -177,6 +177,7 @@ enum Exchange {
     Rejected {
         time_limit: bool,
     },
+    AccountOnHold(u16),
     Failed(String),
 }
 
@@ -216,12 +217,14 @@ fn exchange(oauth: &Value, refresh_token: &str) -> Result<Value, Exchange> {
 fn refusal(code: u16, body: &Value) -> Exchange {
     let err = body["error"].as_str().or_else(|| body["error"]["type"].as_str()).unwrap_or("");
     let description = body["error_description"].as_str();
-    let on_hold = [description, body["error"]["message"].as_str()].contains(&Some("account_on_hold"));
-    if matches!(code, 400 | 401) && err == "invalid_grant" && !on_hold {
+    let on_hold = [Some(err), description, body["error"]["message"].as_str()].contains(&Some("account_on_hold"));
+    if on_hold {
+        return Exchange::AccountOnHold(code);
+    }
+    if matches!(code, 400 | 401) && err == "invalid_grant" {
         return Exchange::Rejected { time_limit: description == Some("Refresh token expired") };
     }
-    let why = if on_hold { "account on hold" } else { err };
-    Exchange::Failed(format!("{code} {why}").trim().to_string())
+    Exchange::Failed(format!("{code} {err}").trim().to_string())
 }
 
 /// The stored `claudeAiOauth` with the new tokens folded in. Fields the
@@ -402,6 +405,8 @@ fn refresh_with(
         held_until().lock().unwrap().insert(account_path.to_string(), (now_ms() + RETRY_MS, e.clone()));
         Outcome::Failed(e)
     };
+    let account_dir = crate::accounts::folder_identity(account_path);
+    let requested_at = now_ms();
     let resp = match exchange(oauth, &rt) {
         Ok(r) => r,
         // The locks may have lapsed meanwhile, and a CLI taken them and
@@ -433,6 +438,21 @@ fn refresh_with(
             };
         }
         Err(Exchange::Failed(e)) => return fail(e),
+        Err(Exchange::AccountOnHold(code)) => {
+            if reached.elapsed() >= within
+                || account_dir.is_none()
+                || crate::accounts::folder_identity(account_path) != account_dir
+                || read(account_path).is_none_or(|current| &current["claudeAiOauth"] != oauth)
+            {
+                return Outcome::Failed("could not confirm the account hold against the current credentials".into());
+            }
+            crate::account_blocks::observe(
+                account_path,
+                account_dir.as_deref(),
+                crate::account_blocks::Observation { at: requested_at, blocked: Some(crate::account_blocks::Reason::AccountOnHold) },
+            );
+            return fail(format!("{code} account on hold"));
+        }
     };
     let Some(next) = renewed(oauth, &resp) else { return fail("unexpected token response".into()) };
 
@@ -502,7 +522,7 @@ mod tests {
         let rejected = |code, body: Value| matches!(refusal(code, &body), Exchange::Rejected { .. });
         let failed = |code, body: Value| match refusal(code, &body) {
             Exchange::Failed(why) => why,
-            Exchange::Rejected { .. } => panic!("{code} {body} taken as a sign-out"),
+            _ => panic!("{code} {body} taken as a structured refusal"),
         };
         let grant = json!({ "error": "invalid_grant", "error_description": "Refresh token not found or invalid" });
         assert!(rejected(400, grant.clone()));
@@ -525,9 +545,47 @@ mod tests {
         assert_eq!(failed(502, Value::Null), "502");
         // A new login does not lift a hold, so the row must not ask for one.
         let hold = json!({ "error": "invalid_grant", "error_description": "account_on_hold" });
-        assert_eq!(failed(400, hold), "400 account on hold");
+        assert!(matches!(refusal(400, &hold), Exchange::AccountOnHold(400)));
         let hold = json!({ "error": { "type": "invalid_grant", "message": "account_on_hold" } });
-        assert_eq!(failed(401, hold), "401 account on hold");
+        assert!(matches!(refusal(401, &hold), Exchange::AccountOnHold(401)));
+    }
+
+    #[test]
+    fn refresh_only_records_a_hold_on_the_credentials_it_posted() {
+        let dir = crate::paths::data_dir().join(format!("oauth-hold-test-{}", crate::secret::random_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.to_string_lossy();
+        let id = crate::accounts::folder_identity(&path).unwrap();
+        let old = json!({"claudeAiOauth":{"refreshToken":"fake-old", "accessToken":"fake-access", "expiresAt":1}});
+        let latest = json!({"claudeAiOauth":{"refreshToken":"fake-new", "accessToken":"fake-access", "expiresAt":1}});
+        let save = |v: &Value| std::fs::write(creds_path(&path), v.to_string()).unwrap();
+        save(&old);
+        let exchange = |_: &Value, _: &str| {
+            save(&latest);
+            Err(Exchange::AccountOnHold(400))
+        };
+        assert!(matches!(refresh_with(&path, true, SIGN_OUT_WITHIN, exchange), Outcome::Failed(_)));
+        assert!(crate::account_blocks::for_account(crate::provider::Provider::Claude, &path).is_none());
+        let out = refresh_with(&path, true, SIGN_OUT_WITHIN, |_, _| Err(Exchange::AccountOnHold(400)));
+        assert!(matches!(out, Outcome::Failed(_)));
+        assert_eq!(
+            crate::settings::get().provider_account_health[&id].observation.blocked,
+            Some(crate::account_blocks::Reason::AccountOnHold)
+        );
+        assert_eq!(read(&path).unwrap(), latest);
+        let hold_after_reply = |_: &Value, _: &str| {
+            let success = crate::account_blocks::Observation { at: now_ms() + 50, blocked: None };
+            crate::account_blocks::observe(&path, Some(&id), success);
+            Err(Exchange::AccountOnHold(400))
+        };
+        assert!(matches!(refresh_with(&path, true, SIGN_OUT_WITHIN, hold_after_reply), Outcome::Failed(_)));
+        assert_eq!(crate::settings::get().provider_account_health[&id].observation.blocked, None, "a reply during refresh wins");
+        crate::settings::update(|s| {
+            s.provider_account_health.remove(&id);
+        })
+        .unwrap();
+        std::fs::remove_file(creds_path(&path)).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// What Claude Code leaves after the server turned its refresh token

@@ -387,6 +387,8 @@ pub struct Spawned {
     /// With `account` as a list: the one taken, and why not the ones before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_choice: Option<AccountChoice>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) skipped_project_hooks: Vec<crate::codex::project_hooks::SkippedHook>,
 }
 
 /// Starts a helper in the background on what was asked; returns once its first
@@ -486,18 +488,22 @@ pub(super) fn spawn_with(caller: &str, mut params: SpawnParams, replaces: Option
         }
         None => None,
     };
-    let mut ours = allowed.iter().filter(|a| a.provider == provider);
+    let ours = allowed.iter().filter(|a| a.provider == provider);
     let pick = match (&picked, one.as_deref()) {
         (Some((a, _)), _) => Some(a),
-        (None, Some(name)) => ours.find(|a| a.name == name),
+        (None, Some(name)) => ours.clone().find(|a| a.name == name),
         // The caller's own account, else one somebody signed in to, else
         // any: the user said which accounts agents may use, not which
         // of them works.
-        (None, None) => allowed
-            .iter()
-            .find(|a| a.provider == provider && provider == me.provider && a.name == me.account)
-            .or_else(|| allowed.iter().find(|a| a.provider == provider && signed_in(provider, &a.path)))
-            .or_else(|| ours.next()),
+        (None, None) => {
+            let mut usable = ours.clone().filter(|a| crate::account_blocks::check(provider, &a.path).is_ok());
+            usable
+                .clone()
+                .find(|a| provider == me.provider && a.name == me.account)
+                .or_else(|| usable.clone().find(|a| signed_in(provider, &a.path)))
+                .or_else(|| usable.next())
+                .or_else(|| ours.clone().next())
+        }
     };
     let Some(account) = pick.cloned() else {
         return Err(match one.as_deref() {
@@ -507,6 +513,7 @@ pub(super) fn spawn_with(caller: &str, mut params: SpawnParams, replaces: Option
             None => format!("no {} account is available to agents", provider.as_str()),
         });
     };
+    crate::account_blocks::check(provider, &account.path)?;
     params.account = Some(AccountAsk::One(account.name.clone()));
     let run_in = in_worktree.clone().or_else(|| params.folder.clone()).unwrap_or_default();
     // A folder the helper's CLI could not start in (pty/folder.rs), said to
@@ -636,12 +643,23 @@ mod tests {
 
     #[test]
     fn a_spawn_result_is_an_id_and_count_for_one_account() {
-        let mut spawned = Spawned { id: "helper".into(), same_folder: 0, mode_from: None, account_choice: None };
+        let mut spawned =
+            Spawned { id: "helper".into(), same_folder: 0, mode_from: None, account_choice: None, skipped_project_hooks: Vec::new() };
         assert_eq!(serde_json::json!(spawned), serde_json::json!({ "id": "helper", "sameFolder": 0 }));
         for mode in ["cli", "closed", "luna"] {
             spawned.mode_from = Some(mode);
             assert_eq!(serde_json::json!(spawned), serde_json::json!({ "id": "helper", "sameFolder": 0, "modeFrom": mode }));
         }
+    }
+
+    #[test]
+    fn a_spawn_result_distinguishes_an_uninspected_hook_path_from_no_skips() {
+        let report = crate::codex::project_hooks::for_run("", "relative", None, true);
+        let spawned =
+            Spawned { id: "helper".into(), same_folder: 0, mode_from: None, account_choice: None, skipped_project_hooks: report.skipped };
+        assert!(serde_json::json!(spawned)["skippedProjectHooks"].as_array().unwrap().contains(&serde_json::json!({
+            "reason": "hooks not inspected: working directory: a path is not a plain local absolute path"
+        })));
     }
 
     #[test]

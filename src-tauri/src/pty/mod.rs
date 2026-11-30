@@ -40,6 +40,8 @@ pub(crate) use probe::{
     sessions_meta, tail, ActivityProbe, MetaAsk,
 };
 pub(crate) use screen::{sane_title, session_modes, title_from_prompt, CliTitle, Composer, SessionMeta};
+#[cfg(test)]
+pub(crate) use spawn::observe_claude_exit;
 pub(crate) use spawn::{clean_env, finish_spec};
 // The golden starts expect what a start finds of curl.
 #[cfg(test)]
@@ -276,6 +278,8 @@ struct Session {
     /// The session id this was resumed with, if any: Codex is found on disk
     /// by it.
     resume: Option<String>,
+    /// The Claude conversation bound to this launch, kept after registry exit.
+    claude_thread: Option<Arc<Mutex<String>>>,
     /// Kept so a session that has lost its chat row can still be described:
     /// its title and status live under this account.
     account_path: String,
