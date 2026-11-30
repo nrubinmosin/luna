@@ -338,6 +338,17 @@ pub(super) struct Run {
     /// is over (events.rs `track_subagent`): those not over when the process
     /// goes ended with it, their work undone.
     pub(super) subagents: Vec<Subagent>,
+    /// The background tasks a subagent of its started (its own shells,
+    /// monitors, subagents), by `task_id`, till their end: the `task_id` of
+    /// the subagent that started each, None for a shell known only to be a
+    /// subagent's (`owned_by_subagent`). The CLI hands such an end to that
+    /// subagent while it runs, and to the main thread once it does not
+    /// (events.rs `subagents_task`).
+    pub(super) subagents_tasks: HashMap<String, Option<String>>,
+    /// The subagents of any depth its stream has said started and not yet
+    /// said ended (`task_started`, `task_notification`): the ones a task's
+    /// end can go to rather than to the main thread.
+    pub(super) agents_running: std::collections::HashSet<String>,
     /// The turn's `result` is the last its main thread wrote: a task stopped
     /// now is the CLI's doing on its way out, not the model's.
     pub(super) model_done: bool,
@@ -420,6 +431,8 @@ impl Run {
             tool_uses: VecDeque::new(),
             open_tools: Vec::new(),
             subagents: Vec::new(),
+            subagents_tasks: HashMap::new(),
+            agents_running: Default::default(),
             model_done: false,
             luna_stopped: false,
             interrupt: None,
@@ -480,12 +493,27 @@ pub struct Queued {
     /// (persist.rs `settle_sent`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sent: bool,
+    /// A notice's `[job running: …]` footers, each a helper's: brought up to
+    /// what its job holds as the text is written (control.rs `refresh_jobs`),
+    /// on a stdin or as a turn's start, however long it waited in the queue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<JobFooter>,
 }
 
 impl Queued {
     pub fn new(from: Option<String>, text: String) -> Queued {
-        Queued { from, text, id: new_id(), line: None, maybe_reached: false, sent: false }
+        Queued { from, text, id: new_id(), line: None, maybe_reached: false, sent: false, jobs: Vec::new() }
     }
+}
+
+/// Where in a notice's text a helper's `[job running: …]` stands, by byte
+/// range: what is rewritten there, and nothing else, a reply quoted in the
+/// notice that reads alike included.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct JobFooter {
+    pub helper: String,
+    pub at: usize,
+    pub len: usize,
 }
 
 #[cfg(test)]

@@ -570,7 +570,7 @@ pub(super) fn put_in(
     // Before the text goes in: `type_in` waits for the turn to start, and a
     // short one is over, and written, by then.
     let cursor = send_cursor(id);
-    let Some(started) = type_text(pty, id, text, turn_before, baseline)? else { return Ok(None) };
+    let Some(started) = type_text(pty, id, text, &[], turn_before, baseline)? else { return Ok(None) };
     let started = started && !queued;
     if turn_before == Some(crate::activity::Turn::Waiting) {
         reg().lock().unwrap_or_else(|e| e.into_inner()).answered.insert((caller.to_string(), id.to_string()), now_ms());
@@ -599,22 +599,39 @@ pub(super) fn put_in(
 
 /// Types text in as a prompt (`type_in`) — around a person's draft where
 /// there is one and the CLI can put it aside (`stash_and_type`). Ok(None):
-/// a draft is in the way, and nothing was typed.
+/// a draft is in the way, and nothing was typed. A notice's job footers
+/// (`jobs`) are read again right before the paste (`with_fresh_jobs`), the
+/// draft put aside first.
 pub(super) fn type_text(
     pty: &crate::pty::PtyManager,
     id: &str,
     text: &str,
+    jobs: &[crate::background::JobFooter],
     turn_before: Option<crate::activity::Turn>,
     baseline: u32,
 ) -> Result<Option<bool>, String> {
     let hold = pty.hold_keys(id).ok_or("no such session")?;
     if !pty.has_draft(id) {
-        return type_in(pty, id, text, turn_before, baseline, hold).map(Some);
+        return type_in(pty, id, &fresh_jobs(text, jobs), turn_before, baseline, hold).map(Some);
     }
     if !puts_draft_aside(pty.provider(id)) {
         return Ok(None);
     }
-    stash_and_type(pty, id, text, turn_before, baseline, hold)
+    stash_and_type(pty, id, text, jobs, turn_before, baseline, hold)
+}
+
+/// `text` with its job footers as the jobs hold now; as it was where there
+/// are none, or where what they hold would not go in as plain text.
+fn fresh_jobs(text: &str, jobs: &[crate::background::JobFooter]) -> String {
+    if jobs.is_empty() {
+        return text.to_string();
+    }
+    let fresh = crate::background::with_fresh_jobs(text, jobs);
+    if plain_text(&fresh).is_ok() {
+        fresh
+    } else {
+        text.to_string()
+    }
 }
 
 /// Whether the CLI puts a draft aside and brings it back: Claude Code does
@@ -641,6 +658,7 @@ fn stash_and_type(
     pty: &crate::pty::PtyManager,
     id: &str,
     text: &str,
+    jobs: &[crate::background::JobFooter],
     turn_before: Option<crate::activity::Turn>,
     baseline: u32,
     hold: crate::pty::KeyHold,
@@ -688,6 +706,7 @@ fn stash_and_type(
         crate::log::warn("agents", &format!("{}: Ctrl+S did not put the draft aside; the text waits", label(id)));
         return Ok(None);
     }
+    let text = &fresh_jobs(text, jobs);
     pty.paste_in(id, text, &typing)?;
     std::thread::sleep(ENTER_GAP);
     pty.write_in(id, b"\r", &typing)?;
