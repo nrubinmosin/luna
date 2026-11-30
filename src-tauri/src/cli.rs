@@ -2092,6 +2092,22 @@ mod tests {
         remove_tree(&root).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_provider_tree_inherits_the_private_data_acl_on_install() {
+        let data = crate::paths::data_dir().join(format!("private-cli-install-{}", std::process::id()));
+        crate::secret::private_dir(&data).unwrap();
+        for name in ["claude-cli", "codex-cli"] {
+            let root = data.join(name);
+            assert!(!root.exists());
+            update_in(&root, BIN, pointer("1.0.0"), &mut whole).unwrap();
+            for path in [&root, &root.join("in-use"), &root.join("staging"), &root.join("versions/1.0.0")] {
+                assert!(crate::secret::acl::private_directory(path, false).unwrap(), "{}", path.display());
+            }
+        }
+        remove_tree(&data).unwrap();
+    }
+
     /// A start the sweep could not see would let it take the folder from under
     /// the process: one whose hold cannot be had is refused, never started
     /// unheld.

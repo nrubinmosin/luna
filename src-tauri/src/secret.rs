@@ -202,6 +202,20 @@ pub mod acl {
         Ok(owner_ok(&owner_sid(path)?, &user_sid()?))
     }
 
+    /// The directory's effective grants, including inherited ones.
+    pub fn private_directory(path: &Path, protected: bool) -> io::Result<bool> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_dir() || crate::boundary::is_link(&meta) {
+            return Ok(false);
+        }
+        let user = user_sid()?;
+        let owner = owner_sid(path)?;
+        let named = trustee(&user)?;
+        let dacl = dacl_sddl(path)?;
+        Ok(owner_ok(&owner, &user)
+            && if protected { super::sddl_is_private(&dacl, &named) } else { super::sddl_allows_only(&dacl, &named) })
+    }
+
     /// Whether `path`'s own DACL is `super::sddl_is_private`: the root alone,
     /// a quick look for the tests; `verify` is the whole of it.
     #[cfg(test)]

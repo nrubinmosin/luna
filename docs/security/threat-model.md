@@ -483,9 +483,16 @@ bundled `rg.exe` held to the package checksum alone (F10).
 | T, E | A release that changes only the CLI policy (a floor) keeps the core's fingerprint, so its window attaches to the old core still running (`corelink.rs` `verdict`), which goes on allowing the old minimum | fixed (0.11.0): the fingerprint hashes every file compiled into the core, the policy included (`src/`, where the floors are since 0.20, and `fingerprint.rs` `INPUTS`, run by `build.rs`, which reruns on each). Tested: `fingerprint.rs` `a_policy_only_change_is_a_new_core`, and `every_file_the_core_compiles_in_is_fingerprinted` holds each `include_str!`/`include_bytes!` outside a test to `INPUTS` |
 
 The managed CLI sweep skips names ending in a generated quarantine
-suffix (F4). The Windows repair discards exposed version folders for a
-verified redownload after the managed storage is private. It leaves
-existing executable and state-file ACLs and owners alone.
+suffix (F4). The startup privacy pass checks the actual inherited grants
+on provider storage and warns with the repair link if it remains exposed.
+The repair requires a protected, inheritable private data root and moves
+the affected provider tree intact to a dated backup. The next download
+creates a fresh root and staging, versions, and in-use directories that
+inherit the data root's ACL (`cli.rs` `clean_staging`, `promote`, and
+`cli/in_use.rs` `lock_path`). Existing executable and state-file ACLs
+and owners stay as they were in the backup. Residual: until this repair
+is run, a legacy installation can keep downloading into exposed storage
+as it did previously. The warning does not block downloads.
 
 ## 5. MCP authorization matrix
 
@@ -588,12 +595,13 @@ on `refactor/phase-1`; "residual" names what is left and why.
 **F4 repair on Windows.** Each failed protection pass logs the object it
 could not protect and links to the
 [ordinary-user repair](../user-guide/settings.md#repairing-windows-data-folder-permissions).
-The repair removes a known legacy or quarantined lock only after checking
-all of its NTFS streams through the open file. It copies regular note
-contents into a new private `agents` directory and leaves skipped entries
-in its old directory. It neither takes ownership nor rewrites existing
-ACLs. The original contents might have changed while the directory was
-exposed. `secret::set_aside` refuses to rename a file whose name ends in
+The repair refuses an elevated token and leaves quarantined root locks
+and all their streams in place. It copies regular note contents into a
+new private `agents` directory and keeps the entire original in a dated backup.
+An interrupted swap leaves its staging directory and stops a rerun with
+recovery instructions. The repair neither takes ownership nor rewrites
+existing ACLs. Original contents might have changed while the directory
+was exposed. `secret::set_aside` refuses to rename a file whose name ends in
 the generated quarantine suffix, including one at the end of a chain.
 
 ### 7.1 Installer (`src-tauri/windows/hooks.nsh`)
