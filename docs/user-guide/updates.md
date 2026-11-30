@@ -9,7 +9,8 @@
   window: sessions keep running in the core and the new window picks them up.
 - Any other release stops them: the dialog lists them, and once the installer is
   downloaded every one is asked to quit, each with its exit hooks; the chats
-  resume from their transcripts afterwards. Background helpers' turns are
+  resume from their transcripts afterwards, a Claude Code chat in the worktree
+  it ran in, kept with everything in it. Background helpers' turns are
   stopped too, and on Windows what their turns left running (a shell, a
   watcher, a build) is ended, so the updated Luna replaces the old core at
   once; on Linux and macOS Luna ends what it finds of them through its keeper,

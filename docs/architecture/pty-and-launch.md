@@ -400,9 +400,26 @@ without a deadline) is gone with the bypass it needed on Codex.
   A start of a deleted chat waits for the delete and is refused ("this chat
   was deleted"): the window never gives a chat id out twice, and a pane that
   had not let go would otherwise bring back a session the delete had just
-  cleared. A worktree the chat ran in is left as it is: Luna removes none.
-  Claude Code answers the quit in a worktree with "keep or remove?", and
-  `shut_down` answers Enter, Keep.
+  cleared. Luna removes no worktree.
+- How a session is ended decides what its CLI may do to its worktree
+  (`pty/control.rs` `Quit`, `asked_by`). A delete, and the login window's
+  close, are `Quit::Exit`: the keys a person types (Esc, Ctrl+C three times,
+  Enter while an exit dialog may be up), Claude Code's own exit. In a
+  `--worktree` session that exit removes a worktree git sees as clean, its
+  gitignored content (nested worktrees) with it, without asking; a worktree
+  with changes gets "Exiting worktree session", where the Enters take Keep.
+  Every other end — Quit, an update, a core's restart, the PC going down, a
+  launch an update's stop sealed off, an orphan's Kill — is `Quit::Stop`: a
+  Claude Code session gets a signal instead (`ask_by_signal`: on Windows the
+  Ctrl+Break key event in win32-input-mode, which the pseudoconsole raises as
+  CTRL_BREAK_EVENT whatever the input mode; SIGTERM to its pid elsewhere), and
+  its shutdown runs its exit hooks and never the removal. Codex gets the keys
+  on every end: it removes no worktree on exit.
+- `shut_down` waits `GRACE` (10 s) for the CLI to go, then ends its tree.
+  The one exception is a deleted chat's Claude Code that has written
+  "Removing worktree" since the keys: it is waited for up to `REMOVAL_WAIT`
+  (11 minutes, its own 10-minute budget and its exit hooks), as a kill cut a
+  large removal short and left the tree half deleted.
 - A session's exit goes by its chat id, with its spawn number. Whoever takes
   a session out of the map (a delete, a kill, a start over a session that
   exited by itself) waits under the gate, up to 5 s (`READER_WAIT`), for its
@@ -431,4 +448,9 @@ without a deadline) is gone with the bypass it needed on Codex.
 | Hub not listening | hooks fail open; status falls back to Claude Code's registry, or Codex's rollout (and its approval screen for an ask) |
 | ConPTY waiting on a cursor answer | answered by the core |
 | Worktree of a resumed Codex chat gone | start fails, nothing re-creates it |
+| Claude Code ignores the stop's signal (not yet listening, hung) | killed at `GRACE` with its tree, its exit hooks unrun; the worktree stays, its lock left to the next start to take over |
+| A person's own `/exit` or Ctrl+C is removing the worktree as Luna stops the session | the signal interrupts the removal ("it may be partly deleted"), as the person's own Ctrl+C would not; Luna cannot tell it from the screen before it signals |
+| A deleted chat's removal outlasts `REMOVAL_WAIT` | killed, the tree left half removed, as Claude Code's own budget has run out by then |
+| Luna quits while a deleted chat's worktree is still being removed | the core's stop does not wait for it (the session is out of the map), and a core past its stop's wait is killed with its tree: the removal can be cut short |
+| A deleted chat's Claude Code never writes "Removing worktree" (another version's wording) | killed at `GRACE`: a large removal is cut short |
 | Hook shell cannot parse the command | prevented by quoting; a failing hook lets the call go ahead |
