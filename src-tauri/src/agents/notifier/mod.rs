@@ -1123,7 +1123,7 @@ fn deliver_notice(pty: &crate::pty::PtyManager, caller: &str, notice: Notice) {
                 Err(e) => (Err(e), 0, false),
             }
         } else {
-            (type_text(pty, caller, &crate::background::with_fresh_jobs(text, jobs), before, baseline), baseline + 1, false)
+            (type_text(pty, caller, text, jobs, before, baseline), baseline + 1, false)
         }
     });
 }

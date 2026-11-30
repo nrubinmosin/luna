@@ -269,21 +269,22 @@ pub fn left_named(id: &str) -> Option<String> {
 
 /// A notice's footer for what helper `id`'s turns left running, as its job
 /// holds it now: read here rather than as the last look had it (rows.rs
-/// `lives`, every few seconds), as the text is about to be written. None to
-/// leave it as it stands: no helper between turns with a job to read (one in
-/// a turn again counts its job as that turn's). A job that will not list
-/// gets no names, not old ones; one with nothing left says so: the debt for
-/// its end stays, and the notice of that end follows. Read under the
-/// registry's lock, as the text is written under it: only the job's own
-/// members, each through a handle of its own (procs `list`). What it read is
-/// not noted: `lives` does that, and tells the window.
-fn job_footer(r: &Registry, id: &str) -> Option<String> {
+/// `lives`, every few seconds), as the text is about to be written. A job
+/// that cannot be read now gets no names, not old ones: one that will not
+/// list, and as much where there is nothing to read it through (the helper
+/// in a turn again, ending its job, gone, or brought back across a core
+/// with no handle on it). One with nothing left says so: the debt for its
+/// end stays, and the notice of that end follows. Read under the registry's
+/// lock, as the text is written under it: only the job's own members, each
+/// through a handle of its own (procs `list`). What it read is not noted:
+/// `lives` does that, and tells the window.
+fn job_footer(r: &Registry, id: &str) -> String {
     #[cfg(test)]
     if let Some(read) = job_read_for_test(id) {
-        return Some(footer_of(read));
+        return footer_of(read);
     }
-    let e = r.entries.get(id).filter(|e| e.run.is_none() && !e.ending_left)?;
-    Some(footer_of(crate::procs::left_in(e.job.as_ref()?).map(left_of)))
+    let job = r.entries.get(id).filter(|e| e.run.is_none() && !e.ending_left).and_then(|e| e.job.as_ref());
+    footer_of(job.and_then(|job| crate::procs::left_in(job)).map(left_of))
 }
 
 fn footer_of(read: Option<Vec<Leftover>>) -> String {
@@ -309,7 +310,7 @@ pub(super) fn refresh_jobs(r: &Registry, q: &mut Queued) {
             continue;
         }
         j.at = at;
-        let Some(now) = job_footer(r, &j.helper) else { continue };
+        let now = job_footer(r, &j.helper);
         q.text.replace_range(at..at + j.len, &now);
         shift += now.len() as isize - j.len as isize;
         j.len = now.len();
@@ -1049,8 +1050,8 @@ mod tests {
     /// Issue #138: a notice's job footer names what a helper's turns left as
     /// the notice is written, read from its job then, not as the last look
     /// had it: a process that exited in between is not named, and with none
-    /// left it says the job has just ended. A helper in a turn again keeps
-    /// what the footer said. Claude Code's helpers and Codex's alike.
+    /// left it says the job has just ended. A helper in a turn again names
+    /// none, its job not read. Claude Code's helpers and Codex's alike.
     #[cfg(windows)]
     #[test]
     fn a_notices_job_footer_is_read_from_the_helpers_job_as_it_is_written() {
@@ -1107,9 +1108,10 @@ mod tests {
                 gone = written(&now);
             }
             assert!(gone.text.ends_with("ended a turn. [job just ended] And another line."), "{provider:?}: {}", gone.text);
-            // In a turn again: no read of its job between turns.
+            // In a turn again: its job not read, so no names.
             lock().entries.get_mut(&id).unwrap().run = Some(Run::claimed(None, 1));
-            assert_eq!(written(&notice).text, notice.text);
+            let in_turn = written(&notice).text;
+            assert!(in_turn.ends_with("ended a turn. [job running] And another line."), "{provider:?}: {in_turn}");
             lock().entries.remove(&id);
         }
     }
@@ -1165,6 +1167,34 @@ mod tests {
         }
         for s in [a, b] {
             job_for_test(s, None);
+        }
+    }
+
+    /// Issue #138, review: a footer whose job cannot be read as the notice
+    /// is written names nothing rather than what it named when queued: a
+    /// helper brought back across a core with no handle on its job, one
+    /// stopping its job, one in a turn again, one gone.
+    #[test]
+    fn a_footer_whose_job_cannot_be_read_names_nothing() {
+        let footer = "[job running: tail.exe (pid 7)]";
+        let ids = ["nf-restored", "nf-ending", "nf-in-turn", "nf-gone"];
+        let mut e = entry(Provider::Codex);
+        e.turns_ended = 1;
+        lock().entries.insert(ids[0].into(), e);
+        let mut e = entry(Provider::Claude);
+        e.ending_left = true;
+        lock().entries.insert(ids[1].into(), e);
+        let mut e = entry(Provider::Claude);
+        e.run = Some(Run::claimed(None, 1));
+        lock().entries.insert(ids[2].into(), e);
+        for id in ids {
+            let text = format!("[Luna notice] {id} ended a turn. {footer} Next.");
+            let mut q =
+                Queued { jobs: vec![JobFooter { helper: id.into(), at: 29 + id.len(), len: footer.len() }], ..Queued::new(None, text) };
+            assert!(q.text[q.jobs[0].at..].starts_with(footer), "{id}");
+            refresh_jobs(&lock(), &mut q);
+            assert_eq!(q.text, format!("[Luna notice] {id} ended a turn. [job running] Next."));
+            lock().entries.remove(id);
         }
     }
 

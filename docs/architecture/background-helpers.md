@@ -265,14 +265,17 @@ owed by the person's chats, outlive a core restart.
   of any other. A notice that finds the lead mid-turn at the look waits for
   the next look. The CLI's own turn on a task's end counts as one from its
   `task_notification`, ahead of that turn's first `assistant`. Not the end
-  of a task one of its subagents started (its `task_started` names that
-  subagent's task as `parent_task_id`, or, a shell's, says
+  of a shell or a monitor one of its subagents started (its `task_started`
+  names that subagent's task as `parent_task_id`, or, a shell's, says
   `owned_by_subagent`) while that subagent still runs: the CLI hands such
   an end to the subagent, and its main thread takes no turn on it. Once the
-  subagent has ended, the CLI hands the end of what outlived it (a monitor,
-  a nested subagent) to the main thread, which takes a turn on it, and that
-  counts as at work again (2.1.332, `MTt`; `Run::subagents_tasks`,
-  `Run::agents_running`, events.rs `subagents_task`). A shell known only as
+  subagent has ended, the CLI hands the end of what outlived it (a monitor)
+  to the main thread, which takes a turn on it, and that counts as at work
+  again (2.1.332, `MTt`; `Run::subagents_tasks`, `Run::agents_running`,
+  events.rs `subagents_task`). A nested subagent's or a workflow's end
+  counts as at work whoever started it: the CLI hands it to its current
+  owner, which a resume moves to another agent, ended or not, while
+  `parent_task_id` keeps the first, and the stream never names the owner. A shell known only as
   a subagent's (`owned_by_subagent`, no parent read) counts as that
   subagent's: the CLI kills a subagent's running shells as it ends. An end
   whose owner is not known running counts as at work: a notice then waits

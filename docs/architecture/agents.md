@@ -582,9 +582,12 @@ turn, stopped on a prompt (once per stop) or exited.
   carries where each footer stands in its text and whose it is
   (`background::JobFooter`, kept with the text in the queue and across a
   core), and each is rewritten in place as the text goes onto a lead's
-  stdin, as a turn starts on it, or as it is typed into a person's chat
-  (control.rs `refresh_jobs`, `refresh_queued`). A job that will not list
-  reads `[job running]`, names left out; one with nothing left reads
+  stdin, as a turn starts on it, or right before it is pasted into a
+  person's chat, a draft put aside first (control.rs `refresh_jobs`,
+  `refresh_queued`; delivery.rs `type_text`). A job that cannot be read
+  then (it will not list, its helper is in a turn again, stopping its job,
+  gone, or back across a core with no handle on it) reads `[job running]`,
+  names left out; one with nothing left reads
   `[job just ended]`, and the debt for its end stays, so the notice of that
   end follows. Nothing else in the notice is touched, a reply quoted in it
   that reads alike included. The notifier and `wait`
