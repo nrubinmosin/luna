@@ -2324,7 +2324,7 @@ mod tests {
             let projects = doc["projects"].as_inline_table().unwrap();
             let (key, decision) = projects.iter().next().unwrap();
             assert_eq!(projects.len(), 1);
-            assert!(key == FOLDER || crate::paths::path_key(key) == crate::paths::path_key(&golden::project()), "{key}");
+            assert!(key == FOLDER || crate::checkout::same_place(key, &golden::project()), "{key}");
             assert_eq!(decision.as_inline_table().unwrap().get("trust_level").and_then(toml_edit::Value::as_str), Some("trusted"));
             assert_eq!(args, codex_args(head, codex_flags(Some("gpt-5.5"), "medium", "on-request", "workspace-write"), Vec::new()));
             assert_eq!(s.value("session-trust"), Some(format!("-c {trust}").as_str()));

@@ -299,7 +299,7 @@ mod tests {
         assert_eq!(flag, "-c");
         let parsed: toml_edit::DocumentMut = value.parse().unwrap();
         let (key, entry) = parsed["projects"].as_inline_table().unwrap().iter().next().unwrap();
-        assert!(same_project(key, &repo), "{key}");
+        assert!(crate::checkout::same_place(key, &repo), "{key}");
         assert_eq!(entry.as_inline_table().unwrap().get("trust_level").and_then(|v| v.as_str()), Some("trusted"));
         assert!(!Decisions::of(&acc, &sub, None).layer_trusted(&repo, &repo, &sub));
         assert!(Decisions::of(&acc, &sub, Some(&override_key(&sub))).layer_trusted(&repo, &repo, &sub));
@@ -383,7 +383,7 @@ mod tests {
         let parsed: toml_edit::DocumentMut = value.parse().unwrap();
         let (key, _) = parsed["projects"].as_inline_table().unwrap().iter().next().unwrap();
         assert_eq!(flag, "-c");
-        assert!(same_project(key, &d), "{key}");
+        assert!(crate::checkout::same_place(key, &d), "{key}");
 
         let key = toml_edit::Key::new(root.join("work").to_string_lossy().as_ref());
         std::fs::write(acc.join("config.toml"), format!("[projects.{key}]\ntrust_level = \"trusted\"\n")).unwrap();

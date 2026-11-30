@@ -666,18 +666,22 @@ fn codex_project_hooks_run_in_a_chat_and_helper() {
     wait_for("the helper's edited project hook marker", || edited_marker.is_file());
     assert!(!marker.exists());
     eprintln!("A new Codex helper created the marker from the edited declaration");
+    // The marker comes before any model reply. Stop the turn so the test can
+    // resume the thread even when its model endpoint is unreachable.
+    crate::agents::kill(&helper.caller, &helper.id).expect("finish the first turn after its marker");
     turns_ended(&helper.id, 1);
     let thread = crate::background::session_id(&helper.id).expect("the first turn opened a thread");
     write_hooks(&["edited-project-hook-marker", "late-project-hook-marker"]);
     std::fs::remove_file(&edited_marker).unwrap();
     crate::background::send(&helper.id, "Say hello again.", Some(&helper.caller)).expect("the second turn");
     wait_for("the retained hook on resume", || edited_marker.is_file());
-    turns_ended(&helper.id, 2);
     assert_eq!(crate::background::session_id(&helper.id), Some(thread), "the next process resumed the same thread");
-    assert!(!late_marker.exists(), "the resumed helper did not trust the added declaration");
     let resumed = crate::agents::session_get(&helper.caller, &helper.id, false, &["settings".into()]).unwrap();
     let skips = resumed["settings"]["skippedProjectHooks"].as_array().unwrap();
     assert!(skips.iter().any(|hook| hook["event"] == "UserPromptSubmit" && hook["reason"] == "changed since the session started"));
+    crate::agents::kill(&helper.caller, &helper.id).expect("finish the second turn after its marker");
+    turns_ended(&helper.id, 2);
+    assert!(!late_marker.exists(), "the resumed helper did not trust the added declaration");
     let _fresh = spawn_in(&live, launch_folder, json!({"approval":"never"}), "Say hello in a new conversation.");
     wait_for("the fresh session's late project hook marker", || late_marker.is_file());
     eprintln!("The second turn on the same Codex thread skipped the added hook, and a fresh helper ran it");
