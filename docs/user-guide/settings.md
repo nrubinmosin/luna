@@ -48,146 +48,42 @@ Running sessions keep their version ([updates](updates.md#the-clis)).
 
 ## Repairing Windows data folder permissions
 
-If `luna.log` says Luna could not make a data folder entry private, Windows
-may still give the entry to Administrators and inherit access for other
-signed-in users. An ordinary Luna process cannot rewrite that ACL. Repair
-it once from an elevated PowerShell, then start Luna as your ordinary user.
+Luna logs the path when Windows denies a data folder permission change.
+Legacy objects can inherit permission to modify or delete them while
+their ACL can only be changed by an administrator. Run this repair as the
+ordinary Windows account that runs Luna.
 
-1. In an ordinary PowerShell opened as the account that runs Luna, run
-   `whoami /user` and copy the SID. Find the data folder named in the warning.
-2. Quit Luna, its core, and any managed CLIs. Back up the dedicated Luna data
-   folder before continuing. The repair rewrites ACLs throughout that folder,
-   so use it only on a local NTFS folder that belongs to Luna. The script
-   stops if it finds a link or junction.
-3. Save the script below as `repair-luna.ps1` outside the data folder.
-   Set `$Data` to that folder and `$OwnerSid` to the SID from step 1.
-   Run `pwsh -File .\repair-luna.ps1` to preview all changes. Then use
-   `pwsh -File .\repair-luna.ps1 -Apply` in an elevated PowerShell.
-4. Start Luna normally and check the new startup messages in `luna.log`.
-   An ACL repair controls future access. Use a trusted backup for any file
-   whose contents might have been changed while the folder was open.
+1. Quit Luna, its core and its managed CLIs. Back up the dedicated Luna data
+   folder. Keep other users and processes from writing to it during repair.
+2. Use **PowerShell 7.4 or later** (`pwsh`). On a Windows PC with WinGet,
+   install it with `winget install --id Microsoft.PowerShell --source winget`.
+   The [PowerShell installation guide](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows)
+   also explains the MSI option.
+3. Save [repair-windows-data.ps1](../../scripts/repair-windows-data.ps1) from
+   a trusted checkout or release source outside the data folder. Preview
+   the changes before applying them. Replace the example path with the
+   data folder named in the log.
 
-The script uses `takeown` and `icacls` to restore the ordinary account as
-owner. The root gets a protected ACL granting Full Control to that account,
-SYSTEM, and Administrators. Children inherit those grants. Cleanup removes
-only empty, set-aside lock files and archives one quarantined `luna.log` as
-`luna.log.old`. If several quarantined logs exist or the archive name is
-taken, the script stops so you can back up each log under a separate name.
+   ```powershell
+   pwsh -File .\repair-windows-data.ps1 -Data 'C:\path\to\Luna'
+   pwsh -File .\repair-windows-data.ps1 -Data 'C:\path\to\Luna' -Apply
+   ```
 
-```powershell
-#Requires -Version 7.4
-param([switch]$Apply)
+The script examines known lock locations. It removes set-aside locks and
+loose legacy locks owned by Administrators only when every NTFS stream
+is empty. A single set-aside log is saved as `luna.log.old`. If that name
+is already taken or there are several set-aside logs, archive those logs
+under distinct names before retrying.
 
-$ErrorActionPreference = 'Stop'
-$Data = 'C:\path\to\Luna'
-$OwnerSid = 'S-1-5-21-REPLACE-WITH-YOUR-SID'
+For a loose `agents` directory the script copies the contents of regular
+notes into a fresh private directory and replaces the original directory.
+Links, subdirectories, notes with named streams and other skipped entries
+stay in an `agents.old-*` backup, which the script names. Check the reported
+backup before discarding it.
 
-$root = Get-Item -LiteralPath $Data -Force
-if ($root -isnot [IO.DirectoryInfo] -or $null -eq $root.Parent -or
-    $root.FullName -notmatch '^[A-Za-z]:\\') {
-    throw 'Use a dedicated local Luna data folder.'
-}
-try {
-    $OwnerSid = [Security.Principal.SecurityIdentifier]::new($OwnerSid).Value
-} catch {
-    throw 'Set OwnerSid to the SID from whoami /user in the ordinary Luna account.'
-}
-
-function Assert-Plain($Item) {
-    if (($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-        $Item.LinkType -eq 'HardLink') {
-        throw "Repair stopped at a link: $($Item.FullName)"
-    }
-}
-for ($p = $root; $p; $p = $p.Parent) {
-    Assert-Plain $p
-}
-
-$items = [Collections.Generic.List[IO.FileSystemInfo]]::new()
-$items.Add($root)
-for ($i = 0; $i -lt $items.Count; $i++) {
-    if ($items[$i] -is [IO.DirectoryInfo]) {
-        foreach ($child in Get-ChildItem -LiteralPath $items[$i].FullName -Force) {
-            Assert-Plain $child
-            $items.Add($child)
-        }
-    }
-}
-
-$suffix = '(\.untrusted-[0-9a-f]{16})+$'
-$rootLocks = '^(account-settings|library-state\.json|library-system|luna\.log|luna\.window|nvidia-profile|settings\.json)\.lock'
-$identifiers = '[0-9a-z-]+(?:\.[0-9a-z-]+)*'
-$versionDir = "\d+\.\d+\.\d+(?:-$identifiers)?(?:\+$identifiers)?(?:~\d+)?"
-$logs = @()
-$emptyLocks = @()
-foreach ($file in $items) {
-    if ($file -isnot [IO.FileInfo]) { continue }
-    $rel = [IO.Path]::GetRelativePath($root.FullName, $file.FullName)
-    if ($rel -match ('^luna\.log' + $suffix)) {
-        $logs += $file
-    }
-    if ($file.Length -eq 0 -and (
-        $rel -match ($rootLocks + $suffix) -or
-        $rel -match ('^(claude|codex)-cli\\state\.lock' + $suffix) -or
-        $rel -match ('^(claude|codex)-cli\\in-use\\' + $versionDir + $suffix)
-    )) {
-        $emptyLocks += $file
-    }
-}
-foreach ($item in $items) { "Repair owner and ACL: $($item.FullName)" }
-foreach ($file in $emptyLocks) { "Delete empty lock: $($file.FullName)" }
-$oldLog = Join-Path $root.FullName 'luna.log.old'
-if ($logs.Count -gt 1 -or ($logs.Count -eq 1 -and (Test-Path -LiteralPath $oldLog))) {
-    throw 'Multiple quarantined logs or an existing luna.log.old. Back up the logs under distinct names before retrying.'
-}
-if ($logs.Count -eq 1) { "Rename log: $($logs[0].FullName) -> $oldLog" }
-if (-not $Apply) { return }
-
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = [Security.Principal.WindowsPrincipal]::new($identity)
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Run the repair from an elevated PowerShell.'
-}
-$underRoot = $root.FullName.TrimEnd('\') + '\'
-if (Get-CimInstance Win32_Process | Where-Object {
-    $_.ExecutablePath -and $_.ExecutablePath.StartsWith($underRoot, [StringComparison]::OrdinalIgnoreCase)
-}) {
-    throw 'Close Luna, its core and any managed CLIs before repairing their data folder.'
-}
-
-function Invoke-RepairCommand([string]$Command, [string[]]$Arguments) {
-    & $Command @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "$Command failed with exit code $LASTEXITCODE." }
-}
-$takeown = Join-Path $env:SystemRoot 'System32/takeown.exe'
-$icacls = Join-Path $env:SystemRoot 'System32/icacls.exe'
-Invoke-RepairCommand $takeown @('/F', $root.FullName, '/A')
-$acl = Get-Acl -LiteralPath $root.FullName
-$sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$OwnerSid)"
-$acl.SetSecurityDescriptorSddlForm($sddl, [Security.AccessControl.AccessControlSections]::Access)
-Set-Acl -LiteralPath $root.FullName -AclObject $acl
-
-foreach ($item in $items) {
-    # Native tools need an extended-length path for deep quarantine chains.
-    $nativePath = $item.FullName
-    if ($nativePath.Length -ge 260) { $nativePath = '\\?\' + $nativePath }
-    if ($item -ne $root) {
-        Assert-Plain (Get-Item -LiteralPath $item.FullName -Force)
-        Invoke-RepairCommand $takeown @('/F', $nativePath, '/A')
-        Invoke-RepairCommand $icacls @($nativePath, '/reset', '/L', '/Q')
-    }
-    Invoke-RepairCommand $icacls @($nativePath, '/setowner', "*$OwnerSid", '/L', '/Q')
-}
-
-if ($logs.Count -eq 1) {
-    Assert-Plain (Get-Item -LiteralPath $logs[0].FullName -Force)
-    [IO.File]::Move($logs[0].FullName, $oldLog)
-}
-foreach ($file in $emptyLocks) {
-    $current = Get-Item -LiteralPath $file.FullName -Force
-    Assert-Plain $current
-    if ($current -is [IO.FileInfo] -and $current.Length -eq 0) {
-        Remove-Item -LiteralPath $current.FullName -Force
-    }
-}
-```
+Exposed managed CLI version folders are discarded so Luna can download
+verified copies. The script reports any managed storage parents still open
+to other users. If it reports those parents, use a fresh Luna installation
+in a dedicated private directory before downloading or running the managed
+CLIs again. Keep the old directory as a backup and leave its managed
+binaries and state there.

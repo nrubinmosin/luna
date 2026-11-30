@@ -26,8 +26,13 @@
   restarts the core. Updating from 0.19, the old
   version does the stopping, and it may ask once when a helper left something
   running.
-- On Windows, run Setup from your ordinary account. Setup refuses an
-  elevated launch before it writes install files.
+- On Windows, start Luna and Setup normally. An elevated Luna refuses to
+  begin the update before any sessions are stopped. Setup also refuses
+  an elevated launch. An administrator account without a filtered token,
+  such as with UAC turned off or the default built-in Administrator,
+  cannot install this way. Use a standard Windows account, or restore
+  [UAC Admin Approval Mode](https://learn.microsoft.com/windows/security/application-security/application-control/user-account-control/settings-and-configuration)
+  and restart Windows before signing in to an account with a filtered token.
 - The updater installs into the folder Luna was installed in, where it keeps its
   data. From 0.20 its installer never puts an older Luna over a newer one
   there: a copy of Luna run from another folder may be offered a release older

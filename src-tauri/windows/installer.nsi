@@ -460,6 +460,9 @@ Function .onInit
   Pop $0
   ${If} $0 != "0"
     StrCpy $R9 "Run Luna Setup as your ordinary Windows user. Setup cannot install with administrator rights or an unreadable access token."
+    ${If} $UpdateMode = 1
+      StrCpy $R9 "$R9 Start Luna again to get your sessions back."
+    ${EndIf}
     !insertmacro LunaRefuse
   ${EndIf}
 FunctionEnd

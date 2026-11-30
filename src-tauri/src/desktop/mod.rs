@@ -161,7 +161,9 @@ mod tests {
         assert_eq!(init[at - 1].trim(), r#"Push """#);
         assert_eq!(init[at + 1].trim(), "Pop $0");
         assert_eq!(init[at + 2].trim(), r#"${If} $0 != "0""#);
-        assert_eq!(init[at + 4].trim(), "!insertmacro LunaRefuse");
+        assert_eq!(init[at + 4].trim(), "${If} $UpdateMode = 1");
+        assert!(init[at + 5].contains("Start Luna again to get your sessions back"));
+        assert_eq!(init[at + 7].trim(), "!insertmacro LunaRefuse");
     }
 
     /// A partial install never starts Luna again: NSIS only raises its error

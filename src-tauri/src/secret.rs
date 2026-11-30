@@ -1052,6 +1052,8 @@ fn tighten(file: &std::fs::File) -> io::Result<()> {
     }
 }
 
+const ASIDE_RANDOM_BYTES: usize = 8;
+
 /// Moves what is at `path` to `<name>.untrusted-<random>` beside it, said
 /// in the log (`take_notes`). A rename moves a link, never what it points at.
 /// A folder there is refused instead: nothing written can go into one, and
@@ -1064,7 +1066,7 @@ fn set_aside(path: &Path, why: &str) -> io::Result<()> {
         return Err(io::Error::other(format!("{} is a folder", path.display())));
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let aside = path.with_file_name(format!("{name}.untrusted-{}", random_hex(8)));
+    let aside = path.with_file_name(format!("{name}.untrusted-{}", random_hex(ASIDE_RANDOM_BYTES)));
     std::fs::rename(path, &aside).map_err(|e| {
         io::Error::new(e.kind(), format!("{} is not this user's alone ({why}) and could not be moved aside: {e}", path.display()))
     })?;
@@ -1075,7 +1077,13 @@ fn set_aside(path: &Path, why: &str) -> io::Result<()> {
 /// Quarantine names are kept for inspection and never treated as lock names.
 pub(crate) fn is_set_aside(name: &std::ffi::OsStr) -> bool {
     let marker = b".untrusted-";
-    name.as_encoded_bytes().windows(marker.len()).any(|part| part.eq_ignore_ascii_case(marker))
+    let name = name.as_encoded_bytes();
+    let width = marker.len() + ASIDE_RANDOM_BYTES * 2;
+    if name.len() <= width {
+        return false;
+    }
+    let (tag, hex) = name[name.len() - width..].split_at(marker.len());
+    tag.eq_ignore_ascii_case(marker) && hex.iter().all(u8::is_ascii_hexdigit)
 }
 
 /// What `open_or_make` moved aside or made private, until the log takes it:
@@ -1196,6 +1204,22 @@ mod tests {
         assert_eq!(std::fs::read(&aside).unwrap(), b"original");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_complete_set_aside_suffix_matches() {
+        let prerelease = "0.172.0-rc.untrusted-build";
+        assert!(semver::Version::parse(prerelease).is_ok());
+        for name in [
+            prerelease,
+            "lock.untrusted-0123456789abcde",
+            "lock.untrusted-0123456789abcdef0",
+            "lock.untrusted-0123456789abcdeg",
+            "lock.untrusted-0123456789abcdef.log",
+        ] {
+            assert!(!is_set_aside(name.as_ref()), "{name}");
+        }
+        assert!(is_set_aside("lock.Untrusted-0123456789ABCDEF.UNTRUSTED-fedcba9876543210".as_ref()));
     }
 
     #[test]
