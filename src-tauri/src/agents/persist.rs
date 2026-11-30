@@ -8,7 +8,9 @@ use crate::agents::notifier::system::{read_saved, SystemNews};
 use crate::agents::notifier::usage::{legacy_quota_rows, quota_from, quota_rows, QuotaRow};
 use crate::agents::owed::{Owed, Requests, WakeState};
 use crate::agents::read::transcripts;
-use crate::agents::registry::{account_name, is_dev, label, reg, register, without_retired, Known, Registry, CODEX_TRUST};
+use crate::agents::registry::{
+    account_name, is_dev, label, reg, register, without_retired, Known, Registry, CODEX_PROJECT_HOOKS, CODEX_TRUST,
+};
 use crate::agents::spawn::SpawnTaken;
 use crate::agents::teardown::Auto;
 use crate::provider::Provider;
@@ -227,6 +229,8 @@ pub(super) struct SavedChat {
     pub(super) mid_turn: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) codex_trust: Option<luna_window::dto::ProjectTrust>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) codex_project_hooks: Option<crate::codex::project_hooks::GrantSet>,
     pub(super) ties: Ties,
 }
 
@@ -718,7 +722,10 @@ pub(super) fn chats_now() -> SavedChats {
             .filter(|(id, k)| {
                 k.settings["background"] != true
                     && !is_dev(id.as_str())
-                    && (k.codex_trust.is_some() || r.owed.keys().any(|(_, s)| s == *id) || sends.iter().any(|h| h.id == **id))
+                    && (k.codex_trust.is_some()
+                        || k.codex_project_hooks.is_some()
+                        || r.owed.keys().any(|(_, s)| s == *id)
+                        || sends.iter().any(|h| h.id == **id))
             })
             .filter_map(|(id, k)| {
                 Some(SavedChat {
@@ -730,6 +737,7 @@ pub(super) fn chats_now() -> SavedChats {
                     transcript: None,
                     mid_turn: false,
                     codex_trust: k.codex_trust.clone(),
+                    codex_project_hooks: k.codex_project_hooks.clone(),
                     ties: ties_in(&r, id)?,
                 })
             })
@@ -875,6 +883,7 @@ pub(super) fn take_up_chats(saved: SavedChats) {
                 o.remove(key);
             }
             o.remove(CODEX_TRUST);
+            o.remove(CODEX_PROJECT_HOOKS);
             o.remove("trustedInLuna");
         }
         r.known.entry(c.id.clone()).or_insert(Known {
@@ -885,6 +894,7 @@ pub(super) fn take_up_chats(saved: SavedChats) {
             parent: None,
             settings,
             codex_trust: c.codex_trust.filter(|_| c.provider == Provider::Codex),
+            codex_project_hooks: c.codex_project_hooks.filter(|_| c.provider == Provider::Codex),
             tools: ties.tools,
             waiting: true,
             orphan: false,
@@ -1694,6 +1704,31 @@ mod tests {
         json["chats"][0]["trustedInLuna"] = serde_json::json!(true);
         take_up_chats(serde_json::from_value(json).unwrap());
         assert_eq!(trusted(), None, "an older boolean cannot name an approved project");
+        forget(ID);
+        crate::activity::forget(ID);
+    }
+
+    #[test]
+    fn a_chats_project_hook_grants_survive_a_core_restart_privately() {
+        const ID: &str = "persist-codex-project-hook-grants";
+        const ACCOUNT: &str = "/accounts/openai/test";
+        let folder = crate::golden::project();
+        let initial = serde_json::json!({ "entries": { "source:stop:0:0": "sha256:example" } });
+        let register_with = |grants| {
+            register(ID, Provider::Codex, &folder, ACCOUNT, None, false, serde_json::json!({ (CODEX_PROJECT_HOOKS): grants }));
+        };
+        let mut old = initial.clone();
+        old["cwd"] = serde_json::json!(folder);
+        register_with(old);
+        assert!(crate::agents::settings_of(ID).get(CODEX_PROJECT_HOOKS).is_none());
+        let mut saved = chats_now();
+        saved.chats.retain(|chat| chat.id == ID);
+        let saved = serde_json::to_vec(&SavedChats { chats: saved.chats, ..Default::default() }).unwrap();
+        forget(ID);
+        take_up_chats(serde_json::from_slice(&saved).unwrap());
+        register_with(serde_json::json!({ "entries": {} }));
+        let pinned = crate::agents::codex_chat_project_hooks(ID).unwrap();
+        assert_eq!(serde_json::to_value(pinned).unwrap(), initial);
         forget(ID);
         crate::activity::forget(ID);
     }

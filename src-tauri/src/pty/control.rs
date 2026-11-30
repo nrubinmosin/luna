@@ -1033,6 +1033,7 @@ pub(super) mod tests {
             spawned_at_ms: now_ms() as u128,
             codex_compaction: None,
             resume: None,
+            claude_thread: None,
             // The account the tests' starts ask for (`start`).
             account_path: "acc".into(),
             account_dir: None,
@@ -1214,6 +1215,7 @@ pub(super) mod tests {
         std::thread::spawn(move || {
             crate::runtime::block_on(spawn(id.into(), "acc", None, None, move || {
                 Ok(Launch {
+                    account_sign_in: false,
                     provider: Provider::Claude,
                     cwd,
                     account_path: "acc".into(),

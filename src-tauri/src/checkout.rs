@@ -786,6 +786,32 @@ fn plain_dirs(path: &Path, missing_tail: bool) -> io::Result<Vec<crate::held::Di
     Ok(dirs)
 }
 
+/// Opens the plain local ancestry of a hook directory for identity checks.
+pub(crate) fn hook_dirs(path: &Path) -> Result<Vec<crate::held::Dir>, &'static str> {
+    let path = registration_absolute(path).ok_or("a path is not a plain local absolute path")?;
+    plain_dirs(&path, false).map_err(|err| match err.kind() {
+        io::ErrorKind::InvalidInput => "a directory path crosses a link or reparse point",
+        _ => "a directory could not be opened",
+    })
+}
+
+pub(crate) fn hook_path(path: &Path, dir: &crate::held::Dir) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let resolved = dir.final_path().ok()?;
+    #[cfg(windows)]
+    let resolved = PathBuf::from(resolved.strip_prefix(r"\\?\")?);
+    #[cfg(not(windows))]
+    let resolved = std::fs::canonicalize(path).ok()?;
+    let resolved = registration_absolute(&resolved)?;
+    if path != resolved.as_path() {
+        let same = hook_dirs(&resolved).ok()?.last()?.same_directory(dir);
+        if !same {
+            return None;
+        }
+    }
+    Some(resolved)
+}
+
 #[cfg(test)]
 type ComparisonOpen = (PathBuf, Box<dyn FnOnce()>);
 

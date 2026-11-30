@@ -3,8 +3,9 @@
 //! override, and trusted one by one by a `-c hooks.state` entry of Luna's own
 //! with the hash Codex itself computes for that hook. Nothing is written into
 //! the account: its own `hooks.state`, which Codex reads from the user layer
-//! beside the session flags', stays as it is, and so does every other hook's
-//! review. Pure: the URL travels in the environment (`HOOK_URL_ENV`), so the
+//! beside the session flags', stays as it is. A chat combines its status
+//! hooks' grants with any project grants. The URL travels in the environment
+//! (`HOOK_URL_ENV`), so the
 //! hooks and their hashes are the same for every chat on one machine, and the
 //! curl they run is resolved at launch by the caller.
 
@@ -106,17 +107,33 @@ pub(crate) fn trusted_hash(label: &str, command: &str, timeout: u64) -> String {
         "event_name": label,
         "hooks": [{ "async": false, "command": command, "timeout": timeout, "type": "command" }],
     });
+    identity_hash(identity)
+}
+
+pub(super) fn identity_hash(mut identity: serde_json::Value) -> String {
+    identity.sort_all_objects();
     let digest = sha2::Sha256::digest(identity.to_string().as_bytes());
     format!("sha256:{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+pub(super) fn trust(state: &mut toml_edit::InlineTable, key: &str, hash: String) {
+    let mut entry = toml_edit::InlineTable::new();
+    entry.insert("trusted_hash", hash.into());
+    state.insert(key, toml_edit::Value::InlineTable(entry));
+}
+
+pub(crate) fn append_trust(args: &mut Vec<String>, state: &toml_edit::InlineTable) {
+    if !state.is_empty() {
+        args.extend(["-c".to_string(), format!("hooks.state={state}")]);
+    }
 }
 
 /// The `-c` overrides that give a chat Luna's hooks and trust each of them:
 /// one `hooks.<Event>` per event, then one `hooks.state` table naming them
 /// all, as a later `-c` of the same key would replace the whole table.
-pub(crate) fn status_hook_args(curl: &str, windows: bool) -> Vec<String> {
+pub(crate) fn status_hook_args(curl: &str, windows: bool, mut state: toml_edit::InlineTable) -> Vec<String> {
     let command = command(curl, windows);
     let mut args = Vec::new();
-    let mut state = toml_edit::InlineTable::new();
     for (event, label, timeout) in EVENTS {
         let mut handler = toml_edit::InlineTable::new();
         handler.insert("type", "command".into());
@@ -126,11 +143,9 @@ pub(crate) fn status_hook_args(curl: &str, windows: bool) -> Vec<String> {
         group.insert("hooks", toml_edit::Value::Array([toml_edit::Value::InlineTable(handler)].into_iter().collect()));
         let groups: toml_edit::Array = [toml_edit::Value::InlineTable(group)].into_iter().collect();
         args.extend(["-c".to_string(), format!("hooks.{event}={groups}")]);
-        let mut trust = toml_edit::InlineTable::new();
-        trust.insert("trusted_hash", trusted_hash(label, &command, timeout).into());
-        state.insert(trust_key(label, windows), toml_edit::Value::InlineTable(trust));
+        trust(&mut state, &trust_key(label, windows), trusted_hash(label, &command, timeout));
     }
-    args.extend(["-c".to_string(), format!("hooks.state={state}")]);
+    append_trust(&mut args, &state);
     args
 }
 
@@ -184,7 +199,10 @@ mod tests {
     #[test]
     fn every_hook_is_given_and_trusted_by_one_table() {
         for (curl, windows) in [(WINDOWS_CURL, true), (UNIX_CURL, false)] {
-            let args = status_hook_args(curl, windows);
+            let mut project = toml_edit::InlineTable::new();
+            let project_key = "/project/.codex/hooks.json:stop:0:0";
+            trust(&mut project, project_key, trusted_hash("stop", "project command", 600));
+            let args = status_hook_args(curl, windows, project);
             assert_eq!(args.len(), 2 * (EVENTS.len() + 1));
             assert!(args.iter().step_by(2).all(|a| a == "-c"));
             let values: Vec<&String> = args.iter().skip(1).step_by(2).collect();
@@ -201,7 +219,8 @@ mod tests {
             assert_eq!(key, "hooks.state", "a dotted key would split the trust key at its dots");
             let doc: toml_edit::DocumentMut = format!("v = {value}").parse().unwrap();
             let state = doc["v"].as_inline_table().unwrap();
-            assert_eq!(state.len(), EVENTS.len());
+            assert_eq!(state.len(), EVENTS.len() + 1);
+            assert!(state.contains_key(project_key));
             for (_, label, timeout) in EVENTS {
                 let entry = state.get(&trust_key(label, windows)).and_then(|v| v.as_inline_table()).expect(label);
                 assert_eq!(

@@ -758,6 +758,10 @@ pub async fn ensure_claude_session(
         // A login session runs in the account folder itself (the providers'
         // `loginSession`).
         let login = same_dir(&folder, &account_path);
+        let account_sign_in = login && id.starts_with("login:claude:");
+        if !account_sign_in {
+            crate::account_blocks::check(Provider::Claude, &account_path)?;
+        }
         // A folder its CLI could not start in, refused before anything of the
         // start is made (folder.rs): `--worktree` needs a git repository.
         if let Some(why) = (!login).then(|| folder_refusal(&folder, worktree)).flatten() {
@@ -894,6 +898,7 @@ pub async fn ensure_claude_session(
         applied.extend(copy_on_select);
         Ok(Launch {
             provider: Provider::Claude,
+            account_sign_in,
             cwd: folder,
             account_path,
             args,
@@ -946,6 +951,7 @@ pub async fn ensure_codex_session(
             let describe = "login".into();
             return Ok(Launch {
                 provider: Provider::Codex,
+                account_sign_in: true,
                 cwd: folder,
                 account_path,
                 args,
@@ -957,6 +963,7 @@ pub async fn ensure_codex_session(
                 reserved: None,
             });
         }
+        crate::account_blocks::check(Provider::Codex, &account_path)?;
         // A folder Codex could not start in, refused before anything of the
         // start is made (folder.rs): `--worktree` goes only to a new session.
         let resume = resume.as_deref().map(crate::codex::launch::thread_to_resume).transpose()?;
@@ -997,11 +1004,26 @@ pub async fn ensure_codex_session(
         if new_worktree {
             settings["worktree"] = serde_json::json!(true);
         }
+        let saved_cwd = resume.as_deref().map(|thread| crate::codex::session::thread_cwd(&account_path, thread));
+        // A rollout from before Luna kept the declaration grants starts with
+        // an empty ceiling. Only a new session can discover its initial grants.
+        let pinned = crate::agents::codex_chat_project_hooks(&id).or_else(|| resume.as_ref().map(|_| Default::default()));
+        let project_hooks = crate::codex::project_hooks::for_chat(
+            &account_path,
+            &folder,
+            trust_key,
+            new_worktree,
+            saved_cwd.as_ref().map(|cwd| cwd.as_deref()),
+            pinned.as_ref(),
+        );
+        settings[crate::agents::CODEX_PROJECT_HOOKS] = serde_json::json!(pinned.as_ref().unwrap_or(&project_hooks.grants));
         // The person's own chat: no parent, and its account's servers and apps.
         // Its tools are recorded as given only with the hub's address to give
         // them by (`delivered`).
         let url = delivered(tools, crate::hub::mcp_url);
         let token = crate::agents::register(&id, Provider::Codex, &folder, &account_path, None, url.is_some(), settings);
+        crate::agents::project_hook_skips(&id, &project_hooks.skipped);
+        crate::agents::save_chats();
         let mcp = token.zip(url).map(|(t, url)| (url, t));
         // The skills the library gives sessions in this folder and keeps
         // from them, at every start (library/folders.rs `session_args`).
@@ -1015,12 +1037,14 @@ pub async fn ensure_codex_session(
             crate::log::warn("codex-launch", &format!("copy on select as before, never: Luna's settings do not read: {e}"));
         }
         let copy_on_select = codex_launch::copy_on_select_as_read(read);
+        let launch_folder = project_hooks.grants.launch_cwd().unwrap_or(&folder);
         let (args, envs, mut applied) = codex_launch::chat_args(&codex_launch::ChatStart {
             id: &id,
-            folder: &folder,
+            folder: launch_folder,
             account_path: &account_path,
             resume: resume.as_deref(),
             trust,
+            project_hooks: project_hooks.grants.launch_state(),
             own_windows_sandbox: crate::codex::config::windows_sandbox_set(&account_path),
             worktree: worktree.unwrap_or(false),
             model: chosen_model,
@@ -1063,7 +1087,8 @@ pub async fn ensure_codex_session(
         let describe = format!("model {} effort {effort} approval {approval} sandbox {sandbox}", model.as_deref().unwrap_or("default"));
         Ok(Launch {
             provider: Provider::Codex,
-            cwd: folder,
+            account_sign_in: false,
+            cwd: launch_folder.to_owned(),
             account_path,
             args,
             envs,
@@ -1449,6 +1474,30 @@ mod tests {
         crate::agents::forget(id);
         assert!(launch.is_none(), "{id}: a launch was built");
         got.expect_err("refused")
+    }
+
+    #[test]
+    fn a_provider_block_refuses_a_chat_before_its_launch_is_built() {
+        use crate::account_blocks::{self, Observation, Reason};
+        let account = crate::paths::data_dir().join(format!("blocked-chat-test-{}", crate::secret::random_hex(8)));
+        std::fs::create_dir(&account).unwrap();
+        let path = account.to_string_lossy().into_owned();
+        let dir = crate::accounts::folder_identity(&path).unwrap();
+        account_blocks::observe(&path, Some(&dir), Observation { at: 1, blocked: Some(Reason::VerificationRequired) });
+
+        let id = "blocked-chat";
+        let why = refused(id, ClaudeAsk { account: path.clone(), tools: Some(true), ..ClaudeAsk::chat() }.ensure(id));
+        assert!(why.contains("verification"), "{why}");
+        // A chat whose project is the account folder still needs permission
+        // to start. The account panel's dedicated sign-in stays available.
+        let why = refused(id, ClaudeAsk { folder: path.clone(), account: path, ..ClaudeAsk::chat() }.ensure(id));
+        assert!(why.contains("verification"), "{why}");
+
+        crate::settings::update(|s| {
+            s.provider_account_health.remove(&dir);
+        })
+        .unwrap();
+        std::fs::remove_dir(account).unwrap();
     }
 
     /// A folder the CLI could not start in is refused by either CLI's start
@@ -2307,7 +2356,7 @@ mod tests {
             let projects = doc["projects"].as_inline_table().unwrap();
             let (key, decision) = projects.iter().next().unwrap();
             assert_eq!(projects.len(), 1);
-            assert!(key == FOLDER || crate::paths::path_key(key) == crate::paths::path_key(&golden::project()), "{key}");
+            assert!(key == FOLDER || crate::checkout::same_place(key, &golden::project()), "{key}");
             assert_eq!(decision.as_inline_table().unwrap().get("trust_level").and_then(toml_edit::Value::as_str), Some("trusted"));
             assert_eq!(args, codex_args(head, codex_flags(Some("gpt-5.5"), "medium", "on-request", "workspace-write"), Vec::new()));
             assert_eq!(s.value("session-trust"), Some(format!("-c {trust}").as_str()));
