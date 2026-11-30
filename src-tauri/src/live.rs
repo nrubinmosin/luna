@@ -678,7 +678,7 @@ fn codex_project_hooks_run_in_a_chat_and_helper() {
     assert_eq!(crate::background::session_id(&helper.id), Some(thread), "the next process resumed the same thread");
     let resumed = crate::agents::session_get(&helper.caller, &helper.id, false, &["settings".into()]).unwrap();
     let skips = resumed["settings"]["skippedProjectHooks"].as_array().unwrap();
-    assert!(skips.iter().any(|hook| hook["event"] == "UserPromptSubmit" && hook["reason"] == "changed since the session started"));
+    assert!(skips.iter().any(|hook| hook["event"] == "UserPromptSubmit" && hook["reason"] == "added after the session started"));
     crate::agents::kill(&helper.caller, &helper.id).expect("finish the second turn after its marker");
     turns_ended(&helper.id, 2);
     assert!(!late_marker.exists(), "the resumed helper did not trust the added declaration");

@@ -1710,18 +1710,20 @@ mod tests {
         const ID: &str = "persist-codex-project-hook-grants";
         const ACCOUNT: &str = "/accounts/openai/test";
         let folder = crate::golden::project();
-        let initial = serde_json::json!({ "cwd": folder, "entries": { "source:stop:0:0": "sha256:example" } });
+        let initial = serde_json::json!({ "entries": { "source:stop:0:0": "sha256:example" } });
         let register_with = |grants| {
             register(ID, Provider::Codex, &folder, ACCOUNT, None, false, serde_json::json!({ (CODEX_PROJECT_HOOKS): grants }));
         };
-        register_with(initial.clone());
+        let mut old = initial.clone();
+        old["cwd"] = serde_json::json!(folder);
+        register_with(old);
         assert!(crate::agents::settings_of(ID).get(CODEX_PROJECT_HOOKS).is_none());
         let mut saved = chats_now();
         saved.chats.retain(|chat| chat.id == ID);
         let saved = serde_json::to_vec(&SavedChats { chats: saved.chats, ..Default::default() }).unwrap();
         forget(ID);
         take_up_chats(serde_json::from_slice(&saved).unwrap());
-        register_with(serde_json::json!({ "cwd": folder, "entries": {} }));
+        register_with(serde_json::json!({ "entries": {} }));
         let pinned = crate::agents::codex_chat_project_hooks(ID).unwrap();
         assert_eq!(serde_json::to_value(pinned).unwrap(), initial);
         forget(ID);

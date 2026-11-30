@@ -310,8 +310,9 @@ handler position to a hash of its normalized declaration. Codex opens the
 configuration independently when it loads. The chat combines project and status
 trust in a single `-c hooks.state` table. The helper puts project trust on
 the app-server command line for each turn and returns the skipped hooks from
-its first launch plan. Luna pins the first grant set in the chat's private
-ties or the helper's specification. Each later process can use only the
+its first launch plan. Luna pins the first set of keys and hashes in the
+chat's private ties or the helper's specification. Promotion transfers the
+helper's set before its pane can start. Each later process can use only the
 initial keys and hashes that still match, and changed declarations appear as
 skipped in the session's settings. A resume without a saved set uses an empty set.
 Codex compares the hashes again when it loads hooks. Luna adds no account

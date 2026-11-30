@@ -160,9 +160,10 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
   includes `settings`. Luna leaves the account's saved decisions in place.
 - A new session can pick up added or edited hooks. When an existing session
   inspects those declarations again, it reports them as skipped with the
-  reason `changed since the session started`. Codex can keep a hook already
-  loaded in memory. The declaration hash covers its command text. The script
-  that text invokes can change independently.
+  reason `added after the session started` or `changed since the session
+  started`. Codex can keep a hook already loaded in memory. The declaration
+  hash covers its command text. The script that text invokes can change
+  independently.
 
 **Luna reads defaults from the CLI's files** for that account in that folder.
 Claude Code: the account's `settings.json`, the project's

@@ -274,7 +274,7 @@ pub fn background_promote_as(id: String, opening: Option<String>) -> Result<Prom
 /// than the one under way undoes nothing.
 pub fn background_promoted_as(id: String, error: Option<String>, opening: Option<String>) -> Result<bool, String> {
     let Some(why) = error else {
-        {
+        let hook_grants = {
             let mut r = lock();
             match r.entries.get_mut(&id) {
                 Some(e) if !e.promoting => return Ok(false),
@@ -285,21 +285,23 @@ pub fn background_promoted_as(id: String, error: Option<String>, opening: Option
                     e.handing = true;
                     e.promoting_since = crate::throttle::now_ms();
                     e.promoting_at = std::time::Instant::now();
+                    (e.spec.provider == Provider::Codex).then(|| e.spec.project_hook_grants.clone().unwrap_or_default())
                 }
                 // Handed over already, or deleted meanwhile: nothing more to do.
                 None => return Ok(true),
             }
-        }
+        };
         let (mut count, mut thread) = (None, None);
-        let mut hook_grants = None;
         let handed = crate::agents::take_over(&id, || {
+            // A pane may start as soon as the helper entry is gone
+            // (pty/start.rs `not_a_helper`). Give the chat its grants first.
+            if let Some(grants) = hook_grants {
+                crate::agents::carry_codex_project_hooks(&id, grants);
+            }
             // Gone already (deleted meanwhile): the row has its conversation.
             let mut e = lock().entries.remove(&id)?;
             count = Some(e.turns_ended);
             thread = e.session.clone();
-            if e.spec.provider == Provider::Codex {
-                hook_grants = Some(e.spec.project_hook_grants.take().unwrap_or_default());
-            }
             let mut unsent = std::mem::take(&mut e.undelivered);
             unsent.extend(std::mem::take(&mut e.queue));
             Some(unsent)
@@ -320,9 +322,6 @@ pub fn background_promoted_as(id: String, error: Option<String>, opening: Option
         // The conversation the pane resumes: a Codex one still carries what it
         // was started with, and is told so there (agents/handover.rs).
         crate::agents::started_in(&id, thread.as_deref());
-        if let Some(grants) = hook_grants {
-            crate::agents::carry_codex_project_hooks(&id, grants);
-        }
         changed();
         // Or a core killed now would take it up beside the chat it has become.
         save();
@@ -892,6 +891,52 @@ mod tests {
             assert!(again.messages.is_empty() && !again.passed_over);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_codex_promotion_hands_over_the_helpers_grants_before_the_pane_can_start() {
+        let id = "promotion-codex-hook-grants";
+        let thread = "019a0000-0000-7000-8000-000000000c0d";
+        let folder = crate::golden::project();
+        let account = "/accounts/openai/test";
+        let empty = crate::codex::project_hooks::GrantSet::default();
+        crate::agents::register(
+            id,
+            Provider::Codex,
+            &folder,
+            account,
+            None,
+            false,
+            json!({ "background": true, (crate::agents::CODEX_PROJECT_HOOKS): empty }),
+        );
+        idle_for_test(id, Provider::Codex, 1, false);
+        let original = json!({ "entries": { "source:stop:0:0": "sha256:example" } });
+        lock().entries.get_mut(id).unwrap().spec.project_hook_grants = Some(serde_json::from_value(original.clone()).unwrap());
+        background_promote(id.into()).unwrap();
+        let early = crate::runtime::block_on(crate::pty::ensure_codex_session(
+            id.into(),
+            folder,
+            account.into(),
+            None,
+            "low".into(),
+            "never".into(),
+            "read-only".into(),
+            None,
+            Some(thread.into()),
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(early.err().unwrap().contains("still a helper"));
+        assert_eq!(background_promoted(id.into(), None), Ok(true));
+        assert!(!has(id));
+        let inherited = crate::agents::codex_chat_project_hooks(id).unwrap();
+        assert_eq!(serde_json::to_value(inherited).unwrap(), original);
+        crate::agents::forget(id);
+        crate::activity::forget(id);
     }
 
     /// An opening the window never settles goes back to the helper's parent past

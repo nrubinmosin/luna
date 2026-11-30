@@ -27,6 +27,8 @@ pub(crate) enum SkippedHook {
 /// directory must still be eligible each time a process uses the snapshot.
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct GrantSet {
+    /// Effective directory for the current launch only.
+    #[serde(skip)]
     cwd: Option<PathBuf>,
     entries: BTreeMap<String, String>,
 }
@@ -239,8 +241,12 @@ fn for_roots(
                             continue;
                         }
                         let eligible = loaded && cwd_inside && inside;
-                        let changed = eligible && pinned.is_some_and(|pin| pin.entries.get(&key) != Some(&hash));
-                        if eligible && !changed && add_entry(&mut result.grants, key, hash) {
+                        let reason = pinned.filter(|_| eligible).and_then(|pin| match pin.entries.get(&key) {
+                            None => Some("added after the session started"),
+                            Some(saved) if saved != &hash => Some("changed since the session started"),
+                            _ => None,
+                        });
+                        if eligible && reason.is_none() && add_entry(&mut result.grants, key, hash) {
                             continue;
                         }
                         if report_skipped && result.skipped.len() < 64 {
@@ -248,11 +254,7 @@ fn for_roots(
                                 Some((end, _)) => format!("{}…", &command[..end]),
                                 None => command,
                             };
-                            result.skipped.push(SkippedHook::Hook {
-                                event,
-                                command,
-                                reason: changed.then_some("changed since the session started"),
-                            });
+                            result.skipped.push(SkippedHook::Hook { event, command, reason });
                         }
                     }
                 }
@@ -662,7 +664,7 @@ mod tests {
                 serde_json::to_value(carried.skipped).unwrap(),
                 json!([
                     {"event":"Stop", "command":"edited", "reason":"changed since the session started"},
-                    {"event":"Stop", "command":"later", "reason":"changed since the session started"}
+                    {"event":"Stop", "command":"later", "reason":"added after the session started"}
                 ])
             );
         }

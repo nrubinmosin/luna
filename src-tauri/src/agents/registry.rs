@@ -489,7 +489,7 @@ pub(crate) fn codex_chat_project_hooks(id: &str) -> Option<crate::codex::project
 pub(crate) fn carry_codex_project_hooks(id: &str, grants: crate::codex::project_hooks::GrantSet) {
     let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(chat) = r.known.get_mut(id).filter(|k| k.provider == Provider::Codex && k.is_persons_chat()) {
-        chat.codex_project_hooks.get_or_insert(grants);
+        chat.codex_project_hooks = Some(grants);
     }
 }
 
