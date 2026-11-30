@@ -154,6 +154,10 @@ pub fn take_up_for_test(id: &str, folder: &str, turns_ended: u32, queue: &[&str]
         undelivered: Vec::new(),
         tied: true,
         left_seen_out: false,
+        #[cfg(windows)]
+        kept_job: None,
+        #[cfg(windows)]
+        outside: Vec::new(),
         unsure: false,
         cli: None,
         cli_gone: false,
@@ -363,6 +367,8 @@ pub fn test_helper(id: &str, account_path: &str, session: Option<&str>, busy: bo
         opening: None,
         opening_id: None,
         job: None,
+        #[cfg(windows)]
+        kept_job: None,
         left_running: false,
         left_unlisted: false,
         outside: Vec::new(),
@@ -435,6 +441,8 @@ pub(super) fn entry(provider: Provider) -> Entry {
         opening: None,
         opening_id: None,
         job: None,
+        #[cfg(windows)]
+        kept_job: None,
         left_running: false,
         left_unlisted: false,
         outside: Vec::new(),

@@ -308,6 +308,8 @@ fn leave(reason: &str) -> ! {
         let _ = std::fs::remove_file(socket);
     }
     wind_down(crate::agents::Stop::Leaving);
+    #[cfg(windows)]
+    crate::background::keep_jobs_for_next_core();
     crate::lifecycle::end_process()
 }
 
@@ -1025,7 +1027,11 @@ mod tests {
         let hooks = include_str!("../windows/hooks.nsh");
         let after = &hooks[hooks.find("--stop-core'").expect("the uninstaller stops the core")..];
         let checked = after.find("${If} $0 == 0").expect("its exit code checked");
-        assert!(checked < after.find("RMDir /r").expect("the folder removed"));
+        let refused = after.find("${Else}").expect("the running core is left alone");
+        for path in [r"$INSTDIR\core", r"$LOCALAPPDATA\${LOCALDIR}\core"] {
+            let cleanup = after.find(&format!("RMDir /r /REBOOTOK \"{path}\"")).expect("locked core copies removed at reboot");
+            assert!(checked < cleanup && cleanup < refused);
+        }
     }
 
     #[test]

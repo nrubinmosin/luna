@@ -163,6 +163,9 @@ struct Entry {
     /// one left running by a core that died would run alongside the turn the
     /// next core starts on the same conversation (procs/).
     job: Option<std::sync::Arc<crate::procs::Job>>,
+    /// An untied Windows job a keeper holds across an orderly core exit.
+    #[cfg(windows)]
+    kept_job: Option<crate::procs::KeptJob>,
     /// Its turns left something running in that job, when last looked: at the
     /// end of its turn and at every read of the records since (`lives`).
     /// Reading a job takes a process snapshot, too much for every
@@ -403,9 +406,8 @@ pub fn stop_all() {
     stop_turns(true);
     keep_unrecorded_ends(&stopped, STOP_RECORD_WAIT);
     save();
-    // A core that takes the helpers up again has no job of theirs to see
-    // what is left by: it goes with this one, but for programs with a window
-    // of their own, which the OS would end with the job if it were still tied.
+    // Let any programs with a window of their own run on. The OS would end
+    // them with the core if the job were still tied.
     let jobs: Vec<(String, std::sync::Arc<crate::procs::Job>)> =
         lock().entries.iter().filter_map(|(id, e)| Some((id.clone(), e.job.clone()?))).collect();
     let mut seen_out = Vec::new();
@@ -422,6 +424,29 @@ pub fn stop_all() {
     for (id, e) in lock().entries.iter_mut() {
         e.tied = false;
         e.left_seen_out = left_seen_out(e, seen_out.contains(id));
+    }
+    save();
+}
+
+/// The core is actually leaving. A Windows job with survivors needs a
+/// handle outside this process for the next core to pick it up.
+#[cfg(all(windows, not(test)))]
+pub fn keep_jobs_for_next_core() {
+    let jobs: Vec<_> = lock()
+        .entries
+        .iter()
+        .filter(|(_, e)| e.run.is_none())
+        .filter_map(|(id, e)| Some((id.clone(), e.job.clone()?, e.outside.is_empty())))
+        .collect();
+    for (id, job, accounted) in jobs {
+        let kept = crate::procs::keep_job(&job);
+        if let Err(error) = &kept {
+            crate::log::warn("background", &format!("{}: could not keep its job for the next core: {error}", crate::agents::label(&id)));
+        }
+        if let Some(e) = lock().entries.get_mut(&id) {
+            e.left_seen_out = accounted && matches!(kept, Ok(None));
+            e.kept_job = kept.ok().flatten();
+        }
     }
     save();
 }

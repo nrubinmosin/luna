@@ -192,12 +192,12 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   the job (`procs::adopt` or, on Windows, `join` refused: `Entry::outside`),
   from its end until a walk below its CLI by parent links, of processes born
   since the turn began, finds nothing left (`procs::left_below`; off Windows
-  there is no such walk, and it stays not known). Taken up after a core
-  restart, what its turns left under the last core is in no job this core
-  has: seen out with that core's tie, or by `stop_all` as it left (saved as
-  `left_seen_out`), it is known gone, and stays so through every core after
-  until its next turn (`seen_when_taken_up`, `left_seen_out`); else it is not
-  known, and active, until its next turn's job says what it holds.
+  there is no such walk, and it stays not known). On Windows the next core
+  reopens a job kept by the one that left, and reads what it holds right away.
+  Work seen out with the previous core's tie, by `stop_all`, or by the job
+  keeper is known gone. It stays so through later cores until the next turn.
+  Older records for untied jobs had no way to recover the handle. Work those
+  records could not account for still reads as unknown and active.
 
 ### Views
 
@@ -224,6 +224,16 @@ helper's turn opened. When a session goes (delete, kill, Quit, a respawn),
 (`listed_to_end`: the one place a window is looked for, since a program with one
 is the user's to keep; liveness counts it, so what is spared still holds the
 session active until it is closed).
+
+On an orderly Windows core exit, a job that still has members is handed to
+a detached copy of the core executable (`procs/win/keep.rs`). A per-job
+private file records that process's pid, exact creation time, and handle
+values. The next core verifies the process and duplicates the job handle
+before asking the keeper to release it. It can then list the job and tie it
+to itself. If the job
+empties before the next core starts, the keeper records that using its
+inherited file handle and exits. An unreadable handoff, lost keeper, or failed
+job query leaves activity unknown. An empty job requires no keeper.
 
 Off Windows the tie is the **keeper** (`keeper/`): this exe with `--keep-ties`,
 one per core once a helper has a turn, reading a pipe only the core writes; EOF

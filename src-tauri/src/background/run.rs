@@ -33,6 +33,8 @@ pub fn start_on(id: &str, spec: Spec, prompt: &str, promise: Option<u64>) -> Res
         opening: None,
         opening_id: None,
         job: None,
+        #[cfg(windows)]
+        kept_job: None,
         left_running: false,
         left_unlisted: false,
         outside: Vec::new(),

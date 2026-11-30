@@ -43,6 +43,16 @@
   starts, once they are an hour old; anything else in that folder stays,
   a setup you saved there yourself included.
 
+## Uninstalling Luna on Windows
+
+If a helper left a windowed program running, Luna may keep a copy of its
+core executable open until that work ends. The uninstaller leaves the
+job keeper and the surviving programs running. It removes the core
+copies it can and asks Windows to delete any locked copies and their
+folders at the next reboot. Windows requires administrator rights to
+schedule that deletion. Without those rights, a locked copy can remain
+on disk after uninstalling.
+
 ## Switching from 0.20
 
 Do not install 0.21 with 0.20's update chip: 0.20 stops your sessions

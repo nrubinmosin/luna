@@ -26,7 +26,9 @@
 //! conversation the next core may resume. That takes windowed programs too,
 //! which the OS will not except, so every way out that is not a death lets go
 //! of the tie first (`let_go`, and dropping a job), and `end_leftovers` spares
-//! them as ever. Off Windows a process stands in for the OS, with the same ways
+//! them as ever. Windows keeps a handle to a surviving job across an orderly
+//! exit so the next core can list it (`win/keep.rs`). Off Windows a process
+//! stands in for the OS, with the same ways
 //! in and out (keeper/), and a job lists by the keeper's walk of the process
 //! table (`keeper::listed`). There no window can be told from a job left
 //! running: all of it is counted, and ended with the session.
@@ -57,7 +59,7 @@ pub use imp::{
     Job, Pin,
 };
 #[cfg(windows)]
-pub use imp::{resume, KillJob};
+pub use imp::{keep_job, resume, KeptJob, KillJob, Pickup};
 
 /// When a process was created, epoch ms, where the platform says.
 #[cfg(windows)]

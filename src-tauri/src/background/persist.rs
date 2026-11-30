@@ -43,6 +43,13 @@ pub(super) struct Saved {
     /// See `Entry::left_seen_out`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) left_seen_out: bool,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) kept_job: Option<crate::procs::KeptJob>,
+    /// Parent walks still owed when a Windows job is reopened.
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) outside: Vec<(u32, u64)>,
     /// See `Entry::unsure`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) unsure: bool,
@@ -180,10 +187,15 @@ static RESTORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// delete, a question asked). Not to be called with the registry's lock or the
 /// agent layer's held.
 pub fn save() {
+    save_helpers();
+}
+
+/// Whether the next core can read this snapshot as saved.
+fn save_helpers() -> bool {
     use std::sync::atomic::Ordering;
     static LAST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     if !RESTORED.load(Ordering::SeqCst) {
-        return;
+        return false;
     }
     // Held from before the reading: a save that read the registry ahead of a
     // delete and wrote behind that delete's own save would bring the helper
@@ -191,14 +203,20 @@ pub fn save() {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     // The chats' ties go by the same beat, in a file of their own.
     crate::agents::save_chats();
-    let Ok(bytes) = serde_json::to_vec_pretty(&snapshot()) else { return };
+    let Ok(bytes) = serde_json::to_vec_pretty(&snapshot()) else { return false };
     if *last == bytes {
-        return;
+        return true;
     }
     let path = saved_file();
     match crate::secret::write_private(&path, &bytes) {
-        Ok(()) => *last = bytes,
-        Err(e) => crate::log::warn("background", &format!("could not save the helpers to {}: {e}", path.display())),
+        Ok(()) => {
+            *last = bytes;
+            true
+        }
+        Err(e) => {
+            crate::log::warn("background", &format!("could not save the helpers to {}: {e}", path.display()));
+            false
+        }
     }
 }
 
@@ -222,6 +240,10 @@ pub(super) fn snapshot() -> Vec<Saved> {
             undelivered: e.undelivered.clone(),
             tied: e.tied,
             left_seen_out: e.left_seen_out,
+            #[cfg(windows)]
+            kept_job: e.kept_job.clone(),
+            #[cfg(windows)]
+            outside: if e.kept_job.is_some() { e.outside.clone() } else { Vec::new() },
             unsure: e.unsure,
             cli: e.cli,
             cli_gone: false,
@@ -262,11 +284,13 @@ pub fn restore() {
         Err(_) => Vec::new(),
     };
     let mut back = Vec::new();
+    #[cfg(windows)]
+    let mut picked_up = Vec::new();
     let last_ties = crate::procs::end_last_ties();
     for mut s in saved {
         s.tied = s.tied && last_ties.held(&s.id);
-        // On Windows no record says what became of an untied job: the turn's
-        // own CLI, gone, is what says its turn is over, there as elsewhere.
+        // Whether its turn ended is separate from the job's listing: the
+        // turn's own CLI, gone, says its turn is over.
         s.cli_gone = cli_gone(s.cli);
         s.unsure = s.unsure && !last_ties.confirmed(&s.id) && !s.cli_gone;
         let (account, session) = (s.spec.account_path.clone(), s.session.clone());
@@ -286,6 +310,8 @@ pub fn restore() {
         let mut e = taken_up(s);
         e.spec.token = token;
         seen_when_taken_up(&mut e, seen_out);
+        #[cfg(windows)]
+        picked_up.extend(pick_up_job(&id, &mut e));
         lock().entries.insert(id.clone(), e);
         back.push(format!("{}{}", crate::agents::label(&id), if running { " (stopped mid-turn)" } else { "" }));
     }
@@ -294,11 +320,35 @@ pub fn restore() {
         crate::log::warn("background", &format!("took up {} helper(s) the last core left: {}", back.len(), back.join(", ")));
         changed();
     }
-    save();
+    let saved = save_helpers();
+    #[cfg(windows)]
+    if saved {
+        picked_up.into_iter().for_each(crate::procs::KeptJob::discard);
+    }
+    #[cfg(not(windows))]
+    let _ = saved;
     let _ = std::thread::Builder::new().name("luna-bg-save".into()).spawn(|| loop {
         std::thread::sleep(SAVE_EVERY);
         save();
     });
+}
+
+#[cfg(windows)]
+fn pick_up_job(id: &str, e: &mut Entry) -> Option<crate::procs::KeptJob> {
+    use crate::procs::Pickup;
+    match e.kept_job.as_ref()?.pickup() {
+        Pickup::Open { job, released } => {
+            e.tied = released && crate::procs::tie(&job, id) && e.outside.is_empty();
+            note_left(e, crate::procs::left_in(&job));
+            e.job = Some(std::sync::Arc::new(job));
+        }
+        Pickup::Empty => seen_when_taken_up(e, e.outside.is_empty()),
+        Pickup::Unknown => {
+            crate::log::warn("background", &format!("{}: could not reopen its job from the last core", crate::agents::label(id)));
+            return None;
+        }
+    }
+    e.kept_job.take()
 }
 
 /// The helpers a core took up stopped mid-turn that were spawned with
@@ -548,9 +598,8 @@ pub(super) fn settle_stopped(e: &mut Entry, reached: &dyn Fn(&str) -> Option<boo
 /// for its sender.
 /// What its turns left under the last core is in no job this one has: gone
 /// with that core's tie, or seen out as it left (`seen_out`), or not known.
-/// Not known is active, until its next turn's job says what it holds. Known
-/// gone, it stays so through every core after until a turn begins (queue.rs
-/// `claim`): a core that leaves has no job of it to look in (`left_seen_out`).
+/// The initial activity state before any retained job is opened. Known gone,
+/// it stays so through later cores until a turn begins (queue.rs `claim`).
 pub(super) fn seen_when_taken_up(e: &mut Entry, seen_out: bool) {
     e.left_unlisted = !seen_out && e.turns_ended > 0;
     e.left_seen_out = seen_out;
@@ -590,9 +639,14 @@ pub(super) fn taken_up(mut s: Saved) -> Entry {
         opening: None,
         opening_id: None,
         job: None,
+        #[cfg(windows)]
+        kept_job: s.kept_job,
         left_running: false,
         left_unlisted: false,
+        #[cfg(not(windows))]
         outside: Vec::new(),
+        #[cfg(windows)]
+        outside: s.outside,
         left_seen_out: false,
         left: Vec::new(),
         ending_left: false,
@@ -782,6 +836,42 @@ pub fn never_started(id: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn a_reopened_windows_job_names_leftovers_and_clears_activity_for_both_providers() {
+        use crate::procs::testkit::{idler, Kids};
+        use std::time::{Duration, Instant};
+        for provider in [Provider::Claude, Provider::Codex] {
+            let mut kids = Kids(vec![idler(30)]);
+            let pid = kids.0[0].id();
+            let job = crate::procs::adopt(pid).unwrap();
+            let kept = crate::procs::keep_job(&job).unwrap().unwrap();
+            drop(job);
+
+            let mut e = entry(provider);
+            e.turns_ended = 1;
+            seen_when_taken_up(&mut e, false);
+            let without_handle = life_of(&e);
+            assert!(without_handle.active() && without_handle.background.unlisted, "{provider:?}");
+            e.kept_job = Some(kept);
+            pick_up_job("restored", &mut e).unwrap().discard();
+
+            let with_handle = life_of(&e);
+            assert!(with_handle.active() && !with_handle.background.unlisted, "{provider:?}");
+            let expected = format!("ping.exe (pid {pid})");
+            assert!(with_handle.background.names.iter().any(|name| name.eq_ignore_ascii_case(&expected)));
+            kids.0[0].kill().unwrap();
+            kids.0[0].wait().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while life_of(&e).active() && Instant::now() < deadline {
+                let read = crate::procs::left_in(e.job.as_deref().unwrap());
+                note_left(&mut e, read);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(!life_of(&e).active(), "{provider:?}");
+        }
+    }
+
     /// A helper as an older core saved it, with the tokens and cost it counted
     /// then: it comes back all the same, with what is still kept.
     #[test]
@@ -861,6 +951,10 @@ mod tests {
             undelivered: Vec::new(),
             tied: false,
             left_seen_out: false,
+            #[cfg(windows)]
+            kept_job: None,
+            #[cfg(windows)]
+            outside: Vec::new(),
             unsure: false,
             cli: None,
             cli_gone: false,
@@ -1188,6 +1282,10 @@ mod tests {
                 undelivered: Vec::new(),
                 tied: true,
                 left_seen_out: false,
+                #[cfg(windows)]
+                kept_job: None,
+                #[cfg(windows)]
+                outside: Vec::new(),
                 unsure: false,
                 cli: None,
                 cli_gone: false,
