@@ -21,6 +21,8 @@ pub struct Settings {
     /// `provider/name` of accounts agents may not spawn on (agents/). Every
     /// account is available unless listed here.
     pub agent_blocked_accounts: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub provider_account_health: crate::account_blocks::Health,
 
     /// The most sessions one chat may have under it, every generation counted
     /// (agents/spawn `max_descendants`, held to its range there).
@@ -426,6 +428,7 @@ impl Default for Settings {
             quiet_window_s: 120,
             power_action: "shutdown".into(),
             agent_blocked_accounts: Vec::new(),
+            provider_account_health: Default::default(),
             max_helpers: crate::agents::spawn::HELPERS_DEFAULT,
             delegate_auto_compact_tokens: luna_window::DELEGATE_COMPACT_DEFAULT,
             settings_parents: SettingsParents::default(),

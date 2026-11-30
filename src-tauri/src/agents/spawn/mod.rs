@@ -486,18 +486,22 @@ pub(super) fn spawn_with(caller: &str, mut params: SpawnParams, replaces: Option
         }
         None => None,
     };
-    let mut ours = allowed.iter().filter(|a| a.provider == provider);
+    let ours = allowed.iter().filter(|a| a.provider == provider);
     let pick = match (&picked, one.as_deref()) {
         (Some((a, _)), _) => Some(a),
-        (None, Some(name)) => ours.find(|a| a.name == name),
+        (None, Some(name)) => ours.clone().find(|a| a.name == name),
         // The caller's own account, else one somebody signed in to, else
         // any: the user said which accounts agents may use, not which
         // of them works.
-        (None, None) => allowed
-            .iter()
-            .find(|a| a.provider == provider && provider == me.provider && a.name == me.account)
-            .or_else(|| allowed.iter().find(|a| a.provider == provider && signed_in(provider, &a.path)))
-            .or_else(|| ours.next()),
+        (None, None) => {
+            let mut usable = ours.clone().filter(|a| crate::account_blocks::check(provider, &a.path).is_ok());
+            usable
+                .clone()
+                .find(|a| provider == me.provider && a.name == me.account)
+                .or_else(|| usable.clone().find(|a| signed_in(provider, &a.path)))
+                .or_else(|| usable.next())
+                .or_else(|| ours.clone().next())
+        }
     };
     let Some(account) = pick.cloned() else {
         return Err(match one.as_deref() {
@@ -507,6 +511,7 @@ pub(super) fn spawn_with(caller: &str, mut params: SpawnParams, replaces: Option
             None => format!("no {} account is available to agents", provider.as_str()),
         });
     };
+    crate::account_blocks::check(provider, &account.path)?;
     params.account = Some(AccountAsk::One(account.name.clone()));
     let run_in = in_worktree.clone().or_else(|| params.folder.clone()).unwrap_or_default();
     // A folder the helper's CLI could not start in (pty/folder.rs), said to

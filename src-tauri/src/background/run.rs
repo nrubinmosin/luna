@@ -7,6 +7,7 @@ use super::*;
 /// `promise` it came of (places.rs `promise_place`), which its first turn
 /// takes over in the hold that makes it: counted once, as a helper at work.
 pub fn start_on(id: &str, spec: Spec, prompt: &str, promise: Option<u64>) -> Result<(), String> {
+    crate::account_blocks::check(spec.provider, &spec.account_path)?;
     let mut e = Entry {
         spec,
         started_ms: crate::throttle::now_ms(),
@@ -210,6 +211,7 @@ pub(super) struct OutReader {
     reads: std::sync::atomic::AtomicU64,
     /// The turn is over: what comes down the pipe from here is not the CLI's.
     over: std::sync::atomic::AtomicBool,
+    account_received: Mutex<Option<(u64, std::time::Instant)>>,
 }
 
 impl OutReader {
@@ -325,16 +327,27 @@ impl OutReader {
 /// the next one. Whether to go on reading: not once the helper is gone.
 #[cfg(test)]
 fn take_event(id: &str, provider: Provider, reader: &OutReader, v: &Value) -> bool {
-    take_frame(id, provider, reader, Ok(v), std::time::Instant::now()).0
+    take_frame(id, provider, reader, Ok(v), std::time::Instant::now(), None).0
 }
 
-fn take_frame(id: &str, provider: Provider, reader: &OutReader, frame: Result<&Value, &str>, received: std::time::Instant) -> (bool, bool) {
+fn take_frame(
+    id: &str,
+    provider: Provider,
+    reader: &OutReader,
+    frame: Result<&Value, &str>,
+    received: std::time::Instant,
+    account_dir: Option<&str>,
+) -> (bool, bool) {
     let mut r = lock();
     if reader.over.load(std::sync::atomic::Ordering::SeqCst) {
         return (true, false);
     }
     let Some(e) = r.entries.get_mut(id) else { return (false, false) };
     e.observed.event_ms = crate::throttle::now_ms();
+    let health = (provider == Provider::Claude)
+        .then(|| crate::account_blocks::claude_observation(frame.ok()?))
+        .flatten()
+        .map(|health| (health, e.spec.account_path.clone()));
     let unnamed = e.session.is_none();
     let drained = e.drained.len();
     let held = e.held.len();
@@ -367,6 +380,16 @@ fn take_frame(id: &str, provider: Provider, reader: &OutReader, frame: Result<&V
     }
     let asks_moved = r.entries.get(id).is_some_and(|e| e.held.len() != held);
     drop(r);
+    if let Some((health, account)) = health {
+        {
+            let mut at = reader.account_received.lock().unwrap_or_else(|e| e.into_inner());
+            if at.is_none_or(|(timestamp, _)| health.at >= timestamp) {
+                *at = Some((health.at, received));
+            }
+        }
+        crate::cli::session_account_observed(id, health);
+        crate::account_blocks::observe(&account, account_dir, health);
+    }
     if let Some((account, start, compaction)) = heard.compaction {
         let estimate = crate::codex::compact::at_launch_from_config(id, &account, compaction);
         if let Some(launch) = lock().entries.get_mut(id).and_then(|e| e.compaction.as_mut()).filter(|launch| launch.start == start) {
@@ -409,13 +432,26 @@ fn take_frame(id: &str, provider: Provider, reader: &OutReader, frame: Result<&V
 
 /// The end of a turn's stderr kept, as lines, at most `STDERR_KEPT` bytes of
 /// it: what the canary reads of a turn that ended early (cli/canary.rs).
-fn keep_stderr(kept: &Mutex<String>, line: &[u8]) {
-    let mut s = kept.lock().unwrap_or_else(|e| e.into_inner());
-    s.push_str(&String::from_utf8_lossy(line));
-    s.push('\n');
-    if s.len() > STDERR_KEPT {
-        let cut = (s.len() - STDERR_KEPT..s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(s.len());
-        s.drain(..cut);
+#[derive(Default)]
+struct Stderr {
+    lines: VecDeque<(std::time::Instant, String)>,
+    bytes: usize,
+}
+
+impl Stderr {
+    fn push(&mut self, line: &[u8], at: std::time::Instant) {
+        let line = String::from_utf8_lossy(line);
+        let from = (line.len().saturating_sub(STDERR_KEPT - 1)..=line.len()).find(|&i| line.is_char_boundary(i)).unwrap();
+        let line = format!("{}\n", &line[from..]);
+        self.bytes += line.len();
+        self.lines.push_back((at, line));
+        while self.bytes > STDERR_KEPT {
+            self.bytes -= self.lines.pop_front().expect("over the limit").1.len();
+        }
+    }
+
+    fn text(&self, after: Option<std::time::Instant>) -> String {
+        self.lines.iter().filter(|(at, _)| after.is_none_or(|cut| *at > cut)).map(|(_, line)| line.as_str()).collect()
     }
 }
 
@@ -423,10 +459,11 @@ fn take_turn_stderr(
     id: &str,
     provider: Provider,
     reader: &OutReader,
-    kept: &Mutex<String>,
+    kept: &Mutex<Stderr>,
     next_is_secret: &mut bool,
     line: &[u8],
 ) -> bool {
+    let received = std::time::Instant::now();
     let startup = if provider == Provider::Codex {
         lock().entries.get(id).and_then(|e| {
             let rpc = e.run.as_ref()?.rpc.as_ref()?;
@@ -443,7 +480,7 @@ fn take_turn_stderr(
         };
         let diagnostic = redact_lines(&text, next_is_secret);
         if !diagnostic.is_empty() {
-            keep_stderr(kept, diagnostic.as_bytes());
+            kept.lock().unwrap_or_else(|e| e.into_inner()).push(diagnostic.as_bytes(), received);
             let mut entries = lock();
             if let Some(e) = entries.entries.get_mut(id).filter(|_| !reader.over.load(std::sync::atomic::Ordering::SeqCst)) {
                 note(e, &format!("startup stderr: {}", one_line(&diagnostic)));
@@ -451,7 +488,7 @@ fn take_turn_stderr(
         }
         return true;
     }
-    keep_stderr(kept, line);
+    kept.lock().unwrap_or_else(|e| e.into_inner()).push(line, received);
     take_stderr(id, reader, line)
 }
 
@@ -734,6 +771,7 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
     if !std::path::Path::new(&dir).is_dir() {
         return Err(format!("{dir} does not exist"));
     }
+    crate::account_blocks::check(provider, &account)?;
     // Its version directory held until the process has exited (cli.rs `launch`).
     let (exe, on_version) = crate::cli::launch(provider, Some(id))?;
     let mut cmd = std::process::Command::new(exe);
@@ -773,6 +811,7 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
     let (hand, take) = std::sync::mpsc::channel::<Pipes>();
     {
         let id = id.to_string();
+        let account_dir = (provider == Provider::Claude).then(|| crate::accounts::folder_identity(&account)).flatten();
         std::thread::Builder::new()
             .name(format!("luna-bg-{id}"))
             .spawn(move || {
@@ -787,7 +826,9 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
                     let (helper, on_it) = (id.clone(), reader.clone());
                     let read = std::thread::Builder::new().name(format!("luna-bg-out-{id}")).spawn(move || {
                         let _drained = drained;
-                        on_it.read_turn_events(out, provider, |frame, received| take_frame(&helper, provider, &on_it, frame, received));
+                        on_it.read_turn_events(out, provider, |frame, received| {
+                            take_frame(&helper, provider, &on_it, frame, received, account_dir.as_deref())
+                        });
                     });
                     if let Err(e) = read {
                         crate::log::warn("background", &format!("cannot read what {} says: {e}", crate::agents::label(&id)));
@@ -796,7 +837,7 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
                 let err_reader = std::sync::Arc::new(OutReader::default());
                 let (err_drained, err_out) = std::sync::mpsc::channel::<()>();
                 // The end of what it says on stderr, for the canary.
-                let said = std::sync::Arc::new(Mutex::new(String::new()));
+                let said = std::sync::Arc::new(Mutex::new(Stderr::default()));
                 if let Some(err) = stderr {
                     let (helper, on_it, kept) = (id.clone(), err_reader.clone(), said.clone());
                     let read = std::thread::Builder::new().name(format!("luna-bg-err-{id}")).spawn(move || {
@@ -818,7 +859,7 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
                 err_reader.await_last_words(&err_out, DRAINED_AFTER, DRAIN_AT_MOST);
                 reader.over.store(true, std::sync::atomic::Ordering::SeqCst);
                 err_reader.over.store(true, std::sync::atomic::Ordering::SeqCst);
-                log_failed_end(&id, provider, code, &said.lock().unwrap_or_else(|e| e.into_inner()));
+                log_failed_end(&id, provider, code, &said.lock().unwrap_or_else(|e| e.into_inner()).text(None));
                 // For the canary over a new CLI version's first sessions: the
                 // end of its stderr, and what its own stream said the turn
                 // failed on (a `result`, a Codex server's `error`), where a usage
@@ -826,9 +867,14 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
                 // code (a signal's end on Unix) is an error, and so is a Codex
                 // server that broke the protocol, whatever it exited with.
                 let broken = went_wrong(&id).is_some();
-                crate::cli::session_ended(&id, code != Some(0) || broken, || crate::cli::LastWords {
-                    said: std::mem::take(&mut *said.lock().unwrap_or_else(|e| e.into_inner())),
-                    failure: lock().entries.get(&id).and_then(|e| e.error.clone()),
+                crate::cli::session_ended(&id, code != Some(0) || broken, || {
+                    let received = *reader.account_received.lock().unwrap_or_else(|e| e.into_inner());
+                    let stderr = said.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::cli::LastWords {
+                        said: stderr.text(None),
+                        failure: lock().entries.get(&id).and_then(|e| e.error.clone()),
+                        account_diagnostics: received.map(|(_, at)| stderr.text(Some(at))),
+                    }
                 });
                 turn_over(&id, code);
             })
@@ -844,6 +890,7 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
     // closed the gate after this lists the turn and stops it.
     crate::activity::touch();
     crate::starts::open_or_refuse(id)?;
+    crate::account_blocks::check(provider, &account)?;
     // Ahead of the process: what it starts is born after this (`turn_over`).
     let started_ms = crate::throttle::now_ms();
     let mut child = cmd.spawn().map_err(|e| {
@@ -993,6 +1040,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_claude_stream_json_refusal_records_its_original_timestamp() {
+        let id = "helper-verification-fixture";
+        let account = crate::paths::data_dir().join(format!("helper-block-test-{}", crate::secret::random_hex(8)));
+        std::fs::create_dir(&account).unwrap();
+        let path = account.to_string_lossy();
+        let dir = crate::accounts::folder_identity(&path).unwrap();
+        let mut e = entry(Provider::Claude);
+        e.spec.account_path = path.to_string();
+        e.run = Some(Run::claimed(Some(1), 0));
+        lock().entries.insert(id.to_owned(), e);
+        // 2.1.332's root assistant serializer forwards error and timestamp.
+        // It does not serialize the transcript-only isApiErrorMessage field.
+        let frame = serde_json::json!({
+            "type":"assistant", "parent_tool_use_id":null, "session_id":"9b7c8f62-34f2-46d9-8227-2e35de021062",
+            "uuid":"194653d6-546b-43c4-99bd-791fba11aebc", "timestamp":"2025-01-01T00:00:00Z", "error":"verification_required",
+            "message":{"model":"<synthetic>", "content":[{"type":"text", "text":crate::account_blocks::CLAUDE_VERIFICATION}]}
+        });
+        let reader = OutReader::default();
+        let before = std::time::Instant::now();
+        let refused = before + std::time::Duration::from_millis(1);
+        assert!(take_frame(id, Provider::Claude, &reader, Ok(&frame), refused, Some(&dir)).0);
+        let health = crate::settings::get().provider_account_health[&dir].observation;
+        assert_eq!(health.at, 1_735_689_600_000);
+        assert_eq!(health.blocked, Some(crate::account_blocks::Reason::VerificationRequired));
+        let cut = reader.account_received.lock().unwrap().unwrap().1;
+        let mut stderr = Stderr::default();
+        stderr.push(b"a warning before the refusal", before);
+        assert!(stderr.text(Some(cut)).is_empty());
+        stderr.push(b"a distinct crash afterward", refused + std::time::Duration::from_millis(1));
+        assert_eq!(stderr.text(Some(cut)), "a distinct crash afterward\n");
+        lock().entries.remove(id);
+        crate::settings::update(|s| {
+            s.provider_account_health.remove(&dir);
+        })
+        .unwrap();
+        std::fs::remove_dir(account).unwrap();
+    }
+
+    #[test]
     fn codex_startup_stdout_rejects_oversized_malformed_and_unterminated_frames() {
         use crate::codex::snapshot::MAX_FRAME;
         let oversized = "x".repeat(MAX_FRAME + 1);
@@ -1052,7 +1138,7 @@ mod tests {
         e.run = Some(Run { rpc: Some(rpc), ..Run::claimed(Some(1), 0) });
         lock().entries.insert(id.to_owned(), e);
         let reader = OutReader::default();
-        let kept = Mutex::new(String::new());
+        let kept = Mutex::new(Stderr::default());
         let mut next_is_secret = false;
         let mut read = |line: &[u8]| take_turn_stderr(id, Provider::Codex, &reader, &kept, &mut next_is_secret, line);
         read(b"login rejected: Authorization: Bearer short");
@@ -1060,7 +1146,7 @@ mod tests {
         read(b"Authorization: Bearer");
         read(b"split-secret and exact-secret");
         let safe = ["login rejected: Authorization: Bearer <redacted>", "Authorization: Bearer", "<redacted> and <redacted>"];
-        assert_eq!(&*kept.lock().unwrap(), &format!("{}\n", safe.join("\n")));
+        assert_eq!(kept.lock().unwrap().text(None), format!("{}\n", safe.join("\n")));
         {
             let mut entries = lock();
             let e = entries.entries.get_mut(id).unwrap();
@@ -1070,7 +1156,7 @@ mod tests {
             rpc.broken = Some("settings mismatch".into());
         }
         assert!(read(b"last words after thread open"));
-        assert!(kept.lock().unwrap().ends_with("last words after thread open\n"));
+        assert!(kept.lock().unwrap().text(None).ends_with("last words after thread open\n"));
         lock().entries.remove(id);
     }
 
@@ -1152,6 +1238,107 @@ mod tests {
         reader.over.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(take_stderr(id, &reader, said.as_bytes()));
         assert_eq!(turns(), [1], "said after its turn is over: not this helper's");
+        lock().entries.remove(id);
+    }
+
+    /// What text joined a Claude Code turn waits behind (events.rs
+    /// `waits_behind_tool`), from 2.1.325's captured streams as its reader
+    /// takes them (`read_turn_events`, `take_frame`), a line at a time: a call
+    /// is under way from its `tool_use` to its `tool_result`; one its CLI asks
+    /// permission for runs from the answer's echo, a Bash call from its task's
+    /// start. Nothing is named once the turn is being stopped, after a
+    /// `result` (one that failed too), once its process has exited without
+    /// one, nor after a restart.
+    #[test]
+    fn what_a_send_waits_behind_comes_and_goes_with_the_stream() {
+        const PERMISSIONS: &str = include_str!("testdata/permissions-2.1.325.jsonl");
+        const INTERRUPTED_STREAM: &str = include_str!("testdata/interrupt-2.1.325.jsonl");
+        let id = "ot-reader";
+        let lines = |stream: &'static str| stream.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>();
+        let take = |line: &str| {
+            let reader = OutReader::default();
+            let bytes = format!("{line}\n").into_bytes();
+            reader.read_turn_events(bytes.as_slice(), Provider::Claude, |frame, at| {
+                take_frame(id, Provider::Claude, &reader, frame, at, None)
+            });
+        };
+        // A turn with text of its sender's on its stdin, not yet taken in.
+        let joined = || {
+            let mut e = entry(Provider::Claude);
+            let feed = feeding(&mut e);
+            lock().entries.insert(id.into(), e);
+            let (placed, qid) = send_tracked(id, Queued::new(Some("ot-parent".into()), "and the docs".into())).unwrap();
+            assert_eq!(placed, Placed::Joined);
+            (feed, qid)
+        };
+        let waits = |qid: &str| waits_behind_tool(id, qid).map(|(tool, ms)| (tool, ms < 5_000));
+        let older = |ms: u64| {
+            for t in lock().entries.get_mut(id).unwrap().run.as_mut().unwrap().open_tools.iter_mut() {
+                t.since_ms -= ms;
+            }
+        };
+        let open = || lock().entries[id].run.as_ref().map_or(0, |run| run.open_tools.len());
+        let fresh = Some(("Bash".to_string(), true));
+
+        // Two Bash calls, each asked for and allowed, then the answer.
+        let (_feed, qid) = joined();
+        let stream = lines(PERMISSIONS);
+        take(stream[0]);
+        assert_eq!(waits(&qid), None, "no call yet");
+        take(stream[1]);
+        assert_eq!(waits(&qid), fresh, "its tool_use");
+        take(stream[2]);
+        assert_eq!(waits(&qid), None, "it waits on its permission, not on a tool");
+        lock().entries.get_mut(id).unwrap().held.clear();
+        older(60_000);
+        take(stream[3]);
+        assert_eq!(waits(&qid), fresh, "it runs from the answer's echo, not from the call");
+        take(stream[4]);
+        assert_eq!(waits(&qid), None, "its tool_result");
+        for line in &stream[5..] {
+            take(line);
+            lock().entries.get_mut(id).unwrap().held.clear();
+        }
+        assert_eq!(open(), 0, "the turn's result");
+
+        // A Bash call Luna stops: its tool_use (the capture has none; this one
+        // is shaped as the calls above), its ask, its task, the interrupt.
+        let (_feed, qid) = joined();
+        let call = r#"{"type":"assistant","message":{"model":"claude-haiku-5-5","role":"assistant","content":[{"type":"tool_use","id":"toolu_01DDTpe9R4AjpWjXXB1KCdht","name":"Bash","input":{"command":"ping -n 40 127.0.0.1"}}]},"parent_tool_use_id":null}"#;
+        let stream = lines(INTERRUPTED_STREAM);
+        take(stream[0]);
+        take(stream[1]);
+        take(call);
+        take(stream[2]);
+        lock().entries.get_mut(id).unwrap().held.clear();
+        take(stream[3]);
+        assert_eq!(waits(&qid), fresh);
+        older(60_000);
+        take(stream[4]);
+        assert_eq!(waits(&qid), fresh, "a Bash call runs from its task's start");
+        lock().entries.get_mut(id).unwrap().run.as_mut().unwrap().interrupt = Some("luna-int-1".into());
+        assert_eq!(waits(&qid), None, "being stopped, it waits on no tool");
+        for line in &stream[5..] {
+            take(line);
+        }
+        assert_eq!(lock().entries[id].error.as_deref(), Some(INTERRUPTED));
+        assert_eq!(open(), 0, "a result that failed ends them too");
+
+        // A process gone with a call open and no result.
+        let (_feed, qid) = joined();
+        take(call);
+        assert_eq!(waits(&qid), fresh);
+        lock().entries.get_mut(id).unwrap().run.as_mut().unwrap().exited = true;
+        assert_eq!(waits(&qid), None, "its pipes still drain, but it runs nothing");
+        turn_over_with(id, Some(1), |_, _| Ok(()));
+        assert_eq!(open(), 0);
+
+        // A core restart: the next core knows of no call under way.
+        let (_feed, _) = joined();
+        take(call);
+        assert_eq!(open(), 1);
+        restart_for_test(id);
+        assert_eq!(open(), 0);
         lock().entries.remove(id);
     }
 

@@ -63,9 +63,19 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
 /// root that is a file) is an error: an empty list would stop the page's and
 /// the window's retries and leave every chat without an account to start on.
 pub fn list_accounts() -> Result<Vec<AccountInfo>, String> {
+    let snapshot = crate::settings::get();
+    let root = match &snapshot.accounts_root {
+        Some(path) => PathBuf::from(path),
+        None => default_root(crate::paths::is_test(), &crate::paths::data_dir(), dirs::document_dir())?,
+    };
+    let root_id = (!snapshot.provider_account_health.is_empty()).then(|| folder_identity(&root.to_string_lossy())).flatten();
     let mut out = vec![];
     for provider in Provider::ALL {
-        out.extend(list_in(&provider_root(provider)?, provider)?);
+        out.extend(list_in(&root.join(provider.accounts_dir()), provider)?);
+    }
+    // An unavailable root says nothing about accounts on it.
+    if let Some(id) = root_id.filter(|id| folder_identity(&root.to_string_lossy()).as_ref() == Some(id)) {
+        crate::account_blocks::prune(&id, &out, &snapshot);
     }
     out.sort_by(|a, b| a.provider.index().cmp(&b.provider.index()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(out)
@@ -473,14 +483,29 @@ fn delete_in(provider: Provider, name: &str, named: Option<(&str, &str)>) -> Res
     }
     // A folder gone already still has what Luna keeps of it cleaned up: a
     // deletion that failed after the folder went is finished by another.
+    let removed_id = std::cell::OnceCell::new();
     crate::library::delete_account_held(
         provider,
         &dir,
         name,
         // The root sampled above, looked at again under the lock the deletion
         // goes under: Settings may have moved it meanwhile.
-        || remove_under_root(accounts_root()?, &root, &dir, named.map(|(_, id)| id)),
-        |library| crate::settings::update(|s| library(&mut s.library)),
+        || {
+            let id = named.map(|(_, id)| id.to_owned()).or_else(|| identity_in(&root, &dir).ok());
+            remove_under_root(accounts_root()?, &root, &dir, id.as_deref())?;
+            if let Some(id) = id {
+                let _ = removed_id.set(id);
+            }
+            Ok(())
+        },
+        |library| {
+            crate::settings::update(|s| {
+                library(&mut s.library);
+                if let Some(id) = removed_id.get() {
+                    s.provider_account_health.remove(id);
+                }
+            })
+        },
     )
 }
 

@@ -115,6 +115,18 @@ owed by the person's chats, outlive a core restart.
   until the turn's first result and the text goes in at the next tool boundary;
   it counts as delivered when the CLI says it took it in. If the CLI goes
   first, the text starts the next turn; if that fails, it returns to its sender.
+  The main thread's tool calls under way (`Run::open_tools`: a `tool_use` of
+  its own `assistant` message until its own `user` message carries the
+  `tool_result`; a subagent's calls are inside the parent's) give the send's
+  result its `behindTool`: the one running longest, since when (its
+  permission's answer echoed, or a Bash call's `task_started`, where the
+  stream has one; else its `tool_use`), and that `interrupt` asks to stop the
+  turn. Read under the helpers' lock with the send's own text, and only while
+  that text is on stdin untaken and the run has neither exited nor is being
+  stopped (`events.rs` `waits_behind_tool`). Not for a
+  Codex helper: its tool calls yield (code mode's `exec` cells,
+  `exec_command`) and `wait_agent` ends on a steer, so a steer does not wait
+  out a long command or subagent (docs/cli-compatibility.md, 0.172.0).
   To a Codex helper it steers the turn (`turn/steer`, `queue.rs` `write_line`)
   once `turn/start` has answered with the turn's id, and counts as delivered
   once it is a `userMessage` item of the turn (its `clientId`), not when the
