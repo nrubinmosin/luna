@@ -352,7 +352,7 @@ pub(super) fn on_claude_event(e: &mut Entry, v: &Value) -> bool {
         // missing over-reports a loss rather than hide one.
         (Some("system"), Some("task_started")) => {
             if let Some(run) = e.run.as_mut() {
-                note_subagents_task(run, v);
+                note_subagents_task(run, v, true);
                 if v["is_backgrounded"] != false {
                     track_subagent(run, v, true);
                 }
@@ -370,7 +370,7 @@ pub(super) fn on_claude_event(e: &mut Entry, v: &Value) -> bool {
                 run.asking_tasks = asking;
                 // A listing with no `tasks` says nothing of which run.
                 for task in v["tasks"].as_array().into_iter().flatten() {
-                    note_subagents_task(run, task);
+                    note_subagents_task(run, task, false);
                     track_subagent(run, task, false);
                 }
                 // What kept stdin open is over: the CLI takes a task's end up
@@ -394,10 +394,10 @@ pub(super) fn on_claude_event(e: &mut Entry, v: &Value) -> bool {
         // A background task's end, which the CLI takes up in a turn of its
         // own (2.1.325): at work from here, ahead of that turn's first
         // `assistant`, so that a notice does not land in it (`listening`).
-        // Not the end of a task one of its subagents started: the CLI hands
-        // that to the subagent (2.1.332: its queue entry `absorbed_mid_turn`
-        // there) and its main thread takes no turn on it, so no `result`
-        // would come to make it take notices again.
+        // Not the end of a task one of its subagents started while that
+        // subagent runs: the CLI hands it to the subagent (2.1.332: its queue
+        // entry `absorbed_mid_turn` there) and its main thread takes no turn
+        // on it, so no `result` would come to make it take notices again.
         (Some("system"), Some("task_notification")) => {
             if let Some(run) = e.run.as_mut() {
                 subagent_ended(run, v);
@@ -490,24 +490,45 @@ pub(super) fn on_claude_event(e: &mut Entry, v: &Value) -> bool {
     false
 }
 
-/// Keeps a task a subagent of its started (`subagents_tasks`), as a
-/// `task_started` or a `background_tasks_changed` listing says: one that names
-/// the subagent's task as its `parent_task_id`, or a shell that says
-/// `owned_by_subagent` (2.1.332).
-fn note_subagents_task(run: &mut Run, task: &Value) {
+/// Keeps a task a subagent of its started (`subagents_tasks`), with that
+/// subagent, as a `task_started` or a `background_tasks_changed` listing says:
+/// it names the subagent's task as its `parent_task_id`, or, a shell's, says
+/// `owned_by_subagent` (2.1.332). The latest word on its parent stands: a
+/// subagent resumed by another reports to that one. A subagent's own start
+/// (`started`, any depth) has it running (`Run::agents_running`), till its end.
+fn note_subagents_task(run: &mut Run, task: &Value, started: bool) {
     let Some(id) = task["task_id"].as_str() else { return };
-    if task["parent_task_id"].is_string() || task["owned_by_subagent"] == true {
-        run.subagents_tasks.insert(id.to_string());
+    if started && task["task_type"] == "local_agent" {
+        run.agents_running.insert(id.to_string());
+    }
+    if let Some(parent) = task["parent_task_id"].as_str() {
+        run.subagents_tasks.insert(id.to_string(), Some(parent.to_string()));
+    } else if task["owned_by_subagent"] == true {
+        run.subagents_tasks.entry(id.to_string()).or_insert(None);
     }
 }
 
-/// Whether a `task_notification` is of a task a subagent of its started:
-/// said so in it (`owned_by_subagent`, a shell's), or at its start
-/// (`note_subagents_task`). Its end goes to that subagent: the main thread is
-/// not at work on it. Forgotten here, as a task ends once.
+/// Whether a `task_notification` goes to a subagent rather than to the main
+/// thread, which then takes no turn on it. 2.1.332 hands a task's end to the
+/// subagent that started it only while that one is still running (`MTt`, in
+/// `ydn` and `eBn`), else to the main thread: so only while the parent kept
+/// for it is among the subagents running (`Run::agents_running`). A shell
+/// known to be a subagent's and no more (`owned_by_subagent`, its start
+/// naming no parent) counts as that subagent's: the CLI kills a subagent's
+/// running shells as it ends (`killRunningShellTasksOwnedBy`, cause
+/// `owner_ended`), so none of them outlives it. Anything else, its parent not
+/// known running included, is taken as the main thread's: a notice then waits
+/// for the `result`, rather than land in a turn of the CLI's own. The task,
+/// a subagent itself or not, is forgotten here, as a task ends once.
 fn subagents_task(run: &mut Run, v: &Value) -> bool {
-    let kept = v["task_id"].as_str().is_some_and(|id| run.subagents_tasks.remove(id));
-    kept || v["owned_by_subagent"] == true
+    let Some(id) = v["task_id"].as_str() else { return false };
+    let theirs = match run.subagents_tasks.remove(id) {
+        Some(Some(parent)) => run.agents_running.contains(&parent),
+        Some(None) => true,
+        None => v["owned_by_subagent"] == true,
+    };
+    run.agents_running.remove(id);
+    theirs
 }
 
 /// A background subagent its CLI started (`task_started`, `started`), or one
@@ -1065,11 +1086,13 @@ mod tests {
     }
 
     /// Issue #138, as 2.1.332's stream has it: the end of a task a lead's
-    /// subagent started goes to that subagent, and the lead's CLI takes no
-    /// turn on it; it still takes notices. The end of one of its own, the
-    /// subagent included, is a turn of its own as ever.
+    /// subagent started goes to that subagent while it runs, and the lead's
+    /// CLI takes no turn on it; it still takes notices. The end of one of its
+    /// own, the subagent included, is a turn of its own as ever; so is the end
+    /// of a subagent's task that outlived it (a monitor, a nested subagent),
+    /// which the CLI hands to the main thread.
     #[test]
-    fn the_end_of_a_task_its_subagent_started_keeps_a_lead_taking_notices() {
+    fn the_end_of_a_task_its_subagent_started_keeps_a_lead_taking_notices_while_that_one_runs() {
         let mut e = entry(Provider::Claude);
         e.spec.tools = true;
         let _lines = feeding(&mut e);
@@ -1080,28 +1103,47 @@ mod tests {
         };
         let ended = |id: &str| json!({ "type": "system", "subtype": "task_notification", "task_id": id, "status": "completed" });
         let result = json!({ "type": "result", "subtype": "success", "duration_ms": 10 });
+        let at_work = |e: &mut Entry| {
+            let run = e.run.as_mut().unwrap();
+            let was = run.after_result;
+            run.after_result = true;
+            !was
+        };
         let sub = json!({ "task_id": "sub", "task_type": "local_agent", "is_backgrounded": true, "spawn_depth": 1 });
         let shell = json!({ "task_id": "shell", "task_type": "local_bash", "owned_by_subagent": true, "parent_task_id": "sub" });
         let watch = json!({ "task_id": "watch", "task_type": "monitor_mcp", "parent_task_id": "sub" });
-        for task in [&sub, &shell, &watch] {
+        let nested = json!({ "task_id": "nested", "task_type": "local_agent", "parent_task_id": "sub", "spawn_depth": 2 });
+        let late = json!({ "task_id": "late", "task_type": "monitor_mcp", "parent_task_id": "sub" });
+        let deep = json!({ "task_id": "deep", "task_type": "local_agent", "parent_task_id": "sub", "spawn_depth": 2 });
+        for task in [&sub, &shell, &watch, &nested, &late, &deep] {
             on_claude_event(&mut e, &started(task.clone()));
         }
-        // Listed only: a nested subagent of the subagent's.
-        let nested = json!({ "task_id": "nested", "task_type": "local_agent", "parent_task_id": "sub", "spawn_depth": 2 });
-        on_claude_event(&mut e, &json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": [sub, shell, watch, nested] }));
+        // Listed only: a monitor of the nested subagent's.
+        let listed = json!({ "task_id": "inner", "task_type": "monitor_mcp", "parent_task_id": "nested" });
+        on_claude_event(&mut e, &json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": [sub, shell, watch, listed] }));
         on_claude_event(&mut e, &result);
         assert!(listening(&e));
-        for id in ["watch", "shell", "nested"] {
+        for id in ["watch", "shell", "inner", "nested"] {
             on_claude_event(&mut e, &ended(id));
-            assert!(listening(&e), "{id}: the subagent's, no turn of the lead's");
+            assert!(listening(&e), "{id}: its subagent's while that one runs, no turn of the lead's");
         }
         // Said in the end alone, its start unread: a shell of a subagent's.
-        on_claude_event(&mut e, &json!({ "type": "system", "subtype": "task_notification", "task_id": "late", "owned_by_subagent": true }));
+        on_claude_event(&mut e, &json!({ "type": "system", "subtype": "task_notification", "task_id": "x", "owned_by_subagent": true }));
         assert!(listening(&e));
         // The subagent's own end is the lead's to take up.
         on_claude_event(&mut e, &ended("sub"));
-        assert!(!listening(&e) && !e.run.as_ref().unwrap().after_result, "at work on it");
-        assert!(e.run.as_ref().unwrap().subagents_tasks.is_empty(), "each forgotten at its end");
+        assert!(!listening(&e) && at_work(&mut e), "at work on it");
+        // What outlived it ends on the main thread: a monitor, and a nested
+        // subagent's completion.
+        for id in ["late", "deep"] {
+            on_claude_event(&mut e, &ended(id));
+            assert!(!listening(&e) && at_work(&mut e), "{id}: its subagent gone, the lead's to take up");
+        }
+        // An end that names no task says nothing of whose it is: the lead's.
+        on_claude_event(&mut e, &json!({ "type": "system", "subtype": "task_notification" }));
+        assert!(at_work(&mut e));
+        let run = e.run.as_ref().unwrap();
+        assert!(run.subagents_tasks.is_empty() && run.agents_running.is_empty(), "each forgotten at its end");
     }
 
     /// Only background tasks keep the CLI up past its result: else stdin ends
@@ -1226,7 +1268,7 @@ mod tests {
         let open =
             |lines: &std::sync::mpsc::Receiver<String>| !matches!(lines.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
 
-        assert_eq!(send_notice(id, "[Luna notice] your helper answered"), Ok((Placed::Joined, false)));
+        assert_eq!(send_notice(id, "[Luna notice] your helper answered", Vec::new()), Ok((Placed::Joined, false)));
         let uuid = lock().entries[id].fed[0].id.clone();
         assert!(lines.try_recv().is_ok());
         // The CLI's own turn on the task's end, and its `result`, before the line.

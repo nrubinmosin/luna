@@ -338,6 +338,12 @@ fn take_frame(id: &str, provider: Provider, reader: &OutReader, frame: Result<&V
     let unnamed = e.session.is_none();
     let drained = e.drained.len();
     let held = e.held.len();
+    // A `result` may move its queue onto stdin (events.rs `feed_queued`):
+    // job footers there as the jobs hold now.
+    if provider == Provider::Claude && frame.is_ok_and(|v| v["type"] == "result") {
+        refresh_queued(&mut r, id);
+    }
+    let Some(e) = r.entries.get_mut(id) else { return (false, false) };
     let (landed, heard) = match provider {
         Provider::Claude => (frame.is_ok_and(|v| on_claude_event(e, v)), Heard::default()),
         Provider::Codex => {

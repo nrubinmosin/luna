@@ -267,22 +267,88 @@ pub fn left_named(id: &str) -> Option<String> {
     Some(left_names(&e.left))
 }
 
-/// `left_named` off its job as read now, not as the last look had it (rows.rs
-/// `lives`, every few seconds): for a notice about to name what runs, which a
-/// process gone since must not be. The read is noted as `lives` notes one; a
-/// job that would not list keeps what was last seen. None for no helper
-/// between turns with a job.
-pub fn left_named_now(id: &str) -> Option<Option<String>> {
-    let between = |e: &&mut Entry| e.run.is_none() && !e.ending_left;
-    let job = lock().entries.get_mut(id).filter(between)?.job.clone()?;
-    // Read with no lock held: it takes a snapshot of every process.
-    let read = crate::procs::left_in(&job);
-    let moved = note_left(lock().entries.get_mut(id).filter(between)?, read);
-    if moved {
-        crate::activity::touch();
-        changed();
+/// A notice's footer for what helper `id`'s turns left running, as its job
+/// holds it now: read here rather than as the last look had it (rows.rs
+/// `lives`, every few seconds), as the text is about to be written. None to
+/// leave it as it stands: no helper between turns with a job to read (one in
+/// a turn again counts its job as that turn's). A job that will not list
+/// gets no names, not old ones; one with nothing left says so: the debt for
+/// its end stays, and the notice of that end follows. Read under the
+/// registry's lock, as the text is written under it: only the job's own
+/// members, each through a handle of its own (procs `list`). What it read is
+/// not noted: `lives` does that, and tells the window.
+fn job_footer(r: &Registry, id: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(read) = job_read_for_test(id) {
+        return Some(footer_of(read));
     }
-    Some(left_named(id))
+    let e = r.entries.get(id).filter(|e| e.run.is_none() && !e.ending_left)?;
+    Some(footer_of(crate::procs::left_in(e.job.as_ref()?).map(left_of)))
+}
+
+fn footer_of(read: Option<Vec<Leftover>>) -> String {
+    match read {
+        None => "[job running]".to_string(),
+        Some(left) if left.is_empty() => "[job just ended]".to_string(),
+        Some(left) => format!("[job running: {}]", left_names(&left)),
+    }
+}
+
+/// Brings the job footers of `q` (`Queued::jobs`) up to what each helper's
+/// job holds now (`job_footer`), in place, the ranges with them. A range that
+/// does not hold a footer (a text changed since) is let go, untouched.
+pub(super) fn refresh_jobs(r: &Registry, q: &mut Queued) {
+    let mut jobs = std::mem::take(&mut q.jobs);
+    jobs.sort_by_key(|j| j.at);
+    let mut shift: isize = 0;
+    for j in &mut jobs {
+        let at = j.at.saturating_add_signed(shift);
+        let footer = q.text.get(at..at + j.len).filter(|f| f.starts_with("[job ") && f.ends_with(']'));
+        if footer.is_none() {
+            j.len = 0;
+            continue;
+        }
+        j.at = at;
+        let Some(now) = job_footer(r, &j.helper) else { continue };
+        q.text.replace_range(at..at + j.len, &now);
+        shift += now.len() as isize - j.len as isize;
+        j.len = now.len();
+    }
+    q.jobs = jobs.into_iter().filter(|j| j.len > 0).collect();
+}
+
+/// `refresh_jobs` over what is queued for helper `id`, before its CLI's
+/// `result` moves it onto stdin (events.rs `feed_queued`).
+pub(super) fn refresh_queued(r: &mut Registry, id: &str) {
+    refresh_held(r, id, |e| &mut e.queue);
+}
+
+/// `refresh_jobs` over the batch a turn of helper `id`'s is about to start on
+/// (queue.rs `settle_batch`), as its text is put together.
+pub(super) fn refresh_in_flight(r: &mut Registry, id: &str) {
+    refresh_held(r, id, |e| &mut e.in_flight);
+}
+
+fn refresh_held(r: &mut Registry, id: &str, held: fn(&mut Entry) -> &mut Vec<Queued>) {
+    let Some(mut texts) = r.entries.get_mut(id).map(held).filter(|t| t.iter().any(|q| !q.jobs.is_empty())).map(std::mem::take) else {
+        return;
+    };
+    for q in texts.iter_mut().filter(|q| !q.jobs.is_empty()) {
+        refresh_jobs(r, q);
+    }
+    if let Some(e) = r.entries.get_mut(id) {
+        *held(e) = texts;
+    }
+}
+
+/// A notice's text with its job footers as the jobs hold now, for a caller
+/// it is typed into at once (a person's chat).
+pub fn with_fresh_jobs(text: &str, jobs: &[JobFooter]) -> String {
+    let mut q = Queued { jobs: jobs.to_vec(), ..Queued::new(None, text.to_string()) };
+    if !q.jobs.is_empty() {
+        refresh_jobs(&lock(), &mut q);
+    }
+    q.text
 }
 
 /// Why its last turn stopped short on an error, if it did: not Luna's stop
@@ -980,13 +1046,14 @@ mod tests {
         lock().entries.remove("left-work");
     }
 
-    /// Issue #138: a notice names what a helper's turns left as it goes in,
-    /// read again from its job then (`left_named_now`), not as the last look
-    /// had it: a process that exited between the two reads is not named.
-    /// Claude Code's helpers and Codex's alike.
+    /// Issue #138: a notice's job footer names what a helper's turns left as
+    /// the notice is written, read from its job then, not as the last look
+    /// had it: a process that exited in between is not named, and with none
+    /// left it says the job has just ended. A helper in a turn again keeps
+    /// what the footer said. Claude Code's helpers and Codex's alike.
     #[cfg(windows)]
     #[test]
-    fn what_a_notice_names_as_left_running_is_read_again_as_it_goes_in() {
+    fn a_notices_job_footer_is_read_from_the_helpers_job_as_it_is_written() {
         for provider in [Provider::Claude, Provider::Codex] {
             let id = format!("left-now-{}", provider.as_str());
             let mut kids = Kids(vec![idler(120), idler(120)]);
@@ -998,40 +1065,106 @@ mod tests {
             lock().entries.insert(id.clone(), e);
             let pid = |k: &std::process::Child| format!("(pid {})", k.id());
             let (first, second) = (pid(&kids.0[0]), pid(&kids.0[1]));
-            // The look's read.
+            // The look's read, in a notice's footer.
             lives();
-            let then = left_named(&id).unwrap();
-            assert!(then.contains(&first) && then.contains(&second), "{provider:?}: {then}");
-            // One exits before the notice goes in.
+            let footer = format!("[job running: {}]", left_named(&id).unwrap());
+            assert!(footer.contains(&first) && footer.contains(&second), "{provider:?}: {footer}");
+            let text = format!("[Luna notice] Your helper ({id}) ended a turn. {footer} And another line.");
+            let at = text.find(&footer).unwrap();
+            let notice = Queued { jobs: vec![JobFooter { helper: id.clone(), at, len: footer.len() }], ..Queued::new(None, text) };
+            let written = |q: &Queued| {
+                let mut q = q.clone();
+                refresh_jobs(&lock(), &mut q);
+                q
+            };
+            // One exits before the notice is written.
             let _ = kids.0[0].kill();
             assert!(ended_within(&mut kids.0[0], 3000));
-            let mut now = None;
+            let mut now = written(&notice);
             for _ in 0..20 {
-                now = left_named_now(&id).flatten();
-                if now.as_deref().is_some_and(|n| !n.contains(&first)) {
+                if !now.text.contains(&first) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
+                now = written(&notice);
             }
-            let now = now.expect("one runs on");
-            assert!(!now.contains(&first) && now.contains(&second), "{provider:?}: {now}");
-            assert_eq!(left_named(&id), Some(now), "{provider:?}: noted");
+            assert!(!now.text.contains(&first) && now.text.contains(&second), "{provider:?}: {}", now.text);
+            assert!(now.text.ends_with("] And another line."), "{provider:?}: {}", now.text);
+            let j = &now.jobs[0];
+            assert!(
+                now.text[j.at..j.at + j.len].to_ascii_lowercase().starts_with("[job running: ping"),
+                "{provider:?}: the range follows the text"
+            );
             // The other too: nothing left to name.
             let _ = kids.0[1].kill();
             assert!(ended_within(&mut kids.0[1], 3000));
-            let mut gone = false;
+            let mut gone = written(&now);
             for _ in 0..20 {
-                if left_named_now(&id) == Some(None) {
-                    gone = true;
+                if gone.text.contains("[job just ended]") {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
+                gone = written(&now);
             }
-            assert!(gone && !turn_state(&id).unwrap().children_busy, "{provider:?}");
+            assert!(gone.text.ends_with("ended a turn. [job just ended] And another line."), "{provider:?}: {}", gone.text);
             // In a turn again: no read of its job between turns.
             lock().entries.get_mut(&id).unwrap().run = Some(Run::claimed(None, 1));
-            assert_eq!(left_named_now(&id), None);
+            assert_eq!(written(&notice).text, notice.text);
             lock().entries.remove(&id);
+        }
+    }
+
+    /// Issue #138, review: what is queued for a helper has its job footers
+    /// read again before a `result` moves it onto stdin (`refresh_queued`),
+    /// and a turn's batch as its text is put together (`refresh_in_flight`),
+    /// each footer where it stands; a range that no longer holds a footer is
+    /// let go, the text as it is.
+    #[test]
+    fn queued_job_footers_are_read_again_each_in_its_place() {
+        let (lead, a, b) = ("rq-lead", "rq-a", "rq-b");
+        let footer = |names: &str| format!("[job running: {names}]");
+        let (fa, fb) = (footer("tail.exe (pid 7), grep.exe (pid 8)"), footer("node.exe (pid 9)"));
+        let text = format!("[Luna notice] A ended a turn. {fa} B is NOT done yet {fb}. It ended a turn.");
+        let jobs = vec![
+            JobFooter { helper: a.into(), at: text.find(&fa).unwrap(), len: fa.len() },
+            JobFooter { helper: b.into(), at: text.find(&fb).unwrap(), len: fb.len() },
+        ];
+        let stale = Queued {
+            jobs: vec![JobFooter { helper: a.into(), at: 3, len: 9 }],
+            ..Queued::new(None, "a text with [job running: x] in it".into())
+        };
+        let texts =
+            vec![Queued { jobs, ..Queued::new(None, text) }, Queued::new(Some("p".into()), "from its parent".into()), stale.clone()];
+        job_for_test(a, Some(Some(&[("tail.exe", 7)])));
+        job_for_test(b, Some(Some(&[])));
+        for batch in [false, true] {
+            let mut e = entry(Provider::Claude);
+            if batch {
+                e.in_flight = texts.clone();
+            } else {
+                e.queue = texts.clone();
+            }
+            lock().entries.insert(lead.into(), e);
+            if batch {
+                refresh_in_flight(&mut lock(), lead);
+            } else {
+                refresh_queued(&mut lock(), lead);
+            }
+            let e = lock().entries.remove(lead).unwrap();
+            let held = if batch { e.in_flight } else { e.queue };
+            assert_eq!(
+                held[0].text,
+                "[Luna notice] A ended a turn. [job running: tail.exe (pid 7)] B is NOT done yet [job just ended]. It ended a turn.",
+                "batch {batch}"
+            );
+            for j in &held[0].jobs {
+                assert!(held[0].text[j.at..j.at + j.len].starts_with("[job "), "{j:?}");
+            }
+            assert_eq!(held[1], "from its parent", "in its order, untouched");
+            assert!(held[2].text == stale.text && held[2].jobs.is_empty(), "no footer where it said: let go");
+        }
+        for s in [a, b] {
+            job_for_test(s, None);
         }
     }
 

@@ -640,7 +640,7 @@ fn notice_line_inner(
                     read_to: Some(read_to),
                     ended,
                     batch_failed: false,
-                    left: None,
+                    job: None,
                 };
                 Some((Some(format!("{who} has nothing left running now, and {said}.{stopped}{failed}{lost}{unsure}")), how))
             }
@@ -745,7 +745,7 @@ fn notice_line_inner(
             read_to: Some(read_to),
             ended,
             batch_failed: false,
-            left: None,
+            job: None,
         };
         let reply = match replies.len() {
             0 if !found => ", but Luna cannot find its transcript, so whether it replied is unknown".to_string(),
@@ -796,9 +796,6 @@ fn notice_line_inner(
             // done and deleted the helper mid-job. Once per debt: a job can
             // run for days, and each notice costs the caller a turn.
             let agents = crate::activity::subagents(id);
-            // Read again as it goes in (mod.rs `fresh_leftovers`): a process
-            // named here may be gone by then.
-            evidence.left = left.clone().filter(|_| background);
             let what = match &left {
                 Some(names) if background => format!("[job running: {names}]"),
                 _ if background && agents == 1 => "[1 subagent running]".to_string(),
@@ -806,13 +803,21 @@ fn notice_line_inner(
                 _ if background => "[job running]".to_string(),
                 _ => "[helpers pending]".to_string(),
             };
-            let line = if o.told_pending {
-                format!("{who} ended another turn{reply}. {what}")
+            let (line, at) = if o.told_pending {
+                let line = format!("{who} ended another turn{reply}. {what}");
+                let at = line.len() - what.len();
+                (line, at)
             } else if lead {
-                format!("{who} ended a turn{reply}. {what}")
+                let line = format!("{who} ended a turn{reply}. {what}");
+                let at = line.len() - what.len();
+                (line, at)
             } else {
-                format!("{who} is NOT done yet {what}. It ended a turn{reply}.")
+                (format!("{who} is NOT done yet {what}. It ended a turn{reply}."), format!("{who} is NOT done yet ").len())
             };
+            // Where its job's footer stands in the line: read again as the
+            // notice is written (background control.rs `refresh_jobs`), which
+            // may be well after this look.
+            evidence.job = what.starts_with("[job running").then_some((at, what.len()));
             return Some((
                 Some(line),
                 turn_settlement(

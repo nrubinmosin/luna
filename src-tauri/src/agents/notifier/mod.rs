@@ -589,6 +589,8 @@ fn notify_once_since_start(
         let mut settled = Vec::new();
         let mut riders = Vec::new();
         let mut evidence = HashMap::new();
+        // Each job footer's line in `lines`, its helper and where in the line.
+        let mut footers: Vec<(usize, String, (usize, usize))> = Vec::new();
         let mut waiting_on = std::collections::HashSet::new();
         for (id, k, o, who) in &items {
             if held_for_wait(pty, &caller, id, o) {
@@ -606,6 +608,7 @@ fn notify_once_since_start(
                     if rides(&how, *o) {
                         riders.push((line, id.clone(), how, *o, read));
                     } else {
+                        footers.extend(read.job.map(|at| (lines.len(), id.clone(), at)));
                         lines.push(line);
                         settled.push((id.clone(), how, *o));
                         evidence.insert(id.clone(), read);
@@ -632,6 +635,7 @@ fn notify_once_since_start(
                 news_lines.push(line);
             }
             for (line, id, how, o, read) in riders {
+                footers.extend(read.job.map(|at| (lines.len(), id.clone(), at)));
                 lines.push(line);
                 evidence.insert(id.clone(), read);
                 settled.push((id, how, o));
@@ -705,7 +709,8 @@ fn notify_once_since_start(
         let Some(typing) = TypingInto::claim(&caller) else { continue };
         idle_looks.insert(caller.clone(), 0);
         let text = format!("{NOTICE_TAG} {}", lines.join(" "));
-        let notice = Notice { text, settled, spawn_lines, news_lines, system_news, held_for, evidence, losses };
+        let jobs = job_footers(&lines, &footers);
+        let notice = Notice { text, jobs, settled, spawn_lines, news_lines, system_news, held_for, evidence, losses };
         deliveries.push((typing, caller, notice));
     }
     // Finish the look before any of its replies can settle. Waking the first
@@ -714,6 +719,21 @@ fn notify_once_since_start(
     for (typing, caller, notice) in deliveries {
         deliver(typing, caller, notice);
     }
+}
+
+/// Where each job footer stands in the notice `lines` make (`NOTICE_TAG`, then
+/// the lines joined by a space), from where it stands in its line.
+fn job_footers(lines: &[String], footers: &[(usize, String, (usize, usize))]) -> Vec<crate::background::JobFooter> {
+    let mut starts = Vec::with_capacity(lines.len());
+    let mut at = NOTICE_TAG.len() + 1;
+    for line in lines {
+        starts.push(at);
+        at += line.len() + 1;
+    }
+    footers
+        .iter()
+        .map(|(line, helper, (at, len))| crate::background::JobFooter { helper: helper.clone(), at: starts[*line] + at, len: *len })
+        .collect()
 }
 
 fn notice_subject(id: &str, parent: bool, name: Option<&String>) -> String {
@@ -1017,6 +1037,9 @@ fn breaker_blocks(pty: &crate::pty::PtyManager, caller: &str, id: &str, how: &Se
 #[derive(Default)]
 struct Notice {
     text: String,
+    /// Its helpers' job footers in `text`, brought up to date as it is
+    /// written (background `refresh_jobs`).
+    jobs: Vec<crate::background::JobFooter>,
     /// The session, what became of it, the debt as it was announced.
     settled: Vec<(String, Settled, Owed)>,
     /// The spawns cut off by a core going.
@@ -1059,9 +1082,9 @@ pub(super) struct LineEvidence {
     read_to: Option<u64>,
     ended: u32,
     batch_failed: bool,
-    /// What its line named as left running (`[job running: …]`), as the look
-    /// read it: read again as the notice goes in (`fresh_leftovers`).
-    left: Option<String>,
+    /// Where its line's job footer (`[job running…]`) stands in the line, by
+    /// byte offset and length: read again as the notice is written.
+    job: Option<(usize, usize)>,
 }
 
 /// The name of what became of a session, for the log line of the notice that
@@ -1089,9 +1112,9 @@ fn kind_of(how: &Settled) -> &'static str {
 
 /// Types a notice into `caller` and settles what it said (`Notice`).
 fn deliver_notice(pty: &crate::pty::PtyManager, caller: &str, notice: Notice) {
-    deliver_notice_with(pty, caller, notice, |text, before, baseline| {
+    deliver_notice_with(pty, caller, notice, |text, jobs, before, baseline| {
         if crate::background::has(caller) {
-            match crate::background::send_notice(caller, text) {
+            match crate::background::send_notice(caller, text, jobs.to_vec()) {
                 Ok((placed, for_stdin)) => (
                     Ok(Some(true)),
                     baseline + 1 + u32::from(placed == crate::background::Placed::Queued),
@@ -1100,7 +1123,7 @@ fn deliver_notice(pty: &crate::pty::PtyManager, caller: &str, notice: Notice) {
                 Err(e) => (Err(e), 0, false),
             }
         } else {
-            (type_text(pty, caller, text, before, baseline), baseline + 1, false)
+            (type_text(pty, caller, &crate::background::with_fresh_jobs(text, jobs), before, baseline), baseline + 1, false)
         }
     });
 }
@@ -1108,10 +1131,10 @@ fn deliver_notice(pty: &crate::pty::PtyManager, caller: &str, notice: Notice) {
 fn deliver_notice_with(
     pty: &crate::pty::PtyManager,
     caller: &str,
-    mut notice: Notice,
-    send: impl FnOnce(&str, Option<crate::activity::Turn>, u32) -> (Result<Option<bool>, String>, u32, bool),
+    notice: Notice,
+    send: impl FnOnce(&str, &[crate::background::JobFooter], Option<crate::activity::Turn>, u32) -> (Result<Option<bool>, String>, u32, bool),
 ) {
-    let Notice { ref settled, ref system_news, ref evidence, ref losses, .. } = notice;
+    let Notice { ref text, ref jobs, ref settled, ref system_news, ref evidence, ref losses, .. } = notice;
     let before = crate::activity::turn_state(caller);
     let baseline = before.map(|t| t.turns_ended).unwrap_or(0);
     // Again here, where it goes in, and held from this check until it is in
@@ -1136,10 +1159,6 @@ fn deliver_notice_with(
     if losses.iter().map(|(id, read)| (id, read)).chain(evidence.iter()).any(|(id, read)| !losses_still_due(id, caller, read)) {
         return;
     }
-    let Some(text) = fresh_leftovers(&notice.text, evidence, crate::background::left_named_now) else {
-        crate::log::info("agents", &format!("notice to {} not typed: what it named as running has ended since", label(caller)));
-        return;
-    };
     // The turn it starts: the next, or for a background caller that has begun
     // one since the look, the one after that. A background caller whose turn
     // runs on and took it on stdin (`Placed::Joined`) answers it within that
@@ -1147,10 +1166,11 @@ fn deliver_notice_with(
     // for a lead found taking notices so that its CLI has begun a turn of its
     // own since the look: queued, it goes onto that stdin at the turn's
     // `result` (background/events.rs `feed_queued`).
-    let (typed, turn, joined) = send(&text, before.map(|t| t.turn), baseline);
+    // Its job footers are read again where it is written: at once, or from
+    // the queue when its caller takes it (background `refresh_jobs`).
+    let (typed, turn, joined) = send(text, jobs, before.map(|t| t.turn), baseline);
     // In, or not to be: a handover waiting on it goes ahead.
     drop(telling);
-    notice.text = text;
     let about = notice.about();
     if let Err(e) = &typed {
         crate::log::warn("agents", &format!("notice to {} about {about} failed: {e}", label(caller)));
@@ -1247,27 +1267,6 @@ fn finish_notice(pty: &crate::pty::PtyManager, caller: &str, notice: Notice, joi
     for id in stopped {
         breaker_tripped(caller, &id);
     }
-}
-
-/// The notice's text with each `[job running: …]` in it as the helper's job
-/// holds now (`now`: background `left_named_now`), not as the look read it,
-/// which may have been seconds before and named a process gone since. None
-/// when one of them has nothing left running now: its line no longer holds,
-/// and the next look says what does. A session with no job to read again (one
-/// in a turn again, a person's chat) keeps what the look read.
-fn fresh_leftovers(text: &str, evidence: &HashMap<String, LineEvidence>, now: impl Fn(&str) -> Option<Option<String>>) -> Option<String> {
-    let mut text = text.to_string();
-    for (id, read) in evidence {
-        let Some(then) = &read.left else { continue };
-        match now(id) {
-            Some(None) => return None,
-            Some(Some(names)) if names != *then => {
-                text = text.replacen(&format!("[job running: {then}]"), &format!("[job running: {names}]"), 1);
-            }
-            _ => {}
-        }
-    }
-    Some(text)
 }
 
 fn losses_still_due(id: &str, caller: &str, read: &LineEvidence) -> bool {
@@ -2788,38 +2787,101 @@ mod tests {
         }
     }
 
-    /// Issue #138: what a helper's job held is read at the look and again as
-    /// the notice goes in. A process that exited in between is not named as
-    /// running; with nothing left, the notice waits for the next look, which
-    /// says so. One with no job to read (in a turn again) keeps its line.
+    /// A notice of three helpers: one whose reply, quoted in the notice, reads
+    /// like a footer; one more with a job; one with none. As the look reads
+    /// their jobs: tail and grep, then node.
+    fn notice_with_jobs(h1: &str, h2: &str, h3: &str) -> (Notice, Vec<String>) {
+        let first = "[job running: tail.exe (pid 7), grep.exe (pid 8)]";
+        let quoted = format!("\"it printed {first}\"");
+        let lines = vec![
+            format!("Your helper \"a\" ({h1}) ended a turn: {quoted}. {first}"),
+            format!("Your helper \"b\" ({h2}) is NOT done yet [job running: node.exe (pid 9)]. It ended a turn."),
+            format!("Your helper \"c\" ({h3}) finished its turn."),
+        ];
+        let footers = vec![
+            (0, h1.to_string(), (lines[0].len() - first.len(), first.len())),
+            (1, h2.to_string(), (format!("Your helper \"b\" ({h2}) is NOT done yet ").len(), "[job running: node.exe (pid 9)]".len())),
+        ];
+        let jobs = job_footers(&lines, &footers);
+        let text = format!("{NOTICE_TAG} {}", lines.join(" "));
+        for j in &jobs {
+            assert!(text[j.at..j.at + j.len].starts_with("[job running: "), "{j:?}");
+        }
+        (Notice { text, jobs, ..Notice::default() }, lines)
+    }
+
+    /// Issue #138, review: a notice's job footers are read where it is written,
+    /// each in its own place: grep has exited since the look, and b's job will
+    /// not list, which names nothing rather than what was last seen. The reply
+    /// quoted in it is left as it is, and so is every other line.
     #[test]
-    fn a_notice_names_only_what_still_runs_as_it_goes_in() {
-        let read = |left: &str| LineEvidence { left: Some(left.to_string()), ..LineEvidence::default() };
-        let evidence = HashMap::from([
-            ("h1".to_string(), read("tail.exe (pid 7), grep.exe (pid 8)")),
-            ("h2".to_string(), read("node.exe (pid 9)")),
-            ("h3".to_string(), LineEvidence::default()),
-        ]);
-        let text = [
-            NOTICE_TAG,
-            "Your helper \"a\" (h1) ended a turn. [job running: tail.exe (pid 7), grep.exe (pid 8)]",
-            "Your helper \"b\" (h2) ended a turn. [job running: node.exe (pid 9)]",
-            "Your helper \"c\" (h3) finished its turn.",
-        ]
-        .join(" ");
-        // grep.exe exited between the look and now; h2 is in a turn again.
-        let now = |id: &str| match id {
-            "h1" => Some(Some("tail.exe (pid 7)".to_string())),
-            "h3" => panic!("its line named nothing as running"),
-            _ => None,
-        };
-        let fresh = fresh_leftovers(&text, &evidence, now).expect("still to go in");
-        assert!(fresh.contains("(h1) ended a turn. [job running: tail.exe (pid 7)] Your"), "{fresh}");
-        assert!(!fresh.contains("grep.exe") && fresh.contains("[job running: node.exe (pid 9)]"), "{fresh}");
-        // Unchanged: the text as it was.
-        assert_eq!(fresh_leftovers(&fresh, &evidence, |id| (id == "h2").then(|| Some("node.exe (pid 9)".into()))), Some(fresh.clone()));
-        // h1's last process gone too: not typed now.
-        assert_eq!(fresh_leftovers(&text, &evidence, |id| (id == "h1").then_some(None)), None);
+    fn a_notices_job_footers_are_read_again_as_it_goes_onto_a_leads_stdin() {
+        let (a, h1, h2, h3) = ("jf-lead", "jf-h1", "jf-h2", "jf-h3");
+        crate::background::test_helper(a, "C:\\acc", None, true);
+        let lines = crate::background::listening_for_test(a);
+        crate::background::job_for_test(h1, Some(Some(&[("tail.exe", 7)])));
+        crate::background::job_for_test(h2, Some(None));
+        let (notice, said) = notice_with_jobs(h1, h2, h3);
+        deliver_notice(crate::pty::manager(), a, notice);
+        let line: serde_json::Value = serde_json::from_str(&lines.try_recv().expect("on its stdin")).unwrap();
+        let expected = format!(
+            "{NOTICE_TAG} {} {} {}",
+            said[0].replacen("\". [job running: tail.exe (pid 7), grep.exe (pid 8)]", "\". [job running: tail.exe (pid 7)]", 1),
+            said[1].replace("[job running: node.exe (pid 9)]", "[job running]"),
+            said[2]
+        );
+        assert_eq!(line["message"]["content"].as_str(), Some(expected.as_str()));
+        assert!(expected.contains("it printed [job running: tail.exe (pid 7), grep.exe (pid 8)]"), "the quoted reply as it was");
+        for s in [h1, h2] {
+            crate::background::job_for_test(s, None);
+        }
+        crate::background::gone_for_test(a);
+    }
+
+    /// Issue #138, review: a notice that finds the lead's CLI at a turn of its
+    /// own is queued, and its job footers are read when that turn's `result`
+    /// moves it onto stdin, not when it queued: a's job has ended meanwhile,
+    /// which only a's footer says; b's grew. The notice still goes, a's debt
+    /// for its job's end with it, and what was sent behind it after it.
+    #[test]
+    fn a_queued_notices_job_footers_are_read_when_its_lead_takes_it() {
+        let (a, h1, h2, h3) = ("jq-lead", "jq-h1", "jq-h2", "jq-h3");
+        crate::background::test_helper(a, "C:\\acc", None, true);
+        let lines = crate::background::listening_for_test(a);
+        crate::background::job_for_test(h1, Some(Some(&[("tail.exe", 7)])));
+        crate::background::job_for_test(h2, Some(Some(&[("node.exe", 9)])));
+        let (notice, said) = notice_with_jobs(h1, h2, h3);
+        run_between(
+            a,
+            Box::new(move || {
+                crate::background::claude_event_for_test(a, &serde_json::json!({ "type": "system", "subtype": "task_notification" }));
+            }),
+        );
+        deliver_notice(crate::pty::manager(), a, notice);
+        assert!(lines.try_recv().is_err(), "not into the CLI's own turn");
+        assert_eq!(crate::background::send(a, "from its parent", None).unwrap(), crate::background::Placed::Queued);
+        // Since: a's job is over, b's has more.
+        crate::background::job_for_test(h1, Some(Some(&[])));
+        crate::background::job_for_test(h2, Some(Some(&[("node.exe", 9), ("npm.exe", 10)])));
+        crate::background::claude_event_for_test(
+            a,
+            &serde_json::json!({ "type": "assistant", "message": { "model": "claude-haiku", "content": [] }, "parent_tool_use_id": null }),
+        );
+        crate::background::claude_event_for_test(a, &serde_json::json!({ "type": "result", "subtype": "success", "duration_ms": 10 }));
+        let content =
+            |line: String| serde_json::from_str::<serde_json::Value>(&line).unwrap()["message"]["content"].as_str().unwrap().to_string();
+        let expected = format!(
+            "{NOTICE_TAG} {} {} {}",
+            said[0].replacen("\". [job running: tail.exe (pid 7), grep.exe (pid 8)]", "\". [job just ended]", 1),
+            said[1].replace("[job running: node.exe (pid 9)]", "[job running: node.exe (pid 9), npm.exe (pid 10)]"),
+            said[2]
+        );
+        assert_eq!(content(lines.try_recv().expect("the notice, on its stdin")), expected);
+        assert_eq!(content(lines.try_recv().expect("then the send")), "from its parent");
+        for s in [h1, h2] {
+            crate::background::job_for_test(s, None);
+        }
+        crate::background::gone_for_test(a);
     }
 
     /// Issue #73, review: the lead's CLI takes up a task's end in a turn of
@@ -2902,7 +2964,7 @@ mod tests {
             // Its CLI takes up a task's end in a turn of its own, and a notice
             // that finds it so waits for that turn's end; the send behind it.
             event(a, serde_json::json!({ "type": "system", "subtype": "task_notification" }));
-            let notice = crate::background::send_notice(a, "[Luna notice] a helper answered").unwrap();
+            let notice = crate::background::send_notice(a, "[Luna notice] a helper answered", Vec::new()).unwrap();
             assert_eq!(notice, (crate::background::Placed::Queued, true));
             let ended = crate::activity::turn_state(a).unwrap().turns_ended;
             let at_result = || {

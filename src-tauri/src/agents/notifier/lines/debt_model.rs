@@ -147,7 +147,7 @@ impl Fixture {
         let mut writes = Vec::new();
         at_time_for_test(self.now, || {
             for (_typing, caller, notice) in drafts {
-                deliver_notice_with(crate::pty::manager(), &caller, notice, |text, _, baseline| {
+                deliver_notice_with(crate::pty::manager(), &caller, notice, |text, _, _, baseline| {
                     writes.push((caller.clone(), text.into()));
                     while_typing();
                     let typed = match result {

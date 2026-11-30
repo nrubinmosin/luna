@@ -265,6 +265,9 @@ pub(crate) fn listening_for_test(id: &str) -> std::sync::mpsc::Receiver<String> 
 pub(crate) fn claude_event_for_test(id: &str, v: &Value) {
     let moved = {
         let mut r = lock();
+        if v["type"] == "result" {
+            refresh_queued(&mut r, id);
+        }
         let e = r.entries.get_mut(id).expect("a test helper");
         let drained = e.drained.len();
         on_claude_event(e, v);
@@ -591,4 +594,32 @@ pub(crate) fn codex_turn_for_test(id: &str) -> (bool, bool) {
     let rpc = r.entries.get(id).and_then(|e| e.run.as_ref()).and_then(|run| run.rpc.as_ref());
     let running = rpc.is_some_and(|rpc| rpc.open_items.iter().any(|(_, what)| what.starts_with("command")));
     (rpc.is_some_and(|rpc| rpc.steerable().is_some()), running)
+}
+
+/// What a helper's job is read as holding for a notice's footer (control.rs
+/// `job_footer`), set by a test: `Some(None)` a job that will not list, each
+/// process by name and pid; None to go back to its job.
+#[cfg(test)]
+pub(crate) fn job_for_test(id: &str, read: Option<Option<&[(&str, u32)]>>) {
+    let mut jobs = job_reads().lock().unwrap_or_else(|e| e.into_inner());
+    match read {
+        Some(read) => {
+            let left = read.map(|left| left.iter().map(|(exe, pid)| Leftover { pid: *pid, exe: exe.to_string(), started_ms: 1 }).collect());
+            jobs.insert(id.to_string(), left);
+        }
+        None => {
+            jobs.remove(id);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn job_read_for_test(id: &str) -> Option<Option<Vec<Leftover>>> {
+    job_reads().lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+}
+
+#[cfg(test)]
+fn job_reads() -> &'static Mutex<HashMap<String, Option<Vec<Leftover>>>> {
+    static READS: OnceLock<Mutex<HashMap<String, Option<Vec<Leftover>>>>> = OnceLock::new();
+    READS.get_or_init(Default::default)
 }
