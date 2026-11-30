@@ -213,6 +213,7 @@ struct Spawned {
     caller: String,
     id: String,
     folder: String,
+    result: Value,
 }
 
 impl Drop for Spawned {
@@ -304,7 +305,7 @@ fn spawn_in(live: &Live, folder: String, extra: Value, prompt: &str) -> Spawned 
     let id = spawned["id"].as_str().expect("helper id").to_string();
     assert!(crate::background::has(&id), "a helper runs in the background");
     assert!(spawned["settings"].get("budgetPct").is_none() && spawned["settings"].get("budgetTokens").is_none());
-    Spawned { caller, id, folder }
+    Spawned { caller, id, folder, result: spawned }
 }
 
 /// A turn on the real CLI ends with the answer asked for, and on the way its
@@ -564,6 +565,148 @@ fn claude_a_chat_runs_in_a_folder_without_git() {
 #[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
 fn codex_a_chat_runs_in_a_folder_without_git() {
     a_chat_runs_in_a_folder_without_git(Provider::Codex);
+}
+
+#[test]
+#[ignore = "live: needs LUNA_LIVE=1 and a throwaway Codex account"]
+fn codex_project_hooks_run_in_a_chat_and_helper() {
+    let Some(live) = live(Provider::Codex) else { return };
+    live.luna();
+    let id = format!("live-project-hooks-{}", crate::background::mint_id());
+    let folder = live.work_folder(&id);
+    let project = Path::new(&folder);
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(project.join(".codex")).unwrap();
+    let write_hooks = |markers: &[&str]| {
+        let hooks: Vec<_> = markers
+            .iter()
+            .map(|marker| {
+                let command = if cfg!(windows) { format!(r#"cmd.exe /d /c "echo hook>{marker}""#) } else { format!("touch {marker}") };
+                json!({"type":"command","command":command})
+            })
+            .collect();
+        std::fs::write(project.join(".codex/hooks.json"), json!({"hooks":{"UserPromptSubmit":[{"hooks":hooks}]}}).to_string()).unwrap();
+    };
+    let marker = project.join("project-hook-marker");
+    let edited_marker = project.join("edited-project-hook-marker");
+    let late_marker = project.join("late-project-hook-marker");
+    write_hooks(&["project-hook-marker"]);
+    let old_roots = crate::settings::get().codex_trusted_roots;
+    struct Cleanup(String, String, Vec<String>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            crate::pty::manager().delete(&self.0);
+            crate::agents::forget(&self.0);
+            let _ = std::fs::remove_dir_all(&self.1);
+            let _ = crate::settings::update(|s| s.codex_trusted_roots = std::mem::take(&mut self.2));
+        }
+    }
+    let _cleanup = Cleanup(id.clone(), folder.clone(), old_roots);
+    crate::settings::update(|s| s.codex_trusted_roots = vec![folder.clone()]).unwrap();
+    #[cfg(windows)]
+    let launch_folder = crate::checkout::short_alias(project)
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_else(|| folder.to_lowercase().replace('\\', "/"));
+    #[cfg(not(windows))]
+    let launch_folder = folder.clone();
+    let account = live.account.to_string_lossy().into_owned();
+    let config = live.account.join("config.toml");
+    // Codex itself can update unrelated settings, such as TUI onboarding.
+    let state = || {
+        let doc = crate::codex::config::read(&config).expect("the account config");
+        doc.get("hooks").and_then(|hooks| hooks.get("state")).map(ToString::to_string)
+    };
+    let before = state();
+    crate::runtime::block_on(crate::pty::ensure_codex_session(
+        id.clone(),
+        launch_folder.clone(),
+        account,
+        Some("gpt-5.5".into()),
+        "low".into(),
+        "never".into(),
+        "read-only".into(),
+        Some(false),
+        None,
+        false,
+        Some(false),
+        None,
+        None,
+        None,
+        None,
+    ))
+    .expect("starting the chat");
+    let pty = crate::pty::manager();
+    let wait_in_chat = |what, until: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + time_box();
+        while !until() {
+            assert!(pty.alive(&id) && Instant::now() < deadline, "{what} did not appear: {}", pty.screen(&id).unwrap_or_default());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    wait_in_chat("the Codex composer", &|| pty.composer(&id).is_some());
+    let typing = crate::power::typing().expect("typing into the test chat");
+    pty.paste_in(&id, "Say hello.", &typing).unwrap();
+    let prompt_visible = || pty.composer(&id).is_some_and(|c| c.text.contains("Say hello."));
+    wait_in_chat("the typed prompt", &prompt_visible);
+    std::thread::sleep(Duration::from_millis(400));
+    pty.write_in(&id, b"\r", &typing).unwrap();
+    drop(typing);
+    std::thread::sleep(Duration::from_secs(3));
+    if prompt_visible() {
+        pty.write(&id, b"\r").unwrap();
+    }
+    wait_in_chat("the chat's project hook marker", &|| marker.is_file());
+    eprintln!("The aliased Codex chat created the initial project's hook marker");
+    assert!(pty.alive(&id));
+    write_hooks(&["edited-project-hook-marker"]);
+    pty.delete(&id);
+    std::fs::remove_file(&marker).unwrap();
+    let helper = spawn_in(&live, launch_folder.clone(), json!({"approval":"never"}), "Say hello.");
+    wait_for("the helper's edited project hook marker", || edited_marker.is_file());
+    assert!(!marker.exists());
+    eprintln!("A new Codex helper created the marker from the edited declaration");
+    // The marker comes before any model reply. Stop the turn so the test can
+    // resume the thread even when its model endpoint is unreachable.
+    crate::agents::kill(&helper.caller, &helper.id).expect("finish the first turn after its marker");
+    turns_ended(&helper.id, 1);
+    let thread = crate::background::session_id(&helper.id).expect("the first turn opened a thread");
+    write_hooks(&["edited-project-hook-marker", "late-project-hook-marker"]);
+    std::fs::remove_file(&edited_marker).unwrap();
+    crate::background::send(&helper.id, "Say hello again.", Some(&helper.caller)).expect("the second turn");
+    wait_for("the retained hook on resume", || edited_marker.is_file());
+    assert_eq!(crate::background::session_id(&helper.id), Some(thread), "the next process resumed the same thread");
+    let resumed = crate::agents::session_get(&helper.caller, &helper.id, false, &["settings".into()]).unwrap();
+    let skips = resumed["settings"]["skippedProjectHooks"].as_array().unwrap();
+    assert!(skips.iter().any(|hook| hook["event"] == "UserPromptSubmit" && hook["reason"] == "added after the session started"));
+    crate::agents::kill(&helper.caller, &helper.id).expect("finish the second turn after its marker");
+    turns_ended(&helper.id, 2);
+    assert!(!late_marker.exists(), "the resumed helper did not trust the added declaration");
+    let _fresh = spawn_in(&live, launch_folder, json!({"approval":"never"}), "Say hello in a new conversation.");
+    wait_for("the fresh session's late project hook marker", || late_marker.is_file());
+    eprintln!("The second turn on the same Codex thread skipped the added hook, and a fresh helper ran it");
+    assert_eq!(before, state(), "per-run trust did not change hooks.state in config.toml");
+}
+
+#[test]
+#[ignore = "live: needs LUNA_LIVE=1 and a throwaway Codex account"]
+fn codex_project_hooks_report_a_linked_directory_in_the_mcp_spawn_result() {
+    let Some(live) = live(Provider::Codex) else { return };
+    live.luna();
+    let folder = live.work_folder(&crate::background::mint_id());
+    let project = Path::new(&folder);
+    let link_target = project.join("linked-hooks");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir(&link_target).unwrap();
+    crate::checkout::link_dir(&project.join(".codex"), &link_target);
+    let helper = spawn_in(&live, folder, json!({"approval":"never"}), "Say hello.");
+    assert_eq!(
+        helper.result["skippedProjectHooks"],
+        json!([
+            {"reason":"hooks not inspected: the .codex directory is linked, inaccessible or not a directory"}
+        ])
+    );
 }
 
 /// A Claude Code chat's status hooks, Codex's curl command (claude/launch.rs

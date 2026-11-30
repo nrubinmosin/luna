@@ -49,6 +49,9 @@ pub struct Spec {
     /// given as the last of its role layers at every turn (`command_for`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<crate::agents::Constraint>,
+    /// The declaration grants computed before the Codex helper's first turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project_hook_grants: Option<crate::codex::project_hooks::GrantSet>,
     /// The bearer token of its MCP config, with Luna's tools (`tools`) alone:
     /// a Claude Code helper asks on its own stdout. Never saved: a core
     /// started later issues its own.

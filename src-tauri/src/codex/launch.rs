@@ -22,6 +22,7 @@ pub(crate) struct ChatStart<'a> {
     /// A `-c` trusting the folder for this run, and what it comes of: a
     /// trusted root or the person's choice for this chat.
     pub(crate) trust: Option<([String; 2], Item)>,
+    pub(crate) project_hooks: toml_edit::InlineTable,
     /// The account's config names a `windows.sandbox` of its own
     /// (codex/config.rs `windows_sandbox_set`): Luna gives it none.
     pub(crate) own_windows_sandbox: bool,
@@ -193,12 +194,19 @@ pub(crate) fn chat_args(s: &ChatStart) -> (Vec<String>, Vec<(&'static str, Strin
     args.push(CODEX_TITLE.into());
     applied.push(Item::ThreadTitle.with(format!("-c {CODEX_TITLE}")));
     envs.extend(crate::pty::session_envs(s.id, None));
+    if s.resume.is_some() && !s.project_hooks.is_empty() {
+        // The grant was planned for -C and the saved folder matched it.
+        // Keep Codex from picking a different directory at startup.
+        args.extend(["-c".into(), "tui.resume_cwd=\"current\"".into()]);
+    }
     // Its status hooks, trusted for this run alone (codex/hooks.rs); the URL
     // in the environment, out of the command line.
     if let Some((url, curl)) = s.hooks {
-        args.extend(crate::codex::hooks::status_hook_args(curl, cfg!(windows)));
+        args.extend(crate::codex::hooks::status_hook_args(curl, cfg!(windows), s.project_hooks.clone()));
         envs.push((crate::codex::hooks::HOOK_URL_ENV, url.to_string()));
         applied.push(Item::ActivityHooks.with(HOOKS_VALUE));
+    } else {
+        crate::codex::hooks::append_trust(&mut args, &s.project_hooks);
     }
     if let Some((url, token)) = s.mcp {
         args.extend(mcp_args(url, s.prompt_for_spawn));
@@ -594,6 +602,7 @@ mod tests {
                 account_path: "C:/acc",
                 resume: None,
                 trust: None,
+                project_hooks: Default::default(),
                 own_windows_sandbox: false,
                 worktree: false,
                 model: None,
@@ -636,6 +645,7 @@ mod tests {
             account_path: "C:/acc",
             resume: None,
             trust: None,
+            project_hooks: Default::default(),
             own_windows_sandbox: false,
             worktree: false,
             model: None,
@@ -665,6 +675,15 @@ mod tests {
         let (args, envs, _) = chat_args(&start(None));
         assert!(!args.iter().any(|a| a.starts_with("hooks.")), "no listener, no hooks");
         assert!(!envs.iter().any(|(k, _)| *k == crate::codex::hooks::HOOK_URL_ENV));
+
+        let mut resumed = start(None);
+        resumed.resume = Some("thread");
+        resumed.worktree = true;
+        assert!(!chat_args(&resumed).0.iter().any(|a| a.starts_with("tui.resume_cwd=")));
+        crate::codex::hooks::trust(&mut resumed.project_hooks, "project:session_start:0:0", "sha256:example".into());
+        let (args, _, _) = chat_args(&resumed);
+        assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "tui.resume_cwd=\"current\""));
+        assert!(!args.iter().any(|a| a == "--worktree"));
     }
 
     /// The modes a chat keeps, as the window saves them, to the flags Codex
@@ -684,6 +703,7 @@ mod tests {
                 account_path: "C:/acc",
                 resume,
                 trust: None,
+                project_hooks: Default::default(),
                 own_windows_sandbox: false,
                 worktree: false,
                 model: None,
