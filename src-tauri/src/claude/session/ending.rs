@@ -447,6 +447,48 @@ mod tests {
         assert_eq!(context.fresh_tokens, Some(20_000.0));
     }
 
+    /// Claude Code 2.1.332 compacts a chat left idle for most of its prompt
+    /// cache's hour, below the threshold, and may compact at the threshold
+    /// with a summary written ahead (`precomputed`); both boundaries carry
+    /// `postTokens`, and no answer with usage comes until the next prompt.
+    /// The line shapes are those of 2.1.332's transcripts, the content made up.
+    #[test]
+    fn an_idle_or_precomputed_compaction_gives_the_count_after_it() {
+        let answer = r#"{"parentUuid":"a1","isSidechain":false,"message":{"model":"claude-opus-5-5","id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn","usage":{"input_tokens":2,"cache_creation_input_tokens":469,"cache_read_input_tokens":316805,"output_tokens":189,"cache_creation":{"ephemeral_1h_input_tokens":469,"ephemeral_5m_input_tokens":0}}},"requestedModel":"claude-opus-5-5","promptCacheRequested":"1h","type":"assistant","uuid":"a2","timestamp":"2026-11-30T00:26:33.505Z","version":"2.1.332"}"#;
+        let quiet = [
+            r#"{"parentUuid":"a2","isSidechain":false,"type":"system","subtype":"turn_duration","durationMs":9000,"messageCount":4,"isMeta":true,"timestamp":"2026-11-30T00:26:33.584Z","uuid":"a3","version":"2.1.332"}"#,
+            r#"{"parentUuid":"a3","isSidechain":false,"type":"system","subtype":"away_summary","content":"The goal is a fix; it is done.","isMeta":true,"timestamp":"2026-11-30T00:29:37.531Z","uuid":"a4","version":"2.1.332"}"#,
+        ];
+        let boundary = |metadata: &str| {
+            format!(
+                r#"{{"parentUuid":null,"logicalParentUuid":"a4","isSidechain":false,"type":"system","subtype":"compact_boundary","content":"Conversation compacted","isMeta":false,"timestamp":"2026-11-30T01:21:51.513Z","uuid":"b1","level":"info","compactMetadata":{metadata},"version":"2.1.332"}}"#
+            )
+        };
+        let idle = boundary(
+            r#"{"trigger":"auto","preTokens":317465,"preCompactOrganizations":["o1"],"preCompactOrganizationsCoverStart":true,"durationMs":82565,"preCompactArtifactReadVersions":[],"preservedSegment":{"headUuid":"a2","anchorUuid":"b2","tailUuid":"a4"},"preservedMessages":{"anchorUuid":"b2","uuids":["a2","a4"],"allUuids":["a2","a3","a4"]},"postTokens":19852,"cumulativeDroppedTokens":475331}"#,
+        );
+        let precomputed = boundary(
+            r#"{"trigger":"auto","preTokens":374490,"preCompactOrganizations":["o1"],"preCompactOrganizationsCoverStart":true,"durationMs":21,"precomputed":true,"preservedSegment":{"headUuid":"a2","anchorUuid":"b2","tailUuid":"a4"},"preservedMessages":{"anchorUuid":"b2","uuids":["a2"],"allUuids":["a2","a4"]},"postTokens":30204,"cumulativeDroppedTokens":344286}"#,
+        );
+        let after = [
+            r#"{"parentUuid":"b1","isSidechain":false,"type":"user","message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier part."},"isVisibleInTranscriptOnly":true,"isCompactSummary":true,"uuid":"b2","timestamp":"2026-11-30T01:21:51.500Z","version":"2.1.332"}"#,
+            r#"{"parentUuid":"b2","isSidechain":false,"attachment":{"type":"file","filename":"notes.md","displayPath":"notes.md","content":{"type":"text","file":{"content":"A note."}}},"type":"attachment","rendered":[{"type":"text","text":"A note."}],"renderedRole":"user","uuid":"b3","timestamp":"2026-11-30T01:21:51.961Z","version":"2.1.332"}"#,
+            r#"{"parentUuid":"b3","isSidechain":false,"type":"system","subtype":"informational","content":"Compacted while idle, before the prompt cache expired · turn off with \"idleCompaction\": false in settings.json","isMeta":false,"timestamp":"2026-11-30T01:22:21.694Z","uuid":"b4","level":"notice","version":"2.1.332"}"#,
+        ];
+        let next = r#"{"parentUuid":"b5","isSidechain":false,"message":{"model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"On it."}],"usage":{"input_tokens":6,"cache_creation_input_tokens":60000,"cache_read_input_tokens":19674,"output_tokens":40}},"type":"assistant","uuid":"b6","timestamp":"2026-11-30T03:35:59.332Z","version":"2.1.332"}"#;
+        for (boundary, post) in [(&idle, 19_852.0), (&precomputed, 30_204.0)] {
+            let text = [&[answer][..], &quiet[..], &[boundary.as_str()][..], &after[..]].concat().join("\n") + "\n";
+            let context = context_in(&text).unwrap();
+            assert_eq!((context.tokens, context.fresh_tokens), (317_276.0, Some(post)));
+            assert_eq!(context.model.as_deref(), Some("claude-opus-5-5"));
+            // What the gauge shows: the count after compaction, not the last answer's.
+            let gauge = crate::background::Context::measure("idle", None, context.tokens, context.window, None, context.fresh_tokens);
+            assert_eq!(gauge.unwrap().0.tokens, post as u64);
+            let context = context_in(&format!("{text}{next}\n")).unwrap();
+            assert_eq!((context.tokens, context.fresh_tokens), (79_680.0, Some(79_680.0)));
+        }
+    }
+
     #[test]
     fn the_model_is_the_main_loop_s_last() {
         let path = std::env::temp_dir().join(format!("luna-last-model-{}.jsonl", std::process::id()));
