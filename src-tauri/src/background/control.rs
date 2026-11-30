@@ -697,6 +697,10 @@ pub fn remove(id: &str) {
     let Some(e) = e else { return };
     crate::agents::undelivered_left(id, &e.undelivered);
     end_leftovers(id, e.job.as_deref());
+    #[cfg(windows)]
+    if let Some(receipt) = e.kept_job {
+        save_and_discard(vec![receipt]);
+    }
 }
 
 #[cfg(test)]

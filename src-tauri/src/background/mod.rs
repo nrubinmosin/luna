@@ -166,6 +166,9 @@ struct Entry {
     /// An untied Windows job a keeper holds across an orderly core exit.
     #[cfg(windows)]
     kept_job: Option<crate::procs::KeptJob>,
+    /// A recovered job's keeper may still own another handle to it.
+    #[cfg(windows)]
+    keeper_release: Option<crate::procs::KeeperRelease>,
     /// Its turns left something running in that job, when last looked: at the
     /// end of its turn and at every read of the records since (`lives`).
     /// Reading a job takes a process snapshot, too much for every
@@ -401,63 +404,74 @@ pub fn uses_account(account_path: &str) -> bool {
 
 /// The core is leaving: every turn in progress is stopped with its process
 /// tree, and none starts after.
-pub fn stop_all() {
+pub fn stop_all(reason: crate::agents::Stop) {
     let stopped: Vec<String> = lock().entries.iter().filter(|(_, e)| e.run.is_some()).map(|(id, _)| id.clone()).collect();
     stop_turns(true);
     keep_unrecorded_ends(&stopped, STOP_RECORD_WAIT);
-    save();
-    // Let any programs with a window of their own run on. The OS would end
-    // them with the core if the job were still tied.
-    let jobs: Vec<(String, std::sync::Arc<crate::procs::Job>)> =
-        lock().entries.iter().filter_map(|(id, e)| Some((id.clone(), e.job.clone()?))).collect();
+    let jobs: Vec<_> = lock()
+        .entries
+        .iter_mut()
+        .filter_map(|(id, e)| {
+            let job = e.job.clone()?;
+            e.tied = false;
+            e.left_seen_out = false;
+            Some((id.clone(), job))
+        })
+        .collect();
+    // A crash after clearing a Windows tie must never find a saved record
+    // claiming the OS killed its members. Keep the kernel ties on failed writes.
+    if !save_helpers() && cfg!(windows) {
+        return;
+    }
+    #[cfg(windows)]
+    let mut replaced = Vec::new();
     let mut seen_out = Vec::new();
     for (id, job) in jobs {
         end_leftovers(&id, Some(&job));
+        crate::procs::let_go(&job);
+        #[cfg(windows)]
+        if reason == crate::agents::Stop::Leaving {
+            let kept = crate::procs::keep_job(&job);
+            if let Err(error) = &kept {
+                crate::log::warn(
+                    "background",
+                    &format!("{}: could not keep its job for the next core: {error}", crate::agents::label(&id)),
+                );
+            }
+            if matches!(&kept, Ok(None)) {
+                seen_out.push(id.clone());
+            }
+            let mut r = lock();
+            if let Some(e) = r.entries.get_mut(&id) {
+                if let Ok(kept) = kept {
+                    replaced.extend(e.kept_job.take());
+                    e.kept_job = kept;
+                    e.keeper_release = None;
+                }
+            } else if let Ok(Some(kept)) = kept {
+                replaced.push(kept);
+            }
+            continue;
+        }
         if crate::procs::left_in(&job).is_some_and(|left| left.is_empty()) {
             seen_out.push(id.clone());
         }
-        crate::procs::let_go(&job);
     }
-    // As the ties now stand: none. What was seen out is saved, for the next
-    // core to know nothing of these runs on unseen; one never seen out reads
-    // there as not known (`restore`).
     for (id, e) in lock().entries.iter_mut() {
-        e.tied = false;
         e.left_seen_out = left_seen_out(e, seen_out.contains(id));
     }
+    #[cfg(windows)]
+    save_and_discard(replaced);
+    #[cfg(not(windows))]
+    let _ = reason;
+    #[cfg(not(windows))]
     save();
 }
 
-/// The core is actually leaving. A Windows job with survivors needs a
-/// handle outside this process for the next core to pick it up.
-#[cfg(all(windows, not(test)))]
-pub fn keep_jobs_for_next_core() {
-    let jobs: Vec<_> = lock()
-        .entries
-        .iter()
-        .filter(|(_, e)| e.run.is_none())
-        .filter_map(|(id, e)| Some((id.clone(), e.job.clone()?, e.outside.is_empty())))
-        .collect();
-    for (id, job, accounted) in jobs {
-        let kept = crate::procs::keep_job(&job);
-        if let Err(error) = &kept {
-            crate::log::warn("background", &format!("{}: could not keep its job for the next core: {error}", crate::agents::label(&id)));
-        }
-        if let Some(e) = lock().entries.get_mut(&id) {
-            e.left_seen_out = accounted && matches!(kept, Ok(None));
-            e.kept_job = kept.ok().flatten();
-        }
-    }
-    save();
-}
-
-/// Whether nothing a helper's turns left runs on unseen as the core leaves:
-/// its job listed empty after its leftovers were ended (`emptied`), or, with no
-/// job under this core (taken up, and no turn since), it was known so when it
-/// was taken up. Not with a turn on, nor with a turn that was in no job
-/// (`outside`), which nothing here ended.
+/// Whether the job was seen empty, under this core or a previous one.
+/// The outside-job walks are recorded independently.
 fn left_seen_out(e: &Entry, emptied: bool) -> bool {
-    e.run.is_none() && e.outside.is_empty() && (emptied || (e.job.is_none() && e.left_seen_out))
+    emptied || (e.job.is_none() && e.left_seen_out)
 }
 
 /// How long a core that leaves waits for the turns it stopped to be recorded
@@ -519,6 +533,10 @@ pub fn reopen() {
     for (id, tied) in ties {
         if let Some(e) = r.entries.get_mut(&id) {
             e.tied = tied;
+            #[cfg(windows)]
+            {
+                e.tied &= e.keeper_release.is_none() && e.outside.is_empty();
+            }
         }
     }
     for (id, e) in r.entries.iter_mut() {

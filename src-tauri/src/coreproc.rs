@@ -308,8 +308,6 @@ fn leave(reason: &str) -> ! {
         let _ = std::fs::remove_file(socket);
     }
     wind_down(crate::agents::Stop::Leaving);
-    #[cfg(windows)]
-    crate::background::keep_jobs_for_next_core();
     crate::lifecycle::end_process()
 }
 
@@ -327,10 +325,24 @@ const LEFT: &str = "the core left";
 /// a core leaving does, and a shutdown or restart of the PC. The chats' ties stay
 /// frozen until `why` is called off (`agents::thaw_chats`), or the process ends.
 /// Returns how many chats were closed.
+static WIND_DOWN: Mutex<bool> = Mutex::new(false);
+
 pub fn wind_down(why: crate::agents::Stop) -> usize {
-    crate::background::stop_all();
+    let mut leaving = WIND_DOWN.lock().unwrap_or_else(|err| err.into_inner());
+    if *leaving {
+        return 0;
+    }
+    *leaving = why == crate::agents::Stop::Leaving;
+    crate::background::stop_all(why);
     crate::agents::freeze_chats(why);
     crate::pty::manager().shut_down_all(crate::pty::GRACE)
+}
+
+pub fn reopen_helpers_after_power() {
+    let leaving = WIND_DOWN.lock().unwrap_or_else(|err| err.into_inner());
+    if !*leaving {
+        crate::background::reopen();
+    }
 }
 
 fn leave_when_alone() {
@@ -344,7 +356,9 @@ fn leave_when_alone() {
             continue;
         }
         if now_ms().saturating_sub(ALONE_SINCE.load(Ordering::SeqCst)) >= IDLE_EXIT.as_millis() as u64 {
-            leave("no window and no session for ten minutes");
+            if let Ok(_leaving) = crate::agents::admit_shutdown(None, false) {
+                leave("no window and no session for ten minutes");
+            }
         }
     }
 }

@@ -225,15 +225,18 @@ helper's turn opened. When a session goes (delete, kill, Quit, a respawn),
 is the user's to keep; liveness counts it, so what is spared still holds the
 session active until it is closed).
 
-On an orderly Windows core exit, a job that still has members is handed to
-a detached copy of the core executable (`procs/win/keep.rs`). A per-job
-private file records that process's pid, exact creation time, and handle
-values. The next core verifies the process and duplicates the job handle
-before asking the keeper to release it. It can then list the job and tie it
-to itself. If the job
-empties before the next core starts, the keeper records that using its
-inherited file handle and exits. An unreadable handoff, lost keeper, or failed
-job query leaves activity unknown. An empty job requires no keeper.
+An orderly Windows core exit blocks new turns and saves the jobs as untied
+before clearing their kernel ties. It hands jobs with surviving members to
+detached copies of the core executable (`procs/win/keep.rs`), even while a
+turn reader is finishing. Each private receipt in `kept-jobs/` records the
+keeper's pid, exact creation time, handle values, and boot identifier. The
+next core verifies the process, duplicates the job handle, and asks the
+keeper to release it. It lists the job immediately and observes the
+keeper's exit during later activity reads so it can finish the tie.
+When the job empties before then, the keeper writes an empty receipt and
+exits. A receipt from another boot also proves the job ended. A failed
+handoff with neither proof leaves activity unknown. A confirmed empty job
+and pending walks for turns outside the job are tracked independently.
 
 Off Windows the tie is the **keeper** (`keeper/`): this exe with `--keep-ties`,
 one per core once a helper has a turn, reading a pipe only the core writes; EOF

@@ -59,7 +59,7 @@ pub use imp::{
     Job, Pin,
 };
 #[cfg(windows)]
-pub use imp::{keep_job, resume, KeptJob, KillJob, Pickup};
+pub use imp::{keep_job, resume, KeeperRelease, KeptJob, KillJob, Pickup, KEPT_JOBS_DIR};
 
 /// When a process was created, epoch ms, where the platform says.
 #[cfg(windows)]

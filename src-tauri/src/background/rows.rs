@@ -291,9 +291,15 @@ pub fn background_promoted_as(id: String, error: Option<String>, opening: Option
             }
         }
         let (mut count, mut thread) = (None, None);
+        #[cfg(windows)]
+        let mut receipt = None;
         let handed = crate::agents::take_over(&id, || {
             // Gone already (deleted meanwhile): the row has its conversation.
             let mut e = lock().entries.remove(&id)?;
+            #[cfg(windows)]
+            {
+                receipt = e.kept_job.take();
+            }
             count = Some(e.turns_ended);
             thread = e.session.clone();
             let mut unsent = std::mem::take(&mut e.undelivered);
@@ -307,6 +313,10 @@ pub fn background_promoted_as(id: String, error: Option<String>, opening: Option
                 entry.handing = false;
             }
             return Err(e);
+        }
+        #[cfg(windows)]
+        if let Some(receipt) = receipt {
+            save_and_discard(vec![receipt]);
         }
         // Its count goes on in the chat's track, so a count anyone was shown of it
         // stays one it has passed.
@@ -607,6 +617,20 @@ pub(super) fn note_left(e: &mut Entry, read: Option<Vec<(crate::procs::ProcRead,
 pub fn lives() -> Vec<(String, crate::activity::Life)> {
     lapse_openings(std::time::Instant::now());
     watch_waiting();
+    #[cfg(windows)]
+    {
+        let receipts: Vec<_> = {
+            let mut r = lock();
+            if r.closed {
+                Vec::new()
+            } else {
+                r.entries.iter_mut().filter_map(|(id, e)| finish_job_handoff(id, e)).collect()
+            }
+        };
+        if !receipts.is_empty() {
+            save_and_discard(receipts);
+        }
+    }
     // Its CLIs' asks on stdout nobody answered in time are refused, and those
     // that can no longer be answered go (ask.rs `expire_asks`).
     let asks_gone = expire_asks();

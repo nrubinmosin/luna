@@ -191,7 +191,7 @@ pub fn save() {
 }
 
 /// Whether the next core can read this snapshot as saved.
-fn save_helpers() -> bool {
+pub(super) fn save_helpers() -> bool {
     use std::sync::atomic::Ordering;
     static LAST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     if !RESTORED.load(Ordering::SeqCst) {
@@ -243,7 +243,7 @@ pub(super) fn snapshot() -> Vec<Saved> {
             #[cfg(windows)]
             kept_job: e.kept_job.clone(),
             #[cfg(windows)]
-            outside: if e.kept_job.is_some() { e.outside.clone() } else { Vec::new() },
+            outside: e.outside.clone(),
             unsure: e.unsure,
             cli: e.cli,
             cli_gone: false,
@@ -320,13 +320,10 @@ pub fn restore() {
         crate::log::warn("background", &format!("took up {} helper(s) the last core left: {}", back.len(), back.join(", ")));
         changed();
     }
-    let saved = save_helpers();
     #[cfg(windows)]
-    if saved {
-        picked_up.into_iter().for_each(crate::procs::KeptJob::discard);
-    }
+    save_and_discard(picked_up);
     #[cfg(not(windows))]
-    let _ = saved;
+    save();
     let _ = std::thread::Builder::new().name("luna-bg-save".into()).spawn(|| loop {
         std::thread::sleep(SAVE_EVERY);
         save();
@@ -334,20 +331,39 @@ pub fn restore() {
 }
 
 #[cfg(windows)]
+pub(super) fn save_and_discard(receipts: Vec<crate::procs::KeptJob>) {
+    if save_helpers() {
+        receipts.into_iter().for_each(crate::procs::KeptJob::discard);
+    }
+}
+
+#[cfg(windows)]
 fn pick_up_job(id: &str, e: &mut Entry) -> Option<crate::procs::KeptJob> {
     use crate::procs::Pickup;
     match e.kept_job.as_ref()?.pickup() {
-        Pickup::Open { job, released } => {
-            e.tied = released && crate::procs::tie(&job, id) && e.outside.is_empty();
+        Pickup::Open { job, release } => {
             note_left(e, crate::procs::left_in(&job));
             e.job = Some(std::sync::Arc::new(job));
+            e.keeper_release = Some(release);
+            return finish_job_handoff(id, e);
         }
-        Pickup::Empty => seen_when_taken_up(e, e.outside.is_empty()),
+        Pickup::Empty => seen_when_taken_up(e, true),
         Pickup::Unknown => {
             crate::log::warn("background", &format!("{}: could not reopen its job from the last core", crate::agents::label(id)));
-            return None;
         }
     }
+    e.kept_job.take()
+}
+
+/// Called again from the activity read. No startup or
+/// registry lock waits for the keeper, and the receipt stays while it holds.
+#[cfg(windows)]
+pub(super) fn finish_job_handoff(id: &str, e: &mut Entry) -> Option<crate::procs::KeptJob> {
+    if !e.keeper_release.as_ref()?.finished() {
+        return None;
+    }
+    e.keeper_release = None;
+    e.tied = e.job.as_deref().is_some_and(|job| crate::procs::tie(job, id)) && e.outside.is_empty();
     e.kept_job.take()
 }
 
@@ -641,6 +657,8 @@ pub(super) fn taken_up(mut s: Saved) -> Entry {
         job: None,
         #[cfg(windows)]
         kept_job: s.kept_job,
+        #[cfg(windows)]
+        keeper_release: None,
         left_running: false,
         left_unlisted: false,
         #[cfg(not(windows))]
@@ -854,7 +872,18 @@ mod tests {
             let without_handle = life_of(&e);
             assert!(without_handle.active() && without_handle.background.unlisted, "{provider:?}");
             e.kept_job = Some(kept);
-            pick_up_job("restored", &mut e).unwrap().discard();
+            let receipt = pick_up_job("restored", &mut e);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let receipt = receipt.or_else(|| {
+                while Instant::now() < deadline {
+                    if let Some(receipt) = finish_job_handoff("restored", &mut e) {
+                        return Some(receipt);
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                None
+            });
+            receipt.unwrap().discard();
 
             let with_handle = life_of(&e);
             assert!(with_handle.active() && !with_handle.background.unlisted, "{provider:?}");
@@ -1256,9 +1285,13 @@ mod tests {
             e = next;
         }
         assert!(seen);
-        // A turn in no job is nothing this core ended.
+        // A turn in no job is accounted for separately.
         e.outside.push((1, 2));
-        assert!(!left_seen_out(&e, true));
+        assert!(left_seen_out(&e, true));
+        seen_when_taken_up(&mut e, true);
+        assert!(life_of(&e).active());
+        assert!(see_outside(&mut e, vec![((1, 2), Some(Vec::new()))]));
+        assert!(!life_of(&e).active());
     }
 
     #[test]

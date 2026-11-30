@@ -35,6 +35,8 @@ pub fn start_on(id: &str, spec: Spec, prompt: &str, promise: Option<u64>) -> Res
         job: None,
         #[cfg(windows)]
         kept_job: None,
+        #[cfg(windows)]
+        keeper_release: None,
         left_running: false,
         left_unlisted: false,
         outside: Vec::new(),
@@ -861,7 +863,13 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
         crate::procs::await_environment(pid);
         // Read before it can exit, so a pid reused later is not taken for it.
         let cli = crate::procs::started_of(pid).map(|started| (pid, started));
-        if let Some(e) = lock().entries.get_mut(id) {
+        let mut r = lock();
+        if r.closed {
+            drop(r);
+            abandon(child, Some(pid));
+            return Err("Luna is stopping".into());
+        }
+        if let Some(e) = r.entries.get_mut(id) {
             e.cli = cli;
             // What a turn that is in no job starts is listed nowhere: not
             // known, until a walk below it finds nothing (`outside`). Off
@@ -869,6 +877,12 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
             // turn listed by its pid all the same.
             let inside = match &e.job {
                 Some(job) => {
+                    #[cfg(windows)]
+                    if !e.tied {
+                        // Arm the job even while a signaled keeper exits.
+                        // Only record a guaranteed tie after its handle is gone.
+                        e.tied = crate::procs::tie(job, id) && e.keeper_release.is_none() && e.outside.is_empty();
+                    }
                     let joined = crate::procs::join(job, pid);
                     e.tied = e.tied && joined;
                     joined || !cfg!(windows)
@@ -888,6 +902,7 @@ fn spawn_turn(id: &str, prompt: &str) -> Result<(), String> {
             }
             mark_by_thread(e);
         }
+        drop(r);
         #[cfg(windows)]
         if !crate::procs::resume(pid) {
             crate::log::error("background", &format!("could not let {} run once in its job", crate::agents::label(id)));

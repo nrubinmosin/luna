@@ -369,6 +369,8 @@ pub fn test_helper(id: &str, account_path: &str, session: Option<&str>, busy: bo
         job: None,
         #[cfg(windows)]
         kept_job: None,
+        #[cfg(windows)]
+        keeper_release: None,
         left_running: false,
         left_unlisted: false,
         outside: Vec::new(),
@@ -443,6 +445,8 @@ pub(super) fn entry(provider: Provider) -> Entry {
         job: None,
         #[cfg(windows)]
         kept_job: None,
+        #[cfg(windows)]
+        keeper_release: None,
         left_running: false,
         left_unlisted: false,
         outside: Vec::new(),

@@ -434,7 +434,7 @@ impl PowerSteps for Real {
         // The helpers as the next core would take them up: their jobs tied again,
         // turns may start again, and those stopped mid-turn go on by themselves
         // where they were spawned to.
-        crate::background::reopen();
+        crate::coreproc::reopen_helpers_after_power();
         crate::background::resume_stopped();
         // The window's panes start every chat's session over from its transcript,
         // as when a new core replaces one that stopped (core.store.ts).

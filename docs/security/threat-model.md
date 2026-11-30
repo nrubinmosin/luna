@@ -250,17 +250,12 @@ and has no core endpoint or MCP route.
 
 #### Windows helper job handoff
 
-An orderly core exit can leave programs with their own windows running. A
-detached copy of the core keeps a handle to each such job. It receives
-only its own duplicated handles over stdin and an already open private
-receipt file as stderr. It receives no account or arbitrary file path.
-The next core reads an owner-only receipt, opens the recorded process, and
-checks its exact creation time on that handle before duplicating anything.
-It verifies that the duplicate is a job and signals an anonymous event so
-the keeper can release its handle. It needs no process termination access.
-A missing receipt or mismatched process leaves the job unknown. The
-steady-state core retains the only job handle, so Windows still ends a tied
-job if that core dies.
+| STRIDE | Threat | Status |
+| --- | --- | --- |
+| S, T | A stale receipt names a reused pid or a file planted outside Luna's data | Mitigated. The successor reads a bounded, owner-only receipt from the private `kept-jobs/` folder, refuses a linked receipt folder and reads the file without following a reparse point. It checks the Windows boot identifier and exact creation time on the pinned process and verifies the duplicated job before signaling the anonymous event. The core needs no process termination access. Other-boot, wrong-pid, missing-receipt, and folder-classification tests exercise these decisions. |
+| I, E | A keeper receives unrelated core configuration, credentials, or a launch path supplied by a helper | Mitigated. The keeper runs the core's executable with its normal Windows token, a cleared environment except for `SystemRoot`, and that directory as its working directory. Its input is two unnamed handle values on stdin and a release event. Its only output is the inherited receipt file. It opens no listener. |
+| D | Overlapping exits start multiple keepers, a crash leaves a stale tie claim, or a slow keeper delays startup | Mitigated. A single shutdown claim covers the idle exit and requests. The core saves an untied record before it clears the kernel tie. The successor can list a reopened job immediately. It retains the receipt and polls the pinned process after startup. After the keeper exits it attempts to restore the tie. A new turn attempts to arm the tie before it starts, including while the keeper is still releasing. Windows ends a tied job on the last handle close, which can be later than the core's death if another handle remains. |
+| T, D | A process running as the same Windows user, including the helper's own CLI, interferes with a keeper | Residual (R3). With `PROCESS_DUP_HANDLE` it can take or close the keeper's handles or signal the release event. A handoff that loses the job handle without a verified empty receipt or boot change falls back to unknown activity. A same-user copy can delay kill-on-close, and the successor cannot prove it is the only remaining handle owner. |
 
 ### B5. Core to account folders and project folders
 

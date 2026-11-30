@@ -462,10 +462,12 @@ impl Drop for Leaving {
 /// one asked once the stop has frozen the chats is refused unless the caller
 /// is the window that froze them or newer (`Stops::refuses_shutdown`). Let
 /// through, it would end the core under the installer, or with its stop
-/// recorded for no install. Not the core's own leaving: its idle exit, and
-/// the PC's shutdown or sign-out, go as ever.
+/// recorded for no install. The idle core takes the same exclusive claim.
 pub fn admit_shutdown(caller: Option<Window>, newer: bool) -> Result<Leaving, &'static str> {
     let mut stops = stops();
+    if stops.leaving {
+        return Err(LEAVING);
+    }
     if stops.refuses_shutdown(caller, newer) {
         return Err(HELD_FOR_UPDATE);
     }
@@ -1436,6 +1438,7 @@ mod tests {
         let _alone = stops_for_test();
         crate::starts::under_update_for_test("fz-leaving");
         let leaving = admit_shutdown(None, false).unwrap();
+        assert_eq!(admit_shutdown(None, false).err(), Some(LEAVING));
         assert_eq!(freeze_for_update(None, update_call_offs()).err(), Some(LEAVING));
         assert!(!stopped_for_update() && !chats_frozen() && crate::starts::open("fz-leaving"), "nothing of the stop");
         drop(leaving);

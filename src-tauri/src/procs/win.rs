@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProces
 
 #[path = "win/keep.rs"]
 mod keep;
-pub use keep::{keep_job, keeper_from_args, KeptJob, Pickup};
+pub use keep::{keep_job, keeper_from_args, KeeperRelease, KeptJob, Pickup, KEPT_JOBS_DIR};
 
 pub struct Job(HANDLE);
 // A job handle is a kernel object; any thread may query or close it.

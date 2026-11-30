@@ -10,7 +10,7 @@ use std::os::windows::{
 };
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::JobObjects::{
     JobObjectBasicAccountingInformation, QueryInformationJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
 };
@@ -21,6 +21,7 @@ use windows::Win32::System::Threading::{
 
 const FLAG: &str = "--keep-job";
 const EMPTY: &str = "empty\n";
+pub const KEPT_JOBS_DIR: &str = "kept-jobs";
 
 /// The name of an owner-only handoff file. The keeper inherits its open
 /// output, so its command line needs neither a path nor a job identity.
@@ -28,9 +29,53 @@ const EMPTY: &str = "empty\n";
 pub struct KeptJob(String);
 
 pub enum Pickup {
-    Open { job: Job, released: bool },
+    Open { job: Job, release: KeeperRelease },
     Empty,
     Unknown,
+}
+
+/// Pins the keeper whose release was requested. A zero-time poll is enough
+/// to know when the keeper can no longer hold the job open.
+pub struct KeeperRelease(OwnedHandle);
+
+impl KeeperRelease {
+    pub fn finished(&self) -> bool {
+        // SAFETY: the owned process handle stays open through the poll.
+        unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), 0) == WAIT_OBJECT_0 }
+    }
+}
+
+/// Windows supplies an identifier for this kernel boot. Unlike an estimated
+/// boot timestamp, it does not change when the wall clock is adjusted.
+fn boot_id() -> Option<u128> {
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySystemInformation(class: u32, buffer: *mut std::ffi::c_void, len: u32, returned: *mut u32) -> i32;
+    }
+    const SYSTEM_BOOT_ENVIRONMENT_INFORMATION: u32 = 90;
+    #[repr(C)]
+    struct Boot {
+        id: windows::core::GUID,
+        firmware: u32,
+        flags: u64,
+    }
+    let mut boot = Boot { id: windows::core::GUID::default(), firmware: 0, flags: 0 };
+    // SAFETY: this class writes the boot environment record into the aligned
+    // buffer. An unavailable class or empty identifier proves nothing.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_BOOT_ENVIRONMENT_INFORMATION,
+            (&raw mut boot).cast(),
+            size_of::<Boot>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    let id = boot.id.to_u128();
+    (status >= 0 && id != 0).then_some(id)
+}
+
+fn another_boot(saved: Option<u128>, current: Option<u128>) -> bool {
+    matches!((saved, current), (Some(saved), Some(current)) if saved != current)
 }
 
 fn created(process: HANDLE) -> windows::core::Result<u64> {
@@ -69,8 +114,10 @@ pub fn keep_job(job: &Job) -> io::Result<Option<KeptJob>> {
         return Ok(None);
     }
     let exe = std::env::current_exe()?;
+    let system_root = std::env::var_os("SystemRoot").ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SystemRoot is unset"))?;
     let command = || {
         let mut command = Command::new(&exe);
+        command.env_clear().env("SystemRoot", &system_root).current_dir(&system_root);
         #[cfg(not(test))]
         command.arg(FLAG);
         #[cfg(test)]
@@ -83,12 +130,27 @@ pub fn keep_job(job: &Job) -> io::Result<Option<KeptJob>> {
 impl KeptJob {
     fn path(&self) -> Option<PathBuf> {
         (self.0.len() == 32 && self.0.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| crate::paths::data_dir().join(format!("kept-job-{}", self.0)))
+            .then(|| crate::paths::data_dir().join(KEPT_JOBS_DIR).join(&self.0))
+    }
+
+    fn existing_path(&self) -> Option<PathBuf> {
+        let path = self.path()?;
+        let dir = path.parent()?;
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => return Some(path),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+        Some(crate::paths::data_dir().join(format!("kept-job-{}", self.0)))
     }
 
     fn start(job: &Job, command: impl Fn() -> Command) -> io::Result<Self> {
         let kept = KeptJob(crate::secret::random_hex(16));
         let path = kept.path().expect("a minted handoff name");
+        crate::secret::private_dir(path.parent().expect("a receipt directory"))?;
         let mut receipt = crate::secret::create_private(&path)?;
         #[cfg(test)]
         if let Err(error) = crate::secret::acl::own_for_test(&path) {
@@ -117,7 +179,7 @@ impl KeptJob {
             // The duplicate exists before the core drops its own handle.
             // The child cannot write its empty receipt until it reads the
             // value, so the handoff record always comes first.
-            writeln!(receipt, "{} {started} {copy} {release}", child.id())?;
+            writeln!(receipt, "{} {started} {copy} {release} {:032x}", child.id(), boot_id().unwrap_or_default())?;
             writeln!(child.stdin.take().expect("piped stdin"), "{copy} {release}")
         })();
         if let Err(error) = result {
@@ -130,15 +192,23 @@ impl KeptJob {
     }
 
     pub fn pickup(&self) -> Pickup {
-        let Some(path) = self.path() else { return Pickup::Unknown };
+        self.pickup_on(boot_id())
+    }
+
+    fn pickup_on(&self, current_boot: Option<u128>) -> Pickup {
+        let Some(path) = self.existing_path() else { return Pickup::Unknown };
         let Ok(Some(bytes)) = crate::secret::read_own_private(&path, 128) else { return Pickup::Unknown };
         let Ok(text) = std::str::from_utf8(&bytes) else { return Pickup::Unknown };
         let Some((header, receipt)) = text.split_once('\n') else { return Pickup::Unknown };
         if receipt == EMPTY {
             return Pickup::Empty;
         }
+        let Some(header) = Header::parse(header) else { return Pickup::Unknown };
+        if another_boot(header.boot, current_boot) {
+            return Pickup::Empty;
+        }
         match reopen(header) {
-            Some((job, released)) => Pickup::Open { job, released },
+            Some((job, release)) => Pickup::Open { job, release },
             None => {
                 // It may have written the receipt and exited during the open.
                 if crate::secret::read_own_private(&path, 128)
@@ -154,44 +224,50 @@ impl KeptJob {
     }
 
     pub fn discard(self) {
-        if let Some(path) = self.path() {
+        if let Some(path) = self.existing_path() {
             let _ = std::fs::remove_file(path);
         }
     }
 }
 
-fn reopen(header: &str) -> Option<(Job, bool)> {
-    let mut fields = header.split_whitespace();
-    let pid = fields.next()?.parse().ok()?;
-    let started = fields.next()?.parse::<u64>().ok()?;
-    let value = fields.next()?.parse::<usize>().ok()?;
-    let release = fields.next()?.parse::<usize>().ok()?;
-    if fields.next().is_some() || value == 0 || release == 0 {
-        return None;
+struct Header {
+    pid: u32,
+    started: u64,
+    value: usize,
+    release: usize,
+    boot: Option<u128>,
+}
+
+impl Header {
+    fn parse(header: &str) -> Option<Self> {
+        let mut fields = header.split_whitespace();
+        let pid = fields.next()?.parse().ok()?;
+        let started = fields.next()?.parse().ok()?;
+        let value = fields.next()?.parse().ok()?;
+        let release = fields.next()?.parse().ok()?;
+        let boot = fields.next().and_then(|s| u128::from_str_radix(s, 16).ok()).filter(|id| *id != 0);
+        (fields.next().is_none() && value != 0 && release != 0).then_some(Self { pid, started, value, release, boot })
     }
+}
+
+fn reopen(header: Header) -> Option<(Job, KeeperRelease)> {
     // SAFETY: the owner-only handoff names the process the previous core
     // created. Its exact creation time is checked on the same handle used
     // to copy the job and signal the keeper. A reused pid cannot be acted on.
     unsafe {
-        let keeper = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid).ok()?;
-        let copy = (|| {
-            if created(keeper).ok()? != started {
-                return None;
-            }
-            let here = GetCurrentProcess();
-            let event = OwnedHandle::from_raw_handle(duplicate(keeper, HANDLE(release as *mut _), here).ok()?.0);
-            let copy = OwnedHandle::from_raw_handle(duplicate(keeper, HANDLE(value as *mut _), here).ok()?.0);
-            let job = HANDLE(copy.as_raw_handle());
-            active(job).ok()?;
-            SetEvent(HANDLE(event.as_raw_handle())).ok()?;
-            // A tie depends on having the last handle. If the keeper takes
-            // longer to leave, the new core can still list the job.
-            let released = WaitForSingleObject(keeper, 2_000) == WAIT_OBJECT_0;
-            std::mem::forget(copy);
-            Some((Job(job), released))
-        })();
-        let _ = CloseHandle(keeper);
-        copy
+        let keeper = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, header.pid).ok()?;
+        let pinned = OwnedHandle::from_raw_handle(keeper.0);
+        if created(keeper).ok()? != header.started {
+            return None;
+        }
+        let here = GetCurrentProcess();
+        let event = OwnedHandle::from_raw_handle(duplicate(keeper, HANDLE(header.release as *mut _), here).ok()?.0);
+        let copy = OwnedHandle::from_raw_handle(duplicate(keeper, HANDLE(header.value as *mut _), here).ok()?.0);
+        let job = HANDLE(copy.as_raw_handle());
+        active(job).ok()?;
+        SetEvent(HANDLE(event.as_raw_handle())).ok()?;
+        std::mem::forget(copy);
+        Some((Job(job), KeeperRelease(pinned)))
     }
 }
 
@@ -243,6 +319,9 @@ mod tests {
     fn keeper_child() {
         if std::env::var_os("LUNA_TEST_KEEP_JOB").is_some() {
             keep_until_empty();
+            if std::env::var_os("LUNA_TEST_KEEP_JOB_SLOW_EXIT").is_some() {
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
     }
 
@@ -260,15 +339,18 @@ mod tests {
         let kept: KeptJob = serde_json::from_slice(&serde_json::to_vec(&kept).unwrap()).unwrap();
 
         let text = std::fs::read_to_string(kept.path().unwrap()).unwrap();
-        let mut header = text.split_whitespace();
-        let pid_field = header.next().unwrap();
-        let started = header.next().unwrap().parse::<u64>().unwrap();
-        let other = format!("{pid_field} {} {}", started + 1, header.collect::<Vec<_>>().join(" "));
-        assert!(reopen(&other).is_none(), "a reused pid must leave the keeper alone");
+        let mut header = Header::parse(&text).unwrap();
+        header.started += 1;
+        assert!(reopen(header).is_none(), "a reused pid must leave the keeper alone");
 
         let reopened = kept.pickup();
         kept.discard();
-        let Pickup::Open { job: reopened, released: true } = reopened else { panic!("the Windows job should still open") };
+        let Pickup::Open { job: reopened, release } = reopened else { panic!("the Windows job should still open") };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !release.finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(release.finished());
         let listed = super::super::list(&reopened).unwrap();
         assert!(listed.iter().any(|(read, name)| read.pid == pid && name.eq_ignore_ascii_case("ping.exe")));
         kids.0[0].kill().unwrap();
@@ -308,5 +390,47 @@ mod tests {
         let kept = KeptJob(crate::secret::random_hex(16));
         assert!(matches!(kept.pickup(), Pickup::Unknown));
         assert!(matches!(KeptJob("../helpers.json".into()).pickup(), Pickup::Unknown));
+    }
+
+    #[test]
+    fn a_slow_windows_keeper_does_not_block_the_job_listing() {
+        let kids = Kids(vec![idler(30)]);
+        let pid = kids.0[0].id();
+        let job = super::super::adopt(pid).unwrap();
+        let kept = KeptJob::start(&job, || {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            configure_keeper_child(&mut child);
+            child.env("LUNA_TEST_KEEP_JOB_SLOW_EXIT", "1");
+            child
+        })
+        .unwrap();
+        drop(job);
+        let Pickup::Open { job, release } = kept.pickup() else { panic!("the job should open") };
+        assert!(!release.finished(), "pickup returned without waiting for the keeper");
+        assert!(super::super::list(&job).unwrap().iter().any(|(read, _)| read.pid == pid));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !release.finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(release.finished());
+        kept.discard();
+    }
+
+    #[test]
+    fn a_receipt_from_another_windows_boot_proves_the_job_is_empty() {
+        let current = boot_id().expect("Windows exposes its boot identifier");
+        assert_eq!(boot_id(), Some(current));
+        let kept = KeptJob(crate::secret::random_hex(16));
+        let path = kept.path().unwrap();
+        crate::secret::private_dir(path.parent().unwrap()).unwrap();
+        let mut receipt = crate::secret::create_private(&path).unwrap();
+        crate::secret::acl::own_for_test(&path).unwrap();
+        writeln!(receipt, "0 1 1 1 {current:032x}").unwrap();
+        drop(receipt);
+
+        assert!(matches!(kept.pickup_on(Some(current)), Pickup::Unknown));
+        assert!(matches!(kept.pickup_on(None), Pickup::Unknown));
+        assert!(matches!(kept.pickup_on(Some(current.wrapping_add(1))), Pickup::Empty));
+        kept.discard();
     }
 }
