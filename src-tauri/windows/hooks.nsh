@@ -254,12 +254,13 @@ Var LunaCoreStopped
   ; runs (exit 0): one still running (held for an update under way, which
   ; stops only for the window that asked for it) keeps its folder, whose
   ; core.json is how a window finds it and whose lock keeps a second core
-  ; from starting beside it.
+  ; from starting beside it. A job keeper can still hold an executable
+  ; copy open. Ask Windows to delete any locked copies and folders at reboot.
   ${If} $0 == 0
     StrCpy $LunaCoreStopped 1
-    RMDir /r "$INSTDIR\core"
+    RMDir /r /REBOOTOK "$INSTDIR\core"
     ${If} $LunaLocalData = 1
-      RMDir /r "$LOCALAPPDATA\${LOCALDIR}\core"
+      RMDir /r /REBOOTOK "$LOCALAPPDATA\${LOCALDIR}\core"
     ${EndIf}
   ${Else}
     DetailPrint "A Luna core is still running (luna --stop-core: $0); its folder is left in place."

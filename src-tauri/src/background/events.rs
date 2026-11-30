@@ -771,7 +771,7 @@ pub(super) fn turn_over_with(id: &str, code: Option<i32>, start: impl FnOnce(&st
     }
     // Before the turn reads as over: whoever is owed its answer must not hear
     // "finished" ahead of the job it left running.
-    let left = job.map_or(Some(Vec::new()), |job| crate::procs::left_in(&job));
+    let left = job.as_deref().map(crate::procs::left_in);
     // So too the subagents of a Codex turn whose server went, at the turn's
     // end (its stdin closed) or mid-turn, their work unfinished, with whoever
     // is owed an answer now to hear of it: the registry's lock goes before this one.
@@ -814,7 +814,11 @@ pub(super) fn turn_over_with(id: &str, code: Option<i32>, start: impl FnOnce(&st
             record_loss(&mut e.observed, e.turns_ended, StopCause::Ceiling, Some(by), unfinished, callers);
         }
         e.held.clear();
-        note_left(e, left);
+        if let Some(left) = left {
+            note_left(e, left);
+        } else if !cfg!(windows) {
+            note_left(e, Some(Vec::new()));
+        }
         // Luna's stop of this turn, kept past the next turn's start (`stop_of`).
         e.observed.stopped = e.error.clone().filter(|why| is_stop(why)).map(|why| (e.turns_ended, why));
         if code != Some(0) && e.error.is_none() {

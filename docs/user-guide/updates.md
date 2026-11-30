@@ -26,18 +26,23 @@
   and one it cannot be sure it ended stays unknown. From the moment the stop begins until the updated Luna takes over,
   nothing new starts: a chat opened then says "Luna is updating", text sent
   to a helper waits (the updated Luna tells its sender it was not
-  delivered), and Luna types no notice or message into a chat (they wait
-  too); what you type yourself still goes in. However long the installer
-  waits on Windows' administrator prompt, that holds. If the install fails,
-  everything can start again at once; if it never happens (the prompt
-  declined, the PC restarted first), it can once you open the same Luna
-  again. Releases carry a Windows setup alone, so Linux and macOS builds are
+  delivered), and Luna keeps its notices and messages waiting too. You can
+  still type in a chat. If the install fails, everything can start again
+  at once. If the PC restarts first, open the same Luna again. Releases
+  carry a Windows setup alone, so Linux and macOS builds are
   offered no update; one given a package of its own would be told to install
   it by hand. Only
   a session that would not stop in time has the updated Luna ask before it
   restarts the core. Updating from 0.19, the old
   version does the stopping, and it may ask once when a helper left something
   running.
+- On Windows, start Luna and Setup normally. An elevated Luna refuses to
+  begin the update before any sessions are stopped. Setup also refuses
+  an elevated launch. An administrator account without a filtered token,
+  such as with UAC turned off or the default built-in Administrator,
+  cannot install this way. Use a standard Windows account, or restore
+  [UAC Admin Approval Mode](https://learn.microsoft.com/windows/security/application-security/application-control/user-account-control/settings-and-configuration)
+  and restart Windows before signing in to an account with a filtered token.
 - The updater installs into the folder Luna was installed in, where it keeps its
   data. From 0.20 its installer never puts an older Luna over a newer one
   there: a copy of Luna run from another folder may be offered a release older
@@ -52,6 +57,16 @@
   deletes the setups earlier updates left there, and their records, as it
   starts, once they are an hour old; anything else in that folder stays,
   a setup you saved there yourself included.
+
+## Uninstalling Luna on Windows
+
+If a helper left a windowed program running, Luna may keep a copy of its
+core executable open until that work ends. The uninstaller leaves the
+job keeper and the surviving programs running. It removes the core
+copies it can and asks Windows to delete any locked copies and their
+folders at the next reboot. Windows requires administrator rights to
+schedule that deletion. Without those rights, a locked copy can remain
+on disk after uninstalling.
 
 ## Switching from 0.20
 

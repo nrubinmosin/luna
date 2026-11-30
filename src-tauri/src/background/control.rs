@@ -100,6 +100,8 @@ fn settle_unlisted(id: &str) {
         let Some(e) = r.entries.get_mut(id).filter(|e| e.run.is_none() && e.job.is_none()) else { return };
         see_outside(e, reads);
         let settled = e.outside.is_empty() && e.left_unlisted;
+        #[cfg(windows)]
+        let settled = settled && !e.has_keeper();
         if settled {
             e.left_unlisted = false;
             e.left_seen_out = true;
@@ -782,6 +784,14 @@ pub fn remove(id: &str) {
     let Some(e) = e else { return };
     crate::agents::undelivered_left(id, &e.undelivered);
     end_leftovers(id, e.job.as_deref());
+    #[cfg(windows)]
+    {
+        let mut e = e;
+        let receipts = e.take_receipts();
+        if !receipts.is_empty() {
+            save_and_discard(receipts);
+        }
+    }
 }
 
 #[cfg(test)]

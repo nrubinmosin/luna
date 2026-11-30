@@ -116,3 +116,4 @@ jobs:
           name: windows-tests
           path: ${{ runner.temp }}/windows-tests
       - run: ./scripts/windows-tests.ps1 -Run -Dir "$env:RUNNER_TEMP/windows-tests"
+      - run: ./scripts/repair-windows-data.test.ps1

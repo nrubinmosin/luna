@@ -1587,8 +1587,8 @@ pub fn dos_path(path: &str) -> Option<String> {
 }
 
 /// Starts the installer at `file` with `parameters`, through
-/// `ShellExecuteExW` "open" as the plugin did, which also brings up a UAC
-/// prompt should a setup ask for one. `SEE_MASK_NOCLOSEPROCESS` and
+/// `ShellExecuteExW` "open". Luna Setup runs with the ordinary user's token.
+/// `SEE_MASK_NOCLOSEPROCESS` and
 /// `SEE_MASK_NOASYNC` make it return once the process is there, so the
 /// handle `Held` keeps covers the whole of the start; from then on the
 /// image is mapped, and Windows lets nobody write the file.

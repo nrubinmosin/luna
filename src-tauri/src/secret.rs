@@ -202,6 +202,20 @@ pub mod acl {
         Ok(owner_ok(&owner_sid(path)?, &user_sid()?))
     }
 
+    /// The directory's effective grants, including inherited ones.
+    pub fn private_directory(path: &Path, protected: bool) -> io::Result<bool> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_dir() || crate::boundary::is_link(&meta) {
+            return Ok(false);
+        }
+        let user = user_sid()?;
+        let owner = owner_sid(path)?;
+        let named = trustee(&user)?;
+        let dacl = dacl_sddl(path)?;
+        Ok(owner_ok(&owner, &user)
+            && if protected { super::sddl_is_private(&dacl, &named) } else { super::sddl_allows_only(&dacl, &named) })
+    }
+
     /// Whether `path`'s own DACL is `super::sddl_is_private`: the root alone,
     /// a quick look for the tests; `verify` is the whole of it.
     #[cfg(test)]
@@ -483,6 +497,17 @@ pub mod acl {
             let _ = LocalFree(Some(HLOCAL(psid.0)));
             set
         }
+    }
+
+    /// CI's elevated token can give new files to Administrators. Fixtures
+    /// for an ordinary core's files use the user's own SID.
+    #[cfg(test)]
+    pub(crate) fn own_for_test(path: &Path) -> io::Result<()> {
+        let user = user_sid()?;
+        if maker_sid()? != user {
+            set_owner(path, &user)?;
+        }
+        Ok(())
     }
 
     /// Writes `sddl`'s DACL on `path`, `inherit` saying whether it is
@@ -1052,21 +1077,38 @@ fn tighten(file: &std::fs::File) -> io::Result<()> {
     }
 }
 
+const ASIDE_RANDOM_BYTES: usize = 8;
+
 /// Moves what is at `path` to `<name>.untrusted-<random>` beside it, said
 /// in the log (`take_notes`). A rename moves a link, never what it points at.
 /// A folder there is refused instead: nothing written can go into one, and
-/// whatever it holds is not Luna's to move.
+/// whatever it holds is not Luna's to move. A name already set aside stays.
 fn set_aside(path: &Path, why: &str) -> io::Result<()> {
+    if path.file_name().is_some_and(is_set_aside) {
+        return Err(io::Error::other(format!("{} was already set aside ({why})", path.display())));
+    }
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
         return Err(io::Error::other(format!("{} is a folder", path.display())));
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let aside = path.with_file_name(format!("{name}.untrusted-{}", random_hex(8)));
+    let aside = path.with_file_name(format!("{name}.untrusted-{}", random_hex(ASIDE_RANDOM_BYTES)));
     std::fs::rename(path, &aside).map_err(|e| {
         io::Error::new(e.kind(), format!("{} is not this user's alone ({why}) and could not be moved aside: {e}", path.display()))
     })?;
     note(format!("{} was not this user's alone ({why}): moved to {}, a new one made", path.display(), aside.display()));
     Ok(())
+}
+
+/// Quarantine names are kept for inspection and never treated as lock names.
+pub(crate) fn is_set_aside(name: &std::ffi::OsStr) -> bool {
+    let marker = b".untrusted-";
+    let name = name.as_encoded_bytes();
+    let width = marker.len() + ASIDE_RANDOM_BYTES * 2;
+    if name.len() <= width {
+        return false;
+    }
+    let (tag, hex) = name[name.len() - width..].split_at(marker.len());
+    tag.eq_ignore_ascii_case(marker) && hex.iter().all(u8::is_ascii_hexdigit)
 }
 
 /// What `open_or_make` moved aside or made private, until the log takes it:
@@ -1169,6 +1211,40 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("luna-secret-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn an_untrusted_file_already_set_aside_stays_at_its_name() {
+        let dir = crate::paths::data_dir().join(format!("already-set-aside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let private = dir.join("private");
+        write_private(&private, b"original").unwrap();
+        let aside = dir.join("lock.Untrusted-1234567890abcdef");
+        std::fs::hard_link(&private, &aside).unwrap();
+
+        for _ in 0..2 {
+            let error = open_private(&aside).unwrap_err();
+            assert!(error.to_string().contains("already set aside"), "{error}");
+        }
+        assert_eq!(std::fs::read(&aside).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_complete_set_aside_suffix_matches() {
+        let prerelease = "0.172.0-rc.untrusted-build";
+        assert!(semver::Version::parse(prerelease).is_ok());
+        for name in [
+            prerelease,
+            "lock.untrusted-0123456789abcde",
+            "lock.untrusted-0123456789abcdef0",
+            "lock.untrusted-0123456789abcdeg",
+            "lock.untrusted-0123456789abcdef.log",
+        ] {
+            assert!(!is_set_aside(name.as_ref()), "{name}");
+        }
+        assert!(is_set_aside("lock.Untrusted-0123456789ABCDEF.UNTRUSTED-fedcba9876543210".as_ref()));
     }
 
     #[test]
