@@ -112,7 +112,7 @@ pub(super) fn tools_as(persons: bool) -> Value {
                 "autoDelete": { "type": "boolean", "description": "default true: deleted 30 min after its answer reached you" },
                 "resumeOnRestart": flag,
                 "connectors": { "type": "boolean", "description": "its account's MCP servers and connectors too" },
-                "constraints": { "type": "string", "description": "rules it and every session under it keep to, after yours; none removed" },
+                "constraints": { "type": "string", "description": "rules binding it and every session under it for good, after yours; no send or resume lifts them. Invariants only: a one-task ban goes in the prompt" },
                 "requestKey": key
             }), &["prompt"]),
             "annotations": acts

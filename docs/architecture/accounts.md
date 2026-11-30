@@ -15,6 +15,7 @@
 | Path | What it holds |
 | --- | --- |
 | `accounts.rs` | folders under `<accounts root>/{anthropic,openai}/<name>`; nothing written into a new one |
+| `account_blocks.rs` | provider refusal and recovery, shared by launch admission and account listings |
 | `settings.rs` | `<data>/settings.json` (accounts root, defaults, library reaches, `codexTrustedRoots`, `copyOnSelect`, helpers' places) |
 | `claude/limits.rs`, `codex/limits.rs`, `throttle.rs` | usage windows and the shared 429 cool-off |
 | `claude/oauth.rs` | access-token refresh |
@@ -72,6 +73,44 @@ helper runs on it, an idle or restored helper included
 (`background::uses_account`) and a start waiting for its library pass
 (`library::lay_out_for`), asked again under the library's lock. A rename and a
 delete hold that lock throughout, and are refused without it.
+
+## Provider refusals
+
+Luna reads account evidence from Claude Code transcripts and helper
+assistant streams. A root `StopFailure` prompts an immediate transcript
+check. A fresh terminal launch supplies a conversation UUID so the exit
+reader can find the bound transcript after the live registry is gone.
+An OAuth refresh can also report a hold. Luna records it only while the
+folder and the credentials used for that exchange still match. It uses the
+request's start time so a reply during the exchange takes precedence.
+The health reader keeps its last complete line's offset. It reads only
+appended bytes when possible, with a bounded tail read on a cache miss.
+
+Luna records `verification_required`, `account_on_hold` and
+`oauth_org_not_allowed` against the account folder's identity, which
+survives a rename. A restored or moved folder with a different identity,
+or one whose identity cannot be read, has no matching health record at
+lookup. A complete account listing prunes missing identities recorded
+under that root's filesystem identity. Switching roots keeps the other
+roots' records. A scan with an unreadable folder keeps the records for retry.
+Luna keeps only the reason code and observation time in its private
+settings. Healthy observations also keep their time so late older
+refusals stay older after the session exits or Luna restarts.
+
+The MCP account rows expose `blocked: { reason, lastSeenAtMs }` while the
+account is blocked. The Accounts panel reloads on `accounts://health`.
+A later real assistant response on the same account clears the block.
+The sign-in terminal remains available to confirm recovery. Terminal
+chats recheck admission at process creation. A helper's later turn or a
+turn taken up after a restart also needs a fresh process. Refused
+resumed batches are reported as undelivered.
+
+A structured refusal stays on the version's canary watch as evidence.
+The canary returns the watch if the refusal explains the exit. A later,
+distinct crash can still count against that CLI version.
+A silent crash after a refusal is attributed to the refusal. For helpers,
+stderr received before the structured refusal is kept in the logs and
+excluded from that exit decision.
 
 ## Limits
 

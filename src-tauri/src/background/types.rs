@@ -333,6 +333,10 @@ pub(super) struct Run {
     /// `TOOL_USES_KEPT`: an ask on its stdout is about one of them (ask.rs
     /// `take_ask`).
     pub(super) tool_uses: VecDeque<String>,
+    /// Claude Code: the tool calls of its main thread under way (a `tool_use`
+    /// its `user` `tool_result` has not answered yet): what text that joined
+    /// its turn waits behind (events.rs `track_open_tools`).
+    pub(super) open_tools: Vec<OpenTool>,
     /// The background subagents its CLI has said it started, and whether each
     /// is over (events.rs `track_subagent`): those not over when the process
     /// goes ended with it, their work undone.
@@ -357,6 +361,19 @@ pub(super) struct Run {
     /// Which claim this is, of all this core has made: a batch reserved on it
     /// (`Reservation`) tells the claim it holds from one made after it.
     pub(super) claim: u64,
+}
+
+/// A tool call of a Claude Code turn's main thread under way (`Run::open_tools`).
+pub(super) struct OpenTool {
+    /// Its `tool_use` id.
+    pub(super) id: String,
+    pub(super) name: String,
+    /// Since when it has run: its permission's answer, or its task's start,
+    /// where the stream says so; else the `tool_use` itself.
+    pub(super) since_ms: u64,
+    /// The `can_use_tool` request it waits on, if its CLI asked: it starts
+    /// once the answer is echoed.
+    pub(super) asked: Option<String>,
 }
 
 /// A background subagent (a `local_agent` task) of a Claude Code turn's process.
@@ -404,6 +421,7 @@ impl Run {
             background_tasks: 0,
             asking_tasks: 0,
             tool_uses: VecDeque::new(),
+            open_tools: Vec::new(),
             subagents: Vec::new(),
             model_done: false,
             luna_stopped: false,
