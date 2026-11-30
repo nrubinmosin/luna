@@ -19,6 +19,8 @@ use serde_json::{json, Map, Value};
 pub struct AccountRow {
     pub provider: Provider,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) blocked: Option<crate::account_blocks::Blocked>,
     /// The settings a helper gets here unless the spawn says otherwise, for
     /// the caller's folder: the flags as `spawn` echoes them.
     pub defaults: Value,
@@ -328,6 +330,8 @@ pub struct AccountSummary {
     pub provider: Provider,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) blocked: Option<crate::account_blocks::Blocked>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Value>,
 }
 
@@ -339,6 +343,7 @@ pub fn account_list(provider: Option<&str>) -> Vec<AccountSummary> {
         .into_iter()
         .filter(|a| provider.is_none_or(|p| a.provider.as_str() == p))
         .map(|a| AccountSummary {
+            blocked: crate::account_blocks::for_account(a.provider, &a.path),
             usage: usage.get(&format!("{}/{}", a.provider.as_str(), a.name)).cloned(),
             provider: a.provider,
             name: a.name,
@@ -379,7 +384,14 @@ fn account_row(a: crate::accounts::AccountInfo, folder: &str) -> AccountRow {
         Provider::Codex => crate::codex::defaults::helper_defaults(&a.path, folder).0,
     };
     let usage = reg().lock().unwrap_or_else(|e| e.into_inner()).usage.get(&format!("{}/{}", a.provider.as_str(), a.name)).cloned();
-    AccountRow { models: Some(models_of(a.provider, &a.path)), provider: a.provider, name: a.name, defaults, usage }
+    AccountRow {
+        blocked: crate::account_blocks::for_account(a.provider, &a.path),
+        models: Some(models_of(a.provider, &a.path)),
+        provider: a.provider,
+        name: a.name,
+        defaults,
+        usage,
+    }
 }
 
 /// What the CLI has on disk about a live session: its cwd, ids and title.
@@ -403,8 +415,14 @@ mod tests {
 
     #[test]
     fn an_account_row_has_models_only_when_asked() {
-        let row =
-            |models| AccountRow { provider: Provider::Codex, name: "one".into(), defaults: serde_json::json!({}), models, usage: None };
+        let row = |models| AccountRow {
+            provider: Provider::Codex,
+            name: "one".into(),
+            defaults: serde_json::json!({}),
+            models,
+            usage: None,
+            blocked: None,
+        };
         assert_eq!(serde_json::to_value(row(None)).unwrap(), serde_json::json!({ "provider": "codex", "name": "one", "defaults": {} }));
         let with = serde_json::to_value(row(Some(vec![serde_json::json!({ "id": "gpt-5.5" })]))).unwrap();
         assert_eq!(with["models"], serde_json::json!([{ "id": "gpt-5.5" }]));
