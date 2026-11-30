@@ -234,6 +234,13 @@ pub const REMOVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(11 
 /// long as a git of its own has run within this (`ask_by_keys`): the commands
 /// its look over the worktree runs come one after another, a moment apart.
 const GIT_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
+/// How often a git is looked for while that hold lasts: a command shorter
+/// than the Enters' gap (`EXIT_DIALOG_WAIT`) is seen all the same.
+const GIT_SAMPLE: std::time::Duration = std::time::Duration::from_millis(200);
+/// How long a Claude Code not yet saying it removes its worktree is given,
+/// right before its kill, for the reader to read what it wrote last: the
+/// line may be in the pipe still, written but not read.
+const READ_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 /// Longer than any CLI waits to see whether an Esc starts an escape sequence.
 const ESC_GAP: std::time::Duration = std::time::Duration::from_millis(300);
 /// Ctrl+C is one keystroke to the CLI and two in a row mean quit; one write
@@ -393,10 +400,14 @@ fn shut_down(mut s: Session, grace: std::time::Duration, quit: Quit) -> Left {
                     wait(deadline);
                 }
             }
-            Asked::Keys => ask_by_keys(&s, quit, began, deadline, &exited, &wait),
+            Asked::Keys => ask_by_keys(&s, quit, began, deadline, &exited, &wait, &|| git_under(&s)),
         }
     }
-    // Right before the kill: the line may have come since the last look.
+    // Right before the kill: the line may have come since the last look, or
+    // be in the pipe still, which the reader is given a moment to read.
+    if s.provider == Provider::Claude && !exited() && !removing(&s) {
+        wait(std::time::Instant::now() + READ_SETTLE);
+    }
     if !exited() && removing(&s) {
         return Left::Removing(Box::new(s));
     }
@@ -440,9 +451,9 @@ fn take_down(s: &mut Session) {
 
 /// The keys a person would type to quit (`Asked::Keys`), up to `deadline`.
 /// A deleted chat's Claude Code (`Quit::Exit`) is given longer while a git of
-/// its own runs (`git_under`, `GIT_QUIET`), `REMOVAL_WAIT` at most: its look
-/// over a large worktree can outlast the grace, and its removal comes after
-/// it.
+/// its own runs (`git`: `git_under`; `GIT_QUIET`), looked for every
+/// `GIT_SAMPLE` meanwhile, `REMOVAL_WAIT` at most: its look over a large
+/// worktree can outlast the grace, and its removal comes after it.
 fn ask_by_keys(
     s: &Session,
     quit: Quit,
@@ -450,6 +461,7 @@ fn ask_by_keys(
     deadline: std::time::Instant,
     exited: &dyn Fn() -> bool,
     wait: &dyn Fn(std::time::Instant),
+    git: &dyn Fn() -> bool,
 ) {
     // A modal question — Claude Code's "wait for the limit to reset?", a
     // picker — ignores Ctrl+C and answers Esc, and sat out the whole grace
@@ -480,24 +492,30 @@ fn ask_by_keys(
     // removed with no dialog; once Claude Code says so, it is left to finish.
     let held = quit == Quit::Exit && s.provider == Provider::Claude;
     let mut git_seen: Option<std::time::Instant> = None;
+    let mut entered = std::time::Instant::now();
     loop {
         let now = std::time::Instant::now();
-        let next = now + EXIT_DIALOG_WAIT;
-        wait(if now < deadline { next.min(deadline) } else { next });
+        // Past the grace, in short steps: a git is looked for at each, not
+        // only at each Enter, so one run between two Enters still holds.
+        wait(if now < deadline { (now + EXIT_DIALOG_WAIT).min(deadline) } else { now + GIT_SAMPLE });
         if exited() || removing(s) {
             break;
         }
         let now = std::time::Instant::now();
         if now >= deadline {
             let first = git_seen.is_none();
-            if !held_off(held, began.elapsed(), || git_under(s), &mut git_seen, now) {
+            if !held_off(held, began.elapsed(), git, &mut git_seen, now) {
                 break;
             }
             if first {
                 crate::log::info("pty", &format!("pid {:?} still runs git past its grace; not killed while it does", s.pid));
             }
+            if now.duration_since(entered) < EXIT_DIALOG_WAIT {
+                continue;
+            }
         }
         let _ = s.input_tx.send(Input::Bytes(b"\r".to_vec()));
+        entered = now;
     }
 }
 
@@ -523,42 +541,47 @@ fn held_off(
 }
 
 /// Lets Claude Code finish removing its worktree (`Left::Removing`) on a
-/// thread of its own, then `then` with its exit code. Listed meanwhile
-/// (`PtyManager::removals`): the window shows the chat's worktree being
-/// removed, a core leaving waits for it, an update's stop refuses.
+/// thread of its own, then `then` with its exit code. Listed as removing
+/// meanwhile, in the entry that has counted it since it left the map
+/// (`counted`): the window shows the chat's worktree being removed, a core
+/// leaving waits for it, an update's stop refuses.
 ///
 /// Never killed. At `REMOVAL_WAIT`, past 2.1.332's own ten minutes for the
-/// removal, it is said in the log and no longer waited for, and left to run:
-/// its terminal is held until it exits, or until the core goes, which closes
+/// removal, it is said in the log and left to run, still listed: a core
+/// leaving later waits for it again, up to `REMOVAL_WAIT` of its own
+/// (coreproc.rs `see_removals_out`), and says so if it leaves it running.
+/// Its terminal is held until it exits, or until the core goes, which closes
 /// it (Claude Code takes that as SIGHUP). A chat's process is in no job tied
 /// to the core (procs/), so nothing else ends it.
-fn see_removal_out(id: &str, mut s: Session, then: Box<dyn FnOnce(Option<u32>) + Send>) {
-    let pm = manager();
-    pm.removals.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), crate::agents::chat_name(id));
-    pm.publish_removals();
+fn see_removal_out(id: &str, s: Session, counted: Outside, then: Box<dyn FnOnce(Option<u32>) + Send>) {
+    see_removal_out_within(id, s, counted, then, REMOVAL_WAIT);
+}
+
+/// `see_removal_out`, said in the log as overdue past `within`.
+fn see_removal_out_within(
+    id: &str,
+    mut s: Session,
+    counted: Outside,
+    then: Box<dyn FnOnce(Option<u32>) + Send>,
+    within: std::time::Duration,
+) {
+    counted.removing();
     let who = crate::agents::label(id);
-    crate::log::info("pty", &format!("{who}: pid {:?} is removing its worktree; let finish, waited for up to {REMOVAL_WAIT:?}", s.pid));
-    let id = id.to_string();
+    crate::log::info("pty", &format!("{who}: pid {:?} is removing its worktree; let finish, waited for up to {within:?}", s.pid));
     std::thread::spawn(move || {
         let began = std::time::Instant::now();
         let code = |s: &Session| s.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().map(|status| status.map(|st| st.exit_code()));
         let gone = |s: &Session| !matches!(code(s), Ok(None));
-        while !gone(&s) && began.elapsed() < REMOVAL_WAIT {
+        while !gone(&s) && began.elapsed() < within {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        let unlist = || {
-            pm.removals.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            pm.publish_removals();
-        };
-        let late = !gone(&s);
-        if late {
+        if !gone(&s) {
             crate::log::warn(
                 "pty",
-                &format!("{who}: pid {:?} still runs {REMOVAL_WAIT:?} into removing its worktree; left running, not killed", s.pid),
+                &format!("{who}: pid {:?} still removing its worktree after {within:?}; left running, still waited for", s.pid),
             );
-            unlist();
             while !gone(&s) {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                std::thread::sleep(std::time::Duration::from_millis(250));
             }
         }
         let exit = code(&s).ok().flatten();
@@ -568,9 +591,7 @@ fn see_removal_out(id: &str, mut s: Session, then: Box<dyn FnOnce(Option<u32>) +
         // the reader that `then` may wait for is through.
         drop(s);
         then(exit);
-        if !late {
-            unlist();
-        }
+        drop(counted);
     });
 }
 
@@ -585,19 +606,86 @@ pub(super) fn end_leftovers(s: &Session) {
     }
 }
 
-/// A delete asking its CLI to go, counted while it does (`PtyManager::asking`).
-struct Asking<'a>(&'a PtyManager);
+/// A session out of the map, counted (`PtyManager::outside`) from before it
+/// left it until this is dropped: once its CLI is gone and what follows its
+/// end has run. Made only with the map's lock held (`take_out`,
+/// `take_out_of`), or for a session never put in it (`register`).
+pub(super) struct Outside {
+    generation: u64,
+}
 
-impl<'a> Asking<'a> {
-    fn new(pm: &'a PtyManager) -> Self {
-        pm.asking.fetch_add(1, Ordering::SeqCst);
-        Asking(pm)
+impl Outside {
+    /// Counts a session that is in no map (a launch sealed off by an
+    /// update's stop before it registered).
+    fn of(id: &str, generation: u64) -> Self {
+        let name = crate::agents::chat_name(id);
+        let away = super::Away { id: id.to_string(), name, removing: false };
+        manager().outside.lock().unwrap_or_else(|e| e.into_inner()).insert(generation, away);
+        Outside { generation }
+    }
+
+    /// Its Claude Code is removing its worktree: listed as such from here,
+    /// in the same entry, so it is counted throughout.
+    fn removing(&self) {
+        let pm = manager();
+        if let Some(away) = pm.outside.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.generation) {
+            away.removing = true;
+        }
+        pm.publish_removals();
     }
 }
 
-impl Drop for Asking<'_> {
+impl Drop for Outside {
     fn drop(&mut self) {
-        self.0.asking.fetch_sub(1, Ordering::SeqCst);
+        let pm = manager();
+        let away = pm.outside.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.generation);
+        if away.is_some_and(|a| a.removing) {
+            pm.publish_removals();
+        }
+    }
+}
+
+impl PtyManager {
+    /// Takes the session of `id` out of the map, counted as out of it
+    /// (`Outside`) under the same two locks, `outside`'s first, as
+    /// `pending` reads them: there is no moment it is in neither.
+    fn take_out(&self, id: &str) -> Option<(Session, Outside)> {
+        let name = crate::agents::chat_name(id);
+        let mut outside = self.outside.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(id)?;
+        let generation = s.generation;
+        outside.insert(generation, super::Away { id: id.to_string(), name, removing: false });
+        Some((s, Outside { generation }))
+    }
+
+    /// `take_out` for every live session `of` picks.
+    fn take_out_of(&self, of: &dyn Fn(&str) -> bool) -> Vec<(String, Session, Outside)> {
+        let ids: Vec<String> = {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.iter().filter(|(id, s)| of(id) && s.alive.load(Ordering::SeqCst)).map(|(id, _)| id.clone()).collect()
+        };
+        // Named before the locks: the agents' registry has its own.
+        let names: Vec<(String, Option<String>)> = ids
+            .into_iter()
+            .map(|id| {
+                let name = crate::agents::chat_name(&id);
+                (id, name)
+            })
+            .collect();
+        let mut outside = self.outside.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut taken = Vec::new();
+        for (id, name) in names {
+            // One that ended or was taken since the look stays as it is.
+            if !sessions.get(&id).is_some_and(|s| s.alive.load(Ordering::SeqCst)) {
+                continue;
+            }
+            let Some(s) = sessions.remove(&id) else { continue };
+            outside.insert(s.generation, super::Away { id: id.clone(), name, removing: false });
+            let counted = Outside { generation: s.generation };
+            taken.push((id, s, counted));
+        }
+        taken
     }
 }
 
@@ -620,8 +708,9 @@ impl PtyManager {
     /// the rest and `then` after it (`see_removal_out`), and this returns
     /// true at once.
     fn take_and_quit(&self, id: &str, quit: Quit, then: impl FnOnce() + Send + 'static) -> bool {
-        let session = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
-        let Some(s) = session else {
+        // Counted out of the map from the moment it leaves it, whatever ends
+        // it (`Outside`): a core leaving, or an update's stop, waits for it.
+        let Some((s, counted)) = self.take_out(id) else {
             then();
             return false;
         };
@@ -646,18 +735,14 @@ impl PtyManager {
                 then();
             }
         };
-        // A delete's CLI may begin removing its worktree as it is asked: a
-        // core leaving meanwhile waits for the asking to be through
-        // (`PtyManager::asking`), and then for the removal, which is listed
-        // before the asking is let go of.
-        let _asking = (quit == Quit::Exit).then(|| Asking::new(self));
         match shut_down(s, GRACE, quit) {
             Left::Gone => {
                 ended();
+                drop(counted);
                 false
             }
             Left::Removing(s) => {
-                see_removal_out(id, *s, Box::new(move |_| ended()));
+                see_removal_out(id, *s, counted, Box::new(move |_| ended()));
                 true
             }
         }
@@ -668,8 +753,8 @@ impl PtyManager {
 /// Claude Code by a signal, its worktree kept), before an update: the
 /// installer ends the process, and a CLI given its exit hooks leaves a whole
 /// transcript where one killed mid-write would not. Refused while Claude Code
-/// removes a chat's worktree (`removing_refusal`): the install would end it
-/// half done. A background helper's
+/// removes a chat's worktree, or a deleted chat's CLI is still asked to quit
+/// (`update_stop`): the install would end it half done. A background helper's
 /// turn is stopped too, and what helpers' turns left running is ended
 /// (`background::stop_for_update`): a turn would count as a session and keep
 /// the old core from being replaced, the parent chats having just been
@@ -690,12 +775,6 @@ impl PtyManager {
 /// it but run first refuses it.
 pub async fn stop_all_sessions(asker: Option<crate::agents::Window>, confirmed: Vec<String>, call_offs: u64) -> Result<usize, String> {
     crate::runtime::spawn_blocking(move || {
-        // Before anything is stopped or frozen: the person sees what the
-        // update waits for, and installs once it is done.
-        if let Some(why) = removing_refusal() {
-            crate::log::warn("update", &format!("the sessions' stop is refused: {why}"));
-            return Err(why);
-        }
         // What a chat was doing is written down before quitting changes it.
         crate::background::save();
         let look = || {
@@ -704,32 +783,71 @@ pub async fn stop_all_sessions(asker: Option<crate::agents::Window>, confirmed: 
             ids.extend(helpers.iter().map(|(id, _)| id.clone()));
             (ids, helpers)
         };
-        let stopped = stopped_for_update(asker, call_offs, LAUNCH_WAIT, &confirmed, look, |helpers| {
+        let pending = || manager().pending();
+        update_stop(asker, call_offs, LAUNCH_WAIT, &confirmed, &pending, look, |helpers| {
             manager().shut_down_all(GRACE) + crate::background::stop_for_update(&helpers)
-        })?;
-        // A removal the person began as the stop ran (their `/exit`), let
-        // finish by it: the update is called off rather than install over it.
-        if let Some(why) = removing_refusal() {
-            crate::log::warn("update", &format!("called off after the sessions' stop: {why}"));
-            update_called_off();
-            return Err(why);
-        }
-        Ok(stopped)
+        })
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// What an update's stop is refused with while Claude Code removes a chat's
-/// worktree (`PtyManager::removals_under_way`), naming the chats: the window
-/// shows it, beside the notice of the removal itself.
-fn removing_refusal() -> Option<String> {
-    let removals = manager().removals_under_way();
-    if removals.is_empty() {
+/// `stopped_for_update`, between two looks at what is out of the map
+/// (`pending`: `PtyManager::pending`; `pending_refusal`). Before it, while a chat's Claude Code removes its
+/// worktree, or a session taken out is still being asked to quit (a delete,
+/// whose Claude Code may yet begin a removal), the stop is refused before
+/// anything is stopped or frozen. After it, where one is (a removal the
+/// person began with `/exit` as the stop ran, let finish by it; a delete
+/// begun meanwhile), the update is called off rather than install over it.
+fn update_stop<S>(
+    asker: Option<crate::agents::Window>,
+    call_offs: u64,
+    launch_wait: std::time::Duration,
+    confirmed: &[String],
+    pending: &dyn Fn() -> Vec<super::Pending>,
+    look: impl FnOnce() -> (Vec<String>, S),
+    stop: impl FnOnce(S) -> usize,
+) -> Result<usize, String> {
+    if let Some(why) = pending_refusal(pending()) {
+        crate::log::warn("update", &format!("the sessions' stop is refused: {why}"));
+        return Err(why);
+    }
+    let stopped = stopped_for_update(asker, call_offs, launch_wait, confirmed, look, stop)?;
+    if let Some(why) = pending_refusal(pending()) {
+        crate::log::warn("update", &format!("called off after the sessions' stop: {why}"));
+        update_called_off();
+        return Err(why);
+    }
+    Ok(stopped)
+}
+
+/// What an update's stop is refused with while anything is out of the map
+/// and not through (`pending`, `PtyManager::pending`), naming the chats:
+/// Claude Code removing a worktree, or a session still being asked to quit.
+/// The window shows it, beside the notice of a removal.
+fn pending_refusal(pending: Vec<super::Pending>) -> Option<String> {
+    if pending.is_empty() {
         return None;
     }
-    let names: Vec<String> = removals.into_iter().map(|(id, name)| name.map_or_else(|| id.clone(), |n| format!("\"{n}\""))).collect();
-    Some(format!("the update waits for Claude Code to finish removing the worktree of {}: install it once that is done", names.join(", ")))
+    let names = |removing: bool| {
+        let mut out: Vec<String> = pending
+            .iter()
+            .filter(|p| p.removing == removing)
+            .map(|p| p.name.clone().or_else(|| crate::agents::chat_name(&p.id)).map_or_else(|| p.id.clone(), |n| format!("\"{n}\"")))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    };
+    let (removing, asked) = (names(true), names(false));
+    let mut why = Vec::new();
+    if !removing.is_empty() {
+        why.push(format!("Claude Code to finish removing the worktree of {}", removing.join(", ")));
+    }
+    if !asked.is_empty() {
+        why.push(format!("{} to finish quitting, which may remove a worktree", asked.join(", ")));
+    }
+    Some(format!("the update waits for {}: install it once that is done", why.join(", and for ")))
 }
 
 /// What an update's stop is refused with where it would stop a session the
@@ -872,8 +990,11 @@ pub struct Deleted {
 /// Tears a chat down in one shot: kill its session and remove its attachments.
 /// A worktree it ran in is its CLI's to keep or remove on its way out, as at
 /// the person's own exit (`Quit::Exit`): Luna removes none.
-// Async: the session quits in up to `GRACE`, and on the main thread every
-// keystroke in every other chat waits behind it.
+// Async: the session quits in up to `GRACE`, longer while a deleted Claude
+// Code still runs git past it (`ask_by_keys`, up to `REMOVAL_WAIT`), and on
+// the main thread every keystroke in every other chat would wait behind it.
+// A removal it begins does not hold the answer: that is let finish on a
+// thread of its own (`see_removal_out`), the answer saying so.
 pub async fn delete_session(id: String) -> Result<Deleted, String> {
     // A helper's id, still the core's to hand over or give back: deleting it as
     // a chat would forget its registry entry and token and leave the helper
@@ -881,7 +1002,7 @@ pub async fn delete_session(id: String) -> Result<Deleted, String> {
     // helpers came). The person deletes a helper as a helper.
     refuse_a_helper(&id)?;
     // On a thread for blocking work: the delete holds the chat's gate while
-    // the session quits, which takes up to `GRACE`.
+    // the session quits (`delete`).
     let removing = crate::runtime::spawn_blocking(move || manager().delete(&id)).await.map_err(|e| e.to_string())?;
     Ok(Deleted { removing })
 }
@@ -1175,8 +1296,9 @@ impl PtyManager {
         let Err(s) = launching.register(s, put) else { return Ok(()) };
         crate::log::warn("pty", &format!("{id} started after an update's stop had taken its snapshot; asking it to quit"));
         crate::cli::session_stopped(id);
+        let counted = Outside::of(id, s.generation);
         if let Left::Removing(s) = shut_down(s, GRACE, Quit::Stop) {
-            see_removal_out(id, *s, Box::new(|_| {}));
+            see_removal_out(id, *s, counted, Box::new(|_| {}));
         }
         Err(crate::starts::updating())
     }
@@ -1191,14 +1313,9 @@ impl PtyManager {
 
     /// `shut_down_all` for the sessions `of` picks.
     fn shut_down_of(&self, of: &dyn Fn(&str) -> bool, grace: std::time::Duration) -> usize {
-        let taken: Vec<(String, Session)> = {
-            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<String> =
-                sessions.iter().filter(|(id, s)| of(id) && s.alive.load(Ordering::SeqCst)).map(|(id, _)| id.clone()).collect();
-            ids.into_iter().filter_map(|id| sessions.remove(&id).map(|s| (id, s))).collect()
-        };
+        let taken = self.take_out_of(of);
         // Their exits are Luna's doing, not their CLI versions'.
-        for (id, _) in &taken {
+        for (id, _, _) in &taken {
             crate::cli::session_stopped(id);
         }
         let n = taken.len();
@@ -1207,10 +1324,10 @@ impl PtyManager {
         // (coreproc.rs `wind_down`, `stop_all_sessions`).
         let handles: Vec<_> = taken
             .into_iter()
-            .map(|(id, s)| {
+            .map(|(id, s, counted)| {
                 std::thread::spawn(move || {
                     if let Left::Removing(s) = shut_down(s, grace, Quit::Stop) {
-                        see_removal_out(&id, *s, Box::new(|_| {}));
+                        see_removal_out(&id, *s, counted, Box::new(|_| {}));
                     }
                 })
             })
@@ -2075,18 +2192,178 @@ pub(super) mod tests {
         let id = "q-rm-out";
         let (s, quit) = removing_session(id, Provider::Claude, Some(Duration::ZERO));
         let (tx, rx) = std::sync::mpsc::channel();
-        see_removal_out(id, s, Box::new(move |code| tx.send(code).unwrap()));
+        let counted = Outside::of(id, s.generation);
+        see_removal_out(id, s, counted, Box::new(move |code| tx.send(code).unwrap()));
         let listed = || manager().removals_under_way().iter().any(|(r, _)| r == id);
         assert!(listed());
         assert!(rx.recv_timeout(Duration::from_millis(400)).is_err(), "nothing follows while it removes");
         assert!(!quit.load(Ordering::SeqCst), "not killed");
-        assert!(manager().removals_pending() >= 1, "a core leaving waits for it");
+        assert!(counted_out(id), "a core leaving waits for it");
         quit.store(true, Ordering::SeqCst);
-        // What a core leaving waits on; another test's delete may be counted
-        // too, which ends within its grace.
+        // What a core leaving waits on; another test's session may be
+        // counted too, which ends within its grace.
         manager().wait_for_removals(Duration::from_secs(20));
         assert!(!listed(), "still listed after its CLI was gone");
         rx.recv_timeout(Duration::ZERO).expect("what follows ran before it was unlisted");
+    }
+
+    /// Whether `id` is among what a core leaving waits for, and an update's
+    /// stop refuses on (`PtyManager::pending`).
+    fn counted_out(id: &str) -> bool {
+        manager().pending().iter().any(|p| p.id == id)
+    }
+
+    fn in_the_map(id: &str) -> bool {
+        manager().sessions.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id)
+    }
+
+    /// Waits up to ten seconds for `id` to be counted no longer.
+    fn through(id: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while counted_out(id) {
+            assert!(std::time::Instant::now() < deadline, "{id} still counted");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A Claude Code chat's session whose reader says its exit as it quits:
+    /// one that says it removes its worktree 50 ms on (`removes`), and quits
+    /// only when its flag is set; or one that quits 300 ms after the first
+    /// thing it is sent, keys or Ctrl+Break alike, and at the kill.
+    fn session_taken_out(id: &str, removes: bool) -> (Session, Arc<AtomicBool>) {
+        let ending: Ending = Box::new(|id, generation, end| reader_exited(id, generation, Some(0), end));
+        let (mut s, quit) = fake_session_built(id, "/nowhere", true, None, ending);
+        s.provider = Provider::Claude;
+        if removes {
+            let removing = Arc::clone(&s.removing);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                removing.store(true, Ordering::SeqCst);
+            });
+        } else {
+            let (tx, rx, written) = InputTx::new(id);
+            s.input_tx = Arc::new(tx);
+            let quits = Arc::clone(&quit);
+            std::thread::spawn(move || {
+                let mut asked = false;
+                for input in rx {
+                    written.release(input.len());
+                    if !std::mem::replace(&mut asked, true) {
+                        let quits = Arc::clone(&quits);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(300));
+                            quits.store(true, Ordering::SeqCst);
+                        });
+                    }
+                }
+            });
+        }
+        (s, quit)
+    }
+
+    /// Review item: a core leaving counted no removal in two moments, the
+    /// session out of the map and not yet listed, and the list read before
+    /// the delete's count fell; and the orphan line's Kill was never counted.
+    /// Now a session is counted from before it leaves the map, under the
+    /// same locks, until it is through, whatever ends it: a delete whose
+    /// Claude Code is let finish removing its worktree, and a stop, as the
+    /// orphan line's Kill makes. Looked at all the while from another thread
+    /// as a core leaving looks (`PtyManager::pending`, under both locks): out
+    /// of the map, it is counted at every look until what follows its end has
+    /// run.
+    #[test]
+    fn a_session_taken_out_is_counted_at_every_moment_until_it_is_through() {
+        for (quit, id) in [(Quit::Exit, "q-count-delete"), (Quit::Stop, "q-count-kill")] {
+            let (s, gone) = session_taken_out(id, quit == Quit::Exit);
+            manager().sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), s);
+            let done = Arc::new(AtomicBool::new(false));
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let looks = scope.spawn(|| {
+                    let mut out = 0u64;
+                    while !stop.load(Ordering::SeqCst) {
+                        // In this order: out of the map it never comes back,
+                        // and its `then` runs before it is counted no longer.
+                        let in_map = in_the_map(id);
+                        let counted = counted_out(id);
+                        let through = done.load(Ordering::SeqCst);
+                        if !in_map {
+                            out += 1;
+                            assert!(counted || through, "{quit:?}: out of the map, not counted, not through");
+                        }
+                    }
+                    out
+                });
+                let then = Arc::clone(&done);
+                let handed_on = manager().take_and_quit(id, quit, move || then.store(true, Ordering::SeqCst));
+                if quit == Quit::Exit {
+                    assert!(handed_on, "its removal let finish");
+                    assert!(manager().removals_under_way().iter().any(|(r, _)| r == id), "listed as removing");
+                    std::thread::sleep(Duration::from_millis(200));
+                    assert!(counted_out(id), "counted while it removes");
+                    gone.store(true, Ordering::SeqCst);
+                } else {
+                    assert!(!handed_on, "a stop that quits is gone");
+                }
+                through(id);
+                stop.store(true, Ordering::SeqCst);
+                let out = looks.join().unwrap();
+                assert!(out > 0, "{quit:?}: looked at while out of the map");
+            });
+            assert!(done.load(Ordering::SeqCst), "{quit:?}: what follows its end ran");
+        }
+    }
+
+    /// Review item: a removal still running at `REMOVAL_WAIT` was left
+    /// running and unlisted, so a core leaving later closed its terminal
+    /// mid-removal. It is said in the log and stays listed: a later core
+    /// leaving waits for it again (`see_removals_out`), and so does the
+    /// notice and an update's stop. Never killed.
+    #[test]
+    fn a_removal_past_its_wait_stays_listed_until_its_cli_is_gone() {
+        let id = "q-rm-late";
+        let (s, quit) = removing_session(id, Provider::Claude, Some(Duration::ZERO));
+        let counted = Outside::of(id, s.generation);
+        let (tx, rx) = std::sync::mpsc::channel();
+        see_removal_out_within(id, s, counted, Box::new(move |code| tx.send(code).unwrap()), Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(manager().removals_under_way().iter().any(|(r, _)| r == id), "still listed past its wait");
+        assert!(counted_out(id), "a core leaving waits for it again");
+        assert!(!quit.load(Ordering::SeqCst), "not killed");
+        assert!(rx.try_recv().is_err(), "nothing follows while it runs");
+        quit.store(true, Ordering::SeqCst);
+        through(id);
+        rx.recv_timeout(Duration::ZERO).expect("what follows ran once it was gone");
+    }
+
+    /// Review item: past its grace, a deleted Claude Code was held off the
+    /// kill only while a git was seen at the Enters, 1.5 s apart: one run
+    /// between two of them was missed, and the hold let go with git still at
+    /// work. Git is looked for every `GIT_SAMPLE` while it holds. Here git
+    /// runs through the keys and the first look past the grace, then 300 ms
+    /// at 2.5 s and at 4.5 s, between the Enters: held throughout, and let
+    /// go `GIT_QUIET` after the last.
+    #[test]
+    fn past_its_grace_a_git_between_two_enters_still_holds_the_kill_off() {
+        let ending: Ending = Box::new(|_, _, _| {});
+        let (mut s, quit) = fake_session_built("q-git-pulses", "/nowhere", true, None, ending);
+        s.provider = Provider::Claude;
+        let began = std::time::Instant::now();
+        let deadline = began + Duration::from_millis(100);
+        let exited = || quit.load(Ordering::SeqCst);
+        let wait = |until: std::time::Instant| {
+            while !exited() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let git = || {
+            let at = began.elapsed().as_millis();
+            at < 1200 || (2500..2800).contains(&at) || (4500..4800).contains(&at)
+        };
+        ask_by_keys(&s, Quit::Exit, began, deadline, &exited, &wait, &git);
+        let held = began.elapsed();
+        assert!(held >= Duration::from_millis(4500), "let go at {held:?}, before git's last run");
+        assert!(held < Duration::from_millis(4800) + GIT_QUIET + Duration::from_secs(1), "held at {held:?}, long after the last git");
     }
 
     /// Past its grace a deleted chat's Claude Code is held off the kill only
@@ -2310,21 +2587,74 @@ pub(super) mod tests {
         assert!(!crate::agents::stopped_for_update());
     }
 
-    /// An update asked while Claude Code removes a worktree is refused,
-    /// naming the chat, before anything is stopped or frozen: the install
-    /// would end the removal half done.
+    /// What is pending of this test's own, out of every test's.
+    fn pending_of(prefix: &'static str) -> impl Fn() -> Vec<super::super::Pending> {
+        move || manager().pending().into_iter().filter(|p| p.id.starts_with(prefix)).collect()
+    }
+
+    /// An update's stop of nothing, asked now, refusing on what `pending`
+    /// gives.
+    fn update_stop_of_nothing(pending: &dyn Fn() -> Vec<super::super::Pending>) -> Result<usize, String> {
+        update_stop(None, crate::agents::update_call_offs(), Duration::ZERO, &[], pending, || (Vec::new(), ()), |()| 0)
+    }
+
+    /// Review item: both of an update's looks went by the removals under way
+    /// alone, so a delete whose Claude Code was still being asked to quit,
+    /// about to begin a removal, let the installer go ahead. An update asked
+    /// while one is is refused before anything is stopped or frozen, naming
+    /// it; so is one while Claude Code removes a worktree; and once neither
+    /// is, it goes ahead.
     #[test]
-    fn an_update_during_a_removal_is_refused_with_why_before_anything_is_stopped() {
+    fn an_update_is_refused_while_a_delete_is_asked_or_a_removal_runs() {
         let _alone = crate::agents::stops_for_test();
-        let id = "q-rm-update";
-        let pm = manager();
-        pm.removals.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(), Some("big tree".into()));
-        let refused = crate::runtime::block_on(stop_all_sessions(None, Vec::new(), 0));
-        pm.removals.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
-        let why = refused.expect_err("refused while Claude Code removes a worktree");
-        assert!(why.contains("removing the worktree of \"big tree\""), "{why}");
+        let pending = pending_of("q-up-asked");
+        let id = "q-up-asked";
+        let asked = Outside::of(id, manager().next_generation(id));
+        let why = update_stop_of_nothing(&pending).expect_err("refused while a delete is asked");
+        assert!(why.contains("q-up-asked to finish quitting"), "{why}");
         assert!(!crate::agents::chats_frozen(), "nothing frozen");
         assert!(!crate::agents::stopped_for_update(), "nothing stopped");
+        asked.removing();
+        let why = update_stop_of_nothing(&pending).expect_err("refused while it removes");
+        assert!(why.contains("Claude Code to finish removing the worktree of q-up-asked"), "{why}");
+        assert!(!crate::agents::chats_frozen() && !crate::agents::stopped_for_update());
+        drop(asked);
+        assert_eq!(update_stop_of_nothing(&pending), Ok(0), "nothing pending: the stop goes ahead");
+        update_called_off();
+    }
+
+    /// Review item: an update's second look, after the sessions' stop, had a
+    /// test only for a removal listed before it began. Here Claude Code says
+    /// it removes its worktree once the first look has passed (the person's
+    /// `/exit`, landing as the stop begins): the stop sends it nothing and
+    /// lets it finish, and the update is called off, naming it, the chats'
+    /// ties thawed and the start gate open again.
+    #[test]
+    fn a_removal_begun_as_the_update_stops_the_sessions_calls_the_update_off() {
+        let _alone = crate::agents::stops_for_test();
+        let id = "q-up-begun";
+        crate::starts::under_update_for_test(id);
+        let pending = pending_of(id);
+        let ending: Ending = Box::new(|id, generation, end| reader_exited(id, generation, Some(0), end));
+        let (mut s, gone) = fake_session_built(id, "/nowhere", true, None, ending);
+        s.provider = Provider::Claude;
+        let latch = Arc::clone(&s.removing);
+        manager().sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), s);
+        let look = || {
+            assert!(pending().is_empty(), "the first look found nothing");
+            latch.store(true, Ordering::SeqCst);
+            (vec![id.to_string()], ())
+        };
+        let stopped = update_stop(None, crate::agents::update_call_offs(), Duration::ZERO, &[id.to_string()], &pending, look, |()| {
+            manager().shut_down_of(&|i| i == id, Duration::from_millis(500))
+        });
+        let why = stopped.expect_err("called off");
+        assert!(why.contains("Claude Code to finish removing the worktree of q-up-begun"), "{why}");
+        assert!(!gone.load(Ordering::SeqCst), "its removal is not cut");
+        assert!(!crate::agents::chats_frozen(), "the update is called off");
+        assert!(crate::starts::open(id), "and the start gate open again");
+        gone.store(true, Ordering::SeqCst);
+        through(id);
     }
 
     /// The window's word that the update is off, said while the sessions

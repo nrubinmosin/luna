@@ -358,8 +358,11 @@ pub struct Workspace {
     /// dismissed.
     orphan_note: Option<String>,
     /// The chats whose worktrees Claude Code is removing, as the core up now
-    /// last said (`on_removing`): shown until none is.
+    /// last said (`on_removing`, `ask_removals`): shown until none is.
     removing: Vec<Removing>,
+    /// How many lists of removals the core has sent: an answer to
+    /// `ask_removals` asked before one of them came is older than it.
+    removing_heard: u64,
     /// The core was up when last looked at.
     core_was_up: bool,
     /// The core's epoch the names were last told to, and what was told
@@ -464,6 +467,7 @@ impl Workspace {
                 this.openings_due = true;
                 this.helpers_listed = false;
                 this.load_helpers(cx);
+                this.ask_removals(cx);
             }
         })
         .detach();
@@ -501,6 +505,7 @@ impl Workspace {
             gsync_later: false,
             orphan_note: None,
             removing: Vec::new(),
+            removing_heard: 0,
             helpers: Vec::new(),
             helpers_heard: 0,
             opening: HashSet::new(),
@@ -829,10 +834,36 @@ impl Workspace {
         if !self.of_this_core(core, cx) {
             return log::info!("a list of worktree removals from a core since replaced dropped");
         }
+        self.removing_heard += 1;
+        self.set_removing(rows, cx);
+    }
+
+    fn set_removing(&mut self, rows: Vec<Removing>, cx: &mut Context<Self>) {
         if rows != self.removing {
             self.removing = rows;
             cx.notify();
         }
+    }
+
+    /// Asks the core that came up which worktrees Claude Code is removing:
+    /// a window opened, or one that found its core again, while a removal
+    /// runs heard none of the events before it, and would show nothing until
+    /// the next. Its answer is dropped where a list came from the core since
+    /// it was asked (newer than it), or the core is no longer the one asked.
+    fn ask_removals(&mut self, cx: &mut Context<Self>) {
+        let (heard, asked_of) = (self.removing_heard, self.this_core(cx));
+        let answer = self.host.call(cmd::WORKTREE_REMOVALS, json!({}));
+        cx.spawn(async move |this, cx| {
+            let rows = answer.await.and_then(|v| serde_json::from_value::<Vec<Removing>>(v).map_err(|e| e.to_string()));
+            let _ = this.update(cx, |this, cx| match rows {
+                Ok(rows) if this.removing_heard == heard && this.of_this_core(asked_of, cx) => this.set_removing(rows, cx),
+                Ok(_) => {}
+                // An older core does not know the question: its removals
+                // show from its next event on.
+                Err(e) => log::info!("worktree_removals: {e}"),
+            });
+        })
+        .detach();
     }
 
     /// The core's list of background helpers (`event::HELPERS`), stamped

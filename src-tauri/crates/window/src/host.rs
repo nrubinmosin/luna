@@ -112,6 +112,10 @@ pub mod cmd {
     /// name }, groups: { id: board } }`, boards from 0, the whole list each
     /// time (the page's `chatNames`).
     pub const CHAT_NAMES: &str = "chat_names";
+    /// `{}`: the chats whose worktrees Claude Code is removing now, `[{ id,
+    /// name }]`, as `event::PTY_REMOVING` lists them: asked as a core comes
+    /// up, a window having heard none of the events before it.
+    pub const WORKTREE_REMOVALS: &str = "worktree_removals";
 
     /// Called, each one the host must answer (a test in luna_lib holds its
     /// dispatch to this list).
@@ -128,6 +132,7 @@ pub mod cmd {
         LIST_ACCOUNTS,
         SESSIONS_META,
         SAVED_TITLE,
+        WORKTREE_REMOVALS,
     ];
     /// Sent, each one the host must take (held so by the same test).
     pub const SENT: &[&str] = &[SET_WINDOW_THEME, WRITE_SESSION, RESIZE_SESSION, SAVE_WINDOW_STATE];

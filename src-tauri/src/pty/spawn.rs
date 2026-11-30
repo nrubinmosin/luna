@@ -408,7 +408,7 @@ pub(super) async fn spawn(
     let (exe, on_version) = crate::cli::launch(provider, Some(&id))?;
     // Claude Code at a version seen to say so is watched for its worktree's
     // removal on its way out (removal.rs).
-    let watch_exit = super::removal::watched(provider, crate::cli::session_version(&id).as_deref());
+    let watch_removal = super::removal::watched(provider, crate::cli::session_version(&id).as_deref());
     let mut cmd = CommandBuilder::new(exe);
     cmd.args(&args);
     // A throwaway account of the test build's may ask for a stand-in instead
@@ -612,7 +612,7 @@ pub(super) async fn spawn(
             let mut carry: Vec<u8> = Vec::new();
             // The emitter has fallen behind once: said once a session.
             let mut behind = false;
-            let mut exit_line = watch_exit.then(super::removal::ExitLine::default);
+            let mut exit_line = watch_removal.then(super::removal::ExitLine::default);
             'read: loop {
                 match reader.read(&mut chunk) {
                     Ok(0) | Err(_) => break,

@@ -18,8 +18,8 @@
   that git does not ignore (`keep-me.txt`), a changed file or a commit.
   Claude Code then asks, and the old Luna's answer keeps the worktree with
   everything in it. While Claude Code is removing a deleted chat's worktree,
-  an update is refused before it stops anything, naming the chat: install it
-  once the notice is gone. Background helpers' turns are
+  or a chat just deleted is still quitting, an update is refused before it
+  stops anything, naming the chat: install it once the notice is gone. Background helpers' turns are
   stopped too, and on Windows what their turns left running (a shell, a
   watcher, a build) is ended, so the updated Luna replaces the old core at
   once; on Linux and macOS Luna ends what it finds of them through its keeper,

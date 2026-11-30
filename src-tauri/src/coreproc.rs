@@ -321,9 +321,11 @@ fn leave_telling(reason: &str, tell: &dyn Fn(usize)) -> ! {
 }
 
 /// Waits, up to `pty::REMOVAL_WAIT`, for every worktree Claude Code is
-/// removing, and for every delete still asking its CLI to go, which may begin
-/// one (`PtyManager::removals_pending`): a chat deleted just before, a
-/// person's `/exit`. The core holds each session's terminal, and its end
+/// removing, and for every session taken out of the map and still being
+/// asked to quit, a delete's CLI among them, which may begin one
+/// (`PtyManager::removals_pending`): a chat deleted just before, a person's
+/// `/exit`. A removal past its own `REMOVAL_WAIT` is still among them, and
+/// waited for again here, as long. The core holds each session's terminal, and its end
 /// would close them mid-removal (Claude Code takes that as SIGHUP and stops
 /// waiting for it), leaving the tree half deleted. A chat's job is not tied
 /// to the core (procs/), so untying it would save nothing. `tell` hears how
