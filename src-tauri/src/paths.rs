@@ -120,6 +120,7 @@ const OWN_NAMES: &[&str] = &[
     "luna.log",
     "luna.log.1",
     "luna.log.lock",
+    "luna.log.old",
     "luna.run",
     "luna.window.lock",
     "luna.window.sock",
@@ -255,7 +256,14 @@ pub fn protect_data_dir() -> Result<(), String> {
                     crate::log::warn("app", &format!("data folder: {what}"));
                 }
             }
-            Err(e) => crate::log::warn("app", e),
+            Err(e) => crate::log::warn(
+                "app",
+                &format!(
+                    "{e}. For the one-time Windows permission repair for {}, see {}/blob/master/docs/user-guide/settings.md#repairing-windows-data-folder-permissions",
+                    dir.display(),
+                    env!("CARGO_PKG_REPOSITORY")
+                ),
+            ),
         }
         let result = done.as_ref().map(|_| ()).map_err(String::clone);
         let kept = done.map(|pass| match pass {
@@ -546,7 +554,16 @@ mod tests {
 
     #[test]
     fn only_lunas_own_names_make_a_folder_lunas() {
-        for own in ["luna.exe", "Uninstall.exe", "webview", "agents.jsonl", "claude-cli", "settings.json.1a2b3c4d.tmp", "luna.log.1"] {
+        for own in [
+            "luna.exe",
+            "Uninstall.exe",
+            "webview",
+            "agents.jsonl",
+            "claude-cli",
+            "settings.json.1a2b3c4d.tmp",
+            "luna.log.1",
+            "luna.log.old",
+        ] {
             assert!(lunas_own(own, "luna.exe"), "{own}");
         }
         for other in ["notes.txt", "other.exe", "webview2", "settings.json.bak", "agents.jsonl.old", "rm-luna-test.exe"] {

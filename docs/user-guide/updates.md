@@ -16,18 +16,18 @@
   and one it cannot be sure it ended stays unknown. From the moment the stop begins until the updated Luna takes over,
   nothing new starts: a chat opened then says "Luna is updating", text sent
   to a helper waits (the updated Luna tells its sender it was not
-  delivered), and Luna types no notice or message into a chat (they wait
-  too); what you type yourself still goes in. However long the installer
-  waits on Windows' administrator prompt, that holds. If the install fails,
-  everything can start again at once; if it never happens (the prompt
-  declined, the PC restarted first), it can once you open the same Luna
-  again. Releases carry a Windows setup alone, so Linux and macOS builds are
+  delivered), and Luna keeps its notices and messages waiting too. You can
+  still type in a chat. If the install fails, everything can start again
+  at once. If the PC restarts first, open the same Luna again. Releases
+  carry a Windows setup alone, so Linux and macOS builds are
   offered no update; one given a package of its own would be told to install
   it by hand. Only
   a session that would not stop in time has the updated Luna ask before it
   restarts the core. Updating from 0.19, the old
   version does the stopping, and it may ask once when a helper left something
   running.
+- On Windows, run Setup from your ordinary account. Setup refuses an
+  elevated launch before it writes install files.
 - The updater installs into the folder Luna was installed in, where it keeps its
   data. From 0.20 its installer never puts an older Luna over a newer one
   there: a copy of Luna run from another folder may be offered a release older

@@ -527,6 +527,12 @@ on `refactor/phase-1`; "residual" names what is left and why.
 
 ### 7.1 Installer (`src-tauri/windows/hooks.nsh`)
 
+Setup checks its own token in `.onInit` and refuses an elevated token or a
+failed token read before it creates the install folder or writes files.
+A user-level manifest alone would still let a manually elevated setup write
+files with Administrators as their default owner. The finish page and
+updater still start Luna through the existing unelevated launch check (B6).
+
 Before any page, in `.onInit`, the setup refuses (a message, exit code 2,
 nothing written) while 0.20's uninstall record
 (`HKCU\…\Uninstall\Luna`, read only) names an exe its `InstallLocation`
@@ -552,6 +558,14 @@ reads the user's SID (`whoami /user`), deletes any `core/private-verified`
 marker, and with icacls by SID gives the folder a protected DACL (user,
 `S-1-5-18`, `S-1-5-32-544`), makes the user owner, and resets everything in it
 to inherit. Any icacls failure stops the installation.
+
+The runtime protection pass (F4) logs the object it could not protect and
+links to the [Windows data folder repair](../user-guide/settings.md#repairing-windows-data-folder-permissions)
+once per core start. The repair uses administrator rights only in the
+operator's separate shell. The application keeps its ownership and DACL
+checks. The shared managed CLI sweep (B7) skips quarantined lock names, and
+`secret::set_aside` refuses to rename any name already carrying the
+quarantine marker. Normal lock names still undergo the original checks.
 
 Residuals:
 

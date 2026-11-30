@@ -154,6 +154,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn setup_refuses_elevation_before_installing() {
+        let init = block(include_str!("../../windows/installer.nsi"), "Function .onInit");
+        let at = init.iter().position(|line| line.trim() == "Call LunaElevation").expect("setup checks its own token");
+        assert_eq!(init[at - 1].trim(), r#"Push """#);
+        assert_eq!(init[at + 1].trim(), "Pop $0");
+        assert_eq!(init[at + 2].trim(), r#"${If} $0 != "0""#);
+        assert_eq!(init[at + 4].trim(), "!insertmacro LunaRefuse");
+    }
+
     /// A partial install never starts Luna again: NSIS only raises its error
     /// flag for a file it could not write or a registry value it could not
     /// set, so the install section clears the flag before Luna's files and
