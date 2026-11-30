@@ -118,8 +118,12 @@ owed by the person's chats, outlive a core restart.
   The main thread's tool calls under way (`Run::open_tools`: a `tool_use` of
   its own `assistant` message until its own `user` message carries the
   `tool_result`; a subagent's calls are inside the parent's) give the send's
-  result its `behindTool`: the one running longest, for how long, and that
-  `interrupt` delivers the text now (`events.rs` `tool_running`). Not for a
+  result its `behindTool`: the one running longest, since when (its
+  permission's answer echoed, or a Bash call's `task_started`, where the
+  stream has one; else its `tool_use`), and that `interrupt` asks to stop the
+  turn. Read under the helpers' lock with the send's own text, and only while
+  that text is on stdin untaken and the run has neither exited nor is being
+  stopped (`events.rs` `waits_behind_tool`). Not for a
   Codex helper: its tool calls yield (code mode's `exec` cells,
   `exec_command`) and `wait_agent` ends on a steer, so a steer does not wait
   out a long command or subagent (docs/cli-compatibility.md, 0.172.0).

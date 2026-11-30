@@ -1,8 +1,8 @@
 ### Added
 
 - A send to a Claude Code helper that is inside a tool call (a long command,
-  a subagent) says so in its result, `behindTool`: which tool, how long it has
-  run, and that `interrupt: true` delivers the text now.
+  a subagent) says so in its result, `behindTool`: which tool, since when it
+  has run, and that a send with `interrupt: true` asks to stop the turn instead.
 - The user guide says how to go on with a chat on another account by hand, and
   what stays behind: its helpers on the old account, its scratchpad where it was.
 

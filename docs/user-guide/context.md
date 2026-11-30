@@ -183,6 +183,6 @@ included. Checked by `context_page.rs`.
 | `guide-accounts` | 1,392 | 348 |
 | `guide-spawning` | 1,678 | 420 |
 | `guide-getting` | 1,649 | 412 |
-| `guide-answering` | 2,665 | 666 |
+| `guide-answering` | 2,686 | 672 |
 | `guide-restart` | 1,013 | 253 |
 | `guide-working` | 2,215 | 554 |

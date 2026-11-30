@@ -285,8 +285,8 @@ can type into it and answer its model's questions with `scope: "all"`
   how many wait.
 - `luna_session_send` to a background Claude Code helper mid-turn joins that turn at its
   next tool boundary (a long tool or subagent delays it: the result's
-  `behindTool` names the tool the turn is in, how long it has run, and that
-  `interrupt: true` delivers the text now), as does one to a lead
+  `behindTool` names the tool the turn is in, since when it has run, and that
+  a send with `interrupt: true` asks to stop the turn instead), as does one to a lead
   whose CLI has answered and stays up for its own background subagents (see
   Notices); if the CLI finishes first, the text starts the next turn; if that
   fails, it returns to the sender.
@@ -294,8 +294,10 @@ can type into it and answer its model's questions with `scope: "all"`
   Text to a Codex helper mid-turn steers that turn: it reads it at its next
   step and answers within the same turn. Sent just as the turn ends, it starts
   the next one instead.
-- `luna_session_send` with `interrupt: true` stops the helper's turn and the text
-  becomes the next turn: in the agent's own helpers only. Its CLI is asked to
+- `luna_session_send` with `interrupt: true` asks the helper's turn to stop, and
+  the text starts the next turn, behind any text queued for it before: in the
+  agent's own helpers only. If the turn does not stop (it ended first, or never
+  got a process), the result says `queued`. Its CLI is asked to
   stop the turn itself first (a Claude Code helper's as Esc stops it, a Codex
   helper's by its server's interrupt), and is killed only if it does not
   within a few seconds. `luna_session_stop` stops a turn the same way.

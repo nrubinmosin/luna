@@ -1149,6 +1149,105 @@ mod tests {
         lock().entries.remove(id);
     }
 
+    /// What text joined a Claude Code turn waits behind (events.rs
+    /// `waits_behind_tool`), from 2.1.325's captured streams as its reader
+    /// takes them (`read_turn_events`, `take_frame`), a line at a time: a call
+    /// is under way from its `tool_use` to its `tool_result`; one its CLI asks
+    /// permission for runs from the answer's echo, a Bash call from its task's
+    /// start. Nothing is named once the turn is being stopped, after a
+    /// `result` (one that failed too), once its process has exited without
+    /// one, nor after a restart.
+    #[test]
+    fn what_a_send_waits_behind_comes_and_goes_with_the_stream() {
+        const PERMISSIONS: &str = include_str!("testdata/permissions-2.1.325.jsonl");
+        const INTERRUPTED_STREAM: &str = include_str!("testdata/interrupt-2.1.325.jsonl");
+        let id = "ot-reader";
+        let lines = |stream: &'static str| stream.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>();
+        let take = |line: &str| {
+            let reader = OutReader::default();
+            let bytes = format!("{line}\n").into_bytes();
+            reader.read_turn_events(bytes.as_slice(), Provider::Claude, |frame, at| take_frame(id, Provider::Claude, &reader, frame, at));
+        };
+        // A turn with text of its sender's on its stdin, not yet taken in.
+        let joined = || {
+            let mut e = entry(Provider::Claude);
+            let feed = feeding(&mut e);
+            lock().entries.insert(id.into(), e);
+            let (placed, qid) = send_tracked(id, Queued::new(Some("ot-parent".into()), "and the docs".into())).unwrap();
+            assert_eq!(placed, Placed::Joined);
+            (feed, qid)
+        };
+        let waits = |qid: &str| waits_behind_tool(id, qid).map(|(tool, ms)| (tool, ms < 5_000));
+        let older = |ms: u64| {
+            for t in lock().entries.get_mut(id).unwrap().run.as_mut().unwrap().open_tools.iter_mut() {
+                t.since_ms -= ms;
+            }
+        };
+        let open = || lock().entries[id].run.as_ref().map_or(0, |run| run.open_tools.len());
+        let fresh = Some(("Bash".to_string(), true));
+
+        // Two Bash calls, each asked for and allowed, then the answer.
+        let (_feed, qid) = joined();
+        let stream = lines(PERMISSIONS);
+        take(stream[0]);
+        assert_eq!(waits(&qid), None, "no call yet");
+        take(stream[1]);
+        assert_eq!(waits(&qid), fresh, "its tool_use");
+        take(stream[2]);
+        assert_eq!(waits(&qid), None, "it waits on its permission, not on a tool");
+        lock().entries.get_mut(id).unwrap().held.clear();
+        older(60_000);
+        take(stream[3]);
+        assert_eq!(waits(&qid), fresh, "it runs from the answer's echo, not from the call");
+        take(stream[4]);
+        assert_eq!(waits(&qid), None, "its tool_result");
+        for line in &stream[5..] {
+            take(line);
+            lock().entries.get_mut(id).unwrap().held.clear();
+        }
+        assert_eq!(open(), 0, "the turn's result");
+
+        // A Bash call Luna stops: its tool_use (the capture has none; this one
+        // is shaped as the calls above), its ask, its task, the interrupt.
+        let (_feed, qid) = joined();
+        let call = r#"{"type":"assistant","message":{"model":"claude-haiku-5-5","role":"assistant","content":[{"type":"tool_use","id":"toolu_01DDTpe9R4AjpWjXXB1KCdht","name":"Bash","input":{"command":"ping -n 40 127.0.0.1"}}]},"parent_tool_use_id":null}"#;
+        let stream = lines(INTERRUPTED_STREAM);
+        take(stream[0]);
+        take(stream[1]);
+        take(call);
+        take(stream[2]);
+        lock().entries.get_mut(id).unwrap().held.clear();
+        take(stream[3]);
+        assert_eq!(waits(&qid), fresh);
+        older(60_000);
+        take(stream[4]);
+        assert_eq!(waits(&qid), fresh, "a Bash call runs from its task's start");
+        lock().entries.get_mut(id).unwrap().run.as_mut().unwrap().interrupt = Some("luna-int-1".into());
+        assert_eq!(waits(&qid), None, "being stopped, it waits on no tool");
+        for line in &stream[5..] {
+            take(line);
+        }
+        assert_eq!(lock().entries[id].error.as_deref(), Some(INTERRUPTED));
+        assert_eq!(open(), 0, "a result that failed ends them too");
+
+        // A process gone with a call open and no result.
+        let (_feed, qid) = joined();
+        take(call);
+        assert_eq!(waits(&qid), fresh);
+        lock().entries.get_mut(id).unwrap().run.as_mut().unwrap().exited = true;
+        assert_eq!(waits(&qid), None, "its pipes still drain, but it runs nothing");
+        turn_over_with(id, Some(1), |_, _| Ok(()));
+        assert_eq!(open(), 0);
+
+        // A core restart: the next core knows of no call under way.
+        let (_feed, _) = joined();
+        take(call);
+        assert_eq!(open(), 1);
+        restart_for_test(id);
+        assert_eq!(open(), 0);
+        lock().entries.remove(id);
+    }
+
     #[test]
     fn an_event_of_a_turn_over_lands_in_nothing() {
         let id = "ev-after";

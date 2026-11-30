@@ -274,8 +274,8 @@ pub struct Sent {
     /// end is the answer (background/places.rs).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub waits_for_place: bool,
-    /// Of `queued`, a Claude Code helper's: the tool call its turn is in,
-    /// which the text waits behind (background `tool_running`).
+    /// Of `joined`, a Claude Code helper's: the tool call its turn is in,
+    /// which the text waits behind (background `waits_behind_tool`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub behind_tool: Option<BehindTool>,
     /// A turn began on the text within SEND_TIMEOUT. False on a session that
@@ -297,20 +297,23 @@ pub struct Sent {
 #[serde(rename_all = "camelCase")]
 pub struct BehindTool {
     pub tool: String,
-    pub running_sec: u64,
+    /// Since the call started: its permission's answer or its task's start
+    /// where the CLI's stream says, else the call itself.
+    pub since_sec: u64,
     pub hint: &'static str,
 }
 
-/// `BehindTool::hint`. A send with `interrupt` stops the turn, and the
-/// next starts on what joined it first (background `sort_out_untaken`).
+/// `BehindTool::hint`. An interrupt only asks: the CLI may not stop (the
+/// send is then `queued`), and the next turn starts on what was queued
+/// before it (control.rs `interrupt`, events.rs `sort_out_untaken`).
 const BEHIND_TOOL_HINT: &str =
-    "taken in once that tool ends; to deliver it now, send interrupt: true (stops the turn; this text goes first)";
+    "taken in once that tool ends; interrupt: true asks to stop the turn instead, and the next starts on what is queued";
 
-/// What text queued for helper `id` waits behind, if it is a Claude Code
-/// helper in a tool call.
-fn behind_tool(id: &str) -> Option<BehindTool> {
-    let (tool, ms) = crate::background::tool_running(id)?;
-    Some(BehindTool { tool, running_sec: ms / 1000, hint: BEHIND_TOOL_HINT })
+/// What text `qid` sent to helper `id` waits behind, if it is a Claude Code
+/// helper in a tool call and the text is still to be taken in.
+fn behind_tool(id: &str, qid: &str) -> Option<BehindTool> {
+    let (tool, ms) = crate::background::waits_behind_tool(id, qid)?;
+    Some(BehindTool { tool, since_sec: ms / 1000, hint: BEHIND_TOOL_HINT })
 }
 
 /// Types text into a session and presses Enter after it; returns whether a
@@ -480,13 +483,14 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
         // since, ahead of the debt (background/events.rs `feed_queued`), and
         // that process be over already: the debt ends with that process then.
         if placed == Placed::Queued {
-            if let Some(n) = crate::agents::moved_onto_stdin(id, &[qid]) {
+            if let Some(n) = crate::agents::moved_onto_stdin(id, std::slice::from_ref(&qid)) {
                 baseline = baseline.min(n);
             }
         }
         seen(caller, id, baseline);
-        // What it waits behind, unless the caller has already asked to cut that short.
-        let behind_tool = if !interrupt && matches!(placed, Placed::Joined | Placed::Queued) { behind_tool(id) } else { None };
+        // What it waits behind, unless the caller has already asked to cut
+        // that short. Text queued, not joined, waits for the turn's end.
+        let behind_tool = if !interrupt && placed == Placed::Joined { behind_tool(id, &qid) } else { None };
         return Ok(Sent {
             ok: true,
             state_before,
@@ -906,11 +910,14 @@ mod tests {
     }
 
     /// Text for a Claude Code helper in a tool call waits for that call to
-    /// end: the result names the tool, how long it has run, and the way to
-    /// deliver it now. Not for a call of a subagent's, which is inside its
-    /// parent's, nor once the call is answered.
+    /// end: the result names the tool, since when it has run, and that an
+    /// interrupt asks to stop the turn instead. Not for a call of a
+    /// subagent's, nor once the call is answered, nor once the CLI has taken
+    /// the text in (here between its placing and the result), nor while the
+    /// turn's process is gone or being stopped.
     #[test]
-    fn a_send_behind_a_running_tool_says_which_and_for_how_long() {
+    fn a_send_behind_a_running_tool_says_which_and_since_when() {
+        use crate::agents::test_support::stop_at;
         use crate::background::claude_event_for_test as event;
         use serde_json::json;
         let (account, none) = ("C:\\acc\\anthropic\\one", json!({}));
@@ -918,7 +925,7 @@ mod tests {
         register(me, Provider::Claude, "C:\\p", account, None, true, none);
         register(id, Provider::Claude, "C:\\p", account, Some(me), false, json!({ "background": true }));
         crate::background::test_helper(id, account, Some("sid"), true);
-        let _lines = crate::background::feeding_for_test(id);
+        let lines = crate::background::feeding_for_test(id);
         let sent = |text: &str| send(me, id, text, false, None, true).unwrap();
         let calls = |parent: serde_json::Value, ids: &[(&str, &str)]| {
             let content: Vec<_> = ids.iter().map(|(call, name)| json!({ "type": "tool_use", "id": call, "name": name })).collect();
@@ -940,10 +947,11 @@ mod tests {
         event(id, &calls(json!(null), &[("toolu_agent", "Agent")]));
         event(id, &calls(json!("toolu_agent"), &[("toolu_inner", "Read")]));
         let behind = sent("second").behind_tool.expect("it waits behind the Bash call");
-        assert_eq!((behind.tool.as_str(), behind.running_sec), ("Bash", 340));
+        assert_eq!((behind.tool.as_str(), behind.since_sec), ("Bash", 340));
         let shown = serde_json::to_value(sent("third")).unwrap();
-        assert_eq!(shown["behindTool"]["tool"], "Bash");
-        assert!(shown["behindTool"]["hint"].as_str().unwrap().contains("interrupt: true"), "{shown}");
+        assert_eq!((shown["behindTool"]["tool"].as_str(), shown["behindTool"]["sinceSec"].as_u64()), (Some("Bash"), Some(340)));
+        let hint = shown["behindTool"]["hint"].as_str().unwrap();
+        assert!(hint.contains("interrupt: true asks to stop") && !hint.contains("now"), "{hint}");
 
         // Bash answered: the subagent is what it waits for now.
         event(id, &results(&["toolu_bash"]));
@@ -955,11 +963,36 @@ mod tests {
         event(id, &results(&["toolu_agent"]));
         assert!(sent("sixth").behind_tool.is_none(), "between tool calls it takes text at once");
 
+        // Placed behind Bash; before the result is made, Bash ends, the CLI
+        // takes the text in and starts a Read: the Read is not its blocker.
+        event(id, &calls(json!(null), &[("toolu_bash2", "Bash")]));
+        let stop = stop_at("send placed", me);
+        let sending = std::thread::spawn(move || send(me, id, "seventh", false, None, true));
+        stop.wait();
+        let line: serde_json::Value = serde_json::from_str(&lines.try_iter().last().expect("its line, on stdin")).unwrap();
+        event(id, &results(&["toolu_bash2"]));
+        event(id, &json!({ "type": "user", "isReplay": true, "uuid": line["uuid"] }));
+        event(id, &calls(json!(null), &[("toolu_read", "Read")]));
+        stop.go();
+        let seventh = sending.join().unwrap().unwrap();
+        assert!(seventh.joined && seventh.behind_tool.is_none(), "taken in already");
+        assert_eq!(sent("eighth").behind_tool.map(|b| b.tool).as_deref(), Some("Read"), "text that came after it waits on it");
+
+        // Its process gone with the call open, its pipes still draining; then
+        // a turn Luna is stopping.
+        crate::background::run_exited_for_test(id);
+        assert!(sent("ninth").behind_tool.is_none(), "it runs nothing any more");
+        let _restarted = crate::background::feeding_for_test(id);
+        event(id, &calls(json!(null), &[("toolu_bash3", "Bash")]));
+        assert!(sent("tenth").behind_tool.is_some());
+        crate::background::luna_stopped_for_test(id);
+        assert!(sent("eleventh").behind_tool.is_none(), "it is being stopped");
+
         // A turn's result leaves no call under way.
+        let _last = crate::background::feeding_for_test(id);
         event(id, &calls(json!(null), &[("toolu_late", "Bash")]));
         event(id, &json!({ "type": "result", "subtype": "success", "duration_ms": 10 }));
-        assert_eq!(crate::background::tool_running(id), None);
-
+        assert!(sent("twelfth").behind_tool.is_none());
         crate::background::remove(id);
         for id in [id, me] {
             forget(id);
