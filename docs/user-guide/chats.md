@@ -200,6 +200,30 @@ Titles are the CLI's own. Claude Code names a session from its opening exchange
 with **Rename** on the selected sidebar row or in the pane's **…** menu.
 Luna keeps the name you set.
 
+## Going on with a chat on another account
+
+Luna moves no chat between accounts (that went in 0.20). To carry on with one
+on another account, say when its account nears a limit, do it by hand:
+
+1. Have the old chat write down where the work stands, in a file in the
+   project, with the paths of what the new chat will need, its own
+   scratchpad included (Claude Code keeps one per session, under the system's
+   temp folder).
+2. Start a new chat on the other account in the same folder, and point it at
+   that file.
+3. Let the old chat's helpers finish, or stop them, then delete the old chat
+   with them: in its Delete dialog, tick **Also delete the N helpers its
+   agent runs**.
+
+What does not come along:
+
+- **Helpers.** They stay on the old account and answer only the old chat: the
+  new one cannot send to them, wait on them or read them as its own. Their
+  transcripts stay in the old account's folder.
+- **The scratchpad.** It stays where it was, under the old session's id, and
+  nothing deletes it with the chat; the new chat has a scratchpad of its own
+  and finds the old one only at the path it is given.
+
 ## Terminal input and clipboard
 
 [The terminal](window.md#the-terminal) covers selection, copy, paste and

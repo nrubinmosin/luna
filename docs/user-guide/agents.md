@@ -183,7 +183,12 @@ can type into it and answer its model's questions with `scope: "all"`
   lead never waits on places its own helpers hold. A helper's helpers get no
   tools.
 - Every session gets its id as `LUNA_SESSION_ID`, a helper its parent's as
-  `LUNA_PARENT_ID`. A lead or helper is told of its role in its instructions
+  `LUNA_PARENT_ID`. `LUNA_SESSION_ID` is the one to use in a project's
+  scripts: set for every session under Luna, on both CLIs, and the same for
+  the session's whole life (a Codex `shell_environment_policy` that filters
+  the environment can keep it from Codex's tools). The CLIs' own variables
+  (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`) are theirs: Luna removes one a
+  session would inherit and promises neither. A lead or helper is told of its role in its instructions
   ([the library](library.md#what-a-session-is-told-of-its-role)), and a note
   after its task says the task comes from another agent, not a person: after
   the first task on Claude Code, after each on Codex. A prompt opening with a
@@ -239,6 +244,11 @@ can type into it and answer its model's questions with `scope: "all"`
   the helper with `luna_session_get` and `include: ["settings"]`.
   They are instructions, not permissions: what a helper may do is still its
   mode's. A helper you open as your own chat leaves them behind.
+  They bind for good: no later send, brief or resume lifts one, for the
+  helper or anything it starts. So only invariants go there (a folder never
+  to touch, the account to stay on); a ban for one task ("push nothing")
+  goes in the prompt, or the helper refuses that step when a later brief
+  asks for it.
 - A helper started with Luna's tools is a **lead**, one without them a
   **helper**: each is told of its role as described in
   [the library](library.md#what-a-session-is-told-of-its-role), and the
@@ -274,7 +284,9 @@ can type into it and answer its model's questions with `scope: "all"`
   draft wears a **draft** tag with the count of messages held, and a balloon says
   how many wait.
 - `luna_session_send` to a background Claude Code helper mid-turn joins that turn at its
-  next tool boundary (a long tool or subagent delays it), as does one to a lead
+  next tool boundary (a long tool or subagent delays it: the result's
+  `behindTool` names the tool the turn is in, how long it has run, and that
+  `interrupt: true` delivers the text now), as does one to a lead
   whose CLI has answered and stays up for its own background subagents (see
   Notices); if the CLI finishes first, the text starts the next turn; if that
   fails, it returns to the sender.

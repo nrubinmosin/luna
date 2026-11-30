@@ -330,6 +330,11 @@ pub(super) struct Run {
     /// `TOOL_USES_KEPT`: an ask on its stdout is about one of them (ask.rs
     /// `take_ask`).
     pub(super) tool_uses: VecDeque<String>,
+    /// Claude Code: the tool calls of its main thread under way (a `tool_use`
+    /// its `user` `tool_result` has not answered yet), by id and name, with
+    /// when each was seen: what text that joined its turn waits behind
+    /// (events.rs `track_open_tools`).
+    pub(super) open_tools: Vec<(String, String, u64)>,
     /// The background subagents its CLI has said it started, and whether each
     /// is over (events.rs `track_subagent`): those not over when the process
     /// goes ended with it, their work undone.
@@ -401,6 +406,7 @@ impl Run {
             background_tasks: 0,
             asking_tasks: 0,
             tool_uses: VecDeque::new(),
+            open_tools: Vec::new(),
             subagents: Vec::new(),
             model_done: false,
             luna_stopped: false,

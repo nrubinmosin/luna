@@ -117,6 +117,44 @@ fn made_calls(e: &mut Entry, v: &Value) {
     }
 }
 
+/// The tool calls of a Claude Code turn's main thread under way
+/// (`Run::open_tools`): each `tool_use` of its own `assistant` message, until
+/// a `user` message of its own carries that call's `tool_result`. A
+/// subagent's calls (`parent_tool_use_id` set) are inside the one of its
+/// parent's that started it. None is under way once the turn's `result` is
+/// out.
+fn track_open_tools(run: &mut Run, v: &Value, now: u64) {
+    let own = v["parent_tool_use_id"].is_null();
+    let blocks = || v["message"]["content"].as_array().into_iter().flatten();
+    match v["type"].as_str() {
+        Some("assistant") if own => {
+            for b in blocks().filter(|b| b["type"] == "tool_use") {
+                if let Some(call) = b["id"].as_str().filter(|c| !run.open_tools.iter().any(|(id, ..)| id == c)) {
+                    run.open_tools.push((call.to_string(), b["name"].as_str().unwrap_or("?").to_string(), now));
+                }
+            }
+        }
+        Some("user") if own => {
+            let answered: Vec<&str> = blocks().filter(|b| b["type"] == "tool_result").filter_map(|b| b["tool_use_id"].as_str()).collect();
+            run.open_tools.retain(|(id, ..)| !answered.contains(&id.as_str()));
+        }
+        Some("result") => run.open_tools.clear(),
+        _ => {}
+    }
+}
+
+/// The tool call a Claude Code helper's turn has been in longest, of those
+/// under way (`track_open_tools`), with how long it has run in ms: text that
+/// joined that turn waits for it to end, as the CLI takes it in at its next
+/// tool boundary. A Codex helper's turn takes a steer between the yields of
+/// its tool calls, so None for one.
+pub fn tool_running(id: &str) -> Option<(String, u64)> {
+    let r = lock();
+    let e = r.entries.get(id).filter(|e| e.spec.provider == Provider::Claude)?;
+    let (_, name, since) = e.run.as_ref()?.open_tools.iter().min_by_key(|(.., since)| *since)?;
+    Some((name.clone(), crate::throttle::now_ms().saturating_sub(*since)))
+}
+
 /// How long a lead's stdin stays open past its turn's `result` at most
 /// (`keeps_listening`). The CLI's own wait for its background work
 /// (command.rs `BG_WAIT_CEILING_MS`) holds only once stdin is closed, and
@@ -335,6 +373,9 @@ pub(super) fn on_claude_event(e: &mut Entry, v: &Value) -> bool {
             e.observed.acted = true;
         }
         made_calls(e, v);
+    }
+    if let Some(run) = e.run.as_mut() {
+        track_open_tools(run, v, crate::throttle::now_ms());
     }
     match (v["type"].as_str(), v["subtype"].as_str()) {
         (Some("system"), Some("init")) => {

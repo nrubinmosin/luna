@@ -57,7 +57,10 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
   is never refused for want of a place: it is queued (`waitsForPlace`), and its turn starts
   when one frees, in order. Luna's notices to a lead start its turn regardless. A helper given
   `tools: true` gets these tools too; its own helpers get none.
-- `LUNA_SESSION_ID` holds a session's id, `LUNA_PARENT_ID` a helper's parent's. A helper is told its
+- `LUNA_SESSION_ID` holds a session's id, stable for its life, on both CLIs: what a project's scripts
+  use to tell sessions apart (a Codex `shell_environment_policy` can filter it out of tools). The
+  CLIs' own (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`) are theirs; Luna promises neither.
+  `LUNA_PARENT_ID` holds a helper's parent's. A helper is told its
   role in its instructions (Claude Code: memory; Codex: developer instructions), and a note after
   its task (Claude Code: the first; Codex: every one) says the task is from an agent, not a person.
 
@@ -95,7 +98,9 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
 - Codex loads project config and runs trusted hooks only. `connectors: true` retains account
   integrations. Otherwise unreadable Codex config or managed integrations block the spawn.
   Provider memories are off.
-- Constraints are instructions, not permissions; they append (4 KB/spawn, 16 KB total).
+- `constraints` bind the helper and every session under it for good: no send, resume or later
+  brief lifts them. Only invariants go there; a ban for one task ("push nothing") goes in the
+  prompt. They are instructions, not permissions, and append (4 KB/spawn, 16 KB total).
 - Identical `requestKey` and args replay spawn/send/delete success for an hour in this core
   (128 characters, 64 keys). Failures retry. Changed args are refused.
 - `budgetPct` and `budgetTokens` are ignored.
@@ -140,7 +145,8 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
 - Text you send a Codex helper mid-turn steers that turn; a Claude Code helper takes it at its
   next tool call.
 - `luna_session_send` to a working session is `queued`: a Claude Code helper takes it at its next
-  tool boundary (`joined`; a long tool or subagent delays it); a Codex helper the running turn
+  tool boundary (`joined`; a long tool or subagent delays it: `behindTool` names it and how long
+  it has run); a Codex helper the running turn
   (steered), or the next if that turn ends first; a user's chat the running turn or the next. Wait with the `turnsEnded` returned as `afterTurn`.
   `interrupt: true` (your own only) makes the text the next turn, behind any queued (`queued` if
   that turn would not stop). Where the user is typing, or left a draft Luna cannot put aside,
