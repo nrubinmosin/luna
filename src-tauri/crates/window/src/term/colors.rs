@@ -1,9 +1,11 @@
 //! A cell's colors: the pane's 16-color ramps and defaults, one per theme in
 //! the window's retro high-contrast look, the xterm 256-color cube and gray
-//! ramp, truecolor as given, and the terminal's OSC 4/10/11 overrides on top.
+//! ramp, truecolor with a foreground contrast floor, and OSC 4/10/11 overrides.
 
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
+use std::sync::LazyLock;
 
 /// 0xRRGGBB.
 pub type Rgb24 = u32;
@@ -127,6 +129,85 @@ pub fn dim(c: Rgb24, ground: Rgb24) -> Rgb24 {
     (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }
 
+/// WCAG's minimum for normal text. Black or white can meet it on any ground.
+const MIN_TRUECOLOR_CONTRAST: f32 = 4.5;
+
+static LINEAR_SRGB: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let v = i as f32 / 255.;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    })
+});
+
+fn luminance(c: Rgb24) -> f32 {
+    let table = &*LINEAR_SRGB;
+    let ch = |s: u32| table[((c >> s) & 0xff) as usize];
+    0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+}
+
+fn contrast(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn readable_foreground(fg: Rgb24, bg: Rgb24) -> Rgb24 {
+    let ground = luminance(bg);
+    if contrast(luminance(fg), ground) >= MIN_TRUECOLOR_CONTRAST {
+        return fg;
+    }
+
+    // Blend toward the pole with more room for contrast. Search the quantized
+    // blend for the first color that meets the floor, retaining the hue.
+    let pole = if contrast(0., ground) >= contrast(1., ground) { 0 } else { 255 };
+    let blend = |step: i32| {
+        let ch = |s: u32| {
+            let value = ((fg >> s) & 0xff) as i32;
+            (value + (pole - value) * step / 255) as u32
+        };
+        (ch(16) << 16) | (ch(8) << 8) | ch(0)
+    };
+    let (mut lo, mut hi) = (1, 255);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if contrast(luminance(blend(mid)), ground) >= MIN_TRUECOLOR_CONTRAST {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    blend(lo)
+}
+
+/// The last eligible pair in this snapshot, reused across runs of text.
+#[derive(Default)]
+pub(super) struct ForegroundContrast {
+    last: Option<((Rgb24, Rgb24), Rgb24)>,
+}
+
+impl ForegroundContrast {
+    /// `fg` and `bg` are the colors after dim and reverse video.
+    #[inline]
+    pub fn apply(&mut self, cell: &Cell, fg: Rgb24, bg: Rgb24) -> Rgb24 {
+        let uses_truecolor =
+            matches!(cell.fg, Color::Spec(_)) || (cell.flags.contains(Flags::INVERSE) && matches!(cell.bg, Color::Spec(_)));
+        if !uses_truecolor || cell.flags.contains(Flags::HIDDEN) {
+            return fg;
+        }
+        // Equal, explicitly supplied colors can be used to paint solid blocks.
+        if fg == bg && cell.fg != Color::Named(NamedColor::Foreground) && cell.bg != Color::Named(NamedColor::Background) {
+            return fg;
+        }
+        let key = (fg, bg);
+        if let Some((last, adjusted)) = self.last
+            && last == key
+        {
+            return adjusted;
+        }
+        let adjusted = readable_foreground(fg, bg);
+        self.last = Some((key, adjusted));
+        adjusted
+    }
+}
+
 pub fn hsla(c: Rgb24) -> gpui::Hsla {
     gpui::rgb(c).into()
 }
@@ -135,16 +216,52 @@ pub fn hsla(c: Rgb24) -> gpui::Hsla {
 mod tests {
     use super::*;
 
-    fn contrast(a: Rgb24, b: Rgb24) -> f32 {
-        let lum = |c: Rgb24| {
-            let ch = |s: u32| {
-                let v = ((c >> s) & 0xff) as f32 / 255.;
-                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
-        };
-        let (x, y) = (lum(a), lum(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    fn ratio(a: Rgb24, b: Rgb24) -> f32 {
+        contrast(luminance(a), luminance(b))
+    }
+
+    fn rgb(c: Rgb24) -> Color {
+        Color::Spec(Rgb { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8 })
+    }
+
+    #[test]
+    fn truecolor_on_both_theme_backgrounds() {
+        let mut contrast = ForegroundContrast::default();
+        for p in [&LIGHT, &DARK] {
+            let mut cell = Cell { fg: rgb(p.bg), ..Cell::default() };
+            let adjusted = contrast.apply(&cell, p.bg, p.bg);
+            assert!(ratio(adjusted, p.bg) >= MIN_TRUECOLOR_CONTRAST);
+            cell.fg = rgb(p.fg);
+            assert_eq!(contrast.apply(&cell, p.fg, p.bg), p.fg);
+        }
+    }
+
+    #[test]
+    fn truecolor_uses_the_painted_background() {
+        let mut contrast = ForegroundContrast::default();
+        let (fg, bg) = (0x767576, 0x777777);
+        let mut cell = Cell { fg: rgb(fg), bg: rgb(bg), ..Cell::default() };
+        assert_eq!(contrast.apply(&cell, fg, LIGHT.bg), fg);
+        assert!(ratio(contrast.apply(&cell, fg, bg), bg) >= MIN_TRUECOLOR_CONTRAST);
+        cell.flags.insert(Flags::INVERSE);
+        cell.fg = Color::Named(NamedColor::Foreground);
+        cell.bg = rgb(0x111111);
+        assert!(ratio(contrast.apply(&cell, 0x111111, LIGHT.fg), LIGHT.fg) >= MIN_TRUECOLOR_CONTRAST);
+        cell.bg = Color::Named(NamedColor::Background);
+        cell.fg = rgb(LIGHT.bg);
+        assert!(ratio(contrast.apply(&cell, LIGHT.bg, LIGHT.bg), LIGHT.bg) >= MIN_TRUECOLOR_CONTRAST);
+    }
+
+    #[test]
+    fn explicit_equal_pairs_and_conceal_bypass_the_floor() {
+        let mut contrast = ForegroundContrast::default();
+        let mut cell = Cell { fg: rgb(LIGHT.bg), ..Cell::default() };
+        assert_ne!(contrast.apply(&cell, LIGHT.bg, LIGHT.bg), LIGHT.bg);
+        cell.flags.insert(Flags::HIDDEN);
+        assert_eq!(contrast.apply(&cell, LIGHT.bg, LIGHT.bg), LIGHT.bg);
+        cell.flags.remove(Flags::HIDDEN);
+        cell.bg = rgb(LIGHT.bg);
+        assert_eq!(contrast.apply(&cell, LIGHT.bg, LIGHT.bg), LIGHT.bg);
     }
 
     #[test]
@@ -184,12 +301,12 @@ mod tests {
     #[test]
     fn colors_are_legible_on_their_ground() {
         for p in [&DARK, &LIGHT] {
-            assert!(contrast(p.fg, p.bg) >= 7.0, "{p:?}");
+            assert!(ratio(p.fg, p.bg) >= 7.0, "{p:?}");
             for i in (1..7).chain(9..15) {
-                assert!(contrast(p.ansi[i], p.bg) >= 5.0, "{i} in {p:?}");
+                assert!(ratio(p.ansi[i], p.bg) >= 5.0, "{i} in {p:?}");
             }
-            assert!(contrast(p.selection_fg, p.selection_bg) >= 7.0, "{p:?}");
-            assert!(contrast(p.cursor, p.bg) >= 7.0, "{p:?}");
+            assert!(ratio(p.selection_fg, p.selection_bg) >= 7.0, "{p:?}");
+            assert!(ratio(p.cursor, p.bg) >= 7.0, "{p:?}");
         }
     }
 }

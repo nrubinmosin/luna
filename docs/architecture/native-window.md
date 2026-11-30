@@ -1276,6 +1276,12 @@ cursor is steady: a block, beam or underline, hollow when the pane is not
 focused. Colors come from two palettes of the window's look (`colors.rs`),
 light and dark, every colored entry at 5:1 or better on its ground (a test
 holds it); the selection is the window's own (white on navy, black on white).
+The renderer checks a 24-bit foreground against the painted cell background
+after dim and reverse video. It blends toward black or white as needed to
+meet 4.5:1. A lookup table supplies sRGB luminance and a one-pair cache
+reuses the result across runs. The selection and block cursor use their own
+colors, concealed cells paint only their background, and equal explicitly
+set foreground and background colors stay equal for solid blocks.
 Links are plain text.
 
 **The test build**'s smoke runs drive the window through `LUNA_TEST_DRIVE`

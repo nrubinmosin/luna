@@ -9,7 +9,7 @@
 
 use super::TermPane;
 use super::boxdraw::{self, Prim};
-use super::colors::{self, Rgb24, TermPalette};
+use super::colors::{self, ForegroundContrast, Rgb24, TermPalette};
 use super::io::{Io, PtySize};
 use super::parser::Shared;
 use crate::font::FAMILY;
@@ -333,6 +333,7 @@ impl TermElement {
         let grid = term.grid();
         let mut cells = Vec::with_capacity(cols * rows);
         let mut zerowidth = Vec::new();
+        let mut contrast = ForegroundContrast::default();
         for r in 0..rows {
             let line = Line(r as i32 - offset as i32);
             let row = &grid[line];
@@ -348,18 +349,21 @@ impl TermElement {
                 if flags.contains(Flags::INVERSE) {
                     std::mem::swap(&mut fg, &mut bg);
                 }
-                if flags.contains(Flags::HIDDEN) {
-                    fg = bg;
-                }
-                if selection.as_ref().is_some_and(|s| s.contains(GridPoint::new(line, Column(c)))) {
+                let selected = selection.as_ref().is_some_and(|s| s.contains(GridPoint::new(line, Column(c))));
+                if selected {
                     (fg, bg) = (p.selection_fg, p.selection_bg);
                 }
+                let zw = cell.zerowidth();
                 if block_cursor && cursor.is_some_and(|(cc, cr, _)| cc == c && cr == r) {
                     fg = bg;
                     bg = cursor_color;
+                } else if !selected
+                    && ((cell.c != ' ' && cell.c != '\0') || zw.is_some() || flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT))
+                {
+                    fg = contrast.apply(cell, fg, bg);
                 }
                 let ul = cell.underline_color().map(|u| p.resolve(u, overrides)).unwrap_or(fg);
-                if let Some(zw) = cell.zerowidth() {
+                if let Some(zw) = zw {
                     zerowidth.push((cells.len(), zw.to_vec()));
                 }
                 cells.push(SCell { c: cell.c, fg, bg, ul, flags });
@@ -455,6 +459,9 @@ impl TermElement {
             for (col, cell) in row.iter().enumerate() {
                 let idx = r * s.cols + col;
                 let f = cell.flags;
+                if f.contains(Flags::HIDDEN) {
+                    continue;
+                }
                 // Underline and strikethrough, merged per run of equal kind and color.
                 let kind = if f.contains(Flags::UNDERCURL) {
                     3
@@ -486,7 +493,7 @@ impl TermElement {
                     zw_iter.next();
                 }
                 let zw = zw_iter.peek().filter(|(i, _)| *i == idx).map(|(_, z)| z.as_slice());
-                if (ch == ' ' || ch == '\0' || f.contains(Flags::HIDDEN)) && zw.is_none() {
+                if (ch == ' ' || ch == '\0') && zw.is_none() {
                     continue;
                 }
                 let span = if f.contains(Flags::WIDE_CHAR) { 2 } else { 1 };

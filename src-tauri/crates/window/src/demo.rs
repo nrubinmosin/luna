@@ -449,6 +449,8 @@ pub fn term_output(demo: TermDemo) -> String {
             s += "\x1b[4:3;58;2;255;64;64mcurly\x1b[0m \x1b[9mstrike\x1b[0m \x1b[7minverse\x1b[0m [\x1b[8mhidden\x1b[0m] \x1b[2;31mdim red\x1b[0m";
             s += "\r\n\r\nWide: 日本語のテキスト 한국어 中文字符  Emoji: ✅ 🚀 📦  Combining: e\u{301} a\u{308}"; // lang-check: allow
             s += "\r\n\x1b[38;2;217;119;87m✻\x1b[0m Thinking... \x1b[2m(esc to interrupt)\x1b[0m\r\n\r\n> ";
+            s += "\r\n\x1b[1m\x1b[38;2;255;255;255mWhich option should we use?\x1b[0m";
+            s += "\r\n\x1b[38;2;20;24;20mDark text\x1b[0m  \x1b[48;2;210;240;210;38;2;190;220;190mAdded line\x1b[0m";
         }
         TermDemo::Boxes => {
             s += "\x1b[38;2;215;119;87m╭──────────────────────────────────────────────╮\x1b[0m\r\n";

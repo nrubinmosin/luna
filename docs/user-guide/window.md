@@ -325,6 +325,11 @@ left alone. Esc closes a panel.
 Each chat's pane shows its CLI in the native window's terminal and takes its
 input.
 
+Luna adjusts faint 24-bit terminal text to at least 4.5:1 contrast against
+the cell's background in either theme. Concealed text stays hidden, and a
+matching foreground and background explicitly set by the CLI still render
+as a solid block.
+
 - **Copy:** select with the mouse (drag; a double-click takes a word, a
   triple-click a line). Ctrl+C over a selection copies it and clears it; with
   nothing selected it interrupts the CLI. Ctrl+Shift+C and Ctrl+Insert also
