@@ -120,7 +120,6 @@ const OWN_NAMES: &[&str] = &[
     "luna.log",
     "luna.log.1",
     "luna.log.lock",
-    "luna.log.old",
     "luna.run",
     "luna.window.lock",
     "luna.window.sock",
@@ -220,11 +219,14 @@ fn scope(dir: &Path) -> Scope {
     }
 }
 
-/// The dated names made by repair-windows-data.ps1 and an unfinished agents
-/// copy. Where the data root is already protected, leave those objects alone.
+/// The archived log and dated names made by repair-windows-data.ps1. Where
+/// the data root is already protected, leave those objects alone.
 #[cfg(windows)]
 fn is_repair_backup(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
+    if name == "luna.log.old" {
+        return true;
+    }
     let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
     let (base, suffix) = match name.strip_prefix(".agents-repair-") {
         Some(stage) => ("agents", stage),
@@ -631,16 +633,7 @@ mod tests {
 
     #[test]
     fn only_lunas_own_names_make_a_folder_lunas() {
-        for own in [
-            "luna.exe",
-            "Uninstall.exe",
-            "webview",
-            "agents.jsonl",
-            "claude-cli",
-            "settings.json.1a2b3c4d.tmp",
-            "luna.log.1",
-            "luna.log.old",
-        ] {
+        for own in ["luna.exe", "Uninstall.exe", "webview", "agents.jsonl", "claude-cli", "settings.json.1a2b3c4d.tmp", "luna.log.1"] {
             assert!(lunas_own(own, "luna.exe"), "{own}");
         }
         for other in ["notes.txt", "other.exe", "webview2", "settings.json.bak", "agents.jsonl.old", "rm-luna-test.exe"] {
@@ -651,9 +644,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn repair_backups_stay_out_of_lunas_own_entries() {
-        for name in
-            ["claude-cli.old-20261130T112233Z-01234567", "agents.old-20261130T112233Z-abcde012", ".agents-repair-20261130T112233Z-01234567"]
-        {
+        for name in [
+            "claude-cli.old-20261130T112233Z-01234567",
+            "agents.old-20261130T112233Z-abcde012",
+            ".agents-repair-20261130T112233Z-01234567",
+            "luna.log.old",
+        ] {
             assert!(is_repair_backup(name), "{name}");
             assert!(!lunas_own(name, "luna.exe"), "{name}");
         }

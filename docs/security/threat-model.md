@@ -600,8 +600,9 @@ The repair refuses an elevated token and leaves quarantined root locks
 and all their streams in place. It copies regular note contents into a
 new private `agents` directory and keeps the entire original in a dated backup.
 An interrupted swap leaves its staging directory and stops a rerun with
-recovery instructions. The repair neither takes ownership nor rewrites
-existing ACLs. Original contents might have changed while the directory
+recovery instructions. The protection pass leaves the repair backups and
+archived log alone under an already private data root. The repair neither
+takes ownership nor rewrites existing ACLs. Original contents might have changed while the directory
 was exposed. `secret::set_aside` refuses to rename a file whose name ends in
 the generated quarantine suffix, including one at the end of a chain.
 
