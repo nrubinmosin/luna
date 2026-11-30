@@ -14,7 +14,7 @@ fn same_project(a: &str, b: &str) -> bool {
     crate::paths::path_key(a) == crate::paths::path_key(b)
 }
 
-fn native(folder: &str) -> String {
+pub(crate) fn native(folder: &str) -> String {
     #[cfg(windows)]
     {
         Path::new(&folder.replace('/', "\\")).components().as_path().to_string_lossy().into_owned()
@@ -100,7 +100,7 @@ impl Decisions {
 /// The trust decisions one layer's `[projects]` saves, each by its key as
 /// written: trusted or not. A file that does not read or parse saves none.
 fn projects_in(file: &Path) -> Vec<(String, bool)> {
-    let doc = config::read_or_empty(file);
+    let doc = config::read(file).unwrap_or_default();
     let Some(projects) = doc.get("projects").and_then(Item::as_table_like) else { return Vec::new() };
     projects
         .iter()
@@ -124,7 +124,7 @@ fn repo_root_of(folder: &str) -> Option<String> {
 }
 
 /// The nearest Git checkout, if there is one.
-fn checkout_of(folder: &str) -> Option<String> {
+pub(crate) fn checkout_of(folder: &str) -> Option<String> {
     Path::new(folder)
         .ancestors()
         .find(|dir| {
@@ -165,6 +165,12 @@ pub(crate) fn trusted_root_key(folder: &str) -> Option<String> {
 
 /// `-c` trusting the resolved project key for this one run.
 pub fn trust_override(key: &str) -> [String; 2] {
+    // Codex's effective directory can have the long or on-disk spelling even
+    // when Luna was asked to open an alias. Change only the spelling of a
+    // project directory whose identity Luna can check.
+    let path = Path::new(key);
+    let effective = crate::checkout::hook_dirs(path).ok().and_then(|dirs| crate::checkout::hook_path(path, dirs.last()?));
+    let key = effective.as_deref().and_then(Path::to_str).unwrap_or(key);
     let key = toml_edit::Key::new(key);
     ["-c".into(), format!("projects={{{key}={{trust_level=\"trusted\"}}}}")]
 }
@@ -293,7 +299,7 @@ mod tests {
         assert_eq!(flag, "-c");
         let parsed: toml_edit::DocumentMut = value.parse().unwrap();
         let (key, entry) = parsed["projects"].as_inline_table().unwrap().iter().next().unwrap();
-        assert!(same_project(key, &repo), "{key}");
+        assert!(crate::checkout::same_place(key, &repo), "{key}");
         assert_eq!(entry.as_inline_table().unwrap().get("trust_level").and_then(|v| v.as_str()), Some("trusted"));
         assert!(!Decisions::of(&acc, &sub, None).layer_trusted(&repo, &repo, &sub));
         assert!(Decisions::of(&acc, &sub, Some(&override_key(&sub))).layer_trusted(&repo, &repo, &sub));
@@ -377,7 +383,7 @@ mod tests {
         let parsed: toml_edit::DocumentMut = value.parse().unwrap();
         let (key, _) = parsed["projects"].as_inline_table().unwrap().iter().next().unwrap();
         assert_eq!(flag, "-c");
-        assert!(same_project(key, &d), "{key}");
+        assert!(crate::checkout::same_place(key, &d), "{key}");
 
         let key = toml_edit::Key::new(root.join("work").to_string_lossy().as_ref());
         std::fs::write(acc.join("config.toml"), format!("[projects.{key}]\ntrust_level = \"trusted\"\n")).unwrap();

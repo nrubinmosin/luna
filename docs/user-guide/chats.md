@@ -143,10 +143,30 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
 - Isolation runs `codex --worktree` (Codex 0.169.0): Codex checks the current commit out into
   `<account>/worktrees/<4 hex>/<repo>` on a detached HEAD. A resumed chat goes
   back into that checkout.
-- Codex's "Hooks need review" prompt is Codex's own: Luna never passes
-  `--dangerously-bypass-hook-trust`, so a project's hooks ask for trust as they
-  would started by hand, and a background helper, which cannot ask, goes without
-  them.
+- Luna approves project hook declarations at the first start of a Codex chat
+  or helper under a Codex trusted root in Settings. The session keeps those
+  approvals across turns, resumes, and Luna restarts. These hooks can execute
+  commands outside Codex's sandbox, so choose roots whose projects you trust
+  to run code.
+- When Codex creates a new worktree at chat startup, Luna withholds automatic
+  hook grants because Codex chooses the destination. That chat keeps its empty
+  grant set on resume. Other resumed chats can use their saved grants only when
+  the known saved directory matches the requested directory.
+- Codex can prompt for hook review in a chat. A helper skips
+  untrusted hooks and its spawn result lists up to 64 of them as
+  `skippedProjectHooks` with their event and command. Long commands are
+  shortened. The result includes a `reason` entry when Luna cannot inspect
+  a path, file or declaration. Later skips appear when `luna_session_get`
+  includes `settings`. Luna leaves the account's saved decisions in place.
+- A new session can pick up added or edited hooks. When an existing session
+  inspects those declarations again, it reports them as skipped with the
+  reason `added after the session started` or `changed since the session
+  started`. Codex can keep a hook already loaded in memory. The declaration
+  hash covers its command text. The script that text invokes can change
+  independently.
+- Luna's New Chat creates a new session and checks its hook declarations
+  again. Codex's `/new` opens another thread inside the running process and
+  keeps the pane's existing grant set.
 
 **Luna reads defaults from the CLI's files** for that account in that folder.
 Claude Code: the account's `settings.json`, the project's

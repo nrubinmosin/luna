@@ -84,6 +84,11 @@ impl Dir {
         sys::same_directory(&self.file, &other.file)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn final_path(&self) -> io::Result<String> {
+        crate::desktop::volume::final_path(&self.file)
+    }
+
     /// The folder's identity on its drive.
     pub fn id(&self) -> io::Result<String> {
         sys::id(&self.file)
