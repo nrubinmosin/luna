@@ -334,6 +334,11 @@ pub(super) struct Run {
     /// is over (events.rs `track_subagent`): those not over when the process
     /// goes ended with it, their work undone.
     pub(super) subagents: Vec<Subagent>,
+    /// The background tasks a subagent of its started (its own shells,
+    /// monitors, subagents), by `task_id`, till their end: the CLI hands that
+    /// end to the subagent, not to its main thread, which takes no turn on it
+    /// (events.rs `subagents_task`).
+    pub(super) subagents_tasks: std::collections::HashSet<String>,
     /// The turn's `result` is the last its main thread wrote: a task stopped
     /// now is the CLI's doing on its way out, not the model's.
     pub(super) model_done: bool,
@@ -402,6 +407,7 @@ impl Run {
             asking_tasks: 0,
             tool_uses: VecDeque::new(),
             subagents: Vec::new(),
+            subagents_tasks: Default::default(),
             model_done: false,
             luna_stopped: false,
             interrupt: None,

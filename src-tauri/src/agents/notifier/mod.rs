@@ -1059,6 +1059,9 @@ pub(super) struct LineEvidence {
     read_to: Option<u64>,
     ended: u32,
     batch_failed: bool,
+    /// What its line named as left running (`[job running: …]`), as the look
+    /// read it: read again as the notice goes in (`fresh_leftovers`).
+    left: Option<String>,
 }
 
 /// The name of what became of a session, for the log line of the notice that
@@ -1105,10 +1108,10 @@ fn deliver_notice(pty: &crate::pty::PtyManager, caller: &str, notice: Notice) {
 fn deliver_notice_with(
     pty: &crate::pty::PtyManager,
     caller: &str,
-    notice: Notice,
+    mut notice: Notice,
     send: impl FnOnce(&str, Option<crate::activity::Turn>, u32) -> (Result<Option<bool>, String>, u32, bool),
 ) {
-    let Notice { ref text, ref settled, ref system_news, ref evidence, ref losses, .. } = notice;
+    let Notice { ref settled, ref system_news, ref evidence, ref losses, .. } = notice;
     let before = crate::activity::turn_state(caller);
     let baseline = before.map(|t| t.turns_ended).unwrap_or(0);
     // Again here, where it goes in, and held from this check until it is in
@@ -1133,6 +1136,10 @@ fn deliver_notice_with(
     if losses.iter().map(|(id, read)| (id, read)).chain(evidence.iter()).any(|(id, read)| !losses_still_due(id, caller, read)) {
         return;
     }
+    let Some(text) = fresh_leftovers(&notice.text, evidence, crate::background::left_named_now) else {
+        crate::log::info("agents", &format!("notice to {} not typed: what it named as running has ended since", label(caller)));
+        return;
+    };
     // The turn it starts: the next, or for a background caller that has begun
     // one since the look, the one after that. A background caller whose turn
     // runs on and took it on stdin (`Placed::Joined`) answers it within that
@@ -1140,9 +1147,10 @@ fn deliver_notice_with(
     // for a lead found taking notices so that its CLI has begun a turn of its
     // own since the look: queued, it goes onto that stdin at the turn's
     // `result` (background/events.rs `feed_queued`).
-    let (typed, turn, joined) = send(text, before.map(|t| t.turn), baseline);
+    let (typed, turn, joined) = send(&text, before.map(|t| t.turn), baseline);
     // In, or not to be: a handover waiting on it goes ahead.
     drop(telling);
+    notice.text = text;
     let about = notice.about();
     if let Err(e) = &typed {
         crate::log::warn("agents", &format!("notice to {} about {about} failed: {e}", label(caller)));
@@ -1239,6 +1247,27 @@ fn finish_notice(pty: &crate::pty::PtyManager, caller: &str, notice: Notice, joi
     for id in stopped {
         breaker_tripped(caller, &id);
     }
+}
+
+/// The notice's text with each `[job running: …]` in it as the helper's job
+/// holds now (`now`: background `left_named_now`), not as the look read it,
+/// which may have been seconds before and named a process gone since. None
+/// when one of them has nothing left running now: its line no longer holds,
+/// and the next look says what does. A session with no job to read again (one
+/// in a turn again, a person's chat) keeps what the look read.
+fn fresh_leftovers(text: &str, evidence: &HashMap<String, LineEvidence>, now: impl Fn(&str) -> Option<Option<String>>) -> Option<String> {
+    let mut text = text.to_string();
+    for (id, read) in evidence {
+        let Some(then) = &read.left else { continue };
+        match now(id) {
+            Some(None) => return None,
+            Some(Some(names)) if names != *then => {
+                text = text.replacen(&format!("[job running: {then}]"), &format!("[job running: {names}]"), 1);
+            }
+            _ => {}
+        }
+    }
+    Some(text)
 }
 
 fn losses_still_due(id: &str, caller: &str, read: &LineEvidence) -> bool {
@@ -2715,6 +2744,82 @@ mod tests {
             crate::background::gone_for_test(s);
             forget(s);
         }
+    }
+
+    /// Issue #138, as seen on 2026-11-30 (2.1.332): the lead answered, its
+    /// background subagent ran on, and that subagent's own background shells
+    /// ended, each end written on the lead's stream and taken up by the
+    /// subagent, not by the lead's CLI. A helper of the lead's then answered.
+    /// The notice goes onto its stdin at the notifier's look, not hours later
+    /// at the next `result` the lead's CLI writes for a turn of its own.
+    #[test]
+    fn a_lead_whose_subagents_own_tasks_end_hears_of_its_helper_on_stdin() {
+        let (a, id) = ("lt-sub-lead", "lt-sub-helper");
+        register(a, Provider::Claude, "C:\\p", "C:\\acc\\one", None, true, serde_json::json!({ "background": true }));
+        register(id, Provider::Claude, "C:\\p", "C:\\acc\\one", Some(a), false, serde_json::json!({ "background": true }));
+        crate::background::test_helper(a, "C:\\acc", None, true);
+        let lines = crate::background::listening_for_test(a);
+        let event = |subtype: &str, mut v: serde_json::Value| {
+            v["type"] = serde_json::json!("system");
+            v["subtype"] = serde_json::json!(subtype);
+            crate::background::claude_event_for_test(a, &v);
+        };
+        event("task_started", serde_json::json!({ "task_id": "sub", "task_type": "local_agent", "spawn_depth": 1 }));
+        event("task_started", serde_json::json!({ "task_id": "watch", "task_type": "monitor_mcp", "parent_task_id": "sub" }));
+        event(
+            "task_started",
+            serde_json::json!({ "task_id": "shell", "task_type": "local_bash", "owned_by_subagent": true, "parent_task_id": "sub" }),
+        );
+        event("task_notification", serde_json::json!({ "task_id": "watch", "status": "completed" }));
+        event("task_notification", serde_json::json!({ "task_id": "shell", "status": "completed", "owned_by_subagent": true }));
+        // The helper's turn is over: a notice is due.
+        crate::background::idle_for_test(id, Provider::Claude, 1, false);
+        owe_from(a, id, 0, 0);
+        let key = (a.to_string(), id.to_string());
+        reg().lock().unwrap().owed.get_mut(&key).unwrap().resumed = true;
+        tick_for_test(a);
+        let line: serde_json::Value = serde_json::from_str(&lines.try_recv().expect("on its stdin at the look")).unwrap();
+        assert!(line["message"]["content"].as_str().is_some_and(|t| t.starts_with(NOTICE_TAG) && t.contains(id)), "{line}");
+        assert!(crate::background::queued_for_test(a).is_empty(), "not held for its next process");
+        assert!(!reg().lock().unwrap().owed[&key].resumed, "told");
+        for s in [id, a] {
+            crate::background::gone_for_test(s);
+            forget(s);
+        }
+    }
+
+    /// Issue #138: what a helper's job held is read at the look and again as
+    /// the notice goes in. A process that exited in between is not named as
+    /// running; with nothing left, the notice waits for the next look, which
+    /// says so. One with no job to read (in a turn again) keeps its line.
+    #[test]
+    fn a_notice_names_only_what_still_runs_as_it_goes_in() {
+        let read = |left: &str| LineEvidence { left: Some(left.to_string()), ..LineEvidence::default() };
+        let evidence = HashMap::from([
+            ("h1".to_string(), read("tail.exe (pid 7), grep.exe (pid 8)")),
+            ("h2".to_string(), read("node.exe (pid 9)")),
+            ("h3".to_string(), LineEvidence::default()),
+        ]);
+        let text = [
+            NOTICE_TAG,
+            "Your helper \"a\" (h1) ended a turn. [job running: tail.exe (pid 7), grep.exe (pid 8)]",
+            "Your helper \"b\" (h2) ended a turn. [job running: node.exe (pid 9)]",
+            "Your helper \"c\" (h3) finished its turn.",
+        ]
+        .join(" ");
+        // grep.exe exited between the look and now; h2 is in a turn again.
+        let now = |id: &str| match id {
+            "h1" => Some(Some("tail.exe (pid 7)".to_string())),
+            "h3" => panic!("its line named nothing as running"),
+            _ => None,
+        };
+        let fresh = fresh_leftovers(&text, &evidence, now).expect("still to go in");
+        assert!(fresh.contains("(h1) ended a turn. [job running: tail.exe (pid 7)] Your"), "{fresh}");
+        assert!(!fresh.contains("grep.exe") && fresh.contains("[job running: node.exe (pid 9)]"), "{fresh}");
+        // Unchanged: the text as it was.
+        assert_eq!(fresh_leftovers(&fresh, &evidence, |id| (id == "h2").then(|| Some("node.exe (pid 9)".into()))), Some(fresh.clone()));
+        // h1's last process gone too: not typed now.
+        assert_eq!(fresh_leftovers(&text, &evidence, |id| (id == "h1").then_some(None)), None);
     }
 
     /// Issue #73, review: the lead's CLI takes up a task's end in a turn of

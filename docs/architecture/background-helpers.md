@@ -264,7 +264,14 @@ owed by the person's chats, outlive a core restart.
   notice (`notice_turn`), and the lead's parent hears of the turn as it would
   of any other. A notice that finds the lead mid-turn at the look waits for
   the next look. The CLI's own turn on a task's end counts as one from its
-  `task_notification`, ahead of that turn's first `assistant`, and while a
+  `task_notification`, ahead of that turn's first `assistant`. Not the end
+  of a task one of its subagents started, its `task_started` naming that
+  subagent's task as `parent_task_id` or, a shell's, saying
+  `owned_by_subagent` (in its `task_notification` too): the CLI hands that
+  end to the subagent, and its main thread takes no turn on it (2.1.332;
+  `Run::subagents_tasks`). Counted as one, it kept the lead from its notices
+  until its CLI's next `result`, which a subagent at work for hours put off
+  for as long (issue #138). While a
   line written to stdin is still to be taken in (`Entry::fed`) the lead
   takes no other notice: a `result` before then is of a turn the CLI started
   by itself. A notice that the look found taking notices but that finds the

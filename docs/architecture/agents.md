@@ -576,7 +576,11 @@ turn, stopped on a prompt (once per stop) or exited.
 - After a turn leaves work running, a status notice can name it with
   `[helpers pending]`, `[job running]` or a subagent count. Activity comes from
   the session record (`activity::Life`, `TurnState::children_busy`): shells,
-  crons, subagents and the helper job's processes. The notifier and `wait`
+  crons, subagents and the helper job's processes. A helper's job, which the
+  look read up to a few seconds before (`background::lives`), is read again
+  as the notice goes in (`fresh_leftovers`, `background::left_named_now`):
+  `[job running: …]` names only what still runs then, and with nothing left
+  the notice is not typed and the next look says so. The notifier and `wait`
   share a 20-second grace on the debt for a job's end
   (`held_for_wait`, `job_end_stood`).
 - A notice is an ordinary turn of the caller; a dev caller with no terminal gets

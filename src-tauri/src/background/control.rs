@@ -267,6 +267,24 @@ pub fn left_named(id: &str) -> Option<String> {
     Some(left_names(&e.left))
 }
 
+/// `left_named` off its job as read now, not as the last look had it (rows.rs
+/// `lives`, every few seconds): for a notice about to name what runs, which a
+/// process gone since must not be. The read is noted as `lives` notes one; a
+/// job that would not list keeps what was last seen. None for no helper
+/// between turns with a job.
+pub fn left_named_now(id: &str) -> Option<Option<String>> {
+    let between = |e: &&mut Entry| e.run.is_none() && !e.ending_left;
+    let job = lock().entries.get_mut(id).filter(between)?.job.clone()?;
+    // Read with no lock held: it takes a snapshot of every process.
+    let read = crate::procs::left_in(&job);
+    let moved = note_left(lock().entries.get_mut(id).filter(between)?, read);
+    if moved {
+        crate::activity::touch();
+        changed();
+    }
+    Some(left_named(id))
+}
+
 /// Why its last turn stopped short on an error, if it did: not Luna's stop
 /// (`stop_of`).
 pub fn last_error(id: &str) -> Option<String> {
@@ -960,6 +978,61 @@ mod tests {
         assert!(signs("left-work").unwrap().left_running.is_empty());
         assert!(ended_within(&mut kids.0[0], 3000) && ended_within(&mut kids.0[1], 3000));
         lock().entries.remove("left-work");
+    }
+
+    /// Issue #138: a notice names what a helper's turns left as it goes in,
+    /// read again from its job then (`left_named_now`), not as the last look
+    /// had it: a process that exited between the two reads is not named.
+    /// Claude Code's helpers and Codex's alike.
+    #[cfg(windows)]
+    #[test]
+    fn what_a_notice_names_as_left_running_is_read_again_as_it_goes_in() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let id = format!("left-now-{}", provider.as_str());
+            let mut kids = Kids(vec![idler(120), idler(120)]);
+            let job = job_of(&kids.0[0]);
+            assert!(crate::procs::join(&job, kids.0[1].id()));
+            let mut e = entry(provider);
+            e.turns_ended = 1;
+            e.job = Some(job);
+            lock().entries.insert(id.clone(), e);
+            let pid = |k: &std::process::Child| format!("(pid {})", k.id());
+            let (first, second) = (pid(&kids.0[0]), pid(&kids.0[1]));
+            // The look's read.
+            lives();
+            let then = left_named(&id).unwrap();
+            assert!(then.contains(&first) && then.contains(&second), "{provider:?}: {then}");
+            // One exits before the notice goes in.
+            let _ = kids.0[0].kill();
+            assert!(ended_within(&mut kids.0[0], 3000));
+            let mut now = None;
+            for _ in 0..20 {
+                now = left_named_now(&id).flatten();
+                if now.as_deref().is_some_and(|n| !n.contains(&first)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let now = now.expect("one runs on");
+            assert!(!now.contains(&first) && now.contains(&second), "{provider:?}: {now}");
+            assert_eq!(left_named(&id), Some(now), "{provider:?}: noted");
+            // The other too: nothing left to name.
+            let _ = kids.0[1].kill();
+            assert!(ended_within(&mut kids.0[1], 3000));
+            let mut gone = false;
+            for _ in 0..20 {
+                if left_named_now(&id) == Some(None) {
+                    gone = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert!(gone && !turn_state(&id).unwrap().children_busy, "{provider:?}");
+            // In a turn again: no read of its job between turns.
+            lock().entries.get_mut(&id).unwrap().run = Some(Run::claimed(None, 1));
+            assert_eq!(left_named_now(&id), None);
+            lock().entries.remove(&id);
+        }
     }
 
     /// What helpers' turns left running counts as a session (`running`), which

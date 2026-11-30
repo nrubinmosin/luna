@@ -640,6 +640,7 @@ fn notice_line_inner(
                     read_to: Some(read_to),
                     ended,
                     batch_failed: false,
+                    left: None,
                 };
                 Some((Some(format!("{who} has nothing left running now, and {said}.{stopped}{failed}{lost}{unsure}")), how))
             }
@@ -744,6 +745,7 @@ fn notice_line_inner(
             read_to: Some(read_to),
             ended,
             batch_failed: false,
+            left: None,
         };
         let reply = match replies.len() {
             0 if !found => ", but Luna cannot find its transcript, so whether it replied is unknown".to_string(),
@@ -794,6 +796,9 @@ fn notice_line_inner(
             // done and deleted the helper mid-job. Once per debt: a job can
             // run for days, and each notice costs the caller a turn.
             let agents = crate::activity::subagents(id);
+            // Read again as it goes in (mod.rs `fresh_leftovers`): a process
+            // named here may be gone by then.
+            evidence.left = left.clone().filter(|_| background);
             let what = match &left {
                 Some(names) if background => format!("[job running: {names}]"),
                 _ if background && agents == 1 => "[1 subagent running]".to_string(),
