@@ -1252,7 +1252,9 @@ mod tests {
         let take = |line: &str| {
             let reader = OutReader::default();
             let bytes = format!("{line}\n").into_bytes();
-            reader.read_turn_events(bytes.as_slice(), Provider::Claude, |frame, at| take_frame(id, Provider::Claude, &reader, frame, at, None));
+            reader.read_turn_events(bytes.as_slice(), Provider::Claude, |frame, at| {
+                take_frame(id, Provider::Claude, &reader, frame, at, None)
+            });
         };
         // A turn with text of its sender's on its stdin, not yet taken in.
         let joined = || {
