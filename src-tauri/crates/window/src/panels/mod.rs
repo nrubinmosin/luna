@@ -198,7 +198,7 @@ pub(crate) fn on_event(name: &str, payload: &Value, cx: &mut App) {
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
     if name == event::ACCOUNT_HEALTH {
         if let Some(Open::Accounts(a)) = layer.read(cx).open.clone() {
-            a.update(cx, |a, cx| a.load(cx));
+            a.update(cx, |a, cx| a.reload_accounts(cx));
         }
         return;
     }

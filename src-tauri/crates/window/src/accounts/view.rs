@@ -37,6 +37,7 @@ pub struct AccountsPanel {
     models: Models,
     layer: WeakEntity<PanelLayer>,
     pub accounts: Option<Vec<Account>>,
+    accounts_request: u64,
     /// The accounts agents may not spawn on, as `provider/name`, once read.
     pub blocked: Option<Vec<String>>,
     /// By account path.
@@ -79,6 +80,7 @@ impl AccountsPanel {
             models,
             layer,
             accounts: None,
+            accounts_request: 0,
             blocked: None,
             limits: HashMap::new(),
             refreshing: HashMap::new(),
@@ -110,10 +112,19 @@ impl AccountsPanel {
     /// The accounts, and each one's limits; the switch of each, as it stands.
     pub fn load(&mut self, cx: &mut Context<Self>) {
         self.load_blocked(cx);
+        self.reload_accounts(cx);
+    }
+
+    pub(crate) fn reload_accounts(&mut self, cx: &mut Context<Self>) {
+        self.accounts_request += 1;
+        let request = self.accounts_request;
         let answer = ask::<Vec<Account>>(&self.models.host, cmd::LIST_ACCOUNTS, json!({}));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
+                if v.accounts_request != request {
+                    return;
+                }
                 match got {
                     Ok(accounts) => {
                         let fresh: Vec<Account> = accounts.iter().filter(|a| !v.limits.contains_key(&a.path)).cloned().collect();
@@ -589,7 +600,7 @@ impl AccountsPanel {
         let name: AnyElement = match &self.renaming {
             // The field gives way before the row's buttons do, so they stay
             // inside the card in a narrow window.
-            Some((r, field)) if r == a => div()
+            Some((r, field)) if r.path == a.path => div()
                 .flex()
                 .min_w_0()
                 .items_center()

@@ -1183,15 +1183,23 @@ fn the_accounts_panel_reloads_a_provider_refusal_and_its_recovery(cx: &mut TestA
     let panel = f.accounts();
     let mut accounts = demo::accounts();
     accounts[0]["blocked"] = json!({ "reason": "Verification required.", "lastSeenAtMs": 1000 });
-    f.host.answer(cmd::LIST_ACCOUNTS, accounts);
+    f.host.answer(cmd::LIST_ACCOUNTS, accounts.clone());
     assert!(f.mailbox.event(super::event::ACCOUNT_HEALTH, Value::Null));
     f.cx.run_until_parked();
     let blocked = account_of(&mut f, &panel, 0).blocked.unwrap();
     assert_eq!(blocked.reason, "Verification required.");
     assert_eq!(blocked.last_seen_at_ms, 1000);
 
-    f.host.answer(cmd::LIST_ACCOUNTS, demo::accounts());
-    assert!(f.mailbox.event(super::event::ACCOUNT_HEALTH, Value::Null));
+    f.host.defer(cmd::LIST_ACCOUNTS);
+    for _ in 0..2 {
+        assert!(f.mailbox.event(super::event::ACCOUNT_HEALTH, Value::Null));
+        f.cx.run_until_parked();
+    }
+    assert!(f.host.resolve_newest(cmd::LIST_ACCOUNTS, Ok(demo::accounts())));
+    f.cx.run_until_parked();
+    assert!(account_of(&mut f, &panel, 0).blocked.is_none());
+
+    assert!(f.host.resolve(cmd::LIST_ACCOUNTS, Ok(accounts)));
     f.cx.run_until_parked();
     assert!(account_of(&mut f, &panel, 0).blocked.is_none());
 }
