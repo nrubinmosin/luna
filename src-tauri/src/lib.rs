@@ -1,3 +1,4 @@
+mod account_blocks;
 mod account_settings;
 mod account_use;
 mod accounts;
