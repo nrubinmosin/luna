@@ -85,6 +85,15 @@ pub(crate) fn luna_stopped_for_test(id: &str) {
     }
 }
 
+/// Its turn's process has exited, as the thread that waits on it marks it
+/// before its pipes are drained and its turn is over (run.rs).
+#[cfg(test)]
+pub(crate) fn run_exited_for_test(id: &str) {
+    if let Some(run) = lock().entries.get_mut(id).and_then(|e| e.run.as_mut()) {
+        run.exited = true;
+    }
+}
+
 /// Its turn's process exited with `code` (None: killed), as its reader finds it.
 #[cfg(test)]
 pub(crate) fn exited_for_test(id: &str, code: Option<i32>) {
@@ -257,6 +266,21 @@ pub(crate) fn listening_for_test(id: &str) -> std::sync::mpsc::Receiver<String> 
     run.after_result = true;
     run.listening_since = Some(crate::throttle::now_ms());
     lines
+}
+
+/// A test helper in a Claude Code turn whose stdin takes text: what is
+/// written to it is at the other end.
+#[cfg(test)]
+pub(crate) fn feeding_for_test(id: &str) -> std::sync::mpsc::Receiver<String> {
+    feeding(lock().entries.get_mut(id).expect("a test helper"))
+}
+
+/// Its turn's tool calls under way as seen `ms` earlier than they were.
+#[cfg(test)]
+pub(crate) fn tools_older_for_test(id: &str, ms: u64) {
+    for t in lock().entries.get_mut(id).and_then(|e| e.run.as_mut()).expect("a turn").open_tools.iter_mut() {
+        t.since_ms = t.since_ms.saturating_sub(ms);
+    }
 }
 
 /// An event of its Claude Code process, as the reader of its stdout takes it

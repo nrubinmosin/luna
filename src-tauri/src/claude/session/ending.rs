@@ -106,6 +106,61 @@ pub(super) struct Ending {
     pub(super) api_error: Option<serde_json::Value>,
 }
 
+fn account_health_in(bytes: &[u8]) -> Option<crate::account_blocks::Observation> {
+    bytes.rsplit(|&b| b == b'\n').find_map(|line| {
+        if !line.windows(b"\"assistant\"".len()).any(|w| w == b"\"assistant\"") {
+            return None;
+        }
+        let v = serde_json::from_slice(line).ok()?;
+        crate::account_blocks::claude_observation(&v)
+    })
+}
+
+/// Health does not need the context, model, or last user turn. Cache the last
+/// complete line's offset and evidence, so appending metadata only reads the
+/// new bytes. A new or replaced file gets one bounded tail read.
+pub(super) fn transcript_account_health(path: &Path) -> Option<crate::account_blocks::Observation> {
+    use crate::account_blocks::Observation;
+    use crate::stamped::Stamp;
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX: u64 = 8 * 1024 * 1024;
+    #[derive(Clone, Copy)]
+    struct ReadHealth {
+        stamp: Stamp,
+        complete: u64,
+        committed: Option<Observation>,
+        latest: Option<Observation>,
+    }
+    static SEEN: std::sync::LazyLock<Mutex<HashMap<PathBuf, ReadHealth>>> = std::sync::LazyLock::new(Default::default);
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let stamp = Stamp::of(&meta);
+    let floor = meta.len().saturating_sub(MAX);
+    let old = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get(path).copied();
+    if let Some(old) = old.filter(|old| old.stamp == stamp) {
+        return old.latest;
+    }
+    let append = old.filter(|old| stamp.grew_from(old.stamp) && old.complete >= floor);
+    let start = append.map_or(floor, |old| old.complete);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(meta.len() - start).read_to_end(&mut bytes).ok()?;
+    let skip = if append.is_none() && start != 0 { bytes.iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| n + 1) } else { 0 };
+    let body = &bytes[skip..];
+    let complete = body.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1);
+    let committed = account_health_in(&body[..complete]).or_else(|| append.and_then(|old| old.committed));
+    let latest = account_health_in(&body[complete..]).or(committed);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(newer) = seen.get(path).filter(|newer| stamp != newer.stamp && newer.stamp.grew_from(stamp)) {
+        return newer.latest;
+    }
+    if seen.len() >= CACHE_CAP {
+        seen.clear();
+    }
+    seen.insert(path.to_path_buf(), ReadHealth { stamp, complete: start + (skip + complete) as u64, committed, latest });
+    latest
+}
+
 /// The transcript's `Ending`, read back from the end in growing pieces: after
 /// a turn Claude Code writes lines of 100 KB and more — the first turn's whole
 /// system prompt (an attachment, `prompt_snapshot`, 150 KB), `api-request-shape`
@@ -447,6 +502,48 @@ mod tests {
         assert_eq!(context.fresh_tokens, Some(20_000.0));
     }
 
+    /// Claude Code 2.1.332 compacts a chat left idle for most of its prompt
+    /// cache's hour, below the threshold, and may compact at the threshold
+    /// with a summary written ahead (`precomputed`); both boundaries carry
+    /// `postTokens`, and no answer with usage comes until the next prompt.
+    /// The line shapes are those of 2.1.332's transcripts, the content made up.
+    #[test]
+    fn an_idle_or_precomputed_compaction_gives_the_count_after_it() {
+        let answer = r#"{"parentUuid":"a1","isSidechain":false,"message":{"model":"claude-opus-5-5","id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn","usage":{"input_tokens":2,"cache_creation_input_tokens":469,"cache_read_input_tokens":316805,"output_tokens":189,"cache_creation":{"ephemeral_1h_input_tokens":469,"ephemeral_5m_input_tokens":0}}},"requestedModel":"claude-opus-5-5","promptCacheRequested":"1h","type":"assistant","uuid":"a2","timestamp":"2026-11-30T00:26:33.505Z","version":"2.1.332"}"#;
+        let quiet = [
+            r#"{"parentUuid":"a2","isSidechain":false,"type":"system","subtype":"turn_duration","durationMs":9000,"messageCount":4,"isMeta":true,"timestamp":"2026-11-30T00:26:33.584Z","uuid":"a3","version":"2.1.332"}"#,
+            r#"{"parentUuid":"a3","isSidechain":false,"type":"system","subtype":"away_summary","content":"The goal is a fix; it is done.","isMeta":true,"timestamp":"2026-11-30T00:29:37.531Z","uuid":"a4","version":"2.1.332"}"#,
+        ];
+        let boundary = |metadata: &str| {
+            format!(
+                r#"{{"parentUuid":null,"logicalParentUuid":"a4","isSidechain":false,"type":"system","subtype":"compact_boundary","content":"Conversation compacted","isMeta":false,"timestamp":"2026-11-30T01:21:51.513Z","uuid":"b1","level":"info","compactMetadata":{metadata},"version":"2.1.332"}}"#
+            )
+        };
+        let idle = boundary(
+            r#"{"trigger":"auto","preTokens":317465,"preCompactOrganizations":["o1"],"preCompactOrganizationsCoverStart":true,"durationMs":82565,"preCompactArtifactReadVersions":[],"preservedSegment":{"headUuid":"a2","anchorUuid":"b2","tailUuid":"a4"},"preservedMessages":{"anchorUuid":"b2","uuids":["a2","a4"],"allUuids":["a2","a3","a4"]},"postTokens":19852,"cumulativeDroppedTokens":475331}"#,
+        );
+        let precomputed = boundary(
+            r#"{"trigger":"auto","preTokens":374490,"preCompactOrganizations":["o1"],"preCompactOrganizationsCoverStart":true,"durationMs":21,"precomputed":true,"preservedSegment":{"headUuid":"a2","anchorUuid":"b2","tailUuid":"a4"},"preservedMessages":{"anchorUuid":"b2","uuids":["a2"],"allUuids":["a2","a4"]},"postTokens":30204,"cumulativeDroppedTokens":344286}"#,
+        );
+        let after = [
+            r#"{"parentUuid":"b1","isSidechain":false,"type":"user","message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier part."},"isVisibleInTranscriptOnly":true,"isCompactSummary":true,"uuid":"b2","timestamp":"2026-11-30T01:21:51.500Z","version":"2.1.332"}"#,
+            r#"{"parentUuid":"b2","isSidechain":false,"attachment":{"type":"file","filename":"notes.md","displayPath":"notes.md","content":{"type":"text","file":{"content":"A note."}}},"type":"attachment","rendered":[{"type":"text","text":"A note."}],"renderedRole":"user","uuid":"b3","timestamp":"2026-11-30T01:21:51.961Z","version":"2.1.332"}"#,
+            r#"{"parentUuid":"b3","isSidechain":false,"type":"system","subtype":"informational","content":"Compacted while idle, before the prompt cache expired · turn off with \"idleCompaction\": false in settings.json","isMeta":false,"timestamp":"2026-11-30T01:22:21.694Z","uuid":"b4","level":"notice","version":"2.1.332"}"#,
+        ];
+        let next = r#"{"parentUuid":"b5","isSidechain":false,"message":{"model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"On it."}],"usage":{"input_tokens":6,"cache_creation_input_tokens":60000,"cache_read_input_tokens":19674,"output_tokens":40}},"type":"assistant","uuid":"b6","timestamp":"2026-11-30T03:35:59.332Z","version":"2.1.332"}"#;
+        for (boundary, post) in [(&idle, 19_852.0), (&precomputed, 30_204.0)] {
+            let text = [&[answer][..], &quiet[..], &[boundary.as_str()][..], &after[..]].concat().join("\n") + "\n";
+            let context = context_in(&text).unwrap();
+            assert_eq!((context.tokens, context.fresh_tokens), (317_276.0, Some(post)));
+            assert_eq!(context.model.as_deref(), Some("claude-opus-5-5"));
+            // What the gauge shows: the count after compaction, not the last answer's.
+            let gauge = crate::background::Context::measure("idle", None, context.tokens, context.window, None, context.fresh_tokens);
+            assert_eq!(gauge.unwrap().0.tokens, post as u64);
+            let context = context_in(&format!("{text}{next}\n")).unwrap();
+            assert_eq!((context.tokens, context.fresh_tokens), (79_680.0, Some(79_680.0)));
+        }
+    }
+
     #[test]
     fn the_model_is_the_main_loop_s_last() {
         let path = std::env::temp_dir().join(format!("luna-last-model-{}.jsonl", std::process::id()));
@@ -664,6 +761,41 @@ mod tests {
         let said = api_error_of(&path).expect("the error, past the snapshot");
         assert!(said.ends_with("Invalid API key · Fix external API key"), "{said}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn trailing_metadata_over_128_kib_hides_neither_a_refusal_nor_a_recovery() {
+        use crate::account_blocks::{self, Reason};
+        use std::io::Write;
+        let account = crate::paths::data_dir().join(format!("transcript-health-test-{}", crate::secret::random_hex(8)));
+        std::fs::create_dir(&account).unwrap();
+        let path = account.join("sample.jsonl");
+        let account_path = account.to_string_lossy();
+        let id = crate::accounts::folder_identity(&account_path).unwrap();
+        let snapshot =
+            format!(r#"{{"type":"attachment","attachment":{{"type":"prompt_snapshot","systemPrompt":["{}"]}}}}"#, "x".repeat(300 * 1024));
+        assert!(snapshot.len() > 128 * 1024);
+        let refusal = r#"{"type":"assistant","timestamp":"2025-01-01T00:00:00Z","message":{"model":"<synthetic>"},"error":"verification_required","isApiErrorMessage":true}"#;
+        let recovery = r#"{"type":"assistant","timestamp":"2025-01-01T00:01:00Z","message":{"model":"claude-sonnet-test"}}"#;
+        std::fs::write(&path, format!("{refusal}\n{snapshot}\n")).unwrap();
+        let blocked = transcript_account_health(&path).expect("the refusal is before the large snapshot");
+        assert_eq!(blocked.blocked, Some(Reason::VerificationRequired));
+        account_blocks::observe(&account_path, Some(&id), blocked);
+        assert!(account_blocks::check_identity(crate::provider::Provider::Claude, Some(&id)).is_err(), "refusal blocks the account");
+
+        writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{recovery}\n{snapshot}").unwrap();
+        let cleared = transcript_account_health(&path).expect("the recovery is before the large snapshot");
+        assert_eq!(cleared.blocked, None);
+        assert!(cleared.at > blocked.at);
+        account_blocks::observe(&account_path, Some(&id), cleared);
+        assert!(account_blocks::check_identity(crate::provider::Provider::Claude, Some(&id)).is_ok(), "recovery clears the account");
+
+        crate::settings::update(|s| {
+            s.provider_account_health.remove(&id);
+        })
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(account).unwrap();
     }
 
     /// The overflow the codex_rollout fuzz target found, here too: a timeout
