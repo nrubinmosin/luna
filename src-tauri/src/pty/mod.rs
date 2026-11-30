@@ -521,10 +521,11 @@ impl PtyManager {
         let mut out: Vec<Pending> =
             outside.values().map(|a| Pending { id: a.id.clone(), name: a.name.clone(), removing: a.removing }).collect();
         out.extend(
-            sessions
-                .iter()
-                .filter(|(_, s)| s.alive.load(Ordering::SeqCst) && s.removing.load(Ordering::SeqCst))
-                .map(|(id, _)| Pending { id: id.clone(), name: None, removing: true }),
+            sessions.iter().filter(|(_, s)| s.alive.load(Ordering::SeqCst) && s.removing.load(Ordering::SeqCst)).map(|(id, _)| Pending {
+                id: id.clone(),
+                name: None,
+                removing: true,
+            }),
         );
         out
     }

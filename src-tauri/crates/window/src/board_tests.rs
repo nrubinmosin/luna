@@ -2016,9 +2016,8 @@ fn a_window_coming_to_a_core_mid_removal_asks_what_it_removes(cx: &mut TestAppCo
     let text = w.notice_of("removing").expect("shown from the answer, no event heard");
     assert!(text.contains("\"fix the build\""), "{text}");
 
-    let up_at = |revision: u64| {
-        serde_json::to_value(CoreState { state: LinkState::Up, core: Some(demo::core()), error: None, revision }).unwrap()
-    };
+    let up_at =
+        |revision: u64| serde_json::to_value(CoreState { state: LinkState::Up, core: Some(demo::core()), error: None, revision }).unwrap();
     w.core(down(2));
     assert_eq!(w.notice_of("removing"), None, "gone with its core");
     w.host.defer(cmd::WORKTREE_REMOVALS);
