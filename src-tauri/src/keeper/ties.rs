@@ -293,6 +293,102 @@ pub fn listed(job: &Job) -> Option<Vec<(u32, u64, String)>> {
     Some(members(&all, &leaders, me, marked).into_iter().map(|p| (p.pid as u32, p.started, p.name.clone())).collect())
 }
 
+/// With the exited CLI still unreaped, its pid cannot name another group
+/// or session. This also finds members that cleared the chat's mark.
+/// The caller holds the child's wait lock from observing exit to reaping it.
+pub fn end_exited_chat(job: &Job, pid: u32) -> crate::procs::ExitSweep {
+    use crate::procs::{ExitSweep, EXIT_SWEEP_BUDGET, EXIT_SWEEP_RETRY};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    let root = pid as i32;
+    let me = std::process::id() as i32;
+    let mark = job.state().marked_as.as_ref().map(|id| format!("{MARK}={}", mark_of(id)));
+    let in_terminal = |p: &Proc| p.group == root || p.session == root;
+    let anchor = |p: &Proc| p.pid != root && (in_terminal(p) || mark.as_deref().is_some_and(|mark| detached_chat_member(p.pid, mark)));
+    let spared = |p: &Proc| !in_terminal(p) && os::environment(p.pid).is_some_and(|env| has_display(&env));
+    let identities = RefCell::new(HashMap::new());
+    let look = |all: &[Proc]| {
+        let found = members_where(all, &[], me, anchor, |p| !spared(p));
+        *identities.borrow_mut() = found.iter().map(|p| (p.pid, p.started)).collect();
+        found.into_iter().cloned().collect::<Vec<_>>()
+    };
+    let deadline = Instant::now() + EXIT_SWEEP_BUDGET;
+    let mut ended = Vec::new();
+    let remaining = loop {
+        let Some(pids) = os::pids().filter(|pids| !pids.is_empty()) else { break None };
+        let all: Vec<Proc> = pids.into_iter().filter_map(os::read).collect();
+        let left = look(&all);
+        if left.is_empty() || Instant::now() >= deadline {
+            break Some(left.into_iter().map(|p| format!("{} (pid {})", p.name, p.pid)).collect());
+        }
+        let Some(stopped) = freeze_and_end_checked(
+            look,
+            |p, which| {
+                os::signal_checked(p, which, |current| {
+                    reaches_chat_anchor(current, &identities.borrow(), anchor, spared, deadline) && Instant::now() < deadline
+                })
+            },
+            Some(deadline),
+        ) else {
+            break None;
+        };
+        for p in stopped {
+            if !ended.contains(&p.name) {
+                ended.push(p.name);
+            }
+        }
+        std::thread::sleep(EXIT_SWEEP_RETRY.min(deadline.saturating_duration_since(Instant::now())));
+    };
+    ExitSweep { ended, remaining }
+}
+
+/// Walk fresh parent, group and session links within the last snapshot's
+/// identities. Every path must still lead to an eligible launch anchor.
+fn reaches_chat_anchor(
+    p: &Proc,
+    identities: &std::collections::HashMap<i32, u64>,
+    anchor: impl Fn(&Proc) -> bool,
+    spared: impl Fn(&Proc) -> bool,
+    deadline: Instant,
+) -> bool {
+    let mut todo = vec![p.clone()];
+    let mut seen = HashSet::new();
+    while let Some(current) = todo.pop() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        if spared(&current) {
+            continue;
+        }
+        if anchor(&current) {
+            return true;
+        }
+        for pid in [current.parent, current.group, current.session] {
+            if let Some(&started) = identities.get(&pid).filter(|&&started| started <= current.started) {
+                if seen.insert(pid) {
+                    todo.extend(os::read(pid).filter(|up| up.started == started));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A browser opened from a chat can keep the mark. A detached process that
+/// also carries a display address is treated as a program the user opened.
+fn detached_chat_member(pid: i32, mark: &str) -> bool {
+    os::environment(pid).is_some_and(|env| holds(&env, mark) && !has_display(&env))
+}
+
+fn has_display(env: &[u8]) -> bool {
+    env.split(|b| *b == 0).any(|var| {
+        [b"DISPLAY=".as_slice(), b"WAYLAND_DISPLAY=".as_slice()]
+            .iter()
+            .any(|prefix| var.strip_prefix(*prefix).is_some_and(|value| !value.is_empty()))
+    })
+}
+
 /// What of the job (`listed`) the turn whose process was `cli` started, read
 /// once that process may have gone: what is in its process group or its
 /// session, which a turn's process leads (background/run.rs `spawn_turn`) and
