@@ -45,3 +45,56 @@ Code: 2.1.330 → 2.1.328.") or why it did nothing, in the core's words. If the
 current version is no longer the one you saw (a check installed another), it
 says so and the versions on the page are read again; look and press it again.
 Running sessions keep their version ([updates](updates.md#the-clis)).
+
+## Repairing Windows data folder permissions
+
+Luna logs the path when Windows denies a data folder permission change.
+Legacy objects can inherit permission to modify or delete them while
+their ACL can only be changed by an administrator. Run this repair as the
+ordinary Windows account that runs Luna.
+
+1. Quit Luna, its core and its managed CLIs, and keep them closed until
+   the repair finishes. Back up the dedicated Luna data folder. It needs
+   a protected, private NTFS ACL that gives your account Full Control
+   and passes it on to files and folders. The script checks this before
+   changing anything. Keep other users and processes from writing there.
+   The process check is a snapshot. File sharing rules refuse a copy
+   when the source is open for writing and can refuse a busy rename.
+   They cannot prevent Luna from starting after the check.
+2. Use **PowerShell 7.4 or later** (`pwsh`). On a Windows PC with WinGet,
+   install it with `winget install --id Microsoft.PowerShell --source winget`.
+   The [PowerShell installation guide](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows)
+   also explains the MSI option.
+3. Save [repair-windows-data.ps1](../../scripts/repair-windows-data.ps1) from
+   a trusted checkout or release source outside the data folder. Preview
+   the changes before applying them. Replace the example path with the
+   data folder named in the log.
+
+   ```powershell
+   pwsh -File .\repair-windows-data.ps1 -Data 'C:\path\to\Luna'
+   pwsh -File .\repair-windows-data.ps1 -Data 'C:\path\to\Luna' -Apply
+   ```
+
+The script refuses Apply from an elevated shell. Set-aside locks at
+the data root, including any old settings lock, stay in place. A single
+set-aside log is saved as `luna.log.old`. If that name is already taken
+or there are several set-aside logs, archive those logs under distinct
+names before retrying.
+
+For a loose `agents` directory the script copies the contents of regular
+notes into a fresh private directory and replaces the original directory.
+The dated `agents.old-*` backup keeps the entire original directory,
+including links, subdirectories and notes with named streams. If a
+swap was interrupted, the script stops and names its `.agents-repair-*`
+staging folder. Keep Luna closed. If `agents` is missing, restore the
+reported original `agents.old-*` folder to that name. Move the staged
+copy out of the data folder before rerunning the repair.
+
+A provider with exposed storage is moved whole to a dated
+`claude-cli.old-*` or `codex-cli.old-*` backup in the data root. This
+retains its binaries, state, and lock chains. Each move is a single
+rename. If the provider's live name is already absent, the move is
+complete. Once the repair succeeds, start Luna normally. Its downloads
+create new provider directories that inherit the protected root ACL.
+Check the dated backups before removing them yourself.
+They keep their original permissions and may remain exposed.

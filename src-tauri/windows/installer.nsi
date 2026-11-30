@@ -45,6 +45,7 @@
 ; takes the quotes off a tail that opens and ends with a quoted argument;
 ; and that restart started from the end of the install section rather than
 ; from .onInstSuccess, where a setup with a window cannot ask the shell.
+; Setup also refuses an elevated token before the install section.
 
 Unicode true
 ManifestDPIAware true
@@ -447,6 +448,18 @@ Function .onInit
   ${EndIf}
   ${If} $R9 != ""
     ; The updating Luna stopped its sessions before it ran this setup.
+    ${If} $UpdateMode = 1
+      StrCpy $R9 "$R9 Start Luna again to get your sessions back."
+    ${EndIf}
+    !insertmacro LunaRefuse
+  ${EndIf}
+  ; A user-level manifest does not drop the token of a manually elevated
+  ; setup. Refuse before it can create Administrators-owned files.
+  Push ""
+  Call LunaElevation
+  Pop $0
+  ${If} $0 != "0"
+    StrCpy $R9 "Run Luna Setup as your ordinary Windows user. Setup cannot install with administrator rights or an unreadable access token."
     ${If} $UpdateMode = 1
       StrCpy $R9 "$R9 Start Luna again to get your sessions back."
     ${EndIf}
