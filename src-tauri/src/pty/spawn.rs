@@ -187,6 +187,29 @@ pub(super) mod capture {
 
     static TAKEN: Mutex<BTreeMap<String, Option<Launch>>> = Mutex::new(BTreeMap::new());
 
+    #[cfg(unix)]
+    thread_local! {
+        static PTY_FIXTURE: std::cell::RefCell<Option<(String, portable_pty::CommandBuilder)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(unix)]
+    pub(super) fn use_pty_fixture(id: &str, cmd: portable_pty::CommandBuilder) {
+        PTY_FIXTURE.with(|fixture| *fixture.borrow_mut() = Some((id.to_string(), cmd)));
+    }
+
+    #[cfg(unix)]
+    pub(super) fn take_pty_fixture(id: &str) -> Option<portable_pty::CommandBuilder> {
+        PTY_FIXTURE.with(|fixture| {
+            let mut fixture = fixture.borrow_mut();
+            if fixture.as_ref().is_some_and(|(owner, _)| owner == id) {
+                fixture.take().map(|(_, cmd)| cmd)
+            } else {
+                None
+            }
+        })
+    }
+
     pub(in crate::pty) fn expect(id: &str) {
         TAKEN.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), None);
     }
@@ -265,13 +288,17 @@ pub(super) async fn spawn(
     launch: impl FnOnce() -> Result<Launch, String>,
 ) -> Result<Attached, String> {
     // Before anything of the launch is built: nothing runs as administrator.
-    // A test's captured launch is never run (`capture`), and only so may a
-    // test, elevated on CI's runners, get past.
+    // A captured launch runs nothing. A Unix unit test can supply a local
+    // fixture in place of the executable to exercise the PTY on CI.
     #[cfg(test)]
     let captured = capture::expected(&id);
     #[cfg(not(test))]
     let captured = false;
-    if !captured {
+    #[cfg(all(test, unix))]
+    let fixture = capture::take_pty_fixture(&id);
+    #[cfg(not(all(test, unix)))]
+    let fixture: Option<CommandBuilder> = None;
+    if !captured && fixture.is_none() {
         crate::elevation::guard()?;
     }
     let state = manager();
@@ -422,16 +449,24 @@ pub(super) async fn spawn(
 
     // Luna's own copy of the CLI (see cli.rs), nothing else; its version
     // directory held, like the account, until the process has exited.
-    let (exe, on_version) = crate::cli::launch(provider, Some(&id))?;
-    let mut cmd = CommandBuilder::new(exe);
-    cmd.args(&args);
+    let is_fixture = fixture.is_some();
+    let (mut cmd, on_version) = if let Some(cmd) = fixture {
+        (cmd, None)
+    } else {
+        let (exe, on_version) = crate::cli::launch(provider, Some(&id))?;
+        let mut cmd = CommandBuilder::new(exe);
+        cmd.args(&args);
+        (cmd, on_version)
+    };
     // An exiting Claude process removes its registry entry. Give a fresh
     // conversation a UUID we can still resolve when no hook or poll saw it.
     let claude_thread = (provider == Provider::Claude).then(|| {
         let thread = resume.clone().unwrap_or_else(|| {
             let h = crate::secret::random_hex(16);
             let thread = format!("{}-{}-4{}-8{}-{}", &h[..8], &h[8..12], &h[13..16], &h[17..20], &h[20..]);
-            cmd.args(["--session-id", &thread]);
+            if !is_fixture {
+                cmd.args(["--session-id", &thread]);
+            }
             thread
         });
         Arc::new(Mutex::new(thread))
@@ -461,14 +496,18 @@ pub(super) async fn spawn(
     }
     // The chat's mark, as a helper's turn has its own: off Windows its job is
     // what carries it too, so a shell that leaves the CLI's tree, group and
-    // session is still the chat's (keeper/ `marked`).
+    // session is still the chat's (keeper/ `marked`). A delayed sweep of an
+    // earlier launch must never match the chat's next CLI.
     #[cfg(unix)]
-    cmd.env(crate::keeper::MARK, crate::keeper::mark_of(&id));
+    let job_id = format!("{id}/{generation}");
+    #[cfg(windows)]
+    let job_id = &id;
+    #[cfg(unix)]
+    cmd.env(crate::keeper::MARK, crate::keeper::mark_of(&job_id));
 
     // Codex 0.171 loads a new worktree's config after creating the checkout
     // (tui/src/worktree_startup.rs). Its project layers are unknown here.
-    let login = matches!(args.as_slice(), [command] if command == "login");
-    let codex_compaction = if provider == Provider::Codex && !login && !args.iter().any(|arg| arg == "--worktree") {
+    let codex_compaction = if provider == Provider::Codex && !account_sign_in && !args.iter().any(|arg| arg == "--worktree") {
         crate::codex::compact::at_launch(&id, &account_path, &cwd)
     } else {
         None
@@ -503,7 +542,7 @@ pub(super) async fn spawn(
     // ever starts is listed with it.
     let job = pid.and_then(crate::procs::adopt).map(Arc::new);
     if let Some(job) = &job {
-        crate::procs::marked(job, &id);
+        crate::procs::marked(job, job_id.as_ref());
     }
     let mut killer = child.clone_killer();
     // Without both ends there is no session to run, and a CLI already started
@@ -516,7 +555,7 @@ pub(super) async fn spawn(
             return Err(e.to_string());
         }
     };
-    let child = Arc::new(Mutex::new(child));
+    let child = Arc::new(Mutex::new(ChatExit::new(child, &id, job.clone(), account_sign_in)));
 
     // A respawn is a new process and, for Codex, a new rollout file.
     if provider == Provider::Codex {
@@ -694,6 +733,9 @@ pub(super) async fn spawn(
             // of the session is on its way before the exit event goes out.
             drop(tx);
             let Ok(id) = emitter.join() else {
+                // The reader cannot publish or let the watcher rely on
+                // `alive` here. It still owes this launch its exit sweep.
+                let _ = exit_code(&child);
                 reader_end.finish(|| {});
                 return;
             };
@@ -742,29 +784,21 @@ pub(super) async fn spawn(
     // on Windows the pty's output stays open for as long as the pseudoconsole
     // does — so the reader never saw an end, the chat stayed "alive" and the
     // exit event never came. Watch the process instead, and when it is gone
-    // let go of the input end: the writer thread ends, takes the master and
-    // with it the pseudoconsole, and the reader sees its end as it should.
+    // sweep its job before letting go of the input end. A leftover can hold
+    // the output open, even off Windows. The writer then drops the master
+    // and with it the pseudoconsole, and the reader sees the end.
     {
         let id = id.clone();
-        let child = Arc::clone(&child);
         let alive = Arc::clone(&alive);
+        let child = Arc::clone(&child);
         std::thread::spawn(move || {
-            while alive.load(Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                let gone = child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().map(|s| s.is_some()).unwrap_or(true);
-                if !gone {
-                    continue;
-                }
-                // Timed for the canary here, within the second, not once the
-                // output that a process it left may hold open is read out.
-                crate::cli::session_exited(&id);
+            watch_exit(&child, &id, &alive, || {
                 let pm = manager();
                 let mut sessions = pm.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(s) = sessions.get_mut(&id).filter(|s| Arc::ptr_eq(&s.alive, &alive)) {
                     s.input_tx = Arc::new(InputTx::closed(&id));
                 }
-                break;
-            }
+            });
         });
     }
 
@@ -887,12 +921,95 @@ pub(super) fn say_exit(generations: &mut std::collections::HashMap<String, u64>,
     said::note(&format!("exit {id}"));
 }
 
-/// The child's exit code once it has exited, None if that cannot be read.
-/// Asked again and again rather than waited on: a wait holds the child's
-/// lock for as long as the process runs, and a shutdown asking whether it
-/// has exited (control.rs `shut_down`, before its kill) would wait on that
-/// lock for good where the output ended before the process did.
-fn exit_code(child: &Mutex<Box<dyn portable_pty::Child + Send + Sync>>) -> Option<u32> {
+/// The sole reaper for this launch. The output reader, process watch and
+/// explicit stops all poll it under the same lock. Until it has reaped the
+/// CLI its PID cannot belong to another child of the core.
+pub(super) struct ChatExit {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    job: Option<Arc<crate::procs::Job>>,
+    id: String,
+    login: bool,
+    status: Option<portable_pty::ExitStatus>,
+    #[cfg(unix)]
+    lost_child: bool,
+}
+
+impl ChatExit {
+    pub(super) fn new(
+        child: Box<dyn portable_pty::Child + Send + Sync>,
+        id: &str,
+        job: Option<Arc<crate::procs::Job>>,
+        login: bool,
+    ) -> Self {
+        Self {
+            child,
+            job,
+            id: id.to_string(),
+            login,
+            status: None,
+            #[cfg(unix)]
+            lost_child: false,
+        }
+    }
+
+    pub(super) fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        if let Some(status) = &self.status {
+            return Ok(Some(status.clone()));
+        }
+        // Off Windows a group still belongs to this CLI while it is
+        // unreaped. Holding the launch lock also keeps stop signals on the
+        // original child, whether they are sent by keys or by signal.
+        #[cfg(unix)]
+        if let Some(pid) = self.child.process_id() {
+            if self.lost_child {
+                return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+            }
+            match exited_unreaped(pid) {
+                Ok(false) => return Ok(None),
+                Ok(true) => self.sweep(Some(pid)),
+                Err(err) => {
+                    self.lost_child = err.raw_os_error() == Some(libc::ECHILD);
+                    return Err(err);
+                }
+            }
+            let status = self.child.wait().inspect_err(|_| self.lost_child = true)?;
+            self.status = Some(status.clone());
+            return Ok(Some(status));
+        }
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.sweep(self.child.process_id());
+        }
+        self.status = status.clone();
+        Ok(status)
+    }
+
+    fn sweep(&self, pid: Option<u32>) {
+        if self.login {
+            return;
+        }
+        let who = &self.id;
+        let Some((job, pid)) = self.job.as_deref().zip(pid) else {
+            crate::log::warn("pty", &format!("{who}: its CLI exited without a job to clean up"));
+            return;
+        };
+        let swept = crate::procs::end_exited_chat(job, pid);
+        if !swept.ended.is_empty() {
+            crate::log::info("pty", &format!("{who}: ended what its CLI left running: {}", swept.ended.join(", ")));
+        }
+        match swept.remaining {
+            Some(remaining) if !remaining.is_empty() => {
+                crate::log::warn("pty", &format!("{who}: its CLI exited with processes still in its job: {}", remaining.join(", ")));
+            }
+            None => crate::log::warn("pty", &format!("{who}: its CLI exited but its job could not be listed safely for cleanup")),
+            _ => {}
+        }
+    }
+}
+
+/// Poll rather than wait with the lock held: an explicit shutdown needs
+/// the same lock to decide whether it still has a process to signal.
+fn exit_code(child: &Mutex<ChatExit>) -> Option<u32> {
     loop {
         match child.lock().unwrap_or_else(|e| e.into_inner()).try_wait() {
             Ok(Some(status)) => return Some(status.exit_code()),
@@ -900,6 +1017,44 @@ fn exit_code(child: &Mutex<Box<dyn portable_pty::Child + Send + Sync>>) -> Optio
             Err(_) => return None,
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn watch_exit(child: &Mutex<ChatExit>, id: &str, alive: &AtomicBool, close_input: impl FnOnce()) {
+    while alive.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if matches!(child.lock().unwrap_or_else(|e| e.into_inner()).try_wait(), Ok(None)) {
+            continue;
+        }
+        // Timed for the canary here, while the last output may still be on
+        // its way.
+        crate::cli::session_exited(id);
+        close_input();
+        break;
+    }
+}
+
+#[cfg(unix)]
+fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    // SAFETY: waitid writes a siginfo_t. WNOWAIT leaves the child waitable
+    // for portable-pty to collect its status. A non-child is refused.
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    let result = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    if result == 0 {
+        // SAFETY: waitid fills the PID on an exit. Zero means nothing to reap.
+        let observed = unsafe { info.si_pid() };
+        return match observed {
+            0 => Ok(false),
+            found if found as u32 == pid => Ok(true),
+            _ => Err(std::io::Error::from_raw_os_error(libc::ECHILD)),
+        };
+    }
+    // Try again before reaping if the peek was interrupted.
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::Interrupted {
+        Ok(false)
+    } else {
+        Err(err)
     }
 }
 
@@ -1013,6 +1168,300 @@ fn split_dsr(carry: &mut Vec<u8>, chunk: &[u8]) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chat_cli_exit_ends_the_child_it_left_in_its_job() {
+        use std::io::Write;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        // Pipe input lets the test start the child only after it has a job
+        // and let the CLI exit only once the child really is in that job.
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/d", "/q", "/c"])
+                .raw_arg("set /p go= & start /b ping.exe -n 30 127.0.0.1 >nul & set /p stop= & exit /b 7")
+                .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            cmd
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            use std::os::unix::process::CommandExt;
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "read go; sleep 30 & read stop; exit 7"]).process_group(0);
+            cmd
+        };
+
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let pid = child.id();
+        let cli_started = crate::procs::started_of(pid).unwrap();
+        let job = Arc::new(crate::procs::adopt(pid).unwrap());
+        let child = Mutex::new(ChatExit::new(Box::new(child), "exited-child-test", Some(Arc::clone(&job)), false));
+        #[cfg(windows)]
+        let mut unrelated = crate::procs::testkit::Kids(vec![crate::procs::testkit::idler(30)]);
+        #[cfg(windows)]
+        let unrelated_job = crate::procs::testkit::job_of(&unrelated.0[0]);
+
+        input.write_all(b"start\r\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let members = || crate::procs::listed(Some(&job), Some(pid)).unwrap();
+        let name = if cfg!(windows) { "ping.exe" } else { "sleep" };
+        let left = loop {
+            if let Some((p, _)) = members().into_iter().find(|(_, exe)| exe.eq_ignore_ascii_case(name)) {
+                break p;
+            }
+            assert!(Instant::now() < deadline, "the CLI must have started {name} in its job");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert!(matches!(child.lock().unwrap().try_wait(), Ok(None)));
+
+        drop(input);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::procs::gone(pid, cli_started) {
+            assert!(Instant::now() < deadline, "the CLI must have exited on its own");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!crate::procs::gone(left.pid, left.started_ms), "the CLI left the child running");
+        let mut closed = false;
+        watch_exit(&child, "exited-child-test", &AtomicBool::new(true), || closed = true);
+        assert!(closed);
+        assert_eq!(exit_code(&child), Some(7));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::procs::gone(left.pid, left.started_ms) || !members().is_empty() {
+            assert!(Instant::now() < deadline, "the chat's job must be empty after its CLI exits");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        #[cfg(windows)]
+        {
+            assert!(unrelated.0[0].try_wait().unwrap().is_none(), "a process in another job must survive");
+            assert!(!crate::procs::children(Some(&unrelated_job), None).is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    fn within(mut ready: impl FnMut() -> bool, why: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "{why}");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pty_exit_is_swept_before_the_first_waiter_reaps_it() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        struct Idler(std::process::Child);
+        impl Drop for Idler {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let marked = |key: &str, has_display, child| {
+            let mut cmd = if child {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "(unset LUNA_JOB; exec sleep 30) & echo $!; wait"]).stdout(Stdio::piped());
+                cmd
+            } else {
+                let mut cmd = Command::new("sleep");
+                cmd.arg("30").stdout(Stdio::null());
+                cmd
+            };
+            cmd.env(crate::keeper::MARK, crate::keeper::mark_of(key))
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null());
+            if has_display {
+                cmd.env("DISPLAY", ":0");
+            }
+            // SAFETY: setsid is async-signal-safe. Each fixture is in its
+            // own session, as if it detached before the CLI went away.
+            unsafe { cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+            Idler(cmd.spawn().unwrap())
+        };
+        let key = "pty-before-reap/1";
+        let mut detached = marked(key, false, true);
+        let mut descendant_pid = String::new();
+        BufReader::new(detached.0.stdout.take().unwrap()).read_line(&mut descendant_pid).unwrap();
+        let descendant_pid = descendant_pid.trim().parse().unwrap();
+        let descendant_started = crate::procs::started_of(descendant_pid).unwrap();
+        let mut graphical = marked(key, true, false);
+        let mut next_launch = marked("pty-before-reap/2", false, false);
+
+        let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "trap '' HUP; read go; sleep 30 & read stop; exit 7"]);
+        cmd.env_remove(crate::keeper::MARK);
+        let cli = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let pid = cli.process_id().unwrap();
+        let job = Arc::new(crate::procs::adopt(pid).unwrap());
+        let mut input = pair.master.take_writer().unwrap();
+        input.write_all(b"start\n").unwrap();
+        let mut group_child = None;
+        within(
+            || {
+                group_child = crate::procs::listed(Some(&job), Some(pid)).unwrap().into_iter().next().map(|(process, _)| process);
+                group_child.is_some()
+            },
+            "the CLI started an unmarked process in its PTY session",
+        );
+        let group_child = group_child.unwrap();
+        crate::procs::marked(&job, key);
+        within(
+            || crate::procs::listed(Some(&job), Some(pid)).unwrap().iter().any(|(p, _)| p.pid == detached.0.id()),
+            "the detached process is in the launch's job by its mark",
+        );
+        assert!(crate::procs::listed(Some(&job), Some(pid)).unwrap().iter().any(|(p, _)| p.pid == descendant_pid));
+
+        struct CheckedReap {
+            cli: Box<dyn portable_pty::Child + Send + Sync>,
+            group_child: crate::procs::ProcRead,
+        }
+        impl std::fmt::Debug for CheckedReap {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("CheckedReap").field("pid", &self.cli.process_id()).finish()
+            }
+        }
+        impl portable_pty::ChildKiller for CheckedReap {
+            fn kill(&mut self) -> std::io::Result<()> {
+                self.cli.kill()
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                self.cli.clone_killer()
+            }
+        }
+        impl portable_pty::Child for CheckedReap {
+            fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+                panic!("a PTY child is reaped only after the shared exit check");
+            }
+            fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+                assert!(exited_unreaped(self.process_id().unwrap())?);
+                let p = self.group_child;
+                assert!(crate::procs::gone(p.pid, p.started_ms), "the group child was ended before the CLI was reaped");
+                self.cli.wait()
+            }
+            fn process_id(&self) -> Option<u32> {
+                self.cli.process_id()
+            }
+        }
+        let cli = Box::new(CheckedReap { cli, group_child });
+        let child = Mutex::new(ChatExit::new(cli, key, Some(job), false));
+        input.write_all(b"quit\n").unwrap();
+        // An explicit stop wins the first poll, before any reader or watcher.
+        within(
+            || child.lock().unwrap().try_wait().unwrap().is_some_and(|status| status.exit_code() == 7),
+            "the first waiter observed exit code 7",
+        );
+        assert_eq!(exit_code(&child), Some(7), "the reader gets the cached result");
+        assert!(detached.0.try_wait().unwrap().is_some());
+        assert!(
+            crate::procs::gone(descendant_pid, descendant_started),
+            "the detached process's child cleared the mark, so only its ancestry qualifies it"
+        );
+        assert!(graphical.0.try_wait().unwrap().is_none());
+        assert!(next_launch.0.try_wait().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_account_sign_in_pty_leaves_its_child_on_both_providers() {
+        use super::super::start::{ensure_claude_session, ensure_codex_session};
+        use std::time::Duration;
+
+        struct EndChild(crate::procs::ProcRead);
+        impl Drop for EndChild {
+            fn drop(&mut self) {
+                crate::procs::end(self.0.pid, self.0.started_ms);
+            }
+        }
+        for provider in [Provider::Claude, Provider::Codex] {
+            // As for the Accounts window, the PTY starts in the account
+            // folder. Use the actual provider launch with just its program
+            // replaced by a local shell that leaves a browser stand-in.
+            let id = format!("login:{}:pty-test", provider.as_str());
+            let folder = crate::paths::data_dir().join("accounts").join(format!("pty-sign-in-{}", provider.as_str()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.to_string_lossy().into_owned();
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "trap '' HUP; read start; sleep 30 </dev/null >/dev/null 2>&1 & read finish; exit 0"]);
+            capture::use_pty_fixture(&id, cmd);
+            let started = match provider {
+                Provider::Claude => crate::runtime::block_on(ensure_claude_session(
+                    id.clone(),
+                    path.clone(),
+                    path,
+                    "sonnet".into(),
+                    "medium".into(),
+                    "default".into(),
+                    false,
+                    None,
+                    None,
+                    Some(false),
+                    Some(false),
+                    None,
+                    None,
+                    None,
+                    None,
+                )),
+                Provider::Codex => crate::runtime::block_on(ensure_codex_session(
+                    id.clone(),
+                    path.clone(),
+                    path,
+                    None,
+                    "medium".into(),
+                    "on-request".into(),
+                    "read-only".into(),
+                    Some(false),
+                    None,
+                    true,
+                    Some(false),
+                    None,
+                    None,
+                    None,
+                    None,
+                )),
+            };
+            started.unwrap();
+            let (pid, job, end, input, cli) = {
+                let sessions = manager().sessions.lock().unwrap();
+                let session = &sessions[&id];
+                (
+                    session.pid,
+                    session.job.clone().unwrap(),
+                    Arc::clone(&session.reader_end),
+                    Arc::clone(&session.input_tx),
+                    Arc::clone(&session.child),
+                )
+            };
+            input.send(Input::Bytes(b"start\n".to_vec())).unwrap();
+            let mut leftover = None;
+            within(
+                || {
+                    leftover = crate::procs::listed(Some(&job), pid).unwrap().into_iter().next().map(|(p, _)| p);
+                    leftover.is_some()
+                },
+                "the sign-in terminal started the browser stand-in",
+            );
+            let leftover = EndChild(leftover.unwrap());
+            input.send(Input::Bytes(b"finish\n".to_vec())).unwrap();
+            drop(input);
+            assert!(end.wait(Duration::from_secs(5)), "the sign-in terminal reported its exit");
+            assert_eq!(exit_code(&cli), Some(0));
+            assert!(!crate::procs::gone(leftover.0.pid, leftover.0.started_ms), "{provider:?} preserves its sign-in child");
+            manager().sessions.lock().unwrap().remove(&id);
+            let _ = std::fs::remove_dir(&folder);
+        }
+    }
 
     /// The output read in pieces of any length and sent in events cut at
     /// any place, with bytes that are not UTF-8 and characters split across

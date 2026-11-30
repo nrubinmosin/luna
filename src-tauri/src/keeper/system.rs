@@ -73,21 +73,24 @@ pub(super) mod os {
     /// becomes of its number, so what is read after opening one is what will
     /// be signaled.
     pub fn signal(p: &Proc, which: i32) {
+        signal_checked(p, which, |_| true);
+    }
+
+    pub fn signal_checked(p: &Proc, which: i32, member: impl FnOnce(&Proc) -> bool) -> bool {
+        let same_member = || super::current_member(p, member);
         // SAFETY: plain system calls; the descriptor opened here is closed here,
         // and a null siginfo is what a plain signal takes.
         unsafe {
             let fd = libc::syscall(libc::SYS_pidfd_open, p.pid, 0);
             if fd < 0 {
                 // A kernel before 5.3: as close to the signal as it gets.
-                if super::is_still(p) {
-                    libc::kill(p.pid, which);
-                }
-                return;
+                return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS)
+                    && same_member()
+                    && libc::kill(p.pid, which) == 0;
             }
-            if super::is_still(p) {
-                libc::syscall(libc::SYS_pidfd_send_signal, fd, which, std::ptr::null::<libc::siginfo_t>(), 0);
-            }
+            let sent = same_member() && libc::syscall(libc::SYS_pidfd_send_signal, fd, which, std::ptr::null::<libc::siginfo_t>(), 0) == 0;
             libc::close(fd as i32);
+            sent
         }
     }
 }
@@ -192,10 +195,12 @@ pub(super) mod os {
 
     /// There is no pidfd here: as close to the signal as it gets.
     pub fn signal(p: &Proc, which: i32) {
-        if super::is_still(p) {
-            // SAFETY: a plain signal, to a process just seen to be this one.
-            unsafe { libc::kill(p.pid, which) };
-        }
+        signal_checked(p, which, |_| true);
+    }
+
+    pub fn signal_checked(p: &Proc, which: i32, member: impl FnOnce(&Proc) -> bool) -> bool {
+        // SAFETY: a plain signal, to a process just seen to be this one.
+        super::current_member(p, member) && unsafe { libc::kill(p.pid, which) == 0 }
     }
 
     /// The kernel may leave the environment out for a process signed as
@@ -241,6 +246,9 @@ pub(super) mod os {
         None
     }
     pub fn signal(_p: &Proc, _which: i32) {}
+    pub fn signal_checked(_p: &Proc, _which: i32, _member: impl FnOnce(&Proc) -> bool) -> bool {
+        false
+    }
 }
 
 pub(super) fn holds(environment: &[u8], mark: &str) -> bool {
@@ -266,7 +274,11 @@ fn environment_of_procargs(args: &[u8]) -> Option<&[u8]> {
 
 /// Whether a pid is still the process that was looked at.
 pub(super) fn is_still(p: &Proc) -> bool {
-    os::read(p.pid).is_some_and(|now| now.started == p.started)
+    current_member(p, |_| true)
+}
+
+fn current_member(p: &Proc, member: impl FnOnce(&Proc) -> bool) -> bool {
+    os::read(p.pid).is_some_and(|now| now.started == p.started && member(&now))
 }
 
 #[cfg(test)]

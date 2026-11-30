@@ -256,7 +256,7 @@ struct Session {
     killer: Box<dyn ChildKiller + Send + Sync>,
     /// For asking whether the process is still there without blocking on it;
     /// the reader thread shares it to collect the exit code.
-    child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
+    child: Arc<Mutex<spawn::ChatExit>>,
     scrollback: Arc<Mutex<Scrollback>>,
     /// Its screen as last drawn from that output (see `Drawn`).
     drawn: Arc<Mutex<Drawn>>,
