@@ -8,6 +8,72 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-01
+
+Quitting, updating or restarting Luna keeps a Claude Code chat's
+worktree, a lead hears its helpers while its own subagents work, a chat
+that exits on its own stops what it left running, and a helper's
+leftovers no longer keep the PC awake after a core restart. This update
+is still run by the old Luna: before installing it, give each Claude
+Code worktree chat a change git sees, such as a new file at its root.
+
+### Added
+
+- A send to a Claude Code helper that is inside a tool call (a long command,
+  a subagent) says so in its result, `behindTool`: which tool, since when it
+  has run, and that a send with `interrupt: true` asks to stop the turn instead.
+- The user guide says how to go on with a chat on another account by hand, and
+  what stays behind: its helpers on the old account, its scratchpad where it was.
+
+### Changed
+
+- The spawn tool and the agents' guide say that `constraints` bind a helper and
+  everything under it for good, so they are for invariants; a ban for one task
+  goes in the prompt.
+- The agents' guide names `LUNA_SESSION_ID` as the session id for a project's
+  scripts on both CLIs; the CLIs' own session variables are not Luna's to promise.
+
+### Fixed
+
+- Luna shows provider-blocked Claude Code accounts with the reason, skips
+  them when choosing accounts, and refuses new chats and helpers on them
+  until a model replies again. Account refusals cannot trigger a CLI rollback.
+- A chat that exits on its own stops the background processes it left in its job.
+- Codex chats and helpers run project hooks from their first start under
+  Luna's trusted roots. A new session can pick up hook edits. A helper's
+  spawn result lists untrusted project hooks.
+- On Windows, Luna can list the processes a helper left running across a core
+  restart and release its awake hold once they exit.
+- A lead hears of a helper's answer while its own background subagent runs
+  shells or monitors of its own. Before, the end of one of those kept the
+  lead from its notices until its next turn ended, which could be hours.
+- A notice that says a helper's job is running names what that job holds
+  when the notice goes onto a lead's input or into a chat, including a notice
+  that waited for its lead's turn to end, rather than what was read when the
+  notice was put together. A job that cannot be listed then is said to run,
+  with no names.
+- Low-contrast terminal text in 24-bit or 256-color output, including
+  Claude Code's question title, stays readable in both Luna themes.
+- Luna leaves quarantined lock files at their existing names and logs a
+  link to a one-time repair when Windows denies a data folder ACL change.
+- The Windows repair backs up exposed managed CLI folders intact so Luna
+  can download fresh copies under a private data root.
+- Windows Setup refuses an elevated launch before it writes install files.
+- An elevated Luna refuses to begin a Windows update before stopping sessions.
+- Quitting Luna, updating it or restarting its core no longer removes a Claude
+  Code chat's worktree and the worktrees nested in it: Luna ends Claude Code
+  with a signal that runs its exit hooks and keeps the worktree, and the chat
+  resumes in it at the next start. This holds from the next update on: the
+  update from 0.23.0 or earlier is run by the old Luna, which quits Claude
+  Code the old way. Before it, give each worktree chat's worktree a change
+  git sees (a new file at its root that git does not ignore, a changed file or
+  a commit): Claude Code then asks, and the old Luna keeps the worktree.
+- Deleting a running Claude Code chat whose worktree is clean lets Claude Code
+  finish removing it instead of killing it halfway after 10 seconds. The
+  dialog closes at once, a notice says whose worktree is being removed, and
+  Luna waits for it before quitting; an update waits until it is done. A chat
+  deleted while not running keeps its worktree.
+
 ## [0.23.0] - 2026-11-25
 
 Pane title bars show the folder a chat was started in, Ctrl+Tab skips
@@ -2261,7 +2327,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/nrubinmosin/luna/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/nrubinmosin/luna/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/nrubinmosin/luna/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/nrubinmosin/luna/compare/v0.20.2...v0.21.0
