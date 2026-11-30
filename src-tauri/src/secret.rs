@@ -499,6 +499,17 @@ pub mod acl {
         }
     }
 
+    /// CI's elevated token can give new files to Administrators. Fixtures
+    /// for an ordinary core's files use the user's own SID.
+    #[cfg(test)]
+    pub(crate) fn own_for_test(path: &Path) -> io::Result<()> {
+        let user = user_sid()?;
+        if maker_sid()? != user {
+            set_owner(path, &user)?;
+        }
+        Ok(())
+    }
+
     /// Writes `sddl`'s DACL on `path`, `inherit` saying whether it is
     /// protected from what is above it or takes that in as well.
     fn set_dacl(path: &Path, sddl: &str, inherit: OBJECT_SECURITY_INFORMATION) -> io::Result<()> {

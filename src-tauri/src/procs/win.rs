@@ -18,6 +18,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
 
+#[path = "win/keep.rs"]
+mod keep;
+pub use keep::{keep_job, keeper_from_args, JobSession, KeeperRelease, KeptJob, Pickup, KEPT_JOBS_DIR};
+
 pub struct Job(HANDLE);
 // A job handle is a kernel object; any thread may query or close it.
 unsafe impl Send for Job {}
@@ -26,9 +30,21 @@ unsafe impl Sync for Job {}
 impl Drop for Job {
     fn drop(&mut self) {
         let_go(self);
-        // SAFETY: the handle was returned by CreateJobObjectW and is closed once.
+        // SAFETY: this Job owns the created or duplicated handle.
         unsafe {
             let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+impl Job {
+    /// Closes another copy without changing the job's limits for its owner.
+    pub fn close_handle(self) {
+        let handle = self.0;
+        std::mem::forget(self);
+        // SAFETY: the copy owns the open handle, now closed exactly once.
+        unsafe {
+            let _ = CloseHandle(handle);
         }
     }
 }
@@ -92,20 +108,10 @@ pub fn await_environment(_pid: u32) {}
 /// And this: a Job Object holds what a chat's CLI starts, whatever it does.
 pub fn marked(_job: &Job, _id: &str) {}
 
-/// The tie needs no process of its own here.
-pub fn keeper_from_args() -> bool {
-    false
-}
-
 /// The job's handle closed as a dying process's is, no `let_go` first.
 #[cfg(test)]
 pub fn close_as_in_a_death(job: Job) {
-    let h = job.0;
-    std::mem::forget(job);
-    // SAFETY: the handle is open, and `forget` keeps `Drop` from closing it again.
-    unsafe {
-        let _ = CloseHandle(h);
-    }
+    job.close_handle();
 }
 
 /// Puts a freshly spawned process into a job of its own. None when Windows

@@ -104,6 +104,8 @@ const OWN_NAMES: &[&str] = &[
     "handoffs",
     "helpers.json",
     "hooks",
+    #[cfg(windows)]
+    crate::procs::KEPT_JOBS_DIR,
     "library",
     "library-backups",
     // 0.19's, taken out at the library's first pass (library/files.rs).
@@ -155,6 +157,10 @@ const OWN_NAMES: &[&str] = &[
 #[cfg_attr(not(windows), allow(dead_code))]
 fn lunas_own(name: &str, exe: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    #[cfg(windows)]
+    if lower.strip_prefix("kept-job-").is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return true;
+    }
     lower == exe.to_ascii_lowercase()
         || lower == "uninstall.exe"
         || lower.starts_with(".luna-write-probe-")
@@ -702,6 +708,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let install = base.join("Luna");
         std::fs::create_dir_all(install.join("webview")).unwrap();
+        let receipts = install.join(crate::procs::KEPT_JOBS_DIR);
+        std::fs::create_dir_all(&receipts).unwrap();
+        std::fs::write(receipts.join("0123456789abcdef0123456789abcdef"), "").unwrap();
         for f in [exe.as_str(), "uninstall.exe", "settings.json"] {
             std::fs::write(install.join(f), "").unwrap();
         }
