@@ -406,6 +406,9 @@ pub(super) async fn spawn(
     // Luna's own copy of the CLI (see cli.rs), nothing else; its version
     // directory held, like the account, until the process has exited.
     let (exe, on_version) = crate::cli::launch(provider, Some(&id))?;
+    // Claude Code at a version seen to say so is watched for its worktree's
+    // removal on its way out (removal.rs).
+    let watch_exit = super::removal::watched(provider, crate::cli::session_version(&id).as_deref());
     let mut cmd = CommandBuilder::new(exe);
     cmd.args(&args);
     // A throwaway account of the test build's may ask for a stand-in instead
@@ -547,9 +550,11 @@ pub(super) async fn spawn(
     let alive = Arc::new(AtomicBool::new(true));
     let reader_end = Arc::new(ReaderEnd::default());
     let last_output_ms = Arc::new(AtomicU64::new(now_ms()));
+    let removing = Arc::new(AtomicBool::new(false));
 
     {
         let id = id.clone();
+        let removing = Arc::clone(&removing);
         let scrollback = Arc::clone(&scrollback);
         let drawn = Arc::clone(&drawn);
         let modes = Arc::clone(&modes);
@@ -607,6 +612,7 @@ pub(super) async fn spawn(
             let mut carry: Vec<u8> = Vec::new();
             // The emitter has fallen behind once: said once a session.
             let mut behind = false;
+            let mut exit_line = watch_exit.then(super::removal::ExitLine::default);
             'read: loop {
                 match reader.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
@@ -620,6 +626,15 @@ pub(super) async fn spawn(
                         };
                         if thread_changed {
                             crate::agents::observe_transcript(&transcript_session);
+                        }
+                        // Latched as it comes, before anything else is read:
+                        // whatever ends the session goes by it from here.
+                        if exit_line.as_mut().is_some_and(|w| w.feed(&chunk[..n])) {
+                            exit_line = None;
+                            removing.store(true, Ordering::SeqCst);
+                            let who = crate::agents::label(&transcript_session);
+                            crate::log::info("pty", &format!("{who} says it is removing its worktree"));
+                            manager().publish_removals();
                         }
                         let pieces = split_dsr(&mut carry, &chunk[..n]);
                         let last = pieces.len() - 1;
@@ -683,6 +698,9 @@ pub(super) async fn spawn(
             crate::log::info("pty", &format!("session {} exited, code {code:?}", crate::agents::label(&id)));
             let pm = manager();
             reader_exited(&id, generation, code, &reader_end);
+            if removing.load(Ordering::SeqCst) {
+                pm.publish_removals();
+            }
             // The entry stays, for as long as the chat does: its transcript, its
             // folder and its last screen are still asked for (luna_message_list, the
             // exit notice, deleting it). What only a running session needs
@@ -761,6 +779,7 @@ pub(super) async fn spawn(
             draft_seen: Arc::new(Mutex::new((0, false))),
             held_keys: Arc::new(Mutex::new(None)),
             stashing: Arc::new(AtomicBool::new(false)),
+            removing,
         },
     )?;
     drop(launching);

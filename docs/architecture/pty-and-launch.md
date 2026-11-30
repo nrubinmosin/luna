@@ -416,10 +416,38 @@ without a deadline) is gone with the bypass it needed on Codex.
   its shutdown runs its exit hooks and never the removal. Codex gets the keys
   on every end: it removes no worktree on exit.
 - `shut_down` waits `GRACE` (10 s) for the CLI to go, then ends its tree.
-  The one exception is a deleted chat's Claude Code that has written
-  "Removing worktree" since the keys: it is waited for up to `REMOVAL_WAIT`
-  (11 minutes, its own 10-minute budget and its exit hooks), as a kill cut a
-  large removal short and left the tree half deleted.
+  A removal Claude Code has begun is never cut. The session's reader
+  latches the line Claude Code writes as it begins one (`pty/removal.rs`:
+  "Removing worktree…" alone on a line of the main screen, from the first
+  column, for Claude Code since 2.1.332, the version seen to write it), so
+  it counts however far it has scrolled since. A session already removing
+  (the person's `/exit` just before) is sent nothing, neither keys nor
+  signal: 2.1.332 stops waiting for its removal on SIGBREAK, SIGTERM or
+  SIGHUP. The latch is read again right before the kill, and a removing
+  session is handed on instead (`see_removal_out`): a thread of its own
+  waits for its exit, then the rest of a delete follows (its exit said, the
+  chat's registry entry, token and files cleared). While it runs the chat is
+  listed as removing (`PtyManager::removals`, the window's notice by the
+  `pty://removing` event), and the delete's dialog has closed. At
+  `REMOVAL_WAIT` (11 minutes: 2.1.332's 10-minute budget and its exit
+  hooks) it is logged and left running, not killed, with its terminal held
+  for as long as the core is up. Past its grace, a deleted chat's Claude Code
+  is also held off the kill while a git of its own runs (`git_under`,
+  `GIT_QUIET`), up to `REMOVAL_WAIT`: its look over a large worktree can
+  outlast the grace, and a version that words the line otherwise still
+  removes with git.
+- A core leaving (`coreproc::leave`, `see_removals_out`) waits up to
+  `REMOVAL_WAIT` for the removals under way, and for the deletes still asking
+  their CLI to go (`PtyManager::asking`), any of which may begin one: it holds
+  each session's terminal, and its end would close them mid-removal. A
+  chat's job is not tied to the core (procs/), so untying it would save
+  nothing; the terminal is what ends the CLI. Its answer to the window's
+  shutdown carries how many it waits for, and so does a second answer as it
+  begins to wait, after the sessions' stop; the window waits as long before
+  it kills the core (`corelink::stop_as`). An
+  update's stop is refused while one runs, before it stops anything, and
+  called off where one began during it (the person's `/exit`), with a reason
+  naming the chats. A PC going down does not wait.
 - A session's exit goes by its chat id, with its spawn number. Whoever takes
   a session out of the map (a delete, a kill, a start over a session that
   exited by itself) waits under the gate, up to 5 s (`READER_WAIT`), for its
@@ -449,8 +477,13 @@ without a deadline) is gone with the bypass it needed on Codex.
 | ConPTY waiting on a cursor answer | answered by the core |
 | Worktree of a resumed Codex chat gone | start fails, nothing re-creates it |
 | Claude Code ignores the stop's signal (not yet listening, hung) | killed at `GRACE` with its tree, its exit hooks unrun; the worktree stays, its lock left to the next start to take over |
-| A person's own `/exit` or Ctrl+C is removing the worktree as Luna stops the session | the signal interrupts the removal ("it may be partly deleted"), as the person's own Ctrl+C would not; Luna cannot tell it from the screen before it signals |
-| A deleted chat's removal outlasts `REMOVAL_WAIT` | killed, the tree left half removed, as Claude Code's own budget has run out by then |
-| Luna quits while a deleted chat's worktree is still being removed | the core's stop does not wait for it (the session is out of the map), and a core past its stop's wait is killed with its tree: the removal can be cut short |
-| A deleted chat's Claude Code never writes "Removing worktree" (another version's wording) | killed at `GRACE`: a large removal is cut short |
+| Claude Code has not yet installed its SIGBREAK handler when the stop comes (just launched) | Ctrl+Break's default action ends it at once, its exit hooks unrun, as a kill would; its worktree stays. The fullscreen "pending" record it may leave costs the next launch its renderer, which the keys were brought in to avoid |
+| A removal begins after the latch's last look and before the kill | the latch is read again right before the kill, which then does not come |
+| A delete's removal begins after `GRACE` (a slow look over a large worktree) | held off the kill while Claude Code's git runs; one whose look runs no git for `GIT_QUIET` at a time is killed |
+| A Claude Code version words the line otherwise | not latched: Luna falls back to the git hold-off, and a stop signals it as before. The line is checked at each CLI upgrade (`docs/cli-compatibility.md`) |
+| A removal outlasts `REMOVAL_WAIT` | logged and left running, not killed; no longer waited for, so a core leaving after it closes its terminal |
+| The core crashes or is killed during a removal | the terminal goes with the core, and the removal with it: nothing in Luna can hold it |
+| A removal is under way as Luna quits or the core restarts | the core waits for it before it leaves, and the window waits with the core, up to `REMOVAL_WAIT` past its usual `STOP_WAIT` |
+| A removal is under way as an update starts | the update is refused before anything stops, naming the chats; it can be installed once the notice is gone |
+| An older window (before this change) stops a core that waits for a removal | it kills the core at its own `STOP_WAIT` (30 s), cutting the removal short |
 | Hook shell cannot parse the command | prevented by quoting; a failing hook lets the call go ahead |

@@ -158,11 +158,15 @@ pub mod event {
     /// The background helpers changed: every row, as `background_helpers`
     /// answers (background/rows.rs `changed`).
     pub const HELPERS: &str = "agent://background";
+    /// Claude Code is removing these chats' worktrees on its way out, let
+    /// finish by the core: `[{ id, name }]`, every time it changes (pty/mod.rs
+    /// `publish_removals`), stamped with the core that sent it.
+    pub const PTY_REMOVING: &str = "pty://removing";
 
     /// Every event the inbox takes beside the desktop's and the status bar's
     /// (`desktop::event`, `status::event`); any other is dropped before it is
     /// queued (`wants`). A view that listens to a new event adds it here.
-    pub const ALL: &[&str] = &[CORE_STATE, PTY_EXIT, PTY_INPUT_REFUSED, START_OVER, NOTIFY, STATE_SAVED, HELPERS];
+    pub const ALL: &[&str] = &[CORE_STATE, PTY_EXIT, PTY_INPUT_REFUSED, START_OVER, NOTIFY, STATE_SAVED, HELPERS, PTY_REMOVING];
     /// Of those, the ones where only the latest counts: one waits in the
     /// inbox at most, a newer replacing it, and where the payload carries a
     /// `revision`, an older one never replacing a newer (`Mailbox::event`).

@@ -37,14 +37,19 @@ is the CLI's:
   included, and the chat resumes in it at the next start. Luna ends Claude Code
   with a signal rather than its quit keys, so it runs its exit hooks and leaves
   its worktree alone.
-- **Deleting the chat:** Claude Code leaves as it would on your own Ctrl+C. A
-  worktree git sees as clean (no change to a tracked file, no new file git
-  would add, no commit) in a session you never named is removed, its branch
-  with it, and what git ignores in it goes too: nested worktrees under its
-  `.claude/worktrees/` among them. Anything else is kept: its "Exiting worktree
-  session" question is answered Keep. Luna waits for a removal to finish rather
-  than cut it short. To keep a clean worktree, commit to it, or leave a file
-  git would add in it, before you delete the chat.
+- **Deleting a running chat:** Claude Code leaves as it would on your own
+  Ctrl+C. A worktree git sees as clean (no change to a tracked file, no new
+  file git would add, no commit) in a session you never named is removed, its
+  branch with it, and what git ignores in it goes too: nested worktrees under
+  its `.claude/worktrees/` among them. Anything else is kept: its "Exiting
+  worktree session" question is answered Keep. To keep a clean worktree,
+  commit to it, or leave a file git would add in it, before you delete the
+  chat. A removal is never cut short: the delete dialog closes, a notice says
+  whose worktree Claude Code is removing until it is done, and Luna waits for
+  it before it quits, and an update waits too.
+- **Deleting a chat that is not running:** nothing is removed. No Claude Code
+  runs to leave, and Luna does not start one only to delete its worktree:
+  remove it yourself with `git worktree remove` if you no longer want it.
 - **Codex** keeps its worktree whichever way the chat ends: Codex removes one
   only when you pick Remove in its own worktree picker.
 

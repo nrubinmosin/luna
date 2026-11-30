@@ -1976,3 +1976,26 @@ fn the_gsync_offer_asks_until_answered(cx: &mut TestAppContext) {
     w.ws(|w, cx| w.choose("gsync", "turn-off", cx));
     assert!(w.models.workspace.read_with(w.cx, |w, _| w.notices().iter().all(|n| n.key != "gsync" && n.key != "gpu")));
 }
+
+/// The core's word on the worktrees Claude Code is removing shows as a
+/// notice naming the chats, until it says none is. A word from a core since
+/// replaced says nothing of now, and a core gone takes its notice along.
+#[gpui::test]
+fn the_worktrees_being_removed_show_until_done(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    let removing = |w: &mut W<'_>, mut rows: Value, up: u64| {
+        crate::status::event::stamp(event::PTY_REMOVING, &mut rows, up);
+        w.event(event::PTY_REMOVING, rows);
+    };
+    removing(&mut w, json!([{ "id": "c-gone", "name": "fix the build" }]), 1);
+    let text = w.notice_of("removing").expect("shown");
+    assert!(text.contains("\"fix the build\""), "{text}");
+    removing(&mut w, json!([]), 1);
+    assert_eq!(w.notice_of("removing"), None, "done");
+    removing(&mut w, json!([{ "id": "c-gone", "name": null }]), 7);
+    assert_eq!(w.notice_of("removing"), None, "another core's word");
+    removing(&mut w, json!([{ "id": "c-gone", "name": null }]), 1);
+    assert!(w.notice_of("removing").is_some_and(|t| t.contains("c-gone")), "named by its id where it has no name");
+    w.core(down(2));
+    assert_eq!(w.notice_of("removing"), None, "gone with its core");
+}

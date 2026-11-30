@@ -23,6 +23,7 @@ mod control;
 pub(crate) use control::tests::notice_terminal;
 pub(crate) mod folder;
 pub(crate) mod probe;
+mod removal;
 mod screen;
 mod spawn;
 #[cfg(any(test, luna_test))]
@@ -31,7 +32,7 @@ mod start;
 
 pub(crate) use control::{
     delete_session, kill_orphan, kill_session, kill_tree, orphan_live, orphan_sessions, resize_session, stop_all_sessions,
-    update_called_off, write_session, KeyHold, GRACE,
+    update_called_off, write_session, KeyHold, GRACE, REMOVAL_WAIT,
 };
 pub(crate) use folder::folder_refusal;
 pub(crate) use probe::{
@@ -304,6 +305,10 @@ struct Session {
     /// The person has pressed Claude Code's Ctrl+S, and a draft of theirs may
     /// be stashed, to come back unasked (see `has_draft`).
     stashing: Arc<AtomicBool>,
+    /// Claude Code has said it is removing its worktree on its way out,
+    /// latched by the reader as the line came (`removal::ExitLine`): ending
+    /// it now would leave the tree half deleted (control.rs `shut_down`).
+    removing: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -325,6 +330,15 @@ pub struct PtyManager {
     /// it under the same lock (`next_generation`, `retire`): an exit said
     /// late cannot land on the session after it, and none is said twice.
     generations: Mutex<HashMap<String, u64>>,
+    /// The sessions out of the map whose Claude Code is being let finish
+    /// removing its worktree (control.rs `see_removal_out`), by chat id, with
+    /// the chat's name as it stood: a core leaving waits for them
+    /// (`wait_for_removals`), and an update's stop refuses while one runs.
+    removals: Mutex<HashMap<String, Option<String>>>,
+    /// Deletes whose CLI is being asked to go by its keys (`Quit::Exit`),
+    /// out of the map and not yet gone or removing: any may begin removing
+    /// its worktree, so a core leaving waits them out too.
+    asking: std::sync::atomic::AtomicUsize,
 }
 
 /// This core's own mark, random and new in every core run: with a session's
@@ -390,6 +404,10 @@ pub fn manager() -> &'static PtyManager {
     M.get_or_init(PtyManager::default)
 }
 
+/// The event naming the chats whose worktrees are being removed
+/// (`PtyManager::publish_removals`): `[{ id, name }]`, every time it changes.
+pub(crate) const REMOVING_EVENT: &str = "pty://removing";
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -451,6 +469,58 @@ impl PtyManager {
     pub fn live_count(&self) -> usize {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions.values().filter(|s| s.alive.load(Ordering::SeqCst)).count()
+    }
+
+    /// The chats whose Claude Code is removing its worktree now, each by id
+    /// and name: those let finish out of the map (`removals`), and those
+    /// whose removal began in it on the person's own exit (`/exit`).
+    pub fn removals_under_way(&self) -> Vec<(String, Option<String>)> {
+        let mut out: Vec<(String, Option<String>)> =
+            self.removals.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, name)| (id.clone(), name.clone())).collect();
+        let in_map: Vec<String> = {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions
+                .iter()
+                .filter(|(_, s)| s.alive.load(Ordering::SeqCst) && s.removing.load(Ordering::SeqCst))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        // Named with the session map let go: no path holds both locks.
+        for id in in_map {
+            if !out.iter().any(|(o, _)| *o == id) {
+                let name = crate::agents::chat_name(&id);
+                out.push((id, name));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Tells the window which chats' worktrees are being removed now
+    /// (`removals_under_way`), shown as a notice until none is.
+    fn publish_removals(&self) {
+        let rows: Vec<serde_json::Value> =
+            self.removals_under_way().into_iter().map(|(id, name)| serde_json::json!({ "id": id, "name": name })).collect();
+        crate::emit::to_ui(REMOVING_EVENT, rows);
+    }
+
+    /// The removals a core leaving would wait for (`wait_for_removals`):
+    /// those under way, and the deletes still asking their CLI to go, any of
+    /// which may begin one (`asking`).
+    pub fn removals_pending(&self) -> usize {
+        self.removals_under_way().len() + self.asking.load(Ordering::SeqCst)
+    }
+
+    /// Waits up to `within` for every removal let finish out of the map
+    /// (`removals`) to be over, and every delete still asking its CLI to go
+    /// (`asking`) to be through asking, and how many were not.
+    pub fn wait_for_removals(&self, within: std::time::Duration) -> usize {
+        let deadline = std::time::Instant::now() + within;
+        let left = || self.removals.lock().unwrap_or_else(|e| e.into_inner()).len() + self.asking.load(Ordering::SeqCst);
+        while left() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        left()
     }
 
     pub fn alive(&self, id: &str) -> bool {

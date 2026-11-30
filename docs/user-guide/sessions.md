@@ -12,7 +12,9 @@
   background helper turns are stopped, then the core and the window go. Claude
   Code is asked by a signal, which runs its exit hooks and keeps a chat's
   worktree for it to resume in (deleting the chat is what lets Claude Code
-  remove a clean one); Codex gets the keys a delete sends. A core still there 30 seconds later is killed with everything
+  remove a clean one); Codex gets the keys a delete sends. Where Claude Code is
+  removing a worktree (a chat just deleted, or your own `/exit`), Luna is not
+  gone until that is done. A core still there 30 seconds later is killed with everything
   it started.
 - **Restart window** in the tray starts only the window over (terminals drawing
   garbage, say): the core and its sessions keep running, turns in progress
