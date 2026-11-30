@@ -117,6 +117,81 @@ fn made_calls(e: &mut Entry, v: &Value) {
     }
 }
 
+/// The tool calls of a Claude Code turn's main thread under way
+/// (`Run::open_tools`): each `tool_use` of its own `assistant` message, until
+/// a `user` message of its own carries that call's `tool_result`. A
+/// subagent's calls (`parent_tool_use_id` set) are inside the one of its
+/// parent's that started it. A call its CLI asks permission for starts when
+/// the answer is echoed back (2.1.325: a `control_response` with the
+/// request's id); a Bash call when its task starts (`task_started` with its
+/// `tool_use_id`). None is under way once the turn's `result` is out.
+fn track_open_tools(run: &mut Run, v: &Value, now: u64) {
+    let own = v["parent_tool_use_id"].is_null();
+    let blocks = || v["message"]["content"].as_array().into_iter().flatten();
+    let call = |run: &mut Run, id: Option<&str>| -> Option<usize> { id.and_then(|id| run.open_tools.iter().position(|t| t.id == id)) };
+    match (v["type"].as_str(), v["subtype"].as_str()) {
+        (Some("assistant"), _) if own => {
+            for b in blocks().filter(|b| b["type"] == "tool_use") {
+                if let Some(id) = b["id"].as_str().filter(|c| !run.open_tools.iter().any(|t| t.id == *c)) {
+                    let name = b["name"].as_str().unwrap_or("?").to_string();
+                    run.open_tools.push(OpenTool { id: id.to_string(), name, since_ms: now, asked: None });
+                }
+            }
+        }
+        (Some("user"), _) if own => {
+            let answered: Vec<&str> = blocks().filter(|b| b["type"] == "tool_result").filter_map(|b| b["tool_use_id"].as_str()).collect();
+            run.open_tools.retain(|t| !answered.contains(&t.id.as_str()));
+        }
+        (Some("control_request"), _) => {
+            let Some((request, asked)) = permission_request(v) else { return };
+            if let Some(i) = call(run, asked["tool_use_id"].as_str()) {
+                run.open_tools[i].asked = Some(request);
+            }
+        }
+        (Some("control_response"), _) => {
+            let answer = v["response"]["request_id"].as_str();
+            for t in run.open_tools.iter_mut().filter(|t| answer.is_some() && t.asked.as_deref() == answer) {
+                t.asked = None;
+                t.since_ms = now;
+            }
+        }
+        // Withdrawn, the ask holds the call up no longer.
+        (Some("control_cancel_request"), _) => {
+            let request = v["request_id"].as_str();
+            for t in run.open_tools.iter_mut().filter(|t| request.is_some() && t.asked.as_deref() == request) {
+                t.asked = None;
+                t.since_ms = now;
+            }
+        }
+        (Some("system"), Some("task_started")) => {
+            if let Some(i) = call(run, v["tool_use_id"].as_str()) {
+                run.open_tools[i].since_ms = now;
+            }
+        }
+        (Some("result"), _) => run.open_tools.clear(),
+        _ => {}
+    }
+}
+
+/// What text `qid` sent to helper `id` waits behind: the tool call its
+/// Claude Code turn has been in longest, by name, and for how long in ms
+/// (`track_open_tools`). Only while that text is on the turn's stdin, not yet
+/// taken in, and the turn's process is neither gone nor being stopped, all
+/// read under one hold. Its CLI takes such text in before its next call (its
+/// echo, `took`, comes ahead of that call's `tool_use`), so a call under way
+/// while the text is untaken began before it. A Codex helper's turn takes a
+/// steer between the yields of its tool calls, so None for one.
+pub fn waits_behind_tool(id: &str, qid: &str) -> Option<(String, u64)> {
+    let r = lock();
+    let e = r.entries.get(id).filter(|e| e.spec.provider == Provider::Claude)?;
+    let run = e.run.as_ref().filter(|run| !run.exited && !run.stopped && !run.luna_stopped && run.interrupt.is_none())?;
+    if !e.fed.iter().any(|q| q.id == qid) {
+        return None;
+    }
+    let t = run.open_tools.iter().filter(|t| t.asked.is_none()).min_by_key(|t| t.since_ms)?;
+    Some((t.name.clone(), crate::throttle::now_ms().saturating_sub(t.since_ms)))
+}
+
 /// How long a lead's stdin stays open past its turn's `result` at most
 /// (`keeps_listening`). The CLI's own wait for its background work
 /// (command.rs `BG_WAIT_CEILING_MS`) holds only once stdin is closed, and
@@ -275,6 +350,10 @@ pub fn moved_onto_stdin_at(id: &str, qid: &str) -> Option<(Option<String>, u32)>
 /// What an event of a Claude Code turn says of the helper; whether a message of
 /// its has landed, or gone from its queue onto its stdin, which is to be saved.
 pub(super) fn on_claude_event(e: &mut Entry, v: &Value) -> bool {
+    // Ahead of the returns below: an ask and its answer say when a call starts.
+    if let Some(run) = e.run.as_mut() {
+        track_open_tools(run, v, crate::throttle::now_ms());
+    }
     match (v["type"].as_str(), v["state"].as_str()) {
         (Some("user"), _) if v["isReplay"] == true => return v["uuid"].as_str().is_some_and(|u| took(e, u)),
         (Some("command_lifecycle"), Some("started")) => return v["command_uuid"].as_str().is_some_and(|u| took(e, u)),
