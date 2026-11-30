@@ -8,9 +8,13 @@
   menu, a shortcut) brings the running window up instead
   of opening a second one. A copy of Luna in another folder is another Luna,
   with its own window.
-- **Quit** from the tray ends all of Luna: every session is asked to quit as
-  deleting a chat would, background helper turns are stopped, then the core and
-  the window go. A core still there 30 seconds later is killed with everything
+- **Quit** from the tray ends all of Luna: every session is asked to quit,
+  background helper turns are stopped, then the core and the window go. Claude
+  Code is asked by a signal, which runs its exit hooks and keeps a chat's
+  worktree for it to resume in (deleting the chat is what lets Claude Code
+  remove a clean one); Codex gets the keys a delete sends. Where Claude Code is
+  removing a worktree (a chat just deleted, or your own `/exit`), Luna is not
+  gone until that is done. A core still there 30 seconds later is killed with everything
   it started.
 - **Restart window** in the tray starts only the window over (terminals drawing
   garbage, say): the core and its sessions keep running, turns in progress
@@ -104,7 +108,9 @@ next core takes them up after an update, a restart or a reboot.
 - **Luna does not create, inspect or remove worktrees.** A chat's **Git
   worktree** box passes `--worktree` to the CLI; what the CLI makes stays where
   it made it (under `<folder>/.claude/worktrees` for Claude Code, under the
-  account's `worktrees/` for Codex), and deleting the chat does not touch it.
+  account's `worktrees/` for Codex). Quit, an update and a core restart keep
+  it; deleting a Claude Code chat lets Claude Code remove it when it is clean
+  and the session unnamed, as its own exit does ([Chats](chats.md)).
   Worktrees 0.19 made are yours now, left as they were. List them with `git
   worktree list` and remove them with `git worktree remove` when you are done.
 

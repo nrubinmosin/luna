@@ -29,10 +29,32 @@ has gone since says so in its pane instead of starting.
 make their worktree with git, so outside one the box is not there and the chat
 starts in the folder itself. Ticked, it is a flag passed to the CLI
 (`claude --worktree`, `codex --worktree`) and nothing more: **Luna does not
-create or remove worktrees.** The CLI makes the worktree and leaves it where it
-is; deleting the chat leaves it too. To isolate work some other way, create a
-worktree yourself with `git worktree add`, open the chat in it as its folder,
-and remove it when you are done.
+create or remove worktrees.** The CLI makes the worktree, and what becomes of it
+is the CLI's:
+
+- **Quit, an update, a core restart, the PC shutting down:** the worktree and
+  everything in it stay, worktrees nested in it and their uncommitted files
+  included, and the chat resumes in it at the next start. Luna ends Claude Code
+  with a signal rather than its quit keys, so it runs its exit hooks and leaves
+  its worktree alone.
+- **Deleting a running chat:** Claude Code leaves as it would on your own
+  Ctrl+C. A worktree git sees as clean (no change to a tracked file, no new
+  file git would add, no commit) in a session you never named is removed, its
+  branch with it, and what git ignores in it goes too: nested worktrees under
+  its `.claude/worktrees/` among them. Anything else is kept: its "Exiting
+  worktree session" question is answered Keep. To keep a clean worktree,
+  commit to it, or leave a file git would add in it, before you delete the
+  chat. A removal is never cut short: the delete dialog closes, a notice says
+  whose worktree Claude Code is removing until it is done, and Luna waits for
+  it before it quits, and an update waits too.
+- **Deleting a chat that is not running:** nothing is removed. No Claude Code
+  runs to leave, and Luna does not start one only to delete its worktree:
+  remove it yourself with `git worktree remove` if you no longer want it.
+- **Codex** keeps its worktree whichever way the chat ends: Codex removes one
+  only when you pick Remove in its own worktree picker.
+
+To isolate work some other way, create a worktree yourself with `git worktree
+add`, open the chat in it as its folder, and remove it when you are done.
 
 **A folder without git** is a folder like any other. Nothing in Luna needs a
 repository: chats, helpers and leads run there on both CLIs, the Git worktree

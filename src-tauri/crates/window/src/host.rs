@@ -112,6 +112,10 @@ pub mod cmd {
     /// name }, groups: { id: board } }`, boards from 0, the whole list each
     /// time (the page's `chatNames`).
     pub const CHAT_NAMES: &str = "chat_names";
+    /// `{}`: the chats whose worktrees Claude Code is removing now, `[{ id,
+    /// name }]`, as `event::PTY_REMOVING` lists them: asked as a core comes
+    /// up, a window having heard none of the events before it.
+    pub const WORKTREE_REMOVALS: &str = "worktree_removals";
 
     /// Called, each one the host must answer (a test in luna_lib holds its
     /// dispatch to this list).
@@ -128,6 +132,7 @@ pub mod cmd {
         LIST_ACCOUNTS,
         SESSIONS_META,
         SAVED_TITLE,
+        WORKTREE_REMOVALS,
     ];
     /// Sent, each one the host must take (held so by the same test).
     pub const SENT: &[&str] = &[SET_WINDOW_THEME, WRITE_SESSION, RESIZE_SESSION, SAVE_WINDOW_STATE];
@@ -158,11 +163,15 @@ pub mod event {
     /// The background helpers changed: every row, as `background_helpers`
     /// answers (background/rows.rs `changed`).
     pub const HELPERS: &str = "agent://background";
+    /// Claude Code is removing these chats' worktrees on its way out, let
+    /// finish by the core: `[{ id, name }]`, every time it changes (pty/mod.rs
+    /// `publish_removals`), stamped with the core that sent it.
+    pub const PTY_REMOVING: &str = "pty://removing";
 
     /// Every event the inbox takes beside the desktop's and the status bar's
     /// (`desktop::event`, `status::event`); any other is dropped before it is
     /// queued (`wants`). A view that listens to a new event adds it here.
-    pub const ALL: &[&str] = &[CORE_STATE, PTY_EXIT, PTY_INPUT_REFUSED, START_OVER, NOTIFY, STATE_SAVED, HELPERS];
+    pub const ALL: &[&str] = &[CORE_STATE, PTY_EXIT, PTY_INPUT_REFUSED, START_OVER, NOTIFY, STATE_SAVED, HELPERS, PTY_REMOVING];
     /// Of those, the ones where only the latest counts: one waits in the
     /// inbox at most, a newer replacing it, and where the payload carries a
     /// `revision`, an older one never replacing a newer (`Mailbox::event`).

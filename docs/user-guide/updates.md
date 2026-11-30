@@ -9,7 +9,17 @@
   window: sessions keep running in the core and the new window picks them up.
 - Any other release stops them: the dialog lists them, and once the installer is
   downloaded every one is asked to quit, each with its exit hooks; the chats
-  resume from their transcripts afterwards. Background helpers' turns are
+  resume from their transcripts afterwards, a Claude Code chat in the worktree
+  it ran in, kept with everything in it. That holds from the release after
+  0.23.0 on: the update from 0.23.0 or earlier is still run by the old Luna,
+  which quits Claude Code with its keys, and Claude Code 2.1.332 then removes
+  a worktree git sees as clean, worktrees nested in it included. Before that
+  update, give each such worktree a change git sees: a new file at its root
+  that git does not ignore (`keep-me.txt`), a changed file or a commit.
+  Claude Code then asks, and the old Luna's answer keeps the worktree with
+  everything in it. While Claude Code is removing a deleted chat's worktree,
+  or a chat just deleted is still quitting, an update is refused before it
+  stops anything, naming the chat: install it once the notice is gone. Background helpers' turns are
   stopped too, and on Windows what their turns left running (a shell, a
   watcher, a build) is ended, so the updated Luna replaces the old core at
   once; on Linux and macOS Luna ends what it finds of them through its keeper,

@@ -295,12 +295,20 @@ fn write_discovery(d: &Discovery) -> io::Result<()> {
 }
 
 /// Leaves, taking `core.json` along so no window tries the dead endpoint.
-/// Every session is asked to quit first, as a chat delete would, so each
-/// leaves its transcript whole; a background helper's turn has no quit to be
-/// asked and is stopped, its process tree with it, so nothing runs on
-/// unowned.
+/// Every session is stopped first (`wind_down`: Claude Code by a signal, its
+/// worktree kept), so each leaves its transcript whole, and a worktree
+/// Claude Code is removing is let finish; a background helper's turn has no
+/// quit to be asked and is stopped, its process tree with it, so nothing runs
+/// on unowned.
 #[cfg(not(test))]
 fn leave(reason: &str) -> ! {
+    leave_telling(reason, &|_| {})
+}
+
+/// `leave`, telling `tell` how many worktree removals it waits for before it
+/// does (`see_removals_out`): the window that asked it to stop waits as long.
+#[cfg(not(test))]
+fn leave_telling(reason: &str, tell: &dyn Fn(usize)) -> ! {
     crate::lifecycle::exiting(reason);
     let _ = std::fs::remove_file(ipc::discovery_file());
     #[cfg(unix)]
@@ -308,7 +316,35 @@ fn leave(reason: &str) -> ! {
         let _ = std::fs::remove_file(socket);
     }
     wind_down(crate::agents::Stop::Leaving);
+    see_removals_out(tell);
     crate::lifecycle::end_process()
+}
+
+/// Waits, up to `pty::REMOVAL_WAIT`, for every worktree Claude Code is
+/// removing, and for every session taken out of the map and still being
+/// asked to quit, a delete's CLI among them, which may begin one
+/// (`PtyManager::removals_pending`): a chat deleted just before, a person's
+/// `/exit`. A removal past its own `REMOVAL_WAIT` is still among them, and
+/// waited for again here, as long. The core holds each session's terminal, and its end
+/// would close them mid-removal (Claude Code takes that as SIGHUP and stops
+/// waiting for it), leaving the tree half deleted. A chat's job is not tied
+/// to the core (procs/), so untying it would save nothing. `tell` hears how
+/// many first, for the window that asked the core to stop, which then waits
+/// as long (corelink.rs `stop_as`). A PC going down does not come here: the
+/// OS gives it no ten minutes.
+#[cfg(not(test))]
+fn see_removals_out(tell: &dyn Fn(usize)) {
+    let pm = crate::pty::manager();
+    let pending = pm.removals_pending();
+    if pending == 0 {
+        return;
+    }
+    tell(pending);
+    crate::log::info("core", &format!("waiting up to {:?} for {pending} worktree removal(s) before leaving", crate::pty::REMOVAL_WAIT));
+    let left = pm.wait_for_removals(crate::pty::REMOVAL_WAIT);
+    if left > 0 {
+        crate::log::warn("core", &format!("leaving with {left} worktree removal(s) still running"));
+    }
 }
 
 /// In a test, the core's leaving would end the test run: it panics instead,
@@ -319,14 +355,21 @@ fn leave(reason: &str) -> ! {
 }
 
 #[cfg(test)]
+fn leave_telling(reason: &str, _tell: &dyn Fn(usize)) -> ! {
+    leave(reason)
+}
+
+#[cfg(test)]
 const LEFT: &str = "the core left";
+
+static WIND_DOWN: Mutex<bool> = Mutex::new(false);
 
 /// Stops every session so that the next core takes them up where they stood: what
 /// a core leaving does, and a shutdown or restart of the PC. The chats' ties stay
 /// frozen until `why` is called off (`agents::thaw_chats`), or the process ends.
-/// Returns how many chats were closed.
-static WIND_DOWN: Mutex<bool> = Mutex::new(false);
-
+/// Returns how many chats were closed. A worktree Claude Code is removing is
+/// let finish (pty `see_removal_out`); a core leaving waits for it after this
+/// (`see_removals_out`).
 pub fn wind_down(why: crate::agents::Stop) -> usize {
     let mut leaving = WIND_DOWN.lock().unwrap_or_else(|err| err.into_inner());
     if *leaving {
@@ -350,6 +393,7 @@ fn leave_when_alone() {
         std::thread::sleep(Duration::from_secs(30));
         let kept = !WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             || crate::pty::manager().live_count() > 0
+            || crate::pty::manager().removals_pending() > 0
             || crate::background::running() > 0;
         if kept {
             ALONE_SINCE.store(now_ms(), Ordering::SeqCst);
@@ -555,7 +599,10 @@ const AT_WORK: &str = "the core has a session or a helper in a turn now";
 /// starts between this look and the leaving (`background::close_if_left_only`);
 /// panes before and after it, as one opened meanwhile is work too.
 fn left_only_now() -> Result<(), String> {
-    left_only_given(|| crate::pty::manager().live_count() > 0, crate::background::close_if_left_only, crate::background::Closed::reopen)
+    // A worktree Claude Code is removing counts as a session at work: a
+    // replacement would end it half done.
+    let at_work = || crate::pty::manager().live_count() > 0 || crate::pty::manager().removals_pending() > 0;
+    left_only_given(at_work, crate::background::close_if_left_only, crate::background::Closed::reopen)
 }
 
 /// `left_only_now`, with what it looks at and does given.
@@ -675,8 +722,13 @@ fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: boo
                         continue;
                     }
                 }
-                answer(replies, req.id, Ok(serde_json::Value::Null));
-                leave("the window asked it to stop");
+                // How many worktree removals the leave waits for
+                // (`see_removals_out`), now and again as it begins to wait,
+                // when sessions stopped since may have begun one: the window
+                // waits as long (corelink.rs `stop_as`).
+                let removing = |n: usize| answer(replies, req.id, Ok(serde_json::json!({ "removing": n })));
+                removing(crate::pty::manager().removals_pending());
+                leave_telling("the window asked it to stop", &removing);
             }
             cmd if kind == ipc::SEND => {
                 // Nobody waits for the answer to a keystroke.

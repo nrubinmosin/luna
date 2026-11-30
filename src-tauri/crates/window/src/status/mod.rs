@@ -121,7 +121,9 @@ pub mod event {
     /// counts only from the core the window has now (workspace.rs
     /// `on_helpers`): one a core since replaced sent, still on its way, says
     /// nothing of the helpers the new one holds. Its rows go under `ROWS`.
-    pub const LISTS: &[&str] = &[crate::host::event::HELPERS];
+    /// So does the list of worktrees being removed (workspace.rs
+    /// `on_removing`), which is the core's that sent it.
+    pub const LISTS: &[&str] = &[crate::host::event::HELPERS, crate::host::event::PTY_REMOVING];
     pub const ROWS: &str = "rows";
 
     /// Stamps a core's event with the link revision of its connection. Only

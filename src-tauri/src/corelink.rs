@@ -641,9 +641,15 @@ fn stop_if_left_only<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid
 
 /// Asks the core to stop with `args` and, unless it refuses, waits for it to
 /// be gone, as `stop` does. Says whether it went.
+///
+/// A core whose answer says Claude Code is removing a worktree in it
+/// (`removing`, coreproc.rs `requests`) waits for that before it leaves, up
+/// to `pty::REMOVAL_WAIT` (coreproc.rs `see_removals_out`), and is waited
+/// for as long: killed at `STOP_WAIT`, it would take the removal with it, half
+/// done. It says so as it answers, and again as it begins to wait.
 fn stop_as<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid: u32, args: Value) -> bool {
     let _ = ipc::send(&mut stream, ipc::REQ, &Req { id: 2, cmd: "shutdown".into(), args });
-    let deadline = std::time::Instant::now() + STOP_WAIT;
+    let mut deadline = std::time::Instant::now() + STOP_WAIT;
     let gone = loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
@@ -651,10 +657,18 @@ fn stop_as<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid: u32,
         }
         match ipc::read_frame(&mut stream) {
             Ok((ipc::RES, payload)) => {
-                let refused = serde_json::from_slice::<Res>(&payload).ok().filter(|res| res.id == 2).and_then(|res| res.err);
-                if let Some(why) = refused {
+                let Some(res) = serde_json::from_slice::<Res>(&payload).ok().filter(|res| res.id == 2) else { continue };
+                if let Some(why) = res.err {
                     crate::log::info("core", &format!("the core (pid {pid}) would not stop: {why}"));
                     return false;
+                }
+                let removing = res.ok.as_ref().and_then(|ok| ok.get("removing")).and_then(Value::as_u64).unwrap_or(0);
+                if removing > 0 {
+                    crate::log::info(
+                        "core",
+                        &format!("the core (pid {pid}) waits for {removing} worktree removal(s) before it stops; waiting with it"),
+                    );
+                    deadline = std::time::Instant::now() + crate::pty::REMOVAL_WAIT + STOP_WAIT;
                 }
             }
             Ok(_) => {}
@@ -662,7 +676,7 @@ fn stop_as<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid: u32,
         }
     };
     if !gone {
-        crate::log::warn("core", &format!("the core (pid {pid}) did not stop within {}s; killing it", STOP_WAIT.as_secs()));
+        crate::log::warn("core", &format!("the core (pid {pid}) did not stop in time; killing it"));
         crate::pty::kill_tree(Some(pid));
     }
     true

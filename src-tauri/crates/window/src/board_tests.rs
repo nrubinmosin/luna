@@ -1976,3 +1976,68 @@ fn the_gsync_offer_asks_until_answered(cx: &mut TestAppContext) {
     w.ws(|w, cx| w.choose("gsync", "turn-off", cx));
     assert!(w.models.workspace.read_with(w.cx, |w, _| w.notices().iter().all(|n| n.key != "gsync" && n.key != "gpu")));
 }
+
+/// The core's word on the worktrees Claude Code is removing shows as a
+/// notice naming the chats, until it says none is. A word from a core since
+/// replaced says nothing of now, and a core gone takes its notice along.
+#[gpui::test]
+fn the_worktrees_being_removed_show_until_done(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    let removing = |w: &mut W<'_>, mut rows: Value, up: u64| {
+        crate::status::event::stamp(event::PTY_REMOVING, &mut rows, up);
+        w.event(event::PTY_REMOVING, rows);
+    };
+    removing(&mut w, json!([{ "id": "c-gone", "name": "fix the build" }]), 1);
+    let text = w.notice_of("removing").expect("shown");
+    assert!(text.contains("\"fix the build\""), "{text}");
+    removing(&mut w, json!([]), 1);
+    assert_eq!(w.notice_of("removing"), None, "done");
+    removing(&mut w, json!([{ "id": "c-gone", "name": null }]), 7);
+    assert_eq!(w.notice_of("removing"), None, "another core's word");
+    removing(&mut w, json!([{ "id": "c-gone", "name": null }]), 1);
+    assert!(w.notice_of("removing").is_some_and(|t| t.contains("c-gone")), "named by its id where it has no name");
+    w.core(down(2));
+    assert_eq!(w.notice_of("removing"), None, "gone with its core");
+}
+
+/// A window that comes to a core while Claude Code removes a worktree (one
+/// opened then, or one finding its core again) heard none of the core's
+/// events before it: it asks the core as it comes up, and shows the notice
+/// at once. An answer older than the core's word since it was asked is
+/// dropped, and so is one from a core since replaced.
+#[gpui::test]
+fn a_window_coming_to_a_core_mid_removal_asks_what_it_removes(cx: &mut TestAppContext) {
+    let removal = json!([{ "id": "c-gone", "name": "fix the build" }]);
+    let asked = removal.clone();
+    let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), move |host| {
+        host.answer(cmd::WORKTREE_REMOVALS, asked);
+    });
+    assert_eq!(w.host.calls_of(cmd::WORKTREE_REMOVALS).len(), 1, "asked as the core came up");
+    let text = w.notice_of("removing").expect("shown from the answer, no event heard");
+    assert!(text.contains("\"fix the build\""), "{text}");
+
+    let up_at =
+        |revision: u64| serde_json::to_value(CoreState { state: LinkState::Up, core: Some(demo::core()), error: None, revision }).unwrap();
+    w.core(down(2));
+    assert_eq!(w.notice_of("removing"), None, "gone with its core");
+    w.host.defer(cmd::WORKTREE_REMOVALS);
+    w.core(up_at(3));
+    assert_eq!(w.host.calls_of(cmd::WORKTREE_REMOVALS).len(), 2, "asked again as it came back");
+    let mut done = json!([]);
+    crate::status::event::stamp(event::PTY_REMOVING, &mut done, 3);
+    w.event(event::PTY_REMOVING, done);
+    assert!(w.host.resolve(cmd::WORKTREE_REMOVALS, Ok(removal.clone())));
+    w.cx.run_until_parked();
+    assert_eq!(w.notice_of("removing"), None, "the answer is older than the core's word since");
+
+    w.core(down(4));
+    w.core(up_at(5));
+    w.core(down(6));
+    w.core(up_at(7));
+    assert!(w.host.resolve(cmd::WORKTREE_REMOVALS, Ok(removal.clone())));
+    w.cx.run_until_parked();
+    assert_eq!(w.notice_of("removing"), None, "asked of a core since replaced");
+    assert!(w.host.resolve(cmd::WORKTREE_REMOVALS, Ok(removal)));
+    w.cx.run_until_parked();
+    assert!(w.notice_of("removing").is_some(), "the core up now answered");
+}
