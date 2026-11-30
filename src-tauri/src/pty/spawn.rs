@@ -187,6 +187,29 @@ pub(super) mod capture {
 
     static TAKEN: Mutex<BTreeMap<String, Option<Launch>>> = Mutex::new(BTreeMap::new());
 
+    #[cfg(unix)]
+    thread_local! {
+        static PTY_FIXTURE: std::cell::RefCell<Option<(String, portable_pty::CommandBuilder)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(unix)]
+    pub(super) fn use_pty_fixture(id: &str, cmd: portable_pty::CommandBuilder) {
+        PTY_FIXTURE.with(|fixture| *fixture.borrow_mut() = Some((id.to_string(), cmd)));
+    }
+
+    #[cfg(unix)]
+    pub(super) fn take_pty_fixture(id: &str) -> Option<portable_pty::CommandBuilder> {
+        PTY_FIXTURE.with(|fixture| {
+            let mut fixture = fixture.borrow_mut();
+            if fixture.as_ref().is_some_and(|(owner, _)| owner == id) {
+                fixture.take().map(|(_, cmd)| cmd)
+            } else {
+                None
+            }
+        })
+    }
+
     pub(in crate::pty) fn expect(id: &str) {
         TAKEN.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), None);
     }
@@ -265,13 +288,17 @@ pub(super) async fn spawn(
     launch: impl FnOnce() -> Result<Launch, String>,
 ) -> Result<Attached, String> {
     // Before anything of the launch is built: nothing runs as administrator.
-    // A test's captured launch is never run (`capture`), and only so may a
-    // test, elevated on CI's runners, get past.
+    // A captured launch runs nothing. A Unix unit test can supply a local
+    // fixture in place of the executable to exercise the PTY on CI.
     #[cfg(test)]
     let captured = capture::expected(&id);
     #[cfg(not(test))]
     let captured = false;
-    if !captured {
+    #[cfg(all(test, unix))]
+    let fixture = capture::take_pty_fixture(&id);
+    #[cfg(not(all(test, unix)))]
+    let fixture: Option<CommandBuilder> = None;
+    if !captured && fixture.is_none() {
         crate::elevation::guard()?;
     }
     let state = manager();
@@ -422,16 +449,24 @@ pub(super) async fn spawn(
 
     // Luna's own copy of the CLI (see cli.rs), nothing else; its version
     // directory held, like the account, until the process has exited.
-    let (exe, on_version) = crate::cli::launch(provider, Some(&id))?;
-    let mut cmd = CommandBuilder::new(exe);
-    cmd.args(&args);
+    let is_fixture = fixture.is_some();
+    let (mut cmd, on_version) = if let Some(cmd) = fixture {
+        (cmd, None)
+    } else {
+        let (exe, on_version) = crate::cli::launch(provider, Some(&id))?;
+        let mut cmd = CommandBuilder::new(exe);
+        cmd.args(&args);
+        (cmd, on_version)
+    };
     // An exiting Claude process removes its registry entry. Give a fresh
     // conversation a UUID we can still resolve when no hook or poll saw it.
     let claude_thread = (provider == Provider::Claude).then(|| {
         let thread = resume.clone().unwrap_or_else(|| {
             let h = crate::secret::random_hex(16);
             let thread = format!("{}-{}-4{}-8{}-{}", &h[..8], &h[8..12], &h[13..16], &h[17..20], &h[20..]);
-            cmd.args(["--session-id", &thread]);
+            if !is_fixture {
+                cmd.args(["--session-id", &thread]);
+            }
             thread
         });
         Arc::new(Mutex::new(thread))
@@ -472,8 +507,7 @@ pub(super) async fn spawn(
 
     // Codex 0.171 loads a new worktree's config after creating the checkout
     // (tui/src/worktree_startup.rs). Its project layers are unknown here.
-    let login = matches!(args.as_slice(), [command] if command == "login");
-    let codex_compaction = if provider == Provider::Codex && !login && !args.iter().any(|arg| arg == "--worktree") {
+    let codex_compaction = if provider == Provider::Codex && !account_sign_in && !args.iter().any(|arg| arg == "--worktree") {
         crate::codex::compact::at_launch(&id, &account_path, &cwd)
     } else {
         None
@@ -521,7 +555,7 @@ pub(super) async fn spawn(
             return Err(e.to_string());
         }
     };
-    let child = Arc::new(Mutex::new(ChatExit::new(child, &id, job.clone(), login)));
+    let child = Arc::new(Mutex::new(ChatExit::new(child, &id, job.clone(), account_sign_in)));
 
     // A respawn is a new process and, for Codex, a new rollout file.
     if provider == Provider::Codex {
@@ -1174,14 +1208,17 @@ mod tests {
         input.write_all(b"start\r\n").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let members = || crate::procs::listed(Some(&job), Some(pid)).unwrap();
-        while members().is_empty() {
-            assert!(Instant::now() < deadline, "the CLI must have started a child in its job");
+        let name = if cfg!(windows) { "ping.exe" } else { "sleep" };
+        let left = loop {
+            if let Some((p, _)) = members().into_iter().find(|(_, exe)| exe.eq_ignore_ascii_case(name)) {
+                break p;
+            }
+            assert!(Instant::now() < deadline, "the CLI must have started {name} in its job");
             std::thread::sleep(Duration::from_millis(25));
-        }
-        let left = members()[0].0;
+        };
         assert!(matches!(child.lock().unwrap().try_wait(), Ok(None)));
 
-        input.write_all(b"quit\r\n").unwrap();
+        drop(input);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !crate::procs::gone(pid, cli_started) {
             assert!(Instant::now() < deadline, "the CLI must have exited on its own");
@@ -1216,7 +1253,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pty_exit_is_swept_before_the_first_waiter_reaps_it() {
-        use std::io::Write;
+        use std::io::{BufRead, BufReader, Write};
         use std::os::unix::process::CommandExt;
         use std::process::Stdio;
 
@@ -1228,14 +1265,20 @@ mod tests {
             }
         }
 
-        let marked = |key: &str, has_display| {
-            let mut cmd = Command::new("sleep");
-            cmd.arg("30")
-                .env(crate::keeper::MARK, crate::keeper::mark_of(key))
+        let marked = |key: &str, has_display, child| {
+            let mut cmd = if child {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "(unset LUNA_JOB; exec sleep 30) & echo $!; wait"]).stdout(Stdio::piped());
+                cmd
+            } else {
+                let mut cmd = Command::new("sleep");
+                cmd.arg("30").stdout(Stdio::null());
+                cmd
+            };
+            cmd.env(crate::keeper::MARK, crate::keeper::mark_of(key))
                 .env_remove("DISPLAY")
                 .env_remove("WAYLAND_DISPLAY")
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
                 .stderr(Stdio::null());
             if has_display {
                 cmd.env("DISPLAY", ":0");
@@ -1246,9 +1289,13 @@ mod tests {
             Idler(cmd.spawn().unwrap())
         };
         let key = "pty-before-reap/1";
-        let mut detached = marked(key, false);
-        let mut graphical = marked(key, true);
-        let mut next_launch = marked("pty-before-reap/2", false);
+        let mut detached = marked(key, false, true);
+        let mut descendant_pid = String::new();
+        BufReader::new(detached.0.stdout.take().unwrap()).read_line(&mut descendant_pid).unwrap();
+        let descendant_pid = descendant_pid.trim().parse().unwrap();
+        let descendant_started = crate::procs::started_of(descendant_pid).unwrap();
+        let mut graphical = marked(key, true, false);
+        let mut next_launch = marked("pty-before-reap/2", false, false);
 
         let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }).unwrap();
         let mut cmd = CommandBuilder::new("/bin/sh");
@@ -1274,6 +1321,7 @@ mod tests {
             || crate::procs::listed(Some(&job), Some(pid)).unwrap().iter().any(|(p, _)| p.pid == detached.0.id()),
             "the detached process is in the launch's job by its mark",
         );
+        assert!(crate::procs::listed(Some(&job), Some(pid)).unwrap().iter().any(|(p, _)| p.pid == descendant_pid));
 
         struct CheckedReap {
             cli: Box<dyn portable_pty::Child + Send + Sync>,
@@ -1316,15 +1364,103 @@ mod tests {
         );
         assert_eq!(exit_code(&child), Some(7), "the reader gets the cached result");
         assert!(detached.0.try_wait().unwrap().is_some());
+        assert!(
+            crate::procs::gone(descendant_pid, descendant_started),
+            "the detached process's child cleared the mark, so only its ancestry qualifies it"
+        );
         assert!(graphical.0.try_wait().unwrap().is_none());
         assert!(next_launch.0.try_wait().unwrap().is_none());
+    }
 
-        let login = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
-        let login_job = Arc::new(crate::procs::adopt(login.id()).unwrap());
-        crate::procs::marked(&login_job, "pty-before-reap/2");
-        let login = Mutex::new(ChatExit::new(Box::new(login), "pty-login-exit", Some(login_job), true));
-        assert_eq!(exit_code(&login), Some(0));
-        assert!(next_launch.0.try_wait().unwrap().is_none(), "a login's marked process is left running");
+    #[cfg(unix)]
+    #[test]
+    fn an_account_sign_in_pty_leaves_its_child_on_both_providers() {
+        use super::super::start::{ensure_claude_session, ensure_codex_session};
+        use std::time::Duration;
+
+        struct EndChild(crate::procs::ProcRead);
+        impl Drop for EndChild {
+            fn drop(&mut self) {
+                crate::procs::end(self.0.pid, self.0.started_ms);
+            }
+        }
+        for provider in [Provider::Claude, Provider::Codex] {
+            // As for the Accounts window, the PTY starts in the account
+            // folder. Use the actual provider launch with just its program
+            // replaced by a local shell that leaves a browser stand-in.
+            let id = format!("login:{}:pty-test", provider.as_str());
+            let folder = crate::paths::data_dir().join("accounts").join(format!("pty-sign-in-{}", provider.as_str()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.to_string_lossy().into_owned();
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "trap '' HUP; read start; sleep 30 </dev/null >/dev/null 2>&1 & read finish; exit 0"]);
+            capture::use_pty_fixture(&id, cmd);
+            let started = match provider {
+                Provider::Claude => crate::runtime::block_on(ensure_claude_session(
+                    id.clone(),
+                    path.clone(),
+                    path,
+                    "sonnet".into(),
+                    "medium".into(),
+                    "default".into(),
+                    false,
+                    None,
+                    None,
+                    Some(false),
+                    Some(false),
+                    None,
+                    None,
+                    None,
+                    None,
+                )),
+                Provider::Codex => crate::runtime::block_on(ensure_codex_session(
+                    id.clone(),
+                    path.clone(),
+                    path,
+                    None,
+                    "medium".into(),
+                    "on-request".into(),
+                    "read-only".into(),
+                    Some(false),
+                    None,
+                    true,
+                    Some(false),
+                    None,
+                    None,
+                    None,
+                    None,
+                )),
+            };
+            started.unwrap();
+            let (pid, job, end, input, cli) = {
+                let sessions = manager().sessions.lock().unwrap();
+                let session = &sessions[&id];
+                (
+                    session.pid,
+                    session.job.clone().unwrap(),
+                    Arc::clone(&session.reader_end),
+                    Arc::clone(&session.input_tx),
+                    Arc::clone(&session.child),
+                )
+            };
+            input.send(Input::Bytes(b"start\n".to_vec())).unwrap();
+            let mut leftover = None;
+            within(
+                || {
+                    leftover = crate::procs::listed(Some(&job), pid).unwrap().into_iter().next().map(|(p, _)| p);
+                    leftover.is_some()
+                },
+                "the sign-in terminal started the browser stand-in",
+            );
+            let leftover = EndChild(leftover.unwrap());
+            input.send(Input::Bytes(b"finish\n".to_vec())).unwrap();
+            drop(input);
+            assert!(end.wait(Duration::from_secs(5)), "the sign-in terminal reported its exit");
+            assert_eq!(exit_code(&cli), Some(0));
+            assert!(!crate::procs::gone(leftover.0.pid, leftover.0.started_ms), "{provider:?} preserves its sign-in child");
+            manager().sessions.lock().unwrap().remove(&id);
+            let _ = std::fs::remove_dir(&folder);
+        }
     }
 
     /// The output read in pieces of any length and sent in events cut at

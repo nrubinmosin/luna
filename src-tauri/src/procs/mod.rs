@@ -207,11 +207,14 @@ pub fn end_exited_chat(job: &Job, pid: u32) -> ExitSweep {
             break Some(left.into_iter().map(|(_, name)| name).collect());
         }
         for (p, name) in left {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
             if imp::end_in_job(job, p.pid, p.started_ms) && !ended.contains(&name) {
                 ended.push(name);
             }
         }
-        std::thread::sleep(EXIT_SWEEP_RETRY);
+        std::thread::sleep(EXIT_SWEEP_RETRY.min(deadline.saturating_duration_since(std::time::Instant::now())));
     };
     ExitSweep { ended, remaining }
 }

@@ -16,13 +16,14 @@ fn others(all: &[Proc], me: i32) -> Vec<&Proc> {
 /// the number of a group or session with anyone in it is not given out again.
 /// Born after whatever it hangs from, since a parent's pid may be another's by
 /// now (`procs::shown`).
-fn and_below<'a>(all: &[&'a Proc], mut found: Vec<&'a Proc>) -> Vec<&'a Proc> {
+fn and_below<'a>(all: &[&'a Proc], mut found: Vec<&'a Proc>, keep: impl Fn(&Proc) -> bool) -> Vec<&'a Proc> {
     loop {
         let more: Vec<&Proc> = all
             .iter()
             .copied()
             .filter(|c| !found.iter().any(|f| f.pid == c.pid))
             .filter(|c| found.iter().any(|f| [c.parent, c.group, c.session].contains(&f.pid) && c.started >= f.started))
+            .filter(|c| keep(c))
             .collect();
         if more.is_empty() {
             return found;
@@ -33,10 +34,20 @@ fn and_below<'a>(all: &[&'a Proc], mut found: Vec<&'a Proc>) -> Vec<&'a Proc> {
 
 /// What a job holds at one look.
 pub(super) fn members<'a>(all: &'a [Proc], leaders: &[Leader], me: i32, marked: impl Fn(&Proc) -> bool) -> Vec<&'a Proc> {
+    members_where(all, leaders, me, marked, |_| true)
+}
+
+pub(super) fn members_where<'a>(
+    all: &'a [Proc],
+    leaders: &[Leader],
+    me: i32,
+    marked: impl Fn(&Proc) -> bool,
+    keep: impl Fn(&Proc) -> bool,
+) -> Vec<&'a Proc> {
     let all = others(all, me);
     let led = |p: &Proc| leaders.iter().any(|l| l.pid == p.pid && l.started == p.started);
-    let seeds = all.iter().copied().filter(|p| led(p) || marked(p)).collect();
-    and_below(&all, seeds)
+    let seeds = all.iter().copied().filter(|p| (led(p) || marked(p)) && keep(p)).collect();
+    and_below(&all, seeds, keep)
 }
 
 /// The tree of `root` at one look. With `root` gone what it started has other
@@ -51,7 +62,7 @@ fn tree(all: &[Proc], root: i32, me: i32, child_of: Option<i32>) -> Vec<&Proc> {
         Some(top) => vec![top],
         None => all.iter().copied().filter(|p| p.group == root).collect(),
     };
-    and_below(&all, seeds)
+    and_below(&all, seeds, |_| true)
 }
 
 /// Ends all that `look` finds. Each is stopped first, from the top down, and
@@ -97,6 +108,9 @@ pub(super) fn freeze_and_end_checked(
             std::thread::sleep(Duration::from_millis(1));
         }
         for p in new {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break;
+            }
             if os::stopped(p.pid) {
                 frozen.push((p, false));
             } else if signal(&p, libc::SIGSTOP) {
@@ -105,8 +119,10 @@ pub(super) fn freeze_and_end_checked(
         }
     }
     let mut ended = Vec::new();
-    for (p, stopped_here) in frozen {
-        if signal(&p, libc::SIGKILL) {
+    // The look returns roots before descendants. Keep ancestry readable
+    // until the descendants have been revalidated and signaled.
+    for (p, stopped_here) in frozen.into_iter().rev() {
+        if deadline.is_none_or(|deadline| Instant::now() < deadline) && signal(&p, libc::SIGKILL) {
             ended.push(p);
         } else if stopped_here {
             os::signal(&p, libc::SIGCONT);
@@ -205,6 +221,84 @@ pub(super) fn report(job: &Record, gone: bool, ended: &[String], why: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exit_sweep_finds_a_real_fork_after_its_first_snapshot() {
+        use std::cell::{Cell, RefCell};
+        use std::io::{BufRead, BufReader};
+
+        let mut launcher = Command::new("/bin/sh")
+            .args(["-c", "read go; sleep 30 & echo $!; wait"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let root = launcher.id() as i32;
+        let input = RefCell::new(launcher.stdin.take().unwrap());
+        let output = RefCell::new(BufReader::new(launcher.stdout.take().unwrap()));
+        let late = Cell::new(None);
+        let ended = freeze_and_end_checked(
+            |all| {
+                let eligible = members(all, &[], std::process::id() as i32, |p| p.group == root);
+                if late.get().is_none() {
+                    assert_eq!(eligible.iter().map(|p| p.pid).collect::<Vec<_>>(), [root]);
+                    // Release the fork only after the first scan has chosen
+                    // its targets, and wait for proof before freezing them.
+                    input.borrow_mut().write_all(b"fork\n").unwrap();
+                    let mut line = String::new();
+                    output.borrow_mut().read_line(&mut line).unwrap();
+                    let pid = line.trim().parse::<i32>().unwrap();
+                    assert!(all.iter().all(|p| p.pid != pid));
+                    late.set(Some(pid));
+                }
+                eligible.into_iter().cloned().collect()
+            },
+            |process, which| os::signal_checked(process, which, |now| now.group == root),
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+        let late = late.get().unwrap();
+        let gone = all_gone_within(&mut launcher, &[late], 1000);
+        if !gone {
+            clean_up(&mut launcher, &[late]);
+        }
+        assert!(gone, "the fork happened after the first snapshot and was ended");
+        assert!(ended.iter().any(|p| p.pid == late));
+    }
+
+    #[test]
+    fn an_exit_sweep_thaws_a_candidate_when_a_stop_outlasts_the_budget() {
+        use std::cell::Cell;
+
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        let stopped = Cell::new(false);
+        let tried_kill = Cell::new(false);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let ended = freeze_and_end_checked(
+            |all| all.iter().filter(|p| p.pid == pid).cloned().collect(),
+            |process, which| {
+                if which == libc::SIGKILL {
+                    tried_kill.set(true);
+                    return false;
+                }
+                let sent = os::signal_checked(process, which, |p| p.pid == pid);
+                stopped.set(sent && within(250, || os::stopped(pid)));
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                sent
+            },
+            Some(deadline),
+        )
+        .unwrap();
+        let resumed = within(500, || !os::stopped(pid));
+        let alive = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(stopped.get(), "the candidate was stopped before its deadline");
+        assert!(!tried_kill.get() && ended.is_empty(), "no kill was admitted after the deadline");
+        assert!(resumed && alive, "the candidate was restored to running");
+    }
 
     fn p(pid: i32, parent: i32, group: i32, started: u64) -> Proc {
         Proc { pid, parent, group, session: 0, started, name: format!("p{pid}") }

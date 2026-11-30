@@ -233,14 +233,22 @@ Windows spares visible windows and their descendants and rechecks job
 membership on the handle it terminates. A failed job, window, or parent
 listing skips the pass. Unix sweeps before reaping, while the CLI's PID
 still identifies its group and session. It also looks for each launch's
-distinct environment mark on detached processes. A detached process with
+distinct environment mark on detached processes and follows descendants
+through fresh parent, group, and session links. A detached process with
 a display address (`DISPLAY` or `WAYLAND_DISPLAY`) is treated as a GUI
-program, even if it is headless. Group membership or the mark is checked
-again before stopping or killing a candidate. Unix freezes eligible
-processes before ending them to catch more of what they fork. Both
-paths re-list within a bounded budget and log candidates still running
-or a failed listing. A helper
-keeps its job and any leftovers between turns.
+program, even if it is headless. Membership and start time are checked
+again before stopping or killing a candidate. Unix freezes parents
+before their descendants, looks again for new children, and signals
+descendants before ending their parents.
+
+The 500 ms budget limits repeated scans and admission of new stop or
+kill signals. An in-flight system query or termination attempt, a final
+diagnostic scan, or restoring a stopped process can finish after the
+deadline.
+This work holds only that launch's wait lock and can delay its exit
+notice, without blocking the session map or other chats. Luna logs
+remaining candidates or a failed listing. A helper keeps its job and
+any leftovers between turns.
 
 Off Windows the tie is the **keeper** (`keeper/`): this exe with `--keep-ties`,
 one per core once a helper has a turn, reading a pipe only the core writes; EOF
