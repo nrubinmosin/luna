@@ -9,10 +9,14 @@ use super::*;
 /// Returns any skipped project hooks from that first launch.
 pub(crate) fn start_on(
     id: &str,
-    spec: Spec,
+    mut spec: Spec,
     prompt: &str,
     promise: Option<u64>,
 ) -> Result<Vec<crate::codex::project_hooks::SkippedHook>, String> {
+    if spec.provider == Provider::Codex {
+        let key = crate::codex::trust::override_key(&spec.folder);
+        spec.project_hook_grants = Some(crate::codex::project_hooks::for_run(&spec.account_path, &spec.folder, Some(&key), false).grants);
+    }
     let mut e = Entry {
         spec,
         started_ms: crate::throttle::now_ms(),
@@ -63,9 +67,11 @@ pub(crate) fn start_on(
         }
         r.entries.insert(id.to_string(), e);
     }
+    save();
     let mut skipped = Vec::new();
     if let Err(e) = run_turn_with(id, None, || spawn_turn(id, prompt, Some(&mut skipped))) {
         lock().entries.remove(id);
+        save();
         changed();
         return Err(e);
     }
@@ -703,7 +709,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     // person's, read from disk.
     let texts = crate::library::role_texts(role);
     let compact_tokens = crate::settings::delegate_auto_compact_tokens(crate::settings::get().delegate_auto_compact_tokens);
-    let (mut args, dir, envs, provider, on_stdin, line, account, open, effort, applied, folder) = {
+    let (mut args, mut dir, envs, provider, on_stdin, line, account, mut open, effort, applied, folder, project_hook_grants) = {
         let r = lock();
         if r.closed {
             return Err("Luna is stopping".into());
@@ -727,6 +733,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
             e.spec.effort.clone(),
             applied,
             e.spec.folder.clone(),
+            e.spec.project_hook_grants.clone(),
         )
     };
     // The top chat hears of a change in the folder-skills failure, off the
@@ -738,8 +745,14 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     }
     if provider == Provider::Codex {
         let key = crate::codex::trust::override_key(&folder);
-        let hooks = crate::codex::project_hooks::for_run(&account, &dir, Some(&key), skipped.is_some());
-        crate::codex::hooks::append_trust(&mut args, &hooks.state);
+        let pinned = project_hook_grants.unwrap_or_default();
+        let hooks = crate::codex::project_hooks::for_pinned_run(&account, &dir, Some(&key), &pinned);
+        if let (Some(cwd), Some(open)) = (hooks.grants.launch_cwd(), &mut open) {
+            dir = cwd.to_owned();
+            open.request["params"]["cwd"] = serde_json::json!(dir);
+        }
+        crate::codex::hooks::append_trust(&mut args, &hooks.grants.launch_state());
+        crate::agents::project_hook_skips(id, &hooks.skipped);
         if let Some(skipped) = skipped {
             *skipped = hooks.skipped;
         }

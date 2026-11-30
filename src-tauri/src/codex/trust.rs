@@ -165,6 +165,12 @@ pub(crate) fn trusted_root_key(folder: &str) -> Option<String> {
 
 /// `-c` trusting the resolved project key for this one run.
 pub fn trust_override(key: &str) -> [String; 2] {
+    // Codex's effective directory can have the long or on-disk spelling even
+    // when Luna was asked to open an alias. Change only the spelling of a
+    // project directory whose identity Luna can check.
+    let path = Path::new(key);
+    let effective = crate::checkout::hook_dirs(path).ok().and_then(|dirs| crate::checkout::hook_path(path, dirs.last()?));
+    let key = effective.as_deref().and_then(Path::to_str).unwrap_or(key);
     let key = toml_edit::Key::new(key);
     ["-c".into(), format!("projects={{{key}={{trust_level=\"trusted\"}}}}")]
 }

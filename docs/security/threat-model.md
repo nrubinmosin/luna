@@ -248,19 +248,46 @@ and has no core endpoint or MCP route.
 | D | The model ask's Claude Code (`claude/models.rs` `from_cli`, run by the window on an account) outlives Luna: it is let go behind its answer and given 10 s to exit by itself, since a kill could cut the save of a renewed token (issue #75), so its Job Object is untied (`procs::KillJob::untied`, not ended by Luna's death) and on Unix it leads a process group of its own; a managed hook it starts (safe mode leaves those on) could run on, and the account's `.claude.json` lock and the CLI version's lock go with Luna | mitigated: created suspended and let run only once in its job, taken down and the ask refused if the job cannot be had or it will not resume (`Asked::spawn`, test `a_cli_not_held_in_its_job_never_runs`); stdin closed at the answer or after 20 s, its tree swept 10 s after that (`let_go`: the job ended; on Unix `kill_tree` from the CLI and `killpg`); every way out of the window (the event loop's end, an update's install, Restart Manager) starts no more asks, has one waiting for its answer take its grace at once, and waits up to 12 s for every sweep (`wait_for_asks`; test `luna_s_exit_has_an_unanswered_ask_take_its_grace_now_and_waits_for_its_sweep`), the install's wait refusing asks only while it lasts, so one that the install never follows leaves none refused (`wait_for_asks_before_install`; tests `the_wait_before_an_install_lets_asks_start_again_once_it_returns`, `an_exit_during_the_wait_before_an_install_stays`). Residuals, accepted: an ask started between that wait's end and the install's end of the process is not waited for; a Luna killed outright (a crash, Task Manager) leaves the CLI and its job's members running, the CLI itself leaving once it reads the end of its stdin; on Unix a descendant that made a session of its own and was orphaned before the sweep escapes it, as from any session's cleanup; a shutdown or sign-out does not wait and the OS ends the CLI, which may cut a save as before |
 | E | Luna started as administrator (or root) hands its elevated token to the core and so to every CLI | fixed (F11): see below |
 
+Luna pins the initial project-hook grants to each chat and helper. The same
+session can replay eligible original keys and hashes across turns, resumes,
+and Luna restarts. Luna reports added and edited declarations as skipped when
+it inspects them at a later launch. A session created before grants were saved
+resumes with an empty set. **Residual:** a later session under the same root
+can trust declarations an earlier session wrote there. Hook scripts can also
+change independently of their declarations because Codex hashes declaration
+content, including the command text.
+
 ### B5. Core to account folders and project folders
 
 For Codex hook grants, the working directory and declaration source must both
-lie under configured trusted roots. Luna compares held directory identities
-and opens the source through plain directories and a plain file. It refuses
-symlinks, junctions and other reparse points in that walk. The account's saved
-trust remains Codex's input. A helper's spawn caller receives a bounded
-`skippedProjectHooks` result containing the event and command of untrusted
-declarations read from plain project files. Luna submits that text only as
-result data. It leaves declarations behind links unread. Grant entries are
-bounded to leave room for other launch arguments. Tests cover nested
-repositories, Windows path spellings, sibling prefixes and an escaping link
-in `a_nested_repo_gets_its_own_hooks_and_a_linked_hook_dir_earns_no_trust`.
+lie under configured trusted roots when Luna inspects them. Luna checks
+directory identity through held, plain directories and opens plain files
+relative to those handles. It refuses links and reparse points in the walk.
+Luna releases those handles before Codex loads its configuration. Each grant
+binds the source key, including event and handler position, to a SHA-256 hash
+of the normalized declaration. Codex can accept the same key and hash from an
+identical replacement reached through a link at load time. A replacement with
+different normalized content fails that comparison. A script named by an
+unchanged command can still change independently. These are properties of
+Codex's own declaration trust as well.
+
+A chat launched with `--worktree` receives no automatic grants because Codex
+chooses its destination after startup. Luna requires a known saved directory
+matching the requested one to pass grants on a chat resume and gives Codex the
+current-directory resume mode in that case. For a registered linked checkout,
+0.172.0 discovers the hook declaration from the corresponding main-checkout
+layer. Luna checks that source and the launch directory against the roots.
+
+The account's saved trust remains Codex's input. A helper spawn returns a
+bounded `skippedProjectHooks` result with event and command records and
+`reason` records when a path, file or declaration could not be inspected.
+An authorized `luna_session_get` can show later skips in the session's settings.
+Luna submits that text only as result data. It leaves declarations behind
+links unread and refuses a whole hook file when a known event is malformed.
+Tests cover sibling prefixes, nested repositories, registered worktree
+redirects, escaping links, linked roots, Windows case and separator variants,
+and refused verbatim, share and trailing-dot paths. The Windows alias test
+also exercises 8.3 names on volumes that assign them.
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |

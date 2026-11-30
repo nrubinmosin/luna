@@ -291,11 +291,15 @@ pub fn background_promoted_as(id: String, error: Option<String>, opening: Option
             }
         }
         let (mut count, mut thread) = (None, None);
+        let mut hook_grants = None;
         let handed = crate::agents::take_over(&id, || {
             // Gone already (deleted meanwhile): the row has its conversation.
             let mut e = lock().entries.remove(&id)?;
             count = Some(e.turns_ended);
             thread = e.session.clone();
+            if e.spec.provider == Provider::Codex {
+                hook_grants = Some(e.spec.project_hook_grants.take().unwrap_or_default());
+            }
             let mut unsent = std::mem::take(&mut e.undelivered);
             unsent.extend(std::mem::take(&mut e.queue));
             Some(unsent)
@@ -316,6 +320,9 @@ pub fn background_promoted_as(id: String, error: Option<String>, opening: Option
         // The conversation the pane resumes: a Codex one still carries what it
         // was started with, and is told so there (agents/handover.rs).
         crate::agents::started_in(&id, thread.as_deref());
+        if let Some(grants) = hook_grants {
+            crate::agents::carry_codex_project_hooks(&id, grants);
+        }
         changed();
         // Or a core killed now would take it up beside the chat it has become.
         save();

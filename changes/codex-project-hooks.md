@@ -1,4 +1,5 @@
 ### Fixed
 
-- Codex chats and helpers run their project's hooks under Luna's trusted
-  roots. Elsewhere, a helper's spawn result lists untrusted project hooks.
+- Codex chats and helpers run project hooks from their first start under
+  Luna's trusted roots. A new session can pick up hook edits. A helper's
+  spawn result lists untrusted project hooks.

@@ -121,6 +121,7 @@ fn background_spec(params: &SpawnParams, provider: Provider, account_path: &str,
                 parent: None,
                 connectors: params.connectors.unwrap_or(false),
                 constraints: Vec::new(),
+                project_hook_grants: None,
                 token: None,
             })
         }
@@ -207,6 +208,7 @@ fn background_spec(params: &SpawnParams, provider: Provider, account_path: &str,
                 parent: None,
                 connectors: params.connectors.unwrap_or(false),
                 constraints: Vec::new(),
+                project_hook_grants: None,
                 token: None,
             })
         }

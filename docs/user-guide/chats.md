@@ -143,21 +143,26 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
 - Isolation runs `codex --worktree` (Codex 0.169.0): Codex checks the current commit out into
   `<account>/worktrees/<4 hex>/<repo>` on a detached HEAD. A resumed chat goes
   back into that checkout.
-- Luna trusts project hooks for each new Codex process started under a Codex
-  trusted root in Settings. This applies to chats and helpers. The grant
-  covers the hook declarations Luna reads at launch from plain files under
-  the trusted roots. These hooks can execute commands outside Codex's sandbox,
-  so choose roots whose projects you trust to run code.
-- Elsewhere, Codex can still prompt for hook review in a chat. A helper skips
+- Luna approves project hook declarations at the first start of a Codex chat
+  or helper under a Codex trusted root in Settings. The session keeps those
+  approvals across turns, resumes, and Luna restarts. These hooks can execute
+  commands outside Codex's sandbox, so choose roots whose projects you trust
+  to run code.
+- When Codex creates a new worktree at chat startup, Luna withholds automatic
+  hook grants because Codex chooses the destination. That chat keeps its empty
+  grant set on resume. Other resumed chats can use their saved grants only when
+  the known saved directory matches the requested directory.
+- Codex can prompt for hook review in a chat. A helper skips
   untrusted hooks and its spawn result lists up to 64 of them as
   `skippedProjectHooks` with their event and command. Long commands are
-  shortened. Luna leaves the account's saved hook decisions in place.
-- Editing a hook declaration changes which content its launch grant covers.
-  Codex can keep a hook it already loaded in memory. When it loads a changed
-  declaration, the earlier hash cannot approve it. A new process, including
-  a helper's next turn, reads the current declarations under the trusted
-  roots. The grant covers the declaration, so editing a script named by an
-  unchanged command is outside the hash check.
+  shortened. The result includes a `reason` entry when Luna cannot inspect
+  a path, file or declaration. Later skips appear when `luna_session_get`
+  includes `settings`. Luna leaves the account's saved decisions in place.
+- A new session can pick up added or edited hooks. When an existing session
+  inspects those declarations again, it reports them as skipped with the
+  reason `changed since the session started`. Codex can keep a hook already
+  loaded in memory. The declaration hash covers its command text. The script
+  that text invokes can change independently.
 
 **Luna reads defaults from the CLI's files** for that account in that folder.
 Claude Code: the account's `settings.json`, the project's

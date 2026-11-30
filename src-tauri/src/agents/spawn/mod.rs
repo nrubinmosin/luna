@@ -648,6 +648,16 @@ mod tests {
     }
 
     #[test]
+    fn a_spawn_result_distinguishes_an_uninspected_hook_path_from_no_skips() {
+        let report = crate::codex::project_hooks::for_run("", "relative", None, true);
+        let spawned =
+            Spawned { id: "helper".into(), same_folder: 0, mode_from: None, account_choice: None, skipped_project_hooks: report.skipped };
+        assert!(serde_json::json!(spawned)["skippedProjectHooks"].as_array().unwrap().contains(&serde_json::json!({
+            "reason": "hooks not inspected: working directory: a path is not a plain local absolute path"
+        })));
+    }
+
+    #[test]
     fn the_places_a_person_sets_are_held_to_their_range() {
         assert_eq!(HELPERS_DEFAULT, crate::settings::Settings::default().max_helpers);
         assert!(HELPERS_RANGE.contains(&HELPERS_DEFAULT));

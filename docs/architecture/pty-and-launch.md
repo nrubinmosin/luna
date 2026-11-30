@@ -301,16 +301,21 @@ size match, and a failure is retried after 30 seconds. No such curl and
 a chat of either CLI uses its files and screen for status. `luna.log` says so
 once.
 
-`codex/project_hooks.rs` discovers project hooks from `hooks.json` and
-`config.toml` for each process. The working folder and the declaration's
+`codex/project_hooks.rs` reads project hooks from `hooks.json` and
+`config.toml` at launch. The working folder and the declaration's
 source must both be under a configured trusted root by directory identity.
-Held directory handles and relative opens refuse links and junctions in the
-source path. Each grant binds a source path, event and handler position to a
-hash of its normalized declaration. The chat combines project and status
+Held directory handles and relative opens refuse links and junctions while
+reading the source. Each grant binds Codex's effective source key, event and
+handler position to a hash of its normalized declaration. Codex opens the
+configuration independently when it loads. The chat combines project and status
 trust in a single `-c hooks.state` table. The helper puts project trust on
 the app-server command line for each turn and returns the skipped hooks from
-its first launch plan. Codex compares the hashes again when it loads hooks.
-Luna passes the entries as argv and leaves persistence to Codex.
+its first launch plan. Luna pins the first grant set in the chat's private
+ties or the helper's specification. Each later process can use only the
+initial keys and hashes that still match, and changed declarations appear as
+skipped in the session's settings. A resume without a saved set uses an empty set.
+Codex compares the hashes again when it loads hooks. Luna adds no account
+configuration writes.
 
 ## Scrollback and terminal state
 

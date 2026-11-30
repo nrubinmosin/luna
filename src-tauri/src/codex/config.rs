@@ -212,6 +212,18 @@ fn known_program_data() -> Option<PathBuf> {
 /// With them the project root they start from: the folder itself where no
 /// marker is found, as Codex has it.
 pub(crate) fn project_root_and_layers(account_path: &str, folder: &str) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let (root, dirs) = project_root_and_dirs(account_path, folder)?;
+    let layers = dirs
+        .into_iter()
+        .map(|d| d.join(".codex"))
+        .filter(|codex| codex.is_dir() && !crate::pty::same_dir(&codex.to_string_lossy(), account_path))
+        .map(|codex| codex.join("config.toml"))
+        .collect();
+    Ok((root, layers))
+}
+
+/// Candidate layer directories, before inspecting each `.codex` entry.
+pub(super) fn project_root_and_dirs<'a>(account_path: &str, folder: &'a str) -> Result<(PathBuf, Vec<&'a Path>), String> {
     // The highest layer's value replaces the others' whole, and only what is
     // left is checked, as Codex checks the merged value: a layer below with
     // one it would refuse refuses nothing.
@@ -237,18 +249,12 @@ pub(crate) fn project_root_and_layers(account_path: &str, folder: &str) -> Resul
         })
     };
     let root = folder.ancestors().find(|d| marks(d));
-    let dirs: Vec<&Path> = match root {
+    let mut dirs: Vec<&Path> = match root {
         Some(root) => folder.ancestors().take_while(|d| *d != root).chain([root]).collect(),
         None => vec![folder],
     };
-    let layers = dirs
-        .into_iter()
-        .rev()
-        .map(|d| d.join(".codex"))
-        .filter(|codex| codex.is_dir() && !crate::pty::same_dir(&codex.to_string_lossy(), account_path))
-        .map(|codex| codex.join("config.toml"))
-        .collect();
-    Ok((root.unwrap_or(folder).to_path_buf(), layers))
+    dirs.reverse();
+    Ok((root.unwrap_or(folder).to_path_buf(), dirs))
 }
 
 /// The folder a project layer's `.codex/config.toml` is in.
