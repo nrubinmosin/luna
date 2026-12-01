@@ -2,8 +2,8 @@
 //! boards, the four layouts, Clear board, Auto-tile), the buttons that open
 //! the library and the accounts windows (panels/, in one Menu: Settings is
 //! the status bar's), the theme button and
-//! the window's buttons, on the title blue, the rest of it a handle to move
-//! the window by.
+//! the window's buttons, on the bar's gradient beside Luna's icon, the rest
+//! of it a handle to move the window by.
 //!
 //! On Windows the parts are hit-test areas, so the
 //! system moves, maximizes on a double-click, minimizes and closes as it does
@@ -27,15 +27,23 @@ use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::state::{BOARDS, board_label};
 use crate::theme::Palette;
-use crate::widgets::{Tipped, button, tips_on, toggle};
+use crate::widgets::{Tipped, bar as bar_ground, button, tips_on, toggle};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Bounds, Context, Element, ElementId, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement,
-    IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Position, Render, StatefulInteractiveElement, Style, Styled,
-    Window, WindowControlArea, canvas, deferred, div,
+    App, Bounds, Context, Element, ElementId, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Image, ImageFormat, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Position, Render,
+    StatefulInteractiveElement, Style, Styled, Window, WindowControlArea, canvas, deferred, div, img,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
+
+/// Luna's icon, the tray's and the exe's own, beside its name.
+fn icon() -> Arc<Image> {
+    static ICON: LazyLock<Arc<Image>> =
+        LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../../../icons/32x32.png").to_vec())));
+    ICON.clone()
+}
 
 /// Its height at the window's scale: the view is cached at this size
 /// (root.rs).
@@ -210,7 +218,7 @@ impl Render for TitleBar {
             .items_center()
             .gap(u(4.))
             .px(u(4.))
-            .bg(p.title_bg)
+            .bg(bar_ground(p.title_bg))
             .text_color(p.title_fg)
             .border_b_1()
             .border_color(p.frame);
@@ -223,7 +231,7 @@ impl Render for TitleBar {
             .items_center()
             .gap(u(6.))
             .pr(u(10.))
-            .child(div().w(u(14.)).h(u(14.)).bg(p.attention).border_1().border_color(p.frame))
+            .child(img(icon()).flex_none().w(u(16.)).h(u(16.)))
             .child(div().font_weight(FontWeight::BOLD).text_size(u(14.)).child("Luna"));
 
         let drag = div()

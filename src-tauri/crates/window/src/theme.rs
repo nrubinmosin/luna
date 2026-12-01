@@ -17,6 +17,10 @@ fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
+/// Gruvbox's aqua-blue (#458588) darkened until fg0 on it is 4.5:1, and fg0.
+const SEL_BG: u32 = 0x3d7679;
+const SEL_FG: u32 = 0xfbf1c7;
+
 /// The colors every view paints with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
@@ -32,6 +36,10 @@ pub struct Palette {
     pub frame: Hsla,
     pub title_bg: Hsla,
     pub title_fg: Hsla,
+    /// What is chosen: the active pane's bar, the active chat's row, a
+    /// button that is on. Gruvbox's aqua-blue as a gel, in either theme.
+    pub sel_bg: Hsla,
+    pub sel_fg: Hsla,
     /// What the panes sit on.
     pub board: Hsla,
     /// A sunken field: an input, a meter's track.
@@ -58,6 +66,8 @@ impl Palette {
             frame: c(0x141617),
             title_bg: c(0x504945), // bg2; fg0 on it is 7.8:1
             title_fg: c(0xfbf1c7),
+            sel_bg: c(SEL_BG),
+            sel_fg: c(SEL_FG),
             // A step lighter than the terminals' bg0_h: the gap between
             // panes stands out from them on either side.
             board: c(0x282828),
@@ -81,6 +91,8 @@ impl Palette {
             frame: c(0x7c6f64),
             title_bg: c(0xe2d3a8), // between bg0 and bg1; bg0_h on it is 11:1
             title_fg: c(0x1d2021),
+            sel_bg: c(SEL_BG),
+            sel_fg: c(SEL_FG),
             board: c(0xd5c4a1), // bg2
             well: c(0xfbf1c7),
             on_status: c(0x1d2021),
@@ -97,8 +109,8 @@ impl Palette {
 }
 
 /// gpui-component's theme to match: the editor and whatever else of its
-/// widgets the window hosts later paint in the same colors, square, flat and
-/// still, in the one font.
+/// widgets the window hosts later paint in the same colors, rounded as the
+/// window's buttons are, still, in the one font.
 pub fn apply_to_components(p: &Palette, cx: &mut App) {
     // The mode first, in an edit of its own: switching it loads that mode's
     // registered theme over whatever colors the same edit set (Theme::update).
@@ -108,8 +120,8 @@ pub fn apply_to_components(p: &Palette, cx: &mut App) {
         t.mono_font_family = FAMILY.into();
         t.font_size = crate::scale::text();
         t.mono_font_size = crate::scale::text();
-        t.radius = px(0.);
-        t.radius_lg = px(0.);
+        t.radius = px(4.);
+        t.radius_lg = px(6.);
         t.window_radius = px(0.);
         t.shadow = false;
         t.focus_ring = false;
@@ -119,8 +131,7 @@ pub fn apply_to_components(p: &Palette, cx: &mut App) {
             *d = Duration::ZERO;
         }
 
-        // Gruvbox's aqua-blue, dark enough for fg0 on it at 4.5:1.
-        let (sel_bg, sel_fg) = (c(0x3d7679), c(0xfbf1c7));
+        let (sel_bg, sel_fg) = (p.sel_bg, p.sel_fg);
         let k = &mut t.colors;
         k.background = p.surface;
         k.foreground = p.text;
@@ -202,6 +213,8 @@ mod tests {
             assert!(contrast(p.text, p.surface) >= 7.0, "{p:?}");
             assert!(contrast(p.text_dim, p.surface) >= 7.0, "{p:?}");
             assert!(contrast(p.title_fg, p.title_bg) >= 7.0, "{p:?}");
+            // Bold and short, on a gel: AA.
+            assert!(contrast(p.sel_fg, p.sel_bg) >= 4.5, "{p:?}");
             for fill in [p.ok, p.attention, p.info, p.error] {
                 assert!(contrast(p.on_status, fill) >= 4.5, "{fill:?} in {p:?}");
             }

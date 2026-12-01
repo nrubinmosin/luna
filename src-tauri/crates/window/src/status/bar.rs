@@ -19,7 +19,7 @@ use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::theme::Palette;
 use crate::title_bar::NARROW_BELOW;
-use crate::widgets::{bevel, button, tag, toggle};
+use crate::widgets::{bar, bevel, button, gloss, lifted, tag, toggle};
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, deferred, div,
@@ -76,9 +76,9 @@ fn field(p: &Palette, raised: bool, fill: Option<(Hsla, Hsla)>, content: impl In
     bevel(p, raised, if fill.is_some() { inner.font_weight(FontWeight::BOLD) } else { inner })
 }
 
-/// A small framed square: a status dot.
+/// A small framed dot: a status.
 fn dot(p: &Palette, fill: Hsla) -> Div {
-    div().flex_none().w(u(8.)).h(u(8.)).bg(fill).border_1().border_color(p.frame)
+    div().flex_none().w(u(8.)).h(u(8.)).rounded_full().bg(gloss(fill)).border_1().border_color(p.frame)
 }
 
 /// How full a window is, as a fill: green, then yellow, then red.
@@ -99,10 +99,11 @@ fn meter(p: &Palette, used: f64) -> Div {
         .flex_none()
         .w(u(METER_W))
         .h(u(8.))
+        .rounded_full()
         .bg(p.well)
         .border_1()
         .border_color(p.frame)
-        .child(div().h_full().w(u(fill)).bg(limit_fill(p, used)))
+        .child(div().h_full().w(u(fill)).rounded_full().bg(gloss(limit_fill(p, used))))
 }
 
 fn provider_tag(provider: crate::term::paste::Provider) -> &'static str {
@@ -410,7 +411,7 @@ impl Render for StatusBar {
             .items_center()
             .gap(u(4.))
             .px(u(2.))
-            .bg(p.surface)
+            .bg(bar(p.surface))
             .text_color(p.text)
             .border_t_1()
             .border_color(p.frame)
@@ -448,8 +449,11 @@ fn panel_frame(
         .flex_col()
         .bg(p.surface)
         .text_color(p.text)
+        .rounded(u(6.))
+        .overflow_hidden()
         .border_1()
-        .border_color(p.hi)
+        .border_color(p.frame)
+        .shadow(lifted())
         .occlude()
         .child(
             div()
@@ -459,7 +463,7 @@ fn panel_frame(
                 .gap(u(6.))
                 .px(u(6.))
                 .h(u(22.))
-                .bg(p.title_bg)
+                .bg(bar(p.title_bg))
                 .text_color(p.title_fg)
                 .font_weight(FontWeight::BOLD)
                 .child(div().flex_1().child(SharedString::from(title.to_owned())))
