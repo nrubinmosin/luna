@@ -340,16 +340,25 @@ fn there_of(owner: &str) -> Vec<String> {
 /// draw again in this one are gone (a badge whose chat has no helpers left,
 /// or moved to another pane), whatever their last bounds. Its openers are
 /// known in full only once it renders, and a cached view that does not
-/// render keeps them as they were, as it keeps what it drew. An open popover
-/// whose opener went is drawn again, where nothing is known of it.
+/// render keeps them as they were, as it keeps what it drew. Once the render
+/// is done, those gone are let go of, so chats passing through the panes
+/// leave nothing behind; an open popover whose opener went is drawn again,
+/// where nothing is known of it.
 pub fn openers_of(owner: &'static str, cx: &mut App) {
     let before = there_of(owner);
     OPENERS.with(|o| o.borrow_mut().values_mut().filter(|n| n.owner == owner).for_each(|n| n.there = false));
     cx.defer(move |cx| {
+        OPENERS.with(|o| o.borrow_mut().retain(|_, n| n.owner != owner || n.there));
         if there_of(owner).len() != before.len() || before.iter().any(|name| !is_there(name)) {
             notify_helpers(cx);
         }
     });
+}
+
+/// Whether an opener is noted as `name` at all, there or not, for the tests.
+#[cfg(test)]
+pub(crate) fn opener_noted(name: &str) -> bool {
+    OPENERS.with(|o| o.borrow().contains_key(name))
 }
 
 fn is_there(name: &str) -> bool {

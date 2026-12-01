@@ -1284,7 +1284,7 @@ fn the_helpers_popover_hangs_from_what_opened_it_and_a_click_past_it_closes_it(c
 
 /// A popover whose badge has gone (its chat's last helper over) does not
 /// hang from where the badge was: it stands in the bottom right corner, also
-/// once the window is resized.
+/// once the window is resized; and the badge is not kept noted.
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn a_popover_whose_badge_went_stands_in_the_corner(cx: &mut TestAppContext) {
@@ -1294,6 +1294,8 @@ fn a_popover_whose_badge_went_stands_in_the_corner(cx: &mut TestAppContext) {
     let badge = d.cx.debug_bounds("pane-1-helpers").expect("the badge");
     let frame = d.cx.debug_bounds("helpers").expect("the popover");
     assert!(frame.top() > badge.bottom() && frame.top() <= badge.bottom() + px(8.), "under the badge: {frame:?} {badge:?}");
+    let noted = super::pane_opener("pane-1", "c-parser");
+    assert!(super::opener_noted(&noted));
     let corner = |d: &mut D<'_>| {
         let window = d.cx.update(|window, _| window.viewport_size());
         let frame = d.cx.debug_bounds("helpers").expect("the popover is still up");
@@ -1306,6 +1308,8 @@ fn a_popover_whose_badge_went_stands_in_the_corner(cx: &mut TestAppContext) {
     d.cx.executor().advance_clock(super::helpers::LOOK_EVERY);
     d.settle();
     assert!(!d.drawn("pane-1-helpers"), "no helpers, no badge");
+    assert!(!super::opener_noted(&noted), "a badge gone is let go of");
+    assert!(super::opener_noted(super::STATUS_OPENER), "what is still drawn stays");
     corner(&mut d);
     d.cx.simulate_resize(size(px(1100.), px(700.)));
     d.settle();

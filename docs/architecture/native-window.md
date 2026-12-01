@@ -1592,7 +1592,8 @@ it closes, the keyboard goes back to the terminal it belongs in.
   named by its pane and chat, `pane_opener`), which marks it there as its
   view renders and notes its bounds as it is laid out; the view's render
   starts with `openers_of(owner)`, so a chip it no longer draws (its chat's
-  last helper gone, the chat moved) is gone, not kept at its last bounds,
+  last helper gone, the chat moved) is gone and let go of once the render
+  is done, not kept at its last bounds,
   and the popover stands in the bottom right corner instead. Presence goes
   by render, not by frame: the board and the status bar are cached views,
   which draw again without rendering. An open popover is redrawn when its
