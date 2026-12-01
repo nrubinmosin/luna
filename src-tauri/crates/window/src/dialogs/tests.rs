@@ -416,12 +416,12 @@ fn an_effort_levels_hint_is_its_tooltip(cx: &mut TestAppContext) {
     let tip_over = |d: &mut D<'_>, selector: &'static str| {
         d.cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
         d.settle();
-        crate::widgets::SHOWN_TIP.with(|t| t.borrow_mut().clear());
+        crate::kit::tip::SHOWN_TIP.with(|t| t.borrow_mut().clear());
         let at = d.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector} drawn")).center();
         d.cx.simulate_mouse_move(at, None, Modifiers::none());
         d.cx.executor().advance_clock(Duration::from_secs(1));
         d.settle();
-        let shown = crate::widgets::SHOWN_TIP.with(|t| t.borrow().iter().map(ToString::to_string).collect::<Vec<_>>());
+        let shown = crate::kit::tip::SHOWN_TIP.with(|t| t.borrow().iter().map(ToString::to_string).collect::<Vec<_>>());
         assert_eq!(d.cx.debug_bounds("tip").is_some(), !shown.is_empty(), "{selector}");
         shown
     };
@@ -1228,6 +1228,92 @@ fn the_helpers_popover_lists_a_chats_helpers_and_nothing_else(cx: &mut TestAppCo
     assert!(d.drawn("helper-h-loose"));
     d.escape();
     assert_eq!(d.name(), None);
+}
+
+/// A pane's badge hangs the popover just under itself, an edge on its own;
+/// the status bar's count stands it over itself; a click on a card stays in
+/// it, one past it closes it and reaches nothing under the scrim.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_helpers_popover_hangs_from_what_opened_it_and_a_click_past_it_closes_it(cx: &mut TestAppContext) {
+    use gpui::{point, px};
+    // A task's preview as long as the core sends one (its first line, cut at
+    // 100 characters), in three words too long to share a line: more than
+    // the card's two lines, as paths in a task make it.
+    let preview = format!("{} {} {}…", "a".repeat(38), "b".repeat(38), "c".repeat(21));
+    let mut d = open_as(cx, move |host| {
+        let mut rows = demo::helpers();
+        rows[0]["task"] = json!(preview);
+        host.answer(cmd::BACKGROUND_HELPERS, rows);
+    });
+    d.click("pane-1-helpers");
+    assert_eq!(d.name(), Some("helpers"));
+    let badge = d.cx.debug_bounds("pane-1-helpers").expect("the badge");
+    let frame = d.cx.debug_bounds("helpers").expect("the popover");
+    assert!(frame.top() > badge.bottom() && frame.top() <= badge.bottom() + px(8.), "just under the badge: {frame:?} {badge:?}");
+    assert!(frame.left() == badge.left() || frame.right() == badge.right(), "an edge on the badge's: {frame:?} {badge:?}");
+    // A click on a task lifts its two-line cut, and leaves the popover up;
+    // another puts the cut back.
+    let tall = |d: &mut D<'_>| d.cx.debug_bounds("helper-task-h-review").expect("the task").size.height;
+    let cut = tall(&mut d);
+    d.click("helper-task-h-review");
+    let view = match d.dialog() {
+        Some(Dialog::Helpers(v)) => v,
+        _ => panic!("the popover closed on a click in it"),
+    };
+    assert!(view.read_with(d.cx, |v, _| v.task_whole("h-review")));
+    let whole = tall(&mut d);
+    assert!(whole > cut, "the card grows to show it all: {whole:?} over {cut:?}");
+    d.click("helper-task-h-review");
+    assert!(!view.read_with(d.cx, |v, _| v.task_whole("h-review")));
+    assert_eq!(tall(&mut d), cut, "and is cut again");
+    // A click past it closes it, on the scrim: the board under it is not
+    // clicked.
+    let active = d.state().active;
+    d.cx.simulate_click(point(frame.right() + px(20.), frame.top() + px(20.)), Modifiers::none());
+    d.settle();
+    assert_eq!(d.name(), None);
+    assert_eq!(d.state().active, active);
+    // The status bar's count: over it.
+    d.click("status-background");
+    assert_eq!(d.name(), Some("helpers"));
+    let count = d.cx.debug_bounds("status-background").expect("the count");
+    let frame = d.cx.debug_bounds("helpers").expect("the popover");
+    assert!(frame.bottom() < count.top() && frame.bottom() >= count.top() - px(8.), "just over the count: {frame:?} {count:?}");
+}
+
+/// A popover whose badge has gone (its chat's last helper over) does not
+/// hang from where the badge was: it stands in the bottom right corner, also
+/// once the window is resized; and the badge is not kept noted.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_popover_whose_badge_went_stands_in_the_corner(cx: &mut TestAppContext) {
+    use gpui::{px, size};
+    let mut d = open(cx);
+    d.click("pane-1-helpers");
+    let badge = d.cx.debug_bounds("pane-1-helpers").expect("the badge");
+    let frame = d.cx.debug_bounds("helpers").expect("the popover");
+    assert!(frame.top() > badge.bottom() && frame.top() <= badge.bottom() + px(8.), "under the badge: {frame:?} {badge:?}");
+    let noted = super::pane_opener("pane-1", "c-parser");
+    assert!(super::opener_noted(&noted));
+    let corner = |d: &mut D<'_>| {
+        let window = d.cx.update(|window, _| window.viewport_size());
+        let frame = d.cx.debug_bounds("helpers").expect("the popover is still up");
+        assert!(
+            window.width - frame.right() <= px(20.) && window.height - frame.bottom() <= px(20.),
+            "in the bottom right corner: {frame:?} in {window:?}"
+        );
+    };
+    d.host.answer(cmd::BACKGROUND_HELPERS, json!([]));
+    d.cx.executor().advance_clock(super::helpers::LOOK_EVERY);
+    d.settle();
+    assert!(!d.drawn("pane-1-helpers"), "no helpers, no badge");
+    assert!(!super::opener_noted(&noted), "a badge gone is let go of");
+    assert!(super::opener_noted(super::STATUS_OPENER), "what is still drawn stays");
+    corner(&mut d);
+    d.cx.simulate_resize(size(px(1100.), px(700.)));
+    d.settle();
+    corner(&mut d);
 }
 
 #[cfg(debug_assertions)]

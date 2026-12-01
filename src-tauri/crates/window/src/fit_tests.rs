@@ -175,6 +175,10 @@ const OPENS: &[Opens] = &[
     popup("dialog-helpers-idle", "helper-h-done", "helpers"),
     popup("dialog-helpers-watch", "helpers-watch-status", "helpers-watch"),
     popup("dialog-helpers-many", "helper-h-many-13", "helpers"),
+    popup("dialog-helpers-badge", "helper-stop-h-job", "helpers"),
+    popup("dialog-helpers-badge-task", "helper-task-h-ask", "helpers"),
+    popup("dialog-helpers-badge-bottom", "helper-stop-h-job", "helpers"),
+    popup("dialog-helpers-status", "helper-h-review", "helpers"),
     popup("dialog-crash", "crash-reason", "crash"),
 ];
 
@@ -644,7 +648,7 @@ fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppCon
     let mut problems = Vec::new();
     let mut known_seen = BTreeSet::new();
     let mut scrolled_away = BTreeSet::new();
-    let scenes: Vec<_> = demo::scenes().into_iter().filter(|s| s.theme == ThemePref::Light).collect();
+    let scenes: Vec<_> = demo::scenes().into_iter().filter(|s| s.theme == ThemePref::Light && s.name != "kit").collect();
     assert!(scenes.len() > 40, "the scenes are all there");
     for scene in &scenes {
         let acts =

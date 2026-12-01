@@ -26,6 +26,7 @@
 //!   core only the shown ones start again: the warm ones are let go, as the
 //!   page's were. A chat whose account is not known yet says why it waits.
 
+use crate::kit::{Line, MenuItem, Tipped, badge, bar as bar_ground, face, lifted, menu, status_chip, tips_on};
 use crate::models::{Models, NewEpoch};
 use crate::rename::Renaming;
 use crate::scale::u;
@@ -33,7 +34,6 @@ use crate::selector::Selector;
 use crate::state::{Chat, Peek, SPLIT_MAX, SPLIT_MIN, Split, Splits, WindowState, folder_leaf};
 use crate::term::TermPane;
 use crate::theme::Palette;
-use crate::widgets::{Tipped, bar as bar_ground, button, cast, lifted, status_chip, tag, tips_on};
 use crate::workspace::{Live, Workspace, provider_label};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -61,9 +61,12 @@ const ROOMY_BAR: f32 = 240.;
 /// its ID and _ fit, the × would not.
 const DELETE_BAR: f32 = 310.;
 
-/// A row of a pane's menu as laid out at 100%: a line of text and its
-/// padding, for whether the menu fits below its bar.
-const MENU_ROW: f32 = 23.;
+/// A line of a pane's menu as laid out at 100% (kit `menu`), for whether
+/// the menu fits below its bar.
+const MENU_ROW: f32 = crate::kit::H + 2.;
+/// What a menu takes beside its lines: its padding and border, and the
+/// rule before Delete.
+const MENU_FRAME: f32 = 2. * 4. + 2. + 7.;
 
 /// The least a pane's menu keeps from the window's edges.
 const MENU_MARGIN: f32 = 4.;
@@ -212,7 +215,7 @@ pub struct Board {
     /// The board's panes' area as last laid out (`span_of`), what a drag
     /// moves through and the least a pane keeps is held to.
     inner: Rc<Cell<Option<Size<Pixels>>>>,
-    /// Whether this draw offers tooltips (widgets.rs `tips_on`).
+    /// Whether this draw offers tooltips (kit `tips_on`).
     tips: bool,
     /// Where the bar whose menu is open was last laid out, in the window,
     /// and the window's height then: the menu opens above it where it does
@@ -478,7 +481,7 @@ impl Board {
             .border_b_1()
             .border_color(p.frame)
             .child(status_chip(p, status))
-            .children(live.draft_tag().map(|t| tag(p, Some(p.attention), t)))
+            .children(live.draft_tag().map(|t| badge(p, Some(p.attention), t)))
             .children(ws.helper_chip(id, !roomy).map(|t| {
                 // Its helpers, as 0.19's pill had them; a click lists them.
                 let chat = chat_id.clone();
@@ -492,8 +495,14 @@ impl Board {
                     // does, but stays a click wide; "3 !1" keeps its size.
                     .when(roomy, |d| d.flex_shrink(1.).min_w(u(32.)).overflow_hidden())
                     .when(!roomy, |d| d.flex_none())
-                    .on_click(move |_, window, cx| crate::dialogs::open_helpers(Some(&chat), window, cx))
-                    .child(tag(p, Some(p.info), t).whitespace_nowrap().overflow_hidden().text_ellipsis())
+                    // The list hangs under it.
+                    .relative()
+                    .child(crate::dialogs::opener(crate::dialogs::BOARD, crate::dialogs::pane_opener(&key, &chat)))
+                    .on_click({
+                        let opener = crate::dialogs::pane_opener(&key, &chat);
+                        move |_, window, cx| crate::dialogs::open_helpers_from(Some(&chat), &opener, window, cx)
+                    })
+                    .child(badge(p, Some(p.info), t).whitespace_nowrap().overflow_hidden().text_ellipsis())
             }))
             .child(name)
             .children(details);
@@ -510,7 +519,7 @@ impl Board {
                         move || format!("{key}-copy-id")
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.copy_id(&copy, cx)))
-                    .child(button(p, "ID")),
+                    .child(face(p, "ID")),
             );
         }
         bar = bar.child(
@@ -524,7 +533,7 @@ impl Board {
                     this.menu = if this.menu == Some(at) { None } else { Some(at) };
                     cx.notify();
                 }))
-                .child(button(p, "...")),
+                .child(face(p, "…")),
         );
         if let (MenuAt::Pane(i), true) = (at, roomy) {
             bar = bar.child(
@@ -537,7 +546,7 @@ impl Board {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.workspace().clone().update(cx, |w, cx| w.unseat(i, cx));
                     }))
-                    .child(button(p, "_")),
+                    .child(face(p, "–")),
             );
         }
         if let (MenuAt::Pane(_), true) = (at, delete) {
@@ -550,7 +559,7 @@ impl Board {
                         move || format!("{key}-delete")
                     })
                     .on_click(cx.listener(move |this, _, window, cx| this.ask_delete(&delete, window, cx)))
-                    .child(button(p, "×")),
+                    .child(face(p, "×")),
             );
         }
         if menu_open {
@@ -626,53 +635,41 @@ impl Board {
         // sidebar's row.
         let delete_id = id.to_owned();
         items.push(("delete".into(), "Delete".into(), Box::new(move |b, window, cx| b.ask_delete(&delete_id, window, cx))));
-        let rows: Vec<AnyElement> = items
+        let count = items.len();
+        let board = cx.entity().downgrade();
+        let mut lines: Vec<Line> = items
             .into_iter()
             .map(|(key, label, run)| {
-                div()
-                    .id(SharedString::from(format!("menu-{key}")))
-                    .selector(move || format!("menu-{key}"))
-                    .flex_none()
-                    .px(u(8.))
-                    .py(u(2.))
-                    .bg(p.surface)
-                    .text_color(p.text)
-                    .whitespace_nowrap()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.menu = None;
-                        run(this, window, cx);
-                        cx.notify();
-                    }))
-                    .child(label)
-                    .into_any_element()
+                let board = board.clone();
+                let run: Rc<dyn Fn(&mut Board, &mut Window, &mut Context<Board>)> = Rc::from(run);
+                Line::Item(MenuItem::new(
+                    format!("menu-{key}"),
+                    label,
+                    Rc::new(move |window, cx| {
+                        let run = run.clone();
+                        let _ = board.update(cx, |this, cx| {
+                            this.menu = None;
+                            run(this, window, cx);
+                            cx.notify();
+                        });
+                    }),
+                ))
             })
             .collect();
-        let want = u(MENU_ROW) * rows.len() as f32 + u(6.);
+        // Delete stands apart, under a rule.
+        lines.insert(count - 1, Line::Rule);
+        let want = u(MENU_ROW) * count as f32 + u(MENU_FRAME);
         let (above, room) = menu_side(self.menu_bar.get(), want);
-        div()
-            .id("pane-menu")
-            .selector(|| "pane-menu".into())
+        menu("pane-menu", p, u(160.), lines)
             .absolute()
-            .when(above, |d| d.bottom(u(23.)))
-            .when(!above, |d| d.top(u(23.)))
+            .when(above, |d| d.bottom(u(25.)))
+            .when(!above, |d| d.top(u(25.)))
             .right(u(0.))
             .max_h(room)
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .py(u(2.))
-            .bg(p.surface)
-            .rounded(u(4.))
-            .border_1()
-            // The lit edge: a dark frame would vanish on the dark board.
-            .border_color(p.hi)
-            .shadow(cast())
-            .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.menu = None;
                 cx.notify();
             }))
-            .children(rows)
             .into_any_element()
     }
 
@@ -990,7 +987,7 @@ impl Board {
                         .id("peek-to-board")
                         .selector(|| "peek-to-board".into())
                         .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.to_board(&id, cx)))
-                        .child(button(p, "To board"))
+                        .child(face(p, "To board"))
                 };
                 div()
                     .flex()
@@ -1006,7 +1003,7 @@ impl Board {
                     .child(lead("Peek: this chat is not on the board.".to_owned()))
                     .children(hint.map(|hint| div().flex_1().min_w_0().child(hint)))
                     .child(to_board)
-                    .child(close.child(button(p, "Close")))
+                    .child(close.child(face(p, "Close")))
             }
             Peek::Pane(i) => div()
                 .flex()
@@ -1021,7 +1018,7 @@ impl Board {
                 .border_color(p.frame)
                 .child(lead(format!("Pane {} held up over the board.", i + 1)))
                 .children(hint.map(|hint| div().flex_1().min_w_0().child(hint)))
-                .child(close.child(button(p, "Back"))),
+                .child(close.child(face(p, "Back"))),
         };
         let bar = self.title_bar(p, state, at, &id, BarLook { active: true, roomy: true, delete: true }, cx);
         let body = self.body(p, &id, window, cx);
@@ -1075,6 +1072,8 @@ impl Render for Board {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
         self.tips = tips_on(window);
+        // The helpers badges this render draws are the ones there.
+        crate::dialogs::openers_of(crate::dialogs::BOARD, cx);
         let p = self.models.shell.read(cx).palette();
         let state = self.workspace().read(cx).state.clone();
         // A terminal let go of here with the keyboard in it hands it back to

@@ -1437,7 +1437,7 @@ impl Render for TermPane {
                     .selector(|| "term-cli-retry".into())
                     .flex_none()
                     .on_click(cx.listener(|this, _, _, cx| this.retry_cli(cx)))
-                    .child(crate::widgets::button(&shell, "Retry"))
+                    .child(crate::kit::face(&shell, "Retry"))
             });
             div()
                 .id("term-cli-wait")

@@ -5,6 +5,7 @@
 //! src/features/agents/ (background.store, helperSummary) and
 //! chats/helperDeletes.ts, less the moves 0.20 cut.
 
+use crate::state::Status;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -93,18 +94,42 @@ impl Helper {
             .join(" · ")
     }
 
-    /// "working 4m" on its turn, "done · up 12m" after it.
-    pub fn state_line(&self, now: i64) -> String {
-        let label = state_label(&self.state);
-        match self.turn_started_ms {
-            Some(t) if t != 0 => format!("{label} {}", since(t, now)),
-            _ => format!("{label} · up {}", since(self.started_ms, now)),
+    /// Its state as a chat's status shows it, and the word its capsule
+    /// says: at work, asking (its turn waits on the answer), between turns
+    /// with a job left running, or resting.
+    pub fn status(&self) -> (Status, &'static str) {
+        match self.state.as_str() {
+            _ if self.asks() || self.ask.is_some() => (Status::Waiting, "WAITING"),
+            "working" => (Status::Working, "WORKING"),
+            "starting" => (Status::Working, "STARTING"),
+            "background" => (Status::Background, "JOB RUNS"),
+            "exited" => (Status::Resting, "GONE"),
+            _ => (Status::Resting, "IDLE"),
         }
     }
 
-    /// "active 2m ago", off the last thing Luna saw it do.
-    pub fn activity_line(&self, now: i64) -> Option<String> {
-        self.last_activity_ms.filter(|t| *t != 0).map(|t| format!("active {} ago", since(t, now)))
+    /// How long its turn has run: "4m"; None between turns.
+    pub fn turn_line(&self, now: i64) -> Option<String> {
+        self.turn_started_ms.filter(|t| *t != 0 && self.busy()).map(|t| since(t, now))
+    }
+
+    /// What it is doing now, as far as Luna sees: "active 5s ago" at work,
+    /// "asks a question", "idle for 20m" off the last thing it did.
+    pub fn now_line(&self, now: i64) -> String {
+        let last = self.last_activity_ms.filter(|t| *t != 0);
+        match self.state.as_str() {
+            _ if self.asks() => state_label(&self.state).to_owned(),
+            "working" | "starting" => match last {
+                Some(t) => format!("{}, active {} ago", state_label(&self.state), since(t, now)),
+                None => state_label(&self.state).to_owned(),
+            },
+            "background" => "between turns, a job it started still runs".to_owned(),
+            "idle" => match last {
+                Some(t) => format!("idle for {}", since(t, now)),
+                None => format!("idle, up {}", since(self.started_ms, now)),
+            },
+            other => state_label(other).to_owned(),
+        }
     }
 
     /// "managed by <parent> · chat <top>"; for a chat's own helper, the
@@ -420,12 +445,33 @@ mod tests {
         assert_eq!(since(0, 4 * 60_000), "4m");
         assert_eq!(since(0, 72 * 60_000), "1h 12m");
         assert_eq!(since(0, 120 * 60_000), "2h");
+    }
+
+    #[test]
+    fn a_helper_says_what_it_does_now_and_how_long_its_turn_has_run() {
         let mut h = helper("a", None, "working");
         h.turn_started_ms = Some(1_000);
-        assert_eq!(h.state_line(241_000), "working 4m");
+        h.last_activity_ms = Some(236_000);
+        assert_eq!(h.status(), (Status::Working, "WORKING"));
+        assert_eq!(h.turn_line(241_000).as_deref(), Some("4m"));
+        assert_eq!(h.now_line(241_000), "working, active 5s ago");
+        // Asking: its turn waits on the answer.
+        h.state = "question".into();
+        assert_eq!(h.status(), (Status::Waiting, "WAITING"));
+        assert_eq!(h.now_line(241_000), "asks a question");
+        // Between turns, a job of its own left running.
+        h.state = "background".into();
         h.turn_started_ms = None;
+        assert_eq!(h.status(), (Status::Background, "JOB RUNS"));
+        assert_eq!(h.turn_line(241_000), None);
+        // Done: idle since the last thing it did, or up since it started.
         h.state = "idle".into();
-        assert_eq!(h.state_line(720_000), "done · up 12m");
+        h.turn_started_ms = Some(1_000);
+        assert_eq!(h.turn_line(241_000), None, "no turn runs");
+        assert_eq!(h.status(), (Status::Resting, "IDLE"));
+        assert_eq!(h.now_line(1_436_000), "idle for 20m");
+        h.last_activity_ms = None;
+        assert_eq!(h.now_line(720_000), "idle, up 12m");
     }
 
     #[test]

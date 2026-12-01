@@ -14,18 +14,18 @@
 //! width follows the pointer and is kept with the list (state.rs
 //! `set_sidebar_width`).
 
+use crate::kit::{Button, Tipped, badge, face, list, status_dot, tips_on};
 use crate::models::Models;
 use crate::rename::Renaming;
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::state::{Chat, Folder, Status, board_label};
 use crate::theme::Palette;
-use crate::widgets::{Tipped, bar, button, lifted, pressed, status_square, tag, tips_on};
 use crate::workspace::{Live, Workspace};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Context, CursorStyle, DispatchPhase, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    MouseUpEvent, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
 };
 use gpui_component::input::Input;
 use std::cell::Cell;
@@ -55,7 +55,7 @@ pub struct Sidebar {
     pub(crate) renaming: Option<Renaming>,
     pub(crate) renders: usize,
     grab: Grab,
-    /// Whether this draw offers tooltips (widgets.rs `tips_on`).
+    /// Whether this draw offers tooltips (kit `tips_on`).
     tips: bool,
 }
 
@@ -93,13 +93,11 @@ impl Sidebar {
         let status = ws.shown_status(chat, cx);
         let active = state.active.as_deref() == Some(chat.id.as_str());
         // A board of panes numbers them; a board of one, the list.
-        let (badge, on_screen) = if state.layout() > 1 {
+        let (shown_as, on_screen) = if state.layout() > 1 {
             (state.pane_of(&chat.id).map(|i| i + 1), state.pane_of(&chat.id).is_some())
         } else {
             (number.filter(|n| *n <= 9), state.seat(0) == Some(chat.id.as_str()))
         };
-        // The active chat's row is the gel, as a source list's selection.
-        let (bg, fg) = if active { (bar(p.sel_bg), p.sel_fg) } else { (p.well.into(), p.text) };
         let id = chat.id.clone();
         let name: AnyElement = match &self.renaming {
             Some(r) if r.chat == chat.id => {
@@ -116,32 +114,25 @@ impl Sidebar {
                 .into_any_element(),
         };
         let ws_entity = self.workspace().clone();
-        let mut row = div()
+        // The active chat's row is the gel, as a source list's selection.
+        let mut row = list::row(p, active)
             .id(SharedString::from(format!("row-{id}")))
             .selector({
                 let id = id.clone();
                 move || format!("row-{id}")
             })
-            .flex()
-            .flex_none()
-            .items_center()
             .gap(u(4.))
             .pl(u(14.))
             .pr(u(4.))
-            .h(u(24.))
-            .bg(bg)
-            .text_color(fg)
             .on_click({
                 let id = id.clone();
                 move |_, _, cx| ws_entity.update(cx, |w, cx| w.show_chat(&id, cx))
             })
             .tip(self.tips, p, chat_tip(chat))
-            .relative()
-            .child(crate::glow::glow(px(0.)))
-            .child(status_square(p, status))
+            .child(status_dot(p, status))
             .child(name)
-            .children(live.draft_tag().map(|t| tag(p, Some(p.attention), t)))
-            .children(badge.map(|n| tag(p, on_screen.then_some(p.info), n.to_string())));
+            .children(live.draft_tag().map(|t| badge(p, Some(p.attention), t)))
+            .children(shown_as.map(|n| badge(p, on_screen.then_some(p.info), n.to_string())));
         if active && self.renaming.is_none() {
             let rename_id = id.clone();
             let delete_id = id.clone();
@@ -154,9 +145,9 @@ impl Sidebar {
                             cx.stop_propagation();
                             this.rename(&rename_id, window, cx);
                         }))
-                        .child(button(p, "Rename")),
+                        .child(face(p, "Rename")),
                 )
-                .child(div().id("row-delete").selector(|| "row-delete".into()).child(button(p, "Delete")).on_click(cx.listener(
+                .child(div().id("row-delete").selector(|| "row-delete".into()).child(face(p, "Delete")).on_click(cx.listener(
                     move |this, _, window, cx| {
                         cx.stop_propagation();
                         let seam = this.workspace().read(cx).seams.delete_chat.clone();
@@ -185,7 +176,7 @@ impl Sidebar {
                     cx.stop_propagation();
                     crate::dialogs::open_new_chat(Some(path.clone()), window, cx);
                 })
-                .child(button(p, "+"))
+                .child(face(p, "+"))
         };
         let head = div()
             .id(SharedString::from(format!("folder-{}", folder.id)))
@@ -268,7 +259,7 @@ impl Render for Sidebar {
                         .py(u(2.))
                         .tip(tips, &p, lines)
                         .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.show_chat(&id, cx)))
-                        .child(status_square(&p, status))
+                        .child(status_dot(&p, status))
                         .into_any_element()
                 })
                 .collect();
@@ -290,7 +281,7 @@ impl Render for Sidebar {
                         .selector(|| "sidebar-pin".into())
                         .tip(tips, &p, vec!["Pin the sidebar".into()])
                         .on_click(pin)
-                        .child(button(&p, ">")),
+                        .child(face(&p, "›")),
                 )
                 .child(
                     div()
@@ -298,7 +289,7 @@ impl Render for Sidebar {
                         .selector(|| "new-chat".into())
                         .tip(tips, &p, vec!["New chat".into()])
                         .on_click(new_chat)
-                        .child(button(&p, "+")),
+                        .child(face(&p, "+")),
                 )
                 .children(squares)
                 .into_any_element();
@@ -438,7 +429,7 @@ impl Render for Sidebar {
                             .flex_1()
                             .min_w_0()
                             .on_click(new_chat)
-                            .child(pressed(&p, "+ New chat").shadow(lifted())),
+                            .child(Button::new("", "+ New chat").gel().face(&p)),
                     )
                     .child(
                         div()
@@ -447,7 +438,7 @@ impl Render for Sidebar {
                             .flex_none()
                             .tip(tips, &p, vec!["Collapse the sidebar".into()])
                             .on_click(pin)
-                            .child(button(&p, "<")),
+                            .child(face(&p, "‹")),
                     ),
             )
             .child(grip)
