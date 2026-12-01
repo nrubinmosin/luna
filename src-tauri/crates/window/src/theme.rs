@@ -68,9 +68,9 @@ impl Palette {
             title_fg: c(0xfbf1c7),
             sel_bg: c(SEL_BG),
             sel_fg: c(SEL_FG),
-            // A step lighter than the terminals' bg0_h: the gap between
-            // panes stands out from them on either side.
-            board: c(0x282828),
+            // Well lighter than the panes and their terminals' bg0_h, so
+            // each pane reads as a dark card on it, as in the mockup.
+            board: c(0x45403d),
             well: c(0x1d2021),
             on_status: c(0x1d2021),
             ok: c(0xb8bb26),

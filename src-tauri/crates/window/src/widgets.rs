@@ -3,6 +3,7 @@
 //! status as a capsule or a dot, the bars' gradient, and tooltips.
 
 use crate::font::FAMILY;
+use crate::glow::glow;
 use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::state::Status;
@@ -111,6 +112,7 @@ fn face(p: &Palette, strong: bool, label: impl IntoElement) -> Div {
         .font_weight(FontWeight::BOLD)
         .whitespace_nowrap()
         .child(shine(p, strong, u(3.)))
+        .child(glow(u(4.)))
         .child(div().relative().child(label))
 }
 
@@ -141,9 +143,9 @@ pub fn segment(p: &Palette, on: bool, first: bool, last: bool, label: impl IntoE
         .flex()
         .items_center()
         .justify_center()
-        .min_w(u(24.))
-        .px(u(7.))
-        .h(u(18.))
+        .min_w(u(28.))
+        .px(u(8.))
+        .h(u(20.))
         .border_1()
         .border_color(p.frame)
         .when(!first, |d| d.border_l_0())
@@ -155,6 +157,7 @@ pub fn segment(p: &Palette, on: bool, first: bool, last: bool, label: impl IntoE
         .font_weight(FontWeight::BOLD)
         .whitespace_nowrap()
         .child(glass)
+        .child(glow(if first || last { u(4.) } else { px(0.) }))
         .child(div().relative().child(label))
 }
 

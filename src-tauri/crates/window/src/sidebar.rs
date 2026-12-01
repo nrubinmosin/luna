@@ -20,12 +20,12 @@ use crate::scale::u;
 use crate::selector::Selector;
 use crate::state::{Chat, Folder, Status, board_label};
 use crate::theme::Palette;
-use crate::widgets::{Tipped, bar, button, status_square, tag, tips_on};
+use crate::widgets::{Tipped, bar, button, lifted, pressed, status_square, tag, tips_on};
 use crate::workspace::{Live, Workspace};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Context, CursorStyle, DispatchPhase, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
+    MouseUpEvent, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 use gpui_component::input::Input;
 use std::cell::Cell;
@@ -136,6 +136,8 @@ impl Sidebar {
                 move |_, _, cx| ws_entity.update(cx, |w, cx| w.show_chat(&id, cx))
             })
             .tip(self.tips, p, chat_tip(chat))
+            .relative()
+            .child(crate::glow::glow(px(0.)))
             .child(status_square(p, status))
             .child(name)
             .children(live.draft_tag().map(|t| tag(p, Some(p.attention), t)))
@@ -390,37 +392,22 @@ impl Render for Sidebar {
             .bg(p.surface)
             .border_r_1()
             .border_color(p.frame)
+            // A source list's heading: small, dim capitals on the list's
+            // own ground.
             .child(
                 div()
-                    .flex()
                     .flex_none()
-                    .items_center()
-                    .gap(u(4.))
-                    .px(u(4.))
-                    .h(u(26.))
-                    .border_b_1()
-                    .border_color(p.frame)
-                    // The title gives way, so the buttons stay in the sidebar
-                    // at its narrowest.
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .font_weight(FontWeight::BOLD)
-                            .child(format!("Chats on board {}", board_label(board))),
-                    )
-                    .child(div().id("new-chat").selector(|| "new-chat".into()).on_click(new_chat).child(button(&p, "New chat")))
-                    .child(
-                        div()
-                            .id("sidebar-pin")
-                            .selector(|| "sidebar-pin".into())
-                            .tip(tips, &p, vec!["Collapse the sidebar".into()])
-                            .on_click(pin)
-                            .child(button(&p, "<")),
-                    ),
+                    .px(u(10.))
+                    .pt(u(8.))
+                    .pb(u(2.))
+                    .bg(p.well)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(u(11.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.text_dim)
+                    .child(format!("CHATS · BOARD {}", board_label(board))),
             )
             .child(
                 div()
@@ -433,6 +420,35 @@ impl Render for Sidebar {
                     .bg(p.well)
                     .children(sections)
                     .children(empty),
+            )
+            // What the list does, at its foot: New chat the gel, and the
+            // button that folds the sidebar to its strip.
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(6.))
+                    .p(u(8.))
+                    .bg(p.well)
+                    .child(
+                        div()
+                            .id("new-chat")
+                            .selector(|| "new-chat".into())
+                            .flex_1()
+                            .min_w_0()
+                            .on_click(new_chat)
+                            .child(pressed(&p, "+ New chat").shadow(lifted())),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-pin")
+                            .selector(|| "sidebar-pin".into())
+                            .flex_none()
+                            .tip(tips, &p, vec!["Collapse the sidebar".into()])
+                            .on_click(pin)
+                            .child(button(&p, "<")),
+                    ),
             )
             .child(grip)
             .child(follow)

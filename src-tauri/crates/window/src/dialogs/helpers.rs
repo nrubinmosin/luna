@@ -670,7 +670,9 @@ impl Render for HelpersView {
         let shown = if tab == Tab::Working { working } else { idle };
         let now = now_ms();
         let names = self.names(cx);
-        let mut list = div().id("helpers-rows").flex().flex_col().gap(u(6.)).max_h(u(420.)).overflow_y_scroll();
+        // The list gives way to a short window and scrolls, so its last row
+        // stays in reach.
+        let mut list = div().id("helpers-rows").flex().flex_col().gap(u(6.)).min_h_0().max_h(u(420.)).overflow_y_scroll();
         if !self.loaded {
             list = list.child(ui::note(&p, "Asking the core for the helpers..."));
         } else if shown.is_empty() {
@@ -679,7 +681,7 @@ impl Render for HelpersView {
         for h in shown {
             list = list.child(self.row(&p, h, now, &names, cx));
         }
-        let mut body = div().flex().flex_col().gap(u(6.)).p(u(8.)).child(tabs).child(list);
+        let mut body = div().flex().flex_col().flex_1().min_h_0().gap(u(6.)).p(u(8.)).child(tabs).child(list);
         if let Some(e) = &self.error {
             body = body.child(ui::alert(&p, Tone::Trouble, e.clone()));
         }

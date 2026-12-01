@@ -300,35 +300,6 @@ const KNOWN: &[Known] = &[
         kind: Kind::Off,
         why: "rows under the question or the sign-in window",
     },
-    Known {
-        scenes: Scenes::Only(&["dialog-helpers-many"]),
-        size: "683x400@1.5",
-        selectors: &[
-            "helper-h-many-12",
-            "helper-h-many-13",
-            "helper-delete-h-many-13",
-            "helper-marks-h-many-13",
-            "helper-open-h-many-13",
-            "helper-stop-h-many-13",
-            "helper-watch-h-many-13",
-        ],
-        kind: Kind::Off,
-        why: "the helpers' list is up to 420px tall whatever the window: its last rows go below it, with nothing to scroll",
-    },
-    Known {
-        scenes: Scenes::Only(&["dialog-helpers-many"]),
-        size: "853x480@1.5",
-        selectors: &[
-            "helper-h-many-13",
-            "helper-delete-h-many-13",
-            "helper-marks-h-many-13",
-            "helper-open-h-many-13",
-            "helper-stop-h-many-13",
-            "helper-watch-h-many-13",
-        ],
-        kind: Kind::Off,
-        why: "as at 683x400, the last row",
-    },
     // A drop-down's list hangs where its face was laid out, drawn over the
     // rest (deferred), and closes only on a click outside it: wheeled out of
     // view, the face leaves its list behind.
