@@ -48,7 +48,7 @@ fn icon() -> Arc<Image> {
 /// Its height at the window's scale: the view is cached at this size
 /// (root.rs).
 pub fn height() -> Pixels {
-    u(28.)
+    u(32.)
 }
 
 /// The window's width below which the bar is compact: the captions "Board"
@@ -231,8 +231,8 @@ impl Render for TitleBar {
             .items_center()
             .gap(u(6.))
             .pr(u(10.))
-            .child(img(icon()).flex_none().w(u(16.)).h(u(16.)))
-            .child(div().font_weight(FontWeight::BOLD).text_size(u(14.)).child("Luna"));
+            .child(img(icon()).flex_none().w(u(18.)).h(u(18.)))
+            .child(div().font_weight(FontWeight::BOLD).text_size(u(15.)).child("Luna"));
 
         let drag = div()
             .id("title-drag")

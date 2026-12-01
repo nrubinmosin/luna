@@ -1674,6 +1674,13 @@ status bar's panels rise into place (`come_in`), each once, in 180 ms, as
 it first appears. They are gpui's one-shot animations, which ask for frames
 only while they run, so an idle window still draws nothing; nothing loops.
 The shots set `reduce_motion` and catch each at its end; the tests get none.
+A button, segment, sidebar row or the status bar's raised fields carries a
+glow (`glow.rs`): an element laid over its face under the label, which
+brightens it under the pointer and darkens it while the left button is
+held, easing over 120 ms. It keeps where it stands in its element state,
+keyed by the control's id, asks for a frame only while a change eases and
+redraws its view only when the hover or the press changes, so it handles
+no click and lets every event through.
 Panels and dialogs are rounded and cast a shadow, their choices joined in
 segmented rows, the main button the gel (`panels/ui.rs`).
 

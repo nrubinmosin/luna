@@ -111,6 +111,7 @@ fn face(id: &str, p: &Palette, label: SharedString, enabled: bool, main: bool, o
         .font_weight(FontWeight::BOLD)
         .whitespace_nowrap()
         .child(shine(p, enabled && main, u(3.)))
+        .when(enabled, |d| d.child(crate::glow::glow(u(4.))))
         .child(div().relative().child(label));
     let selector = id.to_owned();
     div().id(id_of(id)).selector(move || selector.clone()).flex_none().child(inner).when(enabled, |d| {
@@ -210,6 +211,7 @@ pub fn segmented_tipped(
             .when(chosen, |d| d.font_weight(FontWeight::BOLD))
             .whitespace_nowrap()
             .child(glass)
+            .child(crate::glow::glow(if i == 0 || i == last { u(4.) } else { px(0.) }))
             .child(div().relative().child(label));
         let selector = format!("{id}-{i}");
         let sel = selector.clone();

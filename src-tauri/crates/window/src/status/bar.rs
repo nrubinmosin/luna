@@ -28,7 +28,7 @@ use gpui::{
 /// Its height at the window's scale: the view is cached at this size
 /// (root.rs).
 pub fn height() -> Pixels {
-    u(24.)
+    u(28.)
 }
 /// The width of a panel opened from the bar.
 const PANEL_W: f32 = 420.;
@@ -90,6 +90,7 @@ fn field(p: &Palette, raised: bool, fill: Option<(Hsla, Hsla)>, content: impl In
         (false, false) => base.rounded(u(4.)).bg(bg).shadow(sunk()),
     };
     let base = if raised && fill.is_some() { base.shadow(lifted()) } else { base };
+    let base = if raised { base.child(crate::glow::glow(if fill.is_some() { u(10.) } else { u(4.) })) } else { base };
     base.child(div().relative().flex().items_center().gap(u(5.)).child(content))
 }
 
@@ -234,7 +235,8 @@ impl Render for StatusBar {
 
         // The three counts: filled while there is something, a plain reading
         // while there is not.
-        let loud = |n: usize, fill: Hsla| (n > 0).then_some((fill, p.on_status));
+        // A count is always a capsule: its status's color, gray at nought.
+        let loud = |n: usize, fill: Hsla| Some(if n > 0 { (fill, p.on_status) } else { (p.surface, p.text_dim) });
         let working = field(&p, false, loud(counts.working, p.ok), format!("{} {}", counts.working, words[0]));
         let waiting = {
             let ws = ws.clone();

@@ -174,7 +174,8 @@ name and session id, on a folder's header for its path; the tooltip comes
 after half a second and holds still. Drag the sidebar's right edge to make
 it wider or narrower (220 to 480 px at 100%); the width is kept with the
 chat list. **<** collapses the sidebar to a strip of status squares, **>**
-pins it back; there is no slide-out on hover. **New chat** is at its top.
+pins it back; there is no slide-out on hover. **+ New chat** and **<** are
+at its foot.
 
 **Panes.** Each pane's title bar shows the chat's status, a draft, its
 helpers (how many work, are idle and ask, as "2 working · 1 idle · !1 asks";

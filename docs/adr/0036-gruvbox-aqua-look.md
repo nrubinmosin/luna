@@ -58,8 +58,10 @@ once in `widgets.rs` and the views use them.
 **Motion.** Motion is allowed where an event starts it and ends on its own,
 in under a quarter of a second: a dialog fades in with its scrim, a
 question over a panel comes down as a sheet, a status bar panel rises into
-place (`motion.rs`, gpui's one-shot animations). Hover and press change at
-once, as gpui has no transitions. Nothing loops: no pulsing status, no
+place (`motion.rs`, gpui's one-shot animations). A control's glass
+brightens under the pointer and darkens while held, easing over 120 ms
+(`glow.rs`): gpui's own hover styles switch at once, so the window eases
+them itself, asking for frames only while one moves. Nothing loops: no pulsing status, no
 spinners that run while waiting, and the caret stays steady, since any of
 these would draw frames for as long as it lasts. gpui-component's own
 motion stays off: of its widgets the window hosts only fields and the
