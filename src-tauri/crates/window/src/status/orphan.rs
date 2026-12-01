@@ -10,10 +10,10 @@
 
 use super::dto::Orphan;
 use super::vitals::Vitals;
+use crate::kit::face;
 use crate::models::Models;
 use crate::scale::u;
 use crate::selector::Selector;
-use crate::widgets::button;
 use crate::workspace::provider_label;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
@@ -209,7 +209,7 @@ impl Render for OrphanLine {
                 .selector(move || name)
                 .flex_none()
                 .on_click(move |_, _, cx| vitals.update(cx, |v, cx| act(v, cx)))
-                .child(button(&p, label))
+                .child(face(&p, label))
                 .into_any_element()
         };
         let text = if asked {
@@ -227,7 +227,7 @@ impl Render for OrphanLine {
             .gap(u(8.))
             .px(u(6.))
             .py(u(3.))
-            .bg(p.attention)
+            .bg(crate::kit::bar(p.attention))
             .text_color(p.on_status)
             .border_t_1()
             .border_color(p.frame)

@@ -6,9 +6,9 @@
 //! of the run before says (`crash_report`).
 
 use super::{DialogLayer, cmd};
+use crate::kit::{self as ui, Tone};
 use crate::models::Models;
 use crate::panels::ask;
-use crate::panels::ui::{self, Tone};
 use crate::scale::u;
 use crate::selector::Selector;
 use gpui::{Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, WeakEntity, Window, div};

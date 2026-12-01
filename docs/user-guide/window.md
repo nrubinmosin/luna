@@ -165,8 +165,8 @@ one whose sidebar is empty.
 **Sidebar.** The chats of the board on screen, by the folder they were
 started from; a folder's header folds it away or opens it, and its **+**
 button opens the new-chat dialog on that folder. A row shows the
-chat's status as a colored square (green working, yellow waiting for you,
-blue busy in the background, plain resting), a draft left in its composer,
+chat's status as a colored dot (green working, yellow waiting for you,
+aqua busy in the background, plain resting), a draft left in its composer,
 and its pane's number, or, with one pane, its number in the list (what
 Ctrl+digit reaches). The selected chat's row has **Rename** and **Delete**.
 Rest the pointer on a row (or a square of the strip) for the chat's full
@@ -174,14 +174,17 @@ name and session id, on a folder's header for its path; the tooltip comes
 after half a second and holds still. Drag the sidebar's right edge to make
 it wider or narrower (220 to 480 px at 100%); the width is kept with the
 chat list. **<** collapses the sidebar to a strip of status squares, **>**
-pins it back; there is no slide-out on hover. **New chat** is at its top.
+pins it back; there is no slide-out on hover. **+ New chat** and **<** are
+at its foot.
 
 **Panes.** Each pane's title bar shows the chat's status, a draft, its
 helpers (how many work, are idle and ask, as "2 working · 1 idle · !1 asks";
-a click lists them), its name, model and effort, account, launch folder,
-how much of its context is used and **ID** (copies the session id). The
-folder shows its last path component, using the worktree's name when known.
-Hover over it for the full path. A chat whose own turn is
+a click lists them in a popover hung under the tag, a card for each,
+[Agents: Helpers](agents.md#helpers)), its name, its launch folder, model and effort,
+account, how much of its context is used and **ID** (copies the session id).
+The folder, right after the name, shows its last path component, using the
+worktree's name when known; of the details it is cut short last. Hover over
+it for the full path. A chat whose own turn is
 over while a helper still works on an answer for it is in the background. **...** opens its menu: Rename, Copy session id, Move to
 pane N, Swap with pane N, Take off the board and Delete; **_** takes the chat off the
 board, and **×** asks to delete it, in the same dialog as the sidebar's
@@ -190,8 +193,9 @@ and panes are not dragged: they move only through these. A pane too narrow
 for them all leaves **×** out first, then **ID**, **_** and the details; its
 menu still has every action. A bottom pane's menu opens over its title bar
 where there is no room for it below, and scrolls where the window is too
-low for all of it. The panes sit on the board, teal in the light theme and a darker, muted teal in
-the dark one, which shows in the gaps between them as their separator. The
+low for all of it. The panes sit on the board, Gruvbox's warm tan in the
+light theme and a gray a step lighter than the terminals in the dark one,
+which shows in the gaps between them as their separator. The
 dividers between panes are: drag one to give the panes on either side more or
 less room (each keeps at least 15% of its row or column). Each layout of each
 board keeps where its dividers were left, across restarts too. A click
@@ -257,7 +261,8 @@ the update's and the CLIs' chips gather under a **...** button.
   counts as working, as it keeps the PC awake. Click **waiting** to go to the next
   chat that waits for you (Ctrl+Shift+W does the same). A chat counts as
   background while its own turn is over and a helper of it still works on
-  its answer. **Background** opens the list of every chat's helpers.
+  its answer. **Background** opens the list of every chat's helpers, over
+  the count; a click outside it closes it.
 - **Accounts**: each account with a dot (red when signed out or when a window
   is at 85% or more), `CC` for Claude Code or `CX` for Codex, its name and,
   for every usage window it has (`5H` the five hours, `W` the week, another
@@ -327,8 +332,8 @@ Each chat's pane shows its CLI in the native window's terminal and takes its
 input.
 
 Luna adjusts low-contrast 24-bit and 256-color terminal text against the
-cell's background in either theme. The minimum is 4.5:1 for ordinary text
-and 3:1 for text the CLI marks as dim. Text that nearly matches the theme's
+cell's background in either theme. The minimum is 7:1 for ordinary text
+and 4.5:1 for text the CLI marks as dim. Text that nearly matches the theme's
 background uses the theme's text color, with dimming applied when requested.
 With reverse video, Luna checks the swapped colors and can adjust the
 displayed foreground even when it comes from the theme. Concealed text

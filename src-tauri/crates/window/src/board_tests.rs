@@ -1433,6 +1433,19 @@ mod clicks {
         assert!(w.cx.debug_bounds("skills-overflow-c-parser").is_none(), "the Claude pane has no notice");
     }
 
+    /// The layout chosen already, clicked again, puts the board back in
+    /// view: the peek over it goes.
+    #[gpui::test]
+    fn the_chosen_layout_clicked_again_puts_the_peek_away(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        assert_eq!(w.state().layout(), 2);
+        w.ws(|w, cx| w.show_chat("c-notes", cx));
+        assert!(w.state().peek.is_some());
+        click(&mut w, "layout-2");
+        assert_eq!(w.state().peek, None);
+        assert_eq!(w.state().layout(), 2);
+    }
+
     fn click(w: &mut W<'_>, selector: &'static str) {
         let at = w.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector} drawn")).center();
         w.cx.simulate_click(at, Modifiers::none());
@@ -1764,7 +1777,7 @@ mod clicks {
         w.cx.run_until_parked();
         let tip = w.cx.debug_bounds("tip").expect("the tooltip is up");
         let (window, scale) = w.cx.update(|window, _| (window.viewport_size().width, crate::scale::current()));
-        assert!(tip.size.width <= gpui::px(crate::widgets::TIP_MAX * scale + 1.), "{tip:?}");
+        assert!(tip.size.width <= gpui::px(crate::kit::tip::TIP_MAX * scale + 1.), "{tip:?}");
         assert!(tip.right() <= window, "{tip:?} in {window:?}");
         let line = crate::scale::text();
         assert!(tip.size.height > line * 2., "the name wraps: {tip:?}");
@@ -1782,7 +1795,7 @@ mod clicks {
         w.cx.run_until_parked();
         assert!(w.cx.debug_bounds("tip").is_some());
         let leave = |w: &mut W<'_>, out: bool| {
-            crate::widgets::POINTER_OUT.with(|c| c.set(out));
+            crate::kit::tip::POINTER_OUT.with(|c| c.set(out));
             w.cx.update(|window, _| window.refresh());
             w.cx.run_until_parked();
         };
@@ -1796,7 +1809,7 @@ mod clicks {
     }
 
     #[gpui::test]
-    fn a_panes_folder_gives_way_before_the_other_details(cx: &mut TestAppContext) {
+    fn a_panes_folder_holds_while_the_name_gives_way(cx: &mut TestAppContext) {
         let mut state = demo::term_state();
         state.find_mut(demo::DEMO_CHAT).unwrap().worktree_path = Some(format!("/work/{}", "worktree".repeat(12)));
         let mut w = open_with(cx, demo::kept(&state), up(), demo::looks());
@@ -1807,13 +1820,13 @@ mod clicks {
         resize(&mut w, 1600.);
         let name = width(&mut w, "pane-1-name");
         let folder = width(&mut w, "pane-1-folder");
-        let context = width(&mut w, "pane-1-ctx");
+        assert!(folder <= crate::scale::u(crate::board::FOLDER_MAX) + gpui::px(0.5), "a long folder is capped: {folder:?}");
         resize(&mut w, 1000.);
         let narrowed_name = width(&mut w, "pane-1-name");
         let narrowed_folder = width(&mut w, "pane-1-folder");
         assert!(narrowed_name < name, "{name:?} → {narrowed_name:?}");
-        assert!(narrowed_folder < folder, "{folder:?} → {narrowed_folder:?}");
-        assert_eq!(width(&mut w, "pane-1-ctx"), context);
+        assert!(narrowed_folder >= folder * 0.9, "the folder hardly gives way: {folder:?} → {narrowed_folder:?}");
+        assert!(folder - narrowed_folder < name - narrowed_name, "the name gives way more");
     }
 
     #[gpui::test]
@@ -1859,7 +1872,7 @@ mod clicks {
             w.cx.executor().advance_clock(Duration::from_secs(1));
             w.cx.run_until_parked();
             assert!(w.cx.debug_bounds("tip").is_some(), "{pane}");
-            crate::widgets::SHOWN_TIP.with(|lines| assert_eq!(lines.borrow()[0].as_str(), first_line, "{pane}"));
+            crate::kit::tip::SHOWN_TIP.with(|lines| assert_eq!(lines.borrow()[0].as_str(), first_line, "{pane}"));
             w.cx.simulate_mouse_move(point_far(), None, Modifiers::none());
             w.cx.run_until_parked();
         }

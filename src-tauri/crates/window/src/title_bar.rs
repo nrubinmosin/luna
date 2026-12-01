@@ -2,8 +2,8 @@
 //! boards, the four layouts, Clear board, Auto-tile), the buttons that open
 //! the library and the accounts windows (panels/, in one Menu: Settings is
 //! the status bar's), the theme button and
-//! the window's buttons, on the title blue, the rest of it a handle to move
-//! the window by.
+//! the window's buttons, on the bar's gradient beside Luna's icon, the rest
+//! of it a handle to move the window by.
 //!
 //! On Windows the parts are hit-test areas, so the
 //! system moves, maximizes on a double-click, minimizes and closes as it does
@@ -21,26 +21,34 @@
 //! buttons' place.
 
 use crate::dto::ThemePref;
+use crate::kit::{self, Button, Line, MenuItem, Segment, Segmented, bar as bar_ground, face, menu, tips_on, toggle};
 use crate::models::{Models, Shell};
 use crate::panels::{self, Panel};
 use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::state::{BOARDS, board_label};
 use crate::theme::Palette;
-use crate::widgets::{Tipped, button, tips_on, toggle};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Bounds, Context, Element, ElementId, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement,
-    IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Position, Render, StatefulInteractiveElement, Style, Styled,
-    Window, WindowControlArea, canvas, deferred, div,
+    App, Bounds, Context, Element, ElementId, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Image, ImageFormat, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Position, Render,
+    StatefulInteractiveElement, Style, Styled, Window, WindowControlArea, canvas, deferred, div, img,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
+
+/// Luna's icon, the tray's and the exe's own, beside its name.
+fn icon() -> Arc<Image> {
+    static ICON: LazyLock<Arc<Image>> =
+        LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../../../icons/32x32.png").to_vec())));
+    ICON.clone()
+}
 
 /// Its height at the window's scale: the view is cached at this size
 /// (root.rs).
 pub fn height() -> Pixels {
-    u(28.)
+    u(32.)
 }
 
 /// The window's width below which the bar is compact: the captions "Board"
@@ -210,7 +218,7 @@ impl Render for TitleBar {
             .items_center()
             .gap(u(4.))
             .px(u(4.))
-            .bg(p.title_bg)
+            .bg(bar_ground(p.title_bg))
             .text_color(p.title_fg)
             .border_b_1()
             .border_color(p.frame);
@@ -223,8 +231,8 @@ impl Render for TitleBar {
             .items_center()
             .gap(u(6.))
             .pr(u(10.))
-            .child(div().w(u(14.)).h(u(14.)).bg(p.attention).border_1().border_color(p.frame))
-            .child(div().font_weight(FontWeight::BOLD).text_size(u(14.)).child("Luna"));
+            .child(img(icon()).flex_none().w(u(18.)).h(u(18.)))
+            .child(div().font_weight(FontWeight::BOLD).text_size(u(15.)).child("Luna"));
 
         let drag = div()
             .id("title-drag")
@@ -245,24 +253,33 @@ impl Render for TitleBar {
         let state = &self.models.workspace.read(cx).state;
         let (board, layout, auto_tile) = (state.board, state.layout(), state.auto_tile);
         let ws = self.models.workspace.clone();
-        let boards = div().flex().flex_none().gap(u(2.)).children((0..BOARDS).map(|b| {
+        // The boards and the layouts each a row of joined segments.
+        let mut boards = Segmented::new();
+        for b in 0..BOARDS {
             let ws = ws.clone();
-            div()
-                .id(("board", b))
-                .selector(move || format!("board-{}", b + 1))
-                .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.set_board(b, cx)))
-                .tip(tips, &p, vec![format!("Board {}", board_label(b)).into()])
-                .child(toggle(&p, b == board, board_label(b)))
-        }));
-        let layouts = div().flex().flex_none().gap(u(2.)).children((1..=4).map(|n| {
+            boards = boards.segment(Segment {
+                id: format!("board-{}", b + 1),
+                label: board_label(b).into(),
+                on: b == board,
+                tip: Some(vec![format!("Board {}", board_label(b)).into()]),
+                on_click: Rc::new(move |_, cx| ws.update(cx, |w, cx| w.set_board(b, cx))),
+            });
+        }
+        let boards = boards.render(&p, tips);
+        // A layout chosen again still puts the board back in view, as a
+        // click on it always did.
+        let mut layouts = Segmented::new().again();
+        for n in 1..=4 {
             let ws = ws.clone();
-            div()
-                .id(("layout", n))
-                .selector(move || format!("layout-{n}"))
-                .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.set_layout(n, cx)))
-                .tip(tips, &p, vec![layout_name(n).into()])
-                .child(toggle(&p, n == layout, layout_glyph(n)))
-        }));
+            layouts = layouts.segment(Segment {
+                id: format!("layout-{n}"),
+                label: layout_glyph(n).into(),
+                on: n == layout,
+                tip: Some(vec![layout_name(n).into()]),
+                on_click: Rc::new(move |_, cx| ws.update(cx, |w, cx| w.set_layout(n, cx))),
+            });
+        }
+        let layouts = layouts.render(&p, tips);
         let clear = {
             let ws = ws.clone();
             div()
@@ -270,7 +287,7 @@ impl Render for TitleBar {
                 .selector(|| "clear-board".into())
                 .flex_none()
                 .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.clear_board(cx)))
-                .child(button(&p, "Clear board"))
+                .child(face(&p, "Clear board"))
         };
         let auto = {
             let ws = ws.clone();
@@ -287,7 +304,7 @@ impl Render for TitleBar {
             .selector(|| "theme".into())
             .flex_none()
             .on_click(move |_, _, cx| models.cycle_theme(cx))
-            .child(button(&p, theme_label(pref, compact)));
+            .child(face(&p, theme_label(pref, compact)));
 
         let panels = self.panels_menu(&p, narrow.then_some(auto_tile), cx);
 
@@ -311,61 +328,39 @@ impl TitleBar {
     /// the page keeps it. On a narrow window (`auto_tile` is then the
     /// setting's state) Clear board and Auto-tile are its rows too.
     fn panels_menu(&self, p: &Palette, auto_tile: Option<bool>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let row = |id: &'static str, label: &'static str| {
-            div().id(id).selector(move || id.into()).px(u(8.)).py(u(2.)).bg(p.surface).text_color(p.text).whitespace_nowrap().child(label)
+        // Each line closes the menu, then does its part.
+        let bar = cx.entity().downgrade();
+        let line = |id: &'static str, label: &'static str, run: Rc<dyn Fn(&mut Window, &mut App)>| {
+            let bar = bar.clone();
+            Line::Item(MenuItem::new(
+                id,
+                label,
+                Rc::new(move |window, cx| {
+                    let _ = bar.update(cx, |this, cx| {
+                        this.menu = false;
+                        cx.notify();
+                    });
+                    run(window, cx);
+                }),
+            ))
         };
-        let mut rows: Vec<gpui::AnyElement> =
-            [("title-library", Panel::Library, "Library"), ("title-accounts", Panel::Accounts, "Accounts")]
-                .map(|(id, panel, label)| {
-                    row(id, label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.menu = false;
-                            cx.notify();
-                            panels::open(panel, window, cx);
-                        }))
-                        .into_any_element()
-                })
-                .into();
+        let mut lines = vec![
+            line("title-library", "Library", Rc::new(|window, cx| panels::open(Panel::Library, window, cx))),
+            line("title-accounts", "Accounts", Rc::new(|window, cx| panels::open(Panel::Accounts, window, cx))),
+        ];
         if let Some(on) = auto_tile {
+            lines.push(Line::Rule);
             let ws = self.models.workspace.clone();
-            rows.push(
-                row("clear-board", "Clear board")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.menu = false;
-                        cx.notify();
-                        ws.update(cx, |w, cx| w.clear_board(cx));
-                    }))
-                    .into_any_element(),
-            );
+            lines.push(line("clear-board", "Clear board", Rc::new(move |_, cx| ws.update(cx, |w, cx| w.clear_board(cx)))));
             let ws = self.models.workspace.clone();
-            rows.push(
-                row("auto-tile", auto_label(on, false))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.menu = false;
-                        cx.notify();
-                        ws.update(cx, |w, cx| w.set_auto_tile(!on, cx));
-                    }))
-                    .into_any_element(),
-            );
+            lines.push(line("auto-tile", auto_label(on, false), Rc::new(move |_, cx| ws.update(cx, |w, cx| w.set_auto_tile(!on, cx)))));
         }
-        let list = div()
-            .id("title-menu-list")
-            .selector(|| "title-menu-list".into())
-            .absolute()
-            .top(u(22.))
-            .right(u(0.))
-            .flex()
-            .flex_col()
-            .py(u(2.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.hi)
-            .occlude()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+        let list = menu("title-menu-list", p, u(150.), lines).absolute().top(u(kit::H + 4.)).right(u(0.)).on_mouse_down_out(cx.listener(
+            |this, _, _, cx| {
                 this.menu = false;
                 cx.notify();
-            }))
-            .children(rows);
+            },
+        ));
         div()
             .id("title-menu")
             .selector(|| "title-menu".into())
@@ -375,7 +370,7 @@ impl TitleBar {
                 this.menu = !this.menu;
                 cx.notify();
             }))
-            .child(button(p, "Menu"))
+            .child(Button::new("", "Menu").on(self.menu).face(p))
             .children(self.menu.then(|| deferred(list).with_priority(1)))
     }
 }
@@ -424,6 +419,8 @@ fn window_buttons(p: &Palette, controls: &Controls) -> Vec<gpui::AnyElement> {
         return Vec::new();
     }
     let part = |id: &'static str, area: WindowControlArea, label: &'static str| {
+        let face = Button::new("", label);
+        let face = if matches!(area, WindowControlArea::Close) { face.danger() } else { face }.face(p);
         div()
             .id(id)
             .selector(move || id.into())
@@ -440,14 +437,14 @@ fn window_buttons(p: &Palette, controls: &Controls) -> Vec<gpui::AnyElement> {
                     }
                 }
             })
-            .child(button(p, label))
+            .child(face.w(u(28.)).px_0())
             .child(controls.record(area))
             .into_any_element()
     };
     vec![
         div().w(u(8.)).into_any_element(),
-        part("window-min", WindowControlArea::Min, "_"),
-        part("window-max", WindowControlArea::Max, "[]"),
-        part("window-close", WindowControlArea::Close, "X"),
+        part("window-min", WindowControlArea::Min, "–"),
+        part("window-max", WindowControlArea::Max, "□"),
+        part("window-close", WindowControlArea::Close, "×"),
     ]
 }

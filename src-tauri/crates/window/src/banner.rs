@@ -8,11 +8,11 @@
 //! must not hide it.
 
 use crate::dto::{CoreState, LinkState};
+use crate::kit::face;
 use crate::models::{CoreLink, Models};
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::theme::Palette;
-use crate::widgets::button;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
     div,
@@ -124,7 +124,7 @@ impl Render for Banner {
                 .selector(|| "core-restart".into())
                 .flex_none()
                 .on_click(move |_, _, cx| models.restart_core(cx))
-                .child(button(&p, "Restart the core"))
+                .child(face(&p, "Restart the core"))
         });
         div()
             .id("core-banner")
@@ -134,7 +134,7 @@ impl Render for Banner {
             .gap(u(10.))
             .px(u(8.))
             .py(u(4.))
-            .bg(fill(&p, said.tone))
+            .bg(crate::kit::bar(fill(&p, said.tone)))
             .text_color(p.on_status)
             .border_b_1()
             .border_color(p.frame)

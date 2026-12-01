@@ -1,8 +1,8 @@
-//! The look: two retro, high-contrast palettes. Solid fills, 1 px bevels,
-//! black frames; no gradients, shadows or rounding; status fills saturated,
-//! with black text on them. Body text is at 7:1 or better against the ground
-//! it sits on. Nothing moves: gpui-component's motion is off and its caret
-//! steady.
+//! The look: two palettes from Gruvbox's hard contrast (morhetz/gruvbox,
+//! MIT), dark and light, under ADR-0036. Status fills are Gruvbox's bright
+//! accents in either theme, with its darkest ground as text on them. Body
+//! text is at 7:1 or better against the ground it sits on. What moves is
+//! motion.rs's; gpui-component's motion is off and its caret steady.
 
 use crate::font::FAMILY;
 use gpui::{App, Hsla, Pixels, px, rgb};
@@ -16,6 +16,10 @@ pub const TEXT_SIZE: Pixels = px(12.);
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
+
+/// Gruvbox's aqua-blue (#458588) darkened until fg0 on it is 4.5:1, and fg0.
+const SEL_BG: u32 = 0x3d7679;
+const SEL_FG: u32 = 0xfbf1c7;
 
 /// The colors every view paints with.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +36,10 @@ pub struct Palette {
     pub frame: Hsla,
     pub title_bg: Hsla,
     pub title_fg: Hsla,
+    /// What is chosen: the active pane's bar, the active chat's row, a
+    /// button that is on. Gruvbox's aqua-blue as a gel, in either theme.
+    pub sel_bg: Hsla,
+    pub sel_fg: Hsla,
     /// What the panes sit on.
     pub board: Hsla,
     /// A sunken field: an input, a meter's track.
@@ -50,44 +58,48 @@ impl Palette {
     pub fn dark() -> Palette {
         Palette {
             dark: true,
-            surface: c(0x262626),
-            text: c(0xffffff),     // 15.9:1 on surface
-            text_dim: c(0xc8c8c8), // 10.1:1 on surface
-            hi: c(0x7a7a7a),
-            lo: c(0x000000),
-            frame: c(0x000000),
-            title_bg: c(0x0000a8), // VGA blue; white on it is 12:1
-            title_fg: c(0xffffff),
-            // A muted teal, the light theme's in the dark: the gap between
-            // panes stands out from the black terminals on either side.
-            board: c(0x005050),
-            well: c(0x000000),
-            on_status: c(0x000000),
-            ok: c(0x00e000),
-            attention: c(0xffd000),
-            info: c(0x00c8ff),
-            error: c(0xff3c3c),
+            surface: c(0x32302f),  // bg0_s
+            text: c(0xfbf1c7),     // fg0, 11.6:1 on surface
+            text_dim: c(0xd5c4a1), // fg2, 7.7:1 on surface
+            hi: c(0x665c54),
+            lo: c(0x141617),
+            frame: c(0x141617),
+            title_bg: c(0x504945), // bg2; fg0 on it is 7.8:1
+            title_fg: c(0xfbf1c7),
+            sel_bg: c(SEL_BG),
+            sel_fg: c(SEL_FG),
+            // Well lighter than the panes and their terminals' bg0_h, so
+            // each pane reads as a dark card on it, as in the mockup.
+            board: c(0x45403d),
+            well: c(0x1d2021),
+            on_status: c(0x1d2021),
+            ok: c(0xb8bb26),
+            attention: c(0xfabd2f),
+            info: c(0x8ec07c),
+            error: c(0xfb4934),
         }
     }
 
     pub fn light() -> Palette {
         Palette {
             dark: false,
-            surface: c(0xc0c0c0),
-            text: c(0x000000),     // 11.5:1 on surface
-            text_dim: c(0x303030), // 7.3:1 on surface
-            hi: c(0xffffff),
-            lo: c(0x000000),
-            frame: c(0x000000),
-            title_bg: c(0x000080), // navy; white on it is 16:1
-            title_fg: c(0xffffff),
-            board: c(0x008080), // the old desktop teal
-            well: c(0xffffff),
-            on_status: c(0x000000),
-            ok: c(0x00c000),
-            attention: c(0xffc000),
-            info: c(0x00c0ff),
-            error: c(0xff3c3c),
+            surface: c(0xebdbb2),  // bg1
+            text: c(0x1d2021),     // bg0_h, 12:1 on surface
+            text_dim: c(0x3c3836), // fg1, 8.5:1 on surface
+            hi: c(0xfbf1c7),
+            lo: c(0x7c6f64),
+            frame: c(0x7c6f64),
+            title_bg: c(0xe2d3a8), // between bg0 and bg1; bg0_h on it is 11:1
+            title_fg: c(0x1d2021),
+            sel_bg: c(SEL_BG),
+            sel_fg: c(SEL_FG),
+            board: c(0xd5c4a1), // bg2
+            well: c(0xfbf1c7),
+            on_status: c(0x1d2021),
+            ok: c(0xb8bb26),
+            attention: c(0xfabd2f),
+            info: c(0x8ec07c),
+            error: c(0xfb4934),
         }
     }
 
@@ -97,8 +109,8 @@ impl Palette {
 }
 
 /// gpui-component's theme to match: the editor and whatever else of its
-/// widgets the window hosts later paint in the same colors, square, flat and
-/// still, in the one font.
+/// widgets the window hosts later paint in the same colors, rounded as the
+/// window's buttons are, still, in the one font.
 pub fn apply_to_components(p: &Palette, cx: &mut App) {
     // The mode first, in an edit of its own: switching it loads that mode's
     // registered theme over whatever colors the same edit set (Theme::update).
@@ -108,8 +120,8 @@ pub fn apply_to_components(p: &Palette, cx: &mut App) {
         t.mono_font_family = FAMILY.into();
         t.font_size = crate::scale::text();
         t.mono_font_size = crate::scale::text();
-        t.radius = px(0.);
-        t.radius_lg = px(0.);
+        t.radius = px(4.);
+        t.radius_lg = px(6.);
         t.window_radius = px(0.);
         t.shadow = false;
         t.focus_ring = false;
@@ -119,7 +131,7 @@ pub fn apply_to_components(p: &Palette, cx: &mut App) {
             *d = Duration::ZERO;
         }
 
-        let (sel_bg, sel_fg) = if p.dark { (c(0xffffff), c(0x000000)) } else { (c(0x000080), c(0xffffff)) };
+        let (sel_bg, sel_fg) = (p.sel_bg, p.sel_fg);
         let k = &mut t.colors;
         k.background = p.surface;
         k.foreground = p.text;
@@ -201,6 +213,8 @@ mod tests {
             assert!(contrast(p.text, p.surface) >= 7.0, "{p:?}");
             assert!(contrast(p.text_dim, p.surface) >= 7.0, "{p:?}");
             assert!(contrast(p.title_fg, p.title_bg) >= 7.0, "{p:?}");
+            // Bold and short, on a gel: AA.
+            assert!(contrast(p.sel_fg, p.sel_bg) >= 4.5, "{p:?}");
             for fill in [p.ok, p.attention, p.info, p.error] {
                 assert!(contrast(p.on_status, fill) >= 4.5, "{fill:?} in {p:?}");
             }

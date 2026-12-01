@@ -14,12 +14,13 @@ use super::power::{self, Kind};
 use super::updates::{self, Tone, Update};
 use super::usage::{self, CELL, Fit, METER_W, Usage};
 use super::vitals::{self, Arm, Popover, Vitals};
+use crate::glow::glow;
+use crate::kit::{self, Button, badge, bar, cast, face, toggle};
 use crate::models::Models;
 use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::theme::Palette;
 use crate::title_bar::NARROW_BELOW;
-use crate::widgets::{bevel, button, tag, toggle};
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, deferred, div,
@@ -28,7 +29,7 @@ use gpui::{
 /// Its height at the window's scale: the view is cached at this size
 /// (root.rs).
 pub fn height() -> Pixels {
-    u(24.)
+    u(28.)
 }
 /// The width of a panel opened from the bar.
 const PANEL_W: f32 = 420.;
@@ -68,17 +69,23 @@ impl StatusBar {
     }
 }
 
-/// A field of the bar: sunken for a reading, raised for what a click does,
-/// `fill` a status fill with its text where the field is loud.
+/// A field of the bar: sunken for a reading, raised (glossy, lifted) for
+/// what a click does, and where it is loud a capsule in `fill`, a status
+/// fill with its text, under the glass.
 fn field(p: &Palette, raised: bool, fill: Option<(Hsla, Hsla)>, content: impl IntoElement) -> Div {
-    let (bg, fg) = fill.unwrap_or((p.surface, p.text_dim));
-    let inner = div().flex().items_center().gap(u(5.)).px(u(6.)).h(u(18.)).bg(bg).text_color(fg).whitespace_nowrap().child(content);
-    bevel(p, raised, if fill.is_some() { inner.font_weight(FontWeight::BOLD) } else { inner })
+    match (fill, raised) {
+        (Some(_), _) => {
+            let c = kit::capsule(p, fill, true, content);
+            if raised { c.child(glow(u(kit::H / 2.))) } else { c }
+        }
+        (None, true) => Button::new("", content).face(p),
+        (None, false) => kit::well(p, content),
+    }
 }
 
-/// A small framed square: a status dot.
+/// A small glossy dot: a status.
 fn dot(p: &Palette, fill: Hsla) -> Div {
-    div().flex_none().w(u(8.)).h(u(8.)).bg(fill).border_1().border_color(p.frame)
+    kit::dot(p, fill, 9.)
 }
 
 /// How full a window is, as a fill: green, then yellow, then red.
@@ -94,15 +101,7 @@ fn limit_fill(p: &Palette, used: f64) -> Hsla {
 
 /// A window's meter: a sunken track, filled in proportion.
 fn meter(p: &Palette, used: f64) -> Div {
-    let fill = (METER_W - 2.) * used.clamp(0., 1.) as f32;
-    div()
-        .flex_none()
-        .w(u(METER_W))
-        .h(u(8.))
-        .bg(p.well)
-        .border_1()
-        .border_color(p.frame)
-        .child(div().h_full().w(u(fill)).bg(limit_fill(p, used)))
+    div().flex_none().flex().w(u(METER_W)).child(kit::meter(p, Some(used as f32), limit_fill(p, used)))
 }
 
 fn provider_tag(provider: crate::term::paste::Provider) -> &'static str {
@@ -132,7 +131,7 @@ const ACCOUNTS_MIN: f32 = 160.;
 
 /// The three counts' words, in full and for a narrow window (title_bar.rs
 /// `NARROW_BELOW`), where the bar says them in fewer and gathers the update's
-/// and the CLIs' chips under a "..." button, so that its other controls stay
+/// and the CLIs' chips under a "…" button, so that its other controls stay
 /// in reach on the small screens the window is run on and the accounts keep a
 /// field to show in.
 fn count_words(narrow: bool) -> [&'static str; 3] {
@@ -158,7 +157,7 @@ fn glance(p: &Palette, a: &Usage, fit: Fit, now_ms: u64) -> Div {
         .items_center()
         .gap(u(4.))
         .child(dot(p, dot_fill))
-        .child(tag(p, None, provider_tag(a.provider)))
+        .child(badge(p, None, provider_tag(a.provider)))
         .child(div().font_weight(FontWeight::BOLD).text_color(p.text).child(SharedString::from(a.name.clone())));
     // Signed-in is only known once an answer is in: until then the account
     // is loading, not signed out, and an ask that failed says nothing of it.
@@ -196,12 +195,14 @@ fn glance(p: &Palette, a: &Usage, fit: Fit, now_ms: u64) -> Div {
 
 /// About how wide a chip with `text` is, in pixels.
 fn chip_w(text: &str) -> f32 {
-    text.chars().count() as f32 * CELL + 16.
+    // A kit face's padding and border on each side.
+    text.chars().count() as f32 * CELL + 18.
 }
 
 impl Render for StatusBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
+        crate::dialogs::openers_of(crate::dialogs::STATUS, cx);
         let p = self.models.shell.read(cx).palette();
         let v = self.vitals.read(cx);
         let counts = v.counts();
@@ -216,7 +217,8 @@ impl Render for StatusBar {
 
         // The three counts: filled while there is something, a plain reading
         // while there is not.
-        let loud = |n: usize, fill: Hsla| (n > 0).then_some((fill, p.on_status));
+        // A count is always a capsule: its status's color, gray at nought.
+        let loud = |n: usize, fill: Hsla| Some(if n > 0 { (fill, p.on_status) } else { (p.surface, p.text_dim) });
         let working = field(&p, false, loud(counts.working, p.ok), format!("{} {}", counts.working, words[0]));
         let waiting = {
             let ws = ws.clone();
@@ -233,6 +235,9 @@ impl Render for StatusBar {
                 .id("status-background")
                 .selector(|| "status-background".into())
                 .flex_none()
+                // The helpers popover stands over it.
+                .relative()
+                .child(crate::dialogs::opener(crate::dialogs::STATUS, crate::dialogs::STATUS_OPENER))
                 .on_click(move |_, window, cx| match &seam {
                     Some(seam) => seam(window, cx),
                     None => log::warn!("background helpers: their popover is not in this build yet"),
@@ -271,7 +276,7 @@ impl Render for StatusBar {
                 [counts.working, counts.waiting, counts.background].iter().zip(words).map(|(n, word)| chip_w(&format!("{n} {word}"))).sum();
             let others = updates::chip(v.phase()).map_or(0., |(_, t)| chip_w(&t)) + chip_w(&v.power_chip().text) + 60.;
             let clis: f32 = v.clis().iter().filter_map(|c| cli_text(c, false)).map(|t| chip_w(&t)).sum();
-            // A narrow bar has them under its "..." button, in words.
+            // A narrow bar has them under its "…" button, in words.
             !narrow && width - 4. - counts_w - others - clis - chip_w("Settings") - 4. * 12. - 28. < ACCOUNTS_MIN
         };
         for cli in v.clis() {
@@ -310,10 +315,10 @@ impl Render for StatusBar {
             }
         }
 
-        // What a narrow window leaves out of the bar: the list under "...".
+        // What a narrow window leaves out of the bar: the list under "…".
         let hidden = if narrow { std::mem::take(&mut chips) } else { Vec::new() };
         if !hidden.is_empty() {
-            reserve = chip_w("...");
+            reserve = chip_w("…");
         }
         let chip = v.power_chip();
         let power_fill = match chip.kind {
@@ -344,7 +349,7 @@ impl Render for StatusBar {
                     .selector(move || id.into())
                     .flex_none()
                     .on_click(move |_, _, cx| vitals.update(cx, |v, cx| v.disarm_power_off(cx)))
-                    .child(button(&p, label)),
+                    .child(face(&p, label)),
             );
         }
         if !hidden.is_empty() {
@@ -362,7 +367,7 @@ impl Render for StatusBar {
                     Some(seam) => seam(window, cx),
                     None => log::warn!("settings: the panels are not in this build yet"),
                 })
-                .child(button(&p, "Settings"))
+                .child(face(&p, "Settings"))
         };
 
         // The accounts take what the rest leaves.
@@ -410,7 +415,7 @@ impl Render for StatusBar {
             .items_center()
             .gap(u(4.))
             .px(u(2.))
-            .bg(p.surface)
+            .bg(bar(p.surface))
             .text_color(p.text)
             .border_t_1()
             .border_color(p.frame)
@@ -448,8 +453,12 @@ fn panel_frame(
         .flex_col()
         .bg(p.surface)
         .text_color(p.text)
+        // Not clipped: a frame that cut its body would hide what scrolls
+        // into its last pixels; its bar is rounded to match instead.
+        .rounded(u(kit::R_FRAME))
         .border_1()
-        .border_color(p.hi)
+        .border_color(p.frame)
+        .shadow(cast())
         .occlude()
         .child(
             div()
@@ -457,25 +466,23 @@ fn panel_frame(
                 .flex_none()
                 .items_center()
                 .gap(u(6.))
-                .px(u(6.))
-                .h(u(22.))
-                .bg(p.title_bg)
+                .pl(u(10.))
+                .pr(u(5.))
+                .h(u(26.))
+                .bg(bar(p.title_bg))
+                .rounded_t(u(kit::R_FRAME - 1.))
                 .text_color(p.title_fg)
+                .border_b_1()
+                .border_color(p.frame)
                 .font_weight(FontWeight::BOLD)
                 .child(div().flex_1().child(SharedString::from(title.to_owned())))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{id}-close")))
-                        .selector(move || format!("{id}-close"))
-                        .on_click(move |_, window, cx| close(window, cx))
-                        .child(button(p, "X")),
-                ),
+                .child(kit::close_box(format!("{id}-close"), p, close)),
         )
         .child(div().id(SharedString::from(format!("{id}-body"))).flex_1().min_h_0().overflow_y_scroll().child(body.p(u(8.)).gap(u(6.))))
 }
 
 impl StatusBar {
-    /// The "..." button of a narrow bar and, open, the list of `hidden`, the
+    /// The "…" button of a narrow bar and, open, the list of `hidden`, the
     /// chips the window has no room for.
     fn more_menu(&self, p: &Palette, hidden: Vec<AnyElement>, cx: &Context<Self>) -> AnyElement {
         let toggle = div()
@@ -486,22 +493,24 @@ impl StatusBar {
                 this.more = !this.more;
                 cx.notify();
             }))
-            .child(button(p, "..."));
+            .child(Button::new("", "…").on(self.more).face(p));
         // The chips' own clicks come first; whichever it is, the list is done.
         let list = div()
             .id("status-more-list")
             .selector(|| "status-more-list".into())
             .absolute()
-            .bottom(u(22.))
+            .bottom(u(kit::H + 4.))
             .right(u(0.))
             .flex()
             .flex_col()
             .items_start()
             .gap(u(4.))
-            .p(u(4.))
+            .p(u(6.))
             .bg(p.surface)
+            .rounded(u(kit::R_FRAME - 1.))
             .border_1()
-            .border_color(p.hi)
+            .border_color(p.frame)
+            .shadow(cast())
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.more = false;
@@ -598,18 +607,21 @@ impl StatusBar {
                     .child(toggle(p, arm.action == action, action.label())),
             );
         }
-        let mut quiet = div().flex().items_center().gap(u(2.)).child(div().pr(u(6.)).child("Once quiet for"));
+        // How long it waits: one joined row, as the window's other few-way
+        // choices are.
+        let mut waits = kit::Segmented::new().enabled(!armed);
         for (secs, label) in vitals::QUIET {
             let a = Arm { quiet_s: secs, ..arm };
-            quiet = quiet.child(
-                div()
-                    .id(SharedString::from(format!("power-quiet-{secs}")))
-                    .selector(move || format!("power-quiet-{secs}"))
-                    .flex_none()
-                    .when_clickable(!armed, |d| d.on_click(self.act(move |v, cx| v.set_arm(a, cx))))
-                    .child(toggle(p, arm.quiet_s == secs, label)),
-            );
+            let vitals = self.vitals.clone();
+            waits = waits.segment(kit::Segment {
+                id: format!("power-quiet-{secs}"),
+                label: label.into(),
+                on: arm.quiet_s == secs,
+                tip: None,
+                on_click: std::rc::Rc::new(move |_, cx| vitals.update(cx, |v, cx| v.set_arm(a, cx))),
+            });
         }
+        let quiet = div().flex().flex_wrap().items_center().gap(u(6.)).child(div().child("Once quiet for")).child(waits.render(p, false));
         let drain = Arm { drain: !arm.drain, ..arm };
         body = body.child(actions).child(Self::fine(p, arm.action.note())).child(quiet).child(
             div()
@@ -646,7 +658,7 @@ impl StatusBar {
                     .selector(|| "power-disarm".into())
                     .flex_none()
                     .on_click(self.act(|v, cx| v.disarm_power_off(cx)))
-                    .child(button(p, "Disarm")),
+                    .child(face(p, "Disarm")),
             );
         } else {
             let label = format!("Arm: {} when done", arm.action.name());
@@ -656,17 +668,21 @@ impl StatusBar {
                     .selector(|| "power-arm".into())
                     .flex_none()
                     .on_click(self.act(|v, cx| v.arm_power_off(cx)))
-                    .child(button(p, label)),
+                    .child(face(p, label)),
             );
         }
-        panel_frame(p, "power-panel", "Power", max_h, self.close_fn(), body).on_mouse_down_out(cx.listener(Self::away)).into_any_element()
+        crate::motion::come_in(
+            "power-panel-in",
+            true,
+            panel_frame(p, "power-panel", "Power", max_h, self.close_fn(), body).on_mouse_down_out(cx.listener(Self::away)),
+        )
     }
 
     fn update_panel(&self, p: &Palette, v: &Vitals, max_h: Pixels, cx: &Context<Self>) -> AnyElement {
         let mut body = div().flex().flex_col();
         let buttons = |items: Vec<(&'static str, &'static str, Box<dyn Fn(&mut Vitals, &mut Context<Vitals>)>)>| {
             div().flex().gap(u(6.)).children(items.into_iter().map(|(id, label, f)| {
-                div().id(id).selector(move || id.into()).flex_none().on_click(self.act(move |v, cx| f(v, cx))).child(button(p, label))
+                div().id(id).selector(move || id.into()).flex_none().on_click(self.act(move |v, cx| f(v, cx))).child(face(p, label))
             }))
         };
         let close: Box<dyn Fn(&mut Vitals, &mut Context<Vitals>)> = Box::new(|v, cx| {
@@ -760,7 +776,11 @@ impl StatusBar {
                 body = body.child("Nothing to install.").child(buttons(vec![("update-later", "Close", close)]));
             }
         }
-        panel_frame(p, "update-panel", &title, max_h, self.close_fn(), body).on_mouse_down_out(cx.listener(Self::away)).into_any_element()
+        crate::motion::come_in(
+            "update-panel-in",
+            true,
+            panel_frame(p, "update-panel", &title, max_h, self.close_fn(), body).on_mouse_down_out(cx.listener(Self::away)),
+        )
     }
 }
 

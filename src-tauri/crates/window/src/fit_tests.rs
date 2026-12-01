@@ -175,6 +175,10 @@ const OPENS: &[Opens] = &[
     popup("dialog-helpers-idle", "helper-h-done", "helpers"),
     popup("dialog-helpers-watch", "helpers-watch-status", "helpers-watch"),
     popup("dialog-helpers-many", "helper-h-many-13", "helpers"),
+    popup("dialog-helpers-badge", "helper-stop-h-job", "helpers"),
+    popup("dialog-helpers-badge-task", "helper-task-h-ask", "helpers"),
+    popup("dialog-helpers-badge-bottom", "helper-stop-h-job", "helpers"),
+    popup("dialog-helpers-status", "helper-h-review", "helpers"),
     popup("dialog-crash", "crash-reason", "crash"),
 ];
 
@@ -299,35 +303,6 @@ const KNOWN: &[Known] = &[
         selectors: &["accounts-agents-2", "accounts-delete-2", "accounts-refresh-2", "accounts-rename-2", "accounts-signin-2"],
         kind: Kind::Off,
         why: "rows under the question or the sign-in window",
-    },
-    Known {
-        scenes: Scenes::Only(&["dialog-helpers-many"]),
-        size: "683x400@1.5",
-        selectors: &[
-            "helper-h-many-12",
-            "helper-h-many-13",
-            "helper-delete-h-many-13",
-            "helper-marks-h-many-13",
-            "helper-open-h-many-13",
-            "helper-stop-h-many-13",
-            "helper-watch-h-many-13",
-        ],
-        kind: Kind::Off,
-        why: "the helpers' list is up to 420px tall whatever the window: its last rows go below it, with nothing to scroll",
-    },
-    Known {
-        scenes: Scenes::Only(&["dialog-helpers-many"]),
-        size: "853x480@1.5",
-        selectors: &[
-            "helper-h-many-13",
-            "helper-delete-h-many-13",
-            "helper-marks-h-many-13",
-            "helper-open-h-many-13",
-            "helper-stop-h-many-13",
-            "helper-watch-h-many-13",
-        ],
-        kind: Kind::Off,
-        why: "as at 683x400, the last row",
     },
     // A drop-down's list hangs where its face was laid out, drawn over the
     // rest (deferred), and closes only on a click outside it: wheeled out of
@@ -673,7 +648,7 @@ fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppCon
     let mut problems = Vec::new();
     let mut known_seen = BTreeSet::new();
     let mut scrolled_away = BTreeSet::new();
-    let scenes: Vec<_> = demo::scenes().into_iter().filter(|s| s.theme == ThemePref::Light).collect();
+    let scenes: Vec<_> = demo::scenes().into_iter().filter(|s| s.theme == ThemePref::Light && s.name != "kit").collect();
     assert!(scenes.len() > 40, "the scenes are all there");
     for scene in &scenes {
         let acts =

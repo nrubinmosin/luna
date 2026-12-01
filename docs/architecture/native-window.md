@@ -1276,15 +1276,18 @@ bold, dim, italic, underline (single, double, curly, with its own color),
 strikethrough, inverse, hidden, wide characters and combining marks. The
 cursor is steady: a block, beam or underline, hollow when the pane is not
 focused. Colors come from two palettes of the window's look (`colors.rs`),
-light and dark, every colored entry at 5:1 or better on its ground (a test
-holds it); the selection is the window's own (white on navy, black on white).
+Gruvbox's hard contrast light and dark (ADR-0036), every colored entry at
+5:1 or better on its ground (a test holds it; a Gruvbox color that falls
+short is moved toward the pole just far enough); the selection is the
+window's own (light on Gruvbox's dark teal, light on its bg2).
 The snapshot checks truecolor and xterm indexes 16–255 against the painted
 cell background after dim and reverse video. When reverse video swaps in
 a theme color as the foreground, the check can adjust that color too.
-Foregrounds at or below 1.2:1 before dimming on the theme's ground use
-the theme's text color, with dimming applied when requested. Otherwise the
-renderer blends toward black or white to meet 4.5:1 for ordinary text or
-3:1 for dim text. A lookup table supplies sRGB luminance, and the snapshot
+Foregrounds at or below 1.3:1 before dimming on the theme's ground (black
+on the dark one is 1.25:1) use the theme's text color, with dimming applied
+when requested. Otherwise the renderer blends toward black or white to meet
+7:1 for ordinary text or 4.5:1 for dim text; on a mid-gray ground, where no
+color reaches 7:1, it goes as far as the pole. A lookup table supplies sRGB luminance, and the snapshot
 caches the last result. Selection and block cursor colors take precedence.
 Concealed glyphs and decorations, block graphics, and equal resolved
 foreground and background colors supplied by the CLI bypass the check.
@@ -1581,22 +1584,50 @@ it closes, the keyboard goes back to the terminal it belongs in.
   (`Workspace::admit`).
   Worktree removal is up to the CLI (ADR-0030). Passing a helper to another
   chat is cut.
-- **Helpers popover** (`helpers.rs`): `dialogs::open_helpers(chat, window, cx)` is its entry point,
-  for the status bar's Background count (all of them) and a pane's helpers
-  chip (that chat's): a chat's helpers (its helpers' helpers with them), or
-  all of them with no chat. The chip's counts (`rows::chip`) come from the
+- **Helpers popover** (`helpers.rs`): `DialogLayer::open_helpers(chat, opener)` opens it,
+  for the status bar's Background count (all of them, through
+  `Seams::helpers`) and a pane's helpers chip (that chat's, through
+  `dialogs::open_helpers_from`): a chat's helpers (its helpers' helpers with
+  them), or all of them with no chat. It hangs from the control that opened
+  it: each opener carries `dialogs::opener(owner, name)` (a pane's chip
+  named by its pane and chat, `pane_opener`), which marks it there as its
+  view renders and notes its bounds as it is laid out; the view's render
+  starts with `openers_of(owner)`, so a chip it no longer draws (its chat's
+  last helper gone, the chat moved) is gone and let go of once the render
+  is done, not kept at its last bounds,
+  and the popover stands in the bottom right corner instead. Presence goes
+  by render, not by frame: the board and the status bar are cached views,
+  which draw again without rendering. An open popover is redrawn when its
+  opener moves or goes. `place` puts the popover under the control, or over it where it
+  does not fit under and there is more room above (the count, a bottom pane's
+  chip on a low window), its right edge on the control's where that leaves
+  it in the window, else its left edge on the control's left, at most as tall
+  as the room on that side, through gpui's `anchored`, which keeps it inside
+  the window. Where neither side has room for its tabs and a whole card
+  (`LEAST`), it may take the window's height under the title bar, hung under
+  the control and moved up over it from the bottom edge. With no control noted (`dialogs::open_helpers`, the driver
+  without an opener) it stands in the bottom right corner. A mouse-down
+  outside its frame closes it (`on_mouse_down_out`); the layer's scrim keeps
+  that click from what is under it. The chip's counts (`rows::chip`) come from the
   core's rows as `Workspace` keeps them: asked of `background_helpers` as the
   core comes up, then every change the core sends (`agent://background`,
   `event::HELPERS`). A chat whose turn is over while helpers under it still
   owe it an answer reads `background`: the core's power state counts them per
   session (`SessionLife::helpers`, from the agents' registry,
-  `agents::helpers_owing`), and `SessionActivity::status` folds them in. Working and Idle tabs, the
-  asking ones first; each row says its state, setup, last activity, task and
-  what it asks, and whose it is (`Helper::ownership_line`: who watches it,
+  `agents::helpers_owing`), and `SessionActivity::status` folds them in. Working and Idle tabs
+  (`kit::segmented`), the asking ones first; each helper is a `kit::card`
+  built from the kit alone: a capsule in its state's status fill
+  (`Helper::status`, as a chat's status is colored) with its turn's length
+  (`turn_line`), its name, setup, what it does now (`now_line`: when it was
+  last active at work, how long it has been idle), what it asks as an
+  attention `kit::alert`, the task preview the core sends (its first line,
+  cut at `TASK_CHARS`) clamped to two lines (`line_clamp`; a click lifts the
+  clamp, kept per helper in the view), and how many jobs it left running
+  and whose it is (`Helper::ownership_line`: who watches it,
   from the row's `watchedBy`, and who manages it, from `parent` and `top`,
   named by the chats' rows and the helpers' names, `rows::Names`), wrapped
   rather than cut; the read-only view says the same above the conversation.
-  Each row has **Watch** (its conversation as plain text,
+  Each card has **Watch** (its conversation as plain text,
   read-only, tailed through `background_transcript` from a cursor, every
   second while a turn runs and every five between; it follows new messages
   only while the reader is within 24 px of the end, measured before they lay
@@ -1608,8 +1639,8 @@ it closes, the keyboard goes back to the terminal it belongs in.
   written (`Workspace::written`; retried on `SETTLE_RETRY`, about two minutes), then
   seated; a row that could not be made tells the core why and the helper
   stays its agent's; one the core gave up on is let go; one the core never
-  answered stays listed, unseated), **Stop** (`background_kill`)
-  and **Delete** (`background_delete`). As the window starts and each time it
+  answered stays listed, unseated; the gel), **Stop** (`background_kill`; the
+  red gel) and **Delete** (`background_delete`). As the window starts and each time it
   finds a core, `Workspace::settle_openings` settles from the core's list
   what a window or core gone meanwhile left unsettled, skipping what this
   window is opening (`begin_opening`), and each later list settles the rows
@@ -1651,16 +1682,52 @@ stands for the folder the picker would return.
 
 ## Theme and font
 
-Two palettes (`theme.rs`): retro, high-contrast, 1 px bevels, black frames,
-no gradients, shadows or rounding, status fills saturated with black text on
-them. Body text is at 7:1 or better, black on a status fill at 4.5:1 (a test
-holds both). The theme is system, light or dark, as on the page, and system
+Two palettes (`theme.rs`) from Gruvbox's hard contrast, dark and light
+(ADR-0036): warm grounds, Gruvbox's bright accents as status fills with its
+darkest ground as text on them. Every part is the kit's (`kit/`, below):
+buttons rounded and lit from above with glass on their upper half and a
+small shadow, a choice that is on (a board, a layout, the active pane's
+bar, the active chat's row) in Gruvbox's aqua-blue as a gel, status chips
+as capsules and dots, bars on a gradient, fields sunken and rounded. Body text is at 7:1 or better, text
+on a status fill and on the gel at 4.5:1 (a test holds them). The theme is system, light or dark, as on the page, and system
 follows the window's appearance. The import takes 0.19's `luna.theme`
 (the same three names) where `window.json` keeps no theme, and the window
 shows it at once (`ThemeTaken`, `Shell::take_imported`) unless the theme
 button was pressed meanwhile. gpui-component's theme is set to match
-(colors, square corners, no shadow, no motion, a steady caret), for the
+(colors, the buttons' rounding, no shadow, no motion, a steady caret), for the
 widgets of it the window hosts later.
+
+Motion is the window's own (`motion.rs`, ADR-0036): a dialog fades in with
+its scrim (`fade_in`), a panel's question comes down as a sheet and the
+status bar's panels rise into place (`come_in`), each once, in 180 ms, as
+it first appears. They are gpui's one-shot animations, which ask for frames
+only while they run, so an idle window still draws nothing; nothing loops.
+The shots set `reduce_motion` and catch each at its end; the tests get none.
+A button, segment, sidebar row or the status bar's raised fields carries a
+glow (`glow.rs`): an element laid over its face under the label, which
+brightens it under the pointer and darkens it while the left button is
+held, easing over 120 ms. It keeps where it stands in its element state,
+keyed by the control's id, asks for a frame only while a change eases and
+redraws its view only when the hover or the press changes, so it handles
+no click and lets every event through.
+
+The kit (`kit/`) is the one place a face is painted. `paint.rs` holds the
+tokens: a control's height (20, 16 for a small one), its rounding (5, 7
+for a window inside the window), the gloss (a face lit from above), the
+glass (white over the upper half, following the face's outline, so a
+capsule's stays inside its round ends) and the shadows (lifted, cast,
+sunk). The components: `Button` (plain, the gel, the red gel for what
+destroys, on, disabled, small) and `Segmented`; `checkbox` and
+`radio`, the gel with a tick or a dot when on; `Dropdown`, a raised face
+with the choice and ▾ whose list is a `menu`; `menu`, a rounded window
+whose lines light in the gel under the pointer, with a tick, a heading and
+a rule; `list`, the source list of the sidebar, Settings' pages,
+the Library and the new-chat dialog's folders; `field` and `well`, sunken;
+`capsule`, `badge` and `dot`; `frame` with its close box and `Confirm`'s
+sheet; `alert`, `meter`, `section`, `note`, `row` and the tooltips (`tip`).
+Each interactive one carries the glow. A test (`kit::tests`) refuses a
+gradient or a shadow built outside the kit, and the `kit` shot shows every
+part at once in both themes (`kit/gallery.rs`, the shots' build only).
 
 One font for the whole window, Cascadia Mono, carried in the exe
 (`font.rs`, `include_bytes!`) so macOS draws the same letters: the static
@@ -1737,7 +1804,12 @@ edit (`accounts-rename`, `rename <n>`) and the parent's list open
 (`accounts-parent`, `menu <id>`); the library's a folder's instructions list
 open (`library-folder-menu`); the board's the peek's menu (`peek-menu`) and
 a bottom pane's of four (`pane-menu-bottom`); the
-helpers' fourteen at work under one chat (`dialog-helpers-many`).
+helpers' fourteen at work under one chat (`dialog-helpers-many`), and the
+popover hung from what opened it (driver line `dialog helpers <chat>|all
+<opener>`): a top pane's chip (`dialog-helpers-badge`, one task shown whole
+in `dialog-helpers-badge-task`, driver line `helpers task <id>`), a bottom
+pane's of four (`dialog-helpers-badge-bottom`) and the status bar's count
+(`dialog-helpers-status`).
 
 **Fit.** `fit_tests.rs` checks that the window fits small screens: every
 light scene opened as the shots open it (its act, menu, click and driver

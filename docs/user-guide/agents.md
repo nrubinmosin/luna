@@ -127,12 +127,19 @@ can type into it and answer its model's questions with `scope: "all"`
   question.
   Helpers another chat started never color it.
 - A click on that tag opens the chat's helpers, **Background helpers of this
-  chat (N)**, over the board (the status bar's **background** count opens every
-  chat's, **Background helpers (N)**), in two tabs, **Working** and **Idle**:
-  Working first when any works, asking helpers at its head and framed. Each
-  helper shows what it is doing and for how long, its model, effort and
-  account, when it was last active, the first line of its task and what it
-  asks, and offers:
+  chat (N)**, hanging just under the tag (over it where a low window leaves
+  more room above); the status bar's **background** count opens every chat's,
+  **Background helpers (N)**, standing over the count. A click anywhere
+  outside it closes it, as Esc does. It has two tabs, **Working** and **Idle**,
+  with their counts: Working first when any works, asking helpers at its head.
+  Each helper is a card: a capsule with its state (**WORKING**, **WAITING**
+  when it asks, **JOB RUNS** between turns with a job it started still
+  running, **IDLE**) and how long its turn has run, its name, its model,
+  effort and account, what it is doing now (when it was last active, or how
+  long it has been idle), what it asks, the start of its task (the first
+  line, up to 100 characters) cut at two lines (a click lifts the cut,
+  another puts it back), how many jobs it left running and whose it is, and
+  offers:
   - **Watch:** its conversation, read-only, as it goes: what its agent asked and
     what it said, tool calls marked, updating every second while a turn runs.
     A long conversation shows its latest part, and very long entries (a tool's

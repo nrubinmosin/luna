@@ -19,11 +19,14 @@ pub mod dialogs;
 mod drive;
 pub mod dto;
 mod font;
+mod glow;
 mod host;
 mod import;
 mod keys;
+mod kit;
 mod library;
 mod models;
+mod motion;
 mod offscreen;
 pub mod panels;
 mod rename;
@@ -40,7 +43,6 @@ pub mod status;
 mod term;
 mod theme;
 mod title_bar;
-mod widgets;
 pub mod workspace;
 
 #[cfg(test)]
