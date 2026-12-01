@@ -89,6 +89,9 @@ pub fn run(out: PathBuf, only: String, size: Option<(f32, f32)>, scale: Option<u
             eprintln!("shots: the font did not load: {e}");
         }
         gpui_component::init(cx);
+        // A shot is one frame: what comes in is shot where it ends up
+        // (motion.rs).
+        cx.set_reduce_motion(true);
         crate::term::bind_keys(cx);
         crate::keys::bind(cx);
         crate::panels::bind_keys(cx);

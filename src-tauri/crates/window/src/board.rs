@@ -33,7 +33,7 @@ use crate::selector::Selector;
 use crate::state::{Chat, Peek, SPLIT_MAX, SPLIT_MIN, Split, Splits, WindowState, folder_leaf};
 use crate::term::TermPane;
 use crate::theme::Palette;
-use crate::widgets::{Tipped, bar as bar_ground, button, status_chip, tag, tips_on};
+use crate::widgets::{Tipped, bar as bar_ground, button, cast, lifted, status_chip, tag, tips_on};
 use crate::workspace::{Live, Workspace, provider_label};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -652,9 +652,11 @@ impl Board {
             .flex_col()
             .py(u(2.))
             .bg(p.surface)
+            .rounded(u(4.))
             .border_1()
-            // The lit edge: a black frame would vanish on the dark board.
+            // The lit edge: a dark frame would vanish on the dark board.
             .border_color(p.hi)
+            .shadow(cast())
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.menu = None;
@@ -870,6 +872,7 @@ impl Board {
             .border_1()
             .border_color(p.frame)
             .bg(p.surface)
+            .shadow(lifted())
             .capture_any_mouse_down(move |_, _, cx| ws.update(cx, |w, cx| w.set_active_pane(i, cx)));
         let Some(id) = state.seat(i).map(str::to_owned) else {
             // The hint wraps within its pane: a narrow pane would otherwise

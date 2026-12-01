@@ -298,7 +298,7 @@ pub(crate) fn open_new_chat(folder: Option<String>, window: &mut Window, cx: &mu
 
 impl Render for DialogLayer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(open) = &self.open else { return div().id("dialogs") };
+        let Some(open) = &self.open else { return div().id("dialogs").into_any_element() };
         let p = self.models.shell.read(cx).palette();
         let popover = matches!(open, Dialog::Helpers(_));
         let layer = div()
@@ -318,12 +318,14 @@ impl Render for DialogLayer {
             // Nothing under it takes a click or a hover while a dialog is up.
             .occlude();
         // The popover hangs where the status bar's count is, bottom right,
-        // over a scrim that hardly shows; a dialog is in the middle.
-        if popover {
+        // over a scrim that hardly shows; a dialog is in the middle. Either
+        // fades in with its scrim as it opens.
+        let layer = if popover {
             layer.items_end().justify_end().bg(p.frame.opacity(0.12)).child(open.view())
         } else {
             layer.items_center().justify_center().bg(p.frame.opacity(0.45)).child(open.view())
-        }
+        };
+        crate::motion::fade_in(open.name(), layer)
     }
 }
 

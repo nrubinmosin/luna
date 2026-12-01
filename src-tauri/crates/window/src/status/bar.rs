@@ -19,7 +19,7 @@ use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::theme::Palette;
 use crate::title_bar::NARROW_BELOW;
-use crate::widgets::{bar, bevel, button, gloss, lifted, tag, toggle};
+use crate::widgets::{bar, bevel, button, cast, gloss, tag, toggle};
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, deferred, div,
@@ -453,7 +453,7 @@ fn panel_frame(
         .overflow_hidden()
         .border_1()
         .border_color(p.frame)
-        .shadow(lifted())
+        .shadow(cast())
         .occlude()
         .child(
             div()
@@ -663,7 +663,11 @@ impl StatusBar {
                     .child(button(p, label)),
             );
         }
-        panel_frame(p, "power-panel", "Power", max_h, self.close_fn(), body).on_mouse_down_out(cx.listener(Self::away)).into_any_element()
+        crate::motion::come_in(
+            "power-panel-in",
+            true,
+            panel_frame(p, "power-panel", "Power", max_h, self.close_fn(), body).on_mouse_down_out(cx.listener(Self::away)),
+        )
     }
 
     fn update_panel(&self, p: &Palette, v: &Vitals, max_h: Pixels, cx: &Context<Self>) -> AnyElement {
@@ -764,7 +768,11 @@ impl StatusBar {
                 body = body.child("Nothing to install.").child(buttons(vec![("update-later", "Close", close)]));
             }
         }
-        panel_frame(p, "update-panel", &title, max_h, self.close_fn(), body).on_mouse_down_out(cx.listener(Self::away)).into_any_element()
+        crate::motion::come_in(
+            "update-panel-in",
+            true,
+            panel_frame(p, "update-panel", &title, max_h, self.close_fn(), body).on_mouse_down_out(cx.listener(Self::away)),
+        )
     }
 }
 

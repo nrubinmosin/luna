@@ -24,6 +24,7 @@ mod import;
 mod keys;
 mod library;
 mod models;
+mod motion;
 mod offscreen;
 pub mod panels;
 mod rename;
