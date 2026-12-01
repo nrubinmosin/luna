@@ -442,8 +442,8 @@ configuration writes.
   last, and a removing session is handed on instead (`see_removal_out`): a
   thread of its own waits for its exit, then the rest of a delete follows
   (its exit said, the chat's registry entry, token and files cleared). While
-  it runs the chat is listed as removing (the window's notice by the
-  `pty://removing` event), and the delete's dialog has closed. At
+  it runs the window's notice names the chat as removing (the
+  `pty://removing` event). The delete dialog closes on confirmation. At
   `REMOVAL_WAIT` (11 minutes: 2.1.332's 10-minute budget and its exit
   hooks) it is logged and left running, not killed, still listed, with its
   terminal held for as long as the core is up. Past its grace, a deleted

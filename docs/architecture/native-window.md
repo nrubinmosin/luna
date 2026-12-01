@@ -1565,16 +1565,15 @@ it closes, the keyboard goes back to the terminal it belongs in.
   the same line (`agents/teardown.rs`). Delete sends `background_delete` for
   the helpers chosen (`stopWorking`, `ofChat` the chat), `delete_session` for
   the chat (`{ id }`: the session and its scrollback, the transcript staying;
-  the core also clears attachments a 0.19 window left). The dialog waits
-  for the reply and the orphan scan still knows the chat's ID. On success,
-  `Workspace::remove_chat` takes the row off every board, which triggers
-  another scan. On failure the dialog shows the error and keeps the row in
-  place. The dialog refreshes its helper list before a retry. While Delete
-  is pending, the dialog explains why other dialogs have to wait. An
-  update's last write waits for the core's reply and the resulting chat list
-  change (`Workspace::admit`). Luna removes no worktree
-  (ADR-0030): a chat's that its CLI made stays on disk, and the dialog says
-  so. Passing a helper to another chat is cut.
+  the core also clears attachments a 0.19 window left). The workspace
+  takes the chat off every board and out of the list and the dialog closes
+  immediately. Until the core replies, the orphan scan still knows the chat
+  ID and the core still has its name for worktree removal notices. The reply
+  triggers a fresh orphan scan. A failure shows a notice naming the chat and
+  the error, and a session still running can be adopted from the orphan list.
+  An update's last write waits for the core's reply (`Workspace::admit`).
+  Worktree removal is up to the CLI (ADR-0030). Passing a helper to another
+  chat is cut.
 - **Helpers popover** (`helpers.rs`): `dialogs::open_helpers(chat, window, cx)` is its entry point,
   for the status bar's Background count (all of them) and a pane's helpers
   chip (that chat's): a chat's helpers (its helpers' helpers with them), or

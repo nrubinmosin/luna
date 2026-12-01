@@ -104,13 +104,10 @@ pub struct Removing {
     pub name: Option<String>,
 }
 
-/// A one-line notice above the board about the chat list's file or the
-/// import (root.rs draws them).
+/// A notice above the board (root.rs draws them).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateNotice {
-    /// Its name: `quit`, `read`, `import`, `kept`, `aside`, `save`, `gpu` or `removing`, which
-    /// its element and buttons are named by (`<key>-notice`, `-retry`,
-    /// `-ok`, `-quit`).
+    /// Names its element and buttons (`<key>-notice`, `-retry`, `-ok`, `-quit`).
     pub key: &'static str,
     pub text: String,
     /// It offers Retry (`Workspace::retry`).
@@ -357,6 +354,10 @@ pub struct Workspace {
     /// Why the orphan line's last Adopt listed nothing (`say_orphan`), until
     /// dismissed.
     orphan_note: Option<String>,
+    /// Chats off the list whose delete is still with the core. Keep their IDs
+    /// for orphan scans and their names for worktree-removal notices.
+    deleting: HashMap<String, (String, usize)>,
+    delete_errors: Vec<String>,
     /// The chats whose worktrees Claude Code is removing, as the core up now
     /// last said (`on_removing`, `ask_removals`): shown until none is.
     removing: Vec<Removing>,
@@ -504,6 +505,8 @@ impl Workspace {
             gsync_offer: None,
             gsync_later: false,
             orphan_note: None,
+            deleting: HashMap::new(),
+            delete_errors: Vec::new(),
             removing: Vec::new(),
             removing_heard: 0,
             helpers: Vec::new(),
@@ -814,6 +817,9 @@ impl Workspace {
         }
         if let Some(text) = &self.orphan_note {
             out.push(n("orphan", text.clone(), false, true));
+        }
+        if !self.delete_errors.is_empty() {
+            out.push(n("delete", self.delete_errors.join(" "), false, true));
         }
         if !self.removing.is_empty() {
             let names: Vec<String> =
@@ -1219,6 +1225,7 @@ impl Workspace {
             "aside" => self.notices.aside = None,
             "gpu" => self.gpu_hint = None,
             "orphan" => self.orphan_note = None,
+            "delete" => self.delete_errors.clear(),
             "import" => return self.dismiss_notice(cx),
             _ => return,
         }
@@ -2022,9 +2029,36 @@ impl Workspace {
         Some(placed)
     }
 
-    /// A chat the delete dialog deleted: off every board and out of the list.
-    /// The delete was admitted before any update froze the list. The update's
-    /// last write waits for the core's reply and the resulting row change.
+    /// Unlist at once, but hold the update's last write until the core replies.
+    pub(crate) fn begin_delete(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.deleting.contains_key(id) {
+            return Err("This chat is already being deleted.".into());
+        }
+        let chat = self.state.find(id).ok_or("This chat is no longer listed.")?;
+        let name_and_board = (chat.name.clone(), chat.board);
+        self.admit()?;
+        self.deleting.insert(id.to_owned(), name_and_board);
+        self.remove_chat(id, cx);
+        Ok(())
+    }
+
+    pub(crate) fn finish_delete(&mut self, id: &str, error: Option<String>, cx: &mut Context<Self>) {
+        let Some((name, _)) = self.deleting.remove(id) else { return };
+        if let Some(error) = error {
+            self.delete_errors.push(format!("Could not delete \"{name}\". {error}"));
+        }
+        // Keep the row off the list on failure. Dropping its known ID lets
+        // the next orphan scan offer the session if it is still running.
+        self.tell_names(cx);
+        cx.notify();
+        self.release(cx);
+    }
+
+    pub(crate) fn known_chat_ids(&self) -> impl Iterator<Item = &String> {
+        self.state.chats().map(|c| &c.id).chain(self.deleting.keys())
+    }
+
+    /// Take a chat off every board and out of the list.
     pub fn remove_chat(&mut self, id: &str, cx: &mut Context<Self>) {
         self.unlist(id, cx);
     }
@@ -2208,8 +2242,12 @@ impl Workspace {
         if !self.loaded || !self.core_up(cx) {
             return;
         }
-        let names: serde_json::Map<String, Value> = self.state.chats().map(|c| (c.id.clone(), json!(c.name))).collect();
-        let groups: serde_json::Map<String, Value> = self.state.chats().map(|c| (c.id.clone(), json!(c.board))).collect();
+        let mut names: serde_json::Map<String, Value> = self.state.chats().map(|c| (c.id.clone(), json!(c.name))).collect();
+        let mut groups: serde_json::Map<String, Value> = self.state.chats().map(|c| (c.id.clone(), json!(c.board))).collect();
+        for (id, (name, board)) in &self.deleting {
+            names.insert(id.clone(), json!(name));
+            groups.insert(id.clone(), json!(board));
+        }
         let args = json!({ "names": names, "groups": groups });
         let key = args.to_string();
         if self.names_told.as_ref() == Some(&key) {
