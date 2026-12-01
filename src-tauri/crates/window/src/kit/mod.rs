@@ -17,10 +17,10 @@ mod menu;
 mod paint;
 pub mod tip;
 
-pub use badge::{badge, capsule, dot, status_chip, status_dot};
+pub use badge::{badge, capsule, dot, status_chip, status_dot, status_fill};
 pub use button::{Button, Kind, OnClick, Segment, Segmented, button, close_box, face, primary, segmented, segmented_tipped, toggle};
 pub use choice::{checkbox, checkbox as check, radio};
-pub use frame::{Confirm, Tone, alert, base_name, field, frame, inset, meter, note, path_text, row, section, well};
+pub use frame::{Confirm, Tone, alert, base_name, card, field, frame, inset, meter, note, path_text, row, section, well};
 pub use menu::{DropItem, Dropdown, Line, MenuItem, menu};
 pub use paint::{H, R_FRAME, bar, cast, lifted, sunk};
 pub use tip::{Tipped, tips_on};

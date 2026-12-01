@@ -495,7 +495,13 @@ impl Board {
                     // does, but stays a click wide; "3 !1" keeps its size.
                     .when(roomy, |d| d.flex_shrink(1.).min_w(u(32.)).overflow_hidden())
                     .when(!roomy, |d| d.flex_none())
-                    .on_click(move |_, window, cx| crate::dialogs::open_helpers(Some(&chat), window, cx))
+                    // The list hangs under it.
+                    .relative()
+                    .child(crate::dialogs::opener(format!("{key}-helpers")))
+                    .on_click({
+                        let opener = format!("{key}-helpers");
+                        move |_, window, cx| crate::dialogs::open_helpers_from(Some(&chat), &opener, window, cx)
+                    })
                     .child(badge(p, Some(p.info), t).whitespace_nowrap().overflow_hidden().text_ellipsis())
             }))
             .child(name)

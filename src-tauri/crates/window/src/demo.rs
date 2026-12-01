@@ -241,6 +241,10 @@ impl Scene {
         if self.name == "dialog-helpers-many" {
             host.answer(crate::dialogs::cmd::BACKGROUND_HELPERS, crate::dialogs::demo::many_helpers());
         }
+        if self.name.starts_with("dialog-helpers-badge") {
+            let parent = if self.name == "dialog-helpers-badge-bottom" { "c-old" } else { "c-parser" };
+            host.answer(crate::dialogs::cmd::BACKGROUND_HELPERS, crate::dialogs::demo::badge_helpers(parent));
+        }
         // A folder not in git: no worktree box.
         if self.name == "dialog-new-chat-no-git" {
             host.answer(crate::dialogs::cmd::CHAT_FOLDER_CHECK, json!({ "refusal": null, "inGit": false }));
@@ -623,6 +627,8 @@ pub fn scenes() -> Vec<Scene> {
             match name {
                 // Chats on the account the question names.
                 "accounts-delete" => scene.kept = kept(&chats_state(2, true)),
+                // Four panes: a bottom one's badge.
+                "dialog-helpers-badge-bottom" => scene.kept = kept(&chats_state(4, true)),
                 n if n.starts_with("dialog-") => scene.kept = kept(&chats_state(2, true)),
                 "accounts-signin" => scene.output = Some(("login:codex:main", login_output())),
                 _ => {}

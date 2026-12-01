@@ -3,8 +3,9 @@
 //! that keeps the window below from being clicked; Esc or its close button
 //! closes it, Enter does what its main button does. They plug into the
 //! window through `Workspace::seams` (the New chat button and Ctrl+N, Ctrl+
-//! Shift+N, a chat's Delete), the status bar's Background count through
-//! `open_helpers`, and the crash screen opens itself at start when the host
+//! Shift+N, a chat's Delete, the status bar's Background count), a pane's
+//! helpers badge through `open_helpers_from`, and the crash screen opens
+//! itself at start when the host
 //! says the run before did not end by itself. Each asks the host for what the
 //! page's dialog asks for, by the same commands (`cmd`).
 //!
@@ -34,12 +35,13 @@ use crate::selector::Selector;
 use crash::CrashView;
 use delete::DeleteChat;
 use gpui::{
-    AnyView, App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding, ParentElement, Render, Styled,
-    WeakFocusHandle, Window, actions, div,
+    AnyView, App, AppContext, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels,
+    Render, Styled, WeakFocusHandle, Window, actions, canvas, div,
 };
 use helpers::HelpersView;
 use new_chat::NewChat;
 use serde_json::json;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// The commands the dialogs name, beside `cmd::ALL` and the panels' (a test
@@ -172,9 +174,10 @@ impl DialogLayer {
             w.seams.delete_chat = Some(Rc::new(move |id, window, cx| {
                 let _ = delete.update(cx, |l, cx| l.open_delete(&id, window, cx));
             }));
-            // The status bar's Background count: every chat's helpers.
+            // The status bar's Background count: every chat's helpers, over
+            // the count.
             w.seams.helpers = Some(Rc::new(move |window, cx| {
-                let _ = helpers.update(cx, |l, cx| l.open_helpers(None, window, cx));
+                let _ = helpers.update(cx, |l, cx| l.open_helpers(None, Some(STATUS_OPENER.into()), window, cx));
             }));
         });
         let asked = ask::<Option<Report>>(&models.host, cmd::CRASH_REPORT, json!({}));
@@ -219,10 +222,11 @@ impl DialogLayer {
     }
 
     /// The helpers popover: `chat`'s helpers (its helpers' helpers with them),
-    /// or all of them.
-    pub fn open_helpers(&mut self, chat: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// or all of them; hung from the control it was opened from (`opener`,
+    /// as that noted itself), else in the bottom right corner.
+    pub fn open_helpers(&mut self, chat: Option<String>, opener: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let (models, layer) = (self.models.clone(), cx.weak_entity());
-        let dialog = cx.new(|cx| HelpersView::new(models, layer, chat, cx));
+        let dialog = cx.new(|cx| HelpersView::new(models, layer, chat, opener, cx));
         self.show(Dialog::Helpers(dialog), window, cx);
     }
 
@@ -280,13 +284,62 @@ impl DialogLayer {
     }
 }
 
-/// The helpers popover, for the status bar's Background count: `chat`'s
-/// helpers, or all of them. Opens in the window whose layer this is.
+/// The helpers popover: `chat`'s helpers, or all of them, in the bottom
+/// right corner. Opens in the window whose layer this is.
 pub fn open_helpers(chat: Option<&str>, window: &mut Window, cx: &mut App) {
+    open_helpers_at(chat, None, window, cx);
+}
+
+/// The same, hung from the control that opened it, which notes where it is
+/// as `opener` (a pane's helpers badge).
+pub fn open_helpers_from(chat: Option<&str>, opener: &str, window: &mut Window, cx: &mut App) {
+    open_helpers_at(chat, Some(opener), window, cx);
+}
+
+fn open_helpers_at(chat: Option<&str>, opener: Option<&str>, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
-        let chat = chat.map(str::to_owned);
-        layer.update(cx, |l, cx| l.open_helpers(chat, window, cx));
+        let (chat, opener) = (chat.map(str::to_owned), opener.map(str::to_owned));
+        layer.update(cx, |l, cx| l.open_helpers(chat, opener, window, cx));
     }
+}
+
+/// The status bar's Background count, as it notes itself (`opener`).
+pub const STATUS_OPENER: &str = "status-background";
+
+/// Where each control that opens the helpers popover was last laid out, by
+/// the name it notes itself under: the popover hangs from the one it was
+/// opened from.
+#[derive(Default)]
+struct Openers(HashMap<String, Bounds<Pixels>>);
+
+impl gpui::Global for Openers {}
+
+/// Notes where the control it is put in is laid out, as `name`, for the
+/// helpers popover to hang from: nothing to see and no room taken, over the
+/// control, which must be `relative`. A popover up as the control moves (the
+/// window resized, the panes changed) is drawn again where it now is.
+pub fn opener(name: impl Into<String>) -> impl IntoElement {
+    let name = name.into();
+    canvas(
+        move |bounds, _, cx| {
+            if cx.default_global::<Openers>().0.insert(name, bounds) != Some(bounds) {
+                cx.defer(|cx| {
+                    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+                    if let Some(Dialog::Helpers(v)) = layer.read(cx).open.clone() {
+                        v.update(cx, |_, cx| cx.notify());
+                    }
+                });
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// Where the control noted as `name` was last laid out.
+pub(crate) fn opener_bounds(name: &str, cx: &App) -> Option<Bounds<Pixels>> {
+    cx.try_global::<Openers>().and_then(|o| o.0.get(name).copied())
 }
 
 /// The new-chat dialog, on `folder` where one is asked for.
@@ -317,9 +370,10 @@ impl Render for DialogLayer {
             .p(u(16.))
             // Nothing under it takes a click or a hover while a dialog is up.
             .occlude();
-        // The popover hangs where the status bar's count is, bottom right,
-        // over a scrim that hardly shows; a dialog is in the middle. Either
-        // fades in with its scrim as it opens.
+        // The popover hangs from what opened it (helpers.rs `place`) over a
+        // scrim that hardly shows, in the bottom right corner where no such
+        // control is known; a dialog is in the middle. Either fades in with
+        // its scrim as it opens.
         let layer = if popover {
             layer.items_end().justify_end().bg(p.frame.opacity(0.12)).child(open.view())
         } else {
@@ -353,12 +407,13 @@ pub(crate) fn describe(cx: &App) -> String {
 }
 
 /// The driver's lines for the dialogs (drive.rs, and the shots' scenes):
-/// `dialog new-chat [folder]|quick|delete <n>|helpers [<n>]|crash|none` (the
-/// nth chat of the list, as `row` counts), `newchat folder <path>|account
+/// `dialog new-chat [folder]|quick|delete <n>|helpers [<n>|<chat>|all
+/// [<opener>]]|crash|none` (the nth chat of the list, as `row` counts; the
+/// popover hung from the control noted as `opener`), `newchat folder <path>|account
 /// <n>|worktree|tools|trust|model <label>|effort <level>|menu account|menu model|create`,
 /// `deletechat helpers|stop|yes`, `helpers tab
-/// working|idle`, `helpers watch|stop|delete|open|yes <id>`: each doing what
-/// its click does. True when the line was one of these.
+/// working|idle`, `helpers watch|stop|delete|open|yes|task <id>`: each doing
+/// what its click does. True when the line was one of these.
 #[cfg(any(test, luna_test, feature = "shots"))]
 pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -> bool {
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return false };
@@ -385,14 +440,15 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 }
                 "helpers" => {
                     let ws = layer.read(cx).models.workspace.clone();
+                    let (arg, opener) = arg.split_once(' ').map_or((arg, None), |(a, o)| (a, Some(o.trim().to_owned())));
                     let chat = {
                         let ws = ws.read(cx);
                         arg.parse::<usize>()
                             .ok()
                             .and_then(|n| ws.state.numbered(ws.state.board).get(n.wrapping_sub(1)).cloned())
-                            .or_else(|| (!arg.is_empty()).then(|| arg.to_owned()))
+                            .or_else(|| (!arg.is_empty() && arg != "all").then(|| arg.to_owned()))
                     };
-                    layer.update(cx, |l, cx| l.open_helpers(chat, window, cx));
+                    layer.update(cx, |l, cx| l.open_helpers(chat, opener, window, cx));
                 }
                 "crash" => layer.update(cx, |l, cx| {
                     l.open_crash(

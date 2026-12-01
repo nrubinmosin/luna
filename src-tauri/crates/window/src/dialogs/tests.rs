@@ -1230,6 +1230,44 @@ fn the_helpers_popover_lists_a_chats_helpers_and_nothing_else(cx: &mut TestAppCo
     assert_eq!(d.name(), None);
 }
 
+/// A pane's badge hangs the popover just under itself, an edge on its own;
+/// the status bar's count stands it over itself; a click on a card stays in
+/// it, one past it closes it and reaches nothing under the scrim.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_helpers_popover_hangs_from_what_opened_it_and_a_click_past_it_closes_it(cx: &mut TestAppContext) {
+    use gpui::{point, px};
+    let mut d = open(cx);
+    d.click("pane-1-helpers");
+    assert_eq!(d.name(), Some("helpers"));
+    let badge = d.cx.debug_bounds("pane-1-helpers").expect("the badge");
+    let frame = d.cx.debug_bounds("helpers").expect("the popover");
+    assert!(frame.top() > badge.bottom() && frame.top() <= badge.bottom() + px(8.), "just under the badge: {frame:?} {badge:?}");
+    assert!(frame.left() == badge.left() || frame.right() == badge.right(), "an edge on the badge's: {frame:?} {badge:?}");
+    // A click on a task shows it whole, and leaves the popover up.
+    d.click("helper-task-h-review");
+    let view = match d.dialog() {
+        Some(Dialog::Helpers(v)) => v,
+        _ => panic!("the popover closed on a click in it"),
+    };
+    assert!(view.read_with(d.cx, |v, _| v.task_whole("h-review")));
+    d.click("helper-task-h-review");
+    assert!(!view.read_with(d.cx, |v, _| v.task_whole("h-review")), "and cut again");
+    // A click past it closes it, on the scrim: the board under it is not
+    // clicked.
+    let active = d.state().active;
+    d.cx.simulate_click(point(frame.right() + px(20.), frame.top() + px(20.)), Modifiers::none());
+    d.settle();
+    assert_eq!(d.name(), None);
+    assert_eq!(d.state().active, active);
+    // The status bar's count: over it.
+    d.click("status-background");
+    assert_eq!(d.name(), Some("helpers"));
+    let count = d.cx.debug_bounds("status-background").expect("the count");
+    let frame = d.cx.debug_bounds("helpers").expect("the popover");
+    assert!(frame.bottom() < count.top() && frame.bottom() >= count.top() - px(8.), "just over the count: {frame:?} {count:?}");
+}
+
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn a_helper_is_watched_as_plain_text_stopped_and_deleted(cx: &mut TestAppContext) {
