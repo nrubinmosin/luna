@@ -82,10 +82,10 @@ pub fn gallery(p: &Palette) -> impl IntoElement {
         .border_color(p.frame)
         .pb(u(6.))
         .child(list::heading(p, "Chats"))
-        .child(list::label_row(p, true, "chat 1"))
-        .child(list::label_row(p, false, "codex-review-memory"))
+        .child(list::label_row(p, true, "chat 1").id("k-row-0"))
+        .child(list::label_row(p, false, "codex-review-memory").id("k-row-1"))
         .child(list::heading(p, "Helpers"))
-        .child(list::label_row(p, false, "S4 #8498 fixes"));
+        .child(list::label_row(p, false, "S4 #8498 fixes").id("k-row-2"));
     let menu = menu(
         "k-menu",
         p,

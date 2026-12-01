@@ -171,6 +171,9 @@ fn face_colors(p: &Palette, kind: Kind, enabled: bool) -> (Hsla, Hsla) {
 pub struct Segmented {
     items: Vec<Segment>,
     enabled: bool,
+    /// The chosen segment takes its click too: choosing it again does
+    /// something (a layout chosen again puts the board back in view).
+    again: bool,
 }
 
 pub struct Segment {
@@ -183,7 +186,7 @@ pub struct Segment {
 
 impl Segmented {
     pub fn new() -> Segmented {
-        Segmented { items: Vec::new(), enabled: true }
+        Segmented { items: Vec::new(), enabled: true, again: false }
     }
 
     pub fn segment(mut self, s: Segment) -> Self {
@@ -196,10 +199,15 @@ impl Segmented {
         self
     }
 
+    pub fn again(mut self) -> Self {
+        self.again = true;
+        self
+    }
+
     /// The row, each segment's tooltip shown where `tips` (`tips_on`).
     pub fn render(self, p: &Palette, tips: bool) -> Div {
         use super::tip::Tipped;
-        let Segmented { items, enabled } = self;
+        let Segmented { items, enabled, again } = self;
         let last = items.len().saturating_sub(1);
         let h = u(H);
         div().flex().flex_none().flex_wrap().children(items.into_iter().enumerate().map(|(i, s)| {
@@ -234,7 +242,7 @@ impl Segmented {
                 .selector(move || sel.clone())
                 .child(face)
                 .when_some(s.tip.filter(|_| tips), |d, lines| d.tip(true, p, lines))
-                .when(enabled && !s.on, |d| {
+                .when(enabled && (again || !s.on), |d| {
                     d.on_click(move |_: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         click(window, cx)

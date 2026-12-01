@@ -25,7 +25,9 @@ pub use menu::{DropItem, Dropdown, Line, MenuItem, menu};
 pub use paint::{H, R_FRAME, bar, cast, lifted, sunk};
 pub use tip::{Tipped, tips_on};
 
-#[cfg(test)]
+// Not on Windows, whose tests are built in Docker and run elsewhere, away
+// from the sources; Linux runs them where it builds.
+#[cfg(all(test, not(windows)))]
 mod tests {
     use std::path::Path;
 

@@ -1433,6 +1433,19 @@ mod clicks {
         assert!(w.cx.debug_bounds("skills-overflow-c-parser").is_none(), "the Claude pane has no notice");
     }
 
+    /// The layout chosen already, clicked again, puts the board back in
+    /// view: the peek over it goes.
+    #[gpui::test]
+    fn the_chosen_layout_clicked_again_puts_the_peek_away(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        assert_eq!(w.state().layout(), 2);
+        w.ws(|w, cx| w.show_chat("c-notes", cx));
+        assert!(w.state().peek.is_some());
+        click(&mut w, "layout-2");
+        assert_eq!(w.state().peek, None);
+        assert_eq!(w.state().layout(), 2);
+    }
+
     fn click(w: &mut W<'_>, selector: &'static str) {
         let at = w.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector} drawn")).center();
         w.cx.simulate_click(at, Modifiers::none());

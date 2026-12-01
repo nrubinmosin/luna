@@ -266,7 +266,9 @@ impl Render for TitleBar {
             });
         }
         let boards = boards.render(&p, tips);
-        let mut layouts = Segmented::new();
+        // A layout chosen again still puts the board back in view, as a
+        // click on it always did.
+        let mut layouts = Segmented::new().again();
         for n in 1..=4 {
             let ws = ws.clone();
             layouts = layouts.segment(Segment {
