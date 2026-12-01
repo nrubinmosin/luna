@@ -731,7 +731,7 @@ impl Render for HelpersView {
             let _ = v.layer.update(cx, |l, cx| l.close(window, cx));
         });
         let frame = frame.on_mouse_down_out(move |_, window, cx| close(window, cx));
-        match self.opener.as_deref().and_then(|o| super::opener_bounds(o, cx)) {
+        match self.opener.as_deref().and_then(super::opener_bounds) {
             Some(opener) => {
                 let viewport = window.viewport_size();
                 let at = place(opener, viewport, crate::title_bar::height(), width);

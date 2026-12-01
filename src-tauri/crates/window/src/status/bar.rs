@@ -202,6 +202,7 @@ fn chip_w(text: &str) -> f32 {
 impl Render for StatusBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
+        crate::dialogs::openers_of(crate::dialogs::STATUS, cx);
         let p = self.models.shell.read(cx).palette();
         let v = self.vitals.read(cx);
         let counts = v.counts();
@@ -236,7 +237,7 @@ impl Render for StatusBar {
                 .flex_none()
                 // The helpers popover stands over it.
                 .relative()
-                .child(crate::dialogs::opener(crate::dialogs::STATUS_OPENER))
+                .child(crate::dialogs::opener(crate::dialogs::STATUS, crate::dialogs::STATUS_OPENER))
                 .on_click(move |_, window, cx| match &seam {
                     Some(seam) => seam(window, cx),
                     None => log::warn!("background helpers: their popover is not in this build yet"),
