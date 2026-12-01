@@ -168,8 +168,8 @@ pub enum Request {
 /// The commands of the desktop's the window names, beside `cmd::ALL` and
 /// `cmd::SENT` (a test in luna_lib holds its dispatch to these too).
 pub mod cmd {
-    /// `{ holders }`: the tray while the PC is held awake, who holds it, or
-    /// null for the plain icon (the page's `tray_awake`). Sent.
+    /// `{ status }`: the tray while the PC is held awake, the hold in a word
+    /// (`awake · 2`), or null for the plain icon. Sent.
     pub const TRAY_AWAKE: &str = "tray_awake";
     /// `{}`: `UpdateCheck`, a release newer than this build if there is one.
     pub const UPDATE_CHECK: &str = "update_check";

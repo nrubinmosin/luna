@@ -806,25 +806,24 @@ fn a_cli_chip_shows_a_download_or_a_failure_and_nothing_else(cx: &mut TestAppCon
 // ------------------------------------------------------------------ power
 
 #[gpui::test]
-fn the_power_chip_follows_the_core_and_the_tray_is_told_who_holds_the_pc(cx: &mut TestAppContext) {
+fn the_power_chip_follows_the_core_and_the_tray_is_told_the_hold(cx: &mut TestAppContext) {
     let mut s = open(cx);
     // The plain icon first, as the page sends it at start.
-    assert_eq!(s.host.sends_of(desktop::cmd::TRAY_AWAKE), [json!({ "holders": null })]);
+    assert_eq!(s.host.sends_of(desktop::cmd::TRAY_AWAKE), [json!({ "status": null })]);
     let chip = |s: &mut S<'_>| s.v(|v| power::chip(v.power(), v.clock_ms()));
     assert_eq!(chip(&mut s).text, "Power");
     s.tell(event::POWER_STATE, holding());
     assert_eq!(chip(&mut s).text, "awake · 1");
     let sends = s.host.sends_of(desktop::cmd::TRAY_AWAKE);
     assert_eq!(sends.len(), 2);
-    let name = s.models.workspace.read_with(s.cx, |w, _| w.state.find("c-codex").unwrap().name.clone());
-    assert_eq!(sends[1], json!({ "holders": format!("{name} — mid-turn") }));
+    assert_eq!(sends[1], json!({ "status": "awake · 1" }));
     // The same state again changes nothing, nor tells the tray again.
     let n = s.notifies();
     s.tell(event::POWER_STATE, holding());
     assert_eq!((s.notifies(), s.host.sends_of(desktop::cmd::TRAY_AWAKE).len()), (n, 2));
     // Released: the dot goes.
     s.tell(event::POWER_STATE, json!({ "keepAwake": true, "holding": false }));
-    assert_eq!(s.host.sends_of(desktop::cmd::TRAY_AWAKE).last(), Some(&json!({ "holders": null })));
+    assert_eq!(s.host.sends_of(desktop::cmd::TRAY_AWAKE).last(), Some(&json!({ "status": null })));
     // The core's own answer at start is taken too.
     assert_eq!(s.host.calls_of(cmd::POWER_STATE).len(), 1, "asked once the core was up");
 }
