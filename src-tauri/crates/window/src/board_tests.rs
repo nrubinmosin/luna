@@ -1796,7 +1796,7 @@ mod clicks {
     }
 
     #[gpui::test]
-    fn a_panes_folder_gives_way_before_the_other_details(cx: &mut TestAppContext) {
+    fn a_panes_folder_holds_while_the_name_gives_way(cx: &mut TestAppContext) {
         let mut state = demo::term_state();
         state.find_mut(demo::DEMO_CHAT).unwrap().worktree_path = Some(format!("/work/{}", "worktree".repeat(12)));
         let mut w = open_with(cx, demo::kept(&state), up(), demo::looks());
@@ -1807,13 +1807,13 @@ mod clicks {
         resize(&mut w, 1600.);
         let name = width(&mut w, "pane-1-name");
         let folder = width(&mut w, "pane-1-folder");
-        let context = width(&mut w, "pane-1-ctx");
+        assert!(folder <= crate::scale::u(crate::board::FOLDER_MAX) + gpui::px(0.5), "a long folder is capped: {folder:?}");
         resize(&mut w, 1000.);
         let narrowed_name = width(&mut w, "pane-1-name");
         let narrowed_folder = width(&mut w, "pane-1-folder");
         assert!(narrowed_name < name, "{name:?} → {narrowed_name:?}");
-        assert!(narrowed_folder < folder, "{folder:?} → {narrowed_folder:?}");
-        assert_eq!(width(&mut w, "pane-1-ctx"), context);
+        assert!(narrowed_folder >= folder * 0.9, "the folder hardly gives way: {folder:?} → {narrowed_folder:?}");
+        assert!(folder - narrowed_folder < name - narrowed_name, "the name gives way more");
     }
 
     #[gpui::test]
