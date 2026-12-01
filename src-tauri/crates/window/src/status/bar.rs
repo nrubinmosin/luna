@@ -449,8 +449,9 @@ fn panel_frame(
         .flex_col()
         .bg(p.surface)
         .text_color(p.text)
+        // Not clipped: a frame that cut its body would hide what scrolls
+        // into its last pixels; its bar is rounded to match instead.
         .rounded(u(6.))
-        .overflow_hidden()
         .border_1()
         .border_color(p.frame)
         .shadow(cast())
@@ -464,6 +465,7 @@ fn panel_frame(
                 .px(u(6.))
                 .h(u(22.))
                 .bg(bar(p.title_bg))
+                .rounded_t(u(5.))
                 .text_color(p.title_fg)
                 .font_weight(FontWeight::BOLD)
                 .child(div().flex_1().child(SharedString::from(title.to_owned())))

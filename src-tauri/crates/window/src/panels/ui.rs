@@ -51,6 +51,7 @@ pub fn frame(
         .h(u(24.))
         .px(u(4.))
         .bg(bar_ground(p.title_bg))
+        .rounded_t(u(5.))
         .text_color(p.title_fg)
         .border_b_1()
         .border_color(p.frame)
@@ -67,8 +68,9 @@ pub fn frame(
         .max_h_full()
         .bg(p.surface)
         .text_color(p.text)
+        // Not clipped: a frame that cut its body would hide what scrolls
+        // into its last pixels; its bar is rounded to match instead.
         .rounded(u(6.))
-        .overflow_hidden()
         .border_1()
         .border_color(p.frame)
         .shadow(cast())
