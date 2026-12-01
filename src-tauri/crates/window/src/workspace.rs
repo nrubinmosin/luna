@@ -43,7 +43,8 @@
 //! - What another slice adds (the new-chat, quick-chat and delete dialogs)
 //!   comes in through `Seams`.
 
-use crate::desktop::{Notice, OpenChat};
+use crate::desktop::{CoreId, Notice, OpenChat};
+use crate::dialogs::{cmd as dialogs_cmd, rows::HELD_AS_HELPER};
 use crate::dto::LinkState;
 use crate::host::{Answer, Host, cmd};
 use crate::models::CoreLink;
@@ -280,6 +281,14 @@ struct Current(WeakEntity<Workspace>);
 
 impl Global for Current {}
 
+struct DeletingChat {
+    name: String,
+    board: usize,
+    core: Option<CoreId>,
+    epoch: u64,
+    interrupted: bool,
+}
+
 pub struct Workspace {
     host: Arc<dyn Host>,
     core: Entity<CoreLink>,
@@ -354,9 +363,9 @@ pub struct Workspace {
     /// Why the orphan line's last Adopt listed nothing (`say_orphan`), until
     /// dismissed.
     orphan_note: Option<String>,
-    /// Chats off the list whose delete is still with the core. Keep their IDs
-    /// for orphan scans and their names for worktree-removal notices.
-    deleting: HashMap<String, (String, usize)>,
+    /// Chats off the list whose delete is pending or lost its reply. Keep
+    /// their IDs for orphan scans and their names for worktree-removal notices.
+    deleting: HashMap<String, DeletingChat>,
     delete_errors: Vec<String>,
     /// The chats whose worktrees Claude Code is removing, as the core up now
     /// last said (`on_removing`, `ask_removals`): shown until none is.
@@ -457,6 +466,7 @@ impl Workspace {
                 this.reload_accounts(cx);
             }
             if came_up {
+                this.drop_interrupted_deletes(cx);
                 if epoch != this.names_epoch {
                     this.names_epoch = epoch;
                     this.names_told = None;
@@ -2035,23 +2045,68 @@ impl Workspace {
             return Err("This chat is already being deleted.".into());
         }
         let chat = self.state.find(id).ok_or("This chat is no longer listed.")?;
-        let name_and_board = (chat.name.clone(), chat.board);
+        let deleting = DeletingChat {
+            name: chat.name.clone(),
+            board: chat.board,
+            core: self.running_core(cx),
+            epoch: self.core.read(cx).epoch(),
+            interrupted: false,
+        };
         self.admit()?;
-        self.deleting.insert(id.to_owned(), name_and_board);
+        self.deleting.insert(id.to_owned(), deleting);
         self.remove_chat(id, cx);
+        let id = id.to_owned();
+        let answer = self.host.call(dialogs_cmd::DELETE_SESSION, json!({ "id": id }));
+        cx.spawn(async move |this, cx| {
+            let error = answer.await.err();
+            let _ = this.update(cx, |w, cx| w.finish_delete(id, error, cx));
+        })
+        .detach();
         Ok(())
     }
 
-    pub(crate) fn finish_delete(&mut self, id: &str, error: Option<String>, cx: &mut Context<Self>) {
-        let Some((name, _)) = self.deleting.remove(id) else { return };
+    fn finish_delete(&mut self, id: String, error: Option<String>, cx: &mut Context<Self>) {
+        let Some(mut chat) = self.deleting.remove(&id) else { return };
         if let Some(error) = error {
-            self.delete_errors.push(format!("Could not delete \"{name}\". {error}"));
+            let helper = error.starts_with(&format!("{id} {HELD_AS_HELPER};"));
+            let changed = !self.core_up(cx) || self.core.read(cx).epoch() != chat.epoch;
+            // Host::call also returns the transport's errors as strings, and
+            // those can arrive before the link publishes its new state.
+            let disconnected = matches!(error.as_str(), "the core stopped" | "the core is not running" | "the core is not reachable")
+                || error.starts_with("the core is not reachable: ");
+            if !helper && (changed || disconnected) {
+                log::warn!("the reply to deleting {id} was lost: {error}");
+                chat.interrupted = true;
+                self.deleting.insert(id, chat);
+                // A second delete would run cleanup early if the first left
+                // Claude Code finishing a worktree removal.
+                self.drop_interrupted_deletes(cx);
+            } else {
+                let reason = if helper { "the session stays with its helper." } else { &error };
+                self.delete_errors.push(format!("Could not delete \"{}\": {reason}", chat.name));
+            }
         }
-        // Keep the row off the list on failure. Dropping its known ID lets
-        // the next orphan scan offer the session if it is still running.
+        // A refusal leaves the row off the list. Dropping its known ID lets
+        // the next orphan scan offer a session still running on its own.
         self.tell_names(cx);
         cx.notify();
         self.release(cx);
+    }
+
+    fn running_core(&self, cx: &App) -> Option<CoreId> {
+        let link = self.core.read(cx).link();
+        link.core.as_ref().filter(|_| link.state == LinkState::Up).map(CoreId::of)
+    }
+
+    fn drop_interrupted_deletes(&mut self, cx: &mut Context<Self>) {
+        let Some(core) = self.running_core(cx) else { return };
+        let before = self.deleting.len();
+        // With no identity from the original call, keep its ID known for
+        // this window's run. A new link revision can be the same process.
+        self.deleting.retain(|_, chat| !chat.interrupted || chat.core.as_ref().is_none_or(|asked| *asked == core));
+        if self.deleting.len() != before {
+            cx.notify();
+        }
     }
 
     pub(crate) fn known_chat_ids(&self) -> impl Iterator<Item = &String> {
@@ -2244,9 +2299,9 @@ impl Workspace {
         }
         let mut names: serde_json::Map<String, Value> = self.state.chats().map(|c| (c.id.clone(), json!(c.name))).collect();
         let mut groups: serde_json::Map<String, Value> = self.state.chats().map(|c| (c.id.clone(), json!(c.board))).collect();
-        for (id, (name, board)) in &self.deleting {
-            names.insert(id.clone(), json!(name));
-            groups.insert(id.clone(), json!(board));
+        for (id, chat) in &self.deleting {
+            names.insert(id.clone(), json!(chat.name));
+            groups.insert(id.clone(), json!(chat.board));
         }
         let args = json!({ "names": names, "groups": groups });
         let key = args.to_string();

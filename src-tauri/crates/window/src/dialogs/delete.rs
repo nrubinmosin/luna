@@ -135,8 +135,6 @@ impl DeleteChat {
         let shown: Vec<String> = lines.iter().map(|l| l.id.clone()).collect();
         let host = self.models.host.clone();
         let deletions = rows::deletions(&lines, self.choices, &shown);
-        // The session, which one command stops and clears.
-        let session = ask::<Value>(&host, cmd::DELETE_SESSION, json!({ "id": chat }));
         let helpers: Vec<_> = deletions
             .into_iter()
             .map(|d| {
@@ -145,10 +143,7 @@ impl DeleteChat {
                 (d.id, call)
             })
             .collect();
-        let workspace = self.models.workspace.downgrade();
-        cx.spawn(async move |_, cx| {
-            let error = session.await.err();
-            let _ = workspace.update(cx, |w, cx| w.finish_delete(&chat, error, cx));
+        cx.spawn(async move |_, _| {
             for (id, call) in helpers {
                 if let Err(e) = call.await {
                     log::warn!("deleting helper {id} failed: {e}");
