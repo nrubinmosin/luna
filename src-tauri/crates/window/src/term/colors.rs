@@ -1,5 +1,5 @@
 //! A cell's colors: the pane's 16-color ramps and defaults, one per theme in
-//! the window's retro high-contrast look, the xterm 256-color cube and gray
+//! the window's Gruvbox look, the xterm 256-color cube and gray
 //! ramp, truecolor, a foreground contrast floor, and OSC 4/10/11 overrides.
 
 use alacritty_terminal::term::cell::{Cell, Flags};
@@ -17,37 +17,41 @@ pub struct TermPalette {
     pub fg: Rgb24,
     pub bg: Rgb24,
     pub cursor: Rgb24,
-    /// A selected cell's colors, both: the window's own selection, white on
-    /// navy in the light theme, black on white in the dark.
+    /// A selected cell's colors, both: light text on Gruvbox's dark teal in
+    /// the light theme, on its bg2 in the dark.
     pub selection_fg: Rgb24,
     pub selection_bg: Rgb24,
 }
 
-/// Every colored entry reads at 5:1 or better on its ground; black is the
-/// ground in the dark ramp, and bright white is black in the light one, where
-/// programs written for dark terminals put their brightest text.
+/// Gruvbox's hard contrast (ADR-0036). Every colored entry reads at 5:1 or
+/// better on its ground: where Gruvbox's own color falls short, it is moved
+/// toward the pole (white on the dark ground, black on the light one) only as
+/// far as that takes. Dark: the neutral colors normal, the bright ones
+/// bright. Light: the faded colors normal, the neutral ones darkened bright;
+/// bright white is the darkest gray there, where programs written for dark
+/// terminals put their brightest text.
 pub const DARK: TermPalette = TermPalette {
     ansi: [
-        0x000000, 0xff5050, 0x30d030, 0xe0c000, 0x6f8cff, 0xe060e0, 0x20c8c8, 0xc0c0c0, //
-        0x8a8a8a, 0xff8080, 0x70ff70, 0xffff60, 0x9cb0ff, 0xff88ff, 0x70ffff, 0xffffff,
+        0x282828, 0xde716c, 0x98971a, 0xd79921, 0x659a9d, 0xbf7e9b, 0x699e6b, 0xa89984, //
+        0x928374, 0xfb5b48, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xebdbb2,
     ],
-    fg: 0xe8e8e8,
-    bg: 0x000000,
-    cursor: 0xffd000,
-    selection_fg: 0x000000,
-    selection_bg: 0xffffff,
+    fg: 0xebdbb2,
+    bg: 0x1d2021,
+    cursor: 0xfabd2f,
+    selection_fg: 0xfbf1c7,
+    selection_bg: 0x504945,
 };
 
 pub const LIGHT: TermPalette = TermPalette {
     ansi: [
-        0x000000, 0xb00000, 0x006a00, 0x765000, 0x0000c8, 0x9a009a, 0x006868, 0x6a6a6a, //
-        0x505050, 0xd00000, 0x007a00, 0x6a4a00, 0x2020ff, 0xb000b0, 0x007878, 0x000000,
+        0x282828, 0x9d0006, 0x6d680c, 0x8c5b0f, 0x076678, 0x8f3f71, 0x3c7050, 0x7c6f64, //
+        0x665c54, 0xc6231c, 0x6a6912, 0x865f14, 0x396e71, 0x93516f, 0x496f4b, 0x282828,
     ],
-    fg: 0x000000,
-    bg: 0xffffff,
-    cursor: 0x000000,
-    selection_fg: 0xffffff,
-    selection_bg: 0x000080,
+    fg: 0x282828,
+    bg: 0xf9f5d7,
+    cursor: 0x3c3836,
+    selection_fg: 0xfbf1c7,
+    selection_bg: 0x065767,
 };
 
 impl TermPalette {
@@ -129,11 +133,14 @@ pub fn dim(c: Rgb24, ground: Rgb24) -> Rgb24 {
     (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }
 
-/// WCAG's minimum for normal text. Black or white can meet it on any ground.
-const MIN_TEXT_CONTRAST: f32 = 4.5;
-const MIN_DIM_CONTRAST: f32 = 3.0;
-/// An almost invisible color on the theme's ground reads like ordinary text.
-const THEME_FALLBACK_CONTRAST: f32 = 1.2;
+/// WCAG's AAA for normal text, as the chrome's (ADR-0036), and its AA for
+/// dim text. Black or white meets 4.5:1 on any ground; 7:1 they meet on all
+/// but mid grays, where the floor gets as close as the pole allows.
+const MIN_TEXT_CONTRAST: f32 = 7.0;
+const MIN_DIM_CONTRAST: f32 = 4.5;
+/// An almost invisible color on the theme's ground reads like ordinary text:
+/// black on Gruvbox's dark ground (#1d2021) is 1.25:1.
+const THEME_FALLBACK_CONTRAST: f32 = 1.3;
 
 static LINEAR_SRGB: LazyLock<[f32; 256]> = LazyLock::new(|| {
     std::array::from_fn(|i| {
@@ -265,7 +272,7 @@ mod tests {
         o[NamedColor::Background] = Some(Rgb { r: 0x10, g: 0x20, b: 0x30 });
         assert_eq!(LIGHT.resolve(Color::Named(NamedColor::Background), &o), 0x102030);
         assert_eq!(LIGHT.answer(257, &o), Rgb { r: 0x10, g: 0x20, b: 0x30 });
-        assert_eq!(LIGHT.answer(256, &o), Rgb { r: 0, g: 0, b: 0 });
+        assert_eq!(LIGHT.answer(256, &o), Rgb { r: 0x28, g: 0x28, b: 0x28 });
     }
 
     #[test]
