@@ -404,18 +404,21 @@ fn codex_a_spawn_accepts_retired_context_options() {
 /// A lead (a helper with Luna's tools) in a folder with no git spawns a
 /// helper of its own through the MCP server, waits for its answer and reports
 /// it: the helper starts in the lead's folder, as a spawn with none named
-/// does, and neither CLI asks for a repository.
+/// does, and neither CLI asks for a repository. The spawn follows the lead's
+/// approval policy, which asks here (Claude Code's `default`, Codex's
+/// `on-request`): the ask is held for the lead's caller, whose `allow` lets
+/// the helper start.
 fn a_lead_gets_its_helpers_answer_in_a_folder_without_git(provider: Provider) {
     let Some(live) = live(provider) else { return };
     let (mine, theirs) = (nonce(), nonce());
-    let model_var = match provider {
-        Provider::Claude => "LUNA_LIVE_CLAUDE_MODEL",
-        Provider::Codex => "LUNA_LIVE_CODEX_MODEL",
+    let (model_var, extra) = match provider {
+        Provider::Claude => ("LUNA_LIVE_CLAUDE_MODEL", json!({ "tools": true })),
+        Provider::Codex => ("LUNA_LIVE_CODEX_MODEL", json!({ "tools": true, "approval": "on-request" })),
     };
     let model = std::env::var(model_var).map(|m| format!(" and model \"{m}\"")).unwrap_or_default();
     let lead = spawn_plain(
         &live,
-        json!({ "tools": true }),
+        extra,
         &format!(
             "Use the luna MCP server's tools, in this order. First call luna_session_spawn once, with prompt \"Reply with exactly \
              this word and nothing else, using no tools: {theirs}\", effort \"low\"{model}. Then call luna_session_wait on the id \
@@ -423,6 +426,11 @@ fn a_lead_gets_its_helpers_answer_in_a_folder_without_git(provider: Provider) {
              {mine} followed by the word your helper replied."
         ),
     );
+    wait_for("the lead's ask to start its helper", || crate::background::ask(&lead.id).is_some());
+    let ask = crate::background::ask(&lead.id).unwrap();
+    assert_eq!(ask.kind, "permission", "{ask:?}");
+    assert!(ask.tool.as_deref().is_some_and(|t| t.ends_with("luna_session_spawn")), "{ask:?}");
+    crate::agents::answer(&lead.caller, &lead.id, ask.id.as_deref(), &[], Some(true), None, false).expect("luna_session_answer");
     let w = first_turn(&lead);
     assert!(w.failed.is_none(), "the lead's turn failed: {:?}; screen: {:?}", w.failed, w.screen);
     let reply = w.reply.as_deref().unwrap_or_default();
