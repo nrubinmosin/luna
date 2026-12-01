@@ -1,7 +1,7 @@
 //! A window inside the window and what goes in one: the frame with its
 //! title bar and close box, a sheet asking a question over it, a section's
-//! heading, a setting's row, a note, a line in a status fill, a meter, a
-//! field to type in, a path that may not fit.
+//! heading, a setting's row, a card in a list, a note, a line in a status
+//! fill, a meter, a field to type in, a path that may not fit.
 
 use super::button::{Button, OnClick, close_box, id_of};
 use super::paint::{H, R_FRAME, Shape, Shine, bar, cast, glass, gloss, r, sunk};
@@ -107,6 +107,23 @@ pub fn section(p: &Palette, label: impl Into<SharedString>) -> Div {
         .border_color(p.lo.opacity(0.6))
         .font_weight(FontWeight::BOLD)
         .child(label.into())
+}
+
+/// A card in a frame's list: one thing told in a few lines (a helper), on
+/// the plain face, rounded a little less than the frame round it and
+/// bordered. The caller gives it its id and lines.
+pub fn card(p: &Palette) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .gap(u(3.))
+        .p(u(7.))
+        .rounded(u(R_FRAME - 2.))
+        .border_1()
+        .border_color(p.frame)
+        .bg(p.surface)
+        .text_color(p.text)
 }
 
 /// A line of explanation, in the dim text.

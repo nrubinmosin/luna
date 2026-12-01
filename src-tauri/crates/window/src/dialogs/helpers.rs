@@ -26,11 +26,12 @@ use crate::term::paste::Provider;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Context, Div, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Task, WeakEntity, Window, div,
+    Anchor, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render, ScrollHandle,
+    SharedString, Size, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, anchored, div, point,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -133,6 +134,11 @@ pub struct HelpersView {
     layer: WeakEntity<DialogLayer>,
     /// The chat whose helpers are listed; None for all of them.
     chat: Option<String>,
+    /// The control it was opened from, as that notes itself (mod.rs
+    /// `opener`): it hangs from there.
+    opener: Option<String>,
+    /// The helpers whose task is shown whole, not cut at two lines.
+    whole: HashSet<String>,
     all: Vec<Helper>,
     loaded: bool,
     tab: Option<Tab>,
@@ -147,7 +153,13 @@ pub struct HelpersView {
 }
 
 impl HelpersView {
-    pub fn new(models: Models, layer: WeakEntity<DialogLayer>, chat: Option<String>, cx: &mut Context<Self>) -> HelpersView {
+    pub fn new(
+        models: Models,
+        layer: WeakEntity<DialogLayer>,
+        chat: Option<String>,
+        opener: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> HelpersView {
         let host = models.host.clone();
         let look = cx.spawn(async move |this, cx| {
             loop {
@@ -183,6 +195,8 @@ impl HelpersView {
             models,
             layer,
             chat,
+            opener,
+            whole: HashSet::new(),
             all: Vec::new(),
             loaded: false,
             tab: None,
@@ -227,6 +241,7 @@ impl HelpersView {
                 self.tab = Some(if id == "idle" { Tab::Idle } else { Tab::Working });
                 cx.notify();
             }
+            ("task", _) => self.toggle_task(id, cx),
             ("watch", _) => self.watch(id, cx),
             ("stop", _) => self.stop(id, cx),
             ("delete", _) => self.delete(id, cx),
@@ -250,7 +265,21 @@ impl HelpersView {
         self.watching.as_ref().map(|w| w.scroll.clone())
     }
 
+    /// Whether helper `id`'s task is shown whole, for the tests.
+    #[cfg(test)]
+    pub(crate) fn task_whole(&self, id: &str) -> bool {
+        self.whole.contains(id)
+    }
+
     // ----------------------------------------------------------- the rows
+
+    /// A helper's task shown whole, or cut at two lines again.
+    fn toggle_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.whole.remove(id) {
+            self.whole.insert(id.to_owned());
+        }
+        cx.notify();
+    }
 
     /// Stops the turn it is on, or between turns what its turns left running;
     /// the conversation stays.
@@ -331,7 +360,7 @@ impl HelpersView {
                                 if !follow {
                                     let top = |i: usize| w.scroll.bounds_for_item(i).map(|b| f32::from(b.origin.y));
                                     let y = kept_in_place(w.scroll.offset().y.into(), top(0), top(cut));
-                                    w.scroll.set_offset(gpui::point(w.scroll.offset().x, gpui::px(y)));
+                                    w.scroll.set_offset(point(w.scroll.offset().x, gpui::px(y)));
                                 }
                                 w.messages.drain(..cut);
                                 w.left_out += cut as u64;
@@ -428,6 +457,59 @@ fn kept_in_place(offset: f32, first: Option<f32>, kept: Option<f32>) -> f32 {
         (Some(first), Some(kept)) => (offset + (kept - first)).min(0.),
         _ => 0.,
     }
+}
+
+/// How far the popover keeps from the window's edges and the title bar, and
+/// how far it hangs from the control that opened it, at 100%.
+const MARGIN: f32 = 8.;
+const GAP: f32 = 4.;
+/// How tall the list would like to be: under the control where that fits.
+const WANT: f32 = 360.;
+/// The least room it takes on a side, its tabs and a whole card of the list:
+/// with less on both, it takes the window's height under the title bar.
+const LEAST: f32 = 280.;
+
+/// Where the popover hangs: the point it is anchored at, which of its
+/// corners is there, and the most it may be tall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Place {
+    at: Point<Pixels>,
+    corner: Anchor,
+    room: Pixels,
+}
+
+/// Where a popover `width` wide hangs from the control that opened it,
+/// laid out at `opener` in a window `window` big whose title bar is `top`
+/// tall (scaled lengths, as `u` gives them): under it, or over it where it
+/// does not fit under and there is more room above (the status bar's count,
+/// a bottom pane's badge); its right edge on the control's where it fits
+/// to the left of that, else its left edge on the control's left. The room
+/// on that side is the most it may take, its list scrolling. On a window too
+/// low for a whole card on either side it may take all of the window's
+/// height under the title bar, hung under the control: `anchored` moves it
+/// up from the bottom edge as far as it must, over the control.
+fn place(opener: Bounds<Pixels>, window: Size<Pixels>, top: Pixels, width: Pixels) -> Place {
+    let (margin, gap) = (u(MARGIN), u(GAP));
+    let below = window.height - opener.bottom() - gap - margin;
+    let above = opener.top() - gap - top - margin;
+    let all = window.height - top - margin * 2.;
+    let roomy = below.max(above) >= u(LEAST);
+    let under = !roomy || u(WANT) <= below || below >= above;
+    let right = opener.right() - width >= margin;
+    let corner = match (under, right) {
+        (true, true) => Anchor::TopRight,
+        (true, false) => Anchor::TopLeft,
+        (false, true) => Anchor::BottomRight,
+        (false, false) => Anchor::BottomLeft,
+    };
+    let x = if right { opener.right() } else { opener.left() };
+    let y = if under { opener.bottom() + gap } else { opener.top() - gap };
+    let room = match (roomy, under) {
+        (false, _) => all,
+        (true, true) => below.min(all),
+        (true, false) => above.min(all),
+    };
+    Place { at: point(x, y), corner, room }
 }
 
 /// The flags a helper ran with, over what its account would open on.
@@ -632,21 +714,53 @@ pub(crate) async fn bounded_until<T>(
     }
 }
 
+/// How wide the list is, and a watch, at 100%.
+const LIST_W: f32 = 440.;
+const WATCH_W: f32 = 760.;
+
 impl Render for HelpersView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.models.shell.read(cx).palette();
+        let (frame, width) = match &self.watching {
+            Some(w) => (self.watch_frame(&p, w, &self.names(cx), cx), u(WATCH_W)),
+            None => (self.list_frame(&p, cx), u(LIST_W)),
+        };
+        // A click anywhere else closes it, as one past a menu does; the scrim
+        // keeps it from reaching what is under it.
         let close = self.act(cx, |v, window, cx| {
             let _ = v.layer.update(cx, |l, cx| l.close(window, cx));
         });
-        if let Some(w) = &self.watching {
-            return self.watch_frame(&p, w, &self.names(cx), cx).into_any_element();
+        let frame = frame.on_mouse_down_out(move |_, window, cx| close(window, cx));
+        match self.opener.as_deref().and_then(|o| super::opener_bounds(o, cx)) {
+            Some(opener) => {
+                let viewport = window.viewport_size();
+                let at = place(opener, viewport, crate::title_bar::height(), width);
+                let frame = frame.max_h(at.room).max_w(viewport.width - u(MARGIN) * 2.);
+                anchored().position(at.at).anchor(at.corner).snap_to_window_with_margin(u(MARGIN)).child(frame).into_any_element()
+            }
+            None => frame.into_any_element(),
         }
+    }
+}
+
+impl HelpersView {
+    /// The names its lines give the chats and the helpers they speak of.
+    fn names(&self, cx: &Context<Self>) -> Names {
+        let ws = self.models.workspace.read(cx);
+        Names::new(ws.state.chats().map(|c| (c.id.as_str(), c.name.as_str())), &self.all)
+    }
+
+    /// The list: its two tabs, and a card for each helper in the one chosen.
+    fn list_frame(&self, p: &Palette, cx: &Context<Self>) -> gpui::Stateful<Div> {
+        let close = self.act(cx, |v, window, cx| {
+            let _ = v.layer.update(cx, |l, cx| l.close(window, cx));
+        });
         let helpers = self.shown();
         let tab = self.tab.unwrap_or_else(|| rows::default_tab(&helpers));
         let (working, idle) = (rows::in_tab(&helpers, Tab::Working), rows::in_tab(&helpers, Tab::Idle));
         let tabs = ui::segmented(
             "helpers-tabs",
-            &p,
+            p,
             vec![
                 (
                     SharedString::from(format!("Working {}", working.len())),
@@ -670,26 +784,26 @@ impl Render for HelpersView {
         let shown = if tab == Tab::Working { working } else { idle };
         let now = now_ms();
         let names = self.names(cx);
-        // The list gives way to a short window and scrolls, so its last row
+        // The list gives way to a short window and scrolls, so its last card
         // stays in reach.
         let mut list = div().id("helpers-rows").flex().flex_col().gap(u(6.)).min_h_0().max_h(u(420.)).overflow_y_scroll();
         if !self.loaded {
-            list = list.child(ui::note(&p, "Asking the core for the helpers..."));
+            list = list.child(ui::note(p, "Asking the core for the helpers..."));
         } else if shown.is_empty() {
-            list = list.child(ui::note(&p, if tab == Tab::Working { "None at work." } else { "None idle." }));
+            list = list.child(ui::note(p, if tab == Tab::Working { "None at work." } else { "None idle." }));
         }
         for h in shown {
-            list = list.child(self.row(&p, h, now, &names, cx));
+            list = list.child(self.card(p, h, now, &names, cx));
         }
         let mut body = div().flex().flex_col().flex_1().min_h_0().gap(u(6.)).p(u(8.)).child(tabs).child(list);
         if let Some(e) = &self.error {
-            body = body.child(ui::alert(&p, Tone::Trouble, e.clone()));
+            body = body.child(ui::alert(p, Tone::Trouble, e.clone()));
         }
         let title = match &self.chat {
             Some(_) => format!("Background helpers of this chat ({})", helpers.len()),
             None => format!("Background helpers ({})", helpers.len()),
         };
-        let mut frame = ui::frame(&p, "helpers", title, u(440.), close, body).relative();
+        let mut frame = ui::frame(p, "helpers", title, u(LIST_W), close, body).relative();
         if let Some(h) = self.handing.clone() {
             let id = h.id.clone();
             frame = frame.child(
@@ -707,93 +821,99 @@ impl Render for HelpersView {
                         cx.notify();
                     }),
                 }
-                .render(&p, "helpers-ask"),
+                .render(p, "helpers-ask"),
             );
         }
-        frame.into_any_element()
-    }
-}
-
-impl HelpersView {
-    /// The names its lines give the chats and the helpers they speak of.
-    fn names(&self, cx: &Context<Self>) -> Names {
-        let ws = self.models.workspace.read(cx);
-        Names::new(ws.state.chats().map(|c| (c.id.as_str(), c.name.as_str())), &self.all)
+        frame
     }
 
-    fn row(&self, p: &Palette, h: &Helper, now: i64, names: &Names, cx: &Context<Self>) -> gpui::Stateful<Div> {
+    /// A helper's card: its status and name, how it runs, what it is doing
+    /// now and what it asks, its task, what it left running and whose it is,
+    /// and what a person can do with it.
+    fn card(&self, p: &Palette, h: &Helper, now: i64, names: &Names, cx: &Context<Self>) -> gpui::Stateful<Div> {
         let id = h.id.clone();
         let busy = h.busy();
         let left = h.state == "background" && !h.left_running.is_empty();
         let opening = self.models.workspace.read(cx).is_opening(&h.id);
         let button = |what: &str, label: &str, enabled: bool, f: Rc<dyn Fn(&mut Self, &mut Context<Self>)>| {
             let this = cx.weak_entity();
-            ui::button(
-                &format!("helper-{what}-{id}"),
-                p,
-                label.to_owned(),
-                enabled,
-                Rc::new(move |_, cx| {
-                    let _ = this.update(cx, |v, cx| f(v, cx));
-                }),
-            )
+            ui::Button::new(format!("helper-{what}-{id}"), label.to_owned()).enabled(enabled).on_click(move |_, cx| {
+                let _ = this.update(cx, |v, cx| f(v, cx));
+            })
         };
-        let (watch_id, stop_id, delete_id, open) = (id.clone(), id.clone(), id.clone(), h.clone());
-        let mut row = div()
+        let (status, word) = h.status();
+        let mut card = ui::card(p)
             .id(SharedString::from(format!("helper-{id}")))
             .selector({
                 let id = id.clone();
                 move || format!("helper-{id}")
             })
-            .flex()
-            .flex_col()
-            .gap(u(2.))
-            .p(u(4.))
-            .border_1()
-            .border_color(if h.asks() { p.attention } else { p.frame })
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .gap(u(6.))
-                    .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::BOLD).child(h.label().to_owned()))
-                    .child(div().flex_none().text_color(p.text_dim).child(h.state_line(now))),
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(h.label().to_owned()))
+                    .children(h.turn_line(now).map(|t| div().flex_none().text_color(p.text_dim).child(t)))
+                    .child(ui::capsule(p, Some(ui::status_fill(p, status)), false, word)),
             )
-            .child(
-                div()
-                    .truncate()
-                    .text_color(p.text_dim)
-                    .child([Some(h.setup_line()), h.activity_line(now)].into_iter().flatten().collect::<Vec<_>>().join(" · ")),
-            );
-        if let Some(task) = &h.task {
-            row = row.child(div().truncate().child(task.clone()));
-        }
-        // Whose it is: wrapped rather than cut, as nothing here shows a cut
-        // line whole.
-        if let Some(marks) = h.ownership_line(names) {
-            let marks_id = format!("helper-marks-{id}");
-            row = row.child(
-                div().id(SharedString::from(marks_id.clone())).selector(move || marks_id.clone()).text_color(p.text_dim).child(marks),
-            );
-        }
+            .child(div().truncate().text_color(p.text_dim).child(h.setup_line()))
+            .child(div().truncate().child(h.now_line(now)));
         if let Some(ask) = h.ask_line() {
-            row = row.child(ui::capsule(p, Some((p.attention, p.on_status)), false, ask).truncate());
+            card = card.child(ui::alert(p, Tone::Attention, ask));
         }
-        row.child(
+        // Two lines of it, cut; a click shows it whole, and another cuts it
+        // again. Cut inside what takes the click, which so clips nothing of
+        // its own: scrolled out of the list, it is still wheeled back.
+        if let Some(task) = &h.task {
+            let (task_id, toggle) = (format!("helper-task-{id}"), id.clone());
+            let text = div().when(!self.whole.contains(&h.id), |d| d.line_clamp(2).text_ellipsis()).child(task.clone());
+            card = card.child(
+                div()
+                    .id(SharedString::from(task_id.clone()))
+                    .selector(move || task_id.clone())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |v, _, _, cx| v.toggle_task(&toggle, cx)))
+                    .child(text),
+            );
+        }
+        // What it left running and whose it is: wrapped rather than cut, as
+        // nothing here shows a cut line whole.
+        let running = (!h.left_running.is_empty()).then(|| format!("left running: {}", h.left_running.len()));
+        let marks = [running, h.ownership_line(names)].into_iter().flatten().collect::<Vec<_>>();
+        if !marks.is_empty() {
+            let marks_id = format!("helper-marks-{id}");
+            card = card.child(
+                div()
+                    .id(SharedString::from(marks_id.clone()))
+                    .selector(move || marks_id.clone())
+                    .text_color(p.text_dim)
+                    .child(marks.join(" · ")),
+            );
+        }
+        let (watch_id, stop_id, delete_id, open) = (id.clone(), id.clone(), id.clone(), h.clone());
+        card.child(
             div()
                 .flex()
+                .flex_wrap()
                 .gap(u(4.))
-                .child(button("watch", "Watch", true, Rc::new(move |v, cx| v.watch(&watch_id, cx))))
-                .child(button(
-                    "open",
-                    "Open as chat",
-                    !busy && !left && !opening,
-                    Rc::new(move |v, cx| {
-                        v.handing = Some(open.clone());
-                        cx.notify();
-                    }),
-                ))
-                .child(button("stop", "Stop", busy || left, Rc::new(move |v, cx| v.stop(&stop_id, cx))))
-                .child(button("delete", "Delete", !busy && !left, Rc::new(move |v, cx| v.delete(&delete_id, cx)))),
+                .pt(u(2.))
+                .child(button("watch", "Watch", true, Rc::new(move |v, cx| v.watch(&watch_id, cx))).render(p))
+                .child(
+                    button(
+                        "open",
+                        "Open as chat",
+                        !busy && !left && !opening,
+                        Rc::new(move |v, cx| {
+                            v.handing = Some(open.clone());
+                            cx.notify();
+                        }),
+                    )
+                    .gel()
+                    .render(p),
+                )
+                .child(button("stop", "Stop", busy || left, Rc::new(move |v, cx| v.stop(&stop_id, cx))).danger().render(p))
+                .child(button("delete", "Delete", !busy && !left, Rc::new(move |v, cx| v.delete(&delete_id, cx))).render(p)),
         )
     }
 
@@ -844,7 +964,7 @@ impl HelpersView {
                     .selector(move || format!("helpers-msg-{i}"))
                     .flex()
                     .flex_col()
-                    .child(div().font_weight(gpui::FontWeight::BOLD).text_color(p.text_dim).child(who.to_owned()))
+                    .child(div().font_weight(FontWeight::BOLD).text_color(p.text_dim).child(who.to_owned()))
                     .child(div().child(m.text.clone())),
             );
         }
@@ -874,6 +994,30 @@ mod tests {
 
     fn flags(v: Value) -> serde_json::Map<String, Value> {
         v.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn the_popover_hangs_under_its_opener_or_over_it_where_there_is_more_room() {
+        use gpui::{px, size};
+        let opener = |x: f32, y: f32| Bounds::new(point(px(x), px(y)), size(px(40.), px(16.)));
+        let (window, top, width) = (size(px(1280.), px(800.)), px(32.), px(440.));
+        // A top pane's badge near the left: under it, its left edge on the
+        // badge's, as tall as the room under it.
+        let at = place(opener(300., 40.), window, top, width);
+        assert_eq!(at, Place { at: point(px(300.), px(60.)), corner: Anchor::TopLeft, room: px(732.) });
+        // Further right: its right edge on the badge's.
+        let at = place(opener(900., 40.), window, top, width);
+        assert_eq!((at.at, at.corner), (point(px(940.), px(60.)), Anchor::TopRight));
+        // The status bar's count: over it.
+        let at = place(opener(1100., 776.), window, top, width);
+        assert_eq!(at, Place { at: point(px(1140.), px(772.)), corner: Anchor::BottomRight, room: px(732.) });
+        // A bottom pane's: over it, where there is more room.
+        let at = place(opener(400., 430.), window, top, width);
+        assert_eq!(at, Place { at: point(px(400.), px(426.)), corner: Anchor::BottomLeft, room: px(386.) });
+        // On a window too low for a card either side: the whole height under
+        // the title bar, hung under it, for `anchored` to move up.
+        let at = place(opener(400., 230.), size(px(683.), px(400.)), top, width);
+        assert_eq!(at, Place { at: point(px(400.), px(250.)), corner: Anchor::TopLeft, room: px(352.) });
     }
 
     #[test]

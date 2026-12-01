@@ -179,7 +179,8 @@ at its foot.
 
 **Panes.** Each pane's title bar shows the chat's status, a draft, its
 helpers (how many work, are idle and ask, as "2 working · 1 idle · !1 asks";
-a click lists them), its name, its launch folder, model and effort,
+a click lists them in a popover hung under the tag, a card for each,
+[Agents: Helpers](agents.md#helpers)), its name, its launch folder, model and effort,
 account, how much of its context is used and **ID** (copies the session id).
 The folder, right after the name, shows its last path component, using the
 worktree's name when known; of the details it is cut short last. Hover over
@@ -260,7 +261,8 @@ the update's and the CLIs' chips gather under a **...** button.
   counts as working, as it keeps the PC awake. Click **waiting** to go to the next
   chat that waits for you (Ctrl+Shift+W does the same). A chat counts as
   background while its own turn is over and a helper of it still works on
-  its answer. **Background** opens the list of every chat's helpers.
+  its answer. **Background** opens the list of every chat's helpers, over
+  the count; a click outside it closes it.
 - **Accounts**: each account with a dot (red when signed out or when a window
   is at 85% or more), `CC` for Claude Code or `CX` for Codex, its name and,
   for every usage window it has (`5H` the five hours, `W` the week, another

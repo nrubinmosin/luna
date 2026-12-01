@@ -234,6 +234,9 @@ impl Render for StatusBar {
                 .id("status-background")
                 .selector(|| "status-background".into())
                 .flex_none()
+                // The helpers popover stands over it.
+                .relative()
+                .child(crate::dialogs::opener(crate::dialogs::STATUS_OPENER))
                 .on_click(move |_, window, cx| match &seam {
                     Some(seam) => seam(window, cx),
                     None => log::warn!("background helpers: their popover is not in this build yet"),

@@ -175,6 +175,10 @@ const OPENS: &[Opens] = &[
     popup("dialog-helpers-idle", "helper-h-done", "helpers"),
     popup("dialog-helpers-watch", "helpers-watch-status", "helpers-watch"),
     popup("dialog-helpers-many", "helper-h-many-13", "helpers"),
+    popup("dialog-helpers-badge", "helper-stop-h-job", "helpers"),
+    popup("dialog-helpers-badge-task", "helper-task-h-ask", "helpers"),
+    popup("dialog-helpers-badge-bottom", "helper-stop-h-job", "helpers"),
+    popup("dialog-helpers-status", "helper-h-review", "helpers"),
     popup("dialog-crash", "crash-reason", "crash"),
 ];
 

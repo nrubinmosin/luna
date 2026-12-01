@@ -1583,22 +1583,42 @@ it closes, the keyboard goes back to the terminal it belongs in.
   (`Workspace::admit`).
   Worktree removal is up to the CLI (ADR-0030). Passing a helper to another
   chat is cut.
-- **Helpers popover** (`helpers.rs`): `dialogs::open_helpers(chat, window, cx)` is its entry point,
-  for the status bar's Background count (all of them) and a pane's helpers
-  chip (that chat's): a chat's helpers (its helpers' helpers with them), or
-  all of them with no chat. The chip's counts (`rows::chip`) come from the
+- **Helpers popover** (`helpers.rs`): `DialogLayer::open_helpers(chat, opener)` opens it,
+  for the status bar's Background count (all of them, through
+  `Seams::helpers`) and a pane's helpers chip (that chat's, through
+  `dialogs::open_helpers_from`): a chat's helpers (its helpers' helpers with
+  them), or all of them with no chat. It hangs from the control that opened
+  it: each opener carries `dialogs::opener(name)`, a canvas that notes its
+  bounds in a global by name every layout and redraws an open popover when
+  they move; `place` puts the popover under the control, or over it where it
+  does not fit under and there is more room above (the count, a bottom pane's
+  chip on a low window), its right edge on the control's where that leaves
+  it in the window, else its left edge on the control's left, at most as tall
+  as the room on that side, through gpui's `anchored`, which keeps it inside
+  the window. Where neither side has room for its tabs and a whole card
+  (`LEAST`), it may take the window's height under the title bar, hung under
+  the control and moved up over it from the bottom edge. With no control noted (`dialogs::open_helpers`, the driver
+  without an opener) it stands in the bottom right corner. A mouse-down
+  outside its frame closes it (`on_mouse_down_out`); the layer's scrim keeps
+  that click from what is under it. The chip's counts (`rows::chip`) come from the
   core's rows as `Workspace` keeps them: asked of `background_helpers` as the
   core comes up, then every change the core sends (`agent://background`,
   `event::HELPERS`). A chat whose turn is over while helpers under it still
   owe it an answer reads `background`: the core's power state counts them per
   session (`SessionLife::helpers`, from the agents' registry,
-  `agents::helpers_owing`), and `SessionActivity::status` folds them in. Working and Idle tabs, the
-  asking ones first; each row says its state, setup, last activity, task and
-  what it asks, and whose it is (`Helper::ownership_line`: who watches it,
+  `agents::helpers_owing`), and `SessionActivity::status` folds them in. Working and Idle tabs
+  (`kit::segmented`), the asking ones first; each helper is a `kit::card`
+  built from the kit alone: a capsule in its state's status fill
+  (`Helper::status`, as a chat's status is colored) with its turn's length
+  (`turn_line`), its name, setup, what it does now (`now_line`: when it was
+  last active at work, how long it has been idle), what it asks as an
+  attention `kit::alert`, its task in two lines (`line_clamp`; a click shows
+  it whole, kept per helper in the view), and how many jobs it left running
+  and whose it is (`Helper::ownership_line`: who watches it,
   from the row's `watchedBy`, and who manages it, from `parent` and `top`,
   named by the chats' rows and the helpers' names, `rows::Names`), wrapped
   rather than cut; the read-only view says the same above the conversation.
-  Each row has **Watch** (its conversation as plain text,
+  Each card has **Watch** (its conversation as plain text,
   read-only, tailed through `background_transcript` from a cursor, every
   second while a turn runs and every five between; it follows new messages
   only while the reader is within 24 px of the end, measured before they lay
@@ -1610,8 +1630,8 @@ it closes, the keyboard goes back to the terminal it belongs in.
   written (`Workspace::written`; retried on `SETTLE_RETRY`, about two minutes), then
   seated; a row that could not be made tells the core why and the helper
   stays its agent's; one the core gave up on is let go; one the core never
-  answered stays listed, unseated), **Stop** (`background_kill`)
-  and **Delete** (`background_delete`). As the window starts and each time it
+  answered stays listed, unseated; the gel), **Stop** (`background_kill`; the
+  red gel) and **Delete** (`background_delete`). As the window starts and each time it
   finds a core, `Workspace::settle_openings` settles from the core's list
   what a window or core gone meanwhile left unsettled, skipping what this
   window is opening (`begin_opening`), and each later list settles the rows
@@ -1775,7 +1795,12 @@ edit (`accounts-rename`, `rename <n>`) and the parent's list open
 (`accounts-parent`, `menu <id>`); the library's a folder's instructions list
 open (`library-folder-menu`); the board's the peek's menu (`peek-menu`) and
 a bottom pane's of four (`pane-menu-bottom`); the
-helpers' fourteen at work under one chat (`dialog-helpers-many`).
+helpers' fourteen at work under one chat (`dialog-helpers-many`), and the
+popover hung from what opened it (driver line `dialog helpers <chat>|all
+<opener>`): a top pane's chip (`dialog-helpers-badge`, one task shown whole
+in `dialog-helpers-badge-task`, driver line `helpers task <id>`), a bottom
+pane's of four (`dialog-helpers-badge-bottom`) and the status bar's count
+(`dialog-helpers-status`).
 
 **Fit.** `fit_tests.rs` checks that the window fits small screens: every
 light scene opened as the shots open it (its act, menu, click and driver

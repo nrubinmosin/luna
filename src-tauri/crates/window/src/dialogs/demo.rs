@@ -78,6 +78,29 @@ pub fn helpers() -> Value {
     ])
 }
 
+/// Three helpers under chat `parent`, for the popover its pane's badge
+/// opens: one at work on a long task that asks a question, one between turns
+/// with two jobs it started still running, which another chat waits on, and
+/// one at work.
+pub fn badge_helpers(parent: &str) -> Value {
+    let now = crate::panels::now_ms();
+    json!([
+        { "id": "h-ask", "parent": parent, "name": "migrate-config", "provider": "claude", "state": "question", "account": "work",
+          "model": "sonnet", "effort": "medium", "startedMs": now - 9 * 60_000, "turnStartedMs": now - 2 * 60_000,
+          "lastActivityMs": now - 40_000, "top": parent,
+          "ask": { "kind": "question", "questions": [{ "text": "Keep the old keys as aliases for one release?" }] },
+          "task": "Move the settings file to the new schema, keep reading the old one for a release, warn once where an old key is found, and list every key that changed its name or its meaning" },
+        { "id": "h-job", "parent": parent, "name": "dev-server", "provider": "codex", "state": "background", "account": "main",
+          "model": "gpt-6", "effort": "low", "startedMs": now - 40 * 60_000, "lastActivityMs": now - 3 * 60_000, "top": parent,
+          "leftRunning": ["npm run dev", "cargo watch -x test"], "watchedBy": ["c-notes"],
+          "task": "Start the dev server and watch the tests" },
+        { "id": "h-top", "parent": parent, "name": "review-plan", "provider": "claude", "state": "working", "account": "work",
+          "model": "opus", "effort": "high", "startedMs": now - 12 * 60_000, "turnStartedMs": now - 4 * 60_000,
+          "lastActivityMs": now - 5_000, "top": parent,
+          "task": "Review the parser plan for missed error paths" },
+    ])
+}
+
 /// Fourteen helpers at work under the chat `c-parser`: more than any window
 /// is tall.
 pub fn many_helpers() -> Value {
@@ -154,6 +177,12 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-helpers-idle", vec!["dialog helpers c-parser", "helpers tab idle"]),
         ("dialog-helpers-watch", vec!["dialog helpers c-parser", "helpers watch h-review"]),
         ("dialog-helpers-many", vec!["dialog helpers c-parser"]),
+        // Hung from what opened it: a top pane's badge, a bottom pane's
+        // (over it where it does not fit under), and the status bar's count.
+        ("dialog-helpers-badge", vec!["dialog helpers c-parser pane-1-helpers"]),
+        ("dialog-helpers-badge-task", vec!["dialog helpers c-parser pane-1-helpers", "helpers task h-ask"]),
+        ("dialog-helpers-badge-bottom", vec!["dialog helpers c-old pane-4-helpers"]),
+        ("dialog-helpers-status", vec!["dialog helpers all status-background"]),
         ("dialog-crash", vec!["dialog crash"]),
     ]
 }
