@@ -1,0 +1,81 @@
+# ADR-0036: Paint the window in Gruvbox with glossy, rounded chrome and event-driven motion
+
+- **Status:** Accepted; amends [ADR-0030](0030-scope-of-0-20.md) (the
+  static, flat look)
+- **Date:** 2026-12-01
+
+## Context
+
+ADR-0030 gave the native window a retro, high-contrast and static look:
+Windows 95 gray chrome (`#c0c0c0`), 1 px bevels and black frames, navy and
+VGA-blue title bars, a teal board, no gradients, shadows or rounding, and
+no motion at all (`theme.rs`, `term/colors.rs`). In use the light theme
+reads cold and, in the terminal, washed out: a CLI's own truecolor grays
+(Claude Code's secondary text, its status lines) pass the terminal's
+4.5:1 floor on pure white and still look faint beside pure black text.
+The person who uses Luna asked for a warmer, more contrasting look across
+the whole window, chrome and terminal alike, built as one design code.
+
+On the table: tune the existing palettes; adopt a known terminal scheme
+for colors only; or adopt a scheme and a chrome style together. The scheme
+chosen is Gruvbox (morhetz/gruvbox, MIT), its hard contrast in both modes;
+the chrome style is the glossy, rounded look of Mac OS X 10.6 (raised gel
+buttons, unified title bars, source lists, sheets), drawn in Gruvbox's
+colors, not Apple's. A mockup of both themes was agreed before this record.
+
+What holds either way: chrome body text at 7:1 against its ground and the
+black on a status fill at 4.5:1 (the tests in `theme.rs`); one monospace
+font, Cascadia Mono; an idle window draws nothing (frames on demand,
+vendor/PATCHES.md patch 3), so Luna costs no CPU while nothing changes.
+
+## Decision
+
+**Colors.** Both palettes in `theme.rs` and both terminal ramps in
+`term/colors.rs` come from Gruvbox hard. Dark: terminal ground `#1d2021`,
+chrome `#3c3836`/`#282828`, text `#fbf1c7`/`#ebdbb2`, and Gruvbox's bright
+accents (`#fb4934`, `#b8bb26`, `#fabd2f`, `#83a598`, `#d3869b`, `#8ec07c`,
+`#fe8019`). Light: terminal ground `#f9f5d7`, chrome `#fbf1c7`/`#ebdbb2`,
+text `#1d2021`/`#3c3836`, and Gruvbox's faded accents (`#9d0006`,
+`#79740e`, `#b57614`, `#076678`, `#8f3f71`, `#427b58`, `#af3a03`) for both
+the normal and the bright ANSI entries, as its neutral ones fall below 4.5:1
+on the light ground. The "on" color of a control (a chosen board, a default
+button, a selected row) is Gruvbox's aqua-blue `#458588`, as a gel. Status
+fills keep their meaning (green working, yellow waiting, aqua background,
+red failed) in Gruvbox's hues. A dim shade that would miss 7:1 is replaced
+by the next darker or lighter one of the scheme, never kept. The terminal's
+contrast floor for a program's own colors rises from 4.5:1 to 7:1 for
+ordinary text and from 3:1 to 4.5:1 for SGR dim.
+
+**Shape.** Controls are raised: a vertical gradient with a lit top edge, a
+4-6 px radius and a small drop shadow; pressed, they sink (an inset shadow,
+the gradient reversed). Choices in a row (boards, panes) are one segmented
+control. Status chips are capsules. Bars (the title bar, a pane's header,
+the status bar) are unified gradients. Panes and dialogs cast a shadow;
+dialogs open as sheets from the bar above them. The title bar shows Luna's
+icon (`icons/32x32.png`) where a colored square stood. The parts are built
+once in `widgets.rs` and the views use them.
+
+**Motion.** Motion is allowed where an event starts it and ends on its own:
+a hover or a press eases in (at most 150 ms), a sheet slides in and out
+(about 200 ms), a pane appears or goes. Nothing loops: no pulsing status,
+no spinners that run while waiting, and the caret stays steady, since any
+of these would draw frames for as long as it lasts. gpui-component's motion
+durations come back on under the same rule.
+
+## Consequences
+
+- The window looks warmer and holds more contrast in both themes, and its
+  chrome reads as one system; the terminal's colors match the chrome's.
+- `theme.rs`'s palette gains what the shapes need (gradient stops, shadow,
+  the gel), and every view that paints a bevel by hand moves to the shared
+  widgets. The contrast tests stay, with the new colors.
+- Raising the terminal's floor changes what some programs' truecolor looks
+  like: a gray meant to be faint reads darker. That is the point here, and
+  applies to Claude Code and Codex alike.
+- Motion costs frames while it runs. The idle-CPU property holds only as
+  long as every animation ends by itself; a looping one is a bug.
+- The demo scenes' shots, the README screenshots and the docs that
+  describe the look (`architecture/native-window.md`, `user-guide/window.md`)
+  change with the slices that carry this out.
+- Gruvbox's colors are used, not its code; it is MIT, and no notice is owed
+  for a palette, but its name is credited in `theme.rs`.
