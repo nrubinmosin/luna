@@ -99,6 +99,12 @@ fn held_to(share: f32, span: Pixels, least: f32) -> f32 {
     share.clamp(floor, 1. - floor)
 }
 
+/// The widest a pane's folder is drawn at 100%, cut short past it.
+pub(crate) const FOLDER_MAX: f32 = 180.;
+
+/// How readily the folder gives way beside the other details' 1: hardly.
+const FOLDER_SHRINK: f32 = 0.1;
+
 struct BarDetail {
     label: String,
     tip: Option<(&'static str, Vec<SharedString>)>,
@@ -108,10 +114,12 @@ struct BarDetail {
 /// cut short with it.
 fn bar_details(chat: &Chat, folder: Option<&str>, live: &Live) -> Vec<BarDetail> {
     let launch_folder = chat.worktree_path.as_deref().filter(|p| !p.is_empty()).or(folder).filter(|p| !p.is_empty());
+    // The folder first, beside the name: of the details it is the one that
+    // tells chats of the same account and model apart.
     let parts = [
+        launch_folder.map(|path| (folder_leaf(path).to_owned(), Some(("folder", vec![path.into()])))),
         Some((chat.model_effort(), None)),
         Some((format!("{}: {}", provider_label(chat.provider), chat.account), None)),
-        launch_folder.map(|path| (folder_leaf(path).to_owned(), Some(("folder", vec![path.into()])))),
         live.context.map(|c| {
             (format!("ctx {:.0}%", (c * 100.).clamp(0., 100.)), Some(("ctx", ctx_tip(live.context_auto_compact, live.to_compact))))
         }),
@@ -440,8 +448,9 @@ impl Board {
                     let detail = div().flex_shrink(1.).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label);
                     match tip {
                         Some((suffix, lines)) => detail
-                            // Give the folder the room left by the other details.
-                            .when(suffix == "folder", |d| d.flex_basis(relative(0.)).flex_grow(1.))
+                            // The folder gives way last, and a long one no
+                            // further than its cap.
+                            .when(suffix == "folder", |d| d.flex_shrink(FOLDER_SHRINK).max_w(u(FOLDER_MAX)))
                             .id(SharedString::from(format!("{key}-{suffix}")))
                             .debug_selector(|| format!("{key}-{suffix}"))
                             .tip(self.tips, p, lines)
@@ -1125,7 +1134,7 @@ mod tests {
         let mut chat = state.find(demo::DEMO_CHAT).unwrap().clone();
         let live = Live { context: Some(0.09), ..Live::default() };
         let labels = |details: Vec<BarDetail>| details.into_iter().map(|d| d.label).collect::<Vec<_>>();
-        assert_eq!(labels(bar_details(&chat, Some("/work/luna"), &live)), ["Opus · high", "· Claude Code: work", "· luna", "· ctx 9%"]);
+        assert_eq!(labels(bar_details(&chat, Some("/work/luna"), &live)), ["luna", "· Opus · high", "· Claude Code: work", "· ctx 9%"]);
         chat.model = None;
         chat.effort.clear();
         assert_eq!(labels(bar_details(&chat, None, &live)), ["Claude Code: work", "· ctx 9%"]);
@@ -1139,7 +1148,7 @@ mod tests {
         let path = r"C:\work\luna\.claude\worktrees\wt-130\";
         chat.worktree_path = Some(path.into());
         let details = bar_details(&chat, Some(r"C:\work\luna"), &Live::default());
-        assert_eq!(details[2].label, "· wt-130");
-        assert_eq!(details[2].tip, Some(("folder", vec![path.into()])));
+        assert_eq!(details[0].label, "wt-130");
+        assert_eq!(details[0].tip, Some(("folder", vec![path.into()])));
     }
 }
