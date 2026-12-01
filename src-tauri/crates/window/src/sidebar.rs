@@ -197,14 +197,14 @@ impl Sidebar {
             .gap(u(4.))
             .px(u(4.))
             .h(u(22.))
-            .bg(p.surface)
-            .text_color(p.text)
-            .border_b_1()
-            .border_color(p.lo)
+            // A source list's group heading: on the list's own ground, in
+            // the dim text, a disclosure triangle before it.
+            .mt(u(4.))
+            .text_color(p.text_dim)
             .font_weight(FontWeight::BOLD)
             .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.toggle_folder(&folder_id, cx)))
             .tip(self.tips, p, vec![SharedString::from(folder.path.clone())])
-            .child(if folder.open { "[-]" } else { "[+]" })
+            .child(div().w(u(10.)).flex_none().child(if folder.open { "▾" } else { "▸" }))
             .child(
                 div()
                     .flex_1()

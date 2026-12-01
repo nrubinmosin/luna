@@ -472,6 +472,7 @@ impl Board {
             .gap(u(4.))
             .px(u(4.))
             .h(u(24.))
+            .rounded_t(u(5.))
             .bg(bar_ground(bg))
             .text_color(fg)
             .border_b_1()
@@ -878,6 +879,11 @@ impl Board {
             .min_h_0()
             .flex()
             .flex_col()
+            // A card: rounded, lifted off the board, its terminal ending a
+            // little above its lower edge so the rounded corners show (gpui
+            // clips to rectangles only, and the terminal fills its own).
+            .rounded(u(6.))
+            .pb(u(4.))
             .border_1()
             .border_color(p.frame)
             .bg(p.surface)

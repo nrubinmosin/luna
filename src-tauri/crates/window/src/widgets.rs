@@ -7,9 +7,10 @@ use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::state::Status;
 use crate::theme::Palette;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyView, App, Background, BoxShadow, Div, FontWeight, Hsla, IntoElement, ParentElement, Pixels, SharedString,
-    StatefulInteractiveElement, Styled, TextRun, Window, div, font, hsla, linear_color_stop, linear_gradient, point, px,
+    StatefulInteractiveElement, Styled, TextRun, Window, div, font, hsla, linear_color_stop, linear_gradient, point, px, relative,
 };
 use gpui_component::tooltip::Tooltip;
 
@@ -32,9 +33,27 @@ pub fn shade(c: Hsla, dl: f32) -> Hsla {
 }
 
 /// A face lit from above: `c` a shade lighter at the top, a shade darker at
-/// the bottom.
+/// the bottom. `shine` lays the glass over it.
 pub fn gloss(c: Hsla) -> Background {
-    linear_gradient(180., linear_color_stop(shade(c, 0.07), 0.), linear_color_stop(shade(c, -0.04), 1.))
+    linear_gradient(180., linear_color_stop(shade(c, 0.04), 0.), linear_color_stop(shade(c, -0.08), 1.))
+}
+
+/// The glass on a glossy face: its upper half washed with white, fading
+/// down to where the face's own color shows, as an Aqua button's is.
+/// Strong on a colored face (the gel, a status), faint on the dark theme's
+/// plain one. Put it in before the face's label, which it would otherwise
+/// cover; the face must be `relative`.
+pub fn shine(p: &Palette, strong: bool, radius: Pixels) -> Div {
+    let (top, bottom) = match (strong, p.dark) {
+        (true, _) => (0.55, 0.12),
+        (false, false) => (0.75, 0.2),
+        (false, true) => (0.16, 0.03),
+    };
+    div().absolute().top_0().left_0().right_0().h(relative(0.5)).rounded_t(radius).bg(linear_gradient(
+        180.,
+        linear_color_stop(hsla(0., 0., 1., top), 0.),
+        linear_color_stop(hsla(0., 0., 1., bottom), 1.),
+    ))
 }
 
 /// A bar's ground (the title bar, a pane's, a panel's head): `c` lit from
@@ -76,9 +95,11 @@ pub fn sunk() -> Vec<BoxShadow> {
     }]
 }
 
-/// A button's face: 18 px high, rounded, bold, its label centered.
-fn face(p: &Palette, label: impl IntoElement) -> Div {
+/// A button's face: 18 px high, rounded, bold, its label centered over its
+/// glass.
+fn face(p: &Palette, strong: bool, label: impl IntoElement) -> Div {
     div()
+        .relative()
         .flex()
         .items_center()
         .justify_center()
@@ -89,17 +110,52 @@ fn face(p: &Palette, label: impl IntoElement) -> Div {
         .border_color(p.frame)
         .font_weight(FontWeight::BOLD)
         .whitespace_nowrap()
-        .child(label)
+        .child(shine(p, strong, u(3.)))
+        .child(div().relative().child(label))
 }
 
 /// A raised button: lit from above, casting a small shadow.
 pub fn button(p: &Palette, label: impl IntoElement) -> Div {
-    face(p, label).bg(gloss(p.surface)).text_color(p.text).shadow(lifted())
+    face(p, false, label).bg(gloss(p.surface)).text_color(p.text).shadow(lifted())
 }
 
 /// A choice that is on (a board, a layout): the gel, pressed in.
 pub fn pressed(p: &Palette, label: impl IntoElement) -> Div {
-    face(p, label).bg(gloss(p.sel_bg)).text_color(p.sel_fg).shadow(sunk())
+    face(p, true, label).bg(gloss(p.sel_bg)).text_color(p.sel_fg).shadow(sunk())
+}
+
+/// The window's close button: the red gel.
+pub fn close_button(p: &Palette, label: impl IntoElement) -> Div {
+    face(p, true, label).bg(gloss(p.error)).text_color(p.sel_fg).shadow(lifted())
+}
+
+/// One of a row of choices joined into one control (the boards, the
+/// layouts): square where it meets its neighbors, rounded at the row's
+/// ends, the chosen one the gel.
+pub fn segment(p: &Palette, on: bool, first: bool, last: bool, label: impl IntoElement) -> Div {
+    let (fill, fg) = if on { (p.sel_bg, p.sel_fg) } else { (p.surface, p.text) };
+    let r = u(4.);
+    let glass = shine(p, on, u(3.)).when(!first, |d| d.rounded_tl(px(0.))).when(!last, |d| d.rounded_tr(px(0.)));
+    div()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_w(u(24.))
+        .px(u(7.))
+        .h(u(18.))
+        .border_1()
+        .border_color(p.frame)
+        .when(!first, |d| d.border_l_0())
+        .when(first, |d| d.rounded_l(r))
+        .when(last, |d| d.rounded_r(r))
+        .bg(gloss(fill))
+        .when(on, |d| d.shadow(sunk()))
+        .text_color(fg)
+        .font_weight(FontWeight::BOLD)
+        .whitespace_nowrap()
+        .child(glass)
+        .child(div().relative().child(label))
 }
 
 /// A button, raised or pressed in by `on`.
@@ -129,20 +185,26 @@ pub fn status_chip(p: &Palette, status: Status) -> Div {
         .h(u(16.))
         .flex()
         .items_center()
+        .relative()
         .rounded_full()
         .bg(gloss(bg))
+        .child(shine(p, true, u(8.)))
         .text_color(fg)
         .border_1()
         .border_color(p.frame)
         .font_weight(FontWeight::BOLD)
         .text_size(u(10.))
-        .child(status.word().to_uppercase())
+        .child(div().relative().child(status.word().to_uppercase()))
 }
 
 /// A chat's status as a dot, where a word does not fit.
 pub fn status_square(p: &Palette, status: Status) -> Div {
     let (bg, _) = status_fill(p, status);
-    div().flex_none().w(u(10.)).h(u(10.)).rounded_full().bg(gloss(bg)).border_1().border_color(p.frame)
+    div().relative().flex_none().w(u(10.)).h(u(10.)).rounded_full().bg(gloss(bg)).border_1().border_color(p.frame).child(shine(
+        p,
+        true,
+        u(5.),
+    ))
 }
 
 /// A small framed tag: a draft, a pane's number.
@@ -157,14 +219,16 @@ pub fn tag(p: &Palette, fill: Option<Hsla>, label: impl IntoElement) -> Div {
         .h(u(16.))
         .flex()
         .items_center()
+        .relative()
         .rounded(u(3.))
         .bg(gloss(bg))
+        .child(shine(p, fill.is_some(), u(2.)))
         .text_color(fg)
         .border_1()
         .border_color(p.frame)
         .text_size(u(10.))
         .font_weight(FontWeight::BOLD)
-        .child(label)
+        .child(div().relative().child(label))
 }
 
 /// The widest a tooltip's text is laid out at 100%; a longer line wraps.

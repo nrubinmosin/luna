@@ -27,7 +27,7 @@ use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::state::{BOARDS, board_label};
 use crate::theme::Palette;
-use crate::widgets::{Tipped, bar as bar_ground, button, tips_on, toggle};
+use crate::widgets::{Tipped, bar as bar_ground, button, close_button, segment, tips_on, toggle};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Bounds, Context, Element, ElementId, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Image, ImageFormat, InspectorElementId,
@@ -253,23 +253,24 @@ impl Render for TitleBar {
         let state = &self.models.workspace.read(cx).state;
         let (board, layout, auto_tile) = (state.board, state.layout(), state.auto_tile);
         let ws = self.models.workspace.clone();
-        let boards = div().flex().flex_none().gap(u(2.)).children((0..BOARDS).map(|b| {
+        // The boards and the layouts each a row of joined segments.
+        let boards = div().flex().flex_none().children((0..BOARDS).map(|b| {
             let ws = ws.clone();
             div()
                 .id(("board", b))
                 .selector(move || format!("board-{}", b + 1))
                 .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.set_board(b, cx)))
                 .tip(tips, &p, vec![format!("Board {}", board_label(b)).into()])
-                .child(toggle(&p, b == board, board_label(b)))
+                .child(segment(&p, b == board, b == 0, b + 1 == BOARDS, board_label(b)))
         }));
-        let layouts = div().flex().flex_none().gap(u(2.)).children((1..=4).map(|n| {
+        let layouts = div().flex().flex_none().children((1..=4).map(|n| {
             let ws = ws.clone();
             div()
                 .id(("layout", n))
                 .selector(move || format!("layout-{n}"))
                 .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.set_layout(n, cx)))
                 .tip(tips, &p, vec![layout_name(n).into()])
-                .child(toggle(&p, n == layout, layout_glyph(n)))
+                .child(segment(&p, n == layout, n == 1, n == 4, layout_glyph(n)))
         }));
         let clear = {
             let ws = ws.clone();
@@ -432,6 +433,7 @@ fn window_buttons(p: &Palette, controls: &Controls) -> Vec<gpui::AnyElement> {
         return Vec::new();
     }
     let part = |id: &'static str, area: WindowControlArea, label: &'static str| {
+        let face = if matches!(area, WindowControlArea::Close) { close_button(p, label) } else { button(p, label) };
         div()
             .id(id)
             .selector(move || id.into())
@@ -448,14 +450,14 @@ fn window_buttons(p: &Palette, controls: &Controls) -> Vec<gpui::AnyElement> {
                     }
                 }
             })
-            .child(button(p, label))
+            .child(face.w(u(28.)).px_0())
             .child(controls.record(area))
             .into_any_element()
     };
     vec![
         div().w(u(8.)).into_any_element(),
-        part("window-min", WindowControlArea::Min, "_"),
-        part("window-max", WindowControlArea::Max, "[]"),
-        part("window-close", WindowControlArea::Close, "X"),
+        part("window-min", WindowControlArea::Min, "–"),
+        part("window-max", WindowControlArea::Max, "□"),
+        part("window-close", WindowControlArea::Close, "×"),
     ]
 }
