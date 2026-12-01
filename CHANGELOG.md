@@ -8,6 +8,17 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-01
+
+Deleting a chat no longer keeps you waiting: the dialog closes at once
+and the chat leaves in the background while its CLI quits.
+
+### Changed
+
+- Deleting a chat closes the dialog and takes the chat off every board and out
+  of the list immediately. Luna finishes deleting it in the background and
+  shows a notice if the deletion fails.
+
 ## [0.24.0] - 2026-12-01
 
 Quitting, updating or restarting Luna keeps a Claude Code chat's
@@ -2327,7 +2338,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.24.1...HEAD
+[0.24.1]: https://github.com/nrubinmosin/luna/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/nrubinmosin/luna/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/nrubinmosin/luna/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/nrubinmosin/luna/compare/v0.21.0...v0.22.0
