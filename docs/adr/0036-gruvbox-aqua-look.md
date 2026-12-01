@@ -55,12 +55,16 @@ dialogs open as sheets from the bar above them. The title bar shows Luna's
 icon (`icons/32x32.png`) where a colored square stood. The parts are built
 once in `widgets.rs` and the views use them.
 
-**Motion.** Motion is allowed where an event starts it and ends on its own:
-a hover or a press eases in (at most 150 ms), a sheet slides in and out
-(about 200 ms), a pane appears or goes. Nothing loops: no pulsing status,
-no spinners that run while waiting, and the caret stays steady, since any
-of these would draw frames for as long as it lasts. gpui-component's motion
-durations come back on under the same rule.
+**Motion.** Motion is allowed where an event starts it and ends on its own,
+in under a quarter of a second: a dialog fades in with its scrim, a
+question over a panel comes down as a sheet, a status bar panel rises into
+place (`motion.rs`, gpui's one-shot animations). Hover and press change at
+once, as gpui has no transitions. Nothing loops: no pulsing status, no
+spinners that run while waiting, and the caret stays steady, since any of
+these would draw frames for as long as it lasts. gpui-component's own
+motion stays off: of its widgets the window hosts only fields and the
+editor, which need none. Where `App::reduce_motion` is set, gpui draws each
+animation at its end at once.
 
 ## Consequences
 

@@ -1668,6 +1668,15 @@ button was pressed meanwhile. gpui-component's theme is set to match
 (colors, the buttons' rounding, no shadow, no motion, a steady caret), for the
 widgets of it the window hosts later.
 
+Motion is the window's own (`motion.rs`, ADR-0036): a dialog fades in with
+its scrim (`fade_in`), a panel's question comes down as a sheet and the
+status bar's panels rise into place (`come_in`), each once, in 180 ms, as
+it first appears. They are gpui's one-shot animations, which ask for frames
+only while they run, so an idle window still draws nothing; nothing loops.
+The shots set `reduce_motion` and catch each at its end; the tests get none.
+Panels and dialogs are rounded and cast a shadow, their choices joined in
+segmented rows, the main button the gel (`panels/ui.rs`).
+
 One font for the whole window, Cascadia Mono, carried in the exe
 (`font.rs`, `include_bytes!`) so macOS draws the same letters: the static
 Regular and Bold of Microsoft's release 2407.24, under the SIL Open Font

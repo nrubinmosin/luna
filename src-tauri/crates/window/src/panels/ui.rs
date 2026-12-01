@@ -1,7 +1,9 @@
-//! What the panels are built of, in the window's look: a framed window with
-//! a title bar, raised buttons, square boxes and radios,
-//! segmented choices, a drop-down list, sunken fields and meters, and lines
-//! in a status fill for what went wrong. Nothing here moves or blinks.
+//! What the panels are built of, in the window's look (ADR-0036): a
+//! rounded window casting a shadow, with a title bar on a gradient, glossy
+//! buttons with the gel for the main one, rounded boxes and round radios,
+//! segmented choices joined in one row, a drop-down list, sunken fields and
+//! meters, and lines in a status fill for what went wrong. A question over
+//! a panel comes in as a sheet (motion.rs); nothing else moves or blinks.
 //!
 //! Every control that does something carries an id that is also its debug
 //! selector, so the tests click it where it is drawn.
@@ -9,7 +11,7 @@
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::theme::Palette;
-use crate::widgets::{Tipped, bevel};
+use crate::widgets::{Tipped, bar as bar_ground, cast, gloss, lifted, sunk};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
@@ -20,9 +22,9 @@ use std::rc::Rc;
 /// A click's handler.
 pub type OnClick = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Text on a control that cannot be used now: grayed, as the period had it.
+/// Text on a control that cannot be used now: grayed, in Gruvbox's grays.
 pub fn disabled_text(p: &Palette) -> Hsla {
-    rgb(if p.dark { 0x7a7a7a } else { 0x808080 }).into()
+    rgb(if p.dark { 0x7c6f64 } else { 0x928374 }).into()
 }
 
 fn id_of(id: &str) -> ElementId {
@@ -30,8 +32,8 @@ fn id_of(id: &str) -> ElementId {
 }
 
 /// A window inside the window: a title bar with its title and a close box,
-/// over `body`, in a black frame. `width` fixed; as tall as its body up to
-/// the window's height.
+/// over `body`, in a rounded frame casting a shadow. `width` fixed; as tall
+/// as its body up to the window's height.
 pub fn frame(
     p: &Palette,
     id: &str,
@@ -48,7 +50,8 @@ pub fn frame(
         .gap(u(6.))
         .h(u(24.))
         .px(u(4.))
-        .bg(p.title_bg)
+        .bg(bar_ground(p.title_bg))
+        .rounded_t(u(5.))
         .text_color(p.title_fg)
         .border_b_1()
         .border_color(p.frame)
@@ -65,8 +68,12 @@ pub fn frame(
         .max_h_full()
         .bg(p.surface)
         .text_color(p.text)
+        // Not clipped: a frame that cut its body would hide what scrolls
+        // into its last pixels; its bar is rounded to match instead.
+        .rounded(u(6.))
         .border_1()
         .border_color(p.frame)
+        .shadow(cast())
         .child(bar)
         .child(body)
 }
@@ -77,7 +84,7 @@ pub fn button(id: &str, p: &Palette, label: impl Into<SharedString>, enabled: bo
     face(id, p, label.into(), enabled, false, on_click)
 }
 
-/// The button a panel's main action is: on the title color.
+/// The button a panel's main action is: the gel.
 pub fn primary(id: &str, p: &Palette, label: impl Into<SharedString>, enabled: bool, on_click: OnClick) -> Stateful<Div> {
     face(id, p, label.into(), enabled, true, on_click)
 }
@@ -85,7 +92,7 @@ pub fn primary(id: &str, p: &Palette, label: impl Into<SharedString>, enabled: b
 fn face(id: &str, p: &Palette, label: SharedString, enabled: bool, main: bool, on_click: OnClick) -> Stateful<Div> {
     let (bg, fg) = match (enabled, main) {
         (false, _) => (p.surface, disabled_text(p)),
-        (true, true) => (p.title_bg, p.title_fg),
+        (true, true) => (p.sel_bg, p.sel_fg),
         (true, false) => (p.surface, p.text),
     };
     let inner = div()
@@ -94,13 +101,17 @@ fn face(id: &str, p: &Palette, label: SharedString, enabled: bool, main: bool, o
         .justify_center()
         .px(u(8.))
         .h(u(18.))
-        .bg(bg)
+        .rounded(u(4.))
+        .border_1()
+        .border_color(p.frame)
+        .bg(gloss(bg))
+        .when(enabled, |d| d.shadow(lifted()))
         .text_color(fg)
         .font_weight(FontWeight::BOLD)
         .whitespace_nowrap()
         .child(label);
     let selector = id.to_owned();
-    div().id(id_of(id)).selector(move || selector.clone()).flex_none().child(bevel(p, true, inner)).when(enabled, |d| {
+    div().id(id_of(id)).selector(move || selector.clone()).flex_none().child(inner).when(enabled, |d| {
         d.on_click(move |_, window, cx| {
             cx.stop_propagation();
             on_click(window, cx)
@@ -108,12 +119,12 @@ fn face(id: &str, p: &Palette, label: SharedString, enabled: bool, main: bool, o
     })
 }
 
-/// A square box and its label: `X` in it when on.
+/// A rounded box and its label: `X` in it when on.
 pub fn check(id: &str, p: &Palette, label: impl Into<SharedString>, on: bool, enabled: bool, on_click: OnClick) -> Stateful<Div> {
     tick(id, p, label.into(), on, enabled, false, on_click)
 }
 
-/// A radio: a square too (nothing is round here), a block in it when chosen.
+/// A radio: a round box, a dot in it when chosen.
 pub fn radio(id: &str, p: &Palette, label: impl Into<SharedString>, on: bool, enabled: bool, on_click: OnClick) -> Stateful<Div> {
     tick(id, p, label.into(), on, enabled, true, on_click)
 }
@@ -123,10 +134,19 @@ fn tick(id: &str, p: &Palette, label: SharedString, on: bool, enabled: bool, rad
     let mark = match (on, radio) {
         (false, _) => div(),
         (true, false) => div().text_color(fg).font_weight(FontWeight::BOLD).line_height(u(11.)).child("X"),
-        (true, true) => div().size(u(5.)).bg(fg),
+        (true, true) => div().size(u(5.)).rounded_full().bg(fg),
     };
-    let square =
-        bevel(p, false, div().size(u(11.)).flex().items_center().justify_center().bg(if enabled { p.well } else { p.surface }).child(mark));
+    let square = div()
+        .size(u(13.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .map(|d| if radio { d.rounded_full() } else { d.rounded(u(3.)) })
+        .border_1()
+        .border_color(p.frame)
+        .bg(if enabled { p.well } else { p.surface })
+        .shadow(sunk())
+        .child(mark);
     let selector = id.to_owned();
     div()
         .id(id_of(id))
@@ -147,7 +167,8 @@ fn tick(id: &str, p: &Palette, label: SharedString, on: bool, enabled: bool, rad
         })
 }
 
-/// One of a few choices side by side, the chosen one pressed in.
+/// One of a few choices side by side, joined in one row, the chosen one the
+/// gel pressed in.
 pub fn segmented(id: &str, p: &Palette, choices: Vec<(SharedString, bool, OnClick)>, enabled: bool) -> Div {
     segmented_tipped(id, p, choices.into_iter().map(|(label, chosen, on_click)| (label, chosen, on_click, None)).collect(), enabled, false)
 }
@@ -162,14 +183,25 @@ pub fn segmented_tipped(
     tips: bool,
 ) -> Div {
     let row = div().flex().flex_none().flex_wrap();
+    let last = choices.len().saturating_sub(1);
     row.children(choices.into_iter().enumerate().map(|(i, (label, chosen, on_click, hint))| {
-        let fg = if enabled { p.text } else { disabled_text(p) };
+        let fg = match (enabled, chosen) {
+            (false, _) => disabled_text(p),
+            (true, true) => p.sel_fg,
+            (true, false) => p.text,
+        };
         let inner = div()
             .flex()
             .items_center()
             .px(u(8.))
             .h(u(18.))
-            .bg(if chosen { p.well } else { p.surface })
+            .border_1()
+            .border_color(p.frame)
+            .when(i > 0, |d| d.border_l_0())
+            .when(i == 0, |d| d.rounded_l(u(4.)))
+            .when(i == last, |d| d.rounded_r(u(4.)))
+            .bg(gloss(if chosen { p.sel_bg } else { p.surface }))
+            .when(chosen, |d| d.shadow(sunk()))
             .text_color(fg)
             .when(chosen, |d| d.font_weight(FontWeight::BOLD))
             .whitespace_nowrap()
@@ -179,7 +211,7 @@ pub fn segmented_tipped(
         div()
             .id(id_of(&selector))
             .selector(move || sel.clone())
-            .child(bevel(p, !chosen, inner))
+            .child(inner)
             .when_some(hint.filter(|_| tips), |d, hint| d.tip(true, p, vec![hint]))
             .when(enabled && !chosen, |d| {
                 d.on_click(move |_, window, cx| {
@@ -226,21 +258,24 @@ impl Dropdown {
             .items_center()
             .gap(u(4.))
             .w(width)
-            .h(u(18.))
+            .h(u(20.))
             .px(u(4.))
+            .rounded(u(4.))
+            .border_1()
+            .border_color(p.frame)
             .bg(if enabled { p.well } else { p.surface })
+            .shadow(sunk())
             .text_color(fg)
             .child(div().flex_1().min_w_0().truncate().child(face))
             .child(div().flex_none().font_weight(FontWeight::BOLD).child("v"));
         let selector = id.clone();
         let toggle = on_toggle.clone();
-        let mut root =
-            div().id(id_of(&id)).selector(move || selector.clone()).flex_none().child(bevel(p, false, inner)).when(enabled, |d| {
-                d.on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    toggle(window, cx)
-                })
-            });
+        let mut root = div().id(id_of(&id)).selector(move || selector.clone()).flex_none().child(inner).when(enabled, |d| {
+            d.on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                toggle(window, cx)
+            })
+        });
         if open {
             let list_selector = format!("{id}-list");
             let list = div()
@@ -251,8 +286,10 @@ impl Dropdown {
                 .max_h(u(320.))
                 .overflow_y_scroll()
                 .bg(p.surface)
+                .rounded(u(4.))
                 .border_1()
                 .border_color(p.frame)
+                .shadow(cast())
                 .py(u(2.))
                 .on_mouse_down_out(move |_, window, cx| on_close(window, cx))
                 .children(grouped(p, &id, items));
@@ -317,7 +354,7 @@ fn drop_item(p: &Palette, id: &str, i: usize, item: DropItem) -> AnyElement {
         let mark = if chosen { "[X]" } else { "[ ]" };
         line.child(div().flex_none().child(mark)).child(label)
     } else if chosen {
-        line.bg(p.title_bg).text_color(p.title_fg).child(label)
+        line.bg(bar_ground(p.sel_bg)).text_color(p.sel_fg).child(label)
     } else {
         line.child(label)
     };
@@ -367,7 +404,7 @@ pub fn alert(p: &Palette, tone: Tone, text: impl Into<SharedString>) -> Div {
         Tone::Working => p.info,
         Tone::Done => p.ok,
     };
-    div().px(u(6.)).py(u(2.)).bg(fill).text_color(p.on_status).border_1().border_color(p.frame).child(text.into())
+    div().px(u(6.)).py(u(2.)).rounded(u(4.)).bg(gloss(fill)).text_color(p.on_status).border_1().border_color(p.frame).child(text.into())
 }
 
 /// A setting's row: its name and what it does on the left, its control on
@@ -392,12 +429,11 @@ pub fn row(p: &Palette, label: impl Into<SharedString>, desc: Option<SharedStrin
 
 /// A sunken track filled to `used` (0 to 1), in `fill`.
 pub fn meter(p: &Palette, used: Option<f32>, fill: Hsla) -> Div {
-    let track = div().h(u(12.)).flex_1().bg(p.well);
-    let track = match used {
-        Some(u) => track.child(div().h_full().w(relative(u.clamp(0., 1.))).bg(fill).border_r_1().border_color(p.frame)),
+    let track = div().h(u(12.)).flex_1().rounded_full().overflow_hidden().border_1().border_color(p.frame).bg(p.well).shadow(sunk());
+    match used {
+        Some(u) => track.child(div().h_full().w(relative(u.clamp(0., 1.))).rounded_full().bg(gloss(fill))),
         None => track,
-    };
-    bevel(p, false, track).flex_1()
+    }
 }
 
 /// A question over a panel: what it asks, and its two answers.
@@ -410,7 +446,8 @@ pub struct Confirm {
 }
 
 impl Confirm {
-    /// Over the whole panel, which it keeps from being clicked.
+    /// Over the whole panel, which it keeps from being clicked: a sheet
+    /// coming down from the top of it.
     pub fn render(self, p: &Palette, id: &str) -> Div {
         let Confirm { title, body, yes, on_yes, on_no } = self;
         let buttons = div()
@@ -426,11 +463,12 @@ impl Confirm {
             .left_0()
             .size_full()
             .flex()
-            .items_center()
+            .items_start()
             .justify_center()
+            .pt(u(24.))
             .bg(p.frame.opacity(0.35))
             .occlude()
-            .child(frame(p, id, title, u(440.), on_no, body))
+            .child(crate::motion::come_in(SharedString::from(format!("{id}-sheet")), false, frame(p, id, title, u(440.), on_no, body)))
     }
 }
 

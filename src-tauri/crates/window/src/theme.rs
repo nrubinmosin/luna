@@ -1,8 +1,8 @@
 //! The look: two palettes from Gruvbox's hard contrast (morhetz/gruvbox,
 //! MIT), dark and light, under ADR-0036. Status fills are Gruvbox's bright
 //! accents in either theme, with its darkest ground as text on them. Body
-//! text is at 7:1 or better against the ground it sits on. Nothing moves:
-//! gpui-component's motion is off and its caret steady.
+//! text is at 7:1 or better against the ground it sits on. What moves is
+//! motion.rs's; gpui-component's motion is off and its caret steady.
 
 use crate::font::FAMILY;
 use gpui::{App, Hsla, Pixels, px, rgb};

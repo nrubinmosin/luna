@@ -54,8 +54,19 @@ pub fn lifted() -> Vec<BoxShadow> {
     }]
 }
 
+/// The shadow a window inside the window casts: a dialog, a panel, a list.
+pub fn cast() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: hsla(0., 0., 0., 0.45),
+        offset: point(px(0.), px(6.)),
+        blur_radius: px(18.),
+        spread_radius: px(0.),
+        inset: false,
+    }]
+}
+
 /// The shade a control pressed in holds inside its edge.
-fn sunk() -> Vec<BoxShadow> {
+pub fn sunk() -> Vec<BoxShadow> {
     vec![BoxShadow {
         color: hsla(0., 0., 0., 0.35),
         offset: point(px(0.), px(1.)),
