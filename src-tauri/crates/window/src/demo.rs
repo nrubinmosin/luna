@@ -553,6 +553,18 @@ pub fn scenes() -> Vec<Scene> {
         peek_menu.menu = Some(crate::board::MenuAt::Peek);
         let mut title_menu = chats("title-menu", chats_state(2, true));
         title_menu.window_act = Some(|w, _, cx| w.title_bar.update(cx, |t, cx| t.open_menu(cx)));
+        // The kit's every part, for the shots alone (the fit test leaves it
+        // out: it is no screen of the window's).
+        let mut kit = chats("kit", chats_state(2, true));
+        kit.window_act = Some(|w, _, cx| {
+            #[cfg(feature = "shots")]
+            {
+                w.gallery = true;
+                cx.notify();
+            }
+            #[cfg(not(feature = "shots"))]
+            let _ = (w, cx);
+        });
         let mut renaming = chats("sidebar-rename", chats_state(2, true));
         renaming.window_act = Some(|w, window, cx| w.sidebar.update(cx, |s, cx| s.rename("c-notes", window, cx)));
         let mut notice = one("import-notice", up.clone(), vec![]);
@@ -598,6 +610,7 @@ pub fn scenes() -> Vec<Scene> {
             menu_bottom,
             peek_menu,
             title_menu,
+            kit,
             renaming,
             notice,
             unread,

@@ -126,7 +126,7 @@ pub fn scenes(theme: ThemePref) -> Vec<Scene> {
     };
     let all = every_chip("status-chips-all");
     // The same on a narrow window, where the update's and the CLIs' chips are
-    // under the "..." button: its list opened.
+    // under the "…" button: its list opened.
     let mut more = every_chip("status-more");
     more.window_act = Some(|w, _, cx| w.status_bar.update(cx, |s, cx| s.open_more(cx)));
 

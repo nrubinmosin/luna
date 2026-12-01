@@ -9,8 +9,8 @@ use super::{
     AccountRef, Audience, Draft, EditorDoc, Entry, Library, Overview, Role, SyncState, SystemCompare, by_cli, describe, how, shown_system,
 };
 use crate::desktop::{Pick, PickKind};
+use crate::kit::{self as ui, Confirm, DropItem, Dropdown, OnClick, Tone};
 use crate::models::Models;
-use crate::panels::ui::{self, Confirm, DropItem, Dropdown, OnClick, Tone};
 use crate::panels::{PanelLayer, Provider, Save, ask, cmd};
 use crate::scale::u;
 use crate::selector::Selector;
@@ -526,7 +526,6 @@ impl LibraryPanel {
                 DropItem {
                     label: item.label.into(),
                     chosen: item.checked,
-                    tick: true,
                     enabled: item.enabled,
                     group: None,
                     pick: self.act(cx, move |v, _, cx| {
@@ -692,19 +691,10 @@ impl LibraryPanel {
     fn line(&self, id: String, label: String, sel: Sel, flag: Option<&str>, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let chosen = self.selected.as_ref() == Some(&sel);
         let selector = id.clone();
-        div()
+        ui::list::label_row(p, chosen, label)
             .id(SharedString::from(id))
             .selector(move || selector.clone())
-            .flex()
-            .items_center()
-            .gap(u(4.))
-            .px(u(4.))
-            .h(u(18.))
-            .when(chosen, |d| d.bg(p.title_bg).text_color(p.title_fg))
-            .child(div().flex_1().min_w_0().truncate().child(label))
-            .children(flag.map(|f| {
-                div().flex_none().px(u(3.)).bg(p.attention).text_color(p.on_status).font_weight(FontWeight::BOLD).child(f.to_owned())
-            }))
+            .children(flag.map(|f| ui::badge(p, Some(p.attention), f.to_owned())))
             .on_click({
                 let act = self.act(cx, move |v, window, cx| v.select(sel.clone(), window, cx));
                 move |_, window, cx| act(window, cx)
@@ -713,7 +703,7 @@ impl LibraryPanel {
     }
 
     fn list(&self, o: &Overview, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
-        let heading = |label: &str| div().mt(u(6.)).px(u(4.)).text_color(p.text_dim).font_weight(FontWeight::BOLD).child(label.to_owned());
+        let heading = |label: &str| ui::list::heading(p, label.to_owned());
         let new_row = |field: &Entity<InputState>, id: &str, skill: bool| {
             let empty = field.read(cx).value().trim().is_empty();
             div()
@@ -721,7 +711,7 @@ impl LibraryPanel {
                 .gap(u(4.))
                 .px(u(4.))
                 .py(u(2.))
-                .child(div().flex_1().min_w_0().child(Input::new(field).bg(p.surface)))
+                .child(div().flex_1().min_w_0().child(ui::field(p, Input::new(field).appearance(false))))
                 .child(ui::button(id, p, "New", !busy && !empty, self.act(cx, move |v, window, cx| v.create(skill, window, cx))))
         };
         let mut col = div().flex().flex_col().pb(u(6.));
@@ -889,7 +879,7 @@ impl LibraryPanel {
             && renamed == entry
         {
             return row
-                .child(div().w(u(240.)).child(Input::new(field).bg(p.well)))
+                .child(div().w(u(240.)).child(ui::field(p, Input::new(field).appearance(false))))
                 .child(ui::primary("lib-rename-ok", p, "Rename", !busy, self.act(cx, |v, window, cx| v.commit_rename(window, cx))))
                 .child(ui::button(
                     "lib-rename-cancel",
@@ -1232,7 +1222,6 @@ impl LibraryPanel {
                     DropItem {
                         label: label.into(),
                         chosen,
-                        tick: false,
                         enabled: !busy,
                         group: None,
                         pick: self.act(cx, move |v, _, cx| {
@@ -1374,7 +1363,7 @@ impl LibraryPanel {
 
 /// A sunken well around `content`, white (black in the dark theme).
 fn ui_well(p: &Palette, content: impl IntoElement) -> Div {
-    crate::widgets::bevel(p, false, div().size_full().bg(p.well).child(content))
+    ui::inset(p, content)
 }
 
 #[cfg(test)]

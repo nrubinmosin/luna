@@ -12,6 +12,7 @@ use crate::board::Board;
 use crate::dialogs::DialogLayer;
 use crate::font::FAMILY;
 use crate::keys::{self, CONTEXT};
+use crate::kit::face;
 use crate::models::Models;
 use crate::panels::PanelLayer;
 use crate::scale::{self, u};
@@ -19,8 +20,8 @@ use crate::selector::Selector;
 use crate::sidebar::{STRIP, Sidebar};
 use crate::status::{self, OrphanLine, StatusBar};
 use crate::title_bar::{self, TitleBar};
-use crate::widgets::button;
 use crate::workspace::StateNotice;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, StyleRefinement, Styled, Window, WindowAppearance, div,
@@ -38,6 +39,9 @@ pub struct LunaWindow {
     pub(crate) panels: Entity<PanelLayer>,
     /// The new-chat, delete, helpers and crash dialogs, over the panels.
     pub(crate) dialogs: Entity<DialogLayer>,
+    /// The kit's every part over all of it, for the `kit` shot.
+    #[cfg(feature = "shots")]
+    pub(crate) gallery: bool,
 }
 
 /// Dark, as GPUI names the system's appearances.
@@ -83,6 +87,8 @@ impl LunaWindow {
             panels: cx.new(|cx| PanelLayer::new(models.clone(), cx)),
             dialogs: cx.new(|cx| DialogLayer::new(models.clone(), window, cx)),
             models,
+            #[cfg(feature = "shots")]
+            gallery: false,
         };
         this.rescale(window, cx);
         this
@@ -244,6 +250,13 @@ impl Render for LunaWindow {
             .child(self.status_bar.clone().cached(status))
             .child(self.panels.clone())
             .child(self.dialogs.clone())
+            .map(|d| {
+                #[cfg(feature = "shots")]
+                if self.gallery {
+                    return d.child(crate::kit::gallery::gallery(&p));
+                }
+                d
+            })
     }
 }
 
@@ -264,7 +277,7 @@ fn notice(p: &crate::theme::Palette, models: &Models, n: StateNotice) -> gpui::S
                     choice => w.choose(key, choice, cx),
                 });
             })
-            .child(button(p, label))
+            .child(face(p, label))
     };
     div()
         .id(SharedString::from(format!("{key}-notice")))
@@ -275,7 +288,7 @@ fn notice(p: &crate::theme::Palette, models: &Models, n: StateNotice) -> gpui::S
         .gap(u(8.))
         .px(u(6.))
         .py(u(3.))
-        .bg(p.attention)
+        .bg(crate::kit::bar(p.attention))
         .text_color(p.on_status)
         .border_b_1()
         .border_color(p.frame)

@@ -17,8 +17,8 @@ use super::choice::{
 use super::create::{self, Make};
 use super::rows::{self, Helper, Names, Tab};
 use super::{DialogLayer, cmd};
+use crate::kit::{self as ui, Confirm, OnClick, Tone};
 use crate::models::Models;
-use crate::panels::ui::{self, Confirm, OnClick, Tone};
 use crate::panels::{ask, now_ms};
 use crate::scale::u;
 use crate::selector::Selector;
@@ -776,7 +776,7 @@ impl HelpersView {
             );
         }
         if let Some(ask) = h.ask_line() {
-            row = row.child(div().truncate().bg(p.attention).text_color(p.on_status).px(u(4.)).child(ask));
+            row = row.child(ui::capsule(p, Some((p.attention, p.on_status)), false, ask).truncate());
         }
         row.child(
             div()

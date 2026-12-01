@@ -16,9 +16,9 @@ use super::{DialogLayer, cmd};
 use crate::desktop::{Pick, PickKind};
 use crate::dto::{CodexFolderTrust, ProjectTrust};
 use crate::host::Host;
+use crate::kit::{self as ui, DropItem, Dropdown, OnClick, Tone};
 use crate::models::Models;
 use crate::panels::ask;
-use crate::panels::ui::{self, DropItem, Dropdown, OnClick, Tone};
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::state::FolderStart;
@@ -788,7 +788,7 @@ async fn fetch_models(host: &Arc<dyn Host>, account: &Account) -> (Option<Vec<Cl
 impl Render for NewChat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.models.shell.read(cx).palette();
-        let tips = crate::widgets::tips_on(window);
+        let tips = crate::kit::tips_on(window);
         let close = self.act(cx, |v, window, cx| {
             if v.may_close(cx) {
                 v.close(window, cx);
@@ -832,7 +832,18 @@ impl Render for NewChat {
 impl NewChat {
     fn folders(&self, p: &Palette, cx: &Context<Self>) -> Div {
         let offered = self.models.workspace.read(cx).offered_folders(self.also.as_deref());
-        let mut list = div().id("newchat-folders").flex().flex_col().max_h(u(132.)).overflow_y_scroll().bg(p.well).p(u(2.));
+        let mut list = div()
+            .id("newchat-folders")
+            .flex()
+            .flex_col()
+            .max_h(u(132.))
+            .overflow_y_scroll()
+            .bg(p.well)
+            .py(u(2.))
+            .rounded(u(5.))
+            .border_1()
+            .border_color(p.frame)
+            .shadow(ui::sunk());
         if offered.is_empty() {
             list = list.child(div().px(u(6.)).py(u(4.)).text_color(p.text_dim).child("Nothing here yet: browse for a folder."));
         }
@@ -847,15 +858,9 @@ impl NewChat {
             let this = cx.weak_entity();
             let this_x = cx.weak_entity();
             list = list.child(
-                div()
+                ui::list::row(p, on)
                     .id(SharedString::from(id))
                     .selector(move || sel.clone())
-                    .flex()
-                    .items_center()
-                    .gap(u(6.))
-                    .px(u(6.))
-                    .h(u(20.))
-                    .when_else(on, |d| d.bg(p.title_bg).text_color(p.title_fg), |d| d.text_color(p.text))
                     .on_click(move |_, _, cx| {
                         let _ = this.update(cx, |v, cx| v.choose_folder(&pick, cx));
                     })
@@ -957,7 +962,6 @@ impl NewChat {
                 DropItem {
                     label: self.account_label(&a, cx).into(),
                     chosen,
-                    tick: false,
                     enabled: true,
                     group: None,
                     pick: self.act(cx, move |v, _, cx| v.choose_account(a.clone(), cx)),
@@ -1135,7 +1139,6 @@ impl NewChat {
                 DropItem {
                     label: e.label.clone().into(),
                     chosen: chosen(&e.value),
-                    tick: false,
                     enabled: true,
                     group: e.group.map(SharedString::from),
                     pick: self.act(cx, move |v, _, cx| match provider {
@@ -1334,14 +1337,6 @@ fn link(id: &str, p: &Palette, label: impl Into<SharedString>, on_click: OnClick
         })
         .child(label.into())
 }
-
-trait WhenElse: Sized {
-    fn when_else(self, cond: bool, yes: impl FnOnce(Self) -> Self, no: impl FnOnce(Self) -> Self) -> Self {
-        if cond { yes(self) } else { no(self) }
-    }
-}
-
-impl<T: Styled> WhenElse for T {}
 
 #[cfg(test)]
 mod tests {

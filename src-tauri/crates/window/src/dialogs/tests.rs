@@ -416,12 +416,12 @@ fn an_effort_levels_hint_is_its_tooltip(cx: &mut TestAppContext) {
     let tip_over = |d: &mut D<'_>, selector: &'static str| {
         d.cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
         d.settle();
-        crate::widgets::SHOWN_TIP.with(|t| t.borrow_mut().clear());
+        crate::kit::tip::SHOWN_TIP.with(|t| t.borrow_mut().clear());
         let at = d.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector} drawn")).center();
         d.cx.simulate_mouse_move(at, None, Modifiers::none());
         d.cx.executor().advance_clock(Duration::from_secs(1));
         d.settle();
-        let shown = crate::widgets::SHOWN_TIP.with(|t| t.borrow().iter().map(ToString::to_string).collect::<Vec<_>>());
+        let shown = crate::kit::tip::SHOWN_TIP.with(|t| t.borrow().iter().map(ToString::to_string).collect::<Vec<_>>());
         assert_eq!(d.cx.debug_bounds("tip").is_some(), !shown.is_empty(), "{selector}");
         shown
     };

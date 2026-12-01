@@ -3,8 +3,8 @@
 use super::login::{Closed, LoginWindow};
 use super::{Account, Identity, Limits, SyncReport, SyncState};
 use crate::host::Answer;
+use crate::kit::{self as ui, Confirm, DropItem, Dropdown, OnClick, Tone};
 use crate::models::Models;
-use crate::panels::ui::{self, Confirm, DropItem, Dropdown, OnClick, Tone};
 use crate::panels::{Panel, PanelLayer, Provider, ask, cmd};
 use crate::scale::u;
 use crate::theme::Palette;
@@ -573,7 +573,7 @@ impl AccountsPanel {
                     .collect(),
                 true,
             ))
-            .child(div().flex_1().child(Input::new(&self.add_name).bg(p.well)))
+            .child(div().flex_1().child(ui::field(p, Input::new(&self.add_name).appearance(false))))
             .child(ui::primary("accounts-create", p, "Create", !empty, self.act(cx, |v, window, cx| v.create(window, cx))))
             .child(ui::button(
                 "accounts-add-cancel",
@@ -605,7 +605,7 @@ impl AccountsPanel {
                 .min_w_0()
                 .items_center()
                 .gap(u(4.))
-                .child(div().w(u(200.)).min_w(u(60.)).child(Input::new(field).bg(p.well)))
+                .child(div().w(u(200.)).min_w(u(60.)).child(ui::field(p, Input::new(field).appearance(false))))
                 .child(ui::primary(&format!("accounts-rename-ok-{i}"), p, "Rename", true, self.act(cx, |v, _, cx| v.commit_rename(cx))))
                 .child(ui::button(
                     &format!("accounts-rename-cancel-{i}"),
@@ -628,8 +628,8 @@ impl AccountsPanel {
             .flex()
             .items_center()
             .gap(u(6.))
-            .child(div().size(u(10.)).flex_none().bg(dot).border_1().border_color(p.frame))
-            .child(div().flex_none().px(u(4.)).bg(p.title_bg).text_color(p.title_fg).child(a.provider.label()))
+            .child(ui::dot(p, dot, 10.))
+            .child(ui::badge(p, None, a.provider.label()))
             .child(name)
             .child(div().flex_1())
             .child(div().flex_none().text_color(p.text_dim).child(state))
@@ -686,7 +686,17 @@ impl AccountsPanel {
                 v.set_agents_may(&toggle, !now, cx);
             }),
         );
-        let mut card = div().flex().flex_col().gap(u(2.)).p(u(6.)).border_1().border_color(p.frame).bg(p.surface).child(head);
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(u(2.))
+            .p(u(8.))
+            .rounded(u(ui::R_FRAME - 2.))
+            .border_1()
+            .border_color(p.frame)
+            .bg(p.surface)
+            .shadow(ui::lifted())
+            .child(head);
         card = card.child(div().flex().items_center().gap(u(12.)).child(div().flex_1().min_w_0().child(place)).child(switch));
         if let Some(block) = &a.blocked {
             let text = chrono::DateTime::from_timestamp_millis(block.last_seen_at_ms).map_or_else(
@@ -741,7 +751,6 @@ impl AccountsPanel {
             let mut items = vec![DropItem {
                 label: "- no parent -".into(),
                 chosen: parent.is_none(),
-                tick: false,
                 enabled: true,
                 group: None,
                 pick: self.act(cx, move |v, _, cx| v.set_parent(prov, None, cx)),
@@ -751,7 +760,6 @@ impl AccountsPanel {
                 DropItem {
                     label: a.name.clone().into(),
                     chosen: parent.as_deref() == Some(a.name.as_str()),
-                    tick: false,
                     enabled: true,
                     group: None,
                     pick: self.act(cx, move |v, _, cx| v.set_parent(prov, Some(name.clone()), cx)),

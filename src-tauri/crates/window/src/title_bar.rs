@@ -21,13 +21,13 @@
 //! buttons' place.
 
 use crate::dto::ThemePref;
+use crate::kit::{self, Button, Line, MenuItem, Segment, Segmented, bar as bar_ground, face, menu, tips_on, toggle};
 use crate::models::{Models, Shell};
 use crate::panels::{self, Panel};
 use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::state::{BOARDS, board_label};
 use crate::theme::Palette;
-use crate::widgets::{Tipped, bar as bar_ground, button, close_button, segment, tips_on, toggle};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Bounds, Context, Element, ElementId, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Image, ImageFormat, InspectorElementId,
@@ -254,24 +254,30 @@ impl Render for TitleBar {
         let (board, layout, auto_tile) = (state.board, state.layout(), state.auto_tile);
         let ws = self.models.workspace.clone();
         // The boards and the layouts each a row of joined segments.
-        let boards = div().flex().flex_none().children((0..BOARDS).map(|b| {
+        let mut boards = Segmented::new();
+        for b in 0..BOARDS {
             let ws = ws.clone();
-            div()
-                .id(("board", b))
-                .selector(move || format!("board-{}", b + 1))
-                .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.set_board(b, cx)))
-                .tip(tips, &p, vec![format!("Board {}", board_label(b)).into()])
-                .child(segment(&p, b == board, b == 0, b + 1 == BOARDS, board_label(b)))
-        }));
-        let layouts = div().flex().flex_none().children((1..=4).map(|n| {
+            boards = boards.segment(Segment {
+                id: format!("board-{}", b + 1),
+                label: board_label(b).into(),
+                on: b == board,
+                tip: Some(vec![format!("Board {}", board_label(b)).into()]),
+                on_click: Rc::new(move |_, cx| ws.update(cx, |w, cx| w.set_board(b, cx))),
+            });
+        }
+        let boards = boards.render(&p, tips);
+        let mut layouts = Segmented::new();
+        for n in 1..=4 {
             let ws = ws.clone();
-            div()
-                .id(("layout", n))
-                .selector(move || format!("layout-{n}"))
-                .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.set_layout(n, cx)))
-                .tip(tips, &p, vec![layout_name(n).into()])
-                .child(segment(&p, n == layout, n == 1, n == 4, layout_glyph(n)))
-        }));
+            layouts = layouts.segment(Segment {
+                id: format!("layout-{n}"),
+                label: layout_glyph(n).into(),
+                on: n == layout,
+                tip: Some(vec![layout_name(n).into()]),
+                on_click: Rc::new(move |_, cx| ws.update(cx, |w, cx| w.set_layout(n, cx))),
+            });
+        }
+        let layouts = layouts.render(&p, tips);
         let clear = {
             let ws = ws.clone();
             div()
@@ -279,7 +285,7 @@ impl Render for TitleBar {
                 .selector(|| "clear-board".into())
                 .flex_none()
                 .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.clear_board(cx)))
-                .child(button(&p, "Clear board"))
+                .child(face(&p, "Clear board"))
         };
         let auto = {
             let ws = ws.clone();
@@ -296,7 +302,7 @@ impl Render for TitleBar {
             .selector(|| "theme".into())
             .flex_none()
             .on_click(move |_, _, cx| models.cycle_theme(cx))
-            .child(button(&p, theme_label(pref, compact)));
+            .child(face(&p, theme_label(pref, compact)));
 
         let panels = self.panels_menu(&p, narrow.then_some(auto_tile), cx);
 
@@ -320,61 +326,39 @@ impl TitleBar {
     /// the page keeps it. On a narrow window (`auto_tile` is then the
     /// setting's state) Clear board and Auto-tile are its rows too.
     fn panels_menu(&self, p: &Palette, auto_tile: Option<bool>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let row = |id: &'static str, label: &'static str| {
-            div().id(id).selector(move || id.into()).px(u(8.)).py(u(2.)).bg(p.surface).text_color(p.text).whitespace_nowrap().child(label)
+        // Each line closes the menu, then does its part.
+        let bar = cx.entity().downgrade();
+        let line = |id: &'static str, label: &'static str, run: Rc<dyn Fn(&mut Window, &mut App)>| {
+            let bar = bar.clone();
+            Line::Item(MenuItem::new(
+                id,
+                label,
+                Rc::new(move |window, cx| {
+                    let _ = bar.update(cx, |this, cx| {
+                        this.menu = false;
+                        cx.notify();
+                    });
+                    run(window, cx);
+                }),
+            ))
         };
-        let mut rows: Vec<gpui::AnyElement> =
-            [("title-library", Panel::Library, "Library"), ("title-accounts", Panel::Accounts, "Accounts")]
-                .map(|(id, panel, label)| {
-                    row(id, label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.menu = false;
-                            cx.notify();
-                            panels::open(panel, window, cx);
-                        }))
-                        .into_any_element()
-                })
-                .into();
+        let mut lines = vec![
+            line("title-library", "Library", Rc::new(|window, cx| panels::open(Panel::Library, window, cx))),
+            line("title-accounts", "Accounts", Rc::new(|window, cx| panels::open(Panel::Accounts, window, cx))),
+        ];
         if let Some(on) = auto_tile {
+            lines.push(Line::Rule);
             let ws = self.models.workspace.clone();
-            rows.push(
-                row("clear-board", "Clear board")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.menu = false;
-                        cx.notify();
-                        ws.update(cx, |w, cx| w.clear_board(cx));
-                    }))
-                    .into_any_element(),
-            );
+            lines.push(line("clear-board", "Clear board", Rc::new(move |_, cx| ws.update(cx, |w, cx| w.clear_board(cx)))));
             let ws = self.models.workspace.clone();
-            rows.push(
-                row("auto-tile", auto_label(on, false))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.menu = false;
-                        cx.notify();
-                        ws.update(cx, |w, cx| w.set_auto_tile(!on, cx));
-                    }))
-                    .into_any_element(),
-            );
+            lines.push(line("auto-tile", auto_label(on, false), Rc::new(move |_, cx| ws.update(cx, |w, cx| w.set_auto_tile(!on, cx)))));
         }
-        let list = div()
-            .id("title-menu-list")
-            .selector(|| "title-menu-list".into())
-            .absolute()
-            .top(u(22.))
-            .right(u(0.))
-            .flex()
-            .flex_col()
-            .py(u(2.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.hi)
-            .occlude()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+        let list = menu("title-menu-list", p, u(150.), lines).absolute().top(u(kit::H + 4.)).right(u(0.)).on_mouse_down_out(cx.listener(
+            |this, _, _, cx| {
                 this.menu = false;
                 cx.notify();
-            }))
-            .children(rows);
+            },
+        ));
         div()
             .id("title-menu")
             .selector(|| "title-menu".into())
@@ -384,7 +368,7 @@ impl TitleBar {
                 this.menu = !this.menu;
                 cx.notify();
             }))
-            .child(button(p, "Menu"))
+            .child(Button::new("", "Menu").on(self.menu).face(p))
             .children(self.menu.then(|| deferred(list).with_priority(1)))
     }
 }
@@ -433,7 +417,8 @@ fn window_buttons(p: &Palette, controls: &Controls) -> Vec<gpui::AnyElement> {
         return Vec::new();
     }
     let part = |id: &'static str, area: WindowControlArea, label: &'static str| {
-        let face = if matches!(area, WindowControlArea::Close) { close_button(p, label) } else { button(p, label) };
+        let kind = if matches!(area, WindowControlArea::Close) { kit::Kind::Danger } else { kit::Kind::Plain };
+        let face = Button::new("", label).kind(kind).face(p);
         div()
             .id(id)
             .selector(move || id.into())

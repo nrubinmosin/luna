@@ -11,7 +11,7 @@ use super::rows::{self, AtStake, Choices, Helper, Line};
 use super::{DialogLayer, cmd};
 use crate::models::Models;
 use crate::panels::ask;
-use crate::panels::ui::{self, OnClick, Tone};
+use crate::kit::{self as ui, OnClick, Tone};
 use crate::scale::u;
 use crate::state::Chat;
 use gpui::{

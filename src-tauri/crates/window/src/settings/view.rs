@@ -3,14 +3,13 @@
 use super::{AccountsRoot, COPY_ON_SELECT, CliState, CliStatus, CliVersions, HelperSettings, Page, RolledBack};
 use crate::desktop::{Pick, PickKind};
 use crate::dto::LinkState;
+use crate::kit::{self as ui, Confirm, OnClick, Tone};
 use crate::models::Models;
-use crate::panels::ui::{self, Confirm, OnClick, Tone};
 use crate::panels::{NewChatStart, PanelLayer, Prefs, Provider, ask, cmd};
 use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::status::Update;
 use crate::theme::Palette;
-use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement,
     Styled, Subscription, WeakEntity, Window, div,
@@ -349,27 +348,22 @@ impl Render for SettingsPanel {
             .flex_col()
             .flex_none()
             .w(u(170.))
-            .gap(u(2.))
+            .py(u(4.))
+            .bg(p.well)
+            .rounded(u(ui::R_FRAME - 2.))
+            .border_1()
+            .border_color(p.frame)
             .children(Page::ALL.map(|page| {
                 let chosen = page == self.page;
                 let id = format!("settings-page-{}", page.key());
                 let selector = id.clone();
-                div()
-                    .id(SharedString::from(id))
-                    .selector(move || selector.clone())
-                    .px(u(6.))
-                    .h(u(20.))
-                    .flex()
-                    .items_center()
-                    .when(chosen, |d| d.bg(p.title_bg).text_color(p.title_fg).font_weight(FontWeight::BOLD))
-                    .child(page.title())
-                    .on_click({
-                        let act = self.act(cx, move |v, _, cx| v.show_page(page, cx));
-                        move |_, window, cx| act(window, cx)
-                    })
+                ui::list::label_row(&p, chosen, page.title()).id(SharedString::from(id)).selector(move || selector.clone()).on_click({
+                    let act = self.act(cx, move |v, _, cx| v.show_page(page, cx));
+                    move |_, window, cx| act(window, cx)
+                })
             }))
             .child(div().flex_1())
-            .child(ui::note(&p, format!("Luna {}", self.version.as_deref().unwrap_or("-"))));
+            .child(ui::note(&p, format!("Luna {}", self.version.as_deref().unwrap_or("-"))).px(u(10.)));
         let page = match self.page {
             Page::General => self.general(&p, cx),
             Page::Chats => self.chats(&p, cx),
@@ -473,7 +467,7 @@ impl SettingsPanel {
                         self.act(cx, |v, _, cx| v.set_root(String::new(), cx)),
                     )),
             ))
-            .child(ui::path_text(p, root.map(|r| r.path).unwrap_or_else(|| "...".into())))
+            .child(ui::path_text(p, root.map(|r| r.path).unwrap_or_else(|| "…".into())))
     }
 
     fn chats(&self, p: &Palette, cx: &Context<Self>) -> Div {
@@ -591,7 +585,7 @@ impl SettingsPanel {
         let roots = self.trusted.clone();
         let mut list = div().flex().flex_col();
         match &roots {
-            None => list = list.child(ui::note(p, "...")),
+            None => list = list.child(ui::note(p, "…")),
             Some(r) if r.is_empty() => list = list.child(ui::note(p, "No trusted folders: Codex asks in every project.")),
             Some(r) => {
                 for (i, root) in r.iter().enumerate() {
