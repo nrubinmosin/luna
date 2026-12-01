@@ -11,11 +11,11 @@
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::theme::Palette;
-use crate::widgets::{Tipped, bar as bar_ground, cast, gloss, lifted, sunk};
+use crate::widgets::{Tipped, bar as bar_ground, cast, gloss, lifted, shine, sunk};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, relative, rgb,
+    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, px, relative, rgb,
 };
 use std::rc::Rc;
 
@@ -96,6 +96,7 @@ fn face(id: &str, p: &Palette, label: SharedString, enabled: bool, main: bool, o
         (true, false) => (p.surface, p.text),
     };
     let inner = div()
+        .relative()
         .flex()
         .items_center()
         .justify_center()
@@ -109,7 +110,8 @@ fn face(id: &str, p: &Palette, label: SharedString, enabled: bool, main: bool, o
         .text_color(fg)
         .font_weight(FontWeight::BOLD)
         .whitespace_nowrap()
-        .child(label);
+        .child(shine(p, enabled && main, u(3.)))
+        .child(div().relative().child(label));
     let selector = id.to_owned();
     div().id(id_of(id)).selector(move || selector.clone()).flex_none().child(inner).when(enabled, |d| {
         d.on_click(move |_, window, cx| {
@@ -190,7 +192,9 @@ pub fn segmented_tipped(
             (true, true) => p.sel_fg,
             (true, false) => p.text,
         };
+        let glass = shine(p, chosen, u(3.)).when(i > 0, |d| d.rounded_tl(px(0.))).when(i < last, |d| d.rounded_tr(px(0.)));
         let inner = div()
+            .relative()
             .flex()
             .items_center()
             .px(u(8.))
@@ -205,7 +209,8 @@ pub fn segmented_tipped(
             .text_color(fg)
             .when(chosen, |d| d.font_weight(FontWeight::BOLD))
             .whitespace_nowrap()
-            .child(label);
+            .child(glass)
+            .child(div().relative().child(label));
         let selector = format!("{id}-{i}");
         let sel = selector.clone();
         div()

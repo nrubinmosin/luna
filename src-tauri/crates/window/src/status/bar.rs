@@ -19,7 +19,7 @@ use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::theme::Palette;
 use crate::title_bar::NARROW_BELOW;
-use crate::widgets::{bar, bevel, button, cast, gloss, tag, toggle};
+use crate::widgets::{bar, button, cast, gloss, lifted, shine, sunk, tag, toggle};
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, deferred, div,
@@ -68,12 +68,29 @@ impl StatusBar {
     }
 }
 
-/// A field of the bar: sunken for a reading, raised for what a click does,
-/// `fill` a status fill with its text where the field is loud.
+/// A field of the bar: sunken for a reading, raised (glossy, lifted) for
+/// what a click does, and where it is loud a capsule in `fill`, a status
+/// fill with its text, under the glass.
 fn field(p: &Palette, raised: bool, fill: Option<(Hsla, Hsla)>, content: impl IntoElement) -> Div {
     let (bg, fg) = fill.unwrap_or((p.surface, p.text_dim));
-    let inner = div().flex().items_center().gap(u(5.)).px(u(6.)).h(u(18.)).bg(bg).text_color(fg).whitespace_nowrap().child(content);
-    bevel(p, raised, if fill.is_some() { inner.font_weight(FontWeight::BOLD) } else { inner })
+    let base = div()
+        .relative()
+        .flex()
+        .items_center()
+        .gap(u(5.))
+        .px(u(7.))
+        .h(u(20.))
+        .border_1()
+        .border_color(p.frame)
+        .text_color(fg)
+        .whitespace_nowrap();
+    let base = match (fill.is_some(), raised) {
+        (true, _) => base.rounded_full().bg(gloss(bg)).font_weight(FontWeight::BOLD).child(shine(p, true, u(9.))),
+        (false, true) => base.rounded(u(4.)).bg(gloss(bg)).shadow(lifted()).child(shine(p, false, u(3.))),
+        (false, false) => base.rounded(u(4.)).bg(bg).shadow(sunk()),
+    };
+    let base = if raised && fill.is_some() { base.shadow(lifted()) } else { base };
+    base.child(div().relative().flex().items_center().gap(u(5.)).child(content))
 }
 
 /// A small framed dot: a status.
