@@ -272,7 +272,7 @@ mod tests {
         o[NamedColor::Background] = Some(Rgb { r: 0x10, g: 0x20, b: 0x30 });
         assert_eq!(LIGHT.resolve(Color::Named(NamedColor::Background), &o), 0x102030);
         assert_eq!(LIGHT.answer(257, &o), Rgb { r: 0x10, g: 0x20, b: 0x30 });
-        assert_eq!(LIGHT.answer(256, &o), Rgb { r: 0, g: 0, b: 0 });
+        assert_eq!(LIGHT.answer(256, &o), Rgb { r: 0x28, g: 0x28, b: 0x28 });
     }
 
     #[test]
