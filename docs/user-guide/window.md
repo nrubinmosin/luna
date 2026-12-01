@@ -165,8 +165,8 @@ one whose sidebar is empty.
 **Sidebar.** The chats of the board on screen, by the folder they were
 started from; a folder's header folds it away or opens it, and its **+**
 button opens the new-chat dialog on that folder. A row shows the
-chat's status as a colored square (green working, yellow waiting for you,
-blue busy in the background, plain resting), a draft left in its composer,
+chat's status as a colored dot (green working, yellow waiting for you,
+aqua busy in the background, plain resting), a draft left in its composer,
 and its pane's number, or, with one pane, its number in the list (what
 Ctrl+digit reaches). The selected chat's row has **Rename** and **Delete**.
 Rest the pointer on a row (or a square of the strip) for the chat's full

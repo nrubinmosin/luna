@@ -1655,13 +1655,17 @@ stands for the folder the picker would return.
 
 Two palettes (`theme.rs`) from Gruvbox's hard contrast, dark and light
 (ADR-0036): warm grounds, Gruvbox's bright accents as status fills with its
-darkest ground as text on them, 1 px bevels. Body text is at 7:1 or better,
-text on a status fill at 4.5:1 (a test holds both). The theme is system, light or dark, as on the page, and system
+darkest ground as text on them. The parts (`widgets.rs`) are glossy:
+buttons rounded and lit from above with a small shadow, a choice that is on
+(a board, a layout, the active pane's bar, the active chat's row) in
+Gruvbox's aqua-blue as a gel, status chips as capsules and dots, bars on a
+gradient, sunken fields in 1 px bevels. Body text is at 7:1 or better, text
+on a status fill and on the gel at 4.5:1 (a test holds them). The theme is system, light or dark, as on the page, and system
 follows the window's appearance. The import takes 0.19's `luna.theme`
 (the same three names) where `window.json` keeps no theme, and the window
 shows it at once (`ThemeTaken`, `Shell::take_imported`) unless the theme
 button was pressed meanwhile. gpui-component's theme is set to match
-(colors, square corners, no shadow, no motion, a steady caret), for the
+(colors, the buttons' rounding, no shadow, no motion, a steady caret), for the
 widgets of it the window hosts later.
 
 One font for the whole window, Cascadia Mono, carried in the exe

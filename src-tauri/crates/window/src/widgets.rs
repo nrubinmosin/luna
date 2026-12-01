@@ -1,5 +1,6 @@
-//! The small parts every view is built of: 1 px bevels and buttons in them,
-//! a chat's status as a fill, and tooltips.
+//! The small parts every view is built of (ADR-0036): glossy, rounded
+//! buttons, a gel for what is on, 1 px bevels for sunken fields, a chat's
+//! status as a capsule or a dot, the bars' gradient, and tooltips.
 
 use crate::font::FAMILY;
 use crate::scale::{self, u};
@@ -7,8 +8,8 @@ use crate::selector::Selector;
 use crate::state::Status;
 use crate::theme::Palette;
 use gpui::{
-    AnyView, App, Div, FontWeight, Hsla, IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, TextRun,
-    Window, div, font, px,
+    AnyView, App, Background, BoxShadow, Div, FontWeight, Hsla, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, TextRun, Window, div, font, hsla, linear_color_stop, linear_gradient, point, px,
 };
 use gpui_component::tooltip::Tooltip;
 
@@ -25,42 +26,57 @@ pub fn bevel(p: &Palette, raised: bool, content: Div) -> Div {
         .child(content.flex_1().min_w_0().border_t_1().border_l_1().border_color(tl))
 }
 
-/// A raised button's face with its label, bold, 18 px high.
-pub fn button(p: &Palette, label: impl IntoElement) -> Div {
-    bevel(
-        p,
-        true,
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(u(8.))
-            .h(u(18.))
-            .bg(p.surface)
-            .text_color(p.text)
-            .font_weight(FontWeight::BOLD)
-            .whitespace_nowrap()
-            .child(label),
-    )
+/// `c` lighter (`dl` > 0) or darker by `dl` of lightness.
+pub fn shade(c: Hsla, dl: f32) -> Hsla {
+    hsla(c.h, c.s, (c.l + dl).clamp(0., 1.), c.a)
 }
 
-/// A button's face pressed in: a choice that is on (a board, a layout).
+/// A face lit from above: `c` a shade lighter at the top, a shade darker at
+/// the bottom.
+pub fn gloss(c: Hsla) -> Background {
+    linear_gradient(180., linear_color_stop(shade(c, 0.07), 0.), linear_color_stop(shade(c, -0.04), 1.))
+}
+
+/// A bar's ground (the title bar, a pane's, a panel's head): `c` lit from
+/// above, as gloss is, less steeply.
+pub fn bar(c: Hsla) -> Background {
+    linear_gradient(180., linear_color_stop(shade(c, 0.05), 0.), linear_color_stop(c, 1.))
+}
+
+/// The small shadow a raised control casts.
+pub fn lifted() -> Vec<BoxShadow> {
+    vec![BoxShadow { color: hsla(0., 0., 0., 0.3), offset: point(px(0.), px(1.)), blur_radius: px(1.), spread_radius: px(0.), inset: false }]
+}
+
+/// The shade a control pressed in holds inside its edge.
+fn sunk() -> Vec<BoxShadow> {
+    vec![BoxShadow { color: hsla(0., 0., 0., 0.35), offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.), inset: true }]
+}
+
+/// A button's face: 18 px high, rounded, bold, its label centered.
+fn face(p: &Palette, label: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(u(8.))
+        .h(u(18.))
+        .rounded(u(4.))
+        .border_1()
+        .border_color(p.frame)
+        .font_weight(FontWeight::BOLD)
+        .whitespace_nowrap()
+        .child(label)
+}
+
+/// A raised button: lit from above, casting a small shadow.
+pub fn button(p: &Palette, label: impl IntoElement) -> Div {
+    face(p, label).bg(gloss(p.surface)).text_color(p.text).shadow(lifted())
+}
+
+/// A choice that is on (a board, a layout): the gel, pressed in.
 pub fn pressed(p: &Palette, label: impl IntoElement) -> Div {
-    bevel(
-        p,
-        false,
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(u(8.))
-            .h(u(18.))
-            .bg(p.well)
-            .text_color(p.text)
-            .font_weight(FontWeight::BOLD)
-            .whitespace_nowrap()
-            .child(label),
-    )
+    face(p, label).bg(gloss(p.sel_bg)).text_color(p.sel_fg).shadow(sunk())
 }
 
 /// A button, raised or pressed in by `on`.
@@ -81,7 +97,7 @@ pub fn status_fill(p: &Palette, status: Status) -> (Hsla, Hsla) {
     }
 }
 
-/// A chat's status as a small framed chip with its word.
+/// A chat's status as a small capsule with its word.
 pub fn status_chip(p: &Palette, status: Status) -> Div {
     let (bg, fg) = status_fill(p, status);
     div()
@@ -90,7 +106,8 @@ pub fn status_chip(p: &Palette, status: Status) -> Div {
         .h(u(16.))
         .flex()
         .items_center()
-        .bg(bg)
+        .rounded_full()
+        .bg(gloss(bg))
         .text_color(fg)
         .border_1()
         .border_color(p.frame)
@@ -99,10 +116,10 @@ pub fn status_chip(p: &Palette, status: Status) -> Div {
         .child(status.word().to_uppercase())
 }
 
-/// A chat's status as a square, where a word does not fit.
+/// A chat's status as a dot, where a word does not fit.
 pub fn status_square(p: &Palette, status: Status) -> Div {
     let (bg, _) = status_fill(p, status);
-    div().flex_none().w(u(10.)).h(u(10.)).bg(bg).border_1().border_color(p.frame)
+    div().flex_none().w(u(10.)).h(u(10.)).rounded_full().bg(gloss(bg)).border_1().border_color(p.frame)
 }
 
 /// A small framed tag: a draft, a pane's number.
@@ -117,7 +134,8 @@ pub fn tag(p: &Palette, fill: Option<Hsla>, label: impl IntoElement) -> Div {
         .h(u(16.))
         .flex()
         .items_center()
-        .bg(bg)
+        .rounded(u(3.))
+        .bg(gloss(bg))
         .text_color(fg)
         .border_1()
         .border_color(p.frame)
@@ -197,8 +215,8 @@ fn tip(p: &Palette, lines: Vec<SharedString>) -> impl Fn(&mut Window, &mut App) 
             .bg(p.surface)
             .text_color(p.text)
             .border_color(p.frame)
-            .rounded_none()
-            .shadow_none()
+            .rounded(u(4.))
+            .shadow(lifted())
             .text_size(size)
             .build(window, cx)
     }

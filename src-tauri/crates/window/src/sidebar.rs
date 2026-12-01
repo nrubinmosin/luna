@@ -20,7 +20,7 @@ use crate::scale::u;
 use crate::selector::Selector;
 use crate::state::{Chat, Folder, Status, board_label};
 use crate::theme::Palette;
-use crate::widgets::{Tipped, button, status_square, tag, tips_on};
+use crate::widgets::{Tipped, bar, button, status_square, tag, tips_on};
 use crate::workspace::{Live, Workspace};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -98,7 +98,8 @@ impl Sidebar {
         } else {
             (number.filter(|n| *n <= 9), state.seat(0) == Some(chat.id.as_str()))
         };
-        let (bg, fg) = if active { (p.title_bg, p.title_fg) } else { (p.well, p.text) };
+        // The active chat's row is the gel, as a source list's selection.
+        let (bg, fg) = if active { (bar(p.sel_bg), p.sel_fg) } else { (p.well.into(), p.text) };
         let id = chat.id.clone();
         let name: AnyElement = match &self.renaming {
             Some(r) if r.chat == chat.id => {

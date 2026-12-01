@@ -33,7 +33,7 @@ use crate::selector::Selector;
 use crate::state::{Chat, Peek, SPLIT_MAX, SPLIT_MIN, Split, Splits, WindowState, folder_leaf};
 use crate::term::TermPane;
 use crate::theme::Palette;
-use crate::widgets::{Tipped, button, status_chip, tag, tips_on};
+use crate::widgets::{Tipped, bar as bar_ground, button, status_chip, tag, tips_on};
 use crate::workspace::{Live, Workspace, provider_label};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -407,7 +407,8 @@ impl Board {
         let Some(chat) = state.find(id) else { return div().into_any_element() };
         let live: Live = ws.live(id);
         let status = ws.shown_status(chat, cx);
-        let (bg, fg) = if active { (p.title_bg, p.title_fg) } else { (p.text_dim, p.surface) };
+        // The active pane's bar is the gel; the others are plain bars.
+        let (bg, fg) = if active { (p.sel_bg, p.sel_fg) } else { (p.surface, p.text_dim) };
         let key = match at {
             MenuAt::Pane(i) => format!("pane-{}", i + 1),
             MenuAt::Peek => "peek".into(),
@@ -462,7 +463,7 @@ impl Board {
             .gap(u(4.))
             .px(u(4.))
             .h(u(24.))
-            .bg(bg)
+            .bg(bar_ground(bg))
             .text_color(fg)
             .border_b_1()
             .border_color(p.frame)
