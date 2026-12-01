@@ -139,7 +139,7 @@ and the fake host over `FakeDesktop`:
 
 `Pending` futures are made off the window's thread; a picker's is awaited on
 it (macOS runs dialogs there). Commands beside `cmd::ALL`/`SENT`, in
-`desktop::cmd`: `tray_awake` `{ holders }` (sent; the page's own), and
+`desktop::cmd`: `tray_awake` `{ status }` (sent; the page's own), and
 `update_check` (`UpdateCheck { current, offer: { version, notes, pubDate,
 coreFingerprint, generation } }`), `update_download` `{ generation }`
 (`{ version, coreFingerprint }`, the fingerprint null where the signature
@@ -201,8 +201,8 @@ there is placed by that display alone, which this does not touch.
 The tray lives on the window's thread (a `thread_local` in
 native/desktop.rs), made once the window is open and dropped as the app
 quits; `tray_awake` reaches it there. The status bar's model sends it, working out
-the awake dot and who holds the PC from `power://state` and the chats' names
-as the page's power chip did (below). The session's end goes through
+the awake dot and the hold's word from `power://state` as the power chip does
+(below). The session's end goes through
 `sysmenu::exit_with_session`, hooked on every top-level window of
 that thread (the window, gpui's hidden platform window, the tray's),
 whichever Windows tells first. The hook first drains the host's writers
@@ -1067,8 +1067,9 @@ you"); sessions stopped on a usage limit or another error are listed apart, as
 counted as done. The chip reads "awake · N" while held,
 "<action> when done" while armed (with "· draining" and "· N waiting for
 you"), and "<action> in Ns" with a Cancel while counting down. The tray's
-awake dot (`tray_awake { holders }`) is told when who-holds-the-PC changes,
-by the chats' names, and the plain icon once at start.
+awake dot (`tray_awake { status }`) is told when the hold's word changes
+(`awake · 2`, `power::awake`; who holds the PC is the chip's panel's to
+say), and the plain icon once at start.
 
 ## The terminal pane
 

@@ -251,7 +251,7 @@ pub struct Vitals {
     popover: Option<Popover>,
     arm: Arm,
     /// What the tray was last told of the awake hold (`tray_awake`'s
-    /// holders): None before the first time.
+    /// status): None before the first time.
     tray_told: Option<Option<String>>,
     /// The usage as the core was last sent it (`account_usage`).
     usage_told: Option<String>,
@@ -400,7 +400,7 @@ impl Vitals {
         self.check(false, cx);
         self.on_workspace(cx);
         self.on_core(cx);
-        self.tell_tray(cx);
+        self.tell_tray();
     }
 
     fn notify(&mut self, cx: &mut Context<Self>) {
@@ -612,7 +612,7 @@ impl Vitals {
             }
         }
         if self.power.holding {
-            self.tell_tray(cx);
+            self.tell_tray();
         }
     }
 
@@ -962,7 +962,7 @@ impl Vitals {
         if changed {
             self.recount(cx);
             self.sync_tick(cx);
-            self.tell_tray(cx);
+            self.tell_tray();
             self.notify(cx);
         }
         true
@@ -999,14 +999,14 @@ impl Vitals {
         }));
     }
 
-    /// The tray's awake dot and who holds the PC: told when it changes, the
-    /// plain icon the first time.
-    fn tell_tray(&mut self, cx: &mut Context<Self>) {
-        let held = power::tray_holders(&self.power, |id| self.chat_name(id, cx));
+    /// The tray's awake dot and the hold in its tooltip: told when it
+    /// changes, the plain icon the first time.
+    fn tell_tray(&mut self) {
+        let held = power::awake(&self.power);
         if self.tray_told.as_ref() == Some(&held) {
             return;
         }
-        if let Err(e) = self.host.send(desktop::cmd::TRAY_AWAKE, json!({ "holders": held })) {
+        if let Err(e) = self.host.send(desktop::cmd::TRAY_AWAKE, json!({ "status": held })) {
             return log::warn!("tray_awake: {e}");
         }
         self.tray_told = Some(held);

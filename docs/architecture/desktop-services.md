@@ -54,9 +54,9 @@ Every callback should hand its work to the window's loop and return.
 
 **Tray.** The icon is `icons/32x32.png` decoded to RGBA; the tooltip is
 the product name ("Luna", or "Luna Test" for the test build); the menu is Open, Restart window, Quit, its right click's; a left
-click opens the window. `set_awake(Some(holders))` puts an amber dot on the
-icon and says in the tooltip who holds the PC awake (cut at Windows' 127
-characters); `None` puts the plain icon back.
+click opens the window. `set_awake(Some(status))` puts an amber dot on the
+icon and the hold in the tooltip, as the power chip words it ("Luna — awake
+· 2"; cut at Windows' 127 characters); `None` puts the plain icon back.
 
 **Notifications.** `Notice { title, body, chat_id, sound }`. On Windows,
 notifications use `tauri-winrt-notification` (the crate under
