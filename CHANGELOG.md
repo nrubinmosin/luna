@@ -8,6 +8,42 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-01
+
+Luna has a new look: warm Gruvbox colors in both themes and glossy,
+rounded controls that light up under the pointer, in every window.
+
+### Changed
+
+- The window and its terminals are painted in Gruvbox, warmer and with more
+  contrast in both themes; terminal text a CLI paints too faint is raised to
+  7:1 against its background (4.5:1 for dim text).
+- Every control is drawn from one set of parts: buttons, menus, drop-downs,
+  lists, fields and boxes to tick are rounded and glossy, with a glass
+  highlight; what is chosen or main is aqua-blue, what deletes or closes is
+  red. Boards and layouts are one segmented control each, panes are rounded
+  cards, and the title bar shows Luna's icon.
+- Buttons, segments and rows light up under the pointer and sink while
+  pressed, easing in and out; a dialog fades in, a question over a panel
+  comes down as a sheet, and the status bar's panels rise into place.
+- The status bar's counts are always capsules, **+ New chat** sits at the
+  foot of the sidebar, and folders in it open with a triangle.
+- The background helpers popover opens at what opened it: under a pane's
+  helpers tag, or over the status bar's background count, and a click
+  outside it closes it. Each helper is a card with its state and how long
+  its turn has run, its model, effort and account, what it is doing now,
+  its question, the start of its task (a click shows more), the jobs it
+  left running and whose it is.
+- A pane's title bar shows the chat's folder right after its name, and the
+  folder is the last of the details to be cut short.
+- The tray icon's tooltip says only that the PC is held awake and by how
+  many sessions, as the power chip does, instead of listing them.
+
+### Fixed
+
+- On Windows, opening or closing an overlay such as NVIDIA's (Alt+Z) no
+  longer lets the desktop show through parts of Luna's window.
+
 ## [0.24.1] - 2026-12-01
 
 Deleting a chat no longer keeps you waiting: the dialog closes at once
@@ -2338,7 +2374,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.24.1...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/nrubinmosin/luna/compare/v0.24.1...v0.25.0
 [0.24.1]: https://github.com/nrubinmosin/luna/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/nrubinmosin/luna/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/nrubinmosin/luna/compare/v0.22.0...v0.23.0
