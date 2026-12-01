@@ -1588,9 +1588,15 @@ it closes, the keyboard goes back to the terminal it belongs in.
   `Seams::helpers`) and a pane's helpers chip (that chat's, through
   `dialogs::open_helpers_from`): a chat's helpers (its helpers' helpers with
   them), or all of them with no chat. It hangs from the control that opened
-  it: each opener carries `dialogs::opener(name)`, a canvas that notes its
-  bounds in a global by name every layout and redraws an open popover when
-  they move; `place` puts the popover under the control, or over it where it
+  it: each opener carries `dialogs::opener(owner, name)` (a pane's chip
+  named by its pane and chat, `pane_opener`), which marks it there as its
+  view renders and notes its bounds as it is laid out; the view's render
+  starts with `openers_of(owner)`, so a chip it no longer draws (its chat's
+  last helper gone, the chat moved) is gone, not kept at its last bounds,
+  and the popover stands in the bottom right corner instead. Presence goes
+  by render, not by frame: the board and the status bar are cached views,
+  which draw again without rendering. An open popover is redrawn when its
+  opener moves or goes. `place` puts the popover under the control, or over it where it
   does not fit under and there is more room above (the count, a bottom pane's
   chip on a low window), its right edge on the control's where that leaves
   it in the window, else its left edge on the control's left, at most as tall
@@ -1612,8 +1618,9 @@ it closes, the keyboard goes back to the terminal it belongs in.
   (`Helper::status`, as a chat's status is colored) with its turn's length
   (`turn_line`), its name, setup, what it does now (`now_line`: when it was
   last active at work, how long it has been idle), what it asks as an
-  attention `kit::alert`, its task in two lines (`line_clamp`; a click shows
-  it whole, kept per helper in the view), and how many jobs it left running
+  attention `kit::alert`, the task preview the core sends (its first line,
+  cut at `TASK_CHARS`) clamped to two lines (`line_clamp`; a click lifts the
+  clamp, kept per helper in the view), and how many jobs it left running
   and whose it is (`Helper::ownership_line`: who watches it,
   from the row's `watchedBy`, and who manages it, from `parent` and `top`,
   named by the chats' rows and the helpers' names, `rows::Names`), wrapped

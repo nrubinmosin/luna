@@ -497,9 +497,9 @@ impl Board {
                     .when(!roomy, |d| d.flex_none())
                     // The list hangs under it.
                     .relative()
-                    .child(crate::dialogs::opener(format!("{key}-helpers")))
+                    .child(crate::dialogs::opener(crate::dialogs::BOARD, crate::dialogs::pane_opener(&key, &chat)))
                     .on_click({
-                        let opener = format!("{key}-helpers");
+                        let opener = crate::dialogs::pane_opener(&key, &chat);
                         move |_, window, cx| crate::dialogs::open_helpers_from(Some(&chat), &opener, window, cx)
                     })
                     .child(badge(p, Some(p.info), t).whitespace_nowrap().overflow_hidden().text_ellipsis())
@@ -1072,6 +1072,8 @@ impl Render for Board {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
         self.tips = tips_on(window);
+        // The helpers badges this render draws are the ones there.
+        crate::dialogs::openers_of(crate::dialogs::BOARD, cx);
         let p = self.models.shell.read(cx).palette();
         let state = self.workspace().read(cx).state.clone();
         // A terminal let go of here with the keyboard in it hands it back to

@@ -41,6 +41,7 @@ use gpui::{
 use helpers::HelpersView;
 use new_chat::NewChat;
 use serde_json::json;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -306,29 +307,82 @@ fn open_helpers_at(chat: Option<&str>, opener: Option<&str>, window: &mut Window
 /// The status bar's Background count, as it notes itself (`opener`).
 pub const STATUS_OPENER: &str = "status-background";
 
-/// Where each control that opens the helpers popover was last laid out, by
-/// the name it notes itself under: the popover hangs from the one it was
-/// opened from.
-#[derive(Default)]
-struct Openers(HashMap<String, Bounds<Pixels>>);
+/// The view each opener is drawn in, whose render says which are there.
+pub const BOARD: &str = "board";
+pub const STATUS: &str = "status";
 
-impl gpui::Global for Openers {}
+/// The name a pane's helpers badge notes itself under: its pane's and its
+/// chat's, so a badge that now shows another chat is not the one opened from.
+pub fn pane_opener(key: &str, chat: &str) -> String {
+    format!("{key}-helpers/{chat}")
+}
 
-/// Notes where the control it is put in is laid out, as `name`, for the
-/// helpers popover to hang from: nothing to see and no room taken, over the
-/// control, which must be `relative`. A popover up as the control moves (the
-/// window resized, the panes changed) is drawn again where it now is.
-pub fn opener(name: impl Into<String>) -> impl IntoElement {
+/// A control the helpers popover may hang from: the view it is drawn in,
+/// whether that view's last render drew it, and where it was last laid out.
+struct Noted {
+    owner: &'static str,
+    there: bool,
+    bounds: Option<Bounds<Pixels>>,
+}
+
+thread_local! {
+    /// Each opener by the name it notes itself under: the popover hangs from
+    /// the one it was opened from while that is there.
+    static OPENERS: RefCell<HashMap<String, Noted>> = RefCell::new(HashMap::new());
+}
+
+/// The names of `owner`'s openers that are there.
+fn there_of(owner: &str) -> Vec<String> {
+    OPENERS.with(|o| o.borrow().iter().filter(|(_, n)| n.owner == owner && n.there).map(|(k, _)| k.clone()).collect())
+}
+
+/// Starts a render of view `owner`: of the openers it drew, those it does not
+/// draw again in this one are gone (a badge whose chat has no helpers left,
+/// or moved to another pane), whatever their last bounds. Its openers are
+/// known in full only once it renders, and a cached view that does not
+/// render keeps them as they were, as it keeps what it drew. An open popover
+/// whose opener went is drawn again, where nothing is known of it.
+pub fn openers_of(owner: &'static str, cx: &mut App) {
+    let before = there_of(owner);
+    OPENERS.with(|o| o.borrow_mut().values_mut().filter(|n| n.owner == owner).for_each(|n| n.there = false));
+    cx.defer(move |cx| {
+        if there_of(owner).len() != before.len() || before.iter().any(|name| !is_there(name)) {
+            notify_helpers(cx);
+        }
+    });
+}
+
+fn is_there(name: &str) -> bool {
+    OPENERS.with(|o| o.borrow().get(name).is_some_and(|n| n.there))
+}
+
+fn notify_helpers(cx: &mut App) {
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+    if let Some(Dialog::Helpers(v)) = layer.read(cx).open.clone() {
+        v.update(cx, |_, cx| cx.notify());
+    }
+}
+
+/// Notes the control it is put in as `name`, drawn by view `owner` (whose
+/// render starts with `openers_of`), for the helpers popover to hang from:
+/// that it is there, and where it is laid out. Nothing to see and no room
+/// taken, over the control, which must be `relative`. A popover up as the
+/// control moves (the window resized, the panes changed) is drawn again
+/// where it now is.
+pub fn opener(owner: &'static str, name: impl Into<String>) -> impl IntoElement {
     let name = name.into();
+    OPENERS.with(|o| {
+        o.borrow_mut().entry(name.clone()).or_insert(Noted { owner, there: true, bounds: None }).there = true;
+    });
     canvas(
         move |bounds, _, cx| {
-            if cx.default_global::<Openers>().0.insert(name, bounds) != Some(bounds) {
-                cx.defer(|cx| {
-                    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
-                    if let Some(Dialog::Helpers(v)) = layer.read(cx).open.clone() {
-                        v.update(cx, |_, cx| cx.notify());
-                    }
-                });
+            let moved = OPENERS.with(|o| {
+                let mut o = o.borrow_mut();
+                let n = o.entry(name).or_insert(Noted { owner, there: true, bounds: None });
+                n.bounds.replace(bounds) != Some(bounds)
+            });
+            if moved {
+                cx.defer(notify_helpers);
             }
         },
         |_, _, _, _| {},
@@ -337,9 +391,9 @@ pub fn opener(name: impl Into<String>) -> impl IntoElement {
     .inset_0()
 }
 
-/// Where the control noted as `name` was last laid out.
-pub(crate) fn opener_bounds(name: &str, cx: &App) -> Option<Bounds<Pixels>> {
-    cx.try_global::<Openers>().and_then(|o| o.0.get(name).copied())
+/// Where the control noted as `name` was last laid out, while it is there.
+pub(crate) fn opener_bounds(name: &str) -> Option<Bounds<Pixels>> {
+    OPENERS.with(|o| o.borrow().get(name).filter(|n| n.there).and_then(|n| n.bounds))
 }
 
 /// The new-chat dialog, on `folder` where one is asked for.

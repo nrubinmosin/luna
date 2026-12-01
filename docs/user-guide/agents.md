@@ -136,9 +136,10 @@ can type into it and answer its model's questions with `scope: "all"`
   when it asks, **JOB RUNS** between turns with a job it started still
   running, **IDLE**) and how long its turn has run, its name, its model,
   effort and account, what it is doing now (when it was last active, or how
-  long it has been idle), what it asks, its task in two lines (a click shows
-  it whole, another cuts it again), how many jobs it left running and whose
-  it is, and offers:
+  long it has been idle), what it asks, the start of its task (the first
+  line, up to 100 characters) cut at two lines (a click lifts the cut,
+  another puts it back), how many jobs it left running and whose it is, and
+  offers:
   - **Watch:** its conversation, read-only, as it goes: what its agent asked and
     what it said, tool calls marked, updating every second while a turn runs.
     A long conversation shows its latest part, and very long entries (a tool's

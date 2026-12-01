@@ -179,9 +179,9 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-helpers-many", vec!["dialog helpers c-parser"]),
         // Hung from what opened it: a top pane's badge, a bottom pane's
         // (over it where it does not fit under), and the status bar's count.
-        ("dialog-helpers-badge", vec!["dialog helpers c-parser pane-1-helpers"]),
-        ("dialog-helpers-badge-task", vec!["dialog helpers c-parser pane-1-helpers", "helpers task h-ask"]),
-        ("dialog-helpers-badge-bottom", vec!["dialog helpers c-old pane-4-helpers"]),
+        ("dialog-helpers-badge", vec!["dialog helpers c-parser pane-1-helpers/c-parser"]),
+        ("dialog-helpers-badge-task", vec!["dialog helpers c-parser pane-1-helpers/c-parser", "helpers task h-ask"]),
+        ("dialog-helpers-badge-bottom", vec!["dialog helpers c-old pane-4-helpers/c-old"]),
         ("dialog-helpers-status", vec!["dialog helpers all status-background"]),
         ("dialog-crash", vec!["dialog crash"]),
     ]
