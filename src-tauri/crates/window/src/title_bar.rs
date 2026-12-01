@@ -30,9 +30,9 @@ use crate::theme::Palette;
 use crate::widgets::{Tipped, bar as bar_ground, button, tips_on, toggle};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Bounds, Context, Element, ElementId, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement,
-    IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Position, Render, StatefulInteractiveElement, Style, Styled,
-    Image, ImageFormat, Window, WindowControlArea, canvas, deferred, div, img,
+    App, Bounds, Context, Element, ElementId, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Image, ImageFormat, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Position, Render,
+    StatefulInteractiveElement, Style, Styled, Window, WindowControlArea, canvas, deferred, div, img,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

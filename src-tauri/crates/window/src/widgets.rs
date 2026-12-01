@@ -45,12 +45,24 @@ pub fn bar(c: Hsla) -> Background {
 
 /// The small shadow a raised control casts.
 pub fn lifted() -> Vec<BoxShadow> {
-    vec![BoxShadow { color: hsla(0., 0., 0., 0.3), offset: point(px(0.), px(1.)), blur_radius: px(1.), spread_radius: px(0.), inset: false }]
+    vec![BoxShadow {
+        color: hsla(0., 0., 0., 0.3),
+        offset: point(px(0.), px(1.)),
+        blur_radius: px(1.),
+        spread_radius: px(0.),
+        inset: false,
+    }]
 }
 
 /// The shade a control pressed in holds inside its edge.
 fn sunk() -> Vec<BoxShadow> {
-    vec![BoxShadow { color: hsla(0., 0., 0., 0.35), offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.), inset: true }]
+    vec![BoxShadow {
+        color: hsla(0., 0., 0., 0.35),
+        offset: point(px(0.), px(1.)),
+        blur_radius: px(2.),
+        spread_radius: px(0.),
+        inset: true,
+    }]
 }
 
 /// A button's face: 18 px high, rounded, bold, its label centered.
