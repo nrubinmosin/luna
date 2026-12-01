@@ -190,8 +190,9 @@ and panes are not dragged: they move only through these. A pane too narrow
 for them all leaves **×** out first, then **ID**, **_** and the details; its
 menu still has every action. A bottom pane's menu opens over its title bar
 where there is no room for it below, and scrolls where the window is too
-low for all of it. The panes sit on the board, teal in the light theme and a darker, muted teal in
-the dark one, which shows in the gaps between them as their separator. The
+low for all of it. The panes sit on the board, Gruvbox's warm tan in the
+light theme and a gray a step lighter than the terminals in the dark one,
+which shows in the gaps between them as their separator. The
 dividers between panes are: drag one to give the panes on either side more or
 less room (each keeps at least 15% of its row or column). Each layout of each
 board keeps where its dividers were left, across restarts too. A click
@@ -326,8 +327,8 @@ Each chat's pane shows its CLI in the native window's terminal and takes its
 input.
 
 Luna adjusts low-contrast 24-bit and 256-color terminal text against the
-cell's background in either theme. The minimum is 4.5:1 for ordinary text
-and 3:1 for text the CLI marks as dim. Text that nearly matches the theme's
+cell's background in either theme. The minimum is 7:1 for ordinary text
+and 4.5:1 for text the CLI marks as dim. Text that nearly matches the theme's
 background uses the theme's text color, with dimming applied when requested.
 With reverse video, Luna checks the swapped colors and can adjust the
 displayed foreground even when it comes from the theme. Concealed text

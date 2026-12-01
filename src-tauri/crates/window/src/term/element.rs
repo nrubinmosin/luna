@@ -652,7 +652,7 @@ mod tests {
         for cell in &dark.cells[3..5] {
             assert_eq!((cell.fg, cell.bg), (DARK.fg, DARK.bg));
         }
-        assert_eq!(dark.cells[0].fg, 0xffffff, "white already reads on black");
+        assert_eq!(dark.cells[0].fg, 0xffffff, "white already reads on the dark ground");
     }
 
     #[test]
@@ -674,13 +674,13 @@ mod tests {
         let [text_on_light, text_on_dark, equal, reverse] = &snap.cells[6..10] else { unreachable!() };
         assert_eq!(text_on_light.bg, 0xd2f0d2);
         assert!(text_on_light.fg < 0xbedcbe);
-        assert!(contrast_ratio(text_on_light.fg, text_on_light.bg) >= 4.5);
+        assert!(contrast_ratio(text_on_light.fg, text_on_light.bg) >= 7.0);
         assert_eq!(text_on_dark.bg, 0x202020);
         assert!(text_on_dark.fg > 0x242424);
-        assert!(contrast_ratio(text_on_dark.fg, text_on_dark.bg) >= 4.5);
+        assert!(contrast_ratio(text_on_dark.fg, text_on_dark.bg) >= 7.0);
         assert_eq!((equal.fg, equal.bg), (0x202020, 0x202020));
         assert_eq!(reverse.bg, LIGHT.fg);
-        assert!(contrast_ratio(reverse.fg, reverse.bg) >= 4.5);
+        assert!(contrast_ratio(reverse.fg, reverse.bg) >= 7.0);
     }
 
     #[test]
@@ -719,8 +719,8 @@ mod tests {
         let term = replay(b"\x1b[38;2;224;224;224mN\x1b[2mD\x1b[0;38;5;231mN\x1b[2mD", &[]);
         let snap = Snap::read(&term, &LIGHT, false);
         let [normal, dimmed, fallback, dimmed_fallback] = &snap.cells[..4] else { unreachable!() };
-        assert!(contrast_ratio(normal.fg, normal.bg) >= 4.5);
-        assert!((3.0..4.5).contains(&contrast_ratio(dimmed.fg, dimmed.bg)));
+        assert!(contrast_ratio(normal.fg, normal.bg) >= 7.0);
+        assert!((4.5..7.0).contains(&contrast_ratio(dimmed.fg, dimmed.bg)));
         assert!(dimmed.fg > normal.fg, "dimmed text fades toward the white background");
         assert_eq!(fallback.fg, LIGHT.fg);
         assert_eq!(dimmed_fallback.fg, colors::dim(LIGHT.fg, LIGHT.bg));

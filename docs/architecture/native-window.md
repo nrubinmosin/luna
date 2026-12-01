@@ -1275,15 +1275,18 @@ bold, dim, italic, underline (single, double, curly, with its own color),
 strikethrough, inverse, hidden, wide characters and combining marks. The
 cursor is steady: a block, beam or underline, hollow when the pane is not
 focused. Colors come from two palettes of the window's look (`colors.rs`),
-light and dark, every colored entry at 5:1 or better on its ground (a test
-holds it); the selection is the window's own (white on navy, black on white).
+Gruvbox's hard contrast light and dark (ADR-0036), every colored entry at
+5:1 or better on its ground (a test holds it; a Gruvbox color that falls
+short is moved toward the pole just far enough); the selection is the
+window's own (light on Gruvbox's dark teal, light on its bg2).
 The snapshot checks truecolor and xterm indexes 16–255 against the painted
 cell background after dim and reverse video. When reverse video swaps in
 a theme color as the foreground, the check can adjust that color too.
-Foregrounds at or below 1.2:1 before dimming on the theme's ground use
-the theme's text color, with dimming applied when requested. Otherwise the
-renderer blends toward black or white to meet 4.5:1 for ordinary text or
-3:1 for dim text. A lookup table supplies sRGB luminance, and the snapshot
+Foregrounds at or below 1.3:1 before dimming on the theme's ground (black
+on the dark one is 1.25:1) use the theme's text color, with dimming applied
+when requested. Otherwise the renderer blends toward black or white to meet
+7:1 for ordinary text or 4.5:1 for dim text; on a mid-gray ground, where no
+color reaches 7:1, it goes as far as the pole. A lookup table supplies sRGB luminance, and the snapshot
 caches the last result. Selection and block cursor colors take precedence.
 Concealed glyphs and decorations, block graphics, and equal resolved
 foreground and background colors supplied by the CLI bypass the check.
@@ -1650,10 +1653,10 @@ stands for the folder the picker would return.
 
 ## Theme and font
 
-Two palettes (`theme.rs`): retro, high-contrast, 1 px bevels, black frames,
-no gradients, shadows or rounding, status fills saturated with black text on
-them. Body text is at 7:1 or better, black on a status fill at 4.5:1 (a test
-holds both). The theme is system, light or dark, as on the page, and system
+Two palettes (`theme.rs`) from Gruvbox's hard contrast, dark and light
+(ADR-0036): warm grounds, Gruvbox's bright accents as status fills with its
+darkest ground as text on them, 1 px bevels. Body text is at 7:1 or better,
+text on a status fill at 4.5:1 (a test holds both). The theme is system, light or dark, as on the page, and system
 follows the window's appearance. The import takes 0.19's `luna.theme`
 (the same three names) where `window.json` keeps no theme, and the window
 shows it at once (`ThemeTaken`, `Shell::take_imported`) unless the theme

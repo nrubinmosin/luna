@@ -1,8 +1,8 @@
-//! The look: two retro, high-contrast palettes. Solid fills, 1 px bevels,
-//! black frames; no gradients, shadows or rounding; status fills saturated,
-//! with black text on them. Body text is at 7:1 or better against the ground
-//! it sits on. Nothing moves: gpui-component's motion is off and its caret
-//! steady.
+//! The look: two palettes from Gruvbox's hard contrast (morhetz/gruvbox,
+//! MIT), dark and light, under ADR-0036. Status fills are Gruvbox's bright
+//! accents in either theme, with its darkest ground as text on them. Body
+//! text is at 7:1 or better against the ground it sits on. Nothing moves:
+//! gpui-component's motion is off and its caret steady.
 
 use crate::font::FAMILY;
 use gpui::{App, Hsla, Pixels, px, rgb};
@@ -50,44 +50,44 @@ impl Palette {
     pub fn dark() -> Palette {
         Palette {
             dark: true,
-            surface: c(0x262626),
-            text: c(0xffffff),     // 15.9:1 on surface
-            text_dim: c(0xc8c8c8), // 10.1:1 on surface
-            hi: c(0x7a7a7a),
-            lo: c(0x000000),
-            frame: c(0x000000),
-            title_bg: c(0x0000a8), // VGA blue; white on it is 12:1
-            title_fg: c(0xffffff),
-            // A muted teal, the light theme's in the dark: the gap between
-            // panes stands out from the black terminals on either side.
-            board: c(0x005050),
-            well: c(0x000000),
-            on_status: c(0x000000),
-            ok: c(0x00e000),
-            attention: c(0xffd000),
-            info: c(0x00c8ff),
-            error: c(0xff3c3c),
+            surface: c(0x32302f),  // bg0_s
+            text: c(0xfbf1c7),     // fg0, 11.6:1 on surface
+            text_dim: c(0xd5c4a1), // fg2, 7.7:1 on surface
+            hi: c(0x665c54),
+            lo: c(0x141617),
+            frame: c(0x141617),
+            title_bg: c(0x504945), // bg2; fg0 on it is 7.8:1
+            title_fg: c(0xfbf1c7),
+            // A step lighter than the terminals' bg0_h: the gap between
+            // panes stands out from them on either side.
+            board: c(0x282828),
+            well: c(0x1d2021),
+            on_status: c(0x1d2021),
+            ok: c(0xb8bb26),
+            attention: c(0xfabd2f),
+            info: c(0x8ec07c),
+            error: c(0xfb4934),
         }
     }
 
     pub fn light() -> Palette {
         Palette {
             dark: false,
-            surface: c(0xc0c0c0),
-            text: c(0x000000),     // 11.5:1 on surface
-            text_dim: c(0x303030), // 7.3:1 on surface
-            hi: c(0xffffff),
-            lo: c(0x000000),
-            frame: c(0x000000),
-            title_bg: c(0x000080), // navy; white on it is 16:1
-            title_fg: c(0xffffff),
-            board: c(0x008080), // the old desktop teal
-            well: c(0xffffff),
-            on_status: c(0x000000),
-            ok: c(0x00c000),
-            attention: c(0xffc000),
-            info: c(0x00c0ff),
-            error: c(0xff3c3c),
+            surface: c(0xebdbb2),  // bg1
+            text: c(0x1d2021),     // bg0_h, 12:1 on surface
+            text_dim: c(0x3c3836), // fg1, 8.5:1 on surface
+            hi: c(0xfbf1c7),
+            lo: c(0x7c6f64),
+            frame: c(0x7c6f64),
+            title_bg: c(0xe2d3a8), // between bg0 and bg1; bg0_h on it is 11:1
+            title_fg: c(0x1d2021),
+            board: c(0xd5c4a1), // bg2
+            well: c(0xfbf1c7),
+            on_status: c(0x1d2021),
+            ok: c(0xb8bb26),
+            attention: c(0xfabd2f),
+            info: c(0x8ec07c),
+            error: c(0xfb4934),
         }
     }
 
@@ -119,7 +119,8 @@ pub fn apply_to_components(p: &Palette, cx: &mut App) {
             *d = Duration::ZERO;
         }
 
-        let (sel_bg, sel_fg) = if p.dark { (c(0xffffff), c(0x000000)) } else { (c(0x000080), c(0xffffff)) };
+        // Gruvbox's aqua-blue, dark enough for fg0 on it at 4.5:1.
+        let (sel_bg, sel_fg) = (c(0x3d7679), c(0xfbf1c7));
         let k = &mut t.colors;
         k.background = p.surface;
         k.foreground = p.text;
