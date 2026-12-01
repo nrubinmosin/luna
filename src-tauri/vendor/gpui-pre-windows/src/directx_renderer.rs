@@ -1315,7 +1315,12 @@ fn create_swap_chain_for_composition(
         // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        // luna patch: the swap chain's alpha is ignored. Luna's window is
+        // always opaque (it never sets a transparent or blurred background),
+        // and a premultiplied one let the desktop show through wherever an
+        // overlay hooked into Present (NVIDIA's) left alpha below one, until
+        // the next frame, which under frames on demand may be long in coming.
+        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
         Flags: 0,
     };
     Ok(unsafe { dxgi_factory.CreateSwapChainForComposition(device, &desc, None)? })
