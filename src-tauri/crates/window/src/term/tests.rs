@@ -972,7 +972,7 @@ fn color_queries_are_answered_from_the_theme(cx: &mut TestAppContext) {
     let mut p = open(cx);
     p.output(b"\x1b]11;?\x07");
     let reply = p.take();
-    assert!(reply.contains("rgb:ffff/ffff/ffff"), "the light ground: {reply:?}");
+    assert!(reply.contains("rgb:f9f9/f5f5/d7d7"), "the light ground: {reply:?}");
 }
 
 /// Replies to the program's queries go as replies, which the core does not
