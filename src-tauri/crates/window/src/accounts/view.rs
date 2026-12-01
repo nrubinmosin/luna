@@ -690,7 +690,7 @@ impl AccountsPanel {
             .flex()
             .flex_col()
             .gap(u(2.))
-            .p(u(8.))
+            .p(u(6.))
             .rounded(u(ui::R_FRAME - 2.))
             .border_1()
             .border_color(p.frame)

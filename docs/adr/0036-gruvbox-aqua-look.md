@@ -53,7 +53,12 @@ control. Status chips are capsules. Bars (the title bar, a pane's header,
 the status bar) are unified gradients. Panes and dialogs cast a shadow;
 dialogs open as sheets from the bar above them. The title bar shows Luna's
 icon (`icons/32x32.png`) where a colored square stood. The parts are built
-once in `widgets.rs` and the views use them.
+once, in one kit (`kit/`): its tokens (sizes, rounding, the gloss and the
+glass, the shadows) and its components (buttons, segments, boxes and
+radios, drop-downs and menus, source lists, fields, capsules, badges and
+dots, frames and sheets, alerts, meters, tooltips). Views compose them and
+paint no face of their own, which a test holds, so a look changed in the
+kit changes everywhere.
 
 **Motion.** Motion is allowed where an event starts it and ends on its own,
 in under a quarter of a second: a dialog fades in with its scrim, a

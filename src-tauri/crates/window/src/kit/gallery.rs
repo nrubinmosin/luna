@@ -24,29 +24,21 @@ pub fn gallery(p: &Palette) -> impl IntoElement {
         .child(Button::new("k-on", "Auto-tile: on").on(true).render(p))
         .child(Button::new("k-off", "Default").enabled(false).render(p))
         .child(Button::new("k-small", "Rename").small().render(p))
-        .child(Button::new("k-cap", "Settings").capsule().render(p))
         .child(close_box("k-close", p, |_, _| {}));
     let segments = line("Segmented")
-        .child(
-            Segmented::new()
-                .item("k-b1", "I", true, |_, _| {})
-                .item("k-b2", "II", false, |_, _| {})
-                .item("k-b3", "III", false, |_, _| {})
-                .render(p, false),
-        )
-        .child(
-            Segmented::new()
-                .item("k-s1", "80%", false, |_, _| {})
-                .item("k-s2", "100%", true, |_, _| {})
-                .item("k-s3", "150%", false, |_, _| {})
-                .render(p, false),
-        );
+        .child(segmented("k-b", p, vec![("I".into(), true, none()), ("II".into(), false, none()), ("III".into(), false, none())], true))
+        .child(segmented(
+            "k-s",
+            p,
+            vec![("80%".into(), false, none()), ("100%".into(), true, none()), ("150%".into(), false, none())],
+            true,
+        ));
     let choices = line("Choices")
-        .child(checkbox("k-c1", p, "Play a sound", true, true, none()))
-        .child(checkbox("k-c2", p, "Ask first", false, true, none()))
+        .child(check("k-c1", p, "Play a sound", true, true, none()))
+        .child(check("k-c2", p, "Ask first", false, true, none()))
         .child(radio("k-r1", p, "Light", true, true, none()))
         .child(radio("k-r2", p, "Dark", false, true, none()))
-        .child(checkbox("k-c3", p, "Off", true, false, none()));
+        .child(check("k-c3", p, "Off", true, false, none()));
     let drop = Dropdown {
         id: "k-drop".into(),
         face: "Opus · medium".into(),
@@ -100,9 +92,9 @@ pub fn gallery(p: &Palette) -> impl IntoElement {
         u(180.),
         vec![
             Line::Item(MenuItem::new("k-m1", "Library", none())),
-            Line::Item(MenuItem::new("k-m2", "Accounts", none()).key("Ctrl+,")),
+            Line::Item(MenuItem::new("k-m2", "Accounts", none())),
             Line::Rule,
-            Line::Heading("Theme".into()),
+            Line::Heading("Theme".into(), None),
             Line::Item(MenuItem::new("k-m3", "System", none()).ticked(true).indent(true)),
             Line::Item(MenuItem::new("k-m4", "Dark", none()).indent(true)),
             Line::Item(MenuItem::new("k-m5", "Off", none()).enabled(false).indent(true)),

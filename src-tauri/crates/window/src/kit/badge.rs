@@ -33,7 +33,7 @@ pub fn capsule(p: &Palette, fill: Option<(Hsla, Hsla)>, large: bool, content: im
         .items_center()
         .gap(u(5.))
         .h(h)
-        .px(u(if large { 8. } else { 6. }))
+        .px(u(if large { 7. } else { 6. }))
         .rounded_full()
         .border_1()
         .border_color(p.frame)

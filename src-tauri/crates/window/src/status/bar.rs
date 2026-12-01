@@ -195,7 +195,8 @@ fn glance(p: &Palette, a: &Usage, fit: Fit, now_ms: u64) -> Div {
 
 /// About how wide a chip with `text` is, in pixels.
 fn chip_w(text: &str) -> f32 {
-    text.chars().count() as f32 * CELL + 16.
+    // A kit face's padding and border on each side.
+    text.chars().count() as f32 * CELL + 18.
 }
 
 impl Render for StatusBar {
@@ -602,18 +603,21 @@ impl StatusBar {
                     .child(toggle(p, arm.action == action, action.label())),
             );
         }
-        let mut quiet = div().flex().items_center().gap(u(2.)).child(div().pr(u(6.)).child("Once quiet for"));
+        // How long it waits: one joined row, as the window's other few-way
+        // choices are.
+        let mut waits = kit::Segmented::new().enabled(!armed);
         for (secs, label) in vitals::QUIET {
             let a = Arm { quiet_s: secs, ..arm };
-            quiet = quiet.child(
-                div()
-                    .id(SharedString::from(format!("power-quiet-{secs}")))
-                    .selector(move || format!("power-quiet-{secs}"))
-                    .flex_none()
-                    .when_clickable(!armed, |d| d.on_click(self.act(move |v, cx| v.set_arm(a, cx))))
-                    .child(toggle(p, arm.quiet_s == secs, label)),
-            );
+            let vitals = self.vitals.clone();
+            waits = waits.segment(kit::Segment {
+                id: format!("power-quiet-{secs}"),
+                label: label.into(),
+                on: arm.quiet_s == secs,
+                tip: None,
+                on_click: std::rc::Rc::new(move |_, cx| vitals.update(cx, |v, cx| v.set_arm(a, cx))),
+            });
         }
+        let quiet = div().flex().flex_wrap().items_center().gap(u(6.)).child(div().child("Once quiet for")).child(waits.render(p, false));
         let drain = Arm { drain: !arm.drain, ..arm };
         body = body.child(actions).child(Self::fine(p, arm.action.note())).child(quiet).child(
             div()

@@ -876,7 +876,7 @@ impl NewChat {
                                 cx.stop_propagation();
                                 let _ = this_x.update(cx, |v, cx| v.forget(&forget, cx));
                             })
-                            .child("x"),
+                            .child("×"),
                     ),
             );
         }

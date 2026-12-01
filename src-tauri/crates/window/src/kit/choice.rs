@@ -13,7 +13,7 @@ use gpui::{
 };
 
 /// A box and its label: a tick in the gel when on.
-pub fn checkbox(id: &str, p: &Palette, label: impl Into<SharedString>, on: bool, enabled: bool, on_click: OnClick) -> Stateful<Div> {
+pub fn check(id: &str, p: &Palette, label: impl Into<SharedString>, on: bool, enabled: bool, on_click: OnClick) -> Stateful<Div> {
     mark(id, p, label.into(), on, enabled, false, on_click)
 }
 

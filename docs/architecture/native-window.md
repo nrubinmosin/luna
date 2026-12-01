@@ -1655,11 +1655,11 @@ stands for the folder the picker would return.
 
 Two palettes (`theme.rs`) from Gruvbox's hard contrast, dark and light
 (ADR-0036): warm grounds, Gruvbox's bright accents as status fills with its
-darkest ground as text on them. The parts (`widgets.rs`) are glossy:
-buttons rounded and lit from above with a small shadow, a choice that is on
-(a board, a layout, the active pane's bar, the active chat's row) in
-Gruvbox's aqua-blue as a gel, status chips as capsules and dots, bars on a
-gradient, sunken fields in 1 px bevels. Body text is at 7:1 or better, text
+darkest ground as text on them. Every part is the kit's (`kit/`, below):
+buttons rounded and lit from above with glass on their upper half and a
+small shadow, a choice that is on (a board, a layout, the active pane's
+bar, the active chat's row) in Gruvbox's aqua-blue as a gel, status chips
+as capsules and dots, bars on a gradient, fields sunken and rounded. Body text is at 7:1 or better, text
 on a status fill and on the gel at 4.5:1 (a test holds them). The theme is system, light or dark, as on the page, and system
 follows the window's appearance. The import takes 0.19's `luna.theme`
 (the same three names) where `window.json` keeps no theme, and the window
@@ -1681,8 +1681,24 @@ held, easing over 120 ms. It keeps where it stands in its element state,
 keyed by the control's id, asks for a frame only while a change eases and
 redraws its view only when the hover or the press changes, so it handles
 no click and lets every event through.
-Panels and dialogs are rounded and cast a shadow, their choices joined in
-segmented rows, the main button the gel (`panels/ui.rs`).
+
+The kit (`kit/`) is the one place a face is painted. `paint.rs` holds the
+tokens: a control's height (20, 16 for a small one), its rounding (5, 7
+for a window inside the window), the gloss (a face lit from above), the
+glass (white over the upper half, following the face's outline, so a
+capsule's stays inside its round ends) and the shadows (lifted, cast,
+sunk). The components: `Button` (plain, the gel, the red gel for what
+destroys, on, disabled, small) and `Segmented`; `checkbox` and
+`radio`, the gel with a tick or a dot when on; `Dropdown`, a raised face
+with the choice and ▾ whose list is a `menu`; `menu`, a rounded window
+whose lines light in the gel under the pointer, with a tick, a heading and
+a rule; `list`, the source list of the sidebar, Settings' pages,
+the Library and the new-chat dialog's folders; `field` and `well`, sunken;
+`capsule`, `badge` and `dot`; `frame` with its close box and `Confirm`'s
+sheet; `alert`, `meter`, `section`, `note`, `row` and the tooltips (`tip`).
+Each interactive one carries the glow. A test (`kit::tests`) refuses a
+gradient or a shadow built outside the kit, and the `kit` shot shows every
+part at once in both themes (`kit/gallery.rs`, the shots' build only).
 
 One font for the whole window, Cascadia Mono, carried in the exe
 (`font.rs`, `include_bytes!`) so macOS draws the same letters: the static

@@ -18,8 +18,8 @@ use gpui::{
 /// One line of a menu.
 pub enum Line {
     Item(MenuItem),
-    /// A group's heading, dim.
-    Heading(SharedString),
+    /// A group's heading, dim, with its selector where it has one.
+    Heading(SharedString, Option<String>),
     /// A rule between groups.
     Rule,
 }
@@ -32,14 +32,12 @@ pub struct MenuItem {
     pub enabled: bool,
     /// Under a heading: set in.
     pub indent: bool,
-    /// Its key, dim on the right.
-    pub key: Option<SharedString>,
     pub on_click: OnClick,
 }
 
 impl MenuItem {
     pub fn new(id: impl Into<String>, label: impl Into<SharedString>, on_click: OnClick) -> MenuItem {
-        MenuItem { id: id.into(), label: label.into(), ticked: false, enabled: true, indent: false, key: None, on_click }
+        MenuItem { id: id.into(), label: label.into(), ticked: false, enabled: true, indent: false, on_click }
     }
 
     pub fn ticked(mut self, ticked: bool) -> Self {
@@ -54,11 +52,6 @@ impl MenuItem {
 
     pub fn indent(mut self, indent: bool) -> Self {
         self.indent = indent;
-        self
-    }
-
-    pub fn key(mut self, key: impl Into<SharedString>) -> Self {
-        self.key = Some(key.into());
         self
     }
 }
@@ -90,7 +83,8 @@ pub fn menu(id: &str, p: &Palette, min_w: Pixels, lines: Vec<Line>) -> Stateful<
 fn line(p: &Palette, any_tick: bool, l: Line) -> AnyElement {
     match l {
         Line::Rule => div().mx(u(8.)).my(u(3.)).h(u(1.)).bg(p.lo.opacity(0.5)).into_any_element(),
-        Line::Heading(text) => div()
+        Line::Heading(text, selector) => div()
+            .when_some(selector, |d, s| d.selector(move || s.clone()))
             .px(u(10.))
             .pt(u(4.))
             .h(u(H))
@@ -103,7 +97,7 @@ fn line(p: &Palette, any_tick: bool, l: Line) -> AnyElement {
             .child(text)
             .into_any_element(),
         Line::Item(item) => {
-            let MenuItem { id, label, ticked, enabled, indent, key, on_click } = item;
+            let MenuItem { id, label, ticked, enabled, indent, on_click } = item;
             let fg = if enabled { p.text } else { disabled_text(p) };
             let sel = id.clone();
             let (hi_bg, hi_fg) = (bar(p.sel_bg), p.sel_fg);
@@ -122,7 +116,6 @@ fn line(p: &Palette, any_tick: bool, l: Line) -> AnyElement {
                 .whitespace_nowrap()
                 .when(any_tick, |d| d.child(div().flex_none().w(u(12.)).font_weight(FontWeight::BOLD).children(ticked.then_some("✓"))))
                 .child(div().flex_1().child(label))
-                .children(key.map(|k| div().flex_none().pl(u(16.)).text_color(p.text_dim).child(k)))
                 .when(enabled, |d| {
                     d.hover(move |s| s.bg(hi_bg).text_color(hi_fg)).on_click(move |_: &ClickEvent, window, cx| {
                         cx.stop_propagation();
@@ -225,7 +218,7 @@ fn grouped(id: &str, items: Vec<DropItem>) -> Vec<Line> {
     let mut under: Option<SharedString> = None;
     for (i, item) in items.into_iter().enumerate() {
         if let Some(g) = item.group.clone().filter(|_| item.group != under) {
-            out.push(Line::Heading(g));
+            out.push(Line::Heading(g, Some(format!("{id}-group-{i}"))));
         }
         under.clone_from(&item.group);
         let DropItem { label, chosen, enabled, group, pick } = item;

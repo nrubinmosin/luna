@@ -16,9 +16,9 @@
 
 use super::Account;
 use crate::host::{Host, cmd};
+use crate::kit::{self as ui, OnClick};
 use crate::models::Models;
 use crate::panels::Provider;
-use crate::kit::{self as ui, OnClick};
 use crate::scale::u;
 use crate::term::{Exited, Phase, SessionSpec, TermPane};
 use gpui::{

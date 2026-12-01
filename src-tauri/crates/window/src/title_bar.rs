@@ -417,8 +417,8 @@ fn window_buttons(p: &Palette, controls: &Controls) -> Vec<gpui::AnyElement> {
         return Vec::new();
     }
     let part = |id: &'static str, area: WindowControlArea, label: &'static str| {
-        let kind = if matches!(area, WindowControlArea::Close) { kit::Kind::Danger } else { kit::Kind::Plain };
-        let face = Button::new("", label).kind(kind).face(p);
+        let face = Button::new("", label);
+        let face = if matches!(area, WindowControlArea::Close) { face.danger() } else { face }.face(p);
         div()
             .id(id)
             .selector(move || id.into())

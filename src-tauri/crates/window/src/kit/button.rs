@@ -42,7 +42,6 @@ pub struct Button {
     pressed: bool,
     enabled: bool,
     small: bool,
-    capsule: bool,
     width: Option<Pixels>,
     on_click: Option<OnClick>,
 }
@@ -56,7 +55,6 @@ impl Button {
             pressed: false,
             enabled: true,
             small: false,
-            capsule: false,
             width: None,
             on_click: None,
         }
@@ -69,11 +67,6 @@ impl Button {
 
     pub fn danger(mut self) -> Self {
         self.kind = Kind::Danger;
-        self
-    }
-
-    pub fn kind(mut self, kind: Kind) -> Self {
-        self.kind = kind;
         self
     }
 
@@ -94,12 +87,6 @@ impl Button {
 
     pub fn small(mut self) -> Self {
         self.small = true;
-        self
-    }
-
-    /// Round-ended, as the status bar's are.
-    pub fn capsule(mut self) -> Self {
-        self.capsule = true;
         self
     }
 
@@ -135,20 +122,20 @@ impl Button {
     /// The face alone, for a caller that puts it in an element of its own
     /// with its id and click (which its glow is keyed by).
     pub fn face(self, p: &Palette) -> Div {
-        let Button { label, kind, pressed, enabled, small, capsule, width, .. } = self;
+        let Button { label, kind, pressed, enabled, small, width, .. } = self;
         let h = u(if small { H_SMALL } else { H });
         let (fill, fg) = face_colors(p, kind, enabled);
-        let shape = if capsule { Shape::Capsule(h) } else { Shape::rounded(r()) };
+        let shape = Shape::rounded(r());
         let shine = if kind == Kind::Plain || !enabled { Shine::Soft } else { Shine::Strong };
         div()
             .relative()
             .flex()
             .items_center()
             .justify_center()
-            .px(u(if small { 6. } else { 9. }))
+            .px(u(if small { 6. } else { 8. }))
             .h(h)
             .when_some(width, |d, w| d.w(w).px_0())
-            .map(|d| if capsule { d.rounded_full() } else { d.rounded(r()) })
+            .rounded(r())
             .border_1()
             .border_color(p.frame)
             .bg(gloss(fill))
@@ -164,7 +151,7 @@ impl Button {
             .font_weight(FontWeight::BOLD)
             .whitespace_nowrap()
             .child(glass(p, shine, shape))
-            .when(enabled, |d| d.child(glow(if capsule { h / 2. } else { r() })))
+            .when(enabled, |d| d.child(glow(r())))
             .child(div().relative().flex().items_center().gap(u(4.)).child(label))
     }
 }
@@ -197,17 +184,6 @@ pub struct Segment {
 impl Segmented {
     pub fn new() -> Segmented {
         Segmented { items: Vec::new(), enabled: true }
-    }
-
-    pub fn item(
-        mut self,
-        id: impl Into<String>,
-        label: impl Into<SharedString>,
-        on: bool,
-        f: impl Fn(&mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.items.push(Segment { id: id.into(), label: label.into(), on, tip: None, on_click: Rc::new(f) });
-        self
     }
 
     pub fn segment(mut self, s: Segment) -> Self {

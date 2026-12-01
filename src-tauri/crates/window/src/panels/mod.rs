@@ -10,7 +10,6 @@
 //! its driver (drive.rs). The layer starts below the title bar, so the
 //! window's own buttons and the panels' stay in reach.
 
-
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
 #[cfg(test)]
