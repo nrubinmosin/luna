@@ -311,8 +311,9 @@ the update's and the CLIs' chips gather under a **...** button.
   A Cancel that does not reach Luna's core says `cancel failed` with
   **Retry**: until it goes through, the shutdown is still on. While the core
   cannot be reached the chip says `power: no core` and shows no countdown,
-  as none is known. The tray icon's dot and tooltip say who holds the PC
-  awake.
+  as none is known. While sessions hold the PC, the tray icon carries a dot
+  and its tooltip says so as the chip does (`Luna — awake · 2`); the chip's
+  panel names them.
 - **Settings** opens the settings.
 
 Above it, **N orphan sessions** appears only while a session runs that no chat

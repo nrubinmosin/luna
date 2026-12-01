@@ -1,6 +1,6 @@
 //! The tray icon: Luna's icon with the tooltip "Luna", a menu of Open,
 //! Restart window and Quit, and a left click that opens the window. While the PC is held awake the icon
-//! carries a dot and the tooltip says who holds it (`Tray::set_awake`).
+//! carries a dot and the tooltip says so (`Tray::set_awake`).
 //!
 //! On `tray-icon`, the crate Tauri's tray is built on. It needs an event loop
 //! on the thread that makes the icon, and on macOS that thread must be the
@@ -85,10 +85,10 @@ pub fn with_dot(base: &Rgba) -> Rgba {
     Rgba { width: base.width, height: base.height, pixels }
 }
 
-/// The tooltip: the product's name, or who holds the PC awake.
-pub fn tooltip(holders: Option<&str>) -> String {
-    let tip = match holders {
-        Some(h) => format!("{} — keeping the PC awake:\n{h}", super::product_name()),
+/// The tooltip: the product's name, and the awake hold while there is one.
+pub fn tooltip(status: Option<&str>) -> String {
+    let tip = match status {
+        Some(s) => format!("{} — {s}", super::product_name()),
         None => super::product_name().to_string(),
     };
     if tip.chars().count() > TOOLTIP_MAX {
@@ -194,19 +194,19 @@ impl Tray {
         }
     }
 
-    /// The tray while the PC is held awake: the dot on the icon and who holds
-    /// it in the tooltip, so a hidden window still says why the PC will not
-    /// sleep. `None` puts the plain icon back.
-    pub fn set_awake(&self, holders: Option<&str>) -> Result<(), String> {
+    /// The tray while the PC is held awake: the dot on the icon and the hold
+    /// in the tooltip (`awake · 2`), so a hidden window still says the PC
+    /// will not sleep. `None` puts the plain icon back.
+    pub fn set_awake(&self, status: Option<&str>) -> Result<(), String> {
         #[cfg(any(windows, target_os = "macos"))]
         {
-            let image = if holders.is_some() { with_dot(&self.base) } else { self.base.clone() };
+            let image = if status.is_some() { with_dot(&self.base) } else { self.base.clone() };
             self.icon.set_icon(Some(to_icon(&image)?)).map_err(|e| e.to_string())?;
-            self.icon.set_tooltip(Some(tooltip(holders))).map_err(|e| e.to_string())
+            self.icon.set_tooltip(Some(tooltip(status))).map_err(|e| e.to_string())
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            let _ = (holders, &self.base);
+            let _ = (status, &self.base);
             Ok(())
         }
     }
@@ -288,10 +288,10 @@ mod tests {
     }
 
     #[test]
-    fn the_tooltip_names_who_holds_the_pc_and_fits_windows() {
+    fn the_tooltip_says_the_hold_and_fits_windows() {
         assert_eq!(tooltip(None), crate::desktop::product_name());
-        let tip = tooltip(Some("chat A"));
-        assert!(tip.ends_with("keeping the PC awake:\nchat A"), "{tip}");
+        let tip = tooltip(Some("awake · 2"));
+        assert_eq!(tip, format!("{} — awake · 2", crate::desktop::product_name()));
         let long = tooltip(Some(&"x".repeat(300)));
         assert_eq!(long.chars().count(), TOOLTIP_MAX);
         assert!(long.ends_with('…'));

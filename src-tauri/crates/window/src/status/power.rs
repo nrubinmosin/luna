@@ -54,9 +54,8 @@ pub fn chip(state: &PowerState, now_ms: u64) -> Chip {
         }
         return Chip { kind: Kind::Armed, text };
     }
-    if state.holding {
-        let busy = state.summary.sessions.iter().filter(|s| s.busy).count();
-        return Chip { kind: Kind::Awake, text: if busy > 0 { format!("awake · {busy}") } else { "awake".into() } };
+    if let Some(text) = awake(state) {
+        return Chip { kind: Kind::Awake, text };
     }
     Chip { kind: Kind::Idle, text: "Power".into() }
 }
@@ -102,14 +101,16 @@ pub fn stopping(state: &PowerState, ids: &[String], name: impl Fn(&str) -> Strin
     rows
 }
 
-/// What the tray's awake dot says (`tray_awake`'s `holders`): who holds the
-/// PC, or a word for a hold that just lingers; None while nothing holds it.
-pub fn tray_holders(state: &PowerState, name: impl Fn(&str) -> String) -> Option<String> {
+/// The hold in a word, with how many sessions keep it: what the chip says
+/// while nothing is armed, and what the tray's tooltip says (`tray_awake`'s
+/// `status`) whatever is. None while nothing holds the PC. Who they are is
+/// the chip's popover's to say: a list would not fit a tooltip.
+pub fn awake(state: &PowerState) -> Option<String> {
     if !state.holding {
         return None;
     }
-    let held = holders(state, name).join("\n");
-    Some(if held.is_empty() { "a session that just went quiet".into() } else { held })
+    let busy = state.summary.sessions.iter().filter(|s| s.busy).count();
+    Some(if busy > 0 { format!("awake · {busy}") } else { "awake".into() })
 }
 
 #[cfg(test)]
@@ -168,15 +169,15 @@ mod tests {
         assert_eq!(holders(&s, name), ["chat a — background: cargo.exe", "chat b — waiting for you"]);
         assert_eq!(blockers(&s, name), ["chat a — background: cargo.exe", "chat b — waiting for you"]);
         assert_eq!(stalled(&s, name), ["chat c — stopped on a usage limit"]);
-        assert_eq!(tray_holders(&s, name).as_deref(), Some("chat a — background: cargo.exe\nchat b — waiting for you"));
+        assert_eq!(awake(&s).as_deref(), Some("awake · 2"));
         // Asking beside work it started says both.
         let mut both = session("d", Turn::Waiting, true);
         both.procs = vec!["npm.exe".into()];
         assert_eq!(both.doing(), "waiting for you, running npm.exe");
         // A hold with no busy session still says so; none says nothing.
         let lingering = PowerState { holding: true, ..Default::default() };
-        assert_eq!(tray_holders(&lingering, name).as_deref(), Some("a session that just went quiet"));
-        assert_eq!(tray_holders(&PowerState::default(), name), None);
+        assert_eq!(awake(&lingering).as_deref(), Some("awake"));
+        assert_eq!(awake(&PowerState::default()), None);
     }
 
     #[test]

@@ -294,16 +294,16 @@ fn quit() {
     leave_by(Way::Quit);
 }
 
-/// `tray_awake` `{ holders }`, sent on the window's thread: the dot on the
-/// tray's icon and who holds the PC awake in its tooltip, or the plain icon.
+/// `tray_awake` `{ status }`, sent on the window's thread: the dot on the
+/// tray's icon and the hold in its tooltip, or the plain icon.
 pub(super) fn tray_awake(args: Value) -> Result<Value, String> {
     #[derive(Deserialize)]
     struct Args {
-        holders: Option<String>,
+        status: Option<String>,
     }
-    let Args { holders } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
+    let Args { status } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
     TRAY.with(|slot| match slot.borrow().as_ref() {
-        Some(t) => t.set_awake(holders.as_deref()),
+        Some(t) => t.set_awake(status.as_deref()),
         None => Ok(()),
     })?;
     Ok(Value::Null)

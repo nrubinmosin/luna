@@ -4,15 +4,15 @@
 vendored here and patched in through `[patch.crates-io]` in
 `src-tauri/Cargo.toml`. Its first commit in this repository is the crate exactly
 as its `.crate` file on crates.io holds it; every change since is Luna's and is
-marked `luna patch` (`git grep "luna patch" -- src-tauri/vendor`): 6 files, 21
-markers, four patches. The files are kept byte for byte (`-text` in
+marked `luna patch` (`git grep "luna patch" -- src-tauri/vendor`): 6 files, 22
+markers, five patches. The files are kept byte for byte (`-text` in
 `.gitattributes`), so `git diff <first commit> -- src-tauri/vendor` is the
 patches and nothing else.
 
 The first three patches were made and measured in a spike before they came
 here (frames, latency and idle CPU on this crate with and without them); they
 changed nothing but their marker and the frame-demand property's name on the
-way. The fourth came with 0.20.1.
+way. The fourth came with 0.20.1, the fifth after 0.24.1.
 
 On macOS and Linux the crate is not in the graph at all.
 
@@ -133,3 +133,17 @@ crate is outside the workspace, so CI does not run them, and
 x86_64-pc-windows-msvc` in the Windows build image, with the executable run
 on Windows, does. Not measured on a VRR monitor: the test build runs off
 screen.
+
+## 5. An opaque swap chain
+
+`src/directx_renderer.rs`, 1 marker. Upstream makes the DirectComposition
+swap chain `DXGI_ALPHA_MODE_PREMULTIPLIED`, so a pixel's alpha reaches the
+desktop compositor. Luna's window is always opaque, and its frames draw every
+pixel opaque, but an overlay that hooks into `Present` (NVIDIA's, opened and
+closed with Alt+Z) was seen to leave alpha below one in parts of the frame:
+the wallpaper showed through the title bar and the pane headers, and with
+frames on demand (patch 3) it stayed until something made the window draw
+again (a move, a resize). The patch makes the swap chain
+`DXGI_ALPHA_MODE_IGNORE`, which composition swap chains take as well, so
+alpha never reaches the compositor. A gpui window with a transparent or
+blurred background would draw opaque under it; Luna has none.
