@@ -43,7 +43,8 @@
 //! - What another slice adds (the new-chat, quick-chat and delete dialogs)
 //!   comes in through `Seams`.
 
-use crate::desktop::{Notice, OpenChat};
+use crate::desktop::{CoreId, Notice, OpenChat};
+use crate::dialogs::{cmd as dialogs_cmd, rows::HELD_AS_HELPER};
 use crate::dto::LinkState;
 use crate::host::{Answer, Host, cmd};
 use crate::models::CoreLink;
@@ -104,13 +105,10 @@ pub struct Removing {
     pub name: Option<String>,
 }
 
-/// A one-line notice above the board about the chat list's file or the
-/// import (root.rs draws them).
+/// A notice above the board (root.rs draws them).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateNotice {
-    /// Its name: `quit`, `read`, `import`, `kept`, `aside`, `save`, `gpu` or `removing`, which
-    /// its element and buttons are named by (`<key>-notice`, `-retry`,
-    /// `-ok`, `-quit`).
+    /// Names its element and buttons (`<key>-notice`, `-retry`, `-ok`, `-quit`).
     pub key: &'static str,
     pub text: String,
     /// It offers Retry (`Workspace::retry`).
@@ -283,6 +281,14 @@ struct Current(WeakEntity<Workspace>);
 
 impl Global for Current {}
 
+struct DeletingChat {
+    name: String,
+    board: usize,
+    core: Option<CoreId>,
+    epoch: u64,
+    interrupted: bool,
+}
+
 pub struct Workspace {
     host: Arc<dyn Host>,
     core: Entity<CoreLink>,
@@ -357,6 +363,10 @@ pub struct Workspace {
     /// Why the orphan line's last Adopt listed nothing (`say_orphan`), until
     /// dismissed.
     orphan_note: Option<String>,
+    /// Chats off the list whose delete is pending or lost its reply. Keep
+    /// their IDs for orphan scans and their names for worktree-removal notices.
+    deleting: HashMap<String, DeletingChat>,
+    delete_errors: Vec<String>,
     /// The chats whose worktrees Claude Code is removing, as the core up now
     /// last said (`on_removing`, `ask_removals`): shown until none is.
     removing: Vec<Removing>,
@@ -456,6 +466,7 @@ impl Workspace {
                 this.reload_accounts(cx);
             }
             if came_up {
+                this.drop_interrupted_deletes(cx);
                 if epoch != this.names_epoch {
                     this.names_epoch = epoch;
                     this.names_told = None;
@@ -504,6 +515,8 @@ impl Workspace {
             gsync_offer: None,
             gsync_later: false,
             orphan_note: None,
+            deleting: HashMap::new(),
+            delete_errors: Vec::new(),
             removing: Vec::new(),
             removing_heard: 0,
             helpers: Vec::new(),
@@ -814,6 +827,9 @@ impl Workspace {
         }
         if let Some(text) = &self.orphan_note {
             out.push(n("orphan", text.clone(), false, true));
+        }
+        if !self.delete_errors.is_empty() {
+            out.push(n("delete", self.delete_errors.join(" "), false, true));
         }
         if !self.removing.is_empty() {
             let names: Vec<String> =
@@ -1219,6 +1235,7 @@ impl Workspace {
             "aside" => self.notices.aside = None,
             "gpu" => self.gpu_hint = None,
             "orphan" => self.orphan_note = None,
+            "delete" => self.delete_errors.clear(),
             "import" => return self.dismiss_notice(cx),
             _ => return,
         }
@@ -2022,9 +2039,81 @@ impl Workspace {
         Some(placed)
     }
 
-    /// A chat the delete dialog deleted: off every board and out of the list.
-    /// The delete was admitted before any update froze the list. The update's
-    /// last write waits for the core's reply and the resulting row change.
+    /// Unlist at once, but hold the update's last write until the core replies.
+    pub(crate) fn begin_delete(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.deleting.contains_key(id) {
+            return Err("This chat is already being deleted.".into());
+        }
+        let chat = self.state.find(id).ok_or("This chat is no longer listed.")?;
+        let deleting = DeletingChat {
+            name: chat.name.clone(),
+            board: chat.board,
+            core: self.running_core(cx),
+            epoch: self.core.read(cx).epoch(),
+            interrupted: false,
+        };
+        self.admit()?;
+        self.deleting.insert(id.to_owned(), deleting);
+        self.remove_chat(id, cx);
+        let id = id.to_owned();
+        let answer = self.host.call(dialogs_cmd::DELETE_SESSION, json!({ "id": id }));
+        cx.spawn(async move |this, cx| {
+            let error = answer.await.err();
+            let _ = this.update(cx, |w, cx| w.finish_delete(id, error, cx));
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn finish_delete(&mut self, id: String, error: Option<String>, cx: &mut Context<Self>) {
+        let Some(mut chat) = self.deleting.remove(&id) else { return };
+        if let Some(error) = error {
+            let helper = error.starts_with(&format!("{id} {HELD_AS_HELPER};"));
+            let changed = !self.core_up(cx) || self.core.read(cx).epoch() != chat.epoch;
+            // Host::call also returns the transport's errors as strings, and
+            // those can arrive before the link publishes its new state.
+            let disconnected = matches!(error.as_str(), "the core stopped" | "the core is not running" | "the core is not reachable")
+                || error.starts_with("the core is not reachable: ");
+            if !helper && (changed || disconnected) {
+                log::warn!("the reply to deleting {id} was lost: {error}");
+                chat.interrupted = true;
+                self.deleting.insert(id, chat);
+                // A second delete would run cleanup early if the first left
+                // Claude Code finishing a worktree removal.
+                self.drop_interrupted_deletes(cx);
+            } else {
+                let reason = if helper { "the session stays with its helper." } else { &error };
+                self.delete_errors.push(format!("Could not delete \"{}\": {reason}", chat.name));
+            }
+        }
+        // A refusal leaves the row off the list. Dropping its known ID lets
+        // the next orphan scan offer a session still running on its own.
+        self.tell_names(cx);
+        cx.notify();
+        self.release(cx);
+    }
+
+    fn running_core(&self, cx: &App) -> Option<CoreId> {
+        let link = self.core.read(cx).link();
+        link.core.as_ref().filter(|_| link.state == LinkState::Up).map(CoreId::of)
+    }
+
+    fn drop_interrupted_deletes(&mut self, cx: &mut Context<Self>) {
+        let Some(core) = self.running_core(cx) else { return };
+        let before = self.deleting.len();
+        // With no identity from the original call, keep its ID known for
+        // this window's run. A new link revision can be the same process.
+        self.deleting.retain(|_, chat| !chat.interrupted || chat.core.as_ref().is_none_or(|asked| *asked == core));
+        if self.deleting.len() != before {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn known_chat_ids(&self) -> impl Iterator<Item = &String> {
+        self.state.chats().map(|c| &c.id).chain(self.deleting.keys())
+    }
+
+    /// Take a chat off every board and out of the list.
     pub fn remove_chat(&mut self, id: &str, cx: &mut Context<Self>) {
         self.unlist(id, cx);
     }
@@ -2208,8 +2297,12 @@ impl Workspace {
         if !self.loaded || !self.core_up(cx) {
             return;
         }
-        let names: serde_json::Map<String, Value> = self.state.chats().map(|c| (c.id.clone(), json!(c.name))).collect();
-        let groups: serde_json::Map<String, Value> = self.state.chats().map(|c| (c.id.clone(), json!(c.board))).collect();
+        let mut names: serde_json::Map<String, Value> = self.state.chats().map(|c| (c.id.clone(), json!(c.name))).collect();
+        let mut groups: serde_json::Map<String, Value> = self.state.chats().map(|c| (c.id.clone(), json!(c.board))).collect();
+        for (id, chat) in &self.deleting {
+            names.insert(id.clone(), json!(chat.name));
+            groups.insert(id.clone(), json!(chat.board));
+        }
         let args = json!({ "names": names, "groups": groups });
         let key = args.to_string();
         if self.names_told.as_ref() == Some(&key) {

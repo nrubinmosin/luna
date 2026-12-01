@@ -949,12 +949,13 @@ again over it. So are the dialogs' (`Workspace::unfrozen`, asked before
 anything goes to the host): a new or quick chat, a chat's delete, a helper
 opened as a chat and an account's rename (`rename_account_on_host`) are
 refused with the reason, and the workspace's own `add_chat`, `list_chat`,
-`place_chat`, `remove_chat` and the remembered folders do nothing while
-frozen. A rename or a helper's opening let through before the freeze
-(`Workspace::admit`) still makes its change, the chats following the
-account or the row taken off again where the core gave the opening up
-(`unlist_promoted`); the list's last write waits for the first 7.5 s of its
-tries only (`SETTLE_HELD`), the row listed and unseated meanwhile.
+`place_chat` and the remembered folders do nothing while
+frozen. A rename, a chat's delete, or a helper's opening let through before
+the freeze (`Workspace::admit`) can still finish. The chats follow a renamed
+account, and a helper's row is taken off again where the core gave the
+opening up (`unlist_promoted`). The list's last write waits for the first
+7.5 s of an opening's tries only (`SETTLE_HELD`), the row listed and
+unseated meanwhile.
 Once the sessions are stopped, or kept for the
 same core, the list's last write is made (`Workspace::save_for_install`):
 it waits for that work, for a round of looks under way and its saved
@@ -1565,16 +1566,20 @@ it closes, the keyboard goes back to the terminal it belongs in.
   the same line (`agents/teardown.rs`). Delete sends `background_delete` for
   the helpers chosen (`stopWorking`, `ofChat` the chat), `delete_session` for
   the chat (`{ id }`: the session and its scrollback, the transcript staying;
-  the core also clears attachments a 0.19 window left). The dialog waits
-  for the reply and the orphan scan still knows the chat's ID. On success,
-  `Workspace::remove_chat` takes the row off every board, which triggers
-  another scan. On failure the dialog shows the error and keeps the row in
-  place. The dialog refreshes its helper list before a retry. While Delete
-  is pending, the dialog explains why other dialogs have to wait. An
-  update's last write waits for the core's reply and the resulting chat list
-  change (`Workspace::admit`). Luna removes no worktree
-  (ADR-0030): a chat's that its CLI made stays on disk, and the dialog says
-  so. Passing a helper to another chat is cut.
+  the core also clears attachments a 0.19 window left). The workspace
+  takes the chat off every board and out of the list and the dialog closes
+  immediately. Until the core replies, the orphan scan still knows the chat
+  ID and the core still has its name for worktree removal notices. A reply
+  triggers a fresh orphan scan. A failure shows a notice naming the chat and
+  the error. A session still running on its own can be adopted from the
+  orphan list. When the core refuses because the session is a helper being
+  opened, the notice says the session stays with its helper. A lost
+  connection keeps the ID known and the name available until a different
+  core process comes up. The core can still finish the original delete.
+  An update's last write waits for the reply or loss of the connection
+  (`Workspace::admit`).
+  Worktree removal is up to the CLI (ADR-0030). Passing a helper to another
+  chat is cut.
 - **Helpers popover** (`helpers.rs`): `dialogs::open_helpers(chat, window, cx)` is its entry point,
   for the status bar's Background count (all of them) and a pane's helpers
   chip (that chat's): a chat's helpers (its helpers' helpers with them), or

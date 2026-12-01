@@ -191,10 +191,7 @@ impl DialogLayer {
         self.open.as_ref().map(Dialog::name)
     }
 
-    fn show(&mut self, dialog: Dialog, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if matches!(&self.open, Some(Dialog::Delete(v)) if !v.read(cx).may_close()) {
-            return false;
-        }
+    fn show(&mut self, dialog: Dialog, window: &mut Window, cx: &mut Context<Self>) {
         if self.open.is_none() {
             self.before = window.focused(cx).map(|f| f.downgrade());
         }
@@ -202,7 +199,6 @@ impl DialogLayer {
         self.open = Some(dialog);
         self.focus.focus(window, cx);
         cx.notify();
-        true
     }
 
     /// The new-chat dialog, on `folder` where it was asked for one.
@@ -218,9 +214,8 @@ impl DialogLayer {
         let Some(chat) = self.models.workspace.read(cx).state.find(id).cloned() else { return };
         let (models, layer) = (self.models.clone(), cx.weak_entity());
         let dialog = cx.new(|cx| DeleteChat::new(models, layer, chat, cx));
-        if self.show(Dialog::Delete(dialog), window, cx) {
-            self.deleting = Some(id.to_owned());
-        }
+        self.show(Dialog::Delete(dialog), window, cx);
+        self.deleting = Some(id.to_owned());
     }
 
     /// The helpers popover: `chat`'s helpers (its helpers' helpers with them),
@@ -266,9 +261,8 @@ impl DialogLayer {
     fn ask_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let go = match &self.open {
             Some(Dialog::NewChat(v)) => v.update(cx, |v, cx| v.may_close(cx)),
-            Some(Dialog::Delete(v)) => v.read(cx).may_close(),
             Some(Dialog::Helpers(v)) => v.update(cx, |v, cx| v.may_close(cx)),
-            Some(Dialog::Crash(_)) => true,
+            Some(Dialog::Delete(_) | Dialog::Crash(_)) => true,
             None => false,
         };
         if go {
@@ -280,7 +274,7 @@ impl DialogLayer {
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.open.clone() {
             Some(Dialog::NewChat(v)) => v.update(cx, |v, cx| v.confirm(window, cx)),
-            Some(Dialog::Delete(v)) => v.update(cx, |v, cx| v.confirm(window, cx)),
+            Some(Dialog::Delete(v)) if v.update(cx, |v, cx| v.confirm(cx)) => self.close(window, cx),
             _ => {}
         }
     }
@@ -447,13 +441,18 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             true
         }
         ("deletechat", Some(Dialog::Delete(v))) => {
-            v.update(cx, |v, cx| match rest {
-                "helpers" => v.choices.with_helpers = !v.choices.with_helpers,
-                "stop" => v.choices.stop_working = !v.choices.stop_working,
-                "yes" => v.confirm(window, cx),
-                _ => log::warn!("drive: deletechat {rest}: not understood"),
-            });
-            v.update(cx, |_, cx| cx.notify());
+            if rest == "yes" {
+                layer.update(cx, |l, cx| l.confirm(window, cx));
+            } else {
+                v.update(cx, |v, cx| {
+                    match rest {
+                        "helpers" => v.choices.with_helpers = !v.choices.with_helpers,
+                        "stop" => v.choices.stop_working = !v.choices.stop_working,
+                        _ => log::warn!("drive: deletechat {rest}: not understood"),
+                    }
+                    cx.notify();
+                });
+            }
             true
         }
         ("helpers", Some(Dialog::Helpers(v))) => {

@@ -617,8 +617,9 @@ impl Vitals {
     }
 
     fn known_chats(&self, cx: &App) -> Vec<String> {
-        let mut ids: Vec<String> = self.workspace.read(cx).state.chats().map(|c| c.id.clone()).collect();
+        let mut ids: Vec<String> = self.workspace.read(cx).known_chat_ids().cloned().collect();
         ids.sort();
+        ids.dedup();
         ids
     }
 

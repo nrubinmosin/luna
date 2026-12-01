@@ -13,7 +13,6 @@ use crate::models::Models;
 use crate::panels::ask;
 use crate::panels::ui::{self, OnClick, Tone};
 use crate::scale::u;
-use crate::selector::Selector;
 use crate::state::Chat;
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div,
@@ -32,7 +31,6 @@ pub struct DeleteChat {
     stake: HashMap<String, AtStake>,
     pub choices: Choices,
     pub error: Option<String>,
-    pending: bool,
     _looking: Option<Task<()>>,
 }
 
@@ -60,7 +58,6 @@ impl DeleteChat {
             stake: HashMap::new(),
             choices: Choices::default(),
             error: None,
-            pending: false,
             _looking: None,
         };
         dialog.look(cx);
@@ -73,7 +70,6 @@ impl DeleteChat {
 
     /// The chat's helpers, then what each has at stake.
     fn look(&mut self, cx: &mut Context<Self>) {
-        let after_delete = self.pending;
         let all = ask::<Vec<Helper>>(&self.models.host, cmd::BACKGROUND_HELPERS, json!({}));
         let host = self.models.host.clone();
         let chat = self.chat.id.clone();
@@ -92,9 +88,6 @@ impl DeleteChat {
             };
             let _ = this.update(cx, |v, cx| {
                 v.stake = stake.into_iter().map(|r| (r.id.clone(), r)).collect();
-                if after_delete {
-                    v.pending = false;
-                }
                 cx.notify();
             });
         }));
@@ -104,103 +97,61 @@ impl DeleteChat {
         rows::lines(&self.helpers, &self.stake)
     }
 
-    pub fn may_close(&self) -> bool {
-        !self.pending
+    /// True once the chat is off the list and the core has been asked to
+    /// delete its session and any helpers the person chose.
+    pub fn confirm(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.start_delete(cx) {
+            Ok(()) => true,
+            Err(why) => {
+                self.error = Some(why);
+                cx.notify();
+                false
+            }
+        }
     }
 
-    /// Deletes: what the person ticked of the helpers, the chat's session,
-    /// and the row, off every board and out of the list.
-    pub fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending {
-            return;
-        }
+    fn start_delete(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         // Nothing is stopped or deleted that the list could not then drop.
-        if let Err(why) = self.models.workspace.read(cx).unfrozen() {
-            self.error = Some(why);
-            return cx.notify();
-        }
+        self.models.workspace.read(cx).unfrozen()?;
         if !self.core_up(cx) {
-            self.error = Some(NO_CORE.into());
-            return cx.notify();
+            return Err(NO_CORE.into());
         }
         // Until the core has listed its helpers, a row of an opening a window
         // gone left (shown from the saved list at start) looks like any chat.
         if !self.models.workspace.read(cx).helpers_known() {
-            self.error = Some("Waiting for the core's list of helpers: try again in a moment.".into());
-            return cx.notify();
+            return Err("Waiting for the core's list of helpers: try again in a moment.".into());
         }
         // A helper's row still being opened as this chat: the session's delete
         // would leave the helper with neither a row nor its registry.
         if self.models.workspace.read(cx).held_by_opening(&self.chat.id) {
-            self.error = Some(
+            return Err(
                 "This chat is still being opened from a helper. It can be deleted once it has opened, or once the helper is back with its agent."
                     .into(),
             );
-            return cx.notify();
         }
-        // The update's last write waits for the delete to settle.
-        if let Err(why) = self.models.workspace.update(cx, |w, _| w.admit()) {
-            self.error = Some(why);
-            return cx.notify();
-        }
-        self.pending = true;
-        self.error = None;
-        cx.notify();
+        let chat = self.chat.id.clone();
+        self.models.workspace.update(cx, |w, cx| w.begin_delete(&chat, cx))?;
         let lines = self.lines();
         let shown: Vec<String> = lines.iter().map(|l| l.id.clone()).collect();
         let host = self.models.host.clone();
-        let chat = self.chat.clone();
         let deletions = rows::deletions(&lines, self.choices, &shown);
-        // The session, which one command stops and clears.
-        let session = ask::<Value>(&host, cmd::DELETE_SESSION, json!({ "id": chat.id }));
         let helpers: Vec<_> = deletions
             .into_iter()
             .map(|d| {
                 let call =
-                    ask::<Value>(&host, cmd::BACKGROUND_DELETE, json!({ "id": d.id, "stopWorking": d.stop_working, "ofChat": chat.id }));
+                    ask::<Value>(&host, cmd::BACKGROUND_DELETE, json!({ "id": d.id, "stopWorking": d.stop_working, "ofChat": chat }));
                 (d.id, call)
             })
             .collect();
-        let workspace = self.models.workspace.downgrade();
-        let layer = self.layer.clone();
-        let handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            let answer = session.await;
-            // Keep the session among the orphan scan's known IDs until the
-            // core has removed it. Unlisting then triggers a fresh scan.
-            let _ = workspace.update(cx, |w, cx| {
-                if answer.is_ok() {
-                    w.remove_chat(&chat.id, cx);
-                }
-                w.release(cx);
-            });
-            let failed = answer.is_err();
-            match answer {
-                Ok(_) => {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        let _ = layer.update(cx, |l, cx| l.close(window, cx));
-                    });
-                }
-                Err(e) => {
-                    log::warn!("deleting the session failed: {e}");
-                    let _ = this.update(cx, |v, cx| {
-                        v.error = Some(e);
-                        cx.notify();
-                    });
-                }
-            }
+        cx.spawn(async move |_, _| {
             for (id, call) in helpers {
                 if let Err(e) = call.await {
                     log::warn!("deleting helper {id} failed: {e}");
                 }
             }
-            if failed {
-                // Some helpers may already be gone even though the chat is
-                // still listed. Refresh after their replies before a retry.
-                let _ = this.update(cx, |v, cx| v.look(cx));
-            }
         })
         .detach();
+        Ok(())
     }
 
     fn act(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> OnClick {
@@ -219,9 +170,11 @@ impl Render for DeleteChat {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.models.shell.read(cx).palette();
         let close = self.act(cx, |v, window, cx| {
-            if v.may_close() {
-                let _ = v.layer.update(cx, |l, cx| l.close(window, cx));
-            }
+            let _ = v.layer.update(cx, |l, cx| l.close(window, cx));
+        });
+        let layer = self.layer.clone();
+        let confirm = Rc::new(move |window: &mut Window, cx: &mut gpui::App| {
+            let _ = layer.update(cx, |l, cx| l.confirm(window, cx));
         });
         let name = if self.chat.name.chars().count() > 38 {
             format!("{}...", self.chat.name.chars().take(38).collect::<String>())
@@ -254,13 +207,6 @@ impl Render for DeleteChat {
             None if !self.core_up(cx) => body = body.child(ui::alert(&p, Tone::Trouble, NO_CORE)),
             None => {}
         }
-        if self.pending {
-            body = body.child(
-                ui::alert(&p, Tone::Working, "Wait for this deletion to finish before opening another dialog.")
-                    .id("delete-pending")
-                    .selector(|| "delete-pending".into()),
-            );
-        }
         let flip = |f: fn(&mut Choices)| {
             self.act(cx, move |v, _, cx| {
                 f(&mut v.choices);
@@ -277,7 +223,7 @@ impl Render for DeleteChat {
                     if n > 1 { "s" } else { "" }
                 ),
                 c.with_helpers,
-                !self.pending,
+                true,
                 flip(|c| c.with_helpers = !c.with_helpers),
             ));
         }
@@ -292,7 +238,7 @@ impl Render for DeleteChat {
                     if working.len() == 1 { "it finishes" } else { "they finish" }
                 ),
                 c.stop_working,
-                !self.pending,
+                true,
                 flip(|c| c.stop_working = !c.stop_working),
             ));
         }
@@ -305,14 +251,8 @@ impl Render for DeleteChat {
             .p(u(8.))
             .border_t_1()
             .border_color(p.frame)
-            .child(ui::button("delete-cancel", &p, "Cancel", !self.pending, close.clone()))
-            .child(ui::primary(
-                "delete-yes",
-                &p,
-                if self.pending { "Deleting..." } else { "Delete" },
-                !self.pending,
-                self.act(cx, |v, window, cx| v.confirm(window, cx)),
-            ));
+            .child(ui::button("delete-cancel", &p, "Cancel", true, close.clone()))
+            .child(ui::primary("delete-yes", &p, "Delete", true, confirm));
         let scroll = div().id("delete-scroll").flex_1().min_h_0().overflow_y_scroll().child(body);
         ui::frame(
             &p,

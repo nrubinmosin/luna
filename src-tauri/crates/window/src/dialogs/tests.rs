@@ -9,7 +9,6 @@ use crate::host::mailbox;
 use crate::models::Models;
 use crate::root::LunaWindow;
 use crate::state::WindowState;
-#[cfg(debug_assertions)]
 use crate::status::cmd::ORPHAN_SESSIONS;
 use crate::term::paste::Provider;
 #[cfg(debug_assertions)]
@@ -1433,6 +1432,10 @@ fn helpers_opening() -> Value {
 fn new_core(d: &mut D, revision: u64) {
     let mut core = crate::demo::core();
     core.pid += revision as u32;
+    core_up_as(d, core, revision);
+}
+
+fn core_up_as(d: &mut D, core: crate::dto::Core, revision: u64) {
     let up = CoreState { state: LinkState::Up, core: Some(core), error: None, revision };
     assert!(d.mailbox.event(crate::host::event::CORE_STATE, serde_json::to_value(up).unwrap()));
     d.settle();
@@ -1689,10 +1692,37 @@ fn delete_says_when_the_core_is_down(cx: &mut TestAppContext) {
     assert_eq!(error(&mut d), None, "the core is back");
 }
 
-/// A periodic look can run while the core is still deleting a chat's session.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn a_chat_is_known_to_orphan_scans_until_its_delete_succeeds(cx: &mut TestAppContext) {
+fn delete_closes_the_dialog_and_unlists_the_chat_before_the_core_answers(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.defer(cmd::DELETE_SESSION));
+    d.models.workspace.update(d.cx, |w, cx| {
+        w.state.boards[1].slots[2][0] = Some("c-parser".into());
+        cx.notify();
+    });
+    d.settle();
+    assert!(d.drawn("row-c-parser"));
+    assert!(d.drawn("pane-1-delete"));
+    d.drive("dialog", "delete c-parser");
+    d.click("delete-yes");
+
+    assert_eq!(d.name(), None);
+    assert!(!d.drawn("row-c-parser"));
+    let state = d.state();
+    assert!(state.find("c-parser").is_none());
+    assert!(state.boards.iter().flat_map(|b| b.slots.iter().flatten().flatten()).all(|id| id != "c-parser"));
+    assert_eq!(d.calls(cmd::DELETE_SESSION), vec![json!({ "id": "c-parser" })]);
+    assert_eq!(d.models.workspace.read_with(d.cx, |w, _| w.admitted_for_tests()), 1);
+    let names = || d.calls(crate::host::cmd::CHAT_NAMES);
+    assert!(names().last().unwrap()["names"]["c-parser"].is_string(), "the core can still name a worktree removal");
+    assert!(d.host.resolve(cmd::DELETE_SESSION, Ok(Value::Null)));
+    d.settle();
+    assert!(d.calls(crate::host::cmd::CHAT_NAMES).last().unwrap()["names"]["c-parser"].is_null());
+}
+
+/// A periodic look can run while the core is still deleting a chat's session.
+#[gpui::test]
+fn a_chat_is_known_to_orphan_scans_until_the_core_answers_its_delete(cx: &mut TestAppContext) {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let running = Arc::new(AtomicBool::new(true));
@@ -1709,17 +1739,11 @@ fn a_chat_is_known_to_orphan_scans_until_its_delete_succeeds(cx: &mut TestAppCon
         });
     });
     let scans = d.calls(ORPHAN_SESSIONS).len();
-    let seam = d.models.workspace.read_with(d.cx, |w, _| w.seams.delete_chat.clone()).expect("the dialog plugs in");
-    d.cx.update(|window, cx| seam("c-notes".into(), window, cx));
-    d.settle();
-    d.click("delete-yes");
+    d.drive("dialog", "delete c-notes");
     d.drive("deletechat", "yes");
-    d.escape();
-    d.drive("dialog", "new-chat");
-    assert_eq!(d.name(), Some("delete"));
-    assert!(d.drawn("delete-pending"), "the dialog explains why opening another one has to wait");
+    assert_eq!(d.name(), None);
     assert_eq!(d.calls(cmd::DELETE_SESSION), vec![json!({ "id": "c-notes" })]);
-    assert!(d.state().find("c-notes").is_some());
+    assert!(d.state().find("c-notes").is_none());
     d.models.status.update(d.cx, |v, cx| v.scan(cx));
     d.settle();
     let calls = d.calls(ORPHAN_SESSIONS);
@@ -1738,47 +1762,114 @@ fn a_chat_is_known_to_orphan_scans_until_its_delete_succeeds(cx: &mut TestAppCon
     assert!(d.models.status.read_with(d.cx, |v, _| v.orphans().is_empty()));
 }
 
-#[cfg(debug_assertions)]
 #[gpui::test]
-fn a_failed_delete_keeps_the_chat_and_shows_the_error(cx: &mut TestAppContext) {
+fn a_delete_with_a_lost_reply_stays_known_until_a_different_core_comes_up(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let running = Arc::new(AtomicBool::new(true));
+    let session_running = running.clone();
+    let mut d = open_as(cx, move |host| {
+        host.defer(cmd::DELETE_SESSION);
+        host.respond(ORPHAN_SESSIONS, move |args| {
+            if session_running.load(Ordering::Relaxed) && !args["known"].as_array().unwrap().contains(&json!("c-notes")) {
+                json!([{ "id": "c-notes", "provider": "claude", "cwd": "C:\\w", "accountPath": "C:\\a" }])
+            } else {
+                json!([])
+            }
+        });
+    });
+    let chat = d.state().find("c-notes").unwrap().clone();
+    d.drive("dialog", "delete c-notes");
+    d.drive("deletechat", "yes");
+    // The failed transport can answer before the core publishes a new state.
+    assert!(d.host.resolve(cmd::DELETE_SESSION, Err("the core stopped".into())));
+    d.settle();
+    assert!(d.state().find("c-notes").is_none());
+    d.models.workspace.read_with(d.cx, |w, _| {
+        assert_eq!(w.admitted_for_tests(), 0, "the update's last write can proceed");
+        assert!(!w.notices().iter().any(|n| n.key == "delete"), "the core did not refuse");
+    });
+    let mut core = crate::demo::core();
+    core_up_as(&mut d, core.clone(), 2);
+    d.models.status.update(d.cx, |v, cx| v.scan(cx));
+    d.settle();
+    assert!(d.calls(ORPHAN_SESSIONS).last().unwrap()["known"].as_array().unwrap().contains(&json!("c-notes")));
+    assert!(d.models.status.read_with(d.cx, |v, _| v.orphans().is_empty()));
+    let calls = d.calls(crate::host::cmd::CHAT_NAMES);
+    assert_eq!(calls.last().unwrap()["names"]["c-notes"], json!(chat.name));
+    assert_eq!(calls.last().unwrap()["groups"]["c-notes"], json!(chat.board));
+
+    // The same PID under a new start time is a different core process.
+    running.store(false, Ordering::Relaxed);
+    core.started += 1;
+    core_up_as(&mut d, core, 3);
+    assert!(!d.calls(ORPHAN_SESSIONS).last().unwrap()["known"].as_array().unwrap().contains(&json!("c-notes")));
+    assert!(d.calls(crate::host::cmd::CHAT_NAMES).last().unwrap()["names"]["c-notes"].is_null());
+    assert_eq!(d.calls(cmd::DELETE_SESSION), vec![json!({ "id": "c-notes" })]);
+}
+
+#[gpui::test]
+fn a_failed_delete_shows_a_notice_and_leaves_the_session_to_the_orphan_scan(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |host| {
         host.defer(cmd::DELETE_SESSION);
         host.defer(cmd::BACKGROUND_DELETE);
+        host.respond(ORPHAN_SESSIONS, |args| {
+            if args["known"].as_array().unwrap().contains(&json!("c-parser")) {
+                json!([])
+            } else {
+                json!([{ "id": "c-parser", "provider": "claude", "cwd": "C:\\w", "accountPath": "C:\\a" }])
+            }
+        });
     });
-    let before = chat_ids(&d.state());
-    let scans = d.calls(ORPHAN_SESSIONS).len();
-    let seam = d.models.workspace.read_with(d.cx, |w, _| w.seams.delete_chat.clone()).expect("the dialog plugs in");
-    d.cx.update(|window, cx| seam("c-parser".into(), window, cx));
-    d.settle();
-    d.click("delete-helpers-too");
-    d.click("delete-yes");
+    let name = d.state().find("c-parser").unwrap().name.clone();
+    d.drive("dialog", "delete c-parser");
+    d.drive("deletechat", "helpers");
+    d.drive("deletechat", "yes");
+    assert!(d.models.status.read_with(d.cx, |v, _| v.orphans().is_empty()));
     assert_eq!(d.calls(cmd::BACKGROUND_DELETE), vec![json!({ "id": "h-done", "stopWorking": false, "ofChat": "c-parser" })]);
-    assert!(d.host.resolve(cmd::DELETE_SESSION, Err("The core connection was lost.".into())));
+    let error = "the core is not taking input: 512 KB waiting to be written";
+    assert!(d.host.resolve(cmd::DELETE_SESSION, Err(error.into())));
     d.settle();
-    let Some(Dialog::Delete(dialog)) = d.dialog() else { panic!("the delete dialog stays open") };
-    assert_eq!(dialog.read_with(d.cx, |v, _| v.error.clone()).as_deref(), Some("The core connection was lost."));
-    assert_eq!(chat_ids(&d.state()), before);
-    assert_eq!(d.calls(ORPHAN_SESSIONS).len(), scans);
-    let looks = d.calls(cmd::BACKGROUND_HELPERS).len();
-    d.click("delete-yes");
-    assert_eq!(d.calls(cmd::DELETE_SESSION).len(), 1, "retry waits for helper deletion and refresh");
-    d.host.answer(cmd::BACKGROUND_HELPERS, json!([]));
+    assert_eq!(d.name(), None);
+    assert!(d.state().find("c-parser").is_none());
+    d.models.workspace.read_with(d.cx, |w, _| {
+        let notice = w.notices().into_iter().find(|n| n.key == "delete").expect("delete failure notice");
+        assert_eq!(notice.text, format!("Could not delete \"{name}\": {error}"));
+        assert!(notice.ok);
+    });
+    assert!(d.models.status.read_with(d.cx, |v, _| v.orphans().iter().any(|o| o.id == "c-parser")));
     assert!(d.host.resolve(cmd::BACKGROUND_DELETE, Ok(Value::Null)));
     d.settle();
-    assert_eq!(d.calls(cmd::BACKGROUND_HELPERS).len(), looks + 1);
-    assert!(!d.drawn("delete-helpers-too"), "the refreshed helper list is empty");
-    d.click("delete-yes");
-    assert_eq!(d.calls(cmd::DELETE_SESSION).len(), 2, "Delete is available again");
-    assert_eq!(d.calls(cmd::BACKGROUND_DELETE).len(), 1, "the retry leaves the deleted helper alone");
-    assert!(d.host.resolve(cmd::DELETE_SESSION, Err("The core connection was lost.".into())));
+}
+
+#[gpui::test]
+fn another_dialog_can_open_and_another_chat_can_be_deleted_during_a_delete(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.defer(cmd::DELETE_SESSION));
+    d.drive("dialog", "delete c-notes");
+    d.drive("deletechat", "yes");
+
+    d.drive("dialog", "delete c-codex");
+    assert_eq!(d.name(), Some("delete"));
+    d.cx.dispatch_action(super::Confirm);
     d.settle();
-    d.click("delete-cancel");
-    assert_eq!(d.name(), None, "Cancel is available again");
+    assert_eq!(d.name(), None);
+    assert!(d.state().find("c-codex").is_none());
+    assert_eq!(d.calls(cmd::DELETE_SESSION), vec![json!({ "id": "c-notes" }), json!({ "id": "c-codex" })]);
+
+    d.new_chat();
+    assert!(d.host.resolve_newest(cmd::DELETE_SESSION, Ok(Value::Null)));
+    d.settle();
+    let calls = d.calls(ORPHAN_SESSIONS);
+    let known = calls.last().unwrap()["known"].as_array().unwrap();
+    assert!(known.contains(&json!("c-notes")));
+    assert!(!known.contains(&json!("c-codex")));
+    assert!(d.host.resolve(cmd::DELETE_SESSION, Ok(Value::Null)));
+    d.settle();
+    assert_eq!(d.name(), Some("new-chat"), "the replies leave the new dialog up");
 }
 
 /// A delete is work an update's last write waits for until the core has
-/// answered. A refusal leaves the row where it stood, even if an update
-/// froze the list. A success must reach the saved list even after 12 seconds.
+/// answered, even when the row is already off the list.
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn an_update_waits_for_the_cores_word_on_a_delete(cx: &mut TestAppContext) {
@@ -1795,16 +1886,17 @@ fn an_update_waits_for_the_cores_word_on_a_delete(cx: &mut TestAppContext) {
         d.click("delete-yes");
         d.settle();
     };
-    let before = chat_ids(&d.state());
     delete(&mut d, "c-notes");
     assert_eq!(admitted(&mut d), 1, "held until the core answers");
     d.models.workspace.update(d.cx, |w, cx| w.freeze(cx));
-    let refusal = format!("c-notes {}; it can be deleted once it has opened", super::rows::HELD_AS_HELPER);
+    let refusal = format!("c-notes {}; it can be deleted once it has opened or is back with its agent", super::rows::HELD_AS_HELPER);
     assert!(d.host.resolve(cmd::DELETE_SESSION, Err(refusal)));
     d.settle();
     assert_eq!(admitted(&mut d), 0);
-    assert_eq!(chat_ids(&d.state()), before, "kept while frozen");
-    d.escape();
+    assert!(d.state().find("c-notes").is_none(), "a failure does not put back the row");
+    assert!(d.models.workspace.read_with(d.cx, |w, _| {
+        w.notices().iter().any(|n| n.key == "delete" && n.text == "Could not delete \"Notes\": the session stays with its helper.")
+    }));
     d.models.workspace.update(d.cx, |w, cx| w.thaw(cx));
     d.settle();
     let other = d.state().chats().map(|c| c.id.clone()).find(|id| id != "c-notes").expect("another row");
