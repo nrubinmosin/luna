@@ -1,9 +1,18 @@
 #Requires -Version 7.4
+param([string]$TestBuild)
+
 . "$PSScriptRoot/lib.ps1"
 if (-not $IsWindows) { throw 'The repair fixture requires Windows and NTFS.' }
 
-$testBuild = Join-Path $RepoRoot 'test-build'
-$fixture = Join-Path $testBuild ('repair-test-' + [guid]::NewGuid().ToString('n'))
+if (-not $TestBuild) { $TestBuild = Join-Path $RepoRoot 'test-build' }
+$TestBuild = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($TestBuild))
+$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($TestBuild))
+$format = $drive.DriveFormat
+if ($drive.DriveType -ne 'Fixed' -or $format -ne 'NTFS') {
+    throw "The repair fixture requires a local NTFS volume. $($drive.Name) is $($drive.DriveType), $format."
+}
+"Repair fixture: $TestBuild ($format)"
+$fixture = Join-Path $TestBuild ('repair-test-' + [guid]::NewGuid().ToString('n'))
 $root = Join-Path $fixture 'luna'
 $script = Join-Path $PSScriptRoot 'repair-windows-data.ps1'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -148,7 +157,7 @@ try {
     "Ordinary-token Apply passed with a $($longNote.Length)-character note and an interrupted-swap fixture."
 } finally {
     $checked = (Resolve-Path -LiteralPath $fixture).ProviderPath
-    if ($checked -cne $fixture -or [IO.Path]::GetDirectoryName($checked) -cne $testBuild) {
+    if ($checked -cne $fixture -or [IO.Path]::GetDirectoryName($checked) -cne $TestBuild) {
         throw "Unsafe fixture cleanup path: $checked"
     }
     Remove-Item -LiteralPath $checked -Recurse -Force
