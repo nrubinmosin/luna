@@ -59,6 +59,8 @@ items! {
         "Variables a session that started Luna would pass down are removed: they would make the CLI take itself for that session's child.";
     SessionId = "session-id", Runtime,
         "Tells the session, and what it runs, which Luna chat it is (and a helper which chat started it).";
+    ConversationId = "conversation-id", Runtime,
+        "Gives a fresh Claude Code conversation an ID Luna can use to find its transcript after the process exits.";
     Resume = "resume", Runtime,
         "Continues this chat's own conversation.";
     Model = "model", UserAction,
@@ -147,6 +149,8 @@ items! {
         "Codex's command line has room for only so many skills to hide: the rest stay visible to this session, though the library keeps them from it.";
     LibraryHidden = "library.hidden-skills", UserAction,
         "The library keeps these skills from this session: a folder it works in, or whose sessions you set them for.";
+    LibraryAccount = "library.account-file", UserAction,
+        "The Library entry selected by the layout pass for this account's instructions file.";
     LibraryAudience = "library.audience", UserAction,
         "In the Library window you set these for some roles only: given to this session alone, or kept from it, by its role.";
     LibraryInstructions = "library.instructions", UserAction,
@@ -161,6 +165,8 @@ items! {
 /// left out), and why.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Applied {
+    kind: Item,
+    library: Vec<luna_window::dto::LibraryReceipt>,
     pub key: &'static str,
     pub class: Class,
     pub value: String,
@@ -169,7 +175,14 @@ pub struct Applied {
 
 impl Item {
     pub fn with(self, value: impl Into<String>) -> Applied {
-        Applied { key: self.key(), class: self.class(), value: value.into(), why: self.why() }
+        Applied { kind: self, library: Vec::new(), key: self.key(), class: self.class(), value: value.into(), why: self.why() }
+    }
+}
+
+impl Applied {
+    pub(crate) fn with_receipt(mut self, receipt: Vec<luna_window::dto::LibraryReceipt>) -> Self {
+        self.library = receipt;
+        self
     }
 }
 
@@ -186,6 +199,9 @@ pub fn drop_0_19_ledger() {
         }
     }
 }
+
+mod properties;
+pub(crate) use properties::{identifier, record_launch, PropertyScrub, REDACTED};
 
 #[cfg(test)]
 mod tests {

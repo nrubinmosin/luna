@@ -181,15 +181,26 @@ pub fn role_layers(texts: &RoleTexts, skills: &SessionSkills, constraints: &[Str
 /// its role, and its constraints word for word.
 pub fn layers_applied(texts: &RoleTexts, skills: &SessionSkills, constraints: &[String], how: &str) -> Vec<crate::applied::Applied> {
     use crate::applied::Item;
+    use luna_window::dto::LibraryReceiptKind::*;
     let mut parts = vec![how.to_string()];
     parts.extend(texts.said.iter().filter(|s| !s.starts_with(&format!("{NOTE}:"))).cloned());
-    let entries: Vec<&str> = skills.role_entries.iter().map(|(n, _)| n.as_str()).collect();
+    let entries: Vec<&str> =
+        skills.role_entries.iter().filter(|(_, text)| !text.trim().is_empty()).map(|(name, _)| name.as_str()).collect();
     if !entries.is_empty() {
         parts.push(format!("the library's instructions for its role: {}", entries.join(", ")));
     }
-    let mut out = vec![Item::RoleLayers.with(parts.join("; "))];
+    let mut receipt = Vec::new();
+    if let Some(name) = skills.role_text.filter(|_| !texts.default.trim().is_empty()) {
+        receipt.push(super::receipt(Role, name.into(), None));
+    }
+    receipt.extend(entries.into_iter().map(|name| super::receipt(Addition, name.into(), None)));
+    let mut out = vec![Item::RoleLayers.with(parts.join("; ")).with_receipt(receipt)];
     if !constraints.is_empty() {
-        out.push(Item::Constraints.with(constraints.join("\n\n")));
+        out.push(Item::Constraints.with(constraints.join("\n\n")).with_receipt(vec![super::receipt(
+            Constraints,
+            "constraints".into(),
+            None,
+        )]));
     }
     out
 }

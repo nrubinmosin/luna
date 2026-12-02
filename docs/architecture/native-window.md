@@ -1468,6 +1468,47 @@ checks its commands (`panels::cmd`) alongside `cmd::ALL`.
 | `library/` | scope-based Placement, a session preview, Files and System texts with gpui-component's Markdown editor | `library_*`, `set_library_draft` (sent) |
 | `settings/` | General (scale, frost, sound, G-SYNC prompts), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
 | `accounts/` | account cards grouped by provider with plan, usage, sign-in and account actions, followed by shared settings and the accounts folder, with an editor for each account's settings file | `list_accounts`, `create_account`, `rename_account`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, and the ADR-0038 editor commands |
+| `panels/properties.rs` | a session's Identity, Launch, State, MCP, and Library | `session_properties` (core), `open_session_folder` (window host) |
+
+Session Properties opens for the exact ID picked in the pane or chat row
+menu. Its Aqua sidebar follows the contents as they scroll. Values use
+wrapping, read-only GPUI inputs so they remain selectable. The window uses
+its saved chat for basic identity when no core reading is available. The
+core reads the session by ID, checks Git HEAD through bounded marker
+reads, and returns the launch record captured at spawn. The core retains
+only the redacted command. PTY chats can show launch intent for permission
+settings. Headless Claude Code reports its permission mode in its init
+event, and headless Codex reports approval and sandbox when opening the
+thread. The panel describes those reports at the time they were received.
+Provider, account, role, and MCP cues accompany selectable values. The
+model reading combines matching launch and answer details. The launch
+record captures the account catalog's alias resolution at spawn. If it
+has no resolved model, equality is unavailable. Unrecognized model and
+effort selections display their byte length. A provider reroute is shown
+separately until there is evidence that the new model answered.
+
+The panel refreshes on reopen. At launch Luna captures the entry verified
+by the pre-launch account layout pass, followed by role instructions,
+additions, and skills. The panel links each recorded Library entry to its
+editor using its validated kind and exact name, including spaces in
+skill names. Constraints open in Identity. Hand-edited account files have no
+Library entry. Codex reports a local instructions override when present.
+The transcript path can be copied or opened in the read-only viewer when it
+is available. The viewer applies its usual local path checks and display
+limit. MCP shows the last authenticated request for the current
+Luna token. Headless startup reports provide other
+servers' status when present. A Codex helper with connectors enabled also
+requests one page of tool counts and authentication states on its existing
+thread. The optional reading runs after the provider accepts the turn. The
+panel uses standard reasons derived from reported states because provider
+error strings can contain credentials. Copy icons on the redacted command
+and IDs provide a shortcut alongside text selection.
+
+Properties reads Codex model, effort, context and cwd from bounded rollout
+samples. It takes the thread ID from the filename and pending questions from
+the activity tracker's last completed read. An app-server model observation
+takes precedence. Effort is unavailable when Luna cannot associate a reading
+with that same answer.
 
 Settings lays out all four cards in one Aqua scroller. The selected item
 comes from the scroll handle's measured card positions. Wheel and scrollbar
@@ -2249,6 +2290,11 @@ of its own: gpui's X11 and Wayland backends are not turned on.
 
 What the window still assumes of Windows, left for the Fedora and macOS
 work:
+
+- Session Properties opens folders through the platform file manager. On
+  Windows the folder check is limited to direct, fixed local drives, like
+  the file viewer's path check. On macOS, the file manager can launch an
+  application bundle for a folder whose name ends in `.app`.
 
 - Windows uses system hit testing for caption buttons. macOS reserves room
   for AppKit's traffic lights. Linux uses GPUI's minimize and zoom methods

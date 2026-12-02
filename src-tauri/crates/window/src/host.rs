@@ -84,6 +84,10 @@ pub mod cmd {
     /// The escapes that put back the terminal modes a session's CLI set:
     /// `{ id }`, answered with a string.
     pub const SESSION_MODES: &str = "session_modes";
+    /// Read-only session details by Luna ID, including a redacted launch record.
+    pub const SESSION_PROPERTIES: &str = "session_properties";
+    /// Open an existing local directory in the desktop file manager.
+    pub const OPEN_SESSION_FOLDER: &str = "open_session_folder";
     /// Input for a session: `{ id, data }`.
     pub const WRITE_SESSION: &str = "write_session";
     /// A session's PTY size: `{ id, cols, rows, pixelWidth, pixelHeight }`,
@@ -147,6 +151,8 @@ pub mod cmd {
         ENSURE_CODEX_SESSION,
         KILL_SESSION,
         SESSION_MODES,
+        SESSION_PROPERTIES,
+        OPEN_SESSION_FOLDER,
         WINDOW_STATE,
         FLUSH_WINDOW_STATE,
         LIST_ACCOUNTS,

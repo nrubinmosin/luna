@@ -177,14 +177,20 @@ fn activity_probe(id: &str, s: &Session) -> ActivityProbe {
 
 /// The last `max` bytes of a file as text, or None if it cannot be read.
 pub fn tail(path: &std::path::Path, max: u64) -> Option<String> {
+    tail_at(path, max).map(|(_, text)| text)
+}
+
+/// Read from one file-length snapshot, even if the writer appends during the read.
+pub(crate) fn tail_at(path: &std::path::Path, max: u64) -> Option<(u64, String)> {
     use std::io::{Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let take = len.min(max);
-    f.seek(SeekFrom::End(-(take as i64))).ok()?;
+    let start = len - take;
+    f.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = Vec::with_capacity(take as usize);
-    f.read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    f.take(take).read_to_end(&mut bytes).ok()?;
+    Some((start, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// Calls `each` with every complete line of a file from byte `from` on and

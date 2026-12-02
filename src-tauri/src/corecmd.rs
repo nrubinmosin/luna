@@ -42,6 +42,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("orphan_live", Lane::Call),
     ("sessions_meta", Lane::Call),
     ("session_modes", Lane::Call),
+    ("session_properties", Lane::Call),
     ("background_helpers", Lane::Call),
     ("worktree_removals", Lane::Call),
     ("background_promote", Lane::Call),
@@ -172,6 +173,7 @@ pub fn dispatch_as(cmd: &str, args: Value, asker: Option<crate::agents::Window>,
         // Each chat's account path is checked there, once a path a call.
         "sessions_meta" => call!(ok args, pty::sessions_meta, chats: Vec<pty::MetaAsk>),
         "session_modes" => call!(ok args, pty::session_modes, id: String),
+        "session_properties" => call!(res args, agents::session_properties, id: String),
         "background_helpers" => call!(ok args, crate::background::background_helpers),
         "worktree_removals" => call!(ok args, pty::worktree_removals),
         "background_promote" => call!(res args, crate::background::background_promote_as, id: String, opening: Option<String>),
@@ -215,6 +217,69 @@ pub fn in_order(cmd: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn properties_only_looks_up_a_bounded_session_id() {
+        assert_eq!(dispatch("session_properties", serde_json::json!({ "id": "missing-properties-session" })), Ok(Value::Null));
+        assert_eq!(dispatch("session_properties", serde_json::json!({ "id": "x".repeat(257) })), Err("invalid session ID".into()));
+    }
+
+    #[test]
+    fn properties_returns_a_redacted_launch_and_no_registry_settings() {
+        use crate::applied::{Item, PropertyScrub};
+        let id = "properties-redacted-launch";
+        let url = "https://url-user:url-password@host.test/query?token=query-secret";
+        let bare = "sk-fixture-bare-model-token";
+        let token = crate::agents::register(
+            id,
+            Provider::Claude,
+            "properties-fixture",
+            "properties-account",
+            None,
+            true,
+            serde_json::json!({
+                "private_field": "private-registry-setting",
+                "model": bare,
+                "effort": "Authorization: Bearer effort-secret",
+                "constraints": [{"from": "parent", "text": r#"Provider connection {"X-API-Key": "json-header-secret"}"#}],
+            }),
+        )
+        .unwrap();
+        let record = crate::applied::record_launch(
+            Provider::Claude,
+            ["--settings", "secret-settings.json", "-c", &token, "--model", bare],
+            &[
+                Item::Model.with(format!("--model {bare}")),
+                Item::Model.with(format!("model {url} of the thread")),
+                Item::HelperMcpAlone.with("Thread config http_headers_helper=header-secret"),
+            ],
+            id,
+            &PropertyScrub::new(&[("HELPER_HTTP_HEADER", "header-secret".into())]),
+        );
+        crate::agents::record_chat_launch(id, 100, record);
+        let response = dispatch("session_properties", serde_json::json!({ "id": id })).unwrap();
+        let serialized = response.to_string();
+        for secret in [
+            token.as_str(),
+            "secret-settings.json",
+            "private-registry-setting",
+            "url-password",
+            "query-secret",
+            "effort-secret",
+            "header-secret",
+            "json-header-secret",
+            bare,
+        ] {
+            assert!(!serialized.contains(secret));
+        }
+        assert_eq!(response["launch"]["command"], "claude --settings [redacted] -c [redacted] --model [redacted]");
+        assert_eq!(response["launchModel"], format!("custom model ({} bytes)", bare.len()));
+        assert_eq!(response["launchModelComparable"], false);
+        assert_eq!(response["launchEffort"], "custom effort (35 bytes)");
+        assert_eq!(response["constraints"][0], "parent · [redacted]");
+        assert_eq!(response["startedMs"], 100);
+        crate::agents::forget(id);
+    }
     use serde_json::json;
 
     /// The writes that may wait out a model ask's lock on the account's

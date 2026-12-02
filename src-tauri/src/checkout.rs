@@ -550,10 +550,10 @@ fn registered_repo_with_roots(worktree: &str, roots: &RootAliases) -> Option<Str
     let worktree = registration_absolute(Path::new(worktree))?;
     let worktree = roots.translate(&worktree);
     check_registration_dirs(&worktree).ok()?;
-    registered_repo_from_worktree(&worktree, roots)
+    registered_worktree(&worktree, roots).map(|(repo, _)| repo)
 }
 
-fn registered_repo_from_worktree(worktree: &Path, roots: &RootAliases) -> Option<String> {
+fn registered_worktree(worktree: &Path, roots: &RootAliases) -> Option<(String, PathBuf)> {
     let text = read_registration_marker(&worktree.join(".git"))?;
     let pointer = registration_path(worktree, &gitdir_from_marker(&text)?)?;
     worktree_common_dir(&pointer)?;
@@ -575,7 +575,7 @@ fn registered_repo_from_worktree(worktree: &Path, roots: &RootAliases) -> Option
     if !same_plain_place(checkout, worktree) {
         return None;
     }
-    Some(main_git.parent()?.to_str()?.to_owned())
+    Some((main_git.parent()?.to_str()?.to_owned(), gitdir))
 }
 
 /// Only Settings supplies alias roots. Worktree markers and session paths can
@@ -718,6 +718,37 @@ fn check_registration_dirs(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Read HEAD in a plain Git directory or a verified linked checkout. Use the
+/// bounded marker reader and never consult project config or launch Git.
+pub(crate) fn properties(folder: &str) -> Option<luna_window::dto::Checkout> {
+    let folder = registration_absolute(Path::new(folder))?;
+    check_registration_dirs(&folder).ok()?;
+    for root in folder.ancestors() {
+        let marker = root.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&marker) else { continue };
+        if crate::boundary::is_link(&meta) {
+            return None;
+        }
+        let (repo, gitdir, linked) = if meta.is_dir() {
+            (root.to_owned(), marker, false)
+        } else {
+            let (repo, dir) = registered_worktree(root, &RootAliases::default())?;
+            (PathBuf::from(repo), dir, true)
+        };
+        let branch = read_registration_marker(&gitdir.join("HEAD")).and_then(|head| {
+            let head = head.trim_end();
+            if let Some(name) = head.strip_prefix("ref: refs/heads/").filter(|h| !h.is_empty() && h.len() <= 1024) {
+                (!name.chars().any(char::is_control)).then(|| name.to_owned())
+            } else {
+                (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .then(|| format!("Detached at {}", &head[..12]))
+            }
+        });
+        return Some(luna_window::dto::Checkout { repository: repo.to_str()?.to_owned(), linked, branch });
+    }
+    None
+}
+
 fn read_registration_marker(path: &Path) -> Option<String> {
     String::from_utf8(bounded_bytes(regular_file(path).ok()?, 64 * 1024).ok()?).ok()
 }
@@ -809,7 +840,7 @@ fn claude_root(path: &str, roots: &RootAliases, git: impl Fn() -> Option<Command
             }
             Err(_) => continue,
         }
-        let Some(repo) = registered_repo_from_worktree(&checked, roots) else { continue };
+        let Some((repo, _)) = registered_worktree(&checked, roots) else { continue };
         if !in_checkout(&checked, &Path::new(&repo).join(".git"), below[name..].trim_matches(['\\', '/']), git) {
             break;
         }
@@ -1090,6 +1121,23 @@ pub(crate) fn link_dir(link: &Path, target: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn properties_reads_named_and_detached_head_and_refuses_unverified_worktrees() {
+        let Some((root, repo, worktree)) = codex_layout("properties") else { return };
+        let named = properties(&repo).unwrap();
+        assert!(!named.linked);
+        assert!(named.branch.is_some());
+        let linked = properties(&worktree).unwrap();
+        assert!(linked.linked);
+        assert_eq!(place(&linked.repository), place(&repo));
+        assert!(linked.branch.as_deref().is_some_and(|head| head.starts_with("Detached at ")));
+
+        let gitdir = gitdir_from_marker(&std::fs::read_to_string(Path::new(&worktree).join(".git")).unwrap()).unwrap();
+        std::fs::write(gitdir.join("gitdir"), "unrelated/.git\n").unwrap();
+        assert!(properties(&worktree).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn test_git() -> Option<&'static Path> {
         let exe = git_executable();

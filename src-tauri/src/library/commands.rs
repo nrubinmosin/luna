@@ -19,24 +19,27 @@ pub fn library_sync(confirmation: Option<String>) -> Result<Overview, String> {
 /// changed in the library by another program — a model improving a skill
 /// there — is seen by no window, and the accounts would keep the old copy
 /// until a click in it.
-pub fn lay_out(when: &str) {
+fn laid_out(when: &str) -> Option<Overview> {
     match overview(true) {
-        Err(e) => crate::log::warn("library", &format!("laying the library out {when}: {e}")),
+        Err(e) => {
+            crate::log::warn("library", &format!("laying the library out {when}: {e}"));
+            None
+        }
         // No window sees what a start's pass could not do (a backup that
         // would not write, so a changed copy not written over): the log says
         // each place once a run, as long as it stays so.
         Ok(o) => {
-            if let Some(problem) = o.source_problem {
-                if failure_is_news(&o.root, &problem) {
+            if let Some(problem) = &o.source_problem {
+                if failure_is_news(&o.root, problem) {
                     crate::log::warn("library", &format!("laying the library out {when}: {problem}"));
                 }
-                return;
+                return None;
             }
-            if let Some(pending) = o.removal_confirmation {
+            if let Some(pending) = &o.removal_confirmation {
                 if failure_is_news(&o.root, &pending.message) {
                     crate::log::warn("library", &format!("laying the library out {when}: {}", pending.message));
                 }
-                return;
+                return None;
             }
             for place in o.places.iter().filter(|p| p.status == Status::Failed) {
                 let problem = place.problem.as_deref().unwrap_or("no reason given");
@@ -44,8 +47,31 @@ pub fn lay_out(when: &str) {
                     crate::log::warn("library", &format!("laying the library out {when}: {} not laid out: {problem}", place.dest));
                 }
             }
+            Some(o)
         }
     }
+}
+
+/// A current copy has been verified, adopted, or written by this pass. Its
+/// source is the entry selected by that pass, including identical copies.
+pub(super) fn account_instructions(overview: &Overview, account_path: &str) -> Option<crate::applied::Applied> {
+    use luna_window::dto::LibraryReceiptKind;
+    let account = ident(Path::new(account_path));
+    let place = overview.places.iter().find(|place| {
+        place.status == Status::Current
+            && place.instructions.is_some()
+            && Path::new(&place.dest).parent().is_some_and(|parent| ident(parent) == account)
+    })?;
+    let name = place.instructions.clone()?;
+    let overridden = match &place.target {
+        Target::Account { provider: Provider::Codex, name } => overview.overridden.contains(name),
+        _ => false,
+    };
+    Some(crate::applied::Item::LibraryAccount.with("Account instructions placed").with_receipt(vec![receipt(
+        LibraryReceiptKind::Account,
+        name,
+        overridden.then_some("Codex reads AGENTS.override.md instead.".into()),
+    )]))
 }
 
 /// Whether this place's failure, with this reason, is not what the log said
@@ -56,7 +82,7 @@ fn failure_is_news(dest: &str, problem: &str) -> bool {
     said.insert(dest.to_string(), problem.to_string()).as_deref() != Some(problem)
 }
 
-/// `lay_out` before a session starts on `account_path`, the account counted
+/// A layout pass before a session starts on `account_path`, the account counted
 /// as in use from before the pass waits for the lock until its process is
 /// counted itself: a rename of the account that would go first waits for
 /// the same lock and, finding it in use, refuses (accounts.rs). One that
@@ -65,19 +91,19 @@ fn failure_is_news(dest: &str, problem: &str) -> bool {
 /// gone, which the CLI would make anew as an account signed in to nothing.
 /// So is one whose folder went before the pass began: a start is never made
 /// on an account folder that is not there.
-pub fn lay_out_for(when: &str, account_path: &str) -> Result<crate::account_use::Running, String> {
+pub fn lay_out_for(when: &str, account_path: &str) -> Result<(crate::account_use::Running, Option<crate::applied::Applied>), String> {
     let reserved = crate::account_use::running_on(account_path);
     #[cfg(test)]
     let made_up = !Path::new(account_path).is_dir() && !STRICT.with(|s| s.get());
-    lay_out(when);
+    let instructions = laid_out(when).and_then(|overview| account_instructions(&overview, account_path));
     #[cfg(test)]
     if made_up {
-        return Ok(reserved);
+        return Ok((reserved, instructions));
     }
     if !Path::new(account_path).is_dir() {
         return Err(format!("{account_path} is not there any more: the account was renamed or deleted as this session started"));
     }
-    Ok(reserved)
+    Ok((reserved, instructions))
 }
 
 #[cfg(test)]
@@ -337,7 +363,7 @@ pub fn library_write_checked(
 fn place(entry: &Entry, text: &str) -> Result<(Vec<String>, String), String> {
     match entry {
         Entry::Skill(s) => {
-            check_name(s)?;
+            check_skill_name(s)?;
             Ok((vec!["skills".into(), s.clone()], SKILL_FILE.into()))
         }
         Entry::Instructions(i) => {
@@ -886,6 +912,15 @@ mod tests {
         let _ = std::fs::remove_dir(f.dirs.skills().join("taken")).or_else(|_| std::fs::remove_file(f.dirs.skills().join("taken")));
     }
 
+    #[test]
+    fn properties_can_read_the_exact_imported_skill_name() {
+        let f = Fixture::new("editor-imported-name");
+        f.skill("Code Review", "read the change");
+        let read = read_bound(&f.dirs, &Entry::Skill("Code Review".into())).unwrap();
+        assert!(read.exists && read.text.contains("read the change"));
+        assert!(read_bound(&f.dirs, &Entry::Skill("../Code Review".into())).is_err());
+    }
+
     /// A save is bound to the file as it was read and to the library it was
     /// read from: changed, made or deleted on disk since, or another library,
     /// it is refused and nothing is written; Overwrite lets a changed file
@@ -1273,7 +1308,7 @@ mod tests {
 
         assert!(library_overview().is_ok(), "the overview still reads");
         let when = format!("in the no-lock test {}", std::process::id());
-        lay_out(&when);
+        assert!(laid_out(&when).is_none());
         let log = std::fs::read_to_string(crate::log::path()).unwrap_or_default();
         assert!(log.contains(&format!("laying the library out {when}: Nothing laid out")), "said in the log");
 

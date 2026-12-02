@@ -68,6 +68,7 @@ const OWN: &[(&str, Command)] = &[
     }),
     ("saved_title", saved_title),
     (luna_window::cmd::READ_TEXT_FILE, files::read_text_file),
+    (luna_window::cmd::OPEN_SESSION_FOLDER, files::open_session_folder),
     (luna_window::cmd::OPEN_TEXT_FILE_FOLDER, files::open_text_file_folder),
     (luna_window::cmd::PANE_REPOSITORY, pane_folder::repository),
     (luna_window::cmd::OPEN_PANE_FOLDER, pane_folder::open),

@@ -197,6 +197,15 @@ pub fn pending_ask(live: &Live) -> Option<crate::agents::Ask> {
     tracked(live)?.ask.map(|(_, a)| a)
 }
 
+/// What the activity tracker already read for this rollout. Properties can
+/// omit the question while the tracker is still catching up.
+pub(crate) fn cached_ask(id: &str, path: &Path) -> Option<crate::agents::Ask> {
+    let tracker = Arc::clone(turn_counts().lock().ok()?.get(id)?);
+    let tracker = tracker.try_lock().ok()?;
+    let entry = tracker.as_ref().filter(|entry| entry.path == path)?;
+    entry.scan.ask.as_ref().map(|(_, ask)| ask.clone())
+}
+
 /// What a chat's subagents have shown of themselves (`children_at_work`).
 #[derive(Default)]
 pub(super) struct Children {

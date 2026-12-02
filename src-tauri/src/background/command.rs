@@ -228,6 +228,7 @@ pub(super) fn build_command(
                 applied.extend(crate::library::layers_applied(texts, &skills, &constraints, &file));
             }
             applied.extend(crate::claude::launch::skills_applied(&skills.args));
+            applied.extend(crate::library::skills_receipt(&skills, skills_off.is_none()));
             applied.extend(skills_off.map(|why| Item::LibrarySkillsOff.with(why)));
             args.extend(skills.args);
             envs.push(("CLAUDE_CONFIG_DIR", s.account_path.clone()));
@@ -383,6 +384,7 @@ pub(super) fn build_command(
             let mut library = crate::library::session_args(Provider::Codex, &s.account_path, &dir, role);
             applied.extend(crate::codex::launch::library_applied(&library.args, library.hidden.len()));
             applied.extend(crate::library::audience_applied(&library));
+            applied.extend(crate::library::skills_receipt(&library, false));
             let library_args = std::mem::take(&mut library.args);
             args.extend(library_args.iter().cloned());
             if !library.hidden.is_empty() {

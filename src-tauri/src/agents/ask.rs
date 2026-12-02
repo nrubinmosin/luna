@@ -452,6 +452,10 @@ pub(super) fn codex_list_on(screen: &str) -> Option<Ask> {
 /// turn), `background` (its turn is over, a job it started still runs),
 /// `idle`, `starting` (its CLI has not drawn yet), `exited`.
 pub fn state_of(id: &str) -> (&'static str, Option<Ask>) {
+    state_with_ask(id, || ask_of(id))
+}
+
+pub(super) fn state_with_ask(id: &str, ask: impl FnOnce() -> Option<Ask>) -> (&'static str, Option<Ask>) {
     use crate::activity::Turn;
     let pty = crate::pty::manager();
     if !live(pty, id) {
@@ -460,7 +464,7 @@ pub fn state_of(id: &str) -> (&'static str, Option<Ask>) {
     if still_starting(pty, id) {
         return ("starting", None);
     }
-    let ask = ask_of(id);
+    let ask = ask();
     let ts = crate::activity::turn_state(id);
     let state = match (ts.map(|t| t.turn), &ask) {
         (_, Some(a)) if a.blocking && a.kind == "question" => "question",

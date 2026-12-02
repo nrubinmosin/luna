@@ -706,6 +706,33 @@ mod tests {
     }
 
     #[test]
+    fn properties_receipt_names_the_instruction_selected_by_the_layout_pass() {
+        let f = Fixture::new("properties-account-file");
+        f.instructions("alpha", "Identical instructions.");
+        f.instructions("beta", "Identical instructions.");
+        let mut lib = LibrarySettings {
+            instructions: BTreeMap::from([("alpha".into(), all()), ("beta".into(), vec!["codex".into()])]),
+            ..Default::default()
+        };
+        let receipt = |overview: &Overview, index: usize| {
+            let applied = account_instructions(overview, &f.accounts[index].path)?;
+            crate::applied::PropertyScrub::library(&[applied]).into_iter().next()
+        };
+        // A hand-written account file is not a copy even where one is wanted.
+        fs::write(Path::new(&f.accounts[0].path).join("CLAUDE.md"), "Instructions kept by hand.").unwrap();
+        let first = run(&f, &lib, true);
+        assert!(receipt(&first, 0).is_none());
+        assert_eq!(receipt(&first, 1).unwrap().name, "beta");
+        // The layout adopts the new selection when the bytes are the same.
+        lib.instructions.remove("beta");
+        fs::write(Path::new(&f.accounts[1].path).join("AGENTS.override.md"), "Local priority.").unwrap();
+        let second = run(&f, &lib, true);
+        let row = receipt(&second, 1).unwrap();
+        assert_eq!(row.name, "alpha");
+        assert_eq!(row.reason.as_deref(), Some("Codex reads AGENTS.override.md instead."));
+    }
+
+    #[test]
     fn sessions_get_no_role_instructions_or_folder_plugins_from_an_unconfirmed_root() {
         let f = Fixture::new("source-session");
         f.skill("review", "Original skill.");

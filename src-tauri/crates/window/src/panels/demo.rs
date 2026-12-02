@@ -73,6 +73,74 @@ pub fn accounts() -> Value {
 
 /// Every command of the panels' answered as a person's Luna might.
 pub fn answer_all(host: &FakeHost) {
+    host.respond(crate::cmd::SESSION_PROPERTIES, |args| match args["id"].as_str() {
+        Some("c-parser") => json!({
+            "title": "Mockups for UI polish", "provider": "claude", "account": "team-claude",
+            "conversation": "b8d1f2e4-6a3c-47e9-9d05-2c7e1a9f3b60", "role": "chat",
+            "children": [
+                { "id": "props-helper", "title": "Fix tray overlay", "status": "working" },
+                { "id": "ci", "title": "CI red on slice/ui", "status": "waiting" },
+                { "id": "docs", "title": "Check docs links" },
+                { "id": "review", "title": "Review the pane menu" }
+            ],
+            "constraints": [], "launchModel": "claude-opus-5-5", "launchModelComparable": true,
+            "launchEffort": "medium", "answeredModel": "claude-opus-5-5",
+            "folder": "E:\\Projects\\luna\\.claude\\worktrees\\sparkling-popping-fox",
+            "checkout": { "repository": "E:\\Projects\\luna", "linked": true, "branch": "worktree-sparkling-popping-fox" },
+            "permission": "At launch: default", "status": "waiting", "pid": 7241, "turns": 11,
+            "startedMs": 1_798_267_200_000u64, "lastActivity": "2026-12-25T13:15:00Z",
+            "context": { "pct": 68, "tokens": 136000, "window": 200000, "basis": "Model window" },
+            "transcript": if cfg!(windows) {
+                r"E:\Programs\Luna\accounts\anthropic\team-claude\projects\luna\b8d1f2e4.jsonl"
+            } else {
+                "/opt/luna/accounts/anthropic/team-claude/projects/luna/b8d1f2e4.jsonl"
+            },
+            "tools": true, "toolsSeenMs": 1_798_271_700_000u64,
+            "launch": { "command": "claude --model [redacted] --permission-mode default --settings [redacted] --mcp-config [redacted]",
+                "version": "2.1.330",
+                "library": [
+                    { "kind": "account", "name": "terse", "entry": {"instructions": "terse"} },
+                    { "kind": "addition", "name": "docs", "entry": {"instructions": "docs"} },
+                    { "kind": "skill", "name": "Code Review", "entry": {"skill": "Code Review"} },
+                    { "kind": "hiddenSkill", "name": "report", "entry": {"skill": "report"}, "reason": "The skill’s audience excludes this role." }
+                ],
+                "applied": [
+                    { "key": "permission-mode", "group": "runtime", "value": "default", "why": "Chosen in the new chat dialog." },
+                    { "key": "claude.auto-scroll", "group": "runtime", "value": "autoScrollEnabled=false", "why": "Keep the transcript where you scrolled after a submission." },
+                    { "key": "luna-tools", "group": "mcp", "value": "Token in LUNA_MCP_TOKEN", "why": "Luna's MCP server was enabled for this chat." },
+                    { "key": "role.layers", "group": "library", "value": "Account instructions and chat additions", "why": "The library gives this chat its instructions." }
+                ]
+            }
+        }),
+        Some("props-helper") => json!({
+            "title": "Fix tray overlay", "provider": "codex", "account": "team-codex",
+            "conversation": "019a3f7e-2b41-7c90-8d1e-6f0a4b9c2d35", "role": "helper",
+            "parent": { "id": "c-parser", "title": "Mockups for UI polish" }, "children": [],
+            "constraints": ["c-parser · Keep the tray in working order when the board is hidden."],
+            "launchModel": "gpt-5.5", "launchModelComparable": true, "answeredModel": "gpt-5.5",
+            "reroutedModel": "gpt-5.5-mini", "launchEffort": "high",
+            "folder": "E:\\Notes\\tray", "permission": "Reported at thread open: on-request · workspaceWrite",
+            "status": "working", "turns": 6, "pid": 9288, "context": { "pct": 12, "tokens": 31000, "window": 258000, "basis": "Model window" },
+            "tools": true, "servers": [
+                { "name": "github", "status": "Connected", "tool_count": 24 },
+                { "name": "sentry", "status": "Failed", "reason": "The provider reported a startup failure." },
+                { "name": "linear", "status": "Needs sign-in", "reason": "The provider reported that authentication is required." }
+            ],
+            "transcript": "E:\\Notes\\tray\\rollout.jsonl",
+            "launch": { "command": "codex app-server -c [redacted]", "version": "0.171.0",
+                "library": [
+                    { "kind": "account", "name": "terse", "entry": {"instructions": "terse"} },
+                    { "kind": "role", "name": "role-helper", "entry": {"system": "role-helper"} },
+                    { "kind": "addition", "name": "docs", "entry": {"instructions": "docs"} },
+                    { "kind": "constraints", "name": "constraints" },
+                    { "kind": "skill", "name": "Code Review", "entry": {"skill": "Code Review"} },
+                    { "kind": "hiddenSkill", "name": "release", "entry": {"skill": "release"}, "reason": "The skill’s audience excludes this role." }
+                ], "applied": [
+                { "key": "helper.headless", "group": "runtime", "value": "app-server", "why": "Luna reads its output as a stream." }
+            ] }
+        }),
+        _ => Value::Null,
+    });
     host.answer(cmd::LIBRARY_OVERVIEW, overview());
     host.answer(cmd::LIBRARY_SYNC, overview());
     for c in [
@@ -204,6 +272,12 @@ pub fn answer_all(host: &FakeHost) {
 /// The panels' scenes for the shots: each opened, then the driver's lines.
 pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
     vec![
+        ("properties-claude", vec!["properties c-parser"]),
+        ("properties-codex", vec!["properties props-helper", "property-section mcp"]),
+        ("properties-reroute", vec!["properties props-helper"]),
+        ("properties-state", vec!["properties c-parser", "property-section state"]),
+        ("properties-command", vec!["properties c-parser", "property-expand-command"]),
+        ("properties-library", vec!["properties props-helper", "property-section library"]),
         ("library", vec!["panel library"]),
         ("library-skill", vec!["panel library", "select skill review"]),
         ("library-instructions", vec!["panel library", "select instructions terse"]),

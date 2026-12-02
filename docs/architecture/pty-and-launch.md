@@ -17,9 +17,11 @@ How a session is started, what it is started with, and how its terminal is run.
 - Say what each start applied: the builders return `applied::Applied` items
   beside the arguments ([ADR-0016](../adr/0016-luna-is-a-runtime.md)), and
   `Launch` carries them. The goldens check that every flag, `-c` key and
-  variable of a start is named by an item (`Redact::assert_shown`). Nothing
-  keeps them once a session runs: 0.20 cut "What Luna applied", its ledger of
-  account writes, and the registry's copy of each start's items.
+  variable of a start is named by an item (`Redact::assert_shown`). The core
+  keeps a redacted launch record for Session Properties with the chat's
+  registry entry or the helper's entry. It stays there when the process
+  stops. Codex helpers add the ledger of thread overrides when the prepared
+  request is sent.
 - Finish a process's spec in one place, `pty::finish_spec`: `TERM` for a
   pane's CLI, the folder it starts in, and the variables it goes without
   (`removed_env`), each as applied. `Launch::finished` runs it before the

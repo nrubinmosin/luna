@@ -413,40 +413,77 @@ pub(super) fn last_model_in(text: &str) -> Option<String> {
 /// never answered — not there, or not allowed — and a `token_count` is written
 /// again unchanged (rate limits renewed), which is no answer either. The tail
 /// does not say what the total stood at before its first count, so that count
-/// says nothing there; failing the tail, the whole file is read from nothing.
+/// says nothing there. Fixtures also exercise the parser on the whole file.
+#[cfg(test)]
 pub fn answered_model(path: &Path) -> Option<String> {
-    tail(path, 128 * 1024)
-        .and_then(|t| answered_model_in(&t, None))
-        .or_else(|| std::fs::read(path).ok().and_then(|b| answered_model_in(&String::from_utf8_lossy(&b), Some(0))))
+    turn_models(path)
+        .answered
+        .or_else(|| std::fs::read(path).ok().and_then(|b| answered_turn_in(&String::from_utf8_lossy(&b), Some(0))))
+        .map(|turn| turn.0)
+}
+
+#[derive(Default)]
+pub(crate) struct TurnModels {
+    pub answered: Option<(String, Option<String>)>,
+    pub rerouted: Option<String>,
+}
+
+pub(crate) fn turn_models(path: &Path) -> TurnModels {
+    const LIMIT: u64 = 128 * 1024;
+    let Some((offset, text)) = crate::pty::probe::tail_at(path, LIMIT) else { return TurnModels::default() };
+    turn_models_in(&text, (offset == 0).then_some(0))
 }
 
 /// See `answered_model`, of a text, the total standing at `from` before it
 /// (None: not known).
 pub(super) fn answered_model_in(text: &str, from: Option<u64>) -> Option<String> {
-    let (mut asked, mut answered, mut total) = (None::<String>, None::<String>, from);
+    answered_turn_in(text, from).map(|turn| turn.0)
+}
+
+fn answered_turn_in(text: &str, from: Option<u64>) -> Option<(String, Option<String>)> {
+    turn_models_in(text, from).answered
+}
+
+fn turn_models_in(text: &str, from: Option<u64>) -> TurnModels {
+    let (mut asked, mut total) = (None, from);
+    let mut reading = TurnModels::default();
+    let mut effort = None;
     for line in text.lines() {
-        let model = line.contains("\"turn_context\"") || line.contains("\"model_reroute\"");
-        if !model && !line.contains("\"token_count\"") {
+        if !line.contains("\"event_msg\"") && !line.contains("\"turn_context\"") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         let payload = &v["payload"];
-        if model {
-            asked = payload["to_model"].as_str().or(payload["model"].as_str()).map(str::to_owned).or(asked);
-            continue;
+        match (v["type"].as_str(), payload["type"].as_str()) {
+            (Some("turn_context"), _) => {
+                reading.rerouted = None;
+                effort = payload["effort"].as_str().map(str::to_owned);
+                asked = payload["model"].as_str().map(str::to_owned);
+            }
+            (Some("event_msg"), Some("model_reroute")) => {
+                if let Some(model) = payload["to_model"].as_str() {
+                    asked = Some(model.to_owned());
+                    reading.rerouted = asked.clone();
+                    effort = None;
+                }
+            }
+            (Some("event_msg"), Some("task_complete" | "turn_complete" | "turn_aborted")) => {
+                asked = None;
+                effort = None;
+                reading.rerouted = None;
+            }
+            (Some("event_msg"), Some("token_count")) => {
+                let Some(now) = cumulative_tokens(&payload["info"]) else { continue };
+                if let Some(model) = asked.as_ref().filter(|_| total.is_some_and(|before| now > before)) {
+                    reading.answered = Some((model.clone(), effort.clone()));
+                    reading.rerouted = None;
+                }
+                total = Some(now);
+            }
+            _ => {}
         }
-        let usage = &payload["info"]["total_token_usage"];
-        if !usage.is_object() {
-            continue;
-        }
-        // Saturating: two counts the rollout makes up may overflow the sum.
-        let now = usage["input_tokens"].as_u64().unwrap_or(0).saturating_add(usage["output_tokens"].as_u64().unwrap_or(0));
-        if total.is_some_and(|before| now > before) && asked.is_some() {
-            answered = asked.clone();
-        }
-        total = Some(now);
     }
-    answered
+    reading
 }
 
 /// When the calls the turn waits on are due, the latest of them, in ms since
@@ -1333,6 +1370,7 @@ mod tests {
         std::fs::write(&path, head).unwrap();
         assert_eq!(last_model(&path).as_deref(), Some("gpt-6.1-sol"));
         assert_eq!(answered_model(&path).as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(turn_models(&path).answered, Some(("gpt-6.1-sol".into(), Some("low".into()))));
         // A turn on a model that never answered: named, and no more.
         let asked = r#"{"timestamp":"t","type":"turn_context","payload":{"model":"gpt-0-missing","effort":"low"}}"#;
         std::fs::write(&path, format!("{head}{asked}\n")).unwrap();
@@ -1357,6 +1395,18 @@ mod tests {
         let new_answer = sample(&format!("{head}{asked}\n{grew}\n"));
         assert_eq!(new_answer.context_model.as_deref(), Some("gpt-0-missing"));
         assert_eq!(new_answer.context_tokens, Some(20_000.0));
+        let ended = r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#;
+        std::fs::write(&path, format!("{head}{ended}\n{grew}\n")).unwrap();
+        assert_eq!(turn_models(&path).answered, Some(("gpt-6.1-sol".into(), Some("low".into()))));
+        let reroute = r#"{"type":"event_msg","payload":{"type":"model_reroute","to_model":"gpt-rerouted"}}"#;
+        std::fs::write(&path, format!("{head}{ended}\n{reroute}\n{again}\n")).unwrap();
+        let pending = turn_models(&path);
+        assert_eq!(pending.answered, Some(("gpt-6.1-sol".into(), Some("low".into()))));
+        assert_eq!(pending.rerouted.as_deref(), Some("gpt-rerouted"));
+        std::fs::write(&path, format!("{head}{ended}\n{reroute}\n{grew}\n")).unwrap();
+        let promoted = turn_models(&path);
+        assert_eq!(promoted.answered, Some(("gpt-rerouted".into(), None)));
+        assert_eq!(promoted.rerouted, None);
         std::fs::write(&path, format!("{asked}\n")).unwrap();
         assert_eq!(answered_model(&path), None, "none has yet");
         std::fs::write(&path, head).unwrap();
@@ -1366,6 +1416,7 @@ mod tests {
         // A turn whose output pushed the line out of the tail.
         let filler = format!("{{\"type\":\"response_item\",\"payload\":\"{}\"}}\n", "x".repeat(200 * 1024));
         std::fs::write(&path, format!("{head}{filler}")).unwrap();
+        assert_eq!(turn_models(&path).answered, None, "Properties only considers its bounded tail");
         assert_eq!(last_model(&path).as_deref(), Some("gpt-6.1-sol"), "read from the whole file");
 
         // A reroute stands for its turn; the next turn's context comes after it.

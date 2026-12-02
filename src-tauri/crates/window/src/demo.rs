@@ -704,6 +704,7 @@ pub fn scenes() -> Vec<Scene> {
         for (name, drive) in crate::panels::demo::scenes().into_iter().chain(crate::dialogs::demo::scenes()) {
             let mut scene = Scene { drive, ..one(name, up.clone(), vec![]) };
             match name {
+                n if n.starts_with("properties-") => scene.kept = kept(&chats_state(2, true)),
                 "library-except" | "library-preview-account" | "library-preview-where" | "library-create" => {
                     let mut overview = crate::panels::demo::overview();
                     overview["accounts"].as_array_mut().expect("demo accounts").push(json!({

@@ -1,5 +1,32 @@
 # Chats
 
+## Session Properties
+
+Choose **Properties…** from the pane's **…** menu or the chat row's context
+menu. Open the row menu by right-clicking or using Shift+F10. The panel reads
+the session when you open it. Its Luna ID identifies the chat within Luna.
+Its conversation ID is the one Claude Code or Codex uses to resume.
+
+Select any field to copy its text. IDs and paths also have copy buttons.
+**Launch** includes the redacted command and **What Luna applied**, which
+explains each setting. In Claude Code chats, Luna sets
+`autoScrollEnabled=false` to preserve your scroll position when a message
+is submitted. Launch details from before the current core may be unavailable.
+Unrecognized launch models and effort levels show their length. A Codex
+reroute appears under **Current turn** while the last answered model stays
+visible.
+
+In **State**, choose **Open in viewer** to read the reported transcript
+in the board's read-only file viewer.
+
+**MCP** shows when Luna last received an authenticated request for the
+session. Open the panel again to refresh the reading. For a terminal chat,
+use `/mcp` in Claude Code or `/mcp verbose` in Codex to see other servers.
+
+**Library** records instructions and skills Luna verified at launch, including
+skills it hid and why. Use **Open** by an entry to select it in Library.
+Hand-edited account files have no Library entry.
+
 ![The new-chat dialog](../screenshots/new-chat.png)
 
 ## Creating a chat

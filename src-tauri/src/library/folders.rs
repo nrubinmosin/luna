@@ -230,6 +230,8 @@ pub(super) fn prune_folder_dirs(dirs: &Dirs) {
 /// What a session Luna starts gets of the library's folders.
 #[derive(Default, Debug, PartialEq)]
 pub struct SessionSkills {
+    pub(crate) role_text: Option<&'static str>,
+    pub(crate) receipt: Vec<luna_window::dto::LibraryReceipt>,
     /// For its CLI: Codex a `-c` per folder's plugin and a capped one for the
     /// skills its folders keep from it; Claude Code nothing until the `--plugin-dir`
     /// of `plugins` is added once they are made (`give_plugins`).
@@ -276,7 +278,7 @@ pub struct SessionSkills {
 /// (`deciding`) hidden. Due at every start, resumes and each helper turn
 /// included: one started without them keeps the skills named in its
 /// conversation, and none of them answers. Its caller lays the library out
-/// first (`lay_out`), so the session reads its copies as the library has
+/// first (`lay_out_for`), so the session reads its copies as the library has
 /// them now — off any lock of the caller's, as a pass reads and writes every
 /// account's copies. `role`: whose session it is, for the entries meant for
 /// some roles alone (library/audience.rs).
@@ -289,7 +291,7 @@ pub fn session_args(provider: Provider, account_path: &str, folder: &str, role: 
     }
     let lib = crate::settings::get().library;
     if lib.folders.is_empty() && lib.audience.is_empty() {
-        return SessionSkills::default();
+        return SessionSkills { role_text: role_text_name(role), ..Default::default() };
     }
     let account = crate::accounts::list_accounts()
         .unwrap_or_default()
@@ -297,7 +299,7 @@ pub fn session_args(provider: Provider, account_path: &str, folder: &str, role: 
         .find(|a| a.provider == provider && crate::pty::same_dir(&a.path, account_path));
     match account {
         Some(a) => folder_args(&Dirs::for_source(lib.source.as_deref()), &lib, &a, folder, role),
-        None => SessionSkills::default(),
+        None => SessionSkills { role_text: role_text_name(role), ..Default::default() },
     }
 }
 
@@ -318,14 +320,55 @@ fn folders_of<'a>(lib: &'a LibrarySettings, folder: &str) -> Vec<(&'a LibraryFol
 }
 
 pub(super) fn folder_args(dirs: &Dirs, lib: &LibrarySettings, a: &AccountInfo, folder: &str, role: Role) -> SessionSkills {
+    use luna_window::dto::LibraryReceiptKind::*;
     let lies_in = folders_of(lib, folder);
     let content = confirmed_source(dirs).and_then(|(root, id)| {
         let out = folder_content(dirs, &root, lib, a, &lies_in, role);
         check_source_identity(dirs, &id).ok()?;
         Some(out)
     });
-    let (hidden, by_audience) = hidden_here(lib, a, &lies_in, role, content.is_some());
-    apply_hiding(a.provider, role, content.unwrap_or_default(), hidden, by_audience)
+    let (hidden, by_audience, mut receipt) = hidden_here(lib, a, &lies_in, role, content.is_some());
+    if content.is_some() {
+        let wanted = |name: &str| gets_in(lib, lies_in.iter().map(|(f, _)| *f), name, a) && skill_audience(lib, name).takes(role);
+        let installed = |name: &str, skills: &Path| {
+            let file = skills.join(name).join(SKILL_FILE);
+            check_skill_name(name).is_ok() && no_link_between(Path::new(&a.path), &file).is_ok() && file.is_file()
+        };
+        let account_skills = Path::new(&a.path).join("skills");
+        let mut received: BTreeSet<_> = lib
+            .skills
+            .keys()
+            .filter(|name| wanted(name) && account_copy_for(lib, name, a) && installed(name, &account_skills))
+            .cloned()
+            .collect();
+        if a.provider == Provider::Codex {
+            for (folder, slug) in &lies_in {
+                let plugin = codex_plugin_dir(a, slug);
+                if plugin.join(".codex-plugin/plugin.json").is_file() {
+                    received.extend(
+                        folder
+                            .skills
+                            .keys()
+                            .filter(|name| wanted(name) && folder_copy_for(lib, folder, name, a) && installed(name, &plugin.join("skills")))
+                            .cloned(),
+                    );
+                }
+            }
+        }
+        receipt.extend(received.into_iter().map(|name| super::receipt(Skill, name, None)));
+    }
+    let mut out = apply_hiding(a.provider, role, content.unwrap_or_default(), hidden, by_audience);
+    if a.provider == Provider::Codex {
+        receipt.retain(|entry| {
+            entry.kind != HiddenSkill
+                || !out.unhidden.iter().any(|path| {
+                    Path::new(path).parent().and_then(Path::file_name).and_then(|name| name.to_str()) == Some(entry.name.as_str())
+                })
+        });
+    }
+    out.role_text = role_text_name(role);
+    out.receipt = receipt;
+    out
 }
 
 fn folder_content(
@@ -440,11 +483,12 @@ fn hidden_here(
     lies_in: &[(&LibraryFolder, String)],
     role: Role,
     source_ready: bool,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, Vec<luna_window::dto::LibraryReceipt>) {
     let named: BTreeSet<&String> =
         lib.skills.keys().chain(lib.audience.skills.keys()).chain(lies_in.iter().flat_map(|(f, _)| f.skills.keys())).collect();
     let mut out = BTreeSet::new();
     let mut by_audience = Vec::new();
+    let mut receipt = Vec::new();
     for name in named {
         let audience = skill_audience(lib, name);
         let not_for_it = !audience.takes(role);
@@ -473,8 +517,18 @@ fn hidden_here(
         if not_for_it && (out.len() > before || withheld) {
             by_audience.push(kept_note("skill", name, audience));
         }
+        if out.len() > before || withheld {
+            receipt.push(super::receipt(
+                luna_window::dto::LibraryReceiptKind::HiddenSkill,
+                name.clone(),
+                Some(
+                    if not_for_it { "The skill’s audience excludes this role." } else { "The folder’s scope excludes this account." }
+                        .into(),
+                ),
+            ));
+        }
     }
-    (out.into_iter().collect(), by_audience)
+    (out.into_iter().collect(), by_audience, receipt)
 }
 
 /// The path of the `SKILL.md` of the skill `name` in `skills`, which is how
@@ -947,7 +1001,9 @@ mod tests {
         f.run(&lib, &mut ledger, true);
         assert!(folder_args(&f.dirs, &lib, &f.accounts[2], &repo_s).hidden.is_empty());
         let elsewhere = f.base.join("elsewhere").to_string_lossy().into_owned();
-        assert_eq!(folder_args(&f.dirs, &lib, &f.accounts[0], &elsewhere), SessionSkills::default());
+        use luna_window::dto::LibraryReceiptKind;
+        let receipt = ["notes", "review"].into_iter().map(|name| receipt(LibraryReceiptKind::Skill, name.into(), None)).collect();
+        assert_eq!(folder_args(&f.dirs, &lib, &f.accounts[0], &elsewhere), SessionSkills { receipt, ..Default::default() });
     }
 
     #[test]

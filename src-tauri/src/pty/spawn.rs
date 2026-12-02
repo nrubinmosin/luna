@@ -417,7 +417,7 @@ pub(super) async fn spawn(
     let Some(launch) = capture::keep(&id, launch) else {
         return Ok(Attached::fresh(generation, permission, skills_unhidden));
     };
-    let Launch { provider, account_sign_in, cwd, account_path, args, envs, resume, describe, reserved, .. } = launch;
+    let Launch { provider, account_sign_in, cwd, account_path, args, envs, resume, describe, reserved, mut applied, .. } = launch;
 
     // portable-pty starts a process whose cwd is not there in the user
     // profile instead, without a word: a chat whose worktree had been removed
@@ -469,6 +469,7 @@ pub(super) async fn spawn(
             let thread = format!("{}-{}-4{}-8{}-{}", &h[..8], &h[8..12], &h[13..16], &h[17..20], &h[20..]);
             if !is_fixture {
                 cmd.args(["--session-id", &thread]);
+                applied.push(crate::applied::Item::ConversationId.with(format!("--session-id {thread}")));
             }
             thread
         });
@@ -507,6 +508,10 @@ pub(super) async fn spawn(
     let job_id = &id;
     #[cfg(unix)]
     cmd.env(crate::keeper::MARK, crate::keeper::mark_of(&job_id));
+    let launch_record = (!is_fixture && !account_sign_in).then(|| {
+        let scrub = crate::applied::PropertyScrub::for_launch(provider, &account_path, &envs);
+        crate::applied::record_launch(provider, cmd.get_argv().iter().skip(1), &applied, &id, &scrub)
+    });
 
     // Codex 0.171 loads a new worktree's config after creating the checkout
     // (tui/src/worktree_startup.rs). Its project layers are unknown here.
@@ -855,6 +860,9 @@ pub(super) async fn spawn(
             removing,
         },
     )?;
+    if let Some(record) = launch_record {
+        crate::agents::record_chat_launch(&id, spawned_at_ms as u64, record);
+    }
     drop(launching);
 
     Ok(Attached::fresh(generation, permission, skills_unhidden))

@@ -896,6 +896,8 @@ pub(super) fn take_up_chats(saved: SavedChats) {
             codex_trust: c.codex_trust.filter(|_| c.provider == Provider::Codex),
             codex_project_hooks: c.codex_project_hooks.filter(|_| c.provider == Provider::Codex),
             tools: ties.tools,
+            tools_seen_ms: None,
+            properties_launch: None,
             waiting: true,
             orphan: false,
         });

@@ -129,6 +129,16 @@ pub fn audience_applied(s: &SessionSkills) -> Vec<crate::applied::Applied> {
     out
 }
 
+pub fn skills_receipt(s: &SessionSkills, plugins_written: bool) -> Option<crate::applied::Applied> {
+    use luna_window::dto::LibraryReceiptKind::*;
+    let mut receipt = s.receipt.clone();
+    if plugins_written {
+        let received: BTreeSet<_> = s.plugins.iter().flat_map(|plugin| plugin.skills.keys()).collect();
+        receipt.extend(received.into_iter().map(|name| super::receipt(Skill, name.clone(), None)));
+    }
+    (!receipt.is_empty()).then(|| crate::applied::Item::LibraryAudience.with("Recorded placement").with_receipt(receipt))
+}
+
 /// Why instructions `name`, given per session now, cannot be made every
 /// session's: an account, a provider or every account (`all`) their reach
 /// names would get, in every account it takes in, the file of instructions
@@ -870,11 +880,13 @@ mod tests {
         lib.audience = Default::default();
         for a in &f.accounts {
             for folder in [&repo, &elsewhere] {
-                let chat = folder_args(&f.dirs, &lib, a, folder, Role::Chat);
-                for role in [Role::Lead, Role::Helper] {
-                    assert_eq!(folder_args(&f.dirs, &lib, a, folder, role), chat);
+                let mut expected = folder_args(&f.dirs, &lib, a, folder, Role::Chat);
+                assert!(expected.role_text.is_none());
+                for (role, text) in [(Role::Lead, "role-lead"), (Role::Helper, "role-helper")] {
+                    expected.role_text = Some(text);
+                    assert_eq!(folder_args(&f.dirs, &lib, a, folder, role), expected);
                 }
-                assert!(chat.audience.is_empty() && chat.hidden.is_empty() && chat.role_entries.is_empty());
+                assert!(expected.audience.is_empty() && expected.hidden.is_empty() && expected.role_entries.is_empty());
             }
         }
     }

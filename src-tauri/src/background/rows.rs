@@ -79,6 +79,67 @@ pub fn background_helpers() -> Vec<Row> {
         .collect()
 }
 
+/// Reading of the helper's latest process, including its provider startup reports.
+pub(crate) struct HelperProperties {
+    pub role: &'static str,
+    pub model: Option<String>,
+    pub effort: String,
+    pub observed_model: Option<String>,
+    pub rerouted_model: Option<String>,
+    pub started_ms: u64,
+    pub pid: Option<u32>,
+    pub mode: Option<String>,
+    pub servers: Option<Vec<luna_window::dto::Server>>,
+    pub launch: Option<luna_window::dto::LaunchRecord>,
+}
+
+pub(crate) fn helper_properties(id: &str) -> Option<HelperProperties> {
+    let registry = lock();
+    let e = registry.entries.get(id)?;
+    Some(HelperProperties {
+        role: if e.spec.tools { "lead" } else { "helper" },
+        model: e.spec.model.clone(),
+        effort: e.spec.effort.clone(),
+        observed_model: e.observed.model.clone(),
+        rerouted_model: match &e.observed.rerouted {
+            Some(Reroute::Pending(model)) => Some(model.clone()),
+            _ => None,
+        },
+        started_ms: e.started_ms,
+        pid: e.run.as_ref().filter(|run| !run.exited).and_then(|run| run.pid),
+        mode: e.effective_mode.clone(),
+        servers: e.mcp_servers.clone(),
+        launch: e.properties.clone(),
+    })
+}
+
+pub(super) fn server_status(value: &Value) -> Option<luna_window::dto::Server> {
+    let name = value["name"].as_str().filter(|name| *name != "luna" && name.len() <= 256)?;
+    // Error strings can carry credentials and URLs from server setup.
+    let runtime = value["runtimeStatus"].as_str().or_else(|| value["runtime_status"].as_str()).or_else(|| value["status"].as_str());
+    let auth = value["authStatus"].as_str().or_else(|| value["auth_status"].as_str());
+    let status = match runtime.unwrap_or_default() {
+        "connected" | "ready" => "Connected",
+        "failed" => "Failed",
+        "disabled" => "Disabled",
+        "cancelled" => "Canceled", // lang-check: allow
+        "notStarted" => "Not started",
+        "starting" | "pending" => "Starting",
+        "needs-auth" | "needsAuth" | "authenticationRequired" => "Needs sign-in",
+        _ if auth == Some("notLoggedIn") => "Needs sign-in",
+        _ => "Unavailable — the CLI did not report a recognized connection state",
+    };
+    let tools_failed = value["toolsError"].is_string() || value["tools_error"].is_string();
+    let tool_count = if tools_failed { None } else { value["tools"].as_object().map(serde_json::Map::len) };
+    let reason = match status {
+        "Needs sign-in" => Some("The provider reported that authentication is required."),
+        "Failed" => Some("The provider reported a startup failure."),
+        _ if tools_failed => Some("The provider reported that tool discovery failed."),
+        _ => None,
+    };
+    Some(luna_window::dto::Server { name: name.into(), status: status.into(), tool_count, reason: reason.map(str::to_owned) })
+}
+
 /// Tells the window the list has changed.
 pub fn changed() {
     // A change may have freed a place: what waits for one starts (places.rs).
@@ -697,6 +758,24 @@ pub(super) fn see_outside(e: &mut Entry, reads: Vec<((u32, u64), Option<Vec<(cra
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn properties_show_mcp_status_without_publishing_provider_error_text() {
+        let failed = server_status(&serde_json::json!({
+            "name": "Example tools", "runtimeStatus": "failed", "toolsError": "credentials=secret", "tools": {}
+        }))
+        .unwrap();
+        assert_eq!(failed.status, "Failed");
+        assert_eq!(failed.name, "Example tools");
+        assert_eq!(failed.tool_count, None);
+        assert!(!serde_json::to_string(&failed).unwrap().contains("secret"));
+        let ready = server_status(&serde_json::json!({
+            "name": "example", "runtimeStatus": "connected", "tools": { "list": {} }
+        }))
+        .unwrap();
+        assert_eq!(ready.tool_count, Some(1));
+        assert!(server_status(&serde_json::json!({ "name": "luna", "status": "connected" })).is_none());
+    }
+
     use super::*;
 
     /// A background helper's comes from the transcript its conversation is in.

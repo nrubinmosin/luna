@@ -89,6 +89,22 @@ pub(crate) use reach::*;
 pub(crate) use role::*;
 pub(crate) use session_plugin::*;
 pub(crate) use skills::*;
+
+pub(crate) fn receipt(
+    kind: luna_window::dto::LibraryReceiptKind,
+    name: String,
+    reason: Option<String>,
+) -> luna_window::dto::LibraryReceipt {
+    use luna_window::dto::{LibraryReceipt, LibraryReceiptEntry, LibraryReceiptKind::*};
+    let entry = match kind {
+        Account | Addition if check_name(&name).is_ok() => Some(LibraryReceiptEntry::Instructions(name.clone())),
+        Role if text_of(&name).is_ok() => Some(LibraryReceiptEntry::System(name.clone())),
+        Skill | HiddenSkill if check_skill_name(&name).is_ok() => Some(LibraryReceiptEntry::Skill(name.clone())),
+        _ => None,
+    };
+    let name = if entry.is_some() || kind == Constraints { name } else { "[redacted]".into() };
+    LibraryReceipt { kind, name, reason, entry }
+}
 pub(crate) use system::*;
 #[cfg(test)]
 pub(crate) use testkit::GoldenLibrary;

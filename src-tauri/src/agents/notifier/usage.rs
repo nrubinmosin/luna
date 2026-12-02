@@ -237,6 +237,8 @@ mod tests {
             codex_trust: None,
             codex_project_hooks: None,
             tools: true,
+            tools_seen_ms: None,
+            properties_launch: None,
             waiting: false,
             orphan: false,
         }

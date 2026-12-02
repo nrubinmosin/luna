@@ -508,6 +508,10 @@ impl Board {
         } else {
             lines.push(Line::Item(MenuItem::new("menu-copy-id", copy_label, Rc::new(|_, _| {})).enabled(false)));
         }
+        let session = id.to_owned();
+        lines.push(self.action("properties", "Properties…".into(), vec![], cx, move |_, window, cx| {
+            crate::panels::open_properties(&session, window, cx);
+        }));
         let renamed = id.to_owned();
         lines.push(self.action("rename", "Rename…".into(), vec![], cx, move |b, window, cx| b.start_rename(&renamed, window, cx)));
         let deleted = id.to_owned();

@@ -12,6 +12,7 @@
 
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
+mod properties;
 #[cfg(test)]
 mod tests;
 
@@ -349,6 +350,7 @@ pub enum Panel {
     Library,
     Settings,
     Accounts,
+    Properties,
 }
 
 impl Panel {
@@ -357,11 +359,12 @@ impl Panel {
             Panel::Library => "library",
             Panel::Settings => "settings",
             Panel::Accounts => "accounts",
+            Panel::Properties => "properties",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Panel> {
-        [Panel::Library, Panel::Settings, Panel::Accounts].into_iter().find(|p| p.name() == name)
+        [Panel::Library, Panel::Settings, Panel::Accounts, Panel::Properties].into_iter().find(|p| p.name() == name)
     }
 }
 
@@ -371,6 +374,7 @@ pub(crate) enum Open {
     Library(Entity<LibraryPanel>),
     Settings(Entity<SettingsPanel>),
     Accounts(Entity<AccountsPanel>),
+    Properties(Entity<properties::PropertiesPanel>),
 }
 
 impl Open {
@@ -379,6 +383,7 @@ impl Open {
             Open::Library(v) => v.clone().into(),
             Open::Settings(v) => v.clone().into(),
             Open::Accounts(v) => v.clone().into(),
+            Open::Properties(v) => v.clone().into(),
         }
     }
 
@@ -387,6 +392,7 @@ impl Open {
             Open::Library(_) => Panel::Library,
             Open::Settings(_) => Panel::Settings,
             Open::Accounts(_) => Panel::Accounts,
+            Open::Properties(_) => Panel::Properties,
         }
     }
 }
@@ -443,12 +449,26 @@ impl PanelLayer {
             Panel::Library => Open::Library(cx.new(|cx| LibraryPanel::new(models, layer, window, cx))),
             Panel::Settings => Open::Settings(cx.new(|cx| SettingsPanel::new(models, layer, window, cx))),
             Panel::Accounts => Open::Accounts(cx.new(|cx| AccountsPanel::new(models, layer, window, cx))),
+            Panel::Properties => {
+                if let Some(id) = models.workspace.read(cx).state.active.clone() {
+                    self.open_properties(&id, window, cx);
+                }
+                return;
+            }
         });
         let focus = match &self.open {
             Some(Open::Settings(v)) => v.read(cx).focus.clone(),
             _ => self.focus.clone(),
         };
         focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_properties(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let models = self.models.clone();
+        let layer = cx.weak_entity();
+        self.open = Some(Open::Properties(cx.new(|cx| properties::PropertiesPanel::new(id, models, layer, cx))));
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -479,6 +499,7 @@ impl PanelLayer {
             Some(Open::Library(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
             Some(Open::Settings(v)) => v.update(cx, |v, cx| v.may_close(cx)),
             Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
+            Some(Open::Properties(_)) => true,
             None => false,
         };
         if go {
@@ -492,6 +513,23 @@ impl PanelLayer {
 pub fn open(panel: Panel, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| l.open(panel, window, cx));
+    }
+}
+
+pub(crate) fn open_properties(id: &str, window: &mut Window, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |l, cx| l.open_properties(id, window, cx));
+    }
+}
+
+pub(super) fn select_library_entry(sel: crate::library::Sel, window: &mut Window, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |layer, cx| {
+            layer.open(Panel::Library, window, cx);
+            if let Some(Open::Library(view)) = &layer.open {
+                view.update(cx, |view, cx| view.select(sel, window, cx));
+            }
+        });
     }
 }
 
@@ -575,8 +613,17 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         }
         return true;
     }
+    if verb == "properties" && !rest.is_empty() {
+        layer.update(cx, |l, cx| l.open_properties(rest, window, cx));
+        return true;
+    }
     let open = layer.read(cx).open.clone();
     match (verb, &open) {
+        ("property-section", Some(Open::Properties(v))) => v.update(cx, |v, cx| v.jump(rest, cx)),
+        ("property-expand-command", Some(Open::Properties(v))) => {
+            v.update(cx, |v, cx| v.expand_command(cx));
+            true
+        }
         ("select", Some(Open::Library(v))) => {
             let (kind, name) = rest.split_once(' ').unwrap_or((rest, ""));
             let sel = match kind {

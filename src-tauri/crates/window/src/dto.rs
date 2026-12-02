@@ -4,6 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod properties;
+pub use properties::*;
+
 /// The project directory shown when the person decides whether to grant trust.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

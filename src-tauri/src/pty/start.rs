@@ -738,11 +738,15 @@ pub async fn ensure_claude_session(
         // session.
         // The account counted as in use from before the pass until the process
         // is (`lay_out_for`): no rename moves it from under the start.
-        let (mut skills, reserved) = if login {
-            (crate::library::SessionSkills::default(), None)
+        let (mut skills, reserved, account_instructions) = if login {
+            (crate::library::SessionSkills::default(), None, None)
         } else {
-            let reserved = crate::library::lay_out_for("before a session starts", &account_path)?;
-            (crate::library::session_args(Provider::Claude, &account_path, &folder, crate::library::Role::Chat), Some(reserved))
+            let (reserved, instructions) = crate::library::lay_out_for("before a session starts", &account_path)?;
+            (
+                crate::library::session_args(Provider::Claude, &account_path, &folder, crate::library::Role::Chat),
+                Some(reserved),
+                instructions,
+            )
         };
         // A login session is no chat: no tools, so no notes either.
         let tools = tools.unwrap_or(false) && !login;
@@ -849,6 +853,8 @@ pub async fn ensure_claude_session(
         if let Some(why) = layers_off {
             applied.push(crate::applied::Item::RoleLayersOff.with(why));
         }
+        applied.extend(account_instructions);
+        applied.extend(crate::library::skills_receipt(&skills, !login && skills_off.is_none()));
         if let Some(why) = skills_off {
             applied.push(crate::applied::Item::LibrarySkillsOff.with(why));
         }
@@ -984,7 +990,7 @@ pub async fn ensure_codex_session(
         let mcp = token.zip(url).map(|(t, url)| (url, t));
         // The skills the library gives sessions in this folder and keeps
         // from them, at every start (library/folders.rs `session_args`).
-        let reserved = crate::library::lay_out_for("before a session starts", &account_path)?;
+        let (reserved, account_instructions) = crate::library::lay_out_for("before a session starts", &account_path)?;
         let skills = crate::library::session_args(Provider::Codex, &account_path, &folder, crate::library::Role::Chat);
         let (hook_url, hook_curl) = (crate::hub::hook_url(&id), codex_hook_curl());
         // Copy on select as Settings has it; a settings.json that does not
@@ -1020,6 +1026,8 @@ pub async fn ensure_codex_session(
             copy_on_select,
         });
         applied.extend(crate::library::audience_applied(&skills));
+        applied.extend(account_instructions);
+        applied.extend(crate::library::skills_receipt(&skills, false));
         if dropped_trust {
             applied
                 .push(crate::applied::Item::SessionTrustDropped.with("The project directory differs from the one approved for this chat."));

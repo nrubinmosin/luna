@@ -78,6 +78,7 @@ struct RowFocus {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowAction {
+    Properties,
     Rename,
     CopyId,
     Delete,
@@ -86,6 +87,7 @@ enum RowAction {
 impl RowAction {
     fn item(self) -> (&'static str, &'static str) {
         match self {
+            Self::Properties => ("properties", "Properties…"),
             Self::Rename => ("rename", "Rename…"),
             Self::CopyId => ("copy-id", "Copy ID"),
             Self::Delete => ("delete", "Delete…"),
@@ -206,7 +208,7 @@ impl Sidebar {
 
     fn open_from_keyboard(&mut self, id: &str, at: Point<Pixels>, restore: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
         let copy = self.workspace().read(cx).state.find(id).is_some_and(|chat| chat.session_id.is_some());
-        let items: Vec<_> = [RowAction::Rename, RowAction::CopyId, RowAction::Delete]
+        let items: Vec<_> = [RowAction::Properties, RowAction::Rename, RowAction::CopyId, RowAction::Delete]
             .into_iter()
             .filter(|action| *action != RowAction::CopyId || copy)
             .map(|action| (action, cx.focus_handle()))
@@ -259,6 +261,7 @@ impl Sidebar {
     fn act(&mut self, action: RowAction, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menu(window, cx);
         match action {
+            RowAction::Properties => crate::panels::open_properties(id, window, cx),
             RowAction::Rename => self.rename(id, window, cx),
             RowAction::CopyId => {
                 let Some(session) = self.workspace().read(cx).state.find(id).and_then(|c| c.session_id.clone()) else { return };
@@ -305,6 +308,7 @@ impl Sidebar {
             )
         };
         let lines = vec![
+            item(RowAction::Properties, true),
             item(RowAction::Rename, true),
             item(RowAction::CopyId, chat.session_id.is_some()),
             Line::Rule,

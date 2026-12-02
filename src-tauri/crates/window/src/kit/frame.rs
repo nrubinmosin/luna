@@ -6,9 +6,7 @@
 //! says where one thing ends.
 
 use super::button::{Button, OnClick, close_box, id_of};
-#[cfg(feature = "shots")]
-use super::paint::fade;
-use super::paint::{H, R_CARD, R_FRAME, R_WELL, card_shadow, cast, head, hovered, scrim, sunk, sunk_deep, under_bar, vgrad};
+use super::paint::{H, R_CARD, R_FRAME, R_WELL, card_shadow, cast, fade, head, hovered, scrim, sunk, sunk_deep, under_bar, vgrad};
 use super::tip::Tipped;
 use crate::scale::u;
 use crate::selector::Selector;
@@ -120,7 +118,6 @@ impl Confirm {
 }
 
 /// A section's heading, a fade line under it.
-#[cfg(feature = "shots")]
 pub fn section(p: &Palette, label: impl Into<SharedString>) -> Div {
     div()
         .flex()

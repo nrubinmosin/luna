@@ -34,6 +34,9 @@ pub(super) struct Known {
     pub(super) codex_project_hooks: Option<crate::codex::project_hooks::GrantSet>,
     /// Luna's tools were given to it: `tools/list` offers them.
     pub(super) tools: bool,
+    pub(super) tools_seen_ms: Option<u64>,
+    /// The chat's last successful spawn in this core, kept through stop.
+    pub(super) properties_launch: Option<(u64, std::sync::Arc<luna_window::dto::LaunchRecord>)>,
     /// Known from what the last core saved (`restore_chats`): its CLI has not
     /// started under this one yet.
     pub(super) waiting: bool,
@@ -254,6 +257,8 @@ pub fn register(
             codex_trust,
             codex_project_hooks,
             tools,
+            tools_seen_ms: None,
+            properties_launch: None,
             waiting: false,
             orphan,
         },
@@ -380,6 +385,26 @@ fn token_key(token: &str) -> [u8; 32] {
 /// The session behind a bearer token.
 pub fn caller_of(token: &str) -> Option<String> {
     reg().lock().unwrap_or_else(|e| e.into_inner()).tokens.get(&token_key(token)).cloned()
+}
+
+/// Recheck the bearer after reading the body, and record only the time.
+/// A revoked token cannot leave a receipt on its replacement's session.
+pub(crate) fn authenticated_mcp(caller: &str, token: &str) -> bool {
+    let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
+    if r.tokens.get(&token_key(token)).is_none_or(|id| id != caller) {
+        return false;
+    }
+    if let Some(known) = r.known.get_mut(caller) {
+        known.tools_seen_ms = Some(now_ms());
+    }
+    true
+}
+
+pub(crate) fn record_chat_launch(id: &str, started_ms: u64, record: luna_window::dto::LaunchRecord) {
+    let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = r.known.get_mut(id) {
+        known.properties_launch = Some((started_ms, std::sync::Arc::new(record)));
+    }
 }
 
 /// The caller an MCP request on this thread runs as, with the key of the token
@@ -1109,10 +1134,15 @@ mod tests {
     fn a_respawn_replaces_the_token() {
         let none = serde_json::json!({});
         let t1 = register("r", Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, none.clone()).unwrap();
+        assert!(authenticated_mcp("r", &t1));
+        assert!(reg().lock().unwrap().known["r"].tools_seen_ms.is_some());
         let t2 = register("r", Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, none).unwrap();
         assert_ne!(t1, t2);
         assert_eq!(caller_of(&t1), None);
         assert_eq!(caller_of(&t2).as_deref(), Some("r"));
+        assert!(!authenticated_mcp("r", &t1));
+        assert!(!authenticated_mcp("other", &t2));
+        assert!(reg().lock().unwrap().known["r"].tools_seen_ms.is_none());
     }
 
     #[test]

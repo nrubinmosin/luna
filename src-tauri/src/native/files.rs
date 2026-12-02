@@ -6,8 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const DISPLAY_MAX: u64 = 2 << 20;
 
@@ -26,7 +25,7 @@ pub(super) fn read_text_file(args: Value) -> Result<Value, String> {
 }
 
 pub(super) fn read_watched(raw: &str) -> Result<luna_window::FileRead, String> {
-    let path = checked_path(raw)?;
+    let path = checked_path(raw, true)?;
     let name = path.file_name().and_then(|p| p.to_str()).ok_or("not a regular file")?.to_owned();
     let (dir, bytes, modified, encoding) = without_drive_dialogs(|| {
         let (_, dir) = hold_parent(&path)?;
@@ -86,7 +85,7 @@ pub(super) fn open_text_file_folder(args: Value) -> Result<Value, String> {
 }
 
 fn open_folder(args: Value, launch: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
-    let path = checked_path(&file_path(args)?)?;
+    let path = checked_path(&file_path(args)?, true)?;
     let (parent, _held) = without_drive_dialogs(|| hold_parent(&path))?;
     // The launcher needs a pathname. The file manager resolves that name
     // again, independently of the held directory we checked.
@@ -152,7 +151,7 @@ fn text_bytes(file: File) -> Result<(Vec<u8>, jiff::Timestamp, TextEncoding), St
 }
 
 /// Validate the entire spelling before any drive or filesystem lookup.
-fn checked_path(raw: &str) -> Result<PathBuf, String> {
+fn checked_path(raw: &str, file: bool) -> Result<PathBuf, String> {
     let path = boundary::absolute(raw)?;
     if boundary::on_a_share(raw) || raw.starts_with("//") {
         return Err("network paths are not accepted".into());
@@ -166,7 +165,7 @@ fn checked_path(raw: &str) -> Result<PathBuf, String> {
     {
         return Err("automount paths are not accepted".into());
     }
-    if raw.ends_with(std::path::is_separator) {
+    if file && raw.ends_with(std::path::is_separator) {
         return Err("not a regular file".into());
     }
     if raw.len() > 4096 || path.components().count() > 256 {
@@ -190,7 +189,11 @@ fn bad_file(error: std::io::Error) -> String {
 
 fn hold_parent(path: &Path) -> Result<(&Path, Dir), String> {
     let parent = path.parent().ok_or("not a regular file")?;
-    let mut parts = parent.components().peekable();
+    Ok((parent, hold_directory(parent)?))
+}
+
+fn hold_directory(path: &Path) -> Result<Dir, String> {
+    let mut parts = path.components().peekable();
     let mut root = PathBuf::new();
     while matches!(parts.peek(), Some(Component::RootDir | Component::Prefix(_))) {
         root.push(parts.next().unwrap());
@@ -199,12 +202,23 @@ fn hold_parent(path: &Path) -> Result<(&Path, Dir), String> {
     if !crate::desktop::volume::local_drive(&root) {
         return Err("the file viewer needs a fixed local drive".into());
     }
-    let mut dir = Dir::viewer_root(&root).map_err(bad_file)?;
+    let bad_dir = |e| format!("not a plain local folder: {e}");
+    let mut dir = Dir::viewer_root(&root).map_err(bad_dir)?;
     for part in parts {
         let part = part.as_os_str().to_str().ok_or("invalid path component")?;
-        dir = dir.viewer_child(part).map_err(bad_file)?;
+        dir = dir.viewer_child(part).map_err(bad_dir)?;
     }
-    Ok((parent, dir))
+    Ok(dir)
+}
+
+pub(super) fn open_session_folder(args: Value) -> Result<Value, String> {
+    let path = file_path(args)?;
+    without_drive_dialogs(|| {
+        let path = checked_path(&path, false)?;
+        let _dir = hold_directory(&path)?;
+        crate::desktop::open_directory(&path)?;
+        Ok(Value::Null)
+    })
 }
 
 fn plain_name(name: &str) -> Result<(), String> {
@@ -314,6 +328,7 @@ mod tests {
             assert!(!check(&root));
             std::fs::write(&file, b"plain text").unwrap();
             assert!(check(&file));
+            assert!(open_session_folder(json!({"path": file})).is_err(), "a file cannot reach the folder opener");
             let link = root.join("linked");
             #[cfg(unix)]
             std::os::unix::fs::symlink(&root, &link).unwrap();
@@ -328,6 +343,10 @@ mod tests {
                 .success());
             assert!(read(&link.join("notes.txt")).is_err());
             assert!(!check(&link.join("notes.txt")));
+            let folder_under_link = root.join("child");
+            std::fs::create_dir(&folder_under_link).unwrap();
+            assert!(open_session_folder(json!({"path": link.join("child")})).is_err(), "an ancestor link cannot reach the folder opener");
+            std::fs::remove_dir(&folder_under_link).unwrap();
             assert!(open_folder(json!({ "path": link.join("notes.txt") }), |_| panic!("a reparse path reached the launcher")).is_err());
             #[cfg(windows)]
             std::fs::remove_dir(&link).unwrap();
@@ -380,7 +399,8 @@ mod tests {
             r"C:\notes.txt.",
             r"C:\folder.\notes.txt",
         ] {
-            assert!(checked_path(path).is_err(), "{path} reached the filesystem");
+            assert!(checked_path(path, true).is_err(), "{path} reached the filesystem");
+            assert!(open_session_folder(json!({ "path": path })).is_err(), "{path} reached the file manager");
             assert!(read(Path::new(path)).is_err(), "{path}");
             assert!(open_folder(json!({ "path": path }), |_| panic!("a device or network path reached the launcher")).is_err());
         }
@@ -388,7 +408,8 @@ mod tests {
         {
             assert!(read(Path::new("/dev/null")).is_err());
             for path in ["/net/host/notes.txt", "/Network/host/notes.txt", "/network/host/notes.txt", "//server/share/notes.txt"] {
-                assert!(checked_path(path).is_err(), "{path} reached the filesystem");
+                assert!(checked_path(path, true).is_err(), "{path} reached the filesystem");
+                assert!(open_session_folder(json!({ "path": path })).is_err(), "{path} reached the file manager");
             }
         }
         assert!(super::super::dispatch("open_file", json!({})).unwrap_err().contains("no command"));

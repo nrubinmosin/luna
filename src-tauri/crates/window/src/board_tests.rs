@@ -1456,6 +1456,83 @@ mod clicks {
         w.cx.run_until_parked();
     }
 
+    #[gpui::test]
+    fn the_pane_menu_requests_properties_of_the_picked_session(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        let bare = "sk-fixture-bare-model-token";
+        w.ws(|workspace, _| workspace.state.find_mut("c-parser").unwrap().model = Some(bare.into()));
+        w.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+        crate::panels::demo::answer_all(&w.host);
+        click(&mut w, "pane-1-menu");
+        let copy = w.cx.debug_bounds("menu-copy-id").unwrap();
+        let properties = w.cx.debug_bounds("menu-properties").unwrap();
+        let rename = w.cx.debug_bounds("menu-rename").unwrap();
+        assert!(copy.top() < properties.top() && properties.top() < rename.top());
+        click(&mut w, "menu-properties");
+        assert_eq!(w.host.calls_of(cmd::SESSION_PROPERTIES), [json!({"id": "c-parser"})]);
+        click(&mut w, "props-copy-luna-id");
+        assert_eq!(&*w.host.desktop.written.lock().unwrap(), &["c-parser"]);
+        click(&mut w, "props-copy-conversation");
+        assert_eq!(w.host.desktop.written.lock().unwrap().last().unwrap(), "b8d1f2e4-6a3c-47e9-9d05-2c7e1a9f3b60");
+        click(&mut w, "props-nav-1");
+        click(&mut w, "props-command");
+        click(&mut w, "props-copy-command");
+        assert_eq!(
+            w.host.desktop.written.lock().unwrap().last().unwrap(),
+            "claude --model [redacted] --permission-mode default --settings [redacted] --mcp-config [redacted]"
+        );
+        assert!(w.host.desktop.written.lock().unwrap().iter().all(|text| !text.contains(bare)));
+        w.cx.simulate_keystrokes("escape");
+        w.cx.run_until_parked();
+        assert!(w.cx.debug_bounds("session-properties").is_none());
+    }
+
+    #[gpui::test]
+    fn properties_copies_the_visible_helper_command_with_provider_config_redacted(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        w.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+        crate::panels::demo::answer_all(&w.host);
+        w.cx.update(|window, cx| crate::panels::open_properties("props-helper", window, cx));
+        w.cx.run_until_parked();
+        click(&mut w, "props-nav-1");
+        click(&mut w, "props-command");
+        click(&mut w, "props-copy-command");
+        assert_eq!(*w.host.desktop.written.lock().unwrap(), ["codex app-server -c [redacted]"]);
+    }
+
+    #[gpui::test]
+    fn properties_opens_the_library_on_the_recorded_entry(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        w.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+        crate::panels::demo::answer_all(&w.host);
+        click(&mut w, "pane-1-menu");
+        click(&mut w, "menu-properties");
+        click(&mut w, "props-nav-4");
+        click(&mut w, "props-library-entry-2");
+        assert!(w.cx.debug_bounds("session-properties").is_none());
+        assert!(w.cx.debug_bounds("library-close").is_some());
+        assert_eq!(w.host.calls_of(panels_cmd::LIBRARY_READ), [json!({"entry": {"skill": "Code Review"}})]);
+    }
+
+    #[gpui::test]
+    fn properties_opens_the_transcript_in_the_local_viewer(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        w.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+        let path = if cfg!(windows) { r"C:\work\conversation.jsonl" } else { "/work/conversation.jsonl" };
+        w.host.answer(cmd::SESSION_PROPERTIES, json!({"transcript": path, "children": [], "constraints": []}));
+        w.host.answer(cmd::READ_TEXT_FILE, json!({"text": "{\"kind\":\"message\"}\n"}));
+        w.cx.update(|window, cx| crate::panels::open_properties("c-parser", window, cx));
+        w.cx.run_until_parked();
+        click(&mut w, "props-nav-2");
+        click(&mut w, "props-open-transcript");
+        assert!(w.cx.debug_bounds("session-properties").is_none());
+        assert!(w.cx.debug_bounds("viewer-source").is_some());
+        assert_eq!(w.host.calls_of(cmd::READ_TEXT_FILE), [json!({"path": path})]);
+        w.cx.simulate_keystrokes("escape");
+        w.cx.run_until_parked();
+        assert!(w.cx.debug_bounds("viewer").is_none());
+    }
+
     fn width(w: &mut W<'_>, selector: &'static str) -> gpui::Pixels {
         w.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector} drawn")).size.width
     }
@@ -1747,6 +1824,9 @@ mod clicks {
             w.cx.run_until_parked();
         };
         right_click(&mut w);
+        let properties = w.cx.debug_bounds("sidebar-menu-properties").unwrap();
+        let rename = w.cx.debug_bounds("sidebar-menu-rename").unwrap();
+        assert!(properties.top() < rename.top());
         assert!(w.cx.debug_bounds("sidebar-menu-rename").is_some());
         assert!(w.cx.debug_bounds("sidebar-menu-copy-id").is_some());
         assert!(w.cx.debug_bounds("sidebar-menu-delete").is_some());
@@ -1758,6 +1838,10 @@ mod clicks {
         right_click(&mut w);
         w.keys("escape");
         assert!(w.cx.debug_bounds("sidebar-menu").is_none());
+        right_click(&mut w);
+        click(&mut w, "sidebar-menu-properties");
+        assert_eq!(w.host.calls_of(cmd::SESSION_PROPERTIES), [json!({"id": "c-codex"})]);
+        assert_eq!(w.state().active, s("c-parser"));
     }
 
     #[gpui::test]
@@ -1777,7 +1861,7 @@ mod clicks {
         let mut w = chats(cx, 2);
         sidebar_keys(&mut w, "f6 tab shift-f10");
         assert!(w.cx.debug_bounds("sidebar-menu").is_some());
-        sidebar_keys(&mut w, "down enter");
+        sidebar_keys(&mut w, "down down enter");
         assert_eq!(*w.host.desktop.written.lock().unwrap(), ["0d6f1c2e-0000-4000-8000-000000000001"]);
         sidebar_keys(&mut w, "menu");
         assert!(w.cx.debug_bounds("sidebar-menu").is_some());
