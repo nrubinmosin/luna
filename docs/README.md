@@ -95,3 +95,5 @@ New decisions start from the [template](adr/0000-template.md).
 - [Contributing](../CONTRIBUTING.md) and [changelog](../CHANGELOG.md)
 - [Security policy](../SECURITY.md) and [threat model](security/threat-model.md)
 - [Brand assets](brand/README.md)
+- [Design mockups](design/ui-polish/README.md): the approved HTML spec of the
+  0.26 window rework (control kit, screens)

@@ -97,3 +97,6 @@ animation at its end at once.
   change with the slices that carry this out.
 - Gruvbox's colors are used, not its code; it is MIT, and no notice is owed
   for a palette, but its name is credited in `theme.rs`.
+- The approved mockups of the rework that carries this out, with the
+  control kit's numbers (gel recipe, ladders, motion), are kept in
+  [docs/design/ui-polish](../design/ui-polish/README.md).

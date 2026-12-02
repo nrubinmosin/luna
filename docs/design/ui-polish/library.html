@@ -1,0 +1,617 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Luna mockup · Library</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="kit.css">
+<style>
+.lw{width:1240px;height:1080px;margin:16px auto;border-radius:14px;background:var(--panel);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 16px 40px var(--sh2),0 2px 6px var(--sh1);position:relative}
+.ptitle .seg{margin-left:12px}
+.src-bar{flex:none;display:flex;align-items:center;gap:8px;padding:8px 14px;flex-wrap:wrap}
+.src-bar .path{padding:2px 9px;border-radius:6px;background:var(--well);box-shadow:inset 0 1px 3px var(--sh2),0 1px 0 var(--hi),0 0 0 1px var(--wr)}
+#stat{display:flex;align-items:center;gap:8px}
+.probs{position:absolute;right:14px;top:76px;width:620px;z-index:30;margin:0;padding:6px;box-shadow:0 12px 28px var(--sh2),0 0 0 1px var(--menurim)}
+.model{flex:none;margin:0 8px 8px;padding:6px 12px;border-radius:6px;background:var(--region);box-shadow:inset 0 1px 3px var(--sh1);color:var(--text)}
+#demo{flex:none;margin:0 8px 8px}
+.tp{flex:1;display:flex;flex-direction:column;min-height:0}
+.wbar{flex:none;display:flex;align-items:center;gap:8px;padding:2px 14px 8px;flex-wrap:wrap;position:relative;z-index:40}
+.lbody{flex:1;display:flex;min-height:0;gap:8px;padding:0 8px 8px}
+.nav{width:262px;flex:none;border-radius:10px;background:var(--ground);box-shadow:inset 0 2px 8px var(--sh2),0 0 0 1px var(--wr);overflow:auto;padding:6px 6px 8px}
+.nav .gh{display:flex;align-items:center;gap:8px;padding:9px 8px 3px;color:var(--text2);font-weight:700}
+.nav .gh .fade{flex:1;margin:0}
+.nav .it{display:flex;flex-direction:column;padding:3px 10px;cursor:pointer}
+.nav .it.d1{padding-left:22px}.nav .it.d2{padding-left:38px}
+.nav .it .s{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nav .it b{display:flex;align-items:center;gap:6px}
+.nav .add{padding:3px 10px;color:var(--accent);font-weight:700;cursor:pointer;border-radius:5px;margin:0 2px}
+.nav .hint{padding:8px 10px 2px;color:var(--dim)}
+.lmain{flex:1;overflow:auto;padding:4px 6px;min-width:0}
+.title{display:flex;align-items:center;gap:8px;margin:2px 0 8px;flex-wrap:wrap}
+.fw4{font-weight:400}
+.ann{color:var(--dim);white-space:nowrap}.ann.x{color:var(--merr);font-weight:700}.ann.w{color:var(--matt)}
+.li{cursor:pointer;min-height:28px}
+.li .rd,.li .cb{margin-right:0}
+.li.two{flex-wrap:wrap;row-gap:1px;cursor:default}
+.li .sub{flex-basis:100%;padding:0 0 3px 22px;color:var(--dim)}
+.cb.pe{pointer-events:none}
+.cb.x::after{content:"×";left:0;top:0;width:14px;height:14px;border:0;transform:none;color:var(--merr);font-weight:700;line-height:13px;text-align:center;font-size:14px}
+.cb.part::after{content:"";left:3px;top:5px;width:8px;height:2px;border:0;background:var(--text);transform:none}
+.li a,.pad a,.pl a,.nav a,.note a,.alert a{cursor:pointer}
+a.tag{color:var(--accent);text-decoration:none;font-weight:700}a.tag:hover{background:var(--raise)}
+.exc-menu{min-width:270px}
+.btn.sm .car{display:inline-block}
+/* preview strip = the why-tool */
+.pv{flex:none;margin:0 8px 8px;padding:6px 12px 8px;border-radius:10px;background:var(--card);box-shadow:var(--cardsh);max-height:340px;overflow:auto}
+.pv .ph{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding-bottom:5px}
+.pl{display:grid;grid-template-columns:120px 1fr;gap:10px;padding:4px 0;position:relative}
+.pl+.pl::before{content:"";position:absolute;left:0;right:0;top:0;height:1px;background:linear-gradient(90deg,transparent,var(--fade) 20%,var(--fade) 80%,transparent)}
+.pl>span:first-child{color:var(--dim);font-weight:700}
+.vr{display:grid;grid-template-columns:150px 200px 1fr;gap:10px;padding:1px 0}
+.vr .g{color:var(--mok);font-weight:700}.vr .xo{color:var(--merr);font-weight:700}.vr .w{color:var(--matt);font-weight:700}.vr .n{color:var(--dim)}
+.rolechip{display:inline-flex;align-items:center;padding:2px 10px 2px 8px;border-radius:6px;background:var(--tint);cursor:pointer;box-shadow:inset 0 1px 2px var(--sh1);font-weight:700}
+.rolechip:hover{background:var(--raise)}
+.rolechip .cb{pointer-events:none}
+.mx{border-collapse:separate;border-spacing:0 2px;width:100%}
+.mx th,.mx td{padding:3px 8px;text-align:center;height:25px}
+.mx th{color:var(--text2);font-weight:700}
+.mx td{background:var(--tint)}
+.mx td:first-child,.mx th:first-child{border-radius:6px 0 0 6px}.mx td:last-child{border-radius:0 6px 6px 0}
+.mx .rh{text-align:left}
+.mx tr.set td{background:none;color:var(--dim);font-weight:700;padding-top:8px}
+.mx td.yes{background:linear-gradient(var(--sel1),var(--sel2));color:#fbf1c7;font-weight:700;border-radius:4px;box-shadow:inset 0 1px 0 rgba(255,255,255,.38)}
+.mx td.inh{color:var(--text2)}.mx td.lost{color:var(--merr);font-weight:700}.mx td.no{color:var(--faint)}
+#ovw .dlg{width:1140px;max-height:860px}
+#newdlg .dlg{width:540px}
+#addf .dlg{width:700px;max-height:780px}
+.frow{display:flex;align-items:center;gap:6px;padding:4px 8px;border-radius:6px}.frow:nth-child(even){background:var(--tint)}
+.frow .p{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.frow.listed{opacity:.55}
+.editors2{display:flex;gap:10px}.editors2>*{flex:1;min-width:0}
+.ed .eb{height:300px}
+</style>
+</head>
+<body>
+<header class="mk"><a href="index.html">← Index</a><b>Library · placement model</b>
+  <span class="dim">Tasks:</span>
+  <button class="btn" data-demo="a">(a) New skill → all Claude Code</button>
+  <button class="btn" data-demo="b">(b) main for all, work for claude/work</button>
+  <button class="btn" data-demo="c">(c) Folder luna: live-test for Codex only</button>
+  <span class="dim">States:</span>
+  <button class="btn" data-act="pause">Paused layout</button>
+  <button class="btn" data-act="tie">Hand-edited tie</button>
+  <span class="grow"></span><button class="btn" data-themebtn>Theme</button></header>
+
+<div class="lw">
+  <div class="ptitle"><b>Library</b>
+    <span class="seg"><button class="btn on" data-tab="T:place">Placement</button><button class="btn" data-tab="T:files">Files</button><button class="btn" data-tab="T:sys">System texts</button></span>
+    <span class="grow"></span><button class="btn sq flat" title="Close (Esc)">✕</button></div>
+  <div class="src-bar">
+    <span class="dim">Library folder</span><span class="path">E:\Programs\Luna\library</span><button class="btn">Open</button><button class="btn">Change…</button><button class="btn">Default</button>
+    <span class="grow"></span><span id="stat"></span>
+  </div>
+  <div class="card probs" id="probs" hidden></div>
+  <div class="model"><b>A session gets what its account gets, adjusted for the project folder it works in, plus what is meant for its role.</b></div>
+  <div class="note" id="demo" hidden></div>
+
+  <!-- ================= PLACEMENT ================= -->
+  <div class="tp" data-panel="T:place">
+    <div class="wbar" id="wbar"></div>
+    <div class="lbody"><nav class="nav" id="tree"></nav><div class="lmain" id="page"></div></div>
+    <div class="pv" id="pv"></div>
+  </div>
+
+  <!-- ================= FILES ================= -->
+  <div class="tp" data-panel="T:files" hidden>
+    <div class="lbody" style="padding-top:8px"><nav class="nav" id="flist"></nav><div class="lmain" id="fpage"></div></div>
+  </div>
+
+  <!-- ================= SYSTEM TEXTS ================= -->
+  <div class="tp" data-panel="T:sys" hidden>
+    <div class="lbody" style="padding-top:8px"><nav class="nav" id="ylist"></nav>
+      <div class="lmain">
+        <div class="title"><h2 id="y-name">role-lead</h2><span class="badge info" id="y-badge">Luna's own</span><span class="grow"></span>
+          <span class="dim">state (mockup):</span><span class="seg" data-seg><button class="btn on" data-sys="own">Luna's own</button><button class="btn" data-sys="yours">Yours</button><button class="btn" data-sys="broken">Yours is broken</button></span></div>
+        <p class="t2" id="y-lead" style="margin-bottom:10px"></p>
+        <div class="card"><h3>Served now</h3><div class="pad" id="y-served"></div>
+          <div class="fade"></div>
+          <div class="pad fx fxw"><button class="btn" id="y-cmp" data-act="ycmp">Compare with Luna's</button><button class="btn" id="y-back" data-toggle="#y-confirm|hidden">Back to Luna's…</button><span class="dim">One text for every session it is served to: no accounts, roles or folders.</span></div>
+          <div class="note" id="y-confirm" hidden><b>Back to Luna's?</b> Your override moves into Luna's backups, kept 30 days.<div class="fx" style="margin-top:6px"><button class="btn danger" data-act="yback">Back to Luna's</button><button class="btn" data-toggle="#y-confirm|hidden">Cancel</button></div></div></div>
+        <div class="editors2">
+          <div class="ed" data-view="src" style="margin-bottom:0"><div class="etb"><b id="y-file">system/role-lead/TEXT.md</b><span class="grow"></span><button class="btn on">Save <span class="fw4">Ctrl+S</span></button></div>
+            <div class="eb"><div class="code src" id="y-src"></div></div>
+            <div class="stl" id="y-stl"></div></div>
+          <div class="ed" data-view="src" id="y-luna" style="margin-bottom:0" hidden><div class="etb"><b>Luna's own</b><span class="grow"></span><span class="dim">read-only</span></div>
+            <div class="eb"><div class="code src" id="y-lsrc"></div></div>
+            <div class="stl"><span class="dim">Luna 0.25.0 · sha-256 3fa91c02b7e1</span></div></div>
+        </div>
+      </div></div>
+  </div>
+
+  <!-- ===== Overview (read-only map) ===== -->
+  <div class="scrim" id="ovw" hidden><div class="dlg">
+    <div class="dh"><b>Overview</b><span class="dim" id="ovw-sub"></span><span class="grow"></span><button class="btn sq flat" data-close="ovw">✕</button></div>
+    <div class="db" id="ovw-body"></div>
+    <div class="df"><span class="dim">Read-only. ● ticked at this scope · ○ inherited / as outside · ◐ partly · ✗ kept out · · nothing.</span><span class="grow"></span><button class="btn" data-close="ovw">Close</button></div>
+  </div></div>
+
+  <!-- ===== New instructions / skill ===== -->
+  <div class="scrim" id="newdlg" hidden><div class="dlg">
+    <div class="dh"><b id="nd-title">New</b><span class="grow"></span><button class="btn sq flat" data-close="newdlg">✕</button></div>
+    <div class="db">
+      <div class="fx"><span class="dim" style="width:90px">Name</span><input class="in" id="nd-name" style="flex:1" placeholder="lowercase-with-dashes"></div>
+      <div class="fx" style="margin-top:10px"><span class="dim" style="width:90px">Written for</span>
+        <span class="rolechip" data-act="nrole"><span class="cb on" data-r="chat"></span>Chats</span><span class="rolechip" data-act="nrole"><span class="cb on" data-r="lead"></span>Leads</span><span class="rolechip" data-act="nrole"><span class="cb on" data-r="helper"></span>Helpers</span></div>
+      <div class="dim" id="nd-hint" style="margin-top:8px"></div>
+      <div class="alert err" id="nd-err" style="margin:8px 0 0" hidden></div>
+    </div>
+    <div class="df"><span class="grow"></span><button class="btn" data-close="newdlg">Cancel</button><button class="btn on" data-act="nd-do" id="nd-btn">Create</button></div>
+  </div></div>
+
+  <!-- ===== Add folder ===== -->
+  <div class="scrim" id="addf" hidden><div class="dlg">
+    <div class="dh"><b>Add folders</b><span class="dim">project folders; the skills you set for them are kept in the library</span><span class="grow"></span><button class="btn sq flat" data-close="addf">✕</button></div>
+    <div class="db">
+      <div class="fx"><input class="in" style="flex:1" placeholder="Paste or drop a path, or type to filter the list below"><button class="btn">Browse…</button></div>
+      <div class="dim" style="margin:10px 0 4px">Folders you already have chats in (from the new-chat dialog)</div>
+      <div class="card" style="margin:0" id="af-list"></div>
+      <div class="dim" style="margin-top:8px">A folder inside another listed folder follows it for every skill it sets nothing for. Nothing is written into a folder.</div>
+    </div>
+    <div class="df"><span class="t2" id="af-n">2 selected</span><span class="grow"></span><button class="btn" data-close="addf">Cancel</button><button class="btn on" data-act="af-do" id="af-btn">Add 2 folders</button></div>
+  </div></div>
+</div>
+
+<div class="notes"><h2>Notes</h2>
+<ul>
+<li><b>The model is the page.</b> The sentence at the top is the whole rule. <i>Its account</i> = the scope tree on the left; <i>the project folder</i> = the "Where" list (Everywhere, or a folder; a dropdown because there can be many); <i>its role</i> = the roles written into each file (Files tab) and the role in the preview. The preview strip is a why-tool: for the chosen role, account and folder it gives a verdict for every skill and every additional instructions file (<b>gets</b> · <b>kept out by</b> a folder or scope · <b>not placed for this account</b> · <b>not for this role</b>), each with a link to the place that decides. Nothing is collapsed there. The preview's folder and the Where list are one setting: change either and the other follows.</li>
+<li><b>Outside a folder: ticks with closest-wins.</b> One page per scope, one decision per row. A tick at All accounts / All Claude Code / All Codex is handed down. An inherited tick is drawn live ("from All Claude Code"), never faded. Narrower scopes can <i>Keep out here</i> (an exclusion, also at provider level: untick All Claude Code under All accounts). The scope that hands a tick down shows an <b>except…</b> menu listing every provider and account below it, so an exclusion is findable from the parent. Every row set at this scope has its own <b>Use inherited</b>.</li>
+<li><b>In a folder: one reach per skill, no fall-through.</b> A folder's entry for a skill is a single reach that <i>replaces</i> the outside reach for every account. Per skill row: a switch <i>As outside | Set for this folder</i>. Once set, the page offers plain ticks across the tree, starting from the outside values (an empty set is "No accounts" = the skill is kept out of the whole folder). A tick inherited from a broader scope says "from … · untick it there": there are no per-scope exceptions inside a folder. A partly-ticked scope says exactly which accounts are ticked ("partly: claude/main"), and the second line of every row spells the result in words. Folders hold skills only.</li>
+<li><b>Nested folders.</b> When a folder is inside another listed folder (luna inside Personal), "As outside" reads "As Personal says"; the second line says what Personal decides, or that it sets nothing for the skill and the outside value stands. The preview names the deciding folder ("kept out by folder Personal · outer folder of luna").</li>
+<li><b>Instructions file: no exclusions.</b> The radio is Inherit → X / each file written for all three roles / None. None means Luna writes no file there; a CLAUDE.md or AGENTS.md Luna did not write is left alone. The backend refuses exclusions on account files, so the radio has none; choosing a file or None covers every case. "Use inherited file" clears what is set at this scope (not shown at All accounts, where nothing is above). Two files at one scope (only possible by hand-editing the settings) is a problem line on that scope and in the status list: try the "Hand-edited tie" state. Internally files are <code>f:name</code> and None is <code>n</code>, so a file called "none" cannot collide.</li>
+<li><b>Roles belong to the file.</b> The card "Additional instructions — for some roles only" lists files written for fewer than three roles; each role tag is a chip that opens the file's roles in Files. "+ New instructions…" and "+ New skill…" beside it create and place here (ticked at the current scope). In Files, moving a file between all roles and some roles shows a confirmation listing what moves and what is dropped; when every place is already taken by another account file, the backend's refusal is drawn instead (try Chats on lead-rules, or Helpers after Leads on chats-only).</li>
+<li><b>Layout is automatic.</b> It runs when Luna starts, when the library folder changes and when a source changes. The header shows "Laying out…" briefly after each change, then "Laid out 10:43 · all up to date" or "N problems ▸". It <b>pauses when no readable entry of a whole kind</b> (all skills, or all instructions) would be laid out, since that would remove every copy of the kind; only then "Confirm removal" appears (the "Paused layout" state button shows it). There is no Sync button.</li>
+<li><b>Tasks you can click</b> (top bar): (a) new skill → Files → New skill, then Placement → All Claude Code → tick it; (b) main for all, work for claude/work; (c) folder luna: live-test set for this folder = All Codex only (Claude accounts then do not get it in luna) and release set with no accounts. Each click rebuilds the page to that state and says what to look at.</li>
+<li><b>Overview</b> is a read-only grid (scopes × entries) for the current Where, opened from the Where bar.</li>
+<li><b>Separation techniques used:</b> scope list and file lists = darker <i>inset region</i>, selected row = the Snow Leopard <i>selection bar</i>, hover = a plain tonal step; list groups end in a <i>fade line</i>; a scope page = <i>cards</i> (tonal step + soft shadow) whose rows are separated by <i>fade lines</i>; the preview strip = a card on the window's region tone; tabs = a segmented control in an <i>inset well</i>; status and notes = a quiet <i>inset tone</i>, loud <i>alert</i> only for a problem; dialogs and menus = blur scrim or soft shadow; scrolling = the kit's Aqua scrollbar.</li>
+<li><b>Open questions:</b> (1) Is a file written for all three roles ever wanted per session? (2) A stale exclusion (kept out here, then the parent unticks the item) stays visible as "nothing above has it"; clean it up automatically? (3) In a folder, should "Set for this folder" start from the outside reach (as drawn) or from nothing? (4) The except… menu lists every scope below, including ones where the skill is already off: fine, or only the ones that currently have it?</li>
+</ul></div>
+
+<script src="kit.js"></script>
+<script>
+(function(){
+'use strict';
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+/* ---------- fixed model ---------- */
+const ACC=[{id:'claude/main',p:'claude'},{id:'claude/work',p:'claude'},{id:'claude/home',p:'claude'},{id:'codex/main',p:'codex'}];
+const SC=[{k:'all',l:'All accounts',d:0},{k:'claude',l:'All Claude Code',d:1},{k:'claude/main',l:'claude/main',d:2},{k:'claude/work',l:'claude/work',d:2},{k:'claude/home',l:'claude/home',d:2},{k:'codex',l:'All Codex',d:1},{k:'codex/main',l:'codex/main',d:2}];
+const RL=[['chat','Chats'],['lead','Leads'],['helper','Helpers']];
+const FULL=['chat','lead','helper'];
+const label=k=>SC.find(s=>s.k===k).l;
+const prov=k=>k==='all'?null:k.split('/')[0];
+const chain=k=>k==='all'?['all']:(k.indexOf('/')<0?[k,'all']:[k,prov(k),'all']);
+const reach=k=>ACC.filter(a=>chain(a.id).indexOf(k)>=0);
+const desc=k=>SC.filter(s=>s.k!==k&&chain(s.k).indexOf(k)>=0);
+const isFull=r=>r.length===3;
+const roleText=r=>isFull(r)?'every role':RL.filter(x=>r.indexOf(x[0])>=0).map(x=>x[1].toLowerCase()).join(', ');
+const fileOf=a=>a.p==='claude'?'CLAUDE.md':'AGENTS.md';
+const accOf=id=>ACC.find(a=>a.id===id);
+/* instruction values: 'f:<file>' = that file, 'n' = None, an array = a tie (hand-edited) */
+const iname=v=>v==='n'?'None':v.slice(2);
+function reachWords(ids){
+ if(!ids.length)return 'No accounts';if(ids.length===ACC.length)return 'All accounts';
+ const parts=[];['claude','codex'].forEach(p=>{const all=ACC.filter(a=>a.p===p).map(a=>a.id),have=all.filter(i=>ids.indexOf(i)>=0);
+  if(have.length===all.length)parts.push('All '+(p==='claude'?'Claude Code':'Codex'));else have.forEach(i=>parts.push(i))});
+ return parts.join(', ')}
+function keysOf(ids){
+ if(ids.length===ACC.length)return['all'];const ks=[];
+ ['claude','codex'].forEach(p=>{const all=ACC.filter(a=>a.p===p).map(a=>a.id),have=all.filter(i=>ids.indexOf(i)>=0);
+  if(have.length&&have.length===all.length)ks.push(p);else have.forEach(i=>ks.push(i))});
+ return ks}
+
+/* ---------- editor helpers ---------- */
+function hl(l){let e=esc(l);if(/^#{1,6} /.test(l))return '<span class="mh">'+e+'</span>';if(/^```/.test(l)||/^---$/.test(l))return '<span class="c">'+e+'</span>';
+ e=e.replace(/^(\s*(?:[-*]|\d+\.))/,'<span class="mb">$1</span>');e=e.replace(/`([^`]+)`/g,'<span class="s">`$1`</span>');return e||' '}
+function md(lines){let o='',ul=false,m,skip=false;lines.forEach((l,ix)=>{let e=esc(l);
+ if(l==='---'&&(ix===0||skip)){skip=!skip;return}if(skip)return;
+ e=e.replace(/`([^`]+)`/g,'<code>$1</code>');
+ if((m=/^(#{1,6}) (.*)$/.exec(e))){if(ul){o+='</ul>';ul=false}o+='<div class="'+(m[1].length===1?'h1':'h2')+'">'+m[2]+'</div>';return}
+ if((m=/^\s*(?:[-*]|\d+\.) (.*)$/.exec(e))){if(!ul){o+='<ul>';ul=true}o+='<li>'+m[1]+'</li>';return}
+ if(ul){o+='</ul>';ul=false}if(e.trim())o+='<p>'+e+'</p>'});if(ul)o+='</ul>';return o}
+function fillEd(ed,lines){ed.querySelector('.src').innerHTML=lines.map(l=>'<div class="ln"><span>'+hl(l)+'</span></div>').join('');ed.querySelector('.prev').innerHTML=md(lines)}
+function skillMd(n,d){return['---','name: '+n,'description: '+d,'---','','# '+n,'','## Steps','1. Read the task and the files it names.','2. Do the smallest thing that satisfies it.','3. Say what you changed and what you did not check.']}
+
+/* ---------- state ---------- */
+function defLib(){return{
+ instr:[
+  {n:'main',roles:FULL.slice(),md:['# main','','Instructions for every account.','','## How I work','- Answer in the language I write in.','- Plan first, and agree it with me before editing.','- Prefer small commits with a sentence that says why.','','## Tools','Use `rg` before `grep`.']},
+  {n:'work',roles:FULL.slice(),md:['# work','','Rules for the work account only.','','- Never touch personal repositories.','- Follow the team commit style: `area: sentence`.']},
+  {n:'luna-notes',roles:FULL.slice(),md:['# luna-notes','','An account file kept for accounts that work on Luna.','','- Work only through the rules of the repo.','- Plan first; no commits to master.']},
+  {n:'chats-only',roles:['chat'],md:['# chats-only','','For chats with a person only.','','- Reply in Russian.','- Ask before anything destructive.','- Show a short plan before long tasks.']},
+  {n:'lead-rules',roles:['lead','helper'],md:['# lead-rules','','For sessions another agent started.','','- Your task comes from an agent, not a person.','- Report as DONE, BLOCKED or FAILED on the first line.']}],
+ skill:[
+  {n:'commit-message',roles:FULL.slice(),md:skillMd('commit-message','Write a commit message that passes the repo\'s check.')},
+  {n:'ui-check',roles:FULL.slice(),md:skillMd('ui-check','Check a UI change with offscreen shots of the demo scenes.')},
+  {n:'live-test',roles:['chat','lead'],md:skillMd('live-test','Run the live suite against the real CLIs on throwaway accounts.')},
+  {n:'release',roles:FULL.slice(),md:skillMd('release','Cut a release end to end.')},
+  {n:'windows-ssh',roles:['chat'],md:skillMd('windows-ssh','How SSH behaves on this Windows PC.')}]}}
+/* out[scope] = {instr, add:{file:bool}, skills:{skill:bool}}  (closest scope wins; false = kept out)
+   fold[folder].skills[skill] = [reach keys]  (ONE reach that replaces the outside reach for every account; [] = No accounts) */
+function defState(){return{
+ out:{all:{instr:'f:main',add:{'chats-only':true,'lead-rules':true},skills:{'commit-message':true,'windows-ssh':true}},
+  claude:{skills:{'ui-check':true,release:true,'live-test':true}},
+  'claude/work':{instr:'f:work'},
+  'claude/home':{skills:{release:false}}},
+ fold:{Personal:{skills:{'windows-ssh':[]}},luna:{skills:{'live-test':['codex'],release:[]}},dotfiles:{skills:{}}}}}
+let LIB,S,FOLDERS,W,SCOPE,P,FS,STY,SYSN,SYSCMP,paused,flash,tm=[10,42],ft,EDV='split',FMSG=null,RC=null,EXO=null,newKind='skill',newPlace=false;
+function resetAll(){LIB=defLib();S=defState();
+ FOLDERS=[{id:'Personal',path:'E:\\Projects\\Personal'},{id:'luna',path:'E:\\Projects\\Personal\\luna'},{id:'dotfiles',path:'E:\\Projects\\dotfiles'}];
+ W='out';SCOPE='all';P={role:'chat',acc:'claude/work'};FS={kind:'instr',n:'main'};RC=null;EXO=null;FMSG=null;
+ STY={'role-lead':'own','role-helper':'yours','note':'broken'};SYSN='role-lead';SYSCMP=false;paused=false;flash=false;
+ [].forEach.call(document.querySelectorAll('[data-act=pause],[data-act=tie]'),b=>b.classList.remove('on'))}
+
+/* ---------- resolution ---------- */
+function pick(layer,kind,key,ch){for(const sc of ch){const d=layer[sc];if(!d)continue;const v=kind==='instr'?d.instr:(d[kind]||{})[key];if(v!==undefined)return{v:v,scope:sc}}return null}
+function pruneOut(){const L=S.out;Object.keys(L).forEach(k=>{const d=L[k];['add','skills'].forEach(t=>{if(d[t]&&!Object.keys(d[t]).length)delete d[t]});if(!Object.keys(d).length)delete L[k]})}
+function setOut(k,kind,key,val){const d=S.out[k]||(S.out[k]={});if(kind==='instr'){if(val===undefined)delete d.instr;else d.instr=val}else{const o=d[kind]||(d[kind]={});if(val===undefined)delete o[key];else o[key]=val}pruneOut()}
+function outerOf(f){const me=FOLDERS.find(x=>x.id===f).path.toLowerCase();let best=null;
+ FOLDERS.forEach(o=>{if(o.id===f)return;const op=o.path.toLowerCase();if(me.indexOf(op+'\\')===0&&(!best||op.length>best.path.length))best=o});return best}
+function fchain(f){const c=[];let x=f;while(x){c.push(x);const o=outerOf(x);x=o?o.id:null}return c}
+function resolveOut(kind,key,a){const ch=chain(a.id),out=pick(S.out,kind,key,ch),on=!!(out&&out.v);let keptAt=null;
+ if(out&&!out.v){const par=pick(S.out,kind,key,ch.slice(ch.indexOf(out.scope)+1));if(par&&par.v)keptAt=out.scope}
+ return{on:on,via:'out',scope:out?out.scope:null,kept:keptAt!==null,keptAt:keptAt}}
+function resolveC(kind,key,a,fl){const ch=chain(a.id);
+ if(kind==='skills')for(const f of fl){const r=S.fold[f].skills[key];if(r!==undefined){const hit=r.filter(k=>ch.indexOf(k)>=0)[0],o=resolveOut(kind,key,a);return{on:!!hit,via:'folder',folder:f,scope:hit||null,keys:r,kept:!hit&&o.on}}}
+ return resolveOut(kind,key,a)}
+const resolve=(kind,key,a,F)=>resolveC(kind,key,a,F?fchain(F):[]);
+const acctsOn=(kind,key,fl)=>ACC.filter(a=>resolveC(kind,key,a,fl).on).map(a=>a.id);
+function codexProblem(){const r=pick(S.out,'instr',null,chain('codex/main'));return !!(r&&typeof r.v==='string'&&r.v.indexOf('f:')===0)}
+function ties(){return SC.filter(s=>S.out[s.k]&&Array.isArray(S.out[s.k].instr))}
+function problems(){const p=[];
+ if(codexProblem())p.push({t:'codex/main',h:'AGENTS.md there is not Luna\'s, so Luna leaves it alone. Choose None on codex/main, or remove that file yourself.',w:'out',s:'codex/main'});
+ ties().forEach(s=>p.push({t:s.l,h:'Two instructions files at this scope ('+S.out[s.k].instr.map(iname).join(', ')+'). Luna lays out neither; choose one.',w:'out',s:s.k}));
+ if(STY.note==='broken')p.push({t:'note',h:'Your text is broken; Luna\'s own is served in its place.',sys:1});
+ return p}
+
+/* ---------- links ---------- */
+const slink=(w,s,t)=>'<a href="#" data-act="goto" data-w="'+w+'" data-s="'+s+'">'+t+'</a>';
+const scopeLink=(k,a)=>slink('out',k,a&&k===a.id?a.id:label(k));
+const fileLink=(kind,n,t)=>'<a href="#" data-act="openfile" data-kind="'+kind+'" data-n="'+n+'">'+t+'</a>';
+
+/* ---------- status line ---------- */
+const T=()=>tm[0]+':'+String(tm[1]).padStart(2,'0');
+function renderStatus(){const pr=problems();let h;
+ if(paused)h='<span class="dot att pulse"></span><span><b>Paused at '+T()+'</b> · no readable skill would be laid out, so the layout would remove every skill from the accounts. Nothing on disk was changed.</span><button class="btn danger" data-act="confirm">Confirm removal</button>';
+ else if(flash)h='<span class="dot info pulse"></span><span>Laying out…</span>';
+ else h='<span class="dot'+(pr.length?' err':'')+'"></span><span>Laid out '+T()+(pr.length?'':' · all up to date')+'</span>'+(pr.length?'<button class="btn flat sm" data-toggle="#probs|hidden">'+pr.length+' problem'+(pr.length>1?'s':'')+' ▸</button>':'');
+ $('stat').innerHTML=h;
+ $('probs').innerHTML='<h3>Problems</h3>'+pr.map((x,i)=>'<div class="li"><span class="dot err"></span><b>'+x.t+'</b><span class="t2">'+x.h+'</span><span class="grow"></span><a href="#" data-act="pgo" data-i="'+i+'">Show ▸</a></div>').join('');
+ if(!pr.length)$('probs').hidden=true}
+function touch(){flash=true;renderStatus();clearTimeout(ft);ft=setTimeout(()=>{flash=false;tm[1]++;if(tm[1]>59){tm[1]=0;tm[0]++}renderStatus()},650)}
+function changed(){pruneOut();touch();renderAll()}
+
+/* ---------- Where list and scope tree ---------- */
+function renderWhere(){
+ let m='<span class="opt" data-act="where" data-w="out"><span class="rd'+(W==='out'?' on':'')+'"></span>Everywhere<span class="x">what each account gets by default</span></span><div class="sep"></div>';
+ FOLDERS.forEach(f=>{const o=outerOf(f.id);m+='<span class="opt" data-act="where" data-w="'+f.id+'"><span class="rd'+(W===f.id?' on':'')+'"></span>'+f.id+'<span class="x">'+(o?'inside '+o.id+' · ':'')+f.path+'</span></span>'});
+ m+='<div class="sep"></div><span class="opt" data-act="addf" data-open="addf"><b>+</b> Add folder…</span>';
+ const f=W==='out'?null:FOLDERS.find(x=>x.id===W),o=f?outerOf(f.id):null;
+ $('wbar').innerHTML='<span class="dim">Where:</span><span class="dd left"><span class="sel" data-dd style="min-width:210px">'+(W==='out'?'Everywhere':W)+' <span class="car">▾</span></span><span class="menu" style="min-width:520px">'+m+'</span></span>'
+  +'<span class="dim">'+(f?f.path+(o?' · inside '+o.id+' · ':' · ')+'skills only':'what each account gets by default')+'</span><span class="grow"></span><button class="btn" data-act="ovw">Overview</button>'}
+function summary(k){
+ if(W!=='out'){const sk=S.fold[W].skills;if(!Object.keys(sk).length){const o=outerOf(W);return 'as '+(o?o.id+' says':'outside')}
+  const t=LIB.skill.filter(s=>sk[s.n]&&sk[s.n].indexOf(k)>=0).length;return t?'ticks '+t+(t===1?' skill':' skills'):'no ticks here'}
+ const d=S.out[k];if(!d)return k==='all'?'nothing set':'inherits';
+ const p=[];if(d.instr!==undefined)p.push(Array.isArray(d.instr)?'tie!':(d.instr==='n'?'no file':iname(d.instr)));
+ const na=Object.keys(d.add||{}).filter(x=>d.add[x]).length;if(na)p.push(na+' additional');
+ const ns=Object.keys(d.skills||{}).filter(x=>d.skills[x]).length;if(ns)p.push(ns+(ns===1?' skill':' skills'));
+ const nx=Object.keys(d.add||{}).filter(x=>!d.add[x]).length+Object.keys(d.skills||{}).filter(x=>!d.skills[x]).length;if(nx)p.push(nx+' kept out');
+ return 'sets: '+p.join(' · ')}
+function renderTree(){
+ let h='<div class="gh">'+(W==='out'?'Who gets it':'Who gets it in '+W)+' <span class="fade"></span></div>';
+ SC.forEach(s=>{const bad=W==='out'&&((s.k==='codex/main'&&codexProblem())||(S.out[s.k]&&Array.isArray(S.out[s.k].instr)));
+  h+='<div class="it d'+s.d+(s.k===SCOPE?' on':'')+'" data-act="scope" data-scope="'+s.k+'"><b>'+s.l+(bad?' <span class="badge err">!</span>':'')+'</b><span class="s">'+summary(s.k)+'</span></div>'});
+ h+='<div class="hint">A scope hands what it sets to everything under it; the closest scope that says something decides.</div>';
+ $('tree').innerHTML=h}
+
+/* ---------- scope page ---------- */
+const roleChip=(it,kind)=>isFull(it.roles)?'':'<a href="#" class="tag" data-act="openfile" data-kind="'+kind+'" data-n="'+it.n+'" title="The roles are set in Files">'+roleText(it.roles)+' ▸</a>';
+function fileLabel(k){const p=prov(k);return p==='claude'?'CLAUDE.md':p==='codex'?'AGENTS.md':'CLAUDE.md for Claude Code · AGENTS.md for Codex'}
+function instrCard(k){
+ const d=S.out[k]||{},ownV=d.instr,tie=Array.isArray(ownV);
+ let inhL=null,inhA='';
+ if(k!=='all'){const par=pick(S.out,'instr',null,chain(k).slice(1));inhL='Inherit → '+(par?(Array.isArray(par.v)?'no file (tie)':(par.v==='n'?'None':iname(par.v))):'no file');inhA=par?'from '+scopeLink(par.scope):'nothing above sets one'}
+ const row=(v,nm,ann,sel)=>'<div class="li" data-act="radio" data-v="'+v+'"><span class="rd'+(sel?' on':'')+'"></span>'+nm+'<span class="grow"></span><span class="ann">'+ann+'</span></div>';
+ let rows='';
+ if(inhL!==null)rows+=row('inh','<b>'+inhL+'</b>',inhA,ownV===undefined);
+ LIB.instr.filter(f=>isFull(f.roles)).forEach(f=>{rows+=row('f:'+f.n,'<b>'+f.n+'</b><span class="dim">every role</span>','<a href="#" data-act="openfile" data-kind="instr" data-n="'+f.n+'">Edit ▸</a>',ownV==='f:'+f.n)});
+ rows+=row('n','<b>None</b><span class="dim">Luna writes no file here; a '+(prov(k)==='claude'?'CLAUDE.md':prov(k)==='codex'?'AGENTS.md':'CLAUDE.md / AGENTS.md')+' Luna did not write is left alone</span>',inhL===null&&ownV===undefined?'nothing set':'',ownV==='n'||(inhL===null&&ownV===undefined));
+ return '<div class="card"><h3>Instructions file <span class="dim fw4">'+fileLabel(k)+' · one per account, no exclusions</span><span class="grow"></span>'+(ownV!==undefined&&k!=='all'?'<button class="btn sm" data-act="reset">Use inherited file</button>':'')+'</h3>'
+  +(tie?'<div class="alert err" style="margin:2px 4px 6px"><span><b>Problem:</b> two instructions files are set at this scope ('+ownV.map(iname).join(', ')+'). Luna lays out neither until you choose one.</span></div>':'')
+  +'<div>'+rows+'</div></div>'}
+
+function exceptMenu(kind,key,k){
+ const dsc=desc(k);if(!dsc.length)return '';
+ const ex=dsc.filter(s=>{const dd=S.out[s.k];return dd&&dd[kind]&&dd[kind][key]===false}),open=EXO===kind+'|'+key;
+ return '<span class="dd'+(open?' open':'')+'"><button class="btn sm" data-act="exo" data-kind="'+kind+'" data-key="'+key+'">except'+(ex.length?' ('+ex.length+')':'…')+' <span class="car">▾</span></button><span class="menu exc-menu"><span class="opt" data-act="noop" style="color:var(--dim);cursor:default">Keep it out of:</span>'
+  +dsc.map(s=>{const on=ex.indexOf(s)>=0;return '<span class="opt'+(s.d===2?' sub':'')+'" data-act="exc" data-kind="'+kind+'" data-key="'+key+'" data-s="'+s.k+'"><span class="cb'+(on?' x':'')+'"></span>'+s.l+'</span>'}).join('')+'</span></span>'}
+function boolRow(kind,it,k,ik){
+ const key=it.n,roles=roleChip(it,ik),d=S.out[k]||{},ownV=(d[kind]||{})[key];
+ const par=pick(S.out,kind,key,chain(k).slice(1)),pv=!!(par&&par.v),eff=ownV!==undefined?ownV:pv;
+ let cls=eff?' on':(ownV===false?' x':''),ann='',btn='';
+ if(ownV===true)ann=k==='all'?'':'<span class="ann">set here</span>';
+ else if(ownV===false)ann='<span class="ann x">✗ kept out here · '+(pv?scopeLink(par.scope)+' has it':'nothing above has it')+'</span>';
+ else if(pv)ann='<span class="ann">from '+scopeLink(par.scope)+'</span>';
+ if(ownV===undefined&&pv)btn='<button class="btn flat sm" data-act="tog" data-kind="'+kind+'" data-key="'+key+'">Keep out here</button>';
+ if(ownV!==undefined&&k!=='all')btn='<button class="btn sm" data-act="inh" data-kind="'+kind+'" data-key="'+key+'">Use inherited</button>';
+ return '<div class="li" data-act="tog" data-kind="'+kind+'" data-key="'+key+'"><span class="cb'+cls+'"></span><b>'+key+'</b>'+roles+'<span class="grow"></span>'+ann+(eff?exceptMenu(kind,key,k):'')+btn+'</div>'}
+function folderRow(it,k){
+ const key=it.n,F=W,fl0=fchain(F).slice(1),outer=fl0[0]||null,setv=S.fold[F].skills[key];
+ const baseL=outer?'As '+outer+' says':'As outside';
+ const baseAcc=acctsOn('skills',key,fl0),allAcc=acctsOn('skills',key,fchain(F)),decider=fl0.filter(f=>S.fold[f].skills[key]!==undefined)[0]||null;
+ const rk=reach(k).map(a=>a.id);let cls='',mid='',sub,click=false;
+ const baseTxt=reachWords(baseAcc);
+ if(setv===undefined){
+  const got=rk.filter(i=>baseAcc.indexOf(i)>=0);
+  cls=got.length&&got.length===rk.length?' on':(got.length?' part':'');
+  if(got.length&&got.length<rk.length)mid='<span class="ann">partly: '+reachWords(got)+'</span>';
+  sub=!outer?'As outside: '+baseTxt:(decider?'As '+outer+' says: '+baseTxt+(decider!==outer?' (set on '+decider+')':''):'As '+outer+' says: it sets nothing for this skill, so as outside: '+baseTxt);
+ }else{
+  const own=setv.indexOf(k)>=0,brd=chain(k).slice(1).filter(x=>setv.indexOf(x)>=0)[0],below=desc(k).map(s=>s.k).filter(x=>setv.indexOf(x)>=0);
+  cls=own||brd?' on':(below.length?' part':'');click=own||!brd;
+  mid=own?'<span class="ann">ticked here</span>':(brd?'<span class="ann">from '+label(brd)+' · untick it there</span>':(below.length?'<span class="ann">partly: ticked below: '+below.join(', ')+'</span>':''));
+  sub='Set for this folder: '+reachWords(allAcc)+(setv.length?'':' (kept out of the whole folder)')+' · '+(outer?'as '+outer+' says':'outside')+' it is: '+baseTxt;
+ }
+ const sg=(v,t,on)=>'<button class="btn sm'+(on?' on':'')+'" data-act="fset" data-key="'+key+'" data-v="'+v+'">'+t+'</button>';
+ return '<div class="li two"><span class="cb'+cls+(click?'':' pe')+'"'+(click?' data-act="ftick" data-key="'+key+'" style="cursor:pointer"':'')+'></span><b>'+key+'</b>'+roleChip(it,'skill')+'<span class="grow"></span>'+mid+'<span class="seg">'+sg('base',baseL,setv===undefined)+sg('set','Set for this folder',setv!==undefined)+'</span><span class="sub">'+sub+'</span></div>'}
+function renderPage(){
+ const k=SCOPE,sc=SC.find(s=>s.k===k),ra=reach(k).map(a=>a.id);
+ const bc=prov(k)==='claude'?'cc':prov(k)==='codex'?'cx':'';
+ let h='<div class="title"><h2>'+sc.l+'</h2><span class="badge '+bc+'">'+(k==='all'?'every account':k.indexOf('/')<0?'every '+(k==='claude'?'Claude Code':'Codex')+' account':'one account')+'</span>'+(W!=='out'?'<span class="badge info">in folder '+W+'</span>':'')+'<span class="dim">reaches '+(ra.length===1?ra[0]:ra.join(', '))+'</span></div>';
+ let pl=[];
+ if(W==='out'){
+  if(codexProblem()&&ra.indexOf('codex/main')>=0)pl.push('<b>Problem:</b> AGENTS.md there is not Luna\'s'+(k==='codex/main'?'. Luna will not overwrite it: choose <b>None</b> below, or remove that file yourself.':' (on codex/main): '+slink('out','codex/main','choose None on codex/main')+', or remove that file yourself.'));
+  const dd=S.out[k];if(dd&&Array.isArray(dd.instr))pl.push('<b>Problem:</b> two instructions files at this scope; choose one below.')}
+ h+=pl.length?pl.map(t=>'<div class="alert err"><span>'+t+'</span></div>').join(''):'<div class="note" style="margin:0 0 10px"><span class="dot"></span> <b>Up to date</b> · '+(W==='out'?'what is set here is laid out':'what is set here is laid out for sessions started in '+W)+'</div>';
+ if(W!=='out'){const f=FOLDERS.find(x=>x.id===W),o=outerOf(W);
+  h+='<div class="card"><div class="pad fx fxw"><b>Folder '+f.id+'</b><span class="dim">'+f.path+'</span><span class="grow"></span><button class="btn">Open folder</button><button class="btn danger" data-toggle="#fr-bar|hidden">Remove from the list…</button></div>'
+   +'<div class="pad dim" style="padding-top:0">A folder holds skills only. Per skill: <b>As '+(o?o.id+' says':'outside')+'</b>, or <b>Set for this folder</b>: one reach that replaces the outside reach for every account, ticked across the tree. '+(o?'Inside '+o.id+': what it sets for a skill is followed unless this folder sets its own. ':'')+'Nothing is written into the folder, so nothing shows in git status.</div>'
+   +'<div class="note" id="fr-bar" hidden><b>Remove "'+f.id+'" from the list?</b> Nothing is deleted from the disk. Its settings here are forgotten.<div class="fx" style="margin-top:6px"><button class="btn danger" data-act="fr-do">Remove folder</button><button class="btn" data-toggle="#fr-bar|hidden">Cancel</button></div></div></div>'}
+ if(W==='out'){
+  h+=instrCard(k);
+  const adds=LIB.instr.filter(f=>!isFull(f.roles));
+  h+='<div class="card"><h3>Additional instructions — for some roles only <span class="dim fw4">files written for fewer than three roles · added at the start of those sessions, beside the account\'s file</span></h3>'
+   +(adds.length?adds.map(it=>boolRow('add',it,k,'instr')).join(''):'<div class="pad dim">No file is written for fewer than three roles yet.</div>')
+   +'<div class="pad"><a href="#" data-act="new" data-kind="instr" data-place="1">+ New instructions…</a></div></div>'}
+ h+='<div class="card"><h3>Skills <span class="dim fw4">'+(W==='out'?'roles shown only where a skill is not for every role':'one reach per skill, ticked across the tree')+'</span></h3>'
+  +LIB.skill.map(it=>W==='out'?boolRow('skills',it,k,'skill'):folderRow(it,k)).join('')
+  +'<div class="pad"><a href="#" data-act="new" data-kind="skill" data-place="1">+ New skill…</a></div></div><div style="height:130px"></div>';
+ $('page').innerHTML=h}
+
+/* ---------- preview: the why-tool ---------- */
+function instrText(a){
+ const ch=chain(a.id),out=pick(S.out,'instr',null,ch);
+ const from=x=>x.scope===a.id?'set on '+scopeLink(a.id,a):'from '+scopeLink(x.scope,a);
+ if(out&&Array.isArray(out.v))return '<span class="dim">no file — </span><span class="ann x">two files at '+scopeLink(out.scope,a)+' ('+out.v.map(iname).join(', ')+'): choose one</span>';
+ if(out){const par=pick(S.out,'instr',null,ch.slice(ch.indexOf(out.scope)+1));
+  const nm=x=>x.v==='n'?'None':fileLink('instr',x.v.slice(2),'<b>'+x.v.slice(2)+'</b>');
+  return (out.v==='n'?'<b>None</b>':nm(out))+' <span class="dim">— '+(out.v==='n'&&out.scope===a.id?'set for this account':from(out))+(par&&Array.isArray(par.v)===false&&par.v!==out.v?', replaces '+(par.v==='n'?'None':par.v.slice(2))+' ('+from(par)+')':'')+(out.v==='n'?'; a file Luna did not write is left alone':'')+'</span>'}
+ return '<span class="dim">no file — nothing sets one for this account</span>'}
+function vrow(it,kind,a,F,role){
+ const ik=kind==='add'?'instr':'skill',r=resolve(kind,it.n,a,F);let v,c,src;
+ if(r.on){
+  if(it.roles.indexOf(role)<0){v='not for this role';c='w';src='written for '+roleText(it.roles)+' · '+fileLink(ik,it.n,'roles ▸')}
+  else{v='gets';c='g';src=r.via==='folder'?'folder '+slink(r.folder,r.scope||'all',r.folder)+' <span class="dim">· set for this folder: '+reachWords(acctsOn(kind,it.n,fchain(F)))+'</span>':scopeLink(r.scope,a)}}
+ else if(r.kept){v='kept out';c='xo';src='by '+(r.via==='folder'?'folder '+slink(r.folder,'all',r.folder)+(r.folder!==F?' <span class="dim">· outer folder of '+F+'</span>':''):scopeLink(r.keptAt,a))}
+ else{v='not placed for this account';c='n';src=r.via==='folder'?'folder '+slink(r.folder,'all',r.folder)+' gives it to: '+reachWords(acctsOn(kind,it.n,fchain(F))).replace('No accounts','no account')+(r.folder!==F?' <span class="dim">· outer folder of '+F+'</span>':''):'<span class="dim">no scope above this account sets it</span>'}
+ return '<div class="vr"><b>'+it.n+'</b><span class="'+c+'">'+v+'</span><span>'+src+'</span></div>'}
+function renderPreview(){
+ const a=accOf(P.acc),F=W==='out'?null:W,role=P.role;
+ let h='<div class="ph"><b>Preview — why</b><span class="dim">a</span><select class="in" data-pv="role">'+RL.map(x=>'<option value="'+x[0]+'"'+(x[0]===role?' selected':'')+'>'+x[0]+'</option>').join('')+'</select>'
+  +'<span class="dim">on</span><select class="in" data-pv="acc">'+ACC.map(x=>'<option'+(x.id===P.acc?' selected':'')+'>'+x.id+'</option>').join('')+'</select>'
+  +'<span class="dim">in</span><select class="in" data-pv="fold"><option value="">(outside any folder)</option>'+FOLDERS.map(f=>'<option value="'+f.id+'"'+(f.id===W?' selected':'')+'>'+f.id+'</option>').join('')+'</select>'
+  +'<span class="dim">· same setting as the Where list' + (F&&outerOf(F)?' · '+F+' is inside '+outerOf(F).id:'') + '</span></div>';
+ h+='<div class="pl"><span>'+fileOf(a)+'</span><span>'+instrText(a)+'</span></div>';
+ const adds=LIB.instr.filter(f=>!isFull(f.roles));
+ h+='<div class="pl"><span>Additional</span><span>'+(adds.length?adds.map(it=>vrow(it,'add',a,F,role)).join(''):'<span class="dim">no file for some roles</span>')+'</span></div>';
+ h+='<div class="pl"><span>Skills</span><span>'+LIB.skill.map(it=>vrow(it,'skills',a,F,role)).join('')+'</span></div>';
+ $('pv').innerHTML=h}
+
+/* ---------- overview ---------- */
+function cellBool(kind,key,k){
+ if(W==='out'){const d=S.out[k],ownV=d&&d[kind]?d[kind][key]:undefined;
+  if(ownV===true)return['●','yes'];if(ownV===false)return['✗','lost'];
+  const par=pick(S.out,kind,key,chain(k).slice(1));return par&&par.v?['○','inh']:['·','no']}
+ const setv=S.fold[W].skills[key];
+ if(setv!==undefined){if(setv.indexOf(k)>=0)return['●','yes'];if(chain(k).slice(1).some(x=>setv.indexOf(x)>=0))return['○','inh'];return['·','no']}
+ const base=acctsOn('skills',key,fchain(W).slice(1)),rk=reach(k),got=rk.filter(a=>base.indexOf(a.id)>=0).length;
+ return got===rk.length?['○','inh']:got?['◐','inh']:['·','no']}
+function cellInstr(k){
+ const d=S.out[k],ownV=d?d.instr:undefined,nm=v=>Array.isArray(v)?'tie!':(v==='n'?'None':iname(v));
+ if(ownV!==undefined)return[nm(ownV),Array.isArray(ownV)?'lost':'yes'];
+ const par=pick(S.out,'instr',null,chain(k).slice(1));return par?[nm(par.v),'inh']:['—','no']}
+function renderOvw(){
+ $('ovw-sub').textContent=W==='out'?'Everywhere':'Folder '+W+' · skills only';
+ let h='<table class="mx"><thead><tr><th class="rh">Entry</th>'+SC.map(s=>'<th>'+s.l+'</th>').join('')+'</tr></thead><tbody>';
+ if(W==='out')h+='<tr><td class="rh"><b>Instructions file</b></td>'+SC.map(s=>{const c=cellInstr(s.k);return '<td class="'+c[1]+'">'+c[0]+'</td>'}).join('')+'</tr>';
+ const grp=(t,kind,items)=>{h+='<tr class="set"><td class="rh" colspan="'+(SC.length+1)+'">'+t+'</td></tr>';items.forEach(it=>{h+='<tr><td class="rh">'+it.n+(isFull(it.roles)?'':' <span class="dim">· '+roleText(it.roles)+'</span>')+'</td>'+SC.map(s=>{const c=cellBool(kind,it.n,s.k);return '<td class="'+c[1]+'">'+c[0]+'</td>'}).join('')+'</tr>'})};
+ if(W==='out')grp('Additional instructions — for some roles only','add',LIB.instr.filter(f=>!isFull(f.roles)));
+ grp('Skills','skills',LIB.skill);
+ $('ovw-body').innerHTML=h+'</tbody></table>'}
+
+/* ---------- files tab ---------- */
+function placed(kind,n){
+ const it=LIB[kind].find(x=>x.n===n),lk=kind==='skill'?'skills':(isFull(it.roles)?'instr':'add'),res=[],kept=[];
+ SC.forEach(s=>{const d=S.out[s.k];if(!d)return;
+  if(lk==='instr'){if(d.instr==='f:'+n)res.push({w:'out',k:s.k})}else{const v=(d[lk]||{})[n];if(v===true)res.push({w:'out',k:s.k});else if(v===false)kept.push({w:'out',k:s.k})}});
+ if(kind==='skill')FOLDERS.forEach(f=>{const r=S.fold[f.id].skills[n];if(r===undefined)return;if(r.length)r.forEach(k=>res.push({w:f.id,k:k}));else kept.push({w:f.id,k:null})});
+ return{res:res,kept:kept}}
+const plink=x=>'<a href="#" data-act="goto" data-w="'+x.w+'" data-s="'+(x.k||'all')+'">'+(x.k?label(x.k):'no accounts')+(x.w==='out'?'':' (folder '+x.w+')')+'</a>';
+function curFile(){let f=LIB[FS.kind].find(x=>x.n===FS.n);if(!f){FS={kind:'instr',n:LIB.instr[0].n};f=LIB.instr[0]}return f}
+function planRoles(f,nr){
+ const toFull=isFull(nr),moves=[],drops=[];
+ SC.forEach(s=>{const d=S.out[s.k];if(!d)return;
+  if(toFull){const v=d.add&&d.add[f.n];
+   if(v===true){if(d.instr===undefined)moves.push({k:s.k,txt:label(s.k)+': becomes its instructions file'});else if(d.instr==='f:'+f.n)moves.push({k:s.k,txt:label(s.k)+': already its file; the extra tick is removed'});else drops.push({k:s.k,hard:1,txt:label(s.k)+': not moved, it already has '+(Array.isArray(d.instr)?'two files':iname(d.instr))+' as its instructions file'})}
+   else if(v===false)drops.push({k:s.k,txt:label(s.k)+': the "kept out" entry is dropped (account files have no exclusions)'})}
+  else if(d.instr==='f:'+f.n)moves.push({k:s.k,txt:label(s.k)+': becomes a tick under "Additional instructions"'})});
+ return{n:f.n,roles:nr,toFull:toFull,moves:moves,drops:drops,refuse:toFull&&!moves.length&&drops.some(x=>x.hard)}}
+function renderFiles(){
+ let h='<div class="gh">Instructions files <span class="fade"></span></div>';
+ LIB.instr.forEach(f=>{h+='<div class="it'+(FS.kind==='instr'&&FS.n===f.n?' on':'')+'" data-act="fsel" data-kind="instr" data-n="'+f.n+'"><b>'+f.n+(placed('instr',f.n).res.length?'':' <span class="badge att">not placed</span>')+'</b><span class="s">'+(isFull(f.roles)?'account file · every role':'additional · '+roleText(f.roles))+'</span></div>'});
+ h+='<div class="add" data-act="new" data-kind="instr">+ New instructions…</div><div class="gh">Skills <span class="fade"></span></div>';
+ LIB.skill.forEach(f=>{h+='<div class="it'+(FS.kind==='skill'&&FS.n===f.n?' on':'')+'" data-act="fsel" data-kind="skill" data-n="'+f.n+'"><b>'+f.n+(placed('skill',f.n).res.length?'':' <span class="badge att">not placed</span>')+'</b><span class="s">skill · '+roleText(f.roles)+'</span></div>'});
+ h+='<div class="add" data-act="new" data-kind="skill">+ New skill…</div>';
+ $('flist').innerHTML=h;
+ const f=curFile(),full=FS.kind==='instr'&&isFull(f.roles),pl=placed(FS.kind,f.n),npl=pl.res.length+pl.kept.length;
+ let p='<div class="title"><h2>'+f.n+'</h2><span class="badge '+(FS.kind==='skill'?'cx':full?'info':'att')+'">'+(FS.kind==='skill'?'skill':full?'account file':'additional instructions')+'</span><span class="grow"></span><button class="btn" data-act="copyname">Copy name</button><button class="btn" data-toggle="#rnbar|hidden">Rename…</button><button class="btn danger" data-toggle="#dlbar|hidden">Delete…</button></div>';
+ p+='<div class="note" id="rnbar" hidden style="margin:0 0 10px"><div class="fx"><span class="dim">New name</span><input class="in" id="rn-in" value="'+f.n+'" style="width:220px"><button class="btn on" data-act="rn-do">Rename</button><button class="btn" data-toggle="#rnbar|hidden">Cancel</button></div><div class="dim" style="margin-top:4px">Every place it is set follows the new name.</div></div>';
+ p+='<div class="note" id="dlbar" hidden style="margin:0 0 10px"><b>Delete "'+f.n+'"?</b> '+(npl?'It is removed from the '+npl+' place'+(npl>1?'s':'')+' it is set. ':'')+'Its file moves into Luna\'s backups, kept 30 days.<div class="fx" style="margin-top:6px"><button class="btn danger" data-act="dl-do">Delete</button><button class="btn" data-toggle="#dlbar|hidden">Cancel</button></div></div>';
+ if(RC){
+  if(RC.refuse)p+='<div class="alert err" style="margin:0 0 10px"><span><b>Not turned on:</b> every place "'+RC.n+'" is set already has another account file as its instructions file, so it would reach nobody there. Change those places first:<br>'+RC.drops.map(x=>'· '+x.txt).join('<br>')+'</span><span class="grow"></span><button class="btn" data-act="rc-x">OK</button></div>';
+  else p+='<div class="card"><h3>'+(RC.toFull?'Make "'+RC.n+'" an account file (all three roles)?':'Make "'+RC.n+'" additional (some roles only)?')+'</h3><div class="pad">'+RC.moves.map(x=>'<div>→ '+x.txt+'</div>').join('')+RC.drops.map(x=>'<div class="ann '+(x.hard?'w':'')+'">• '+x.txt+'</div>').join('')+'</div><div class="pad fx"><button class="btn on" data-act="rc-do">Confirm</button><button class="btn" data-act="rc-x">Cancel</button></div></div>'}
+ p+='<div class="card"><h3>Written for</h3><div class="pad fx fxw">'+RL.map(x=>'<span class="rolechip" data-act="frole" data-r="'+x[0]+'"><span class="cb'+(f.roles.indexOf(x[0])>=0?' on':'')+'"></span>'+x[1]+'</span>').join('')
+  +'<span class="dim" style="margin-left:6px">'+(FS.kind==='skill'?'Sessions of the other roles have it switched off at their start.':(full?'All three roles: an account\'s own file (CLAUDE.md / AGENTS.md). Pick it per account in Placement.':'Fewer than three roles: added at the start of those sessions, beside the account\'s file.'))+'</span></div>'
+  +'<div class="alert err" id="f-msg" style="margin:6px 4px 0"'+(FMSG?'':' hidden')+'>'+(FMSG?FMSG:'')+'</div>'
+  +'<div class="fade"></div><div class="pad"><b>Placed in:</b> '+(pl.res.length?pl.res.map(plink).join('; '):'<span class="dim">nowhere yet</span>')+(pl.kept.length?' <span class="dim">· kept out:</span> '+pl.kept.map(plink).join('; '):'')+' <span class="dim">·</span> <a href="#" data-act="goto" data-w="'+(pl.res[0]?pl.res[0].w:'out')+'" data-s="'+(pl.res[0]&&pl.res[0].k?pl.res[0].k:'all')+'">Open Placement ▸</a></div></div>';
+ FMSG=null;
+ p+='<div class="ed" data-view="'+EDV+'" id="ed-f"><div class="etb"><b>'+(FS.kind==='skill'?'SKILL.md':f.n+'.md')+'</b>'+(FS.kind==='skill'?'<span class="dim">· in '+f.n+'/</span>':'')+'<span class="grow"></span><span class="seg" data-seg><button class="btn'+(EDV==='src'?' on':'')+'" data-v="src">Source</button><button class="btn'+(EDV==='split'?' on':'')+'" data-v="split">Split</button><button class="btn'+(EDV==='prev'?' on':'')+'" data-v="prev">Preview</button></span><button class="btn">Reload</button><button class="btn on">Save <span class="fw4">Ctrl+S</span></button></div>'
+  +'<div class="eb"><div class="code src"></div><div class="prev"></div></div><div class="stl"><span class="dot"></span><span>Saved 09:41</span><span class="grow"></span><span class="dim">Markdown · UTF-8</span></div></div>';
+ $('fpage').innerHTML=p;fillEd($('ed-f'),f.md)}
+function purge(n){Object.keys(S.out).forEach(k=>{const d=S.out[k];if(d.instr==='f:'+n)delete d.instr;else if(Array.isArray(d.instr))d.instr=d.instr.filter(x=>x!=='f:'+n);['add','skills'].forEach(t=>{if(d[t])delete d[t][n]})});pruneOut();Object.keys(S.fold).forEach(f=>{delete S.fold[f].skills[n]})}
+function renameKey(a,b){Object.keys(S.out).forEach(k=>{const d=S.out[k];if(d.instr==='f:'+a)d.instr='f:'+b;else if(Array.isArray(d.instr))d.instr=d.instr.map(x=>x==='f:'+a?'f:'+b:x);['add','skills'].forEach(t=>{if(d[t]&&a in d[t]){d[t][b]=d[t][a];delete d[t][a]}})});Object.keys(S.fold).forEach(f=>{const sk=S.fold[f].skills;if(a in sk){sk[b]=sk[a];delete sk[a]}})}
+
+/* ---------- system texts ---------- */
+const LUNA_T={'role-lead':['Your task comes from another agent, and your replies go to that agent.','','- Reply in the language and form your task asks for.','- Stop background work nothing needs any more.','- Keep each caveat beside the claim it limits.','- Send, push or post nothing outward unless asked.','','You own what your helpers report.'],
+ 'role-helper':['Your task comes from another agent, and your replies go to that agent.','','- Reply in the language and form your task asks for.','- Keep each caveat beside the claim it limits.','- Send, push or post nothing outward unless asked.'],
+ 'note':['This task comes from another agent, not a person: rules written for a chat with a person do not apply.']};
+const YOURS_T={'role-lead':['Your task comes from another agent, and your replies go to that agent.','','- Reply in the language and form your task asks for.','- Stop background work nothing needs any more.','- Keep each caveat beside the claim it limits.','- Send, push or post nothing outward unless asked.','- Before you end, list what you changed.','','You own what your helpers report.'],
+ 'role-helper':['Your task comes from another agent. Answer briefly.','','- Reply in the language the task is written in.','- Send nothing outward unless asked.'],
+ 'note':['This task comes from another agent, not a person.']};
+const BROKEN_T={'role-lead':null,'role-helper':null,'note':['This task comes from another agent [not a person].','Second line: a note is one line.']};
+const WHY={'role-lead':'Too large: 9,412 bytes, the cap is 8,192.','role-helper':'Too large: 9,412 bytes, the cap is 8,192.','note':'More than one line, and a bracket on line 1 (the note goes inside brackets of its own).'};
+const YLEAD={'role-lead':'What a lead (a helper given Luna\'s tools) is told of its role, at the level of an instructions file. Plain Markdown, no front matter, at most 8 KB. An empty text says nothing.','role-helper':'What a helper (started without Luna\'s tools) is told of its role. Plain Markdown, at most 8 KB.','note':'The one-line note after a task another agent gives a lead or a helper. Plain text, at most 1,000 characters, no brackets. One for both.'};
+const YN=['role-lead','role-helper','note'];
+function renderSys(){
+ let l='<div class="gh">System texts <span class="fade"></span></div>';
+ YN.forEach(n=>{const st=STY[n];l+='<div class="it'+(n===SYSN?' on':'')+'" data-act="sysel" data-n="'+n+'"><b>'+n+(st==='broken'?' <span class="badge err">!</span>':st==='yours'?' <span class="badge info">yours</span>':'')+'</b><span class="s">'+(st==='own'?'Luna\'s own':st==='yours'?'your override':'yours is broken')+'</span></div>'});
+ l+='<div class="hint">Luna\'s own words to a session about its role. Not placed anywhere: one text for every session it is served to.</div>';
+ $('ylist').innerHTML=l;
+ const n=SYSN,st=STY[n];$('y-name').textContent=n;$('y-lead').textContent=YLEAD[n];$('y-file').textContent='system/'+n+'/TEXT.md';
+ let lines=LUNA_T[n],served;const badge=$('y-badge');
+ if(st==='yours'){lines=YOURS_T[n];badge.className='badge';badge.textContent='Yours';served='<b>Yours</b> · system/'+n+'/TEXT.md · sha-256 91be20c4d7a3'}
+ else if(st==='broken'){lines=BROKEN_T[n]||YOURS_T[n].concat(['(a very long text …)']);badge.className='badge err';badge.textContent='Yours is broken';served='<span style="color:var(--merr)"><b>Yours is broken:</b> '+WHY[n]+'</span><br>Luna\'s own is served in its place. Yours is saved all the same.'}
+ else{badge.className='badge info';badge.textContent='Luna\'s own';served='<b>Luna\'s own</b> · built in, Luna 0.25.0 · sha-256 3fa91c02b7e1 <span class="dim">· Save makes an override yours</span>'}
+ $('y-served').innerHTML=served;
+ $('y-stl').innerHTML=st==='broken'?'<span class="dot err"></span><span style="color:var(--merr)"><b>'+WHY[n]+'</b></span>':'<span class="dot"></span><span>OK · '+lines.join('\n').length+' of '+(n==='note'?'1,000 characters':'8,192 bytes')+'</span>';
+ $('y-src').innerHTML=lines.map(x=>'<div class="ln"><span>'+hl(x)+'</span></div>').join('');
+ $('y-lsrc').innerHTML=LUNA_T[n].map(x=>'<div class="ln"><span>'+hl(x)+'</span></div>').join('');
+ $('y-luna').hidden=!SYSCMP;$('y-cmp').textContent=SYSCMP?'Hide Luna\'s':'Compare with Luna\'s';$('y-back').disabled=(st==='own');
+ [].forEach.call(document.querySelectorAll('[data-sys]'),b=>b.classList.toggle('on',b.getAttribute('data-sys')===st))}
+
+/* ---------- add-folder dialog ---------- */
+const CANDS=[{id:'Personal',p:'E:\\Projects\\Personal',t:'holds repos'},{id:'luna',p:'E:\\Projects\\Personal\\luna',t:'git · worktrees'},{id:'dotfiles',p:'E:\\Projects\\dotfiles',t:'git'},{id:'nvim-config',p:'C:\\Users\\you\\AppData\\Local\\nvim',t:'git',x:'2 chats',on:1},{id:'client-api',p:'D:\\work\\client-api',t:'git',x:'5 chats'},{id:'scratch',p:'D:\\scratch',t:'not git',x:'1 chat'},{id:'work',p:'D:\\work',t:'holds 4 repos',x:'api, web, infra, docs',on:1}];
+function afCount(){const n=$('addf').querySelectorAll('.frow:not(.listed) .cb.on').length;$('af-n').textContent=n+' selected';$('af-btn').textContent='Add '+n+' folder'+(n===1?'':'s');$('af-btn').disabled=!n}
+function renderAddf(){$('af-list').innerHTML=CANDS.map(c=>{const li=FOLDERS.some(f=>f.id===c.id);return '<div class="frow'+(li?' listed':'')+'" data-id="'+c.id+'"><span class="cb'+(li||c.on?' on':'')+'"></span><b style="width:120px">'+c.id+'</b><span class="p">'+c.p+'</span><span class="tag">'+c.t+'</span>'+(c.x?'<span class="tag">'+c.x+'</span>':'')+(li?'<span class="badge info">listed</span>':'')+'</div>'}).join('');afCount()}
+
+/* ---------- render all ---------- */
+function renderAll(){renderStatus();renderWhere();renderTree();renderPage();renderPreview();renderFiles();renderSys();if(!$('ovw').hidden)renderOvw()}
+function setTab(t){document.querySelector('[data-tab="T:'+t+'"]').click()}
+function goto(w,s){W=w;SCOPE=s;if(accOf(s))P.acc=s;$('probs').hidden=true;setTab('place');renderAll()}
+function newDialog(kind,place){newKind=kind;newPlace=place;
+ $('nd-title').textContent=(kind==='skill'?'New skill':'New instructions')+(place?' — create and place here':'');
+ $('nd-btn').textContent=place?'Create and place here':'Create';$('nd-name').value='';$('nd-err').hidden=true;
+ $('nd-hint').textContent=(kind==='skill'?'Creates skill-name/SKILL.md in the library.':'Creates name.md in the library. All three roles = an account file; fewer = additional instructions.')+(place?' It is ticked at '+(W==='out'?label(SCOPE):label(SCOPE)+' in folder '+W)+'.':' Then place it in Placement.');
+ [].forEach.call($('newdlg').querySelectorAll('.cb'),c=>c.classList.toggle('on',!(place&&kind==='instr')||c.getAttribute('data-r')==='chat'));
+ $('newdlg').hidden=false}
+function placeHere(kind,n,roles){
+ if(kind==='skill'){if(W==='out')setOut(SCOPE,'skills',n,true);else{const keys=keysOf(acctsOn('skills',n,fchain(W).slice(1)));if(keys.indexOf(SCOPE)<0)keys.push(SCOPE);S.fold[W].skills[n]=keys}}
+ else if(isFull(roles)){if((S.out[SCOPE]||{}).instr===undefined)setOut(SCOPE,'instr',null,'f:'+n)}
+ else setOut(SCOPE,'add',n,true)}
+
+/* ---------- demos ---------- */
+function caption(t,x){const d=$('demo');d.hidden=false;d.innerHTML='<b>'+t+'</b> '+x+' <button class="btn flat sm" data-act="demo-x">Hide</button>'}
+function demo(w){resetAll();
+ if(w==='a'){const n='pr-review';LIB.skill.push({n:n,roles:FULL.slice(),md:skillMd(n,'Review a pull request the way the repo asks.')});
+  setOut('claude','skills',n,true);SCOPE='claude';P={role:'chat',acc:'claude/home'};FS={kind:'skill',n:n};setTab('place');
+  caption('Task (a) · a new skill for all Claude Code.','Step 1: Files → + New skill… (pr-review, written for every role). Step 2: Placement → Everywhere → All Claude Code → tick pr-review. Look at: its row has an except… menu listing claude/main, claude/work, claude/home; the preview for claude/home says "pr-review · gets · All Claude Code"; for codex/main it says "not placed for this account".')}
+ if(w==='b'){delete S.out['claude/work'];setOut('claude/work','instr',null,'f:work');SCOPE='claude/work';P={role:'chat',acc:'claude/work'};setTab('place');
+  caption('Task (b) · main for all, work for claude/work.','All accounts has the radio on "main". claude/work has "work" with a "Use inherited file" button; the other accounts show "Inherit → main (from All accounts)". Look at: the preview for claude/work says "work — set on claude/work, replaces main (from All accounts)".')}
+ if(w==='c'){S.fold.luna={skills:{}};S.fold.luna.skills['live-test']=['codex'];S.fold.luna.skills.release=[];W='luna';SCOPE='codex';P={role:'chat',acc:'claude/work'};setTab('place');
+  caption('Task (c) · folder luna: live-test for Codex only.','Where: luna. live-test is "Set for this folder" with only All Codex ticked: one reach that replaces the outside reach, so Claude accounts no longer get it in luna. release is set with no ticks (No accounts). Look at: the preview for a chat on claude/work in luna says live-test and release "kept out by folder luna", and windows-ssh "kept out by folder Personal · outer folder of luna"; switch the account to codex/main and live-test says "gets · folder luna".')}
+ renderAll()}
+
+/* ---------- events ---------- */
+document.addEventListener('click',e=>{
+ const Tg=e.target;let x;
+ if((x=Tg.closest('[data-demo]'))){demo(x.getAttribute('data-demo'));return}
+ if(Tg.closest('#addf .frow')&&!Tg.closest('.listed')){setTimeout(afCount,0)}
+ if((x=Tg.closest('[data-v]'))&&x.closest('#ed-f')){EDV=x.getAttribute('data-v');x.closest('.ed').setAttribute('data-view',EDV);return}
+ if((x=Tg.closest('[data-sys]'))){STY[SYSN]=x.getAttribute('data-sys');renderSys();renderStatus();return}
+ if(!(x=Tg.closest('[data-act]')))return;
+ const a=x.getAttribute('data-act');if(x.tagName==='A')e.preventDefault();
+ const g=n=>x.getAttribute(n);
+ if(a!=='exo'&&a!=='exc'&&a!=='noop')EXO=null;
+ switch(a){
+  case 'noop':break;
+  case 'where':W=g('data-w');renderAll();break;
+  case 'addf':renderAddf();{const dd=x.closest('.dd');if(dd)dd.classList.remove('open')}break;
+  case 'scope':SCOPE=g('data-scope');if(accOf(SCOPE))P.acc=SCOPE;renderAll();break;
+  case 'radio':{const v=g('data-v');setOut(SCOPE,'instr',null,v==='inh'?undefined:v);changed();break}
+  case 'reset':setOut(SCOPE,'instr',null,undefined);changed();break;
+  case 'tog':{const kind=g('data-kind'),key=g('data-key'),d=S.out[SCOPE]||{},ownV=(d[kind]||{})[key],par=pick(S.out,kind,key,chain(SCOPE).slice(1)),pv=!!(par&&par.v),eff=ownV!==undefined?ownV:pv,want=!eff;
+   setOut(SCOPE,kind,key,want===pv?undefined:want);changed();break}
+  case 'inh':setOut(SCOPE,g('data-kind'),g('data-key'),undefined);changed();break;
+  case 'exo':{const id=g('data-kind')+'|'+g('data-key');EXO=EXO===id?null:id;renderPage();break}
+  case 'exc':{const kind=g('data-kind'),key=g('data-key'),s=g('data-s'),d=S.out[s]||{},ownV=(d[kind]||{})[key];setOut(s,kind,key,ownV===false?undefined:false);touch();renderAll();break}
+  case 'fset':{const key=g('data-key'),sk=S.fold[W].skills;if(g('data-v')==='base')delete sk[key];else if(sk[key]===undefined)sk[key]=keysOf(acctsOn('skills',key,fchain(W).slice(1)));changed();break}
+  case 'ftick':{const key=g('data-key'),r=S.fold[W].skills[key],i=r.indexOf(SCOPE);if(i>=0)r.splice(i,1);else r.push(SCOPE);changed();break}
+  case 'ovw':renderOvw();$('ovw').hidden=false;break;
+  case 'openfile':FS={kind:g('data-kind'),n:g('data-n')};setTab('files');renderAll();break;
+  case 'fsel':FS={kind:g('data-kind'),n:g('data-n')};RC=null;renderFiles();break;
+  case 'goto':goto(g('data-w'),g('data-s'));break;
+  case 'pgo':{const p=problems()[+g('data-i')];if(p.sys){SYSN='note';$('probs').hidden=true;setTab('sys');renderSys()}else goto(p.w,p.s);break}
+  case 'pause':paused=!paused;x.classList.toggle('on',paused);renderStatus();break;
+  case 'tie':{const on=!(S.out['claude/home']&&Array.isArray(S.out['claude/home'].instr));if(on)(S.out['claude/home']||(S.out['claude/home']={})).instr=['f:main','f:work'];else{delete S.out['claude/home'].instr;pruneOut()}x.classList.toggle('on',on);touch();renderAll();break}
+  case 'confirm':paused=false;document.querySelector('[data-act=pause]').classList.remove('on');touch();break;
+  case 'demo-x':$('demo').hidden=true;break;
+  case 'frole':{const f=curFile(),r=g('data-r'),nr=f.roles.slice(),i=nr.indexOf(r);if(i>=0)nr.splice(i,1);else nr.push(r);
+   if(!nr.length){FMSG='At least one of Chats, Leads and Helpers stays ticked.';RC=null;renderFiles();break}
+   nr.sort((p,q)=>FULL.indexOf(p)-FULL.indexOf(q));
+   if(FS.kind==='instr'&&isFull(f.roles)!==isFull(nr)){const pl=planRoles(f,nr);
+    if(!pl.moves.length&&!pl.drops.length){f.roles=nr;RC=null;FMSG=null;changed();break}
+    RC=pl;renderFiles();break}
+   f.roles=nr;RC=null;changed();break}
+  case 'rc-do':{const f=curFile(),mv=RC.moves.map(y=>y.k),dr=RC.drops.map(y=>y.k);
+   if(RC.toFull){mv.concat(dr).forEach(k=>{const d=S.out[k];if(d&&d.add)delete d.add[f.n]});mv.forEach(k=>{const d=S.out[k];if(d&&d.instr===undefined)d.instr='f:'+f.n})}
+   else mv.forEach(k=>{const d=S.out[k];if(d){delete d.instr;(d.add||(d.add={}))[f.n]=true}});
+   f.roles=RC.roles;RC=null;changed();break}
+  case 'rc-x':RC=null;renderFiles();break;
+  case 'copyname':break;
+  case 'rn-do':{const nn=$('rn-in').value.trim(),f=curFile();if(nn&&nn!==f.n&&/^[a-z0-9][a-z0-9-]*$/.test(nn)&&!LIB[FS.kind].some(y=>y.n===nn)){if(FS.kind==='instr')renameKey(f.n,nn);else renameKey(f.n,nn);f.n=nn;FS.n=nn}changed();break}
+  case 'dl-do':{const f=curFile();purge(f.n);LIB[FS.kind]=LIB[FS.kind].filter(y=>y!==f);FS={kind:'instr',n:LIB.instr[0].n};changed();break}
+  case 'new':newDialog(g('data-kind'),g('data-place')==='1');break;
+  case 'nrole':if(!Tg.closest('.cb'))x.querySelector('.cb').classList.toggle('on');break;
+  case 'nd-do':{const n=$('nd-name').value.trim(),rs=[].filter.call($('newdlg').querySelectorAll('.cb.on'),()=>true).map(c=>c.getAttribute('data-r')),er=$('nd-err');
+   if(!/^[a-z0-9][a-z0-9-]*$/.test(n)){er.hidden=false;er.textContent='Use lowercase letters, digits and dashes.';break}
+   if(LIB[newKind].some(y=>y.n===n)){er.hidden=false;er.textContent='A '+(newKind==='skill'?'skill':'file')+' with that name exists.';break}
+   if(!rs.length){er.hidden=false;er.textContent='At least one of Chats, Leads and Helpers stays ticked.';break}
+   LIB[newKind].push({n:n,roles:rs,md:newKind==='skill'?skillMd(n,'Describe what this skill does and when to use it.'):['# '+n,'','Describe what this file asks of a session.']});
+   FS={kind:newKind,n:n};if(newPlace)placeHere(newKind,n,rs);$('newdlg').hidden=true;changed();break}
+  case 'af-do':{[].forEach.call($('addf').querySelectorAll('.frow:not(.listed)'),r=>{if(r.querySelector('.cb.on')){const c=CANDS.find(y=>y.id===r.getAttribute('data-id'));FOLDERS.push({id:c.id,path:c.p});S.fold[c.id]={skills:{}}}});$('addf').hidden=true;changed();break}
+  case 'fr-do':{delete S.fold[W];FOLDERS=FOLDERS.filter(f=>f.id!==W);W='out';changed();break}
+  case 'sysel':SYSN=g('data-n');renderSys();break;
+  case 'ycmp':SYSCMP=!SYSCMP;renderSys();break;
+  case 'yback':STY[SYSN]='own';$('y-confirm').hidden=true;renderSys();renderStatus();break;
+ }
+});
+document.addEventListener('change',e=>{const t=e.target;if(!t.hasAttribute('data-pv'))return;const k=t.getAttribute('data-pv');
+ if(k==='fold'){W=t.value||'out';renderAll()}else{P[k]=t.value;renderPreview()}});
+
+resetAll();renderAddf();renderAll();
+})();
+</script>
+</body>
+</html>
