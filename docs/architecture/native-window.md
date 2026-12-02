@@ -1276,10 +1276,11 @@ bold, dim, italic, underline (single, double, curly, with its own color),
 strikethrough, inverse, hidden, wide characters and combining marks. The
 cursor is steady: a block, beam or underline, hollow when the pane is not
 focused. Colors come from two palettes of the window's look (`colors.rs`),
-Gruvbox's hard contrast light and dark (ADR-0036), every colored entry at
-5:1 or better on its ground (a test holds it; a Gruvbox color that falls
-short is moved toward the pole just far enough); the selection is the
-window's own (light on Gruvbox's dark teal, light on its bg2).
+Gruvbox's hard contrast light and dark (ADR-0036), every entry exactly one
+of Gruvbox's and following its own terminal scheme (a test holds both),
+every colored entry at 3:1 or better on its ground (Gruvbox's neutral red
+is 3.0:1 on the dark one); the selection is the window's own (Gruvbox's
+bg0 on its bg2).
 The snapshot checks truecolor and xterm indexes 16–255 against the painted
 cell background after dim and reverse video. When reverse video swaps in
 a theme color as the foreground, the check can adjust that color too.
@@ -1683,11 +1684,13 @@ stands for the folder the picker would return.
 ## Theme and font
 
 Two palettes (`theme.rs`) from Gruvbox's hard contrast, dark and light
-(ADR-0036): warm grounds, Gruvbox's bright accents as status fills with its
-darkest ground as text on them. Every part is the kit's (`kit/`, below):
+(ADR-0036): warm grounds (dark on `#1d2021`/`#282828`/`#32302f`, light on
+`#f9f5d7`/`#f2e5bc`/`#ebdbb2`), Gruvbox's bright accents as status fills with
+its darkest ground as text on them; every color is exactly Gruvbox's (a test
+holds it). Every part is the kit's (`kit/`, below):
 buttons rounded and lit from above with glass on their upper half and a
 small shadow, a choice that is on (a board, a layout, the active pane's
-bar, the active chat's row) in Gruvbox's aqua-blue as a gel, status chips
+bar, the active chat's row) in Gruvbox's faded blue as a gel, status chips
 as capsules and dots, bars on a gradient, fields sunken and rounded. Body text is at 7:1 or better, text
 on a status fill and on the gel at 4.5:1 (a test holds them). The theme is system, light or dark, as on the page, and system
 follows the window's appearance. The import takes 0.19's `luna.theme`

@@ -31,20 +31,27 @@ vendor/PATCHES.md patch 3), so Luna costs no CPU while nothing changes.
 ## Decision
 
 **Colors.** Both palettes in `theme.rs` and both terminal ramps in
-`term/colors.rs` come from Gruvbox hard. Dark: terminal ground `#1d2021`,
-chrome `#3c3836`/`#282828`, text `#fbf1c7`/`#ebdbb2`, and Gruvbox's bright
-accents (`#fb4934`, `#b8bb26`, `#fabd2f`, `#83a598`, `#d3869b`, `#8ec07c`,
-`#fe8019`). Light: terminal ground `#f9f5d7`, chrome `#fbf1c7`/`#ebdbb2`,
-text `#1d2021`/`#3c3836`, and Gruvbox's faded accents (`#9d0006`,
-`#79740e`, `#b57614`, `#076678`, `#8f3f71`, `#427b58`, `#af3a03`) for both
-the normal and the bright ANSI entries, as its neutral ones fall below 4.5:1
-on the light ground. The "on" color of a control (a chosen board, a default
-button, a selected row) is Gruvbox's aqua-blue `#458588`, as a gel. Status
-fills keep their meaning (green working, yellow waiting, aqua background,
-red failed) in Gruvbox's hues. A dim shade that would miss 7:1 is replaced
-by the next darker or lighter one of the scheme, never kept. The terminal's
-contrast floor for a program's own colors rises from 4.5:1 to 7:1 for
-ordinary text and from 3:1 to 4.5:1 for SGR dim.
+`term/colors.rs` are Gruvbox hard, and every color in them is exactly one of
+Gruvbox's (a test holds it; only opacity and gradients derived from them
+are not). Dark: ground `#1d2021` (the terminal's, the wells, the frames),
+the board `#282828` and the chrome and bars `#32302f`, lit edges `#504945`,
+text `#fbf1c7`/`#d5c4a1`, and Gruvbox's bright accents (`#fb4934`,
+`#b8bb26`, `#fabd2f`, `#83a598`, `#d3869b`, `#8ec07c`, `#fe8019`). Light:
+ground `#f9f5d7` (the terminal's, the wells, lit edges), the board
+`#ebdbb2` and the chrome and bars `#f2e5bc`, frames `#7c6f64`, text
+`#1d2021`/`#3c3836`. What is chosen (a chosen board, a default button, a
+selected row, the selection) is Gruvbox's faded blue `#076678`, as a gel, in
+both themes. Status fills keep their meaning (green working, yellow waiting,
+aqua background, red failed) in Gruvbox's bright hues. The terminal's 16
+colors follow Gruvbox's own terminal scheme (`colors/gruvbox.vim`,
+`g:terminal_color_0..15`): dark takes the neutral colors for 1-6 and the
+bright ones for 9-14; light takes the faded colors for 9-14, and for 1-6
+too, where the scheme's neutral ones fall below 3:1 on the light ground,
+and keeps black (slot 0) at dark0 `#282828`, not the scheme's light ground.
+A dim shade that would miss 7:1 is replaced by the next darker or lighter
+one of the scheme, never kept. The terminal's contrast floor for a
+program's own colors rises from 4.5:1 to 7:1 for ordinary text and from
+3:1 to 4.5:1 for SGR dim.
 
 **Shape.** Controls are raised: a vertical gradient with a lit top edge, a
 4-6 px radius and a small drop shadow; pressed, they sink (an inset shadow,

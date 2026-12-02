@@ -194,7 +194,7 @@ for them all leaves **×** out first, then **ID**, **_** and the details; its
 menu still has every action. A bottom pane's menu opens over its title bar
 where there is no room for it below, and scrolls where the window is too
 low for all of it. The panes sit on the board, Gruvbox's warm tan in the
-light theme and a gray a step lighter than the terminals in the dark one,
+light theme and a near-black a step lighter than the terminals in the dark one,
 which shows in the gaps between them as their separator. The
 dividers between panes are: drag one to give the panes on either side more or
 less room (each keeps at least 15% of its row or column). Each layout of each
