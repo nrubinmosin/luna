@@ -198,6 +198,11 @@ impl Render for LunaWindow {
             .id("luna-window")
             .key_context(CONTEXT)
             .track_focus(&self.models.home)
+            .on_modifiers_changed(cx.listener(|this, _, window, cx| {
+                for pane in this.models.all_panes() {
+                    pane.update(cx, |pane, cx| pane.link_pointer_changed(window, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &keys::NewChat, window, cx| this.seam(false, window, cx)))
             .on_action(cx.listener(|this, _: &keys::QuickChat, window, cx| this.seam(true, window, cx)))
             .on_action(cx.listener(|this, _: &keys::Layout1, _, cx| this.layout(1, cx)))

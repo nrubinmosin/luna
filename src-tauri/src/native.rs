@@ -30,6 +30,7 @@
 
 mod desktop;
 mod dialogs;
+mod files;
 mod import;
 mod panels;
 mod state_file;
@@ -65,6 +66,8 @@ const OWN: &[(&str, Command)] = &[
         Ok(Value::Array(listed))
     }),
     ("saved_title", saved_title),
+    (luna_window::cmd::CHECK_FILE_LINK, files::check_file_link),
+    (luna_window::cmd::READ_TEXT_FILE, files::read_text_file),
     ("update_check", desktop::update_check),
     ("update_download", desktop::update_download),
     ("update_install", desktop::update_install),
@@ -130,7 +133,8 @@ impl Host for NativeHost {
         let (tx, rx) = futures::channel::oneshot::channel();
         let what = cmd.to_owned();
         let spawned = std::thread::Builder::new().name("luna-window-call".into()).spawn(move || {
-            let _ = tx.send(dispatch(&what, args));
+            let answer = dispatch(&what, args);
+            let _ = tx.send(answer);
         });
         let cmd = cmd.to_owned();
         Box::pin(async move {

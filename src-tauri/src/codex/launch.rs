@@ -564,8 +564,8 @@ mod tests {
         }
     }
 
-    /// A chat's settings carry its hooks and the fullscreen renderer; a
-    /// helper's, which has no screen, neither; nothing else, the core's deny.
+    /// Claude Code's launch settings carry the core's deny and auto-scroll
+    /// off. Chats also get hooks and the fullscreen renderer.
     #[test]
     fn a_chats_settings_carry_its_hooks_and_the_renderer_a_helpers_do_not() {
         let library = crate::library::SessionSkills {
@@ -579,14 +579,17 @@ mod tests {
         assert_eq!(pre[0]["matcher"], "AskUserQuestion");
         assert!(chat["hooks"]["Stop"].is_array() && chat["hooks"]["SubagentStop"].is_array());
         assert_eq!(chat["tui"], "fullscreen");
+        assert_eq!(chat["autoScrollEnabled"], false);
         assert_eq!(chat["skillOverrides"]["deploy"], "off");
         assert_eq!(chat["claudeMdExcludes"], serde_json::json!(["E:/project/CLAUDE.md"]));
         let none = crate::library::SessionSkills::default();
         let helper = claude_settings(None, &none, "/d/core", Some(crate::claude::launch::HelperSettings { connectors: false }));
         assert!(helper.get("hooks").is_none(), "no hooks of its own: its stream says it all");
         assert!(helper.get("tui").is_none(), "headless: nothing to draw");
+        assert_eq!(helper["autoScrollEnabled"], false);
         let login = claude_settings(None, &none, "/d/core", None);
-        assert_eq!(login.keys().collect::<Vec<_>>(), ["permissions", "tui"], "the core's deny and the renderer");
+        assert_eq!(login.keys().collect::<Vec<_>>(), ["autoScrollEnabled", "permissions", "tui"]);
+        assert_eq!(login["autoScrollEnabled"], false);
     }
 
     /// Settings › Chats › Copy on select, at every start and never into the

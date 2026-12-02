@@ -272,4 +272,20 @@ What does not come along:
 
 [The terminal](window.md#the-terminal) covers selection, copy, paste and
 scrollback. Alt+Left and Alt+Right move a word where the CLI supports that
-movement. Files paste as quoted paths and links appear as plain text.
+movement. Files paste as quoted paths.
+Claude Code stays where you scrolled after you send a message or receive a Luna delivery.
+
+## Opening a file from a chat
+
+Hold **Ctrl** (**Cmd** on macOS) and point to a file path in the terminal.
+Luna underlines a recognized path, shows a hand cursor, and displays the
+resolved target in the pane. Long targets wrap. If the preview takes more
+lines than fit, scroll the wheel over the link while holding the key.
+Relative paths use the session's start folder, including a worktree known at launch,
+regardless of a later `cd`.
+Quotes can enclose a path with spaces. Luna recognizes
+`path:line:column` and terminal hyperlinks to local files.
+
+Click while holding the key to check whether the file is readable local
+text. Luna shows a short notice for missing or refused files. For a readable
+file, Luna shows the notice that the viewer comes in a later build.

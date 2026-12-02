@@ -1,7 +1,7 @@
 //! The terminal grid as one gpui Element. Prepaint takes the Term's lock once,
 //! resizes it (and has the session's PTY told) to the cells that fit, copies
 //! the visible cells out with their colors resolved, and lets go; everything
-//! after works on the copy: background quads merged per run of equal color,
+//! after works on the copy: background quads merged across neighboring rows,
 //! box drawing and block elements as geometry (boxdraw.rs), and the glyphs.
 //! Each row is shaped once (layout_line, with font runs only for bold and
 //! italic, so a row whose colors change but text does not hits gpui's line
@@ -13,19 +13,24 @@ use super::colors::{self, ForegroundContrast, Rgb24, TermPalette};
 use super::io::{Io, PtySize};
 use super::parser::Shared;
 use crate::font::FAMILY;
+use crate::selector::Selector;
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point as GridPoint};
-use alacritty_terminal::term::Term;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell as TermCell, Flags};
+use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::test::TermSize;
+use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
+use gpui::prelude::{ParentElement, Styled};
 use gpui::{
-    App, BorderStyle, Bounds, ContentMask, DispatchPhase, ElementId, ElementInputHandler, Entity, FocusHandle, Font, FontId, FontStyle,
-    FontWeight, GlobalElementId, GlyphId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseUpEvent, PathBuilder, Pixels,
-    Point, Style, TextRun, UnderlineStyle, Window, fill, font, outline, point, px, relative, size,
+    AnyElement, App, BorderStyle, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase, ElementId, ElementInputHandler, Entity,
+    FocusHandle, Font, FontId, FontStyle, FontWeight, GlobalElementId, GlyphId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    IntoElement, LayoutId, MouseButton, MouseUpEvent, PathBuilder, Pixels, Point, Style, TextRun, UnderlineStyle, Window, fill, font,
+    outline, point, px, quad, relative, size,
 };
 use std::cell::Cell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
@@ -45,11 +50,25 @@ pub struct Geom {
 }
 
 impl Geom {
+    pub(super) fn link_preview_size(&self, row: usize) -> (usize, usize) {
+        // Leave room for the strip's padding and border and space above
+        // or below the pointer so the strip does not cover the link.
+        let frame_cols = (px(10.) / self.cell_w).ceil() as usize;
+        let below = self.rows.saturating_sub(row + 1);
+        (self.cols.saturating_sub(frame_cols).max(1), row.max(below).saturating_sub(1).max(1))
+    }
+
     /// The size the session's PTY is told: cells, and the grid's size in
     /// device pixels, from the exact scaled cell metrics, rounded per cell
     /// (what TIOCSWINSZ's pixel fields carry; ConPTY takes cells only).
     pub fn pty_size(&self) -> PtySize {
         pty_size(self.cols, self.rows, self.cell_w, self.line_h, self.scale)
+    }
+
+    pub fn link_cell(&self, pos: Point<Pixels>) -> Option<(usize, usize)> {
+        let x = (pos.x - self.origin.x) / self.cell_w;
+        let y = (pos.y - self.origin.y) / self.line_h;
+        (x >= 0. && y >= 0. && x < self.cols as f32 && y < self.rows as f32).then_some((x as usize, y as usize))
     }
 }
 
@@ -97,6 +116,7 @@ struct SCell {
     c: char,
     fg: Rgb24,
     bg: Rgb24,
+    base_bg: Rgb24,
     ul: Rgb24,
     flags: Flags,
 }
@@ -111,6 +131,115 @@ struct Snap {
     cursor_color: Rgb24,
     default_bg: Rgb24,
     default_fg: Rgb24,
+    round_backgrounds: bool,
+    edge_above: Option<Vec<Range<usize>>>,
+    edge_below: Option<Vec<Range<usize>>>,
+    overlays: Vec<(usize, Range<usize>, Rgb24)>,
+}
+
+struct BackgroundRun {
+    cols: Range<usize>,
+    color: Rgb24,
+    first_row: usize,
+    /// Cells available for rounding at the left and right ends of an edge
+    /// before a non-default background in a neighboring row meets it.
+    top: [usize; 2],
+    bottom: [usize; 2],
+    joined: bool,
+    continued: bool,
+}
+
+impl BackgroundRun {
+    fn new(cols: Range<usize>, color: Rgb24, row: usize) -> Self {
+        let edge = [cols.len(); 2];
+        Self { cols, color, first_row: row, top: edge, bottom: edge, joined: false, continued: false }
+    }
+
+    fn clip_sides(&mut self, occupied: [bool; 2]) {
+        for (i, occupied) in occupied.into_iter().enumerate() {
+            if occupied {
+                self.top[i] = 0;
+                self.bottom[i] = 0;
+            }
+        }
+    }
+
+    fn paint_quad(&self, end_row: usize, radius: Pixels, x: impl Fn(usize) -> f32, y: impl Fn(usize) -> f32) -> gpui::PaintQuad {
+        let Range { start, end } = self.cols;
+        let bounds = Bounds::from_corners(point(px(x(start)), px(y(self.first_row))), point(px(x(end)), px(y(end_row))));
+        if !self.joined {
+            return fill(bounds, hsla(self.color));
+        }
+        let radius = radius.min(bounds.size.width / 2.).min(bounds.size.height / 2.);
+        let left = |room| radius.min(px(x(start + room) - x(start)));
+        let right = |room| radius.min(px(x(end) - x(end - room)));
+        let radii = Corners {
+            top_left: left(self.top[0]),
+            top_right: right(self.top[1]),
+            bottom_left: left(self.bottom[0]),
+            bottom_right: right(self.bottom[1]),
+        };
+        quad(bounds, radii, hsla(self.color), 0., gpui::transparent_black(), BorderStyle::Solid)
+    }
+}
+
+/// Both rows are in column order. Each overlapping pair of runs is visited
+/// once. Equal spans continue one quad. At a step, only the part that sticks
+/// out can have a rounded corner without cutting into the shared edge.
+fn join_backgrounds(above: &mut [BackgroundRun], below: &mut [BackgroundRun]) {
+    let (mut a, mut b) = (0, 0);
+    while let (Some(upper), Some(lower)) = (above.get_mut(a), below.get_mut(b)) {
+        let left = upper.cols.start.max(lower.cols.start);
+        let right = upper.cols.end.min(lower.cols.end);
+        if left < right {
+            lower.joined = true;
+            upper.joined = true;
+            if upper.cols == lower.cols && upper.color == lower.color {
+                lower.first_row = upper.first_row;
+                lower.top = upper.top;
+                upper.continued = true;
+            } else {
+                clip_edge(&upper.cols, &mut upper.bottom, left..right);
+                clip_edge(&lower.cols, &mut lower.top, left..right);
+            }
+        }
+        if upper.cols.end <= lower.cols.end {
+            a += 1;
+        }
+        if lower.cols.end <= upper.cols.end {
+            b += 1;
+        }
+    }
+}
+
+fn clip_edge(run: &Range<usize>, edge: &mut [usize; 2], overlap: Range<usize>) {
+    edge[0] = edge[0].min(overlap.start - run.start);
+    edge[1] = edge[1].min(run.end - overlap.end);
+}
+
+fn clip_viewport_edge(runs: &mut [BackgroundRun], occupied: Option<&[Range<usize>]>, top: bool) {
+    let Some(occupied) = occupied else {
+        // No neighboring grid row. The border is square and does not join a block.
+        for run in runs {
+            *if top { &mut run.top } else { &mut run.bottom } = [0; 2];
+        }
+        return;
+    };
+    let mut i = 0;
+    for run in runs {
+        while let Some(other) = occupied.get(i).filter(|other| other.start < run.cols.end) {
+            let left = run.cols.start.max(other.start);
+            let right = run.cols.end.min(other.end);
+            if left < right {
+                run.joined = true;
+                clip_edge(&run.cols, if top { &mut run.top } else { &mut run.bottom }, left..right);
+            }
+            if other.end > run.cols.end {
+                break;
+            }
+            i += 1;
+        }
+    }
 }
 
 struct GlyphOp {
@@ -124,7 +253,10 @@ struct GlyphOp {
 pub struct PaintState {
     font_size: Pixels,
     default_bg: Hsla,
+    backgrounds: Vec<gpui::PaintQuad>,
     quads: Vec<(Bounds<Pixels>, Hsla)>,
+    link: Vec<(Hitbox, Bounds<Pixels>, Hsla)>,
+    link_target: Option<AnyElement>,
     shapes: Vec<(Prim, Hsla)>,
     glyphs: Vec<GlyphOp>,
     wavy: Vec<(Point<Pixels>, Pixels, Hsla)>,
@@ -208,17 +340,23 @@ impl gpui::Element for TermElement {
         let cols = ((bounds.size.width / m.cell_w).floor() as usize).max(2);
         let rows = ((bounds.size.height / m.line_h).floor() as usize).max(1);
         let focused = self.focus.is_focused(window);
-        let snap_ = self.snapshot(cols, rows, m, focused, cx.background_executor().now());
-        self.geom.set(Geom {
-            origin: bounds.origin,
-            cell_w: m.cell_w,
-            line_h: m.line_h,
-            cols,
-            rows,
-            cursor: snap_.cursor.map(|(c, r, _)| (c, r)),
-            scale,
-        });
-        self.build(&snap_, bounds, m, focused, window)
+        let mut geom = Geom { origin: bounds.origin, cell_w: m.cell_w, line_h: m.line_h, cols, rows, cursor: None, scale };
+        let cell = super::links::modifier(window.modifiers()).then(|| geom.link_cell(window.mouse_position())).flatten();
+        let pane = self.view.read(cx);
+        let (snap_, link) = self.snapshot(cols, rows, m, focused, cx.background_executor().now(), (pane, cell));
+        let preview_offset = link.as_ref().map_or(0, |link| pane.link_preview_offset(link));
+        geom.cursor = snap_.cursor.map(|(c, r, _)| (c, r));
+        self.geom.set(geom);
+        let mut st = self.build(&snap_, bounds, m, focused, window);
+        if let (Some(link), Some((_, row))) = (link, cell) {
+            st.link = link_rows(&link, cols, bounds.origin, m, &snap_, window);
+            let mut strip = link_target_strip(&link.preview_text(), geom.link_preview_size(row), preview_offset, bounds, m, &snap_);
+            let size = strip.layout_as_root(bounds.size.into(), window, cx);
+            let y = if row < rows / 2 { (bounds.bottom() - size.height).max(bounds.top()) } else { bounds.top() };
+            strip.prepaint_at(point(bounds.left(), y), window, cx);
+            st.link_target = Some(strip);
+        }
+        st
     }
 
     fn paint(
@@ -243,8 +381,18 @@ impl gpui::Element for TermElement {
         });
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             window.paint_quad(fill(bounds, st.default_bg));
+            for quad in st.backgrounds.drain(..) {
+                window.paint_quad(quad);
+            }
             for (b, c) in st.quads.drain(..) {
                 window.paint_quad(fill(b, c));
+            }
+            let hovered = st.link.iter().any(|(hit, _, _)| hit.is_hovered(window));
+            for (hit, underline, color) in st.link.drain(..) {
+                window.set_cursor_style(CursorStyle::PointingHand, &hit);
+                if hovered {
+                    window.paint_quad(fill(underline, color));
+                }
             }
             for (prim, color) in st.shapes.drain(..) {
                 match prim {
@@ -285,6 +433,9 @@ impl gpui::Element for TermElement {
                 window.paint_quad(fill(cover, st.default_bg));
                 let _ = line.paint(origin, st.line_h, gpui::TextAlign::Left, None, window, cx);
             }
+            if hovered && let Some(mut strip) = st.link_target.take() {
+                strip.paint(window, cx);
+            }
         });
         #[cfg(feature = "shots")]
         if let Some(b) = &self.bench {
@@ -293,10 +444,69 @@ impl gpui::Element for TermElement {
     }
 }
 
+pub(super) fn link_preview_lines(text: &str, (cols, rows): (usize, usize), offset: usize) -> impl Iterator<Item = &str> {
+    // The preview escapes every non-ASCII character before layout.
+    let lines = text.len().div_ceil(cols);
+    let offset = offset.min(lines.saturating_sub(rows));
+    (offset..lines).take(rows).map(move |row| &text[row * cols..((row + 1) * cols).min(text.len())])
+}
+
+fn link_target_strip(text: &str, shape: (usize, usize), offset: usize, bounds: Bounds<Pixels>, m: Metrics, snap: &Snap) -> AnyElement {
+    gpui::div()
+        .selector(|| "terminal-link-target".into())
+        .w(bounds.size.width)
+        .px(px(4.))
+        .py(px(2.))
+        .border_1()
+        .border_color(hsla(snap.default_fg).opacity(0.35))
+        .bg(hsla(snap.default_bg))
+        .text_color(hsla(snap.default_fg))
+        .font_family(FAMILY)
+        .text_size(m.font_size)
+        .line_height(m.line_h)
+        .whitespace_nowrap()
+        .flex()
+        .flex_col()
+        .children(link_preview_lines(text, shape, offset).map(str::to_owned))
+        .into_any_element()
+}
+
+fn link_rows(
+    link: &super::links::Link,
+    cols: usize,
+    origin: Point<Pixels>,
+    m: Metrics,
+    snap_: &Snap,
+    window: &mut Window,
+) -> Vec<(Hitbox, Bounds<Pixels>, Hsla)> {
+    let thin = 1. / m.scale;
+    let x = |col| px(snap(origin.x.as_f32() + col as f32 * m.cell_w.as_f32(), m.scale));
+    let y = |row| px(snap(origin.y.as_f32() + row as f32 * m.line_h.as_f32(), m.scale));
+    let mut spans = Vec::new();
+    let mut start = link.cells.start;
+    while start < link.cells.end {
+        let row = start / cols;
+        let end = link.cells.end.min((row + 1) * cols);
+        let bounds = Bounds::from_corners(point(x(start % cols), y(row)), point(x(end - row * cols), y(row + 1)));
+        let underline = Bounds::new(point(bounds.left(), bounds.bottom() - px(thin)), size(bounds.size.width, px(thin)));
+        spans.push((window.insert_hitbox(bounds, HitboxBehavior::Normal), underline, hsla(snap_.cells[start].fg)));
+        start = end;
+    }
+    spans
+}
+
 impl TermElement {
     /// Resizes the Term (and has the PTY told) if the cells that fit changed,
     /// then copies the viewport out under the one lock of the frame.
-    fn snapshot(&self, cols: usize, rows: usize, m: Metrics, focused: bool, now: Instant) -> Snap {
+    fn snapshot(
+        &self,
+        cols: usize,
+        rows: usize,
+        m: Metrics,
+        focused: bool,
+        now: Instant,
+        (pane, cell): (&TermPane, Option<(usize, usize)>),
+    ) -> (Snap, Option<super::links::Link>) {
         #[cfg(feature = "shots")]
         let asked = Instant::now();
         let mut term = self.term.lock();
@@ -304,6 +514,7 @@ impl TermElement {
         let got = Instant::now();
         if term.columns() != cols || term.screen_lines() != rows {
             term.resize(TermSize::new(cols, rows));
+            super::parser::note_history(&term, &pane.parser.history_truncated);
             #[cfg(feature = "shots")]
             if let Some(b) = &self.bench {
                 b.borrow_mut().resized(cols, rows);
@@ -318,12 +529,13 @@ impl TermElement {
         }
 
         let snapshot = Snap::read(&term, self.palette, focused);
+        let candidate = cell.and_then(|(col, row)| pane.file_in_grid(&term, col, row));
         drop(term);
         #[cfg(feature = "shots")]
         if let Some(b) = &self.bench {
             b.borrow_mut().lock(got - asked, got.elapsed());
         }
-        snapshot
+        (snapshot, candidate)
     }
 }
 
@@ -344,9 +556,36 @@ impl Snap {
         let default_fg = p.resolve(Color::Named(NamedColor::Foreground), overrides);
         let cursor_color = p.resolve(Color::Named(NamedColor::Cursor), overrides);
         let block_cursor = focused && matches!(cursor, Some((_, _, CursorShape::Block)));
+        let round_backgrounds = !term.mode().contains(TermMode::ALT_SCREEN);
 
         let grid = term.grid();
+        let edge = |line: i32| {
+            if !round_backgrounds || line < -(grid.history_size() as i32) || line >= rows as i32 {
+                return None;
+            }
+            let row = &grid[Line(line)];
+            let mut occupied: Vec<Range<usize>> = Vec::new();
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                let bg = if cell.flags.contains(Flags::INVERSE) {
+                    resolved_fg(cell, p.resolve(cell.fg, overrides), p, overrides, default_bg)
+                } else {
+                    p.resolve(cell.bg, overrides)
+                };
+                if bg != default_bg {
+                    if let Some(run) = occupied.last_mut().filter(|run| run.end == col) {
+                        run.end += 1;
+                    } else {
+                        occupied.push(col..col + 1);
+                    }
+                }
+            }
+            Some(occupied)
+        };
+        let edge_above = edge(-(offset as i32) - 1);
+        let edge_below = edge(rows as i32 - offset as i32);
         let mut cells = Vec::with_capacity(cols * rows);
+        let mut overlays: Vec<(usize, Range<usize>, Rgb24)> = Vec::new();
         let mut zerowidth = Vec::new();
         let mut contrast = ForegroundContrast::new(p);
         for r in 0..rows {
@@ -356,11 +595,7 @@ impl Snap {
                 let cell = &row[Column(c)];
                 let mut flags = cell.flags;
                 let original_fg = p.resolve(cell.fg, overrides);
-                let mut fg = match (flags.contains(Flags::DIM), cell.fg) {
-                    (true, Color::Named(n)) if (n as usize) < 8 => p.resolve(Color::Named(dim_named(n)), overrides),
-                    (true, _) => colors::dim(original_fg, default_bg),
-                    (false, _) => original_fg,
-                };
+                let mut fg = resolved_fg(cell, original_fg, p, overrides, default_bg);
                 let mut bg = p.resolve(cell.bg, overrides);
                 let undimmed_fg = if flags.contains(Flags::INVERSE) {
                     std::mem::swap(&mut fg, &mut bg);
@@ -368,6 +603,7 @@ impl Snap {
                 } else {
                     original_fg
                 };
+                let base_bg = bg;
                 let selected = selection.as_ref().is_some_and(|s| s.contains(GridPoint::new(line, Column(c))));
                 if selected {
                     (fg, bg) = (p.selection_fg, p.selection_bg);
@@ -378,7 +614,8 @@ impl Snap {
                 } else {
                     (cell.c, cell.zerowidth().filter(|zw| !zw.is_empty()))
                 };
-                if block_cursor && cursor.is_some_and(|(cc, cr, _)| cc == c && cr == r) {
+                let under_cursor = block_cursor && cursor.is_some_and(|(cc, cr, _)| cc == c && cr == r);
+                if under_cursor {
                     fg = bg;
                     bg = cursor_color;
                 } else if !selected
@@ -391,10 +628,42 @@ impl Snap {
                 if let Some(zw) = zw {
                     zerowidth.push((cells.len(), zw.to_vec()));
                 }
-                cells.push(SCell { c: ch, fg, bg, ul, flags });
+                if round_backgrounds && (selected || under_cursor) {
+                    if let Some((last_row, run, color)) = overlays.last_mut()
+                        && *last_row == r
+                        && run.end == c
+                        && *color == bg
+                    {
+                        run.end += 1;
+                    } else {
+                        overlays.push((r, c..c + 1, bg));
+                    }
+                }
+                cells.push(SCell { c: ch, fg, bg, base_bg, ul, flags });
             }
         }
-        Self { cols, rows, cells, zerowidth, cursor, cursor_color, default_bg, default_fg }
+        Self {
+            cols,
+            rows,
+            cells,
+            zerowidth,
+            cursor,
+            cursor_color,
+            default_bg,
+            default_fg,
+            round_backgrounds,
+            edge_above,
+            edge_below,
+            overlays,
+        }
+    }
+}
+
+fn resolved_fg(cell: &TermCell, original: Rgb24, p: &TermPalette, overrides: &Colors, default_bg: Rgb24) -> Rgb24 {
+    match (cell.flags.contains(Flags::DIM), cell.fg) {
+        (true, Color::Named(n)) if (n as usize) < 8 => p.resolve(Color::Named(dim_named(n)), overrides),
+        (true, _) => colors::dim(original, default_bg),
+        (false, _) => original,
     }
 }
 
@@ -409,6 +678,7 @@ impl TermElement {
         let y_at = |row: usize| snap(oy + row as f32 * lh, scale);
         let baseline = ((lh - (m.ascent + m.descent).as_f32()) / 2.0 + m.ascent.as_f32()).max(0.0);
         let thin = 1.0 / scale;
+        let radius = px(6.) * (m.font_size / super::FONT_SIZE);
 
         let regular = font(FAMILY);
         let fonts = [
@@ -422,7 +692,10 @@ impl TermElement {
         let mut st = PaintState {
             font_size: m.font_size,
             default_bg: hsla(s.default_bg),
+            backgrounds: Vec::new(),
             quads: Vec::new(),
+            link: Vec::new(),
+            link_target: None,
             shapes: Vec::new(),
             glyphs: Vec::new(),
             wavy: Vec::new(),
@@ -436,24 +709,45 @@ impl TermElement {
         // (byte offset in `text`, column, color) of each shaped cell.
         let mut starts: Vec<(usize, usize, Hsla)> = Vec::new();
         let ts = window.text_system().clone();
+        let mut above = Vec::new();
+        let mut below = Vec::new();
+        let cell_bounds =
+            |r: usize, a: usize, b: usize| Bounds::from_corners(point(px(x_at(a)), px(y_at(r))), point(px(x_at(b)), px(y_at(r + 1))));
+        st.quads.extend(s.overlays.iter().map(|(r, run, color)| (cell_bounds(*r, run.start, run.end), hsla(*color))));
 
         for r in 0..s.rows {
             let y0 = y_at(r);
             let y1 = y_at(r + 1);
             let row = &s.cells[r * s.cols..(r + 1) * s.cols];
 
-            // Backgrounds, one quad per run of equal color.
+            // Base colors merge across rows. The alternate screen keeps its
+            // ordinary square runs, including selection and cursor.
+            let color = |c: usize| if s.round_backgrounds { row[c].base_bg } else { row[c].bg };
             let mut c = 0;
             while c < s.cols {
-                let bg = row[c].bg;
+                let bg = color(c);
                 let mut e = c + 1;
-                while e < s.cols && row[e].bg == bg {
+                while e < s.cols && color(e) == bg {
                     e += 1;
                 }
                 if bg != s.default_bg {
-                    st.quads.push((Bounds::from_corners(point(px(x_at(c)), px(y0)), point(px(x_at(e)), px(y1))), hsla(bg)));
+                    if s.round_backgrounds {
+                        let mut run = BackgroundRun::new(c..e, bg, r);
+                        run.clip_sides([c > 0 && color(c - 1) != s.default_bg, e < s.cols && color(e) != s.default_bg]);
+                        below.push(run);
+                    } else {
+                        st.backgrounds.push(fill(cell_bounds(r, c, e), hsla(bg)));
+                    }
                 }
                 c = e;
+            }
+            if s.round_backgrounds {
+                if r == 0 {
+                    clip_viewport_edge(&mut below, s.edge_above.as_deref(), true);
+                }
+                join_backgrounds(&mut above, &mut below);
+                st.backgrounds.extend(above.drain(..).filter(|run| !run.continued).map(|run| run.paint_quad(r, radius, x_at, y_at)));
+                std::mem::swap(&mut above, &mut below);
             }
 
             // Glyphs, decorations, box drawing.
@@ -577,6 +871,9 @@ impl TermElement {
             }
         }
 
+        clip_viewport_edge(&mut above, s.edge_below.as_deref(), false);
+        st.backgrounds.extend(above.into_iter().map(|run| run.paint_quad(s.rows, radius, x_at, y_at)));
+
         // The cursor: steady, never blinking. A focused block is drawn by the
         // cells' colors above; unfocused it is hollow; the rest are drawn over
         // the cell.
@@ -640,6 +937,114 @@ mod tests {
     use crate::term::colors::{DARK, LIGHT, contrast_ratio};
     use alacritty_terminal::index::Side;
     use alacritty_terminal::selection::{Selection, SelectionType};
+
+    fn run_quad(run: &BackgroundRun, row: usize) -> gpui::PaintQuad {
+        run.paint_quad(row, px(6.), |c| c as f32 * 8., |r| r as f32 * 16.)
+    }
+
+    #[test]
+    fn terminal_background_rounds_a_rectangle_as_one_quad() {
+        let mut top = [BackgroundRun::new(1..9, 0xabcdef, 1)];
+        let mut middle = [BackgroundRun::new(1..9, 0xabcdef, 2)];
+        let mut bottom = [BackgroundRun::new(1..9, 0xabcdef, 3)];
+        join_backgrounds(&mut top, &mut middle);
+        join_backgrounds(&mut middle, &mut bottom);
+        assert!(top[0].continued && middle[0].continued);
+        let quad = run_quad(&bottom[0], 4);
+        assert_eq!(quad.bounds, Bounds::new(point(px(8.), px(16.)), size(px(64.), px(48.))));
+        assert_eq!(quad.corner_radii, Corners::all(px(6.)));
+    }
+
+    #[test]
+    fn terminal_background_rounds_the_outer_corners_on_ragged_edges() {
+        let mut top = [BackgroundRun::new(1..8, 0xabcdef, 0), BackgroundRun::new(12..14, 0x0000ff, 0)];
+        let mut middle = [BackgroundRun::new(1..6, 0xabcdef, 1), BackgroundRun::new(12..14, 0xabcdef, 1)];
+        let mut bottom = [BackgroundRun::new(1..9, 0xabcdef, 2)];
+        join_backgrounds(&mut top, &mut middle);
+        join_backgrounds(&mut middle, &mut bottom);
+        assert_eq!(
+            run_quad(&top[0], 1).corner_radii,
+            Corners { top_left: px(6.), top_right: px(6.), bottom_left: px(0.), bottom_right: px(6.) }
+        );
+        assert_eq!(run_quad(&middle[0], 2).corner_radii, Corners::all(px(0.)));
+        assert_eq!(
+            run_quad(&bottom[0], 3).corner_radii,
+            Corners { top_left: px(0.), top_right: px(6.), bottom_left: px(6.), bottom_right: px(6.) }
+        );
+        assert_eq!(
+            run_quad(&top[1], 1).corner_radii,
+            Corners { top_left: px(6.), top_right: px(6.), bottom_left: px(0.), bottom_right: px(0.) }
+        );
+        assert_eq!(
+            run_quad(&middle[1], 2).corner_radii,
+            Corners { top_left: px(0.), top_right: px(0.), bottom_left: px(6.), bottom_right: px(6.) }
+        );
+    }
+
+    #[test]
+    fn terminal_background_rounds_only_the_outer_outline_of_a_split_last_row() {
+        let mut upper = [BackgroundRun::new(1..9, 0xabcdef, 0)];
+        let mut lower = [BackgroundRun::new(1..5, 0xabcdef, 1), BackgroundRun::new(5..9, 0xcc0000, 1)];
+        lower[0].clip_sides([false, true]);
+        lower[1].clip_sides([true, false]);
+        join_backgrounds(&mut upper, &mut lower);
+        assert_eq!(upper[0].bottom, [0, 0]);
+        assert_eq!(run_quad(&lower[0], 2).corner_radii, Corners { bottom_left: px(6.), ..Corners::default() });
+        assert_eq!(run_quad(&lower[1], 2).corner_radii, Corners { bottom_right: px(6.), ..Corners::default() });
+    }
+
+    #[test]
+    fn terminal_background_checks_grid_rows_beyond_the_scrolled_viewport() {
+        use alacritty_terminal::grid::Scroll;
+        let mut term = replay(b"a\r\n  \x1b[42mxx\x1b[0m\r\n  \x1b[41mxx\x1b[0m\r\nz", &[(0, 8, 2)]);
+        let only = |ranges: &[Range<usize>], expected| matches!(ranges, [run] if *run == expected);
+        let snap = Snap::read(&term, &LIGHT, false);
+        assert!(only(snap.edge_above.as_deref().unwrap(), 2..4));
+        assert!(snap.edge_below.is_none());
+        let mut visible_tail = [BackgroundRun::new(2..4, snap.cells[2].base_bg, 0)];
+        clip_viewport_edge(&mut visible_tail, snap.edge_above.as_deref(), true);
+        assert_eq!(run_quad(&visible_tail[0], 1).corner_radii, Corners { bottom_left: px(6.), bottom_right: px(6.), ..Corners::default() });
+        term.scroll_display(Scroll::Delta(1));
+        let snap = Snap::read(&term, &LIGHT, false);
+        assert_eq!(snap.edge_above, Some(vec![]));
+        assert_eq!(snap.edge_below, Some(vec![]));
+        term.scroll_display(Scroll::Top);
+        let snap = Snap::read(&term, &LIGHT, false);
+        assert!(snap.edge_above.is_none());
+        assert!(only(snap.edge_below.as_deref().unwrap(), 2..4));
+        let mut visible_head = [BackgroundRun::new(2..4, snap.cells[10].base_bg, 1)];
+        clip_viewport_edge(&mut visible_head, snap.edge_below.as_deref(), false);
+        assert_eq!(run_quad(&visible_head[0], 2).corner_radii, Corners { top_left: px(6.), top_right: px(6.), ..Corners::default() });
+    }
+
+    #[test]
+    fn terminal_background_keeps_a_one_row_resize_square_and_counts_wide_spacers() {
+        let mut term = replay("\x1b[1;5H\x1b[42m\u{754c}\x1b[2;5H  ".as_bytes(), &[(0, 6, 2)]);
+        let snap = Snap::read(&term, &LIGHT, false);
+        assert!(snap.cells[4].flags.contains(Flags::WIDE_CHAR));
+        assert!(snap.cells[5].flags.contains(Flags::WIDE_CHAR_SPACER));
+        assert_eq!(snap.cells[4].base_bg, snap.cells[5].base_bg);
+        assert_ne!(snap.cells[5].base_bg, snap.default_bg);
+        term.resize(TermSize::new(6usize, 1usize));
+        let snap = Snap::read(&term, &LIGHT, false);
+        assert_eq!(snap.rows, 1);
+        let mut only_row = [BackgroundRun::new(4..6, snap.cells[5].base_bg, 0)];
+        clip_viewport_edge(&mut only_row, snap.edge_above.as_deref(), true);
+        clip_viewport_edge(&mut only_row, snap.edge_below.as_deref(), false);
+        assert_eq!(run_quad(&only_row[0], 1).corner_radii, Corners::all(px(0.)));
+        let mut standalone = [BackgroundRun::new(4..6, snap.cells[5].base_bg, 0)];
+        clip_viewport_edge(&mut standalone, None, true);
+        assert!(!standalone[0].joined);
+        assert_eq!(run_quad(&standalone[0], 1).corner_radii, Corners::all(px(0.)));
+    }
+
+    #[test]
+    fn terminal_background_stays_flat_on_the_alternate_screen() {
+        let term = replay(b"\x1b[?1049h\x1b[42m    \r\n    ", &[]);
+        let snap = Snap::read(&term, &LIGHT, true);
+        assert!(!snap.round_backgrounds);
+        assert!(snap.overlays.is_empty());
+    }
 
     #[test]
     fn the_snapshot_repairs_theme_collisions_in_both_color_depths() {
@@ -709,6 +1114,9 @@ mod tests {
         assert_eq!((selected.fg, selected.bg), (LIGHT.selection_fg, LIGHT.selection_bg));
         assert_eq!(snap.cursor, Some((1, 0, CursorShape::Block)));
         assert_eq!((cursor.fg, cursor.bg), (LIGHT.bg, LIGHT.cursor));
+        assert_eq!(selected.base_bg, LIGHT.bg);
+        assert_eq!(cursor.base_bg, LIGHT.bg);
+        assert_eq!(snap.overlays, vec![(0, 0..1, LIGHT.selection_bg), (0, 1..2, LIGHT.cursor)]);
         // A blank keeps the color it was written in: nothing to read.
         assert_eq!((blank.c, blank.fg), (' ', 0xffffff));
         assert!(underlined_blank.flags.contains(Flags::UNDERLINE));

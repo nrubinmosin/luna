@@ -65,8 +65,8 @@ pub(crate) fn claude_settings_file(
 }
 
 /// A login session's `--settings` (the providers' `loginSession`): the
-/// core-folder deny every session carries (threat model F3) and nothing else,
-/// as inline JSON, which Claude Code reads in place of a file's path when it
+/// core-folder deny every session carries (threat model F3) and the terminal
+/// settings as inline JSON, which Claude Code reads in place of a file's path when it
 /// is wrapped in braces (2.1.319). A sign-in has no use for hooks, tools or
 /// the library, so it is given no file of Luna's at all; its id,
 /// `login:<provider>:<name>`, once named one (`hooks/login:claude:<name>.json`),
@@ -1547,6 +1547,7 @@ mod tests {
             ("permission-mode", UserAction, "--permission-mode default"),
             ("activity-hooks", Runtime, golden::claude_hooks_applied().unwrap_or_default()),
             ("core-read-deny", Boundary, "permissions.deny Read(//<core-dir>/**) in --settings <settings-file>"),
+            ("claude.auto-scroll", Runtime, "autoScrollEnabled=false in --settings"),
             ("claude.fullscreen", Runtime, "tui: fullscreen in --settings <settings-file>, CLAUDE_CODE_NO_FLICKER=1"),
             // Settings' default; the golden account has no `.claude.json`,
             // and none is made (claude/config.rs has the writes).
@@ -1846,7 +1847,7 @@ mod tests {
                 "--permission-mode",
                 "default",
                 "--settings",
-                r#"{"permissions":{"deny":["Read(//<core-dir>/**)"]},"tui":"fullscreen"}"#,
+                r#"{"autoScrollEnabled":false,"permissions":{"deny":["Read(//<core-dir>/**)"]},"tui":"fullscreen"}"#,
             ])
         );
         let envs =
@@ -1855,6 +1856,7 @@ mod tests {
         assert!(s.settings.is_none() && s.mcp.is_none() && s.instructions.is_none(), "no file of Luna's: the core's deny goes inline");
         assert_eq!(s.cwd, ACC);
         assert_eq!(s.value("core-read-deny").map(|v| v.starts_with("permissions.deny Read(//<core-dir>/**) in --settings {")), Some(true));
+        assert_eq!(s.value("claude.auto-scroll"), Some("autoScrollEnabled=false in --settings"));
         assert!(!s.keys().iter().any(|k| ["activity-hooks", "luna-tools", "notes-dir", "copy-on-select"].contains(k)), "{:?}", s.keys());
     }
 
@@ -1982,6 +1984,7 @@ mod tests {
             "permission-mode",
             "activity-hooks",
             "core-read-deny",
+            "claude.auto-scroll",
             "notes-dir",
             "agent",
             "read-only",

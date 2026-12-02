@@ -110,6 +110,8 @@ sign-in failures and usage limits according to their existing rules.
 | Composer: `❯` between two rules; cursor at the caret, hidden until the terminal reports focus | draft read off the screen; empty-prompt check does not use the cursor |
 | Ctrl+S stashes a draft; it comes back with the next prompt ("Draft restored", "draft restored" from 2.1.330); `› stashed` (`draft stashed`, dim, from 2.1.330) at the end of the row over the composer, or before ` · ` and another note, shows one is held | notices and sends stash a real draft, never over an existing stash |
 | Image paste is Alt+V | Ctrl+V with an image presses Alt+V |
+| 2.1.334 `--help` does not specify file-link rendering. The binary's Markdown renderer gates OSC 8 on terminal capability and an HTTP(S) destination. The Claude transcript fixture records relative Read paths such as `src/auth.rs` in tool arguments. Interactive file-link output was not captured | recognize printed file paths and OSC 8 targets from any program in the chat |
+| In 2.1.334 the binary reads the Boolean `autoScrollEnabled` for fullscreen scrolling through the settings stack, including the `--settings` layer. Claude Code documents the [setting](https://code.claude.com/docs/en/settings-reference#autoscrollenabled) and how it [keeps auto-follow paused](https://code.claude.com/docs/en/fullscreen#turn-off-auto-scroll) after submission. Verified from the binary and docs | pass `autoScrollEnabled: false` in each launch's `--settings` so a Luna delivery or the person's own submission keeps the fullscreen transcript where they scrolled |
 | `\` before Enter is a line break, not a submit | the draft counter knows it |
 
 ### Versions
@@ -268,6 +270,8 @@ Luna needs no extra grant for Claude Code helpers.
 | Composer `›` down to the first blank row, with a dim placeholder | draft read off the screen |
 | Image paste is Ctrl+V; no draft stash | sends wait for a draft to be sent or cleared |
 | `-c tui.terminal_title=["thread-id"]` puts the thread id in the window title (OSC 0/2) | which rollout is ours |
+| 0.172.0 handles ordinary Markdown file references within its TUI. Its [tagged source](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/tui/src/terminal_hyperlinks.rs) exports OSC 8 file URIs for trusted destinations such as viewed local images. The code-mode fixture also contains a `file:///` working directory in structured output | recognize visible paths and local OSC 8 file targets |
+| In 0.172.0 an inline resize reflow can clear the screen and purge saved history (ED 2 and ED 3), then replay the transcript. A jump on delivery at fixed geometry remains unconfirmed. Read in the [tagged resize source](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/tui/src/app/resize_reflow.rs) and [terminal clear sequence](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/tui/src/custom_terminal.rs) | The terminal processes both escape sequences as emitted. |
 
 ### Windows sandbox (all)
 

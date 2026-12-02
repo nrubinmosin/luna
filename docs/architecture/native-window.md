@@ -1095,6 +1095,41 @@ So a burst costs a frame a wait of one chunk's parse at most, never the
 parsing, and an idle session wakes nothing: the cursor is steady and nothing
 else moves, so no timer runs and an idle pane draws no frame.
 
+**File links.** While Ctrl (Cmd on macOS) is held, prepaint looks for a file
+reference under the pointer in the same grid snapshot it draws. It accepts
+local `file:///` targets, including OSC 8 links, and displays the resolved
+path separately from the label. The strip spells non-ASCII and control characters with
+escapes. It wraps to the pane width and a modified wheel scroll reveals
+any additional lines. Plain references can span fully visible wrapped rows
+and include a line and column. Once the grid reaches its history limit,
+the oldest retained row is treated as potentially clipped even after a
+resize. The pane captures the launch folder or the worktree
+already known when it asks for the session. That folder anchors relative
+paths regardless of a later `cd`. Parent traversal is refused.
+
+Hover reads only the terminal grid. A modified click has to reach the same
+target on press and release. The native host checks it through held handles
+off the UI thread, then the pane emits `OpenFile { path, line }` on success.
+The current stub logs the request and briefly says the viewer comes in a
+later build. A failed check shows a short notice.
+
+The viewer's `read_text_file` call is also local to the window process.
+It reads from the checked file handle, up to 2 MiB, and returns text, line
+count, UTC modification time and an optional encoding note. It strips a
+UTF-8 BOM, decodes UTF-16 LE or BE when marked with a BOM, and uses
+Windows-1252 for other bytes that fail UTF-8. The click uses the same checks
+without constructing decoded display text. The
+[threat model](../security/threat-model.md#b2-window-process-to-core-process-the-cores-endpoint-endpoint-ipcrs-and-the-windows-own-commands-nativers)
+describes the path restrictions.
+
+**Background blocks.** The background pass joins same-color runs in
+adjacent rows. Identical spans make one quad. Adjacent colors share a
+square seam, and rounding is confined to the outer outline where it meets
+the default background. The pass walks two rows of runs at a time and
+checks the grid rows just beyond the viewport for continuation. It keeps
+an edge square where no neighboring grid row is available. Selection,
+block cursor overlays, and the alternate screen use square fills.
+
 **Bounds.** Nothing the program writes makes the pane grow without limit
 (`parser.rs` `Budget`): output held or queued for the parser past 16 MiB, and
 replies to its queries waiting for the window's thread past 1 MiB, are

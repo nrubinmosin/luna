@@ -116,6 +116,10 @@ pub mod cmd {
     /// name }]`, as `event::PTY_REMOVING` lists them: asked as a core comes
     /// up, a window having heard none of the events before it.
     pub const WORKTREE_REMOVALS: &str = "worktree_removals";
+    /// `{ path }`, answered with whether the viewer can read it as local text.
+    pub const CHECK_FILE_LINK: &str = "check_file_link";
+    /// `{ path }`, answered with `{ text, lineCount, modified, encodingNote }`.
+    pub const READ_TEXT_FILE: &str = "read_text_file";
 
     /// Called, each one the host must answer (a test in luna_lib holds its
     /// dispatch to this list).
@@ -133,6 +137,8 @@ pub mod cmd {
         SESSIONS_META,
         SAVED_TITLE,
         WORKTREE_REMOVALS,
+        CHECK_FILE_LINK,
+        READ_TEXT_FILE,
     ];
     /// Sent, each one the host must take (held so by the same test).
     pub const SENT: &[&str] = &[SET_WINDOW_THEME, WRITE_SESSION, RESIZE_SESSION, SAVE_WINDOW_STATE];

@@ -50,6 +50,13 @@ pub(crate) enum EntryKind {
     Link,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileAccess {
+    Read,
+    View,
+    Move,
+}
+
 /// A link, a junction or another reparse point, where a plain folder or file
 /// was asked for.
 fn not_plain(name: &str) -> io::Error {
@@ -89,16 +96,39 @@ impl Dir {
 
     /// Starts an identity walk at a validated filesystem root.
     pub(crate) fn comparison_root(path: &Path) -> io::Result<Dir> {
-        let file = sys::comparison_root(path)?;
+        Self::walk_root(path, false)
+    }
+
+    pub(crate) fn viewer_root(path: &Path) -> io::Result<Dir> {
+        Self::walk_root(path, true)
+    }
+
+    fn walk_root(path: &Path, viewing: bool) -> io::Result<Dir> {
+        let file = sys::comparison_root(path, viewing)?;
         sys::plain_dir(&file).map_err(|_| not_plain(&path.to_string_lossy()))?;
+        if viewing {
+            sys::viewer_volume(&file)?;
+        }
         Ok(Dir { file })
     }
 
     /// Opens a single normal path component with only the access needed to
     /// walk and compare directories. The caller supplies the component.
     pub(crate) fn comparison_child(&self, name: &str) -> io::Result<Dir> {
-        let file = sys::comparison_child(&self.file, name)?;
+        self.walk_child(name, false)
+    }
+
+    pub(crate) fn viewer_child(&self, name: &str) -> io::Result<Dir> {
+        one_name(name)?;
+        self.walk_child(name, true)
+    }
+
+    fn walk_child(&self, name: &str, viewing: bool) -> io::Result<Dir> {
+        let file = sys::comparison_child(&self.file, name, viewing)?;
         sys::plain_dir(&file).map_err(|_| not_plain(name))?;
+        if viewing {
+            sys::viewer_volume(&file)?;
+        }
         Ok(Dir { file })
     }
 
@@ -189,12 +219,17 @@ impl Dir {
     /// held by the handle's own word to a plain file (no link, no reparse
     /// point, no FIFO waited on); None where nothing is there.
     pub fn open_file(&self, name: &str) -> io::Result<Option<File>> {
-        one_name(name)?;
-        self.open_file_with(name, false)
+        self.open_file_with(name, FileAccess::Read)
     }
 
-    fn open_file_with(&self, name: &str, moving: bool) -> io::Result<Option<File>> {
-        let file = match sys::open_file(&self.file, name, moving) {
+    /// Like `open_file`, with the viewer's local-filesystem policy.
+    pub(crate) fn viewer_file(&self, name: &str) -> io::Result<Option<File>> {
+        self.open_file_with(name, FileAccess::View)
+    }
+
+    fn open_file_with(&self, name: &str, access: FileAccess) -> io::Result<Option<File>> {
+        one_name(name)?;
+        let file = match sys::open_file(&self.file, name, access) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             #[cfg(unix)]
@@ -204,12 +239,14 @@ impl Dir {
         if !sys::plain_file(&file)? {
             return Err(not_plain(name));
         }
+        if access == FileAccess::View {
+            sys::viewer_volume(&file)?;
+        }
         Ok(Some(file))
     }
 
     pub(crate) fn move_file(&self, from: &str, target: &Dir, to: &str) -> io::Result<()> {
-        one_name(from)?;
-        let file = self.open_file_with(from, true)?.ok_or(io::ErrorKind::NotFound)?;
+        let file = self.open_file_with(from, FileAccess::Move)?.ok_or(io::ErrorKind::NotFound)?;
         self.rename(target, &file, from, to, false)
     }
 
@@ -324,24 +361,41 @@ mod sys {
         std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0).custom_flags(flags).open(path)
     }
 
-    pub fn comparison_root(path: &Path) -> io::Result<File> {
+    fn comparison_share(viewing: bool) -> FILE_SHARE_MODE {
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        if viewing {
+            share | FILE_SHARE_DELETE
+        } else {
+            share
+        }
+    }
+
+    pub fn comparison_root(path: &Path, viewing: bool) -> io::Result<File> {
         std::fs::OpenOptions::new()
             .access_mode(FILE_TRAVERSE.0 | FILE_READ_ATTRIBUTES.0)
-            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .share_mode(comparison_share(viewing).0)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(path)
     }
 
-    pub fn comparison_child(parent: &File, name: &str) -> io::Result<File> {
+    pub fn comparison_child(parent: &File, name: &str, viewing: bool) -> io::Result<File> {
         create(
             parent,
             &wide(name),
             FILE_TRAVERSE.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            comparison_share(viewing),
             FILE_OPEN,
             FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             None,
         )
+    }
+
+    pub fn viewer_volume(file: &File) -> io::Result<()> {
+        let resolved = crate::desktop::volume::final_path(file)?;
+        if crate::desktop::volume::is_remote(&resolved) {
+            return Err(io::Error::other("the file viewer needs a local volume"));
+        }
+        Ok(())
     }
 
     pub fn same_directory(a: &File, b: &File) -> bool {
@@ -511,11 +565,11 @@ mod sys {
         )
     }
 
-    pub fn open_file(parent: &File, name: &str, moving: bool) -> io::Result<File> {
+    pub fn open_file(parent: &File, name: &str, access: super::FileAccess) -> io::Result<File> {
         create(
             parent,
             &wide(name),
-            FILE_GENERIC_READ.0 | if moving { DELETE.0 } else { 0 },
+            FILE_GENERIC_READ.0 | if access == super::FileAccess::Move { DELETE.0 } else { 0 },
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
             FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
@@ -777,14 +831,62 @@ mod sys {
     const COMPARISON_ACCESS: libc::c_int = libc::O_RDONLY;
     const COMPARISON_FLAGS: libc::c_int = COMPARISON_ACCESS | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
-    pub fn comparison_root(path: &Path) -> io::Result<File> {
+    pub fn comparison_root(path: &Path, _viewing: bool) -> io::Result<File> {
         std::fs::OpenOptions::new().read(true).custom_flags(COMPARISON_FLAGS).open(path)
     }
 
-    pub fn comparison_child(parent: &File, name: &str) -> io::Result<File> {
+    pub fn comparison_child(parent: &File, name: &str, _viewing: bool) -> io::Result<File> {
         let name = c(name)?;
         // SAFETY: the held folder's descriptor and a NUL-terminated name.
         own(unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), COMPARISON_FLAGS) })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn viewer_local_type(kind: libc::c_long) -> bool {
+        // Linux's magic.h. FUSE includes network clients such as SSHFS.
+        const REFUSED: &[u32] = &[
+            0x0187,
+            0x9fa0,
+            0x6265_6572, // autofs, proc, sysfs
+            0x5346_414f,
+            0x6b41_4653,
+            0x6969,
+            0x564c, // AFS, NFS, NCP
+            0x517b,
+            0xff53_4d42,
+            0xfe53_4d42, // SMB, CIFS, SMB2
+            0x00c3_6400,
+            0x7375_7245,
+            0x0102_1997,
+            0x6573_5546, // Ceph, Coda, 9P, FUSE
+        ];
+        !REFUSED.contains(&(kind as u32))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn viewer_volume(file: &File) -> io::Result<()> {
+        let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: an open descriptor and a writable statfs buffer.
+        last(unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) }, ())?;
+        // SAFETY: fstatfs succeeded and initialized the buffer.
+        let info = unsafe { info.assume_init() };
+        #[cfg(target_os = "linux")]
+        let local = viewer_local_type(info.f_type);
+        #[cfg(target_os = "macos")]
+        let local = {
+            let fs = info.f_fstypename.iter().map(|&ch| ch as u8).take_while(|&ch| ch != 0);
+            info.f_flags & (libc::MNT_LOCAL as u32 | libc::MNT_AUTOMOUNTED as u32) == libc::MNT_LOCAL as u32
+                && !fs.eq(b"autofs".iter().copied())
+        };
+        if !local {
+            return Err(io::Error::other("the file viewer needs a local, non-automounted filesystem"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn viewer_volume(_: &File) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "cannot verify a local filesystem"))
     }
 
     pub fn same_directory(a: &File, b: &File) -> bool {
@@ -839,8 +941,34 @@ mod sys {
         open_dir_at(parent, &c(name)?)
     }
 
-    pub fn open_file(parent: &File, name: &str, _moving: bool) -> io::Result<File> {
+    pub fn open_file(parent: &File, name: &str, access: super::FileAccess) -> io::Result<File> {
         let name = c(name)?;
+        #[cfg(target_os = "linux")]
+        if access == super::FileAccess::View {
+            // O_PATH checks the leaf without activating an automount or
+            // opening a device. Reopen the same inode through our descriptor.
+            let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // SAFETY: the held directory and NUL-terminated name.
+            let leaf = own(unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) })?;
+            if !plain_file(&leaf)? {
+                return Err(super::not_plain(&name.to_string_lossy()));
+            }
+            viewer_volume(&leaf)?;
+            return File::open(format!("/proc/self/fd/{}", leaf.as_raw_fd()));
+        }
+        #[cfg(not(target_os = "linux"))]
+        if access == super::FileAccess::View {
+            // Avoid opening a visible special file for the viewer. The
+            // no-follow open and subsequent handle check still guard a swap.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: the held directory, NUL-terminated name, and writable stat buffer.
+            if unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), &raw mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+                return Err(super::not_plain(&name.to_string_lossy()));
+            }
+        }
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
         // SAFETY: the held folder's descriptor and a NUL-terminated name.
         own(unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) })
@@ -942,7 +1070,7 @@ mod sys {
             if !super::settings_temp(text, prefix) {
                 continue;
             }
-            let Ok(file) = open_file(dir, text, false) else { continue };
+            let Ok(file) = open_file(dir, text, super::FileAccess::Read) else { continue };
             if plain_file(&file)? && super::stale_temp(&file)? {
                 remove_staged(dir, &file, text);
             }
@@ -1106,10 +1234,13 @@ mod sys {
     pub fn open_path(_: &Path, _: bool) -> io::Result<File> {
         none()
     }
-    pub fn comparison_root(_: &Path) -> io::Result<File> {
+    pub fn comparison_root(_: &Path, _: bool) -> io::Result<File> {
         none()
     }
-    pub fn comparison_child(_: &File, _: &str) -> io::Result<File> {
+    pub fn comparison_child(_: &File, _: &str, _: bool) -> io::Result<File> {
+        none()
+    }
+    pub fn viewer_volume(_: &File) -> io::Result<()> {
         none()
     }
     pub fn same_directory(_: &File, _: &File) -> bool {
@@ -1144,7 +1275,7 @@ mod sys {
     pub fn entries(_: &File) -> io::Result<Vec<(String, super::EntryKind)>> {
         none()
     }
-    pub fn open_file(_: &File, _: &str, _: bool) -> io::Result<File> {
+    pub fn open_file(_: &File, _: &str, _: super::FileAccess) -> io::Result<File> {
         none()
     }
     pub fn create_new(_: &File, _: &str, _: bool) -> io::Result<File> {
@@ -1161,6 +1292,15 @@ mod sys {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_viewer_refuses_autofs_and_network_filesystem_types() {
+        for kind in [0x0187, 0x6969, 0xff53_4d42, 0x6573_5546] {
+            assert!(!sys::viewer_local_type(kind));
+        }
+        assert!(sys::viewer_local_type(0xef53));
+    }
+
     use super::*;
     use std::io::{Read, Write};
 

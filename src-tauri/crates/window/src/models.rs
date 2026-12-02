@@ -197,7 +197,7 @@ impl Models {
     }
 
     /// Every pane open, the ones gone let go of.
-    fn all_panes(&self) -> Vec<Entity<TermPane>> {
+    pub(crate) fn all_panes(&self) -> Vec<Entity<TermPane>> {
         let mut panes = self.panes.borrow_mut();
         panes.retain(|p| p.upgrade().is_some());
         panes.iter().filter_map(WeakEntity::upgrade).collect()
