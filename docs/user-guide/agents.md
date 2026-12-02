@@ -128,10 +128,12 @@ can type into it and answer its model's questions with `scope: "all"`
   Helpers another chat started never color it.
 - A click on that tag opens the chat's helpers, **Background helpers of this
   chat (N)**, hanging just under the tag (over it where a low window leaves
-  more room above); the status bar's **background** count opens every chat's,
-  **Background helpers (N)**, standing over the count. A click anywhere
-  outside it closes it, as Esc does. It has two tabs, **Working** and **Idle**,
-  with their counts: Working first when any works, asking helpers at its head.
+  more room above). The aqua helper count in the status bar opens
+  **Background helpers (N)** for every chat. Click the yellow **waiting for
+  you** pill to open directly to **Waiting**, where the helpers that need
+  an answer or permission are listed. **Working** lists turns that are
+  running. **Idle** includes helpers between turns, helpers with jobs
+  left running, and gone helpers. Click outside the popover or press Esc to close it.
   Each helper is a card: a capsule with its state (**WORKING**, **WAITING**
   when it asks, **JOB RUNS** between turns with a job it started still
   running, **IDLE**) and how long its turn has run, its name, its model,

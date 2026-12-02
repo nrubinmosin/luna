@@ -30,7 +30,7 @@
 //!   to read; `awake on` / `awake off`: the keep-awake switch; `arm 1800`:
 //!   the shutdown rule armed with that quiet time (the test build only ever
 //!   dry-runs it); `disarm`: the rule off, and a countdown with it; `waiting`:
-//!   the status bar's Waiting click; `background`: its Background button.
+//!   the status bar's waiting-chat count; `background`: its working helper pill.
 //! - `orphans show`, `orphans kill-all`, `orphans kill`, `orphans keep`: the
 //!   orphan line's button of that name pressed (status/orphan.rs `press`),
 //!   only once a frame has drawn it and while the line still would: Kill and
@@ -170,6 +170,7 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
             }
             #[cfg(windows)]
             "frosted-title-bar" => log::warn!("drive: frosted-title-bar active={}", crate::desktop::frosted_title_bar_active(window)),
+            // The status bar's working helper pill.
             "background" => {
                 let ws = view.read(cx).models().workspace.clone();
                 match ws.read(cx).seams.helpers.clone() {

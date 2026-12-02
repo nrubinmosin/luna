@@ -1214,10 +1214,11 @@ fn the_helpers_popover_lists_a_chats_helpers_and_nothing_else(cx: &mut TestAppCo
     d.cx.update(|window, cx| super::open_helpers(Some("c-parser"), window, cx));
     d.settle();
     assert_eq!(d.name(), Some("helpers"));
-    // Working tab first: the asking one, then the one at work.
-    assert!(d.drawn("helper-h-review") && d.drawn("helper-h-sub"));
+    assert!(d.drawn("helper-h-review") && !d.drawn("helper-h-sub"));
     assert!(!d.drawn("helper-h-done"), "the idle one is under its tab");
     assert!(!d.drawn("helper-h-loose"), "another chat's helper is not listed");
+    d.drive("helpers", "tab waiting");
+    assert!(d.drawn("helper-h-sub") && !d.drawn("helper-h-review"));
     d.drive("helpers", "tab idle");
     assert!(d.drawn("helper-h-done") && !d.drawn("helper-h-review"));
     // With no chat named: all of them.
@@ -1395,7 +1396,9 @@ fn a_helpers_row_and_view_say_who_manages_and_watches_it(cx: &mut TestAppContext
     let mut d = open(cx);
     d.cx.update(|window, cx| super::open_helpers(None, window, cx));
     d.settle();
-    assert!(d.drawn("helper-marks-h-review") && d.drawn("helper-marks-h-sub"));
+    assert!(d.drawn("helper-marks-h-review"));
+    d.drive("helpers", "tab waiting");
+    assert!(d.drawn("helper-marks-h-sub"));
     d.drive("helpers", "tab idle");
     assert!(d.drawn("helper-marks-h-done"), "managed by chat Parser, watched by the notes chat");
     d.drive("helpers", "watch h-done");

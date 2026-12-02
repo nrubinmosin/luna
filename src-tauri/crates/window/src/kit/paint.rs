@@ -149,6 +149,16 @@ impl Gel {
         Gel::new(c(gb::GRAY), c(gb::LIGHT3), Some(c(gb::LIGHT4)), c(gb::LIGHT2), c(gb::DARK4), p.on_status, true)
     }
 
+    /// The signed-out pill's saturate(.35), mixed in sRGB as in the mockup.
+    pub fn muted(mut self) -> Self {
+        for color in [&mut self.c1, &mut self.c2, &mut self.c2s, &mut self.c3, &mut self.rim] {
+            let rgb = color.to_rgb();
+            let gray = 0.213 * rgb.r + 0.715 * rgb.g + 0.072 * rgb.b;
+            *color = mix(*color, gpui::Rgba { r: gray, g: gray, b: gray, a: rgb.a }.into(), 0.65);
+        }
+        self
+    }
+
     /// The gel of a fill `p` names, with its own text (the status colors
     /// and the red).
     pub fn of_fill(p: &Palette, fill: Hsla) -> Gel {

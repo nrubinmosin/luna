@@ -174,8 +174,11 @@ impl AccountsPanel {
             return;
         }
         let args = json!({ "provider": a.provider, "name": a.name, "allowed": allowed });
-        self.run(cmd::SET_AGENT_ACCOUNT, args, cx, |v, list, _| {
+        self.run(cmd::SET_AGENT_ACCOUNT, args, cx, |v, list, cx| {
             v.blocked = serde_json::from_value(list).ok();
+            if let Some(blocked) = v.blocked.clone() {
+                v.models.status.update(cx, |status, cx| status.set_blocked(blocked, cx));
+            }
         });
     }
 

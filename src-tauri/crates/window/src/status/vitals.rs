@@ -21,6 +21,7 @@ use super::updates::{self, UNSAVED, Update};
 use super::usage::{self, Cadence, Round, Usage};
 use super::{cmd, power};
 use crate::desktop::{self, CORE_CHANGED, CoreId, UpdateCheck, UpdateProgress};
+use crate::dialogs::rows::HelperCounts;
 use crate::dto::LinkState;
 use crate::host::Host;
 use crate::models::CoreLink;
@@ -63,7 +64,7 @@ pub fn provider_key(p: Provider) -> &'static str {
 pub struct Counts {
     pub working: usize,
     pub waiting: usize,
-    pub background: usize,
+    pub idle: usize,
 }
 
 /// What the update's confirmation tells the person of the sessions, and the
@@ -196,6 +197,7 @@ pub struct Vitals {
     gap: Duration,
 
     counts: Counts,
+    helpers: HelperCounts,
     power: PowerState,
     /// A state of the core's power rule has come since the core was last up:
     /// without one the chip says the rule is not known.
@@ -207,6 +209,8 @@ pub struct Vitals {
     cancel_failed: Option<String>,
     clis: Vec<CliStatus>,
     accounts: Vec<Usage>,
+    blocked: Vec<String>,
+    blocked_lookup: Option<Task<()>>,
     /// The accounts the workspace listed, by provider, name and path.
     listed: Vec<(Provider, String, String)>,
     cadence: Cadence,
@@ -215,8 +219,6 @@ pub struct Vitals {
     /// When a check last found this build the newest (epoch ms), for the
     /// Settings' Updates page.
     current_at: Option<u64>,
-    /// The workspace has listed the accounts, even if there are none.
-    accounts_loaded: bool,
     orphans: Vec<Orphan>,
     /// The chats the last look for orphans was told of.
     scanned_for: Option<Vec<String>>,
@@ -323,18 +325,20 @@ impl Vitals {
             now_ms: system_ms(),
             gap: usage::GAP,
             counts: Counts::default(),
+            helpers: HelperCounts::default(),
             power: PowerState::default(),
             power_known: false,
             power_rev: 0,
             cancel_failed: None,
             clis: Vec::new(),
             accounts: Vec::new(),
+            blocked: Vec::new(),
+            blocked_lookup: None,
             listed: Vec::new(),
             cadence: Cadence::default(),
             update: Update::Idle,
             checking: false,
             current_at: None,
-            accounts_loaded: false,
             orphans: Vec::new(),
             scanned_for: None,
             scanning: false,
@@ -418,6 +422,28 @@ impl Vitals {
         self.counts
     }
 
+    pub fn helpers(&self) -> HelperCounts {
+        self.helpers
+    }
+
+    pub fn agents_blocked(&self, account: &Usage) -> bool {
+        self.blocked.contains(&format!("{}/{}", provider_key(account.provider), account.name))
+    }
+
+    pub fn set_blocked(&mut self, blocked: Vec<String>, cx: &mut Context<Self>) {
+        // A settings change supersedes the last poll even if that poll is
+        // still waiting for its answer.
+        self.blocked_lookup = None;
+        self.take_blocked(blocked, cx);
+    }
+
+    fn take_blocked(&mut self, blocked: Vec<String>, cx: &mut Context<Self>) {
+        if self.blocked != blocked {
+            self.blocked = blocked;
+            cx.notify();
+        }
+    }
+
     pub fn power(&self) -> &PowerState {
         &self.power
     }
@@ -433,12 +459,7 @@ impl Vitals {
         self.accounts.iter().find(|a| a.provider == provider && a.name == name).is_some_and(Usage::signed_out)
     }
 
-    /// Whether the accounts have been listed: before that the bar says
-    /// nothing of them, after it and with none, that there are none.
-    pub fn accounts_loaded(&self) -> bool {
-        self.accounts_loaded
-    }
-
+    /// The time of the last usage update, as the bar reads reset times.
     pub fn now_ms(&self) -> u64 {
         self.now_ms
     }
@@ -523,7 +544,7 @@ impl Vitals {
             .accounts
             .iter()
             .map(|a| {
-                let windows: Vec<String> = a.windows.iter().map(|w| format!("{} {}%", w.short, (w.used * 100.).round())).collect();
+                let windows: Vec<String> = a.windows.iter().map(|w| format!("{} {}%", w.short, usage::percent(w))).collect();
                 format!("{}/{} {:?} [{}]", provider_key(a.provider), a.name, a.sync, windows.join(", "))
             })
             .collect();
@@ -575,12 +596,14 @@ impl Vitals {
             match ws.shown_status(c, cx) {
                 Status::Working => counts.working += 1,
                 Status::Waiting => counts.waiting += 1,
-                Status::Background => counts.background += 1,
-                Status::Resting | Status::NoCore => {}
+                Status::Resting => counts.idle += 1,
+                Status::Background | Status::NoCore => {}
             }
         }
-        if counts != self.counts {
+        let helpers = if self.core_up(cx) && ws.helpers_known() { ws.helper_counts(None) } else { HelperCounts::default() };
+        if counts != self.counts || helpers != self.helpers {
             self.counts = counts;
+            self.helpers = helpers;
             self.notify(cx);
         }
     }
@@ -594,14 +617,10 @@ impl Vitals {
             (listed, ws.loaded_yet())
         };
         self.recount(cx);
-        if let Some(listed) = listed {
-            if !self.accounts_loaded {
-                self.accounts_loaded = true;
-                self.notify(cx);
-            }
-            if listed != self.listed {
-                self.set_accounts(listed, cx);
-            }
+        if let Some(listed) = listed
+            && listed != self.listed
+        {
+            self.set_accounts(listed, cx);
         }
         // A chat list that has loaded, or changed, says which sessions have
         // a chat; one not loaded yet would make every session an orphan.
@@ -726,6 +745,7 @@ impl Vitals {
     /// round a minute on when every account has numbers, later when not.
     fn start_polling(&mut self, cx: &mut Context<Self>) {
         self._poll = None;
+        self.blocked_lookup = None;
         self.cadence = Cadence::default();
         if self.accounts.is_empty() {
             return;
@@ -733,8 +753,15 @@ impl Vitals {
         let gap = self.gap;
         self._poll = Some(cx.spawn(async move |this, cx| {
             loop {
-                let Ok(todo) = this.update(cx, |this, _| this.accounts.iter().map(|a| (a.provider, a.path.clone())).collect::<Vec<_>>())
-                else {
+                let Ok(todo) = this.update(cx, |this, cx| {
+                    let answer = this.host.call(cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
+                    this.blocked_lookup = Some(cx.spawn(async move |this, cx| {
+                        if let Some(blocked) = answer.await.ok().and_then(|list| serde_json::from_value(list).ok()) {
+                            let _ = this.update(cx, |this, cx| this.take_blocked(blocked, cx));
+                        }
+                    }));
+                    this.accounts.iter().map(|a| (a.provider, a.path.clone())).collect::<Vec<_>>()
+                }) else {
                     return;
                 };
                 let mut server_wait = 0;
@@ -792,13 +819,13 @@ impl Vitals {
             return 0;
         }
         let wait = round.as_ref().and_then(|r| r.rate_limited).unwrap_or(0);
-        let before = self.reset_words();
+        let before = self.reset_minutes();
         self.now_ms = (self.clock)();
         let changed = self.accounts.iter_mut().find(|a| a.path == path).is_some_and(|a| a.apply(round));
         // The countdowns are as old as the last answer: a changed reading, or
         // a minute rolled over, is a redraw; nothing else is, the time the
         // numbers were taken included.
-        if changed || self.reset_words() != before {
+        if changed || self.reset_minutes() != before {
             self.notify(cx);
         }
         // That time is the agents' to see: sent when it moved, as a reading
@@ -807,9 +834,14 @@ impl Vitals {
         wait
     }
 
-    fn reset_words(&self) -> Vec<String> {
-        let now = self.now_ms;
-        self.accounts.iter().flat_map(|a| a.windows.iter().map(move |w| usage::fmt_reset(w.reset_at.as_deref(), now))).collect()
+    fn reset_minutes(&self) -> Vec<i64> {
+        let now = self.now_ms as i64;
+        self.accounts
+            .iter()
+            .filter(|a| a.signed_in)
+            .flat_map(|a| a.windows.iter().filter_map(|w| w.reset_at.as_deref().and_then(usage::parse_instant)))
+            .map(|at| if at <= now { -1 } else { (at - now) / 60_000 })
+            .collect()
     }
 
     /// Each account's usage to the core, as `luna_account_list` hands it to

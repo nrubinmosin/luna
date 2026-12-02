@@ -290,7 +290,7 @@ on from it. Views observe the models they show:
 | `banner.rs` | the core banner | `CoreLink`, `Shell` |
 | `sidebar.rs` | the board's chats by folder (a folder's + opens the new-chat dialog on its path), its edge's grip, or the collapsed strip | `Workspace`, `Shell` |
 | `board.rs` | the panes in their layout, their title bars and menus, the peek | `Workspace`, `Shell` |
-| `status/bar.rs` `StatusBar` | counts, accounts with meters, the update, CLI and power chips, Settings, and the panels over them (below) | `Vitals`, `Shell` |
+| `status/bar.rs` `StatusBar` | chat and helper counts, account pills, the update, CLI and power chips, and their popovers | `Vitals`, `Shell` |
 | `status/orphan.rs` `OrphanLine` | the orphan line and its rows | `Vitals` (its count and asking, the rows while listed), `Shell` |
 | `term/` `TermPane` | one session's terminal (below) | `CoreLink`, `Shell`; its parser |
 | `panels/` `PanelLayer` | the library, settings or accounts window up, over a scrim | `Shell`; each panel what it shows |
@@ -372,9 +372,9 @@ minimum is not but the small screens it is run on are (down to 683x400, a
 1366x800 screen at 200%), and what does not fit gathers under a "..." or the
 Menu instead of leaving the window: the title bar's Clear board and
 Auto-tile become rows of its Menu's list (same selectors, drawn once it is
-open); the status bar says its counts as "work", "wait" and "bg", and puts
-the update's and the CLIs' chips in a list over a "..." button (`more_menu`;
-`status-more`), keeping the accounts a field and Settings in reach. A pane's
+open). The status bar shortens the working and waiting chat labels and puts the
+update and CLI chips in a list over a "..." button. Account pills that no
+longer fit go into "+N". A pane's
 title bar shows its ID and Take off the board buttons and its details
 (model, account, context) only where the pane is `ROOMY_BAR` wide, and its
 Delete (`×`) only where it is `DELETE_BAR` wide, which a pane of two at the
@@ -815,8 +815,9 @@ black text; a count with nothing in it is a plain sunken reading.
 
 | Surface | From the host | Does |
 | --- | --- | --- |
-| Counts | the chats' status in `Workspace` (`shown_status`: the core's lifecycle record of the session from the power state where it has one, given by `Vitals::recount` through `Workspace::set_lives`, else the chat's own; none while the core is not up), the same word a sidebar row and a pane's title show | Waiting calls `Workspace::next_waiting`, as Ctrl+Shift+W does; Background opens the helpers popover for every chat (`Seams::helpers`, plugged by `DialogLayer`) |
-| Accounts | `list_accounts` (the workspace's list), `account_limits` / `codex_limits` per account, and what the Accounts window reads (`Vitals::took_limits`) | the dot, provider tag, name and per window its key (5H, W, a model's initial), meter, percent and time to reset |
+| Chat counts | `Workspace::shown_status`, using the core's session lifecycle where available | Dots count working, waiting, and resting chats. Waiting calls `Workspace::next_waiting`, as Ctrl+Shift+W does. |
+| Helper pills | `Workspace::helper_counts` over the core's helper list | The working pill opens the helpers popover for every chat. The waiting pill appears for pending questions and permissions and opens the Waiting tab. `kit::helper_pills` draws the two faces for the status bar and pane headers. |
+| Accounts | `list_accounts`, `account_limits` and `codex_limits`, and the Accounts window's refreshes (`Vitals::took_limits`). `agent_blocked_accounts` is read each round. The Accounts switch supplies its answer immediately and supersedes a pending poll. | Each provider gel holds the name, status dot and fullest reported limit. The bounded name uses an ellipsis. GPUI tooltips show every reported window as text lines. A width budget keeps whole pills in the bar and puts the remainder in a scrollable **+N** popover. |
 | Luna update | `update_check` once at start, `update://progress`, `update_download`, `update_install { generation, reason, anyway, core }`, `stop_all_sessions { core, confirmed }`, `update_called_off` | the chip and its confirmation, the bar's own panel, which the Settings' Update... opens too |
 | CLIs | `cli_status` at start and `cli://status` | a chip per provider while its update pass downloads (loud while it is the first) or has failed (a click runs `cli_update_now`) |
 | Power | `power_state` each time the core comes up, `power://state`, `set_keep_awake`, `arm_power_off`, `disarm_power_off`; `tray_awake` goes out | the chip, its panel, the countdown's Cancel (Retry after one that failed); "power: no core" while the core is out of reach |
@@ -830,6 +831,16 @@ holds `status::cmd::CALLED` to what native.rs answers. `account_limits`,
 own, so native/panels.rs lists them in `OWN` (the first two over each
 provider's `fetch_limits`, on the call's own thread, their path checked as an
 account's); the rest go to the core.
+
+The status bar puts whole accounts under **+N** as space runs out. The
+helper pills keep their full labels. A long power label can shrink with an
+ellipsis and its full text on hover. The mockup's error count has no
+workspace-wide chat status to read. A pane shows its own launch or exit
+error. The mockup's Background pill represents helpers, whose turns now
+appear under Working or Waiting. With zero accounts the bar shows no account
+control. Both themes use the dark inset meter track from the mockup.
+The GPUI tooltip lists all reported windows with a two-unit countdown and
+local weekday and time. The pill uses one unit.
 
 **Nothing ticks.** The bar redraws when what it shows changed (the model
 notifies only then), and the one clock is the power countdown's: while
@@ -1075,7 +1086,7 @@ the install again, except a refusal because another offer is up now
 list is written as memory has it, and a place held back is kept. The tests
 hold each of these paths, the download and the stop included.
 
-The Background count uses `Workspace::seams.helpers` to open the helpers
+The working helper pill uses `Workspace::seams.helpers` to open the helpers
 popover for every chat through `DialogLayer`. Every install goes
 through the bar's update panel and `Vitals::install`, so each one freezes
 the list, stops the sessions for another core and has the write confirmed
@@ -1657,10 +1668,10 @@ it closes, the keyboard goes back to the terminal it belongs in.
   Worktree removal is up to the CLI (ADR-0030). Passing a helper to another
   chat is cut.
 - **Helpers popover** (`helpers.rs`): `DialogLayer::open_helpers(chat, opener)` opens it,
-  for the status bar's Background count (all of them, through
+  for the status bar's working helper pill (all of them, through
   `Seams::helpers`) and a pane's helpers chip (that chat's, through
-  `dialogs::open_helpers_from`): a chat's helpers (its helpers' helpers with
-  them), or all of them with no chat. It hangs from the control that opened
+  `dialogs::open_helpers_from`). `dialogs::open_waiting_helpers_from`
+  selects Waiting when the yellow pill opens the popover. It hangs from the control that opened
   it: each opener carries `dialogs::opener(owner, name)` (a pane's chip
   named by its pane and chat, `pane_opener`), which marks it there as its
   view renders and notes its bounds as it is laid out; the view's render
@@ -1686,8 +1697,10 @@ it closes, the keyboard goes back to the terminal it belongs in.
   `event::HELPERS`). A chat whose turn is over while helpers under it still
   owe it an answer reads `background`: the core's power state counts them per
   session (`SessionLife::helpers`, from the agents' registry,
-  `agents::helpers_owing`), and `SessionActivity::status` folds them in. Working and Idle tabs
-  (`kit::segmented`), the asking ones first; each helper is a `kit::card`
+  `agents::helpers_owing`), and `SessionActivity::status` folds them in.
+  The Working tab lists running turns, Waiting lists questions and
+  permissions, and Idle includes jobs left running and gone helpers.
+  Each helper is a `kit::card`
   built from the kit alone: a capsule in its state's status fill
   (`Helper::status`, as a chat's status is colored) with its turn's length
   (`turn_line`), its name, setup, what it does now (`now_line`: when it was
@@ -1967,7 +1980,7 @@ and the same with the "..." list open (`status-more`),
 the update's confirmation (`status-update-panel`) and its
 refusal as unsaved (`status-update-unsaved`), a countdown with its Cancel
 (`status-countdown`), the power panel (`status-power-panel`), five accounts
-giving detail up (`status-accounts-many`), and the orphan line, as it asks
+moving whole pills into overflow (`status-accounts-many`), and the orphan line, as it asks
 before it kills (`orphan-line`, `orphan-ask`), with its rows listed
 (`orphan-list`) and as a row asks before it kills (`orphan-ask-one`).
 

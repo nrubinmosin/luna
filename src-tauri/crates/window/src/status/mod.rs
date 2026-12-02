@@ -4,11 +4,11 @@
 //! of the host; the views (bar.rs, orphan.rs) draw it, static and in the
 //! one font.
 //!
-//! - **Counts**: working, waiting (a click goes to the next waiting chat,
-//!   as Ctrl+Shift+W does), background (a click opens the helpers' popover
-//!   through `Seams::helpers`).
-//! - **Accounts** with a meter per usage window, polled on the page's own
-//!   cadence (usage.rs).
+//! - **Counts** of working, waiting and idle chats, plus working and waiting helpers. Clicking the
+//!   waiting chat count jumps to the next one. The helper pills open the
+//!   list of helpers, with a Waiting tab for questions and permissions.
+//! - **Accounts** as provider pills with the fullest usage window and a
+//!   popover for overflow, polled on the cadence in usage.rs.
 //! - **The Luna update** (updates.rs): a chip from `update_check` and
 //!   `update://progress`; its click opens the confirmation, the one every
 //!   install of Luna's goes through (the Settings' Update... opens it too);
@@ -18,7 +18,6 @@
 //!   `cli://status`.
 //! - **Power** (power.rs): the chip and its panel, from `power://state` and
 //!   the power commands, and the tray's awake dot (`tray_awake`).
-//! - **Settings**: a button that calls `Seams::settings`.
 //! - **The orphan line**: shown only while a session runs with no chat.
 
 mod bar;
@@ -26,6 +25,7 @@ mod bar;
 pub(crate) mod demo;
 pub mod dto;
 mod orphan;
+mod pills;
 mod power;
 mod updates;
 mod usage;
@@ -50,6 +50,7 @@ pub type Act = fn(&mut Vitals, &mut gpui::Context<Vitals>);
 /// (a test in luna_lib holds its dispatch to this list, with
 /// `desktop::cmd::CALLED`).
 pub mod cmd {
+    pub use crate::panels::cmd::AGENT_BLOCKED_ACCOUNTS;
     /// `{}`: `PowerStateDto`.
     pub const POWER_STATE: &str = "power_state";
     /// `{ on }`: the new `PowerStateDto`.
@@ -88,6 +89,7 @@ pub mod cmd {
         DISARM_POWER_OFF,
         ACCOUNT_LIMITS,
         CODEX_LIMITS,
+        AGENT_BLOCKED_ACCOUNTS,
         ACCOUNT_USAGE,
         CLI_STATUS,
         CLI_UPDATE_NOW,

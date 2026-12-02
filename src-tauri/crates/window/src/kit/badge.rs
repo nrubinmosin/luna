@@ -35,6 +35,15 @@ pub fn capsule_raised(p: &Palette, fill: Option<(Hsla, Hsla)>, large: bool, cont
     capsule_of(p, fill, large, true, content)
 }
 
+/// The working and waiting helper lozenges used in the pane and status bar.
+/// The callers supply the labels and attach the popover openers.
+pub fn helper_pills(p: &Palette, working: String, waiting: Option<String>, large: bool) -> (Div, Option<Div>) {
+    (
+        capsule_raised(p, Some((p.info, p.on_status)), large, working),
+        waiting.map(|label| capsule_raised(p, Some((p.attention, p.on_status)), large, label)),
+    )
+}
+
 fn capsule_of(p: &Palette, fill: Option<(Hsla, Hsla)>, large: bool, raised: bool, content: impl IntoElement) -> Div {
     let (g, fg) = match fill {
         Some((f, text)) => {
@@ -114,4 +123,8 @@ pub fn dot(p: &Palette, fill: Hsla, size: f32) -> Div {
 /// A chat's status as a dot, where a word does not fit.
 pub fn status_dot(p: &Palette, status: Status) -> Div {
     dot(p, status_fill(p, status).0, 10.)
+}
+
+pub fn hollow_dot(color: Hsla, size: f32) -> Div {
+    div().flex_none().size(u(size)).rounded_full().border_1().border_color(color)
 }

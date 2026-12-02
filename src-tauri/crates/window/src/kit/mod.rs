@@ -22,12 +22,13 @@ pub mod tip;
 mod window_controls;
 
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
-pub use badge::{badge, capsule, capsule_gel, capsule_raised, dot, status_chip, status_dot, status_fill};
+pub use badge::{badge, capsule, capsule_gel, capsule_raised, dot, helper_pills, hollow_dot, status_chip, status_dot, status_fill};
 pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, primary, segmented, segmented_tipped, toggle};
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
 pub use choice::{check, radio, stepper, switch};
 pub use frame::{
-    Confirm, Tone, alert, base_name, card, field, frame, frame_title, inset, meter, note, path_text, row, section, setting_row, well,
+    Confirm, Tone, account_meter, alert, base_name, card, field, frame, frame_title, inset, meter, note, path_text, row, section,
+    setting_row, well,
 };
 pub use menu::{DropItem, Dropdown, Line, MenuItem, caret, menu};
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]

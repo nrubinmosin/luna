@@ -76,7 +76,7 @@ impl Helper {
         self.state == "working" || self.state == "starting" || self.asks()
     }
 
-    /// The list's two tabs; None for one that is gone.
+    /// The groups used to count helpers in the pane's single chip.
     pub fn tab(&self) -> Option<Tab> {
         match self.state.as_str() {
             "starting" | "working" | "background" | "question" | "waiting" => Some(Tab::Working),
@@ -174,6 +174,7 @@ impl Helper {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Working,
+    Waiting,
     Idle,
 }
 
@@ -205,21 +206,56 @@ pub fn since(at: i64, now: i64) -> String {
     if rest > 0 { format!("{h}h {rest}m") } else { format!("{h}h") }
 }
 
-/// The helpers a tab lists. Working lists the asking ones first; Idle also
-/// lists the gone, which nothing counts but the list still offers to delete.
+/// The helpers a tab lists. Idle includes jobs left running and gone helpers.
 pub fn in_tab(helpers: &[Helper], tab: Tab) -> Vec<&Helper> {
-    match tab {
-        Tab::Working => {
-            let working = || helpers.iter().filter(|h| h.tab() == Some(Tab::Working));
-            working().filter(|h| h.asks()).chain(working().filter(|h| !h.asks())).collect()
-        }
-        Tab::Idle => helpers.iter().filter(|h| h.tab() != Some(Tab::Working)).collect(),
+    helpers.iter().filter(|h| helper_tab(h) == tab).collect()
+}
+
+fn helper_tab(helper: &Helper) -> Tab {
+    if helper.asks() {
+        Tab::Waiting
+    } else if helper.busy() {
+        Tab::Working
+    } else {
+        Tab::Idle
     }
 }
 
-/// The tab a list opens on: Working while anything works, else Idle.
+/// Helper turns in progress and helper turns paused for operator input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HelperCounts {
+    pub working: usize,
+    pub waiting: usize,
+}
+
+impl HelperCounts {
+    pub fn of(helpers: &[Helper]) -> Self {
+        Self {
+            working: helpers.iter().filter(|h| helper_tab(h) == Tab::Working).count(),
+            waiting: helpers.iter().filter(|h| helper_tab(h) == Tab::Waiting).count(),
+        }
+    }
+
+    pub fn labels(self, compact: bool) -> (String, Option<String>) {
+        let Self { working, waiting } = self;
+        if compact {
+            (working.to_string(), (waiting > 0).then(|| format!("!{waiting}")))
+        } else {
+            (format!("{working} working"), (waiting > 0).then(|| format!("{waiting} waiting for you")))
+        }
+    }
+}
+
+/// Start with running turns, then questions and permissions, then Idle.
 pub fn default_tab(helpers: &[Helper]) -> Tab {
-    if helpers.iter().any(|h| h.tab() == Some(Tab::Working)) { Tab::Working } else { Tab::Idle }
+    let counts = HelperCounts::of(helpers);
+    if counts.working > 0 {
+        Tab::Working
+    } else if counts.waiting > 0 {
+        Tab::Waiting
+    } else {
+        Tab::Idle
+    }
 }
 
 /// What a helper hangs from: its parent, or up through helpers (which have
@@ -429,12 +465,21 @@ mod tests {
     }
 
     #[test]
-    fn the_tabs_list_the_asking_first_and_the_gone_with_the_idle() {
-        let all = [helper("a", None, "working"), helper("b", None, "question"), helper("c", None, "idle"), helper("d", None, "exited")];
+    fn the_tabs_partition_helpers_and_match_the_pill_counts() {
+        let all = [
+            helper("a", None, "working"),
+            helper("b", None, "question"),
+            helper("c", None, "idle"),
+            helper("d", None, "exited"),
+            helper("e", None, "background"),
+        ];
         let names = |t| in_tab(&all, t).into_iter().map(|h| h.id.clone()).collect::<Vec<_>>();
-        assert_eq!(names(Tab::Working), ["b", "a"]);
-        assert_eq!(names(Tab::Idle), ["c", "d"]);
+        assert_eq!(names(Tab::Working), ["a"]);
+        assert_eq!(names(Tab::Waiting), ["b"]);
+        assert_eq!(names(Tab::Idle), ["c", "d", "e"]);
+        assert_eq!(HelperCounts::of(&all), HelperCounts { working: 1, waiting: 1 });
         assert_eq!(default_tab(&all), Tab::Working);
+        assert_eq!(default_tab(&all[1..]), Tab::Waiting);
         assert_eq!(default_tab(&all[2..]), Tab::Idle);
         assert!(all[0].busy() && all[1].busy() && !all[2].busy());
     }

@@ -888,7 +888,6 @@ impl Workspace {
         }
         self.helpers_heard += 1;
         self.set_helpers(rows, cx);
-        self.helpers_listed = true;
         self.settle_openings(cx);
     }
 
@@ -908,7 +907,8 @@ impl Workspace {
     }
 
     fn set_helpers(&mut self, rows: Vec<crate::dialogs::rows::Helper>, cx: &mut Context<Self>) {
-        if rows != self.helpers {
+        let first = !std::mem::replace(&mut self.helpers_listed, true);
+        if first || rows != self.helpers {
             self.helpers = rows;
             cx.notify();
         }
@@ -945,7 +945,6 @@ impl Workspace {
                     if this.helpers_heard == heard {
                         this.set_helpers(rows, cx);
                     }
-                    this.helpers_listed = true;
                     this.settle_openings(cx);
                     false
                 }
@@ -1077,7 +1076,6 @@ impl Workspace {
             return;
         }
         self.set_helpers(rows, cx);
-        self.helpers_listed = true;
         self.settle_openings(cx);
     }
 
@@ -1097,6 +1095,14 @@ impl Workspace {
             }
             Some(false) => self.unlist_promoted(id, cx),
             None => {}
+        }
+    }
+
+    pub fn helper_counts(&self, chat: Option<&str>) -> crate::dialogs::rows::HelperCounts {
+        use crate::dialogs::rows::{HelperCounts, helpers_under};
+        match chat {
+            Some(id) => HelperCounts::of(&helpers_under(&self.helpers, id)),
+            None => HelperCounts::of(&self.helpers),
         }
     }
 

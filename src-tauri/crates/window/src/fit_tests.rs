@@ -93,7 +93,6 @@ const ALWAYS: &[&str] = &[
     "theme",
     "status-waiting",
     "status-background",
-    "status-accounts",
     "status-power",
 ];
 
@@ -139,6 +138,8 @@ const OPENS: &[Opens] = &[
     popup("status-update-unsaved", "update-retry", "update-panel"),
     popup("status-power-panel", "power-disarm", "power-panel"),
     narrow(popup("status-more", "status-update", "status-more-list")),
+    popup("status-accounts-overflow", "status-accounts-more", "status-accounts-list"),
+    popup("status-helper-waiting", "helper-stop-h-ask", "helpers"),
     opens("orphan-ask", "orphans-kill"),
     opens("orphan-list", "orphan-kill-1"),
     opens("orphan-ask-one", "orphan-kill-yes-1"),
@@ -175,9 +176,9 @@ const OPENS: &[Opens] = &[
     popup("dialog-helpers-idle", "helper-h-done", "helpers"),
     popup("dialog-helpers-watch", "helpers-watch-status", "helpers-watch"),
     popup("dialog-helpers-many", "helper-h-many-13", "helpers"),
-    popup("dialog-helpers-badge", "helper-stop-h-job", "helpers"),
+    popup("dialog-helpers-badge", "helper-stop-h-top", "helpers"),
     popup("dialog-helpers-badge-task", "helper-task-h-ask", "helpers"),
-    popup("dialog-helpers-badge-bottom", "helper-stop-h-job", "helpers"),
+    popup("dialog-helpers-badge-bottom", "helper-stop-h-top", "helpers"),
     popup("dialog-helpers-status", "helper-h-review", "helpers"),
     popup("dialog-crash", "crash-reason", "crash"),
 ];

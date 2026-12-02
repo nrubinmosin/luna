@@ -70,9 +70,10 @@ pub fn gallery(p: &Palette) -> impl IntoElement {
         .child(status_dot(p, Status::Resting))
         .child(capsule(p, Some((p.ok, p.on_status)), true, "2 working"))
         .child(capsule_raised(p, Some((p.attention, p.on_status)), true, "1 waiting"))
-        .child(capsule(p, None, true, "0 background"));
+        .child(capsule(p, None, true, "0 background"))
+        .child(hollow_dot(p.text_dim, 7.));
     let meters = line("Meters")
-        .child(div().w(u(160.)).flex().child(meter(p, Some(0.1), p.ok)))
+        .child(div().w(u(160.)).flex().child(account_meter(p, 0.1, p.ok)))
         .child(div().w(u(160.)).flex().child(meter(p, Some(0.6), p.attention)))
         .child(div().w(u(160.)).flex().child(meter(p, Some(0.93), p.error)));
     let alerts = line("Alerts")

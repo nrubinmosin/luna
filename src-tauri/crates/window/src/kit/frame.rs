@@ -210,8 +210,12 @@ fn row_parts(hover: Hsla, label: Div, desc: Option<Div>, control: impl IntoEleme
         .child(div().flex_none().flex().items_center().gap(u(4.)).child(control))
 }
 
-/// A sunken track filled to `used` (0 to 1), in `fill`: a capsule with a
-/// soft edge of its own.
+/// The account pill's dark inset track in both themes.
+pub fn account_meter(p: &Palette, used: f32, fill: Hsla) -> Div {
+    meter(p, Some(used), fill).bg(p.on_status)
+}
+
+/// A sunken track filled to `used` (0 to 1), in `fill`.
 pub fn meter(p: &Palette, used: Option<f32>, fill: Hsla) -> Div {
     let h = u(8.);
     // The track is clearly sunken: bg0_h in the dark theme, bg2 in the light.

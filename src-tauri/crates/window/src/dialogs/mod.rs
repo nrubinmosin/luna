@@ -226,8 +226,19 @@ impl DialogLayer {
     /// or all of them; hung from the control it was opened from (`opener`,
     /// as that noted itself), else in the bottom right corner.
     pub fn open_helpers(&mut self, chat: Option<String>, opener: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_helpers_on(chat, opener, None, window, cx);
+    }
+
+    fn open_helpers_on(
+        &mut self,
+        chat: Option<String>,
+        opener: Option<String>,
+        tab: Option<rows::Tab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (models, layer) = (self.models.clone(), cx.weak_entity());
-        let dialog = cx.new(|cx| HelpersView::new(models, layer, chat, opener, cx));
+        let dialog = cx.new(|cx| HelpersView::new(models, layer, chat, opener, tab, cx));
         self.show(Dialog::Helpers(dialog), window, cx);
     }
 
@@ -288,19 +299,23 @@ impl DialogLayer {
 /// The helpers popover: `chat`'s helpers, or all of them, in the bottom
 /// right corner. Opens in the window whose layer this is.
 pub fn open_helpers(chat: Option<&str>, window: &mut Window, cx: &mut App) {
-    open_helpers_at(chat, None, window, cx);
+    open_helpers_at(chat, None, None, window, cx);
 }
 
 /// The same, hung from the control that opened it, which notes where it is
 /// as `opener` (a pane's helpers badge).
 pub fn open_helpers_from(chat: Option<&str>, opener: &str, window: &mut Window, cx: &mut App) {
-    open_helpers_at(chat, Some(opener), window, cx);
+    open_helpers_at(chat, Some(opener), None, window, cx);
 }
 
-fn open_helpers_at(chat: Option<&str>, opener: Option<&str>, window: &mut Window, cx: &mut App) {
+pub fn open_waiting_helpers_from(chat: Option<&str>, opener: &str, window: &mut Window, cx: &mut App) {
+    open_helpers_at(chat, Some(opener), Some(rows::Tab::Waiting), window, cx);
+}
+
+fn open_helpers_at(chat: Option<&str>, opener: Option<&str>, tab: Option<rows::Tab>, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         let (chat, opener) = (chat.map(str::to_owned), opener.map(str::to_owned));
-        layer.update(cx, |l, cx| l.open_helpers(chat, opener, window, cx));
+        layer.update(cx, |l, cx| l.open_helpers_on(chat, opener, tab, window, cx));
     }
 }
 

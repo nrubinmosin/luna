@@ -252,28 +252,33 @@ Clicking it opens the chat.
 
 The row along the foot of the native window says what Luna is doing and what
 needs you, and nothing in it moves: it changes only when something happens.
-In a window narrower than 800 px the counts say `work`, `wait` and `bg`, and
+In a window narrower than 800 px the chat counts say `work` and `wait`, and
 the update's and the CLIs' chips gather under a **...** button.
 
-- **Working, waiting, background**: how many chats are in each state. Each
-  fills in its color while it has any. The counts go by what the core says
+- **Working, waiting, and idle chats**: how many chats are in each state.
+  The dots are colored when the count is positive. The counts go by what the core says
   of each session, the same as the power popover: a session whose state is
   not known yet (a shell or other program that is no CLI, with no hooks)
   counts as working, as it keeps the PC awake. Click **waiting** to go to the next
-  chat that waits for you (Ctrl+Shift+W does the same). A chat counts as
-  background while its own turn is over and a helper of it still works on
-  its answer. **Background** opens the list of every chat's helpers, over
-  the count; a click outside it closes it.
-- **Accounts**: each account with a dot (red when signed out or when a window
-  is at 85% or more), `CC` for Claude Code or `CX` for Codex, its name and,
-  for every usage window it has (`5H` the five hours, `W` the week, another
-  letter for a model's own limit), a meter, the percent used and how long
-  until it resets. The meter is green below 60%, yellow to 85%, then red.
-  When the window is too narrow for all of it, the countdowns go first, then
-  the meters, then every window but the fullest. The numbers are asked for
-  about once a minute (less often after an error or a rate limit), one
-  account at a time, so the countdowns are up to a minute old; a Refresh or
-  a sign-in in the Accounts window shows here at once.
+  chat that waits for you (Ctrl+Shift+W does the same).
+- **Background helpers**: the aqua pill counts the helpers with a turn
+  running and opens the list for all chats. The yellow **waiting for you**
+  pill appears when a helper needs an answer or permission. Click it to
+  open the Waiting tab. The status bar keeps both labels at narrow widths
+  and moves account pills into **+N** as needed.
+- **Accounts**: each Claude Code account has an orange pill and each Codex
+  account has a gray pill. A red dot signals an account agents are blocked
+  from using. A hollow dot and muted pill signal a signed-out account.
+  The meter shows the most-used window, including when several windows
+  share a reset. It is green below 70%, yellow from 70% to 89%, and red
+  from 90%. The percentage rounds down. The reset time rounds down to days,
+  hours, or minutes. Hover for the full name, every reported usage window,
+  and each reset's remaining time and local clock time. Click **+N** to
+  see the accounts that did not fit. Luna refreshes the numbers about
+  once a minute when the providers are reachable, and takes a Refresh
+  or completed sign-in in the Accounts window right away. Open Accounts
+  from the title bar's menu. The bar's account area is empty when there
+  are zero accounts.
 - **A new Luna** (`update 0.20.1`): click for the release notes and what the
   update does to your sessions (the ones it stops, by name, those at work
   first), then **Download and install**, or **Later** to close the panel. The
