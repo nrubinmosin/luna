@@ -288,7 +288,7 @@ on from it. Views observe the models they show:
 | `root.rs` `LunaWindow` | the frame, the font, the import's notice; the window's keys | `Shell`, `Workspace`, the window's appearance |
 | `title_bar.rs` | Luna's name, boards I-V, layouts 1-4, Clear board, Auto-tile, the Menu (Library, Accounts: panels below), the theme button, minimize, maximize, close | `Shell`; `Workspace`'s board, layout and auto-tile only |
 | `banner.rs` | the core banner | `CoreLink`, `Shell` |
-| `sidebar.rs` | the board's chats by folder (a folder's + opens the new-chat dialog on its path), its edge's grip, or the collapsed strip | `Workspace`, `Shell` |
+| `sidebar.rs` | the board's chats by folder (a folder's + opens the new-chat dialog on its path), the pin, and its status strip and hover overlay | `Workspace`, `Shell` |
 | `board.rs` | the panes in their layout, their title bars and menus, the peek | `Workspace`, `Shell` |
 | `status/bar.rs` `StatusBar` | chat and helper counts, account pills, the update, CLI and power chips, and their popovers | `Vitals`, `Shell` |
 | `status/orphan.rs` `OrphanLine` | the orphan line and its rows | `Vitals` (its count and asking, the rows while listed), `Shell` |
@@ -314,10 +314,10 @@ a bare mouse move) the window presents on every vsync, changed or not
 turns G-SYNC off for its own exe in the driver's profiles
 ([desktop-services.md](desktop-services.md), "G-SYNC").
 
-Tooltips (a chat's row or square: its full name and session id; a folder's
+Tooltips (a chat's row or status dot: its full name, account, and draft; a folder's
 header: its path; the sidebar's and the title bar's buttons whose face is a
 glyph) are gpui's own `.tooltip`, holding gpui-component's `Tooltip` view
-made flat and in the palette (`widgets::tip`). A pointer moving over such an
+made flat and in the palette (`kit::tip`). A pointer moving over such an
 element arms one timer, 500 ms; gpui then draws the tooltip and notifies that
 view once, and once more as the pointer leaves. While it is up nothing is
 drawn again. gpui-component's managed tooltips (`Tooltip::apply`, its
@@ -330,21 +330,34 @@ the window (`WM_MOUSELEAVE`) brings no last move, and gpui takes a tooltip
 down only on a move off its element, so one left through the window's edge
 would stay; gpui does draw every view again as the window's hover changes,
 and while the pointer is outside the views offer no tooltip
-(`widgets::tips_on`), which takes it down.
+(`kit::tips_on`), which takes it down.
 
-The pinned sidebar's right edge is a grip (`sidebar-grip`), which occludes
-the row or header under it, so a press on it is its own. The press records
-the pointer's x and the width then, and every move with the button held and
-the release move the edge by as much as the pointer, at 100%:
-`Workspace::set_sidebar_width`, whole and held to 220-480
-(`state::SIDEBAR_MIN`, `SIDEBAR_MAX`). The moves and the release come
-through window-wide mouse listeners the sidebar paints, not gpui's drag,
-which would miss the move that starts it and a release right after. The
-header's title gives way at the narrowest, so its buttons stay clear of the
-grip. The width is the
-state's `sidebar.width`, kept in `chats.json` with the rest of the list (the
-0.19 import takes only the pin, not a width). Its writes go as any other
-change's, throttled to one per `GAP` and the last once the drag stops.
+The sidebar region is 232 px at 100% when pinned and 26 px when unpinned,
+with a 6 px inset to its left and a 6 px gap to the board.
+The root lays out the sidebar to the left of the board and paints it after
+the board, so the unpinned list can open across the board without changing
+the pane widths. The top-left pin stays in place. The frame expands or
+shrinks with its drop shadow in 150 ms, and the strip and list swap as soon
+as the frame can show the full controls. With reduced motion the frame is
+set straight to its destination and the working dots hold still. On
+Windows the hover check also reads the window's pointer state, so leaving
+across the window edge collapses the list without a final mouse move.
+Older saves still supply the pin. The sidebar width follows the current
+layout.
+
+The full list reserves the Aqua scrollbar gutter when it overflows. The
+title gives space to the account, and the tooltip shows both in full.
+Selected, hovered, and keyboard-focused rows show the Rename and Delete
+buttons. F6 moves focus between the sidebar and the board. Within the sidebar, Tab moves through rows and
+buttons. Enter opens the focused row, F2 renames it, and Delete asks for
+confirmation. Right-click opens the Aqua menu at the pointer. Shift+F10
+and the Menu key open it at the focused row. The menu paints above the
+status bar, and Copy ID shows a short hint and copies the full session ID.
+Rename and Delete act on the target row without showing it on the board.
+
+The live list keeps folder-specific **+** controls and the draft and pane
+number badges. The strip stays legible while the full controls are still
+wider than the frame during its slide.
 
 The title bar is the window's own (`appears_transparent`). On Windows its
 parts are hit-test areas, so the system moves the window from it, maximizes on
@@ -1989,7 +2002,7 @@ through the fake host: colors and attributes, box drawing and blocks, a
 selection, an IME composition, an exited session, and one waiting for the
 core. The board's scenes keep the synthetic 0.19 fixture's chats
 (`fixtures/storage-0.19.json`, imported as on a first start): each layout
-(`chats-1` to `chats-4`), the sidebar collapsed, the peek, a pane's menu
+(`chats-1` to `chats-4`), the sidebar pinned, as a strip, as a hover overlay and with its row menu, the peek, a pane's menu
 open, and the notice of an import that failed. The chat list's own notices:
 a file that could not be read (`notice-read`, with Retry), one that read
 only in part and was kept aside (`notice-kept`), and one put aside as no

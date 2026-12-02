@@ -122,7 +122,7 @@ pub fn dot(p: &Palette, fill: Hsla, size: f32) -> Div {
 
 /// A chat's status as a dot, where a word does not fit.
 pub fn status_dot(p: &Palette, status: Status) -> Div {
-    dot(p, status_fill(p, status).0, 10.)
+    dot(p, status_fill(p, status).0, 8.)
 }
 
 pub fn hollow_dot(color: Hsla, size: f32) -> Div {

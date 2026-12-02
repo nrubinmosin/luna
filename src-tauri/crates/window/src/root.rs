@@ -17,7 +17,7 @@ use crate::models::Models;
 use crate::panels::PanelLayer;
 use crate::scale::{self, u};
 use crate::selector::Selector;
-use crate::sidebar::{STRIP, Sidebar};
+use crate::sidebar::{Sidebar, layout_width};
 use crate::status::{self, OrphanLine, StatusBar};
 use crate::title_bar::{self, TitleBar};
 use crate::workspace::StateNotice;
@@ -166,10 +166,9 @@ impl LunaWindow {
     }
 
     /// Esc, before whatever has the keyboard takes it (a panel's or a
-    /// dialog's Close, the window's own): the title bar's Menu, which is
-    /// over all of them, closes first and alone.
-    fn menu_first(&mut self, cx: &mut Context<Self>) {
-        if self.title_bar.update(cx, |t, cx| t.close_menu(cx)) {
+    /// dialog's Close, the window's own): close an open menu first.
+    fn menu_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.title_bar.update(cx, |t, cx| t.close_menu(cx)) || self.sidebar.update(cx, |s, cx| s.close_menu(window, cx)) {
             cx.stop_propagation();
         }
     }
@@ -189,7 +188,7 @@ impl Render for LunaWindow {
         let p = self.models.shell.read(cx).palette();
         let ws = self.models.workspace.read(cx);
         let notices = ws.notices();
-        let side = if ws.state.sidebar.pinned { ws.state.sidebar.width } else { STRIP };
+        let side = layout_width(ws.state.sidebar.pinned);
         // Laid out at these sizes rather than measured: a cached view needs
         // a definite size.
         let bar = StyleRefinement::default().w_full().h(title_bar::height()).flex_none();
@@ -220,8 +219,10 @@ impl Render for LunaWindow {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.sidebar.clone().cached(sidebar))
-                    .child(self.board.clone().cached(board)),
+                    // Paint the sidebar above the board while keeping it on the left.
+                    .flex_row_reverse()
+                    .child(self.board.clone().cached(board))
+                    .child(self.sidebar.clone().cached(sidebar)),
             )
             .child(self.orphans.clone())
             .child(self.status_bar.clone().cached(status));
@@ -257,9 +258,16 @@ impl Render for LunaWindow {
             .on_action(cx.listener(|this, _: &keys::ZoomReset, _, cx| this.zoom(None, cx)))
             .on_action(cx.listener(|this, _: &keys::NextWaiting, _, cx| this.models.workspace.update(cx, |w, cx| w.next_waiting(cx))))
             .on_action(cx.listener(|this, _: &keys::NextBoard, _, cx| this.models.workspace.update(cx, |w, cx| w.next_board(cx))))
-            .capture_action(cx.listener(|this, _: &keys::ClosePeek, _, cx| this.menu_first(cx)))
-            .capture_action(cx.listener(|this, _: &crate::panels::Close, _, cx| this.menu_first(cx)))
-            .capture_action(cx.listener(|this, _: &crate::dialogs::Close, _, cx| this.menu_first(cx)))
+            .on_action(cx.listener(|this, _: &keys::FocusChatList, window, cx| {
+                if this.panels.read(cx).shown().is_some() || this.dialogs.read(cx).open.is_some() {
+                    cx.propagate();
+                    return;
+                }
+                this.sidebar.update(cx, |s, cx| s.focus_list(window, cx));
+            }))
+            .capture_action(cx.listener(|this, _: &keys::ClosePeek, window, cx| this.menu_first(window, cx)))
+            .capture_action(cx.listener(|this, _: &crate::panels::Close, window, cx| this.menu_first(window, cx)))
+            .capture_action(cx.listener(|this, _: &crate::dialogs::Close, window, cx| this.menu_first(window, cx)))
             .on_action(cx.listener(|this, _: &keys::ClosePeek, window, cx| this.escape(false, window, cx)))
             .on_action(cx.listener(|this, _: &keys::ForceClosePeek, window, cx| this.escape(true, window, cx)))
             .size_full()

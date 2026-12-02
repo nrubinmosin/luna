@@ -15,7 +15,7 @@ use crate::selector::Selector;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, ClickEvent, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
+    AnyElement, ClickEvent, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
     StatefulInteractiveElement, Styled, anchored, deferred, div,
 };
 
@@ -31,6 +31,8 @@ pub enum Line {
 pub struct MenuItem {
     pub id: String,
     pub label: SharedString,
+    hint: Option<SharedString>,
+    focus: Option<FocusHandle>,
     /// A tick before it: the one chosen, or a box ticked.
     pub ticked: bool,
     pub enabled: bool,
@@ -43,7 +45,27 @@ pub struct MenuItem {
 
 impl MenuItem {
     pub fn new(id: impl Into<String>, label: impl Into<SharedString>, on_click: OnClick) -> MenuItem {
-        MenuItem { id: id.into(), label: label.into(), ticked: false, enabled: true, danger: false, indent: false, on_click }
+        MenuItem {
+            id: id.into(),
+            label: label.into(),
+            hint: None,
+            focus: None,
+            ticked: false,
+            enabled: true,
+            danger: false,
+            indent: false,
+            on_click,
+        }
+    }
+
+    pub fn hint(mut self, hint: Option<SharedString>) -> Self {
+        self.hint = hint;
+        self
+    }
+
+    pub fn with_focus(mut self, focus: Option<FocusHandle>) -> Self {
+        self.focus = focus;
+        self
     }
 
     pub fn ticked(mut self, ticked: bool) -> Self {
@@ -109,7 +131,7 @@ fn line(p: &Palette, any_tick: bool, l: Line) -> AnyElement {
             .child(text)
             .into_any_element(),
         Line::Item(item) => {
-            let MenuItem { id, label, ticked, enabled, danger, indent, on_click } = item;
+            let MenuItem { id, label, hint, focus, ticked, enabled, danger, indent, on_click } = item;
             let fg = if !enabled {
                 disabled_text(p)
             } else if danger {
@@ -138,6 +160,8 @@ fn line(p: &Palette, any_tick: bool, l: Line) -> AnyElement {
                     d.child(div().relative().flex_none().w(u(12.)).font_weight(FontWeight::BOLD).children(ticked.then_some("✓")))
                 })
                 .child(div().relative().flex_1().child(label))
+                .children(hint.map(|hint| div().flex_none().opacity(0.75).child(hint)))
+                .when_some(focus, |d, focus| d.track_focus(&focus).focus_visible(|s| s.bg(highlight).text_color(hi_fg)))
                 .when(enabled, |d| {
                     d.hover(move |s| s.bg(highlight).text_color(hi_fg)).on_click(move |_: &ClickEvent, window, cx| {
                         cx.stop_propagation();

@@ -1241,6 +1241,7 @@ mod title_bar {
         let mut f = open(cx);
         f.cx.simulate_resize(size(px(683.), px(400.)));
         f.cx.run_until_parked();
+        f.cx.simulate_keystrokes("f6");
         let panel = f.settings();
         let section = |f: &mut Fixture<'_>| panel.read_with(f.cx, |v, _| v.visible_section());
         assert_eq!(section(&mut f), Page::General);

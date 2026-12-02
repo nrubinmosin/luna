@@ -241,7 +241,7 @@ Titles are the CLI's own. Claude Code names a session from its opening exchange
 (the title it puts on a terminal tab) and writes it to the transcript; a
 `/rename` wins over it. Codex threads use their name from
 `session_index.jsonl`. The opening prompt stands in until a title exists. Rename
-with **Rename** on the selected sidebar row or in the pane's **…** menu.
+with the pencil on a sidebar row, **Rename…** in its right-click menu, or **Rename** in the pane's **…** menu.
 Luna keeps the name you set.
 
 ## Going on with a chat on another account

@@ -1864,13 +1864,14 @@ impl Workspace {
         self.changed(cx);
     }
 
-    /// The sidebar's edge dragged (sidebar.rs): its width at 100%, written
-    /// as the page's throttled storage wrote it, the last one once the drag
-    /// stops.
-    pub fn set_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
-        if !self.frozen && self.state.set_sidebar_width(width) {
-            self.changed(cx);
-        }
+    /// Current helpers under chats that are listed on this board.
+    pub fn sidebar_helper_count(&self, board: usize) -> usize {
+        self.helpers
+            .iter()
+            .filter(|h| h.tab().is_some())
+            .filter_map(|h| h.top.as_deref().or(h.parent.as_deref()))
+            .filter(|id| self.state.find(id).is_some_and(|chat| chat.board == board))
+            .count()
     }
 
     pub fn toggle_folder(&mut self, folder_id: &str, cx: &mut Context<Self>) {

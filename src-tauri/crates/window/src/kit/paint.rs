@@ -276,6 +276,16 @@ fn shadow(x: f32, y: f32, blur: f32, spread: f32, color: Hsla, inset: bool) -> B
     BoxShadow { color, offset: point(u(x), u(y)), blur_radius: u(blur), spread_radius: u(spread), inset }
 }
 
+/// A source list's surface, lifted further while it opens across the board.
+pub fn source_list_shadow(p: &Palette, reveal: f32) -> Vec<BoxShadow> {
+    let l = light(p);
+    vec![
+        shadow(0., 1., 0., 0., l.hi, true),
+        shadow(0., 1. + reveal, 2. + 4. * reveal, 0., l.sh1, false),
+        shadow(0., 14. * reveal, 30. * reveal, 0., l.sh2.opacity(reveal), false),
+    ]
+}
+
 /// A card or a pane lifted off its region: a highlight along its top edge,
 /// a close shadow and a long soft one.
 pub fn card_shadow(p: &Palette) -> Vec<BoxShadow> {

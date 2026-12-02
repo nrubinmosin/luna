@@ -163,20 +163,29 @@ and Auto-tile move into Menu too. A board's or a layout's button names itself (a
 key) when the pointer rests on it. You can click any board's button, including
 one whose sidebar is empty.
 
-**Sidebar.** The chats of the board on screen, by the folder they were
-started from; a folder's header folds it away or opens it, and its **+**
-button opens the new-chat dialog on that folder. A row shows the
-chat's status as a colored dot (green working, yellow waiting for you,
-aqua busy in the background, plain resting), a draft left in its composer,
-and its pane's number, or, with one pane, its number in the list (what
-Ctrl+digit reaches). The selected chat's row has **Rename** and **Delete**.
-Rest the pointer on a row (or a square of the strip) for the chat's full
-name and session id, on a folder's header for its path; the tooltip comes
-after half a second and holds still. Drag the sidebar's right edge to make
-it wider or narrower (220 to 480 px at 100%); the width is kept with the
-chat list. **<** collapses the sidebar to a strip of status squares, **>**
-pins it back; there is no slide-out on hover. **+ New chat** and **<** are
-at its foot.
+**Sidebar.** The current board's chats are grouped by their launch
+folders. Click a folder header to fold it or open it. Its **+** starts a
+new chat in that folder. The pin beside **+ New chat** keeps the list
+open. Unpin it for a narrow strip of status dots, with a marker on the
+selected chat. Hover over the strip to open the list across the board,
+then move away to close it. Green dots pulse while a chat is working.
+Yellow means waiting for you, aqua means busy in the background, and a
+plain dot means resting.
+
+A chat row shows its account, any draft in its composer, and its pane
+number. With one pane, the number is its place in the list (what
+**Ctrl+digit** reaches). On the selected row or the row under the pointer,
+the pencil and bin take the place of the account. Use them to rename a
+chat or open the delete confirmation. The right-click menu also offers
+**Copy ID**, with a short ID as a hint. It copies the full ID. Rest the
+pointer on a row or dot for the full chat name, account, and any draft
+badge, or on a folder header for its path.
+
+Press **F6** to focus the sidebar, then **Tab** to move through rows and
+their buttons. On a row, **Enter** opens the chat, **F2** renames it, and
+**Delete** opens the confirmation. **Shift+F10** or the **Menu** key opens
+the row menu. Use the arrow keys to choose an item and **Enter** to run it.
+Press **F6** again to return to the board.
 
 **Panes.** Each pane's title bar shows the chat's status, a draft, its
 helpers (how many work, are idle and ask, as "2 working · 1 idle · !1 asks";

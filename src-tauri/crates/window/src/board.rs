@@ -57,7 +57,7 @@ const ROOMY_BAR: f32 = 240.;
 
 /// The width from which the bar has room for Delete (×) too, beside ID and
 /// Take off the board; narrower, Delete is the menu's alone. A pane of two
-/// side by side in a 900 px window, sidebar pinned, is about 293 px wide:
+/// side by side in an 840 px window, sidebar pinned, is about 297 px wide:
 /// its ID and _ fit, the × would not.
 const DELETE_BAR: f32 = 310.;
 
@@ -151,7 +151,7 @@ fn menu_side(laid: Option<(Bounds<Pixels>, Pixels)>, want: Pixels) -> (bool, Pix
 /// padding, and with two columns less the divider, by its column's share, at
 /// 100% (scale.rs `width`).
 fn pane_width(state: &WindowState, splits: Splits, i: usize, window: &Window) -> f32 {
-    let sidebar = if state.sidebar.pinned { state.sidebar.width } else { crate::sidebar::STRIP };
+    let sidebar = crate::sidebar::layout_width(state.sidebar.pinned);
     let inner = crate::scale::width(window) - 2. - sidebar - 8.;
     if state.layout() == 1 {
         return inner;

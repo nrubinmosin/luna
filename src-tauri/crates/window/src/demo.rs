@@ -570,6 +570,28 @@ pub fn scenes() -> Vec<Scene> {
             #[cfg(not(feature = "shots"))]
             let _ = (w, cx);
         });
+        let mut sidebar_state = chats_state(2, true);
+        sidebar_state.find_mut("c-parser").unwrap().name = "A long chat title that should show an ellipsis in the sidebar".into();
+        let mut sidebar_overlay = chats("sidebar-overlay", chats_state(2, false));
+        sidebar_overlay.window_act = Some(|w, _, cx| w.sidebar.update(cx, |s, cx| s.demo_expand(cx)));
+        let mut sidebar_menu = chats("sidebar-menu", sidebar_state.clone());
+        sidebar_menu.window_act = Some(|w, _, cx| {
+            w.sidebar.update(cx, |s, cx| s.open_menu("c-codex", gpui::point(crate::scale::u(172.), crate::scale::u(112.)), cx));
+        });
+        let mut bottom_state = chats_state(2, true);
+        let example = bottom_state.find("c-notes").unwrap().clone();
+        let folder = bottom_state.folders.last_mut().unwrap();
+        folder.open = true;
+        folder.chats.extend((1..=36).map(|n| crate::state::Chat {
+            id: format!("sidebar-chat-{n}"),
+            name: format!("Chat {n}"),
+            session_id: None,
+            ..example.clone()
+        }));
+        let mut bottom_menu = chats("sidebar-menu-bottom", bottom_state);
+        bottom_menu.window_act = Some(|w, window, cx| {
+            w.sidebar.update(cx, |s, cx| s.demo_bottom_menu("sidebar-chat-36", window, cx));
+        });
         let mut renaming = chats("sidebar-rename", chats_state(2, true));
         renaming.window_act = Some(|w, window, cx| w.sidebar.update(cx, |s, cx| s.rename("c-notes", window, cx)));
         let mut notice = one("import-notice", up.clone(), vec![]);
@@ -609,7 +631,11 @@ pub fn scenes() -> Vec<Scene> {
             overflow,
             chats("chats-3", chats_state(3, true)),
             chats("chats-4", chats_state(4, true)),
+            chats("sidebar-pinned", sidebar_state),
             chats("sidebar-collapsed", chats_state(2, false)),
+            sidebar_overlay,
+            sidebar_menu,
+            bottom_menu,
             peek,
             menu,
             menu_bottom,

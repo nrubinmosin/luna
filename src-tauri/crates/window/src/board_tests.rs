@@ -1683,64 +1683,182 @@ mod clicks {
         assert_eq!(on, Some(path));
     }
 
-    /// The pinned sidebar's edge dragged: the width follows the pointer,
-    /// a single move and its release count, it is held to its bounds, and
-    /// the last one is written with the list.
     #[gpui::test]
-    fn the_sidebars_edge_drags_its_width(cx: &mut TestAppContext) {
-        use crate::state::{SIDEBAR_MIN, SIDEBAR_WIDTH};
-        use gpui::{MouseButton, point, px};
+    fn hovering_opens_the_unpinned_sidebar_over_the_same_board(cx: &mut TestAppContext) {
+        use gpui::px;
         let mut w = chats(cx, 2);
-        assert_eq!(w.state().sidebar.width, SIDEBAR_WIDTH);
-        let scale = w.cx.update(|_, _| crate::scale::current());
-        // Pressed, moved once, let go.
-        let drag = |w: &mut W<'_>, dx: f32| {
-            let from = w.cx.debug_bounds("sidebar-grip").expect("the grip is drawn").center();
-            let to = from + point(px(dx), px(0.));
-            w.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
-            w.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
-            w.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
-            w.cx.run_until_parked();
-        };
-        drag(&mut w, 20.);
-        let grown = w.state().sidebar.width;
-        assert_eq!(grown, (SIDEBAR_WIDTH + 20. / scale).round(), "the edge moves as the pointer does");
-        // A release with no move before it lands where it is let go.
-        let from = w.cx.debug_bounds("sidebar-grip").unwrap().center();
-        w.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
-        w.cx.simulate_mouse_up(from + point(px(-10.), px(0.)), MouseButton::Left, Modifiers::none());
-        w.cx.run_until_parked();
-        assert_eq!(w.state().sidebar.width, (grown - 10. / scale).round());
-        // Moves after the release move nothing.
-        w.cx.simulate_mouse_move(from + point(px(80.), px(0.)), None, Modifiers::none());
-        w.cx.run_until_parked();
-        assert_eq!(w.state().sidebar.width, (grown - 10. / scale).round());
-        drag(&mut w, -2000.);
-        assert_eq!(w.state().sidebar.width, SIDEBAR_MIN, "held to its bound");
-        let (pin, grip) = (w.cx.debug_bounds("sidebar-pin").unwrap(), w.cx.debug_bounds("sidebar-grip").unwrap());
-        assert!(pin.right() <= grip.left(), "the header's buttons stay clear of the grip at its narrowest");
-        w.cx.executor().advance_clock(workspace::GAP);
-        w.cx.run_until_parked();
-        assert_eq!(w.saves().last().map(|s| s.sidebar.width), Some(SIDEBAR_MIN));
-        // Collapsed, there is no edge to drag.
+        let pin = w.cx.debug_bounds("sidebar-pin").unwrap();
+        assert_eq!(w.cx.debug_bounds("sidebar-frame").unwrap().size.width, px(232.));
         click(&mut w, "sidebar-pin");
-        assert!(w.cx.debug_bounds("sidebar-grip").is_none());
+        let leave = w.cx.debug_bounds("pane-2").unwrap().center();
+        w.cx.simulate_mouse_move(leave, None, Modifiers::none());
+        w.cx.run_until_parked();
+        let pane = w.cx.debug_bounds("pane-1").unwrap();
+        assert_eq!(w.cx.debug_bounds("sidebar-frame").unwrap().size.width, px(26.));
+        assert_eq!(w.cx.debug_bounds("sidebar-pin"), Some(pin));
+        assert!(w.cx.debug_bounds("new-chat").is_none());
+        assert!(w.cx.debug_bounds("strip-c-parser").is_some());
+
+        w.cx.simulate_mouse_move(pin.center(), None, Modifiers::none());
+        w.cx.run_until_parked();
+        assert_eq!(w.cx.debug_bounds("sidebar-frame").unwrap().size.width, px(232.));
+        assert_eq!(w.cx.debug_bounds("sidebar-pin"), Some(pin));
+        assert_eq!(w.cx.debug_bounds("pane-1"), Some(pane));
+        assert!(w.cx.debug_bounds("strip-c-parser").is_none());
+        let row = w.cx.debug_bounds("row-c-notes").unwrap().center();
+        w.cx.simulate_mouse_move(row, None, Modifiers::none());
+        w.cx.run_until_parked();
+        click(&mut w, "row-c-notes");
+        assert_eq!(w.state().active, s("c-notes"));
+        w.cx.simulate_mouse_move(leave, None, Modifiers::none());
+        w.cx.run_until_parked();
+        assert_eq!(w.cx.debug_bounds("sidebar-frame").unwrap().size.width, px(26.));
     }
 
-    /// A press and release on the grip, with no move, is the grip's: the
-    /// row and the folder header under it take no click.
     #[gpui::test]
-    fn a_click_on_the_grip_is_not_the_rows_under_it(cx: &mut TestAppContext) {
-        use gpui::point;
+    fn the_sidebar_actions_work_without_selecting_the_row(cx: &mut TestAppContext) {
         let mut w = chats(cx, 2);
-        let x = w.cx.debug_bounds("sidebar-grip").unwrap().center().x;
-        let before = w.state();
-        for under in ["row-c-notes", "folder-f1"] {
-            let y = w.cx.debug_bounds(under).unwrap_or_else(|| panic!("no {under}")).center().y;
-            w.cx.simulate_click(point(x, y), Modifiers::none());
+        let at = w.cx.debug_bounds("row-c-notes").unwrap().center();
+        assert!(w.cx.debug_bounds("row-rename-c-notes").is_none());
+        assert!(w.cx.debug_bounds("row-rename-c-parser").is_some());
+        w.cx.simulate_mouse_move(at, None, Modifiers::none());
+        w.cx.run_until_parked();
+        click(&mut w, "row-rename-c-notes");
+        let sidebar = w.view.read_with(w.cx, |v, _| v.sidebar.clone());
+        assert!(sidebar.read_with(w.cx, |s, _| s.renaming.as_ref().is_some_and(|r| r.chat == "c-notes")));
+        assert_eq!(w.state().active, s("c-parser"));
+        w.keys("escape");
+        w.cx.simulate_mouse_move(at, None, Modifiers::none());
+        w.cx.run_until_parked();
+        click(&mut w, "row-delete-c-notes");
+        assert!(w.cx.debug_bounds("delete").is_some(), "Delete asks first");
+        assert!(w.state().find("c-notes").is_some());
+        assert_eq!(w.state().active, s("c-parser"));
+    }
+
+    #[gpui::test]
+    fn the_sidebar_context_menu_targets_the_clicked_chat(cx: &mut TestAppContext) {
+        use gpui::MouseButton;
+        let mut w = chats(cx, 2);
+        let at = w.cx.debug_bounds("row-c-codex").unwrap().center();
+        let right_click = |w: &mut W<'_>| {
+            w.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+            w.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
             w.cx.run_until_parked();
-            assert_eq!(w.state(), before, "a click on the grip over {under}");
+        };
+        right_click(&mut w);
+        assert!(w.cx.debug_bounds("sidebar-menu-rename").is_some());
+        assert!(w.cx.debug_bounds("sidebar-menu-copy-id").is_some());
+        assert!(w.cx.debug_bounds("sidebar-menu-delete").is_some());
+        assert_eq!(w.state().active, s("c-parser"));
+        let session = w.state().find("c-codex").unwrap().session_id.clone().unwrap();
+        click(&mut w, "sidebar-menu-copy-id");
+        assert_eq!(*w.host.desktop.written.lock().unwrap(), [session]);
+        assert!(w.cx.debug_bounds("sidebar-menu").is_none());
+        right_click(&mut w);
+        w.keys("escape");
+        assert!(w.cx.debug_bounds("sidebar-menu").is_none());
+    }
+
+    #[gpui::test]
+    fn the_sidebar_keyboard_opens_renames_and_confirms_delete(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        sidebar_keys(&mut w, "f6 tab enter");
+        assert_eq!(w.state().peek, Some(Peek::Pane(0)));
+        sidebar_keys(&mut w, "escape f6 tab f2");
+        assert!(w.cx.debug_bounds("rename-input").is_some());
+        sidebar_keys(&mut w, "escape f6 tab delete");
+        assert!(w.cx.debug_bounds("delete").is_some());
+        assert!(w.state().find("c-parser").is_some());
+    }
+
+    #[gpui::test]
+    fn the_sidebar_keyboard_reaches_the_row_buttons_and_menu(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        sidebar_keys(&mut w, "f6 tab shift-f10");
+        assert!(w.cx.debug_bounds("sidebar-menu").is_some());
+        sidebar_keys(&mut w, "down enter");
+        assert_eq!(*w.host.desktop.written.lock().unwrap(), ["0d6f1c2e-0000-4000-8000-000000000001"]);
+        sidebar_keys(&mut w, "menu");
+        assert!(w.cx.debug_bounds("sidebar-menu").is_some());
+        sidebar_keys(&mut w, "escape tab enter");
+        assert!(w.cx.debug_bounds("rename-input").is_some(), "Tab reaches the pencil");
+        sidebar_keys(&mut w, "escape f6 tab tab tab enter");
+        assert!(w.cx.debug_bounds("delete").is_some(), "Tab reaches the bin");
+    }
+
+    fn sidebar_keys(w: &mut W<'_>, keys: &str) {
+        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke};
+        let os = w.cx.update(|_, cx| cx.platform_info().os);
+        for key in keys.split_whitespace() {
+            let keystroke = Keystroke::parse_with_os(key, os).unwrap();
+            w.cx.simulate_event(KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+            w.cx.simulate_event(KeyUpEvent { keystroke });
+            w.cx.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    fn the_sidebar_closes_on_window_exit_without_a_last_mouse_move(cx: &mut TestAppContext) {
+        use crate::kit::tip::POINTER_OUT;
+        let w = open(cx, demo::kept(&demo::chats_state(2, false)));
+        let pin = w.cx.debug_bounds("sidebar-pin").unwrap().center();
+        w.cx.simulate_mouse_move(pin, None, Modifiers::none());
+        w.cx.run_until_parked();
+        assert!(w.cx.debug_bounds("new-chat").is_some());
+        POINTER_OUT.with(|flag| flag.set(true));
+        w.cx.update(|window, _| window.refresh());
+        w.cx.run_until_parked();
+        let closed = w.cx.debug_bounds("new-chat").is_none();
+        POINTER_OUT.with(|flag| flag.set(false));
+        w.cx.simulate_mouse_move(pin, None, Modifiers::none());
+        w.cx.run_until_parked();
+        assert!(closed);
+        assert!(w.cx.debug_bounds("new-chat").is_some(), "hover reopens the list on re-entry");
+    }
+
+    #[gpui::test]
+    fn the_sidebar_title_gives_room_to_the_account(cx: &mut TestAppContext) {
+        let mut state = demo::chats_state(2, true);
+        let chat = state.find_mut("c-notes").unwrap();
+        chat.account = "workspace-automation".into();
+        chat.name = "A title that would otherwise use the whole row".into();
+        let w = open(cx, demo::kept(&state));
+        let account = w.cx.debug_bounds("sidebar-account-c-notes").unwrap();
+        assert!(account.size.width > crate::scale::u(92.));
+        let row = w.cx.debug_bounds("row-c-notes").unwrap();
+        assert!(account.right() <= row.right());
+    }
+
+    #[gpui::test]
+    fn the_sidebar_scrollbar_leaves_hover_actions_in_reach(cx: &mut TestAppContext) {
+        use gpui::{point, px, size};
+        let mut state = demo::chats_state(2, false);
+        let extra = state.find("c-notes").unwrap().clone();
+        for n in 0..24 {
+            state.folders[0].chats.push(crate::state::Chat { id: format!("extra-{n}"), session_id: None, ..extra.clone() });
+        }
+        let w = open(cx, demo::kept(&state));
+        w.cx.simulate_resize(size(px(683.), px(400.)));
+        w.cx.run_until_parked();
+        let pin = w.cx.debug_bounds("sidebar-pin").unwrap().center();
+        w.cx.simulate_mouse_move(pin, None, Modifiers::none());
+        w.cx.run_until_parked();
+        w.cx.update(|window, cx| window.simulate_next_frame(cx));
+        w.cx.run_until_parked();
+
+        let row = w.cx.debug_bounds("row-c-codex").unwrap();
+        w.cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+        w.cx.run_until_parked();
+        let delete = w.cx.debug_bounds("row-delete-c-codex").unwrap();
+        let right = w.cx.debug_bounds("sidebar-frame").unwrap().right();
+        assert!(delete.right() <= right - px(14.), "the scrollbar gutter is clear");
+        let probe = crate::selector::clips::hitbox("row-delete-c-codex").unwrap();
+        assert!(w.cx.update(|window, _| probe.is_hovered_at(delete.center(), window)));
+        w.cx.simulate_mouse_move(point(right - px(5.), row.center().y), None, Modifiers::none());
+        w.cx.run_until_parked();
+        assert!(w.cx.debug_bounds("new-chat").is_some(), "the list stays open over the scrollbar");
+        assert!(w.cx.debug_bounds("row-delete-c-codex").is_none());
     }
 
     /// A row's tooltip comes once the pointer has rested on it, and while
@@ -1912,7 +2030,7 @@ mod clicks {
         click(&mut w, "peek-close");
         assert_eq!(w.state().peek, None);
         // The active row offers Delete.
-        click(&mut w, "row-delete");
+        click(&mut w, "row-delete-c-notes");
         assert_eq!(*asked.lock().unwrap(), ["c-notes"]);
     }
 

@@ -114,6 +114,7 @@ actions!(
         Peek4,
         NextWaiting,
         NextBoard,
+        FocusChatList,
         ClosePeek,
         ForceClosePeek,
         ZoomIn,
@@ -149,6 +150,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("alt-4", Peek4, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-w", NextWaiting, Some(CONTEXT)),
         KeyBinding::new("ctrl-tab", NextBoard, Some(CONTEXT)),
+        KeyBinding::new("f6", FocusChatList, Some(CONTEXT)),
         KeyBinding::new("escape", ClosePeek, Some(CONTEXT)),
         KeyBinding::new("shift-escape", ForceClosePeek, Some(CONTEXT)),
         // `+` is Shift+= on US keyboards, its own key on German ones, and
