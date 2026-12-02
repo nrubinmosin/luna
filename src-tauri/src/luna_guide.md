@@ -220,11 +220,11 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
 - The user starts the new chat (account, folder, Luna tools) and points it at the file.
 - Helpers stay with the old chat, each on its own account. The new chat reads and waits on them
   with `scope: "all"`, but cannot send to, answer, stop or delete them: let them finish or have
-  the user stop them, take their results from their reports, and spawn your own in the same
-  worktrees to go on.
-- Files the old session made stay where they are, Claude Code's scratchpad included (one per
-  session, under the system temp folder). Its working folder may not: deleting a Claude Code
-  chat that runs in a worktree its CLI made lets Claude Code remove that worktree, with what
-  git ignores in it and worktrees nested there, when git sees it clean. So the new chat works
-  elsewhere, and what it needs is moved out of that worktree first. Codex keeps its worktree.
+  the user stop them, take their results from their reports, and spawn your own in the
+  worktrees made for them to go on.
+- Deleting a Claude Code chat that runs in a worktree its CLI made lets Claude Code remove
+  that worktree when git sees it clean, with what git ignores in it and worktrees nested
+  there. So the file, the new chat and its helpers stay outside it, and what they need is
+  moved out of it before the delete. Codex keeps its worktree. Files elsewhere stay where they
+  are, Claude Code's scratchpad included (one per session, under the system temp folder).
 - The user deletes the old chat last, ticking the box that deletes its helpers too.

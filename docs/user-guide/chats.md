@@ -254,7 +254,9 @@ topic `moving`.
 1. Have the old chat write down where the work stands, in a file in the
    project, with the paths of what the new chat will need, its own
    scratchpad included (Claude Code keeps one per session, under the system's
-   temp folder).
+   temp folder). If the old chat runs in a worktree its Claude Code made, the
+   file and anything else the new chat needs go outside that worktree (see
+   step 2).
 2. Start a new chat on the other account in the same project, and point it at
    that file. If the old one is a Claude Code chat running in a worktree its
    CLI made, start the new one outside that worktree: deleting the old chat

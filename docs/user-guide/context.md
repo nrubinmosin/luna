@@ -186,4 +186,4 @@ included. Checked by `context_page.rs`.
 | `guide-answering` | 2,686 | 672 |
 | `guide-restart` | 1,013 | 253 |
 | `guide-working` | 2,215 | 554 |
-| `guide-moving` | 2,283 | 571 |
+| `guide-moving` | 2,280 | 570 |
