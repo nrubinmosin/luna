@@ -1,5 +1,5 @@
 //! `luna_guide_get`: the guide a topic at a time. Its topics are the tools'
-//! names and a few that are no tool's (notices, restart, helpers, handoff), fixed, so a
+//! names and a few that are no tool's (notices, restart, helpers, moving), fixed, so a
 //! caller names the one it needs rather than guessing at a title's words; with
 //! none, a short index. Nobody is asked to read the whole guide. Every session
 //! with Luna's tools reads the same guide, but for what only a person's chat
@@ -33,7 +33,7 @@ pub(super) const TOPICS: [(&str, &str); 20] = [
     ("luna_notification_send", "Working with helpers"),
     ("luna_power_set", "Working with helpers"),
     ("luna_guide_get", "Working with helpers"),
-    ("handoff", "Moving to another account"),
+    ("moving", "Moving to another account"),
 ];
 
 /// The guide's sections, by title, each with its text (its `## ` line included).

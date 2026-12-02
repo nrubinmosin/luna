@@ -202,25 +202,29 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
 - `luna_guide_get` with no topic gives the topics; each tool's name is one.
 
 ## Moving to another account
-- Luna moves no session between accounts, and neither CLI resumes another account's
-  conversation: a transcript or rollout stays in its account's folder. What goes over is a
-  document and the working folders. Moving is the user's call: when your account nears a limit
-  or is blocked (`luna_account_list`), tell the user and wait.
-- Once the user asks, write a handoff file the new chat can work from alone: the goal and
-  agreed plan, the user's decisions, open questions, what is done, pending or blocked, each
-  branch and worktree with its full path and state, each helper's brief or where it is, what is
-  still running, and the next steps in order. Mark what you inferred. Images and files pasted
-  into the conversation do not carry over: name them, so the user can attach them again.
-- If the old session cannot write it (its account blocked), another session reads its
-  transcript: `luna_session_get` with `scope: "all"` and `include: ["paths"]`. A long one is
-  read by a read-only helper that returns the handoff as its report, not loaded whole. A CLI's
-  own session id is the `sessionId` under `include: ["diagnostics"]`, not Luna's id.
+- Luna moves no session between accounts: it starts each CLI on its account's own folder, and
+  a Claude Code transcript or Codex rollout stays in that folder. What goes over is a document
+  and the working folders. Moving is the user's call, done from the user's chats: when your
+  account nears a limit or is blocked (`luna_account_list`), tell the user and wait. A lead or
+  helper puts what it knows in its report instead.
+- Once the user asks, write a file the new chat can work from alone: the goal and agreed plan,
+  the user's decisions, open questions, what is done, pending or blocked, each branch and
+  worktree with its full path and state, each helper's brief or where it is, what is still
+  running, and the next steps in order. Mark what you inferred. Images and files pasted into
+  the conversation do not carry over: name them, so the user can attach them again.
+- If the old chat cannot write it (its account blocked), another of the user's chats reads it
+  with `scope: "all"`: `luna_session_get` with `include: ["paths"]` gives its `transcript` when
+  Luna finds one, and with `include: ["diagnostics"]` its CLI's `sessionId` when known (the id a
+  user may quote, not Luna's). A long transcript is read by a read-only helper that returns the
+  file's text as its report, not loaded whole.
 - The user starts the new chat (account, folder, Luna tools) and points it at the file.
-- Helpers stay with the old chat on their accounts. The new chat reads and waits on them with
-  `scope: "all"`, but cannot send to, answer, stop or delete them: let them finish or have the
-  user stop them, take their results from their reports, and spawn your own in the same
+- Helpers stay with the old chat, each on its own account. The new chat reads and waits on them
+  with `scope: "all"`, but cannot send to, answer, stop or delete them: let them finish or have
+  the user stop them, take their results from their reports, and spawn your own in the same
   worktrees to go on.
-- Worktrees and files the old session made, Claude Code's scratchpad (one per session, under
-  the system temp folder) included, stay where they are; nothing deletes them with the chat.
-  Remove a worktree only once its work is merged.
+- Files the old session made stay where they are, Claude Code's scratchpad included (one per
+  session, under the system temp folder). Its working folder may not: deleting a Claude Code
+  chat that runs in a worktree its CLI made lets Claude Code remove that worktree, with what
+  git ignores in it and worktrees nested there, when git sees it clean. So the new chat works
+  elsewhere, and what it needs is moved out of that worktree first. Codex keeps its worktree.
 - The user deletes the old chat last, ticking the box that deletes its helpers too.
