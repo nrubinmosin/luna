@@ -457,10 +457,22 @@ pub fn account_identity(provider: Provider, name: String) -> Result<AccountIdent
 /// The identity of the account folder `dir` under `root`, reached through
 /// handles from the root down as `remove_held` reaches it.
 fn identity_in(root: &Path, dir: &Path) -> Result<String, String> {
+    held_account(root, dir)?.id().map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+/// Opens the account itself through its provider, with the same boundary
+/// as the identity given to the window.
+pub(crate) fn held_account(root: &Path, dir: &Path) -> Result<crate::held::Dir, String> {
     let (provider, name) = held_parent(root, dir)?;
     let provider = provider.ok_or_else(|| format!("{} is not there", dir.display()))?;
-    let account = provider.child_dir(name, false).map_err(|e| format!("{}: {e}", dir.display()))?;
-    account.ok_or_else(|| format!("{} is not there", dir.display()))?.id().map_err(|e| format!("{}: {e}", dir.display()))
+    let account = provider
+        .child_dir(name, false)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .ok_or_else(|| format!("{} is not there", dir.display()))?;
+    if !provider.same_device(&account).map_err(|e| format!("{}: {e}", dir.display()))? {
+        return Err(format!("{} is another drive mounted in the accounts folder", dir.display()));
+    }
+    Ok(account)
 }
 
 /// Deletes the account only if its folder is still the one the question

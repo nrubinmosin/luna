@@ -340,11 +340,43 @@ trusted folders) and `hooks.state` (the hooks it trusted), and the merged
 file is parsed before it is written. Logins stay each account's own. A blank Codex parent is valid. A sync waits for processes only,
 not retained helpers.
 
+## Account settings editor (`account_settings/editor.rs`)
+
+The native window commands identify an account by provider, name, and the
+folder identity from `account_identity`. Reads and writes go through a held
+account directory. A missing file opens as an empty JSON object or TOML
+document with a null revision. An existing file's revision covers its bytes,
+filesystem identity, and access metadata. Check reports syntax problems by
+line and column. Format changes JSON layout while retaining its tokens
+and adjusts TOML spacing with comments intact. Format refuses dotted TOML
+keys because rendering could change their order. The format writer enforces
+the 4 MiB output cap as it writes.
+
+Save checks the revision before preparing the replacement and again just
+before the atomic rename. A conflict returns the observed revision for
+Overwrite. The force flag permits invalid syntax with the same revision
+checks. Read and successful Save report whether a readable parent's file
+would replace the child's bytes, even when sync on start is off. The
+preview requires an ordinary parent settings file. Codex sync refuses
+an invalid child because it cannot recover the trust tables. Claude Code
+sync copies the parent over an invalid child.
+
+The window handles Read, Check, and Format. Save passes a bounded draft to
+the core, which takes the account-use hold before the settings lock for
+both providers. A running CLI keeps its account. New starts wait out the
+save. On Unix the replacement keeps owner, group, and ordinary permission
+bits. The editor refuses an extended ACL or other access attributes it
+cannot preserve. It stages the replacement in a held private directory,
+syncs both directories after the rename, and reports a durability warning
+separately from a failed replacement. On Windows inherited-only DACLs
+continue to inherit. A later save sweeps this editor's five-minute-old
+temporary files.
+
 ## Writing CLI files
 
 - Every change goes under `editing()`, a file lock shared by window and core,
   taken before the first file is read; it fails closed (no lock, no write).
-  `sync`, the trust writes and copy-on-select take it.
+  Settings editor saves, `sync`, trust writes and copy-on-select take it.
 - `.claude.json` is rewritten by the CLI. Luna's writes into it (the trust
   mark and copy-on-select: `claude/trust.rs`, `claude/config.rs`) take Claude
   Code's own lock on it, `.claude.json.lock` (2.1.330 saves its config under
@@ -352,12 +384,13 @@ not retained helpers.
   path keeps Luna's change; and the account's `rewriting_claude_config`, which
   a model ask holds while its CLI runs (`claude/models.rs`). Nothing holds back
   a CLI that writes the file another way.
-- A Codex `config.toml` is rewritten by the CLI, so a write into one takes
+- A Codex `config.toml` is rewritten by the CLI, so sync and trust writes take
   the account's hold (`account_use::hold`), which new starts wait out and
   which refuses an account a process runs on: a sync reports such an account
   as failed, and a trust mark falls back to the override above. An account
   counts as `Running` until its process has exited, not until it leaves the
-  session map. Claude Code's settings sync takes the settings lock alone.
+  session map. The editor also takes the account-use hold for both
+  providers because their running CLIs can update their own settings.
 - `settings.json` and `.claude.json` caught half-written or held open are read
   again; one that still will not parse is an error, never an empty object
   written back. `config.rs` does the same for TOML.
@@ -372,5 +405,5 @@ not retained helpers.
 | Refresh token rejected (400/401 `invalid_grant`) | account shown signed out |
 | Refresh token blanked by the CLI | account shown signed out; no refresh sent |
 | Token endpoint answers anything else | "token refresh failed"; retried after 5 minutes |
-| File unparseable | error shown; nothing written |
+| File unparseable | error shown; the editor requires explicit force to save invalid text |
 | CLI outside Luna writes concurrently | can race; documented in the row |

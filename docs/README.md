@@ -76,13 +76,14 @@
 | [0027](adr/0027-auto-handoff-for-leads.md) | Hand a lead off to a fresh conversation of its own at its turn's end | Superseded by 0030 |
 | [0028](adr/0028-writes-into-a-helper-come-from-above.md) | Only the sessions above a helper write into it; the person moves it | Accepted, amended by 0030 |
 | [0029](adr/0029-dependencies-move-by-hand.md) | Move every pin in the project's own commits; Dependabot only alerts | Superseded in part by 0030 |
-| [0030](adr/0030-scope-of-0-20.md) | Release 0.20 is a smaller Luna in a native GPUI window | Accepted, amended by 0036 |
+| [0030](adr/0030-scope-of-0-20.md) | Release 0.20 is a smaller Luna in a native GPUI window | Accepted, amended by 0036 and 0038 |
 | [0031](adr/0031-one-lifecycle-record-per-session.md) | Keep one lifecycle record per session, from the CLIs' own signals | Accepted |
 | [0032](adr/0032-codex-helpers-on-app-server.md) | Run each Codex helper turn as one `codex app-server`, steered and stopped through it | Accepted |
 | [0033](adr/0033-helper-role-layers-appended.md) | Give leads and helpers their role layers in the system prompt, not as memory | Rejected |
 | [0034](adr/0034-luna-default-permission-mode.md) | Luna supplies a permission mode when the CLI config leaves it unset | Accepted |
 | [0035](adr/0035-slices-squashed-waves-merged.md) | Squash a slice into one commit; merge waves and releases | Accepted |
 | [0036](adr/0036-gruvbox-aqua-look.md) | Paint the window in Gruvbox with glossy, rounded chrome and event-driven motion | Accepted |
+| [0038](adr/0038-edit-cli-account-settings-in-luna.md) | Edit CLI account settings in Luna | Accepted |
 
 New decisions start from the [template](adr/0000-template.md).
 

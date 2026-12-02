@@ -5,13 +5,14 @@
 //!
 //! Luna writes no setting into an account for its own sake: what a CLI needs
 //! inside Luna is passed at every launch (claude/launch.rs, codex/launch.rs).
-//! The one setting written is one the person chose that no launch can pass,
-//! Claude Code's copy-on-select (claude/config.rs).
+//! Claude Code's copy-on-select (claude/config.rs) is a separate choice that
+//! no launch can pass. The editor saves the person's settings as written.
 //!
 //! This module holds the lock every change of those files goes under. The
 //! rest is split by what it does:
 //!
-//! - `files`: the file found, checked and written.
+//! - `editor`: the native window's settings editor.
+//! - `files`: the shared paths and syntax checks, and writes for sync.
 //! - `sync`: a parent account's file copied onto the others.
 
 use crate::provider::Provider;
@@ -20,6 +21,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
 
+mod editor;
 mod files;
 mod sync;
 #[cfg(test)]
@@ -27,6 +29,7 @@ mod testkit;
 
 // Every file of the module reaches the others' items through `use super::*`,
 // and the rest of the crate keeps its `crate::account_settings::X` paths.
+pub(crate) use editor::{check_account_config, format_account_config, read_account_config, write_account_config_checked};
 use files::*;
 pub(crate) use sync::*;
 #[cfg(test)]

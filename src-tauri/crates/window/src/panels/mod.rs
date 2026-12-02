@@ -107,6 +107,10 @@ pub mod cmd {
     /// `{ provider, name }`: `{ path, id }`, the folder the Delete... question
     /// names.
     pub const ACCOUNT_IDENTITY: &str = "account_identity";
+    pub const READ_ACCOUNT_CONFIG: &str = "read_account_config";
+    pub const CHECK_ACCOUNT_CONFIG: &str = "check_account_config";
+    pub const FORMAT_ACCOUNT_CONFIG: &str = "format_account_config";
+    pub const WRITE_ACCOUNT_CONFIG_CHECKED: &str = "write_account_config_checked";
     /// `{ provider, name, path, id }`: deleted only while it is still that
     /// folder.
     pub const DELETE_ACCOUNT_CHECKED: &str = "delete_account_checked";
@@ -165,6 +169,10 @@ pub mod cmd {
         RENAME_ACCOUNT,
         DELETE_ACCOUNT,
         ACCOUNT_IDENTITY,
+        READ_ACCOUNT_CONFIG,
+        CHECK_ACCOUNT_CONFIG,
+        FORMAT_ACCOUNT_CONFIG,
+        WRITE_ACCOUNT_CONFIG_CHECKED,
         DELETE_ACCOUNT_CHECKED,
         ACCOUNT_LIMITS,
         CODEX_LIMITS,

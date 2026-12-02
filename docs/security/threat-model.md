@@ -202,6 +202,14 @@ B1 is not reused.
 | D | Connection floods, slow-loris hello, large first frame | fixed (H2): 32 connections at once before their hello, hello within 5 s and 4 KiB against one deadline, on the endpoint's own overlapped deadlines on Windows (`coreproc.rs` `STRANGERS`, `HELLO_DEADLINE`, `HELLO_MAX`; `admit.rs` `Deadline`); the rest are closed unread. Tests: `coreproc.rs` `a_silent_or_trickling_stranger_is_let_go_at_the_deadline`, `an_oversized_or_truncated_hello_is_refused`, `admit.rs` `a_trickling_peer_on_the_endpoint_is_cut_off_at_the_deadline` |
 | T | A window of Luna 0.11 (protocol 1) meets a 0.12 core, or the reverse | the 0.12 window reads a `core.json` with a token as a protocol-1 core's and uses the token for a hello and, when the core has no session, a shutdown, nothing else; with sessions it shows the mismatch banner (`corelink/v1.rs`; test `a_protocol_1_core_hears_a_hello_and_a_shutdown_and_nothing_else`). A 0.11 window cannot read the new `core.json` and shows the core down until the newer core is stopped |
 
+The account settings editor uses `native/panels.rs`. Read, Check, and Format
+stay in the window. Save goes to the core's `save_account_config` call lane
+and uses the standard endpoint admission. A same-user admitted peer can
+make the same bounded save, consistent with R3. No MCP route exposes it.
+The core bounds the decoded text to 4 MiB, checks the provider, account
+name and folder identity, and reports syntax errors without excerpts.
+See B5 for file access.
+
 ### B3. Agent sessions to the hub (`hub.rs`, `mcp/`)
 
 | STRIDE | Threat | Status |
@@ -278,7 +286,32 @@ content, including the command text.
 | D | Overlapping exits start multiple keepers, a crash leaves a stale tie claim, or a slow keeper delays startup | Mitigated. A single shutdown claim covers the idle exit and requests. The core saves an untied record before it clears the kernel tie. The successor can list a reopened job immediately and retains every outstanding keeper receipt across successive handoffs. It records the tie only once all known keepers have exited. A new turn attempts to arm the tie before it starts, including while keepers are still releasing. Windows ends a tied job on the last handle close, which can be later than the core's death if another handle remains. |
 | T, D | A process running as the same Windows user, including the helper's own CLI, interferes with a keeper | Residual (R3). With `PROCESS_DUP_HANDLE` it can take or close the keeper's handles or signal the release event. A handoff that loses the job handle without a verified empty receipt or a boot or logon change falls back to unknown activity. The core can retry while the recorded keeper process is still alive. A same-user copy can delay kill-on-close, and the successor cannot prove it is the only remaining handle owner. |
 
-### B5. Core to account folders and project folders
+### B5. Core and window to account folders and project folders
+
+The window's account settings editor
+([ADR-0038](../adr/0038-edit-cli-account-settings-in-luna.md)) derives one
+fixed filename from the provider. It validates the account name and uses
+`boundary::account_in` and `accounts::held_account` to open the account
+inside the configured root. The provider and account are opened without
+following links or junctions, and the account's held identity must match
+the selection. Settings files are opened relative to the held directory,
+with symlinks, junctions, hard-linked files and non-regular entries refused.
+Tests cover traversal, wrong identity, links and both providers' file selection.
+
+The core holds the account against starts while saving and refuses an
+account a Luna CLI process is using. The shared settings lock serializes
+Luna's writes. The revision covers contents, identity, and access metadata
+and is checked before staging and immediately before rename. Windows uses
+the staged file's handle to rename. Unix verifies the source identity by
+handle and renames between held directory descriptors, with the source in a
+private directory. A same-user process can still change either name after
+the final checks (R3). The replacement preserves Unix owner, group, and
+ordinary permission bits or Windows DACLs, with inherited-only DACLs left
+to inherit. Unix saves refuse access metadata they cannot preserve and
+report a directory sync failure after successful replacement separately.
+External CLIs and editors can still race the final destination check. A
+link put there in that interval cannot redirect the rename. Force covers
+syntax alone. See the negative tests in `account_settings/editor.rs`.
 
 For Codex hook grants, the working directory and declaration source must both
 lie under configured trusted roots when Luna inspects them. Luna checks

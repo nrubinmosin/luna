@@ -27,6 +27,17 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
+fn settings_temp(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .and_then(|s| s.strip_prefix('.'))
+        .and_then(|s| s.strip_suffix(".luna-tmp"))
+        .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn stale_temp(file: &File) -> io::Result<bool> {
+    Ok(file.metadata()?.modified()?.elapsed().is_ok_and(|age| age.as_secs() >= 300))
+}
+
 /// A folder held open.
 pub struct Dir {
     file: File,
@@ -94,6 +105,40 @@ impl Dir {
         sys::id(&self.file)
     }
 
+    pub(crate) fn file_id(file: &File) -> io::Result<String> {
+        sys::id(file)
+    }
+
+    pub(crate) fn single_link(file: &File) -> io::Result<bool> {
+        sys::single_link(file)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn save_stage(&self, make: bool) -> io::Result<Option<Self>> {
+        sys::save_stage(&self.file, make).map(|file| file.map(|file| Self { file }))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn install_from(&self, stage: &Self, file: &File, from: &str, to: &str, replace: bool) -> io::Result<()> {
+        one_name(from)?;
+        one_name(to)?;
+        sys::rename_from(&stage.file, &self.file, file, from, to, replace)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn remove_staged(&self, file: &File, name: &str) {
+        sys::remove_staged(&self.file, file, name);
+    }
+
+    pub(crate) fn sweep_temps(&self, prefix: &str) -> io::Result<()> {
+        sys::sweep_temps(&self.file, prefix)
+    }
+
     /// Whether `other` lies on the same volume or device as this folder.
     pub fn same_device(&self, other: &Dir) -> io::Result<bool> {
         Ok(sys::device(&self.file)? == sys::device(&other.file)?)
@@ -121,6 +166,8 @@ impl Dir {
         let file = match sys::open_file(&self.file, name) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(not_plain(name)),
             Err(e) => return Err(e),
         };
         if !sys::plain_file(&file)? {
@@ -136,6 +183,13 @@ impl Dir {
     pub fn create_new(&self, name: &str, private: bool) -> io::Result<File> {
         one_name(name)?;
         sys::create_new(&self.file, name, private)
+    }
+
+    /// A sibling to replace an account's file, open to copy its DACL.
+    #[cfg(windows)]
+    pub fn create_account_temp(&self, name: &str) -> io::Result<File> {
+        one_name(name)?;
+        sys::create_new_with_access(&self.file, name, true, windows::Win32::Storage::FileSystem::WRITE_DAC.0)
     }
 
     /// Renames `file`, at `from` in this folder, onto `to` in it: in place of
@@ -291,6 +345,14 @@ mod sys {
         Ok(a & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0) == 0)
     }
 
+    pub fn single_link(file: &File) -> io::Result<bool> {
+        use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the live file handle and an output record.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(win)?;
+        Ok(info.nNumberOfLinks == 1)
+    }
+
     fn id_info(file: &File) -> io::Result<FILE_ID_INFO> {
         let mut id = FILE_ID_INFO::default();
         // SAFETY: the File's handle, open through the call; the buffer is of
@@ -407,12 +469,16 @@ mod sys {
             FILE_GENERIC_READ.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
-            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             None,
         )
     }
 
     pub fn create_new(parent: &File, name: &str, private: bool) -> io::Result<File> {
+        create_new_with_access(parent, name, private, 0)
+    }
+
+    pub(super) fn create_new_with_access(parent: &File, name: &str, private: bool, access: u32) -> io::Result<File> {
         let sddl = if private {
             let user = crate::secret::acl::user_sid()?;
             Some(format!("D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)"))
@@ -422,7 +488,7 @@ mod sys {
         create(
             parent,
             &wide(name),
-            FILE_GENERIC_WRITE.0 | FILE_GENERIC_READ.0 | DELETE.0,
+            FILE_GENERIC_WRITE.0 | FILE_GENERIC_READ.0 | DELETE.0 | access,
             FILE_SHARE_READ,
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
@@ -544,6 +610,30 @@ mod sys {
         }
     }
 
+    pub fn sweep_temps(dir: &File, prefix: &str) -> io::Result<()> {
+        for (wide, _) in list(dir)? {
+            let Ok(name) = String::from_utf16(&wide) else { continue };
+            if !super::settings_temp(&name, prefix) {
+                continue;
+            }
+            let Ok(file) = create(
+                dir,
+                &wide,
+                FILE_GENERIC_READ.0 | DELETE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_OPEN,
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                None,
+            ) else {
+                continue;
+            };
+            if plain_file(&file)? && single_link(&file)? && super::stale_temp(&file)? {
+                let _ = delete(&file);
+            }
+        }
+        Ok(())
+    }
+
     /// Empties the folder `dir` is open on (opened with `DELETE`) through
     /// its handle and deletes it. A reparse point inside is opened and
     /// deleted as itself, never followed; a mount point is one. `parent` and
@@ -645,6 +735,10 @@ mod sys {
         Ok(file.metadata()?.is_file())
     }
 
+    pub fn single_link(file: &File) -> io::Result<bool> {
+        Ok(file.metadata()?.nlink() == 1)
+    }
+
     pub fn id(file: &File) -> io::Result<String> {
         let m = file.metadata()?;
         Ok(format!("{:x}:{:x}", m.dev(), m.ino()))
@@ -689,16 +783,63 @@ mod sys {
         own(unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags, mode) })
     }
 
+    pub fn save_stage(parent: &File, make: bool) -> io::Result<Option<File>> {
+        let name = c".luna-settings-stage";
+        // SAFETY: the live parent descriptor and a fixed single name.
+        if make && unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+        let dir = match open_dir_at(parent, name) {
+            Ok(dir) => dir,
+            Err(error) if !make && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let m = dir.metadata()?;
+        // SAFETY: geteuid has no preconditions.
+        if m.uid() != unsafe { libc::geteuid() }
+            || m.mode() & 0o077 != 0
+            || m.dev() != parent.metadata()?.dev()
+            || crate::secret::has_unix_acl(&dir)?
+        {
+            return Err(io::Error::other("The settings staging directory is not private"));
+        }
+        Ok(Some(dir))
+    }
+
+    #[allow(clippy::unnecessary_cast)] // dev_t and ino_t vary by Unix.
+    fn same_entry(dir: &File, name: &CStr, file: &File) -> io::Result<bool> {
+        let st = lstat_at(dir, name)?;
+        let m = file.metadata()?;
+        Ok(st.st_dev as u64 == m.dev() && st.st_ino as u64 == m.ino() && m.nlink() == 1)
+    }
+
+    pub fn rename_from(stage: &File, dir: &File, file: &File, from: &str, to: &str, replace: bool) -> io::Result<()> {
+        let (from, to) = (c(from)?, c(to)?);
+        // Unix renames names, not file descriptors. Within a held 0700
+        // directory other users cannot exchange the verified source entry.
+        if !same_entry(stage, &from, file)? {
+            return Err(io::Error::other("The staged settings file was replaced"));
+        }
+        rename_at(stage, dir, &from, &to, replace)
+    }
+
     pub fn rename(dir: &File, _file: &File, from: &str, to: &str, replace: bool) -> io::Result<()> {
-        let (from, to, fd) = (c(from)?, c(to)?, dir.as_raw_fd());
+        rename_at(dir, dir, &c(from)?, &c(to)?, replace)
+    }
+
+    fn rename_at(stage: &File, dir: &File, from: &CStr, to: &CStr, replace: bool) -> io::Result<()> {
+        let (src, fd) = (stage.as_raw_fd(), dir.as_raw_fd());
         if replace {
             // SAFETY: the held folder's descriptor twice, and NUL-terminated names.
-            return last(unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) }, ());
+            return last(unsafe { libc::renameat(src, from.as_ptr(), fd, to.as_ptr()) }, ());
         }
         #[cfg(target_os = "linux")]
         {
             // SAFETY: as above.
-            let r = unsafe { libc::renameat2(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_NOREPLACE) };
+            let r = unsafe { libc::renameat2(src, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_NOREPLACE) };
             match last(r, ()) {
                 // A file system without it: a link and an unlink do the same.
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) => {}
@@ -708,16 +849,16 @@ mod sys {
         #[cfg(target_os = "macos")]
         {
             // SAFETY: as above.
-            let r = unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) };
+            let r = unsafe { libc::renameatx_np(src, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) };
             match last(r, ()) {
                 Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => {}
                 other => return other,
             }
         }
         // SAFETY: as above.
-        last(unsafe { libc::linkat(fd, from.as_ptr(), fd, to.as_ptr(), 0) }, ())?;
+        last(unsafe { libc::linkat(src, from.as_ptr(), fd, to.as_ptr(), 0) }, ())?;
         // SAFETY: as above.
-        unsafe { libc::unlinkat(fd, from.as_ptr(), 0) };
+        unsafe { libc::unlinkat(src, from.as_ptr(), 0) };
         Ok(())
     }
 
@@ -725,6 +866,26 @@ mod sys {
         if let Ok(name) = c(name) {
             // SAFETY: the held folder's descriptor and a NUL-terminated name.
             unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+        }
+    }
+
+    pub fn sweep_temps(dir: &File, prefix: &str) -> io::Result<()> {
+        for name in list(dir)? {
+            let Ok(text) = name.to_str() else { continue };
+            if !super::settings_temp(text, prefix) {
+                continue;
+            }
+            let Ok(file) = open_file(dir, text) else { continue };
+            if plain_file(&file)? && super::stale_temp(&file)? {
+                remove_staged(dir, &file, text);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn remove_staged(dir: &File, file: &File, name: &str) {
+        if c(name).is_ok_and(|entry| same_entry(dir, &entry, file).unwrap_or(false)) {
+            remove_file(dir, file, name);
         }
     }
 
@@ -856,6 +1017,14 @@ mod sys {
         none()
     }
     pub fn plain_file(_: &File) -> io::Result<bool> {
+        none()
+    }
+
+    pub fn single_link(_: &File) -> io::Result<bool> {
+        none()
+    }
+
+    pub fn sweep_temps(_: &File, _: &str) -> io::Result<()> {
         none()
     }
     pub fn id(_: &File) -> io::Result<String> {

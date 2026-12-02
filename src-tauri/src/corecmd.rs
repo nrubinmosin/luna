@@ -58,6 +58,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("disarm_power_off", Lane::Call),
     ("rename_account", Lane::Call),
     ("sync_settings_now", Lane::Call),
+    ("save_account_config", Lane::Call),
     ("codex_folder_trusted", Lane::Call),
     ("claude_trust_folder", Lane::Call),
 ];
@@ -191,6 +192,10 @@ pub fn dispatch_as(cmd: &str, args: Value, asker: Option<crate::agents::Window>,
         "disarm_power_off" => call!(ok args, power::disarm_power_off),
         "rename_account" => call!(res args, accounts::rename_account, provider: Provider, name: String, to: String),
         "sync_settings_now" => call!(res args, account_settings::sync_settings_now, provider: Provider),
+        "save_account_config" => call!(
+            res args, account_settings::write_account_config_checked,
+            provider: Provider, name: String, account_id: String, encoded: String, revision: Option<String>, force: bool
+        ),
         "codex_folder_trusted" => call!(res args, crate::codex::trust::codex_folder_trusted, account_path: AccountPath, folder: AbsPath),
         "claude_trust_folder" => call!(res args, crate::claude::trust::claude_trust_folder, account_path: AccountPath, folder: AbsPath),
         other => Err(format!("the core has no command {other}")),

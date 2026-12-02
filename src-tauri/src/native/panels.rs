@@ -49,7 +49,7 @@ macro_rules! own {
     };
 }
 
-use crate::library as lib;
+use crate::{account_settings as account, library as lib};
 
 /// Every command of the panels' the window may call, by name.
 pub(super) const OWN: &[(&str, Command)] = &[
@@ -136,6 +136,21 @@ pub(super) const OWN: &[(&str, Command)] = &[
     ("create_account", own!(res crate::accounts::create_account, provider: Provider, name: String)),
     ("delete_account", own!(res crate::accounts::delete_account, provider: Provider, name: String)),
     ("account_identity", own!(res crate::accounts::account_identity, provider: Provider, name: String)),
+    ("read_account_config", own!(res account::read_account_config, provider: Provider, name: String, account_id: String)),
+    ("check_account_config", own!(res account::check_account_config, provider: Provider, name: String, account_id: String, text: String)),
+    ("format_account_config", own!(res account::format_account_config, provider: Provider, name: String, account_id: String, text: String)),
+    (
+        "write_account_config_checked",
+        own!(
+            res save_account_config,
+            provider: Provider,
+            name: String,
+            account_id: String,
+            text: String,
+            revision: Option<String>,
+            force: bool
+        ),
+    ),
     (
         "delete_account_checked",
         own!(res crate::accounts::delete_account_checked, provider: Provider, name: String, path: AbsPath, id: String),
@@ -149,6 +164,29 @@ pub(super) const OWN: &[(&str, Command)] = &[
 
 /// Every command of the panels' the window may send, by name.
 pub(super) const OWN_SENT: &[(&str, Command)] = &[("set_window_prefs", set_window_prefs), ("set_library_draft", set_library_draft)];
+
+fn save_account_config(
+    provider: Provider,
+    name: String,
+    account_id: String,
+    text: String,
+    revision: Option<String>,
+    force: bool,
+) -> Result<Value, String> {
+    use base64::Engine;
+    if text.len() as u64 > crate::boundary::SETTINGS_MAX {
+        return Err("The settings file is larger than 4 MiB".into());
+    }
+    // Base64 keeps a full-sized draft within the core frame even when its
+    // text would take several times as many bytes escaped in JSON.
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    crate::corelink::request(
+        "save_account_config".into(),
+        serde_json::json!({
+            "provider": provider, "name": name, "accountId": account_id, "encoded": encoded, "revision": revision, "force": force
+        }),
+    )
+}
 
 /// `{ accountPath, force }`: the account's limits, past the CLI's cache and a
 /// 429 cool-off when `force` (the refresh button).

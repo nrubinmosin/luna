@@ -45,12 +45,48 @@ pub(super) fn write_text(path: &Path, text: &str) -> Result<(), String> {
 /// goes to the log, and the parent's file may be a link to one that is no
 /// config.
 pub(super) fn check_config(provider: Provider, text: &str) -> Result<(), String> {
+    parse_config(provider, text).map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfigProblem {
+    message: &'static str,
+    pub(super) line: usize,
+    pub(super) column: usize,
+}
+
+impl std::fmt::Display for ConfigProblem {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{} (line {}, column {})", self.message, self.line, self.column)
+    }
+}
+
+pub(super) enum Parsed {
+    Json,
+    Toml(DocumentMut),
+}
+
+pub(super) fn parse_config(provider: Provider, text: &str) -> Result<Parsed, ConfigProblem> {
     match provider {
         Provider::Claude => match serde_json::from_str::<Value>(text) {
-            Ok(v) if v.is_object() => Ok(()),
-            Ok(_) => Err("settings.json has to be one JSON object: { … }".into()),
-            Err(e) => Err(format!("Not valid JSON: {e}")),
+            Ok(value) if value.is_object() => Ok(Parsed::Json),
+            Ok(_) => Err(ConfigProblem { message: "settings.json must contain one JSON object", line: 1, column: 1 }),
+            Err(error) => {
+                let detail = error.to_string();
+                let message = if detail.contains("surrogate")
+                    || detail.contains("unexpected end of hex escape")
+                    || detail.contains("number out of range")
+                {
+                    "Luna cannot parse this JSON number or Unicode escape. Claude Code may still accept it."
+                } else {
+                    "does not parse as JSON"
+                };
+                Err(ConfigProblem { message, line: error.line().max(1), column: error.column().max(1) })
+            }
         },
-        Provider::Codex => text.parse::<DocumentMut>().map(|_| ()).map_err(|e| crate::codex::config::toml_unparsed(text, &e)),
+        Provider::Codex => text.parse().map(Parsed::Toml).map_err(|error| {
+            let (line, column) = crate::codex::config::toml_error_position(text, &error).unwrap_or((1, 1));
+            ConfigProblem { message: "does not parse as TOML", line, column }
+        }),
     }
 }

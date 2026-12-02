@@ -152,7 +152,20 @@ pass: Claude Code's copy-on-select (below).
 Luna's earlier versions could write such settings into an account from a
 Recommendations window. What they wrote stays where it is: delete a key from the
 account's `settings.json`, `.claude.json` or `config.toml` yourself if you no
-longer want it. Account files open in any editor; Luna has none of its own.
+longer want it.
+
+## Edit an account's settings (coming with the window editor)
+
+The editor opens Claude Code's `settings.json` or Codex's `config.toml` for
+the selected account. **Check** shows syntax errors with a line and column.
+**Format** keeps JSON keys and literals and preserves TOML comments. Format
+refuses TOML with dotted keys because their order could change. **Save** asks for explicit
+confirmation for invalid syntax and offers **Reload** or **Overwrite** when
+the file changed on disk. A child account shows a warning that the next
+settings sync can overwrite its edits. Codex sync leaves an invalid child
+config in place. Claude Code sync can replace an invalid child config.
+Close any Luna session using the account before saving. For a linked
+settings file, edit the file where the link points.
 
 ## Shared settings
 
@@ -164,7 +177,3 @@ set on a child alone is replaced. Logins, Codex's trusted folders and the
 hooks you trusted in Codex ("Hooks need review", its `hooks.state`) stay each
 account's own: the hooks themselves are copied, never the parent's trust in
 them.
-
-Not in the Accounts window, as [ADR-0030](../adr/0030-scope-of-0-20.md) has it: the
-recommended settings and recommendations, the settings file editor (edit an
-account's files in an editor of your own) and what Luna applied.
