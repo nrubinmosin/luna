@@ -682,6 +682,59 @@ fn the_library_editor_is_still_while_left_alone(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn frosted_title_bar_writes_the_preference_and_requests_only_changed_heights(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst));
+    let settings = f.settings();
+    let heights = || f.host.desktop.title_heights.lock().unwrap().clone();
+    assert!(heights().is_empty());
+
+    assert!(settings.update(f.cx, |v, cx| v.set_frosted_title_bar(true, cx)));
+    f.cx.run_until_parked();
+    let writes = f.host.sends_of(cmd::SET_WINDOW_PREFS);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["prefs"]["frostedTitleBar"], true);
+    let [height] = heights().try_into().expect("one height request after enabling");
+    assert!(height > 0);
+
+    f.cx.update(|window, _| window.refresh());
+    f.cx.run_until_parked();
+    assert_eq!(heights(), [height]);
+
+    let workspace = f.view.read_with(f.cx, |view, _| view.models().workspace.clone());
+    workspace.update(f.cx, |ws, cx| ws.set_ui_scale(80, cx));
+    f.cx.run_until_parked();
+    let [_, shrunk] = heights().try_into().expect("one height request after shrinking");
+    assert!(shrunk > 0 && shrunk < height);
+    assert!(settings.update(f.cx, |v, cx| v.set_frosted_title_bar(false, cx)));
+    f.cx.run_until_parked();
+    assert_eq!(heights(), [height, shrunk, 0]);
+    workspace.update(f.cx, |ws, cx| ws.set_ui_scale(100, cx));
+    f.cx.run_until_parked();
+    assert_eq!(heights(), [height, shrunk, 0]);
+}
+
+#[gpui::test]
+fn unsupported_frosted_title_bar_cannot_be_enabled(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    crate::selector::clips::forget();
+    let settings = f.settings();
+    assert!(!settings.update(f.cx, |v, cx| v.set_frosted_title_bar(true, cx)));
+    assert!(f.host.sends_of(cmd::SET_WINDOW_PREFS).is_empty());
+    assert!(crate::selector::clips::of("settings-frosted-title-bar").is_none());
+    assert!(crate::selector::clips::of("settings-frosted-title-bar-unavailable").is_some());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn checking_frosted_title_bar_persists_true(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst));
+    f.settings();
+    assert!(f.cx.debug_bounds("settings-frosted-title-bar-unavailable").is_none());
+    press(&mut f, "settings-frosted-title-bar");
+    assert_eq!(f.host.sends_of(cmd::SET_WINDOW_PREFS)[0]["prefs"]["frostedTitleBar"], true);
+}
+
+#[gpui::test]
 fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let s = f.settings();
@@ -697,8 +750,8 @@ fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
     assert_eq!(
         f.host.sends_of(cmd::SET_WINDOW_PREFS),
         vec![
-            json!({ "prefs": { "sound": false, "newChat": { "worktree": true, "tools": false }, "gsyncAsk": true } }),
-            json!({ "prefs": { "sound": false, "newChat": { "worktree": true, "tools": true }, "gsyncAsk": true } }),
+            json!({ "prefs": { "sound": false, "newChat": { "worktree": true, "tools": false }, "gsyncAsk": true, "frostedTitleBar": false } }),
+            json!({ "prefs": { "sound": false, "newChat": { "worktree": true, "tools": true }, "gsyncAsk": true, "frostedTitleBar": false } }),
         ]
     );
 
@@ -1185,7 +1238,9 @@ fn settings_opened_during_the_import_writes_over_none_of_it(cx: &mut TestAppCont
     s.update(f.cx, |v, cx| v.set_prefs(|p| p.sound = true, cx));
     assert_eq!(
         f.host.sends_of(cmd::SET_WINDOW_PREFS),
-        vec![json!({ "prefs": { "sound": true, "newChat": { "worktree": false, "tools": true }, "gsyncAsk": true } })]
+        vec![
+            json!({ "prefs": { "sound": true, "newChat": { "worktree": false, "tools": true }, "gsyncAsk": true, "frostedTitleBar": false } })
+        ]
     );
 }
 

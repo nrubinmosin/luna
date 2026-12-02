@@ -320,6 +320,14 @@ fn placement_writer() -> &'static Arc<Writer<window_state::WindowState>> {
 }
 
 impl luna_window::Desktop for NativeHost {
+    fn supports_frosted_title_bar(&self) -> bool {
+        luna_window::desktop::supports_frosted_title_bar()
+    }
+
+    fn set_frosted_title_bar(&self, window: &luna_window::desktop::Window, height: u32) {
+        luna_window::desktop::set_frosted_title_bar(window, height);
+    }
+
     fn has_tray(&self) -> bool {
         TRAY_UP.load(Ordering::SeqCst)
     }

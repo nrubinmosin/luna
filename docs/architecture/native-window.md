@@ -96,7 +96,7 @@ state as corelink serializes it to the window's DTO (`dto.rs`), the output
 routing and the theme's writer.
 
 What the native window keeps between runs is in `<data>/window.json`
-(the theme, the notification sound and the new chat's boxes), written by the
+(the theme, title bar effect, notification sound, and new chat's boxes), written by the
 host; the core's `settings.json` is not the window's. It is the one place
 these are kept: Settings shows and writes them, and the notifications and
 the new-chat dialog read them (`Workspace::prefs`). One thread writes the
@@ -120,6 +120,35 @@ taken), so no change of its is made over a copy older than the import.
 Quitting waits for the
 chat list's writer first (2 s at most), then for the theme's, the place's,
 the preferences' and the draft's together (2 s at most for all four).
+
+### Frosted title bar
+
+The window paints one opaque scene. On Windows 11 22H2 and later, opting in
+asks the vendored Windows backend for a Desktop Acrylic system backdrop.
+Two DirectComposition visuals share the opaque swap chain, clipped at the
+title bar's physical bottom edge as laid out by GPUI. The title visual has
+75% opacity. The body keeps alpha ignored, including when a Present hook
+changes the backbuffer. One scene and one present drive both visuals.
+
+The window keeps its custom controls and leaves the DWM frame unextended.
+The host sends the title bar's physical height only when it changes. The
+renderer commits both clip edges before presenting when the glass shrinks
+or turns off, and after presenting when the glass grows or turns on.
+A later scene primitive that covers the title band forces the opaque
+visual for that frame, so menus, tooltips, and dialog scrims stay opaque.
+A failed clip commit retries with the opaque visual.
+If the active clip is unknown, the renderer restores the opaque visual
+before it presents again.
+
+The window listens for changes to transparency effects, contrast, power,
+and remote session state while the setting is on. It caches the local
+session check until a WTS notification or device reset. Turning the setting
+off restores the system backdrop default. The renderer restores the
+opaque visual if the policy or composition setup denies glass. Device
+recovery rebuilds the visuals from the requested state. macOS keeps its opaque
+root. GPUI's blur there is window-wide and would require adapting the root's
+backing paint and handling Reduce Transparency to expose only the title bar.
+Linux keeps its opaque root across compositors.
 
 ## Desktop services
 

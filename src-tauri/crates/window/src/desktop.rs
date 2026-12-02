@@ -12,9 +12,8 @@
 //! background, whose window is placed off screen on purpose.
 
 use crate::host::Host;
-use gpui::{
-    App, AppContext, Bounds, Context, DisplayId, Entity, Global, Pixels, Size, Task, WeakEntity, Window, WindowBounds, point, px, size,
-};
+pub use gpui::Window;
+use gpui::{App, AppContext, Bounds, Context, DisplayId, Entity, Global, Pixels, Size, Task, WeakEntity, WindowBounds, point, px, size};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,6 +33,12 @@ pub type LocalPending<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
 /// What the window asks of the desktop beside the host's commands. Every
 /// `Host` is one.
 pub trait Desktop: Send + Sync + 'static {
+    /// The desktop supports the optional frosted title bar.
+    fn supports_frosted_title_bar(&self) -> bool;
+
+    /// Set the title bar's bottom edge in physical pixels, or zero to turn it off.
+    fn set_frosted_title_bar(&self, window: &Window, height: u32);
+
     /// A tray is there to bring the window back from: closing the window
     /// hides it rather than quit.
     fn has_tray(&self) -> bool;
@@ -657,10 +662,39 @@ fn hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     }
 }
 
+pub fn supports_frosted_title_bar() -> bool {
+    #[cfg(windows)]
+    {
+        gpui_windows::supports_frosted_title_bar()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn set_frosted_title_bar(window: &Window, height: u32) {
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd(window) {
+        // SAFETY: this is the current GPUI window on its own thread.
+        unsafe { gpui_windows::set_frosted_title_bar(hwnd, height) };
+    }
+    #[cfg(not(windows))]
+    let _ = (window, height);
+}
+
+#[cfg(all(windows, luna_test))]
+pub(crate) fn frosted_title_bar_active(window: &Window) -> bool {
+    // SAFETY: this is the current GPUI window on its own thread.
+    hwnd(window).is_some_and(|hwnd| unsafe { gpui_windows::frosted_title_bar_active(hwnd) })
+}
+
 /// The fake host's desktop (demo.rs): what it was asked, and what it answers.
 #[cfg(any(test, feature = "shots"))]
 #[derive(Default)]
 pub struct FakeDesktop {
+    pub frosted: std::sync::atomic::AtomicBool,
+    pub title_heights: std::sync::Mutex<Vec<u32>>,
     pub tray: std::sync::atomic::AtomicBool,
     pub notices: std::sync::Mutex<Vec<Notice>>,
     pub clip: std::sync::Mutex<Clip>,
@@ -675,6 +709,14 @@ pub struct FakeDesktop {
 
 #[cfg(any(test, feature = "shots"))]
 impl Desktop for crate::demo::FakeHost {
+    fn supports_frosted_title_bar(&self) -> bool {
+        self.desktop.frosted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set_frosted_title_bar(&self, _window: &Window, height: u32) {
+        self.desktop.title_heights.lock().unwrap().push(height);
+    }
+
     fn has_tray(&self) -> bool {
         self.desktop.tray.load(std::sync::atomic::Ordering::SeqCst)
     }

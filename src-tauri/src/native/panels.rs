@@ -205,6 +205,7 @@ fn limits<T: Serialize>(a: Value, fetch: fn(&str, bool) -> Result<T, String>) ->
 pub(crate) struct WindowPrefs {
     /// Desktop notifications play the system's sound.
     pub sound: bool,
+    pub frosted_title_bar: bool,
     /// How the new-chat dialog's boxes start in a folder with no start of
     /// its own.
     pub new_chat: NewChatStart,
@@ -225,7 +226,7 @@ pub(crate) struct NewChatStart {
 
 impl Default for WindowPrefs {
     fn default() -> Self {
-        WindowPrefs { sound: true, new_chat: NewChatStart::default(), gsync_ask: true }
+        WindowPrefs { sound: true, frosted_title_bar: false, new_chat: NewChatStart::default(), gsync_ask: true }
     }
 }
 
@@ -442,6 +443,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn frosted_title_bar_defaults_off_and_round_trips() {
+        let legacy: WindowPrefs = serde_json::from_value(json!({ "sound": false })).unwrap();
+        assert!(!legacy.frosted_title_bar);
+        for enabled in [false, true] {
+            let prefs: WindowPrefs = serde_json::from_value(json!({ "frostedTitleBar": enabled })).unwrap();
+            assert_eq!(serde_json::to_value(prefs).unwrap()["frostedTitleBar"], json!(enabled));
+        }
+        assert!(serde_json::from_value::<WindowPrefs>(json!({ "frostedTitleBar": "on" })).is_err());
+    }
+
     /// A path that fails boundary.rs's checks never reaches the command: not
     /// as a library folder, a library or accounts folder, a trusted folder,
     /// or an account whose limits are asked.
@@ -481,7 +493,7 @@ mod tests {
     #[test]
     fn the_preferences_read_as_the_window_writes_them_and_default_as_the_page() {
         let p: WindowPrefs = serde_json::from_value(json!({ "sound": false, "newChat": { "tools": true } })).unwrap();
-        assert_eq!(p, WindowPrefs { sound: false, new_chat: NewChatStart { worktree: true, tools: true }, gsync_ask: true });
+        assert_eq!(p, WindowPrefs { sound: false, new_chat: NewChatStart { worktree: true, tools: true }, ..WindowPrefs::default() });
         assert_eq!(serde_json::from_value::<WindowPrefs>(json!({})).unwrap(), WindowPrefs::default());
         assert!(WindowPrefs::default().sound && !WindowPrefs::default().new_chat.tools);
         let back: luna_window::panels::Prefs = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
@@ -500,7 +512,11 @@ mod tests {
         assert_eq!(Value::Object(kept.clone()), json!({ "sound": false, "newChat": { "worktree": false, "tools": true } }));
         take_old(&mut kept, &old(json!({ "sound": true, "newChat": { "worktree": true, "tools": false } })));
         let p: WindowPrefs = serde_json::from_value(Value::Object(kept)).unwrap();
-        assert_eq!(p, WindowPrefs { sound: false, new_chat: NewChatStart { worktree: false, tools: true }, gsync_ask: true }, "taken once");
+        assert_eq!(
+            p,
+            WindowPrefs { sound: false, new_chat: NewChatStart { worktree: false, tools: true }, ..WindowPrefs::default() },
+            "taken once"
+        );
         // Chosen here, at the defaults too: Settings writes the sound and the
         // boxes together, and this build says so (`version`).
         let mine = br#"{ "version": 2, "theme": "light", "sound": true, "newChat": { "worktree": true, "tools": false } }"#;

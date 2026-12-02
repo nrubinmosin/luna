@@ -87,11 +87,28 @@ pub struct TitleBar {
 #[derive(Clone, Default)]
 pub(crate) struct Controls {
     laid: Rc<RefCell<Vec<(WindowControlArea, Bounds<Pixels>)>>>,
+    bottom: Rc<Cell<Pixels>>,
+    applied_height: Rc<Cell<u32>>,
     /// Frames `ControlAreas` has painted, for the tests.
     pub(crate) painted: Rc<Cell<usize>>,
 }
 
 impl Controls {
+    /// Marks the end of the main window's paint, before overlays are drawn.
+    #[cfg(windows)]
+    pub(crate) fn frosted_marker(&self) -> impl IntoElement + use<> {
+        let height = self.applied_height.clone();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                if height.get() > 0 {
+                    gpui_windows::mark_frosted_title_bar(window, height.get());
+                }
+            },
+        )
+        .absolute()
+    }
+
     /// What is laid out now, for the tests.
     #[cfg(test)]
     pub(crate) fn laid(&self) -> Vec<(WindowControlArea, Bounds<Pixels>)> {
@@ -110,7 +127,11 @@ impl Controls {
 /// layout or paint of its own, drawn uncached right after the bar, whose
 /// hitboxes (normal ones, so the bar's own buttons under them still see the
 /// mouse) are the window's control areas.
-pub(crate) struct ControlAreas(pub(crate) Controls);
+pub(crate) struct ControlAreas {
+    pub(crate) controls: Controls,
+    pub(crate) host: Arc<dyn crate::host::Host>,
+    pub(crate) frosted: bool,
+}
 
 impl IntoElement for ControlAreas {
     type Element = Self;
@@ -151,7 +172,7 @@ impl Element for ControlAreas {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let laid = self.0.laid.borrow();
+        let laid = self.controls.laid.borrow();
         laid.iter().map(|&(area, bounds)| (area, window.insert_hitbox(bounds, HitboxBehavior::Normal))).collect()
     }
 
@@ -168,7 +189,11 @@ impl Element for ControlAreas {
         for (area, hitbox) in hitboxes.drain(..) {
             window.insert_window_control_hitbox(area, hitbox);
         }
-        self.0.painted.set(self.0.painted.get() + 1);
+        self.controls.painted.set(self.controls.painted.get() + 1);
+        let height = if self.frosted { (f32::from(self.controls.bottom.get()) * window.scale_factor()).floor() as u32 } else { 0 };
+        if self.controls.applied_height.replace(height) != height {
+            self.host.set_frosted_title_bar(window, height);
+        }
     }
 }
 
@@ -178,8 +203,9 @@ impl TitleBar {
         // Only what the bar shows: a chat's status changing redraws none of it.
         let mut shown = None;
         cx.observe(&models.workspace, move |_, ws, cx| {
-            let s = &ws.read(cx).state;
-            let now = (s.board, s.layout(), s.auto_tile);
+            let ws = ws.read(cx);
+            let s = &ws.state;
+            let now = (s.board, s.layout(), s.auto_tile, ws.prefs().frosted_title_bar);
             if shown.replace(now) != Some(now) {
                 cx.notify();
             }
@@ -222,6 +248,10 @@ impl Render for TitleBar {
             .text_color(p.title_fg)
             .border_b_1()
             .border_color(p.frame);
+        let bar = bar.when(self.models.workspace.read(cx).prefs().frosted_title_bar, |bar| {
+            let bottom = self.controls.bottom.clone();
+            bar.relative().child(canvas(move |bounds, _, _| bottom.set(bounds.bottom()), |_, _, _, _| {}).absolute().inset_0())
+        });
         #[cfg(target_os = "macos")]
         let bar = bar.pl(TRAFFIC_LIGHTS);
 

@@ -1,5 +1,5 @@
 #Requires -Version 7.4
-# The unit tests of the crate and its window crate as Windows executables: built in the Windows toolchain
+# The unit tests of the workspace and its vendored GPUI Windows crate: built in the Windows toolchain
 # image, run on a Windows host. The two halves run apart, on a Linux and a Windows
 # machine in CI (.github/workflows/ci.yml), or one after the other here.
 #
@@ -65,6 +65,8 @@ if ($Build) {
             Invoke-WinBuild 'Windows test build' $stamp $image @"
 cd src-tauri
 cargo xwin test --locked --release --no-run --workspace --lib --bins --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics > /app/test-build/$name
+# The patched GPUI crate is a dependency outside the workspace.
+cargo xwin test --locked --release --no-run -p gpui-pre-windows --lib --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics >> /app/test-build/$name
 "@ $TestBuildEnv
 
             # Paths in the messages are the container's; /app is the repo root here.
@@ -98,8 +100,16 @@ if ($Run) {
     try {
         foreach ($exe in $exes) {
             Write-Host "== $($exe.Name)" -ForegroundColor Cyan
+            $argsForTest = $filters
+            if ($exe.Name -like 'gpui_windows-*.exe') {
+                # The upstream integration tests use the host clipboard and credential store.
+                $argsForTest += '--skip', 'platform::tests::test_clipboard',
+                    '--skip', 'platform::tests::test_read_credential_'
+                # The upstream mapper test assumes specific host key positions.
+                $argsForTest += '--skip', 'keyboard::tests::test_keyboard_mapper'
+            }
             # Echoed as it comes and kept for the counts below.
-            & $exe.FullName @filters 2>&1 | ForEach-Object { "$_" } | Tee-Object -Variable lines | Out-Host
+            & $exe.FullName @argsForTest 2>&1 | ForEach-Object { "$_" } | Tee-Object -Variable lines | Out-Host
             if ($LASTEXITCODE) { throw "$($exe.Name) failed (exit $LASTEXITCODE)" }
             foreach ($line in $lines) {
                 if ($line -match '^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored') {

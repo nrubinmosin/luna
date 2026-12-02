@@ -17,6 +17,7 @@
 //! - `dump`: the board's state into Luna's log, for the script to read, with
 //!   what has the keyboard (the peek's frame, a terminal, the window).
 //! - `close`: the window closes, as its close button would.
+//! - `frosted-title-bar`: whether the Windows backdrop is active, in the log.
 //! - `quit`: the app is asked to quit, as the host's `Request::Quit` asks
 //!   (workspace.rs `quit`), without the tray's stop of the core.
 //! - `notices`: the notices above the board, each key with its text, into
@@ -168,6 +169,8 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     _ => log::warn!("drive: {line}: not understood"),
                 });
             }
+            #[cfg(windows)]
+            "frosted-title-bar" => log::warn!("drive: frosted-title-bar active={}", crate::desktop::frosted_title_bar_active(window)),
             // The status bar's Background and Settings buttons, by their
             // seams (workspace.rs `Seams`).
             "background" | "settings" => {

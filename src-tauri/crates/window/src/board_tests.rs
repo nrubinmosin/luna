@@ -311,7 +311,9 @@ fn settings_waits_for_the_import_of_0_19s_choices(cx: &mut TestAppContext) {
     assert!(w.host.resolve(panels_cmd::IMPORT_WINDOW_PREFS, Ok(json!({ "prefs": imported }))));
     w.cx.run_until_parked();
     let settled = w.models.workspace.read_with(w.cx, |w, _| w.settled_prefs().cloned()).unwrap();
-    assert_eq!(serde_json::to_value(settled).unwrap(), imported);
+    let mut expected = imported;
+    expected["frostedTitleBar"] = json!(false);
+    assert_eq!(serde_json::to_value(settled).unwrap(), expected);
 }
 
 #[gpui::test]

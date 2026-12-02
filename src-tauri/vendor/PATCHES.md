@@ -4,9 +4,11 @@
 vendored here and patched in through `[patch.crates-io]` in
 `src-tauri/Cargo.toml`. Its first commit in this repository is the crate exactly
 as its `.crate` file on crates.io holds it. Source changes are marked
-`luna patch` (`git grep "luna patch" -- src-tauri/vendor`): 6 files, 22
-markers, five patches. The source files are kept byte for byte (`-text` in
+`luna patch` (`git grep "luna patch" -- src-tauri/vendor`). The source
+files are kept byte for byte (`-text` in
 `.gitattributes`).
+
+41 markers cover seven Rust source files and the Cargo manifest.
 
 The first three patches were made and measured in a spike before they came
 here (frames, latency and idle CPU on this crate with and without them); they
@@ -131,23 +133,42 @@ driver's profiles (src/desktop/gsync.rs), which leaves the monitor at its
 fixed rate whatever Luna presents; this patch is for the variable refresh
 that setting does not reach (another vendor's, or a driver that refused it).
 
-The rule's unit tests are in the crate (`keep_alive_tests`): the vendored
-crate is outside the workspace, so CI does not run them, and
-`cargo xwin test -p gpui-pre-windows --lib keep_alive_tests --target
-x86_64-pc-windows-msvc` in the Windows build image, with the executable run
-on Windows, does. Not measured on a VRR monitor: the test build runs off
-screen.
+The crate's `keep_alive_tests` run through `scripts/windows-tests.ps1`
+locally and in CI. The test build runs off screen, so this check leaves
+the behavior on a VRR monitor unmeasured.
 
 ## 5. An opaque swap chain
 
 `src/directx_renderer.rs`, 1 marker. Upstream makes the DirectComposition
 swap chain `DXGI_ALPHA_MODE_PREMULTIPLIED`, so a pixel's alpha reaches the
-desktop compositor. Luna's window is always opaque, and its frames draw every
+desktop compositor. Luna's frames draw every
 pixel opaque, but an overlay that hooks into `Present` (NVIDIA's, opened and
 closed with Alt+Z) was seen to leave alpha below one in parts of the frame:
 the wallpaper showed through the title bar and the pane headers, and with
 frames on demand (patch 3) it stayed until something made the window draw
 again (a move, a resize). The patch makes the swap chain
 `DXGI_ALPHA_MODE_IGNORE`, which composition swap chains take as well, so
-alpha never reaches the compositor. A gpui window with a transparent or
-blurred background would draw opaque under it; Luna has none.
+alpha never reaches the compositor. The optional frosted title bar uses
+visual opacity, described below.
+
+## 6. A frosted title bar
+
+`src/frosted_title_bar.rs` watches Windows policy while the window has asked
+for glass. Desktop Acrylic uses `DWMWA_SYSTEMBACKDROP_TYPE` on Windows 11
+22H2 or later. High contrast, Remote Desktop, Battery Saver, and disabled
+transparency keep the original opaque visual. Window messages and a WinRT
+notification recheck those conditions without polling.
+The session check is cached until a WTS notification or a device reset.
+The frame stays unextended to avoid DWM caption glyphs behind the
+custom controls. Disabling glass restores `DWMSBT_AUTO`.
+
+`src/directx_renderer.rs` clips two visuals at the title bar's bottom edge.
+Both point to the same `DXGI_ALPHA_MODE_IGNORE` swap chain. Only the title
+visual has 75% opacity. Scene drawing, buffer count, presentation, and
+frame demand are the same in both modes. The renderer reduces or removes
+the glass clip before Present and enables or expands it after Present.
+A transparent marker in the scene identifies the end of the main window
+paint. If a later primitive covers the title band, the renderer presents
+the opaque root. A failed commit falls back to that root, and the renderer
+requires a known clip before presenting another frame. `src/events.rs`
+reapplies backdrop policy after a device reset.

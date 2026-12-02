@@ -86,6 +86,25 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> LRESULT {
         let handled = match msg {
+            // luna patch: share the WM_SETTINGCHANGE arm with backdrop policy
+            // notifications, preserving the existing system settings handler.
+            WM_SETTINGCHANGE
+            | WM_THEMECHANGED
+            | WM_DWMCOMPOSITIONCHANGED
+            | WM_POWERBROADCAST
+            | WM_WTSSESSION_CHANGE
+            | crate::frosted_title_bar::WM_REFRESH_FROSTED_TITLE_BAR => {
+                self.refresh_frosted_title_bar(
+                    handle,
+                    msg == WM_DWMCOMPOSITIONCHANGED,
+                    msg == WM_WTSSESSION_CHANGE,
+                );
+                if msg == WM_SETTINGCHANGE {
+                    self.handle_system_settings_changed(handle, wparam, lparam)
+                } else {
+                    None
+                }
+            }
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
             // The GPUI event is dispatched in between, so a click handler runs while `active_window` is still
@@ -157,7 +176,6 @@ impl WindowsWindowInner {
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
-            WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
@@ -1342,12 +1360,14 @@ impl WindowsWindowInner {
         match message {
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
-            WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
+            // luna patch: recovery also needs the HWND for the backdrop and WTS.
+            WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(handle, lparam),
             _ => unreachable!(),
         }
     }
 
-    fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
+    // luna patch: restore the backdrop and refresh the WTS cache on device recovery.
+    fn handle_device_lost(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         if lparam.0 == 0 {
             return None;
         }
@@ -1361,6 +1381,7 @@ impl WindowsWindowInner {
         {
             panic!("Device lost: {err}");
         }
+        self.refresh_frosted_title_bar(handle, true, true);
         // Make sure the first `draw_window` after recovery (whether it comes
         // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in
         // between) is treated as a forced render so it both clears

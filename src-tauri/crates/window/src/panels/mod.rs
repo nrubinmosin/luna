@@ -226,6 +226,7 @@ pub(crate) fn on_event(name: &str, payload: &Value, cx: &mut App) {
 pub struct Prefs {
     /// Desktop notifications play the system's sound.
     pub sound: bool,
+    pub frosted_title_bar: bool,
     pub new_chat: NewChatStart,
     /// Where NVIDIA's driver takes no profile of Luna's for its exe, as
     /// another profile holds its name, the window asks whether to turn
@@ -244,7 +245,7 @@ pub struct NewChatStart {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { sound: true, new_chat: NewChatStart::default(), gsync_ask: true }
+        Prefs { sound: true, frosted_title_bar: false, new_chat: NewChatStart::default(), gsync_ask: true }
     }
 }
 
@@ -648,6 +649,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 v.clone().update(cx, |v, cx| v.set_prefs(|p| p.gsync_ask = on, cx));
                 true
             }
+            Some(("frosted-title-bar", value @ ("on" | "off"))) => v.clone().update(cx, |v, cx| v.set_frosted_title_bar(value == "on", cx)),
             Some(("copy-on-select", value)) if crate::settings::COPY_ON_SELECT.iter().any(|(k, _)| *k == value) => {
                 v.clone().update(cx, |v, cx| v.set_copy_on_select(value, cx));
                 true

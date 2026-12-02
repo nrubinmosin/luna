@@ -10,6 +10,7 @@ use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::status::Update;
 use crate::theme::Palette;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement,
     Styled, Subscription, WeakEntity, Window, div,
@@ -391,8 +392,18 @@ impl Render for SettingsPanel {
 }
 
 impl SettingsPanel {
+    pub(crate) fn set_frosted_title_bar(&mut self, enabled: bool, cx: &mut Context<Self>) -> bool {
+        if !self.models.host.supports_frosted_title_bar() {
+            return false;
+        }
+        self.set_prefs(|prefs| prefs.frosted_title_bar = enabled, cx);
+        true
+    }
+
     fn general(&self, p: &Palette, cx: &Context<Self>) -> Div {
         let sound = self.models.workspace.read(cx).settled_prefs().map(|x| x.sound);
+        let glass = self.models.workspace.read(cx).settled_prefs().map(|x| x.frosted_title_bar);
+        let supports_glass = self.models.host.supports_frosted_title_bar();
         let gsync_ask = self.models.workspace.read(cx).settled_prefs().map(|x| x.gsync_ask);
         let root = self.root.clone();
         let pct = self.models.workspace.read(cx).state.ui_scale;
@@ -426,6 +437,24 @@ impl SettingsPanel {
                 ui::segmented("settings-ui-scale", p, steps, true),
                 ui::note(p, about),
             ]))
+            .when(supports_glass, |d| {
+                d.child(ui::check(
+                    "settings-frosted-title-bar",
+                    p,
+                    "Frosted title bar",
+                    glass.unwrap_or(false),
+                    glass.is_some(),
+                    self.act(cx, move |v, _, cx| {
+                        v.set_frosted_title_bar(!glass.unwrap_or(false), cx);
+                    }),
+                ))
+            })
+            .when(!supports_glass, |d| {
+                d.child(
+                    ui::note(p, "Frosted title bar is available on Windows 11 version 22H2 or later.")
+                        .selector(|| "settings-frosted-title-bar-unavailable".into()),
+                )
+            })
             .child(ui::section(p, "Notifications"))
             .child(ui::check(
                 "settings-sound",

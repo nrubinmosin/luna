@@ -24,7 +24,7 @@ use crate::workspace::StateNotice;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, Window, WindowAppearance, div,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window, WindowAppearance, div, px,
 };
 
 pub struct LunaWindow {
@@ -193,7 +193,39 @@ impl Render for LunaWindow {
         let sidebar = StyleRefinement::default().w(u(side)).h_full().flex_none();
         let board = StyleRefinement::default().h_full().flex_1().min_w_0();
         let status = StyleRefinement::default().w_full().h(status::height()).flex_none();
+        let controls = &self.title_bar.read(cx).controls;
+        let frosted = ws.prefs().frosted_title_bar && self.models.host.supports_frosted_title_bar();
         let notices: Vec<_> = notices.into_iter().map(|n| notice(&p, &self.models, n)).collect();
+        // GPUI paints a div's border after its children. Finish the frame
+        // together with the main content, then paint overlays above both.
+        let body = div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.frame)
+            .child(self.title_bar.clone().cached(bar))
+            // Uncached: the bar's control areas, in every frame (title_bar.rs).
+            .child(title_bar::ControlAreas { controls: controls.clone(), host: self.models.host.clone(), frosted })
+            .child(self.banner.clone())
+            .children(notices)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.sidebar.clone().cached(sidebar))
+                    .child(self.board.clone().cached(board)),
+            )
+            .child(self.orphans.clone())
+            .child(self.status_bar.clone().cached(status));
+        let overlays =
+            div().absolute().top(px(1.)).left(px(1.)).right(px(1.)).bottom(px(1.)).child(self.panels.clone()).child(self.dialogs.clone());
+        #[cfg(feature = "shots")]
+        let overlays = overlays.when(self.gallery, |d| d.child(crate::kit::gallery::gallery(&p)));
         div()
             .id("luna-window")
             .key_context(CONTEXT)
@@ -229,39 +261,16 @@ impl Render for LunaWindow {
             .on_action(cx.listener(|this, _: &keys::ForceClosePeek, window, cx| this.escape(true, window, cx)))
             .size_full()
             .relative()
-            .flex()
-            .flex_col()
             .font_family(FAMILY)
             .text_size(scale::text())
-            .bg(p.surface)
             .text_color(p.text)
-            .border_1()
-            .border_color(p.frame)
-            .child(self.title_bar.clone().cached(bar))
-            // Uncached: the bar's control areas, in every frame (title_bar.rs).
-            .child(title_bar::ControlAreas(self.title_bar.read(cx).controls.clone()))
-            .child(self.banner.clone())
-            .children(notices)
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.sidebar.clone().cached(sidebar))
-                    .child(self.board.clone().cached(board)),
-            )
-            .child(self.orphans.clone())
-            .child(self.status_bar.clone().cached(status))
-            .child(self.panels.clone())
-            .child(self.dialogs.clone())
-            .map(|d| {
-                #[cfg(feature = "shots")]
-                if self.gallery {
-                    return d.child(crate::kit::gallery::gallery(&p));
-                }
-                d
+            .child(body)
+            .map(|root| {
+                #[cfg(windows)]
+                let root = root.children(frosted.then(|| controls.frosted_marker()));
+                root
             })
+            .child(overlays)
     }
 }
 
