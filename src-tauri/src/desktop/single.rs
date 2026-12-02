@@ -88,7 +88,7 @@ pub fn claim(on_second: impl Fn() + Send + Sync + 'static, restarting: bool) -> 
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let names: Vec<String> = dir_keys(&dir)?.iter().map(|key| name(super::identifier(), key)).collect();
     let on_second: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
-        crate::log::warn(
+        crate::log::info(
             "app",
             if quiet {
                 "a second launch was handed over; the background window stays where it is"

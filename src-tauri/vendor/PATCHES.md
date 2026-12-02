@@ -3,11 +3,10 @@
 `gpui-pre-windows` 0.3.12 (Apache-2.0), GPUI's Windows platform crate, is
 vendored here and patched in through `[patch.crates-io]` in
 `src-tauri/Cargo.toml`. Its first commit in this repository is the crate exactly
-as its `.crate` file on crates.io holds it; every change since is Luna's and is
-marked `luna patch` (`git grep "luna patch" -- src-tauri/vendor`): 6 files, 22
-markers, five patches. The files are kept byte for byte (`-text` in
-`.gitattributes`), so `git diff <first commit> -- src-tauri/vendor` is the
-patches and nothing else.
+as its `.crate` file on crates.io holds it. Source changes are marked
+`luna patch` (`git grep "luna patch" -- src-tauri/vendor`): 6 files, 22
+markers, five patches. The source files are kept byte for byte (`-text` in
+`.gitattributes`).
 
 The first three patches were made and measured in a spike before they came
 here (frames, latency and idle CPU on this crate with and without them); they
@@ -16,9 +15,14 @@ way. The fourth came with 0.20.1, the fifth after 0.24.1.
 
 On macOS and Linux the crate is not in the graph at all.
 
-A further patch, or a new snapshot of gpui-pre, is a decision of its own:
-re-vendor the new crate as published in one commit, then carry the patches
-over in the next.
+Luna's builds and package tests resolve the patched crate through the workspace
+lockfile, `src-tauri/Cargo.lock`. The published crate's standalone `Cargo.lock`
+describes its upstream resolution.
+
+A further patch or a new snapshot of gpui-pre is a decision of its own. For a
+new snapshot, extract the published crate manually, omit its `Cargo.lock`, and
+commit that copy before carrying the patches over in the next commit. The repo
+ignores the standalone lockfile in case it is extracted with the crate.
 
 ## 1. Shaders at runtime
 
