@@ -8,7 +8,9 @@ use super::paint::{H, R_FRAME, Shape, Shine, bar, cast, glass, gloss, r, sunk};
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::theme::Palette;
-use gpui::{Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful, Styled, div, relative};
+use gpui::{
+    Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful, Styled, div, px, relative,
+};
 
 /// A window inside the window: a title bar with its title and a close box,
 /// over `body`, in a rounded frame casting a shadow. `width` fixed; as tall
@@ -184,15 +186,27 @@ pub fn row(p: &Palette, label: impl Into<SharedString>, desc: Option<SharedStrin
 /// A sunken track filled to `used` (0 to 1), in `fill`, glossy.
 pub fn meter(p: &Palette, used: Option<f32>, fill: Hsla) -> Div {
     let h = u(10.);
-    let track = div().relative().h(h).flex_1().rounded_full().overflow_hidden().border_1().border_color(p.frame).bg(p.well).shadow(sunk());
-    match used {
-        Some(f) => track.child(div().relative().h_full().w(relative(f.clamp(0., 1.))).rounded_full().bg(gloss(fill)).child(glass(
+    let border = px(1.);
+    let track = div()
+        .relative()
+        .h(h)
+        .min_w(h)
+        .flex_1()
+        .rounded_full()
+        .overflow_hidden()
+        .border(border)
+        .border_color(p.frame)
+        .bg(p.well)
+        .shadow(sunk());
+    track.children(used.filter(|&f| f > 0.).map(|f| {
+        // GPUI clips children to a rectangle. A fill at least as wide as
+        // its height rounds to the same radius as the track's inner end.
+        div().relative().h_full().w(relative(f.min(1.))).min_w(h - border * 2.).rounded_full().bg(gloss(fill)).child(glass(
             p,
             Shine::Strong,
             Shape::Capsule(h),
-        ))),
-        None => track,
-    }
+        ))
+    }))
 }
 
 /// A field to type in: a sunken, rounded well round `input`, which is
@@ -251,6 +265,62 @@ pub fn base_name(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Context, Render, TestAppContext, Window};
+
+    struct Meter {
+        width: f32,
+        used: f32,
+    }
+
+    impl Render for Meter {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::light();
+            div().w(u(self.width)).flex().child(meter(&p, Some(self.used), p.ok))
+        }
+    }
+
+    #[gpui::test]
+    fn a_meters_fill_and_glass_stay_inside_its_track(cx: &mut TestAppContext) {
+        check_meter_paint(cx, 1.);
+        check_meter_paint(cx, 2.);
+    }
+
+    fn check_meter_paint(cx: &mut TestAppContext, scale: f32) {
+        for width in [30., 160.] {
+            for used in [0., 0.01, 0.05, 0.5, 1.] {
+                let (_, cx) = cx.add_window_view(|_, _| Meter { width, used });
+                cx.simulate_scale_factor_change(scale);
+                cx.run_until_parked();
+                let quads = cx.update(|window, _| window.painted_quads());
+                let faces: Vec<_> = quads.iter().filter(|q| !q.background.is_transparent()).collect();
+                if used == 0. {
+                    assert_eq!(faces.len(), 1, "an empty meter paints only the track");
+                    continue;
+                }
+                let [track, fill, shine] = faces.as_slice() else {
+                    panic!("expected track, fill, and glass at width {width}, usage {used}, scale {scale}");
+                };
+                let inner_width = width - 2.;
+                assert_eq!(track.bounds.size.width.0, width * scale);
+                assert_eq!(fill.bounds.left().0, track.bounds.left().0 + scale);
+                assert_eq!(fill.bounds.top().0, track.bounds.top().0 + scale);
+                assert_eq!(fill.bounds.size.height.0, 8. * scale);
+                assert_eq!(fill.bounds.size.width.0, ((inner_width * used).max(8.) * scale).round());
+                assert_eq!(fill.corner_radii.top_left.0, track.corner_radii.top_left.0 - scale);
+                assert!(shine.bounds.left() > fill.bounds.left());
+                assert!(shine.bounds.right() < fill.bounds.right());
+                assert!(shine.bounds.top() > fill.bounds.top());
+                assert!(shine.bounds.bottom() < fill.bounds.bottom());
+                if fill.bounds.size.width == fill.bounds.size.height {
+                    // Even the corners of the glass's bounds fit inside the dot.
+                    let center = fill.bounds.center();
+                    let dx = (center.x - shine.bounds.left()).0.max((shine.bounds.right() - center.x).0);
+                    let dy = (center.y - shine.bounds.top()).0.max((shine.bounds.bottom() - center.y).0);
+                    assert!(dx.hypot(dy) <= fill.corner_radii.top_left.0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_folder_is_named_by_its_last_part() {
