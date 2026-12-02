@@ -234,6 +234,11 @@ impl Render for LunaWindow {
             .id("luna-window")
             .key_context(CONTEXT)
             .track_focus(&self.models.home)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.models.home.is_focused(window) {
+                    crate::kit::tab_controls(event, window, cx);
+                }
+            }))
             .on_modifiers_changed(cx.listener(|this, _, window, cx| {
                 for pane in this.models.all_panes() {
                     pane.update(cx, |pane, cx| pane.link_pointer_changed(window, cx));
@@ -258,6 +263,11 @@ impl Render for LunaWindow {
             .on_action(cx.listener(|this, _: &keys::ZoomReset, _, cx| this.zoom(None, cx)))
             .on_action(cx.listener(|this, _: &keys::NextWaiting, _, cx| this.models.workspace.update(cx, |w, cx| w.next_waiting(cx))))
             .on_action(cx.listener(|this, _: &keys::NextBoard, _, cx| this.models.workspace.update(cx, |w, cx| w.next_board(cx))))
+            .on_action(cx.listener(|this, _: &keys::FocusPaneControls, window, cx| {
+                if this.panels.read(cx).shown().is_none() && this.dialogs.read(cx).shown().is_none() {
+                    window.focus_next(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &keys::FocusChatList, window, cx| {
                 if this.panels.read(cx).shown().is_some() || this.dialogs.read(cx).open.is_some() {
                     cx.propagate();

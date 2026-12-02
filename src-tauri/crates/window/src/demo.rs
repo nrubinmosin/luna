@@ -224,6 +224,18 @@ impl Scene {
         host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::panels::demo::answer_all(&host);
         crate::dialogs::demo::answer_all(&host);
+        if let Some((state, _)) = crate::state::WindowState::read(&self.kept["saved"]) {
+            host.respond(cmd::PANE_REPOSITORY, move |arg| {
+                let Some(id) = arg["id"].as_str() else { return Value::Null };
+                let Some(folder) = state.folder_of(id) else { return Value::Null };
+                let worktree = state.find(id).and_then(|chat| chat.worktree_path.as_deref());
+                json!({
+                    "name": crate::state::folder_leaf(&folder.path),
+                    "path": worktree.unwrap_or(&folder.path),
+                    "worktree": worktree.is_some(),
+                })
+            });
+        }
         if self.name == "dialog-new-chat" {
             host.answer(crate::dialogs::cmd::CLAUDE_DEFAULTS, crate::dialogs::demo::claude_luna_defaults());
         }
@@ -556,6 +568,17 @@ pub fn scenes() -> Vec<Scene> {
         let mut peek_menu = chats("peek-menu", chats_state(2, true));
         peek_menu.click = Some("c-notes");
         peek_menu.menu = Some(crate::board::MenuAt::Peek);
+        let pane_header = |name, layout, pinned| {
+            let state = chats_state(layout, pinned);
+            let mut scene = chats(name, state);
+            let parent = "c-parser";
+            let mut helpers = crate::dialogs::demo::badge_helpers(parent);
+            helpers.as_array_mut().expect("the fixture is a list").extend(
+                (0..4).map(|i| json!({ "id": format!("pane-helper-{i}"), "parent": parent, "state": "working", "provider": "claude" })),
+            );
+            scene.answers.push((crate::dialogs::cmd::BACKGROUND_HELPERS, helpers));
+            scene
+        };
         let mut title_menu = chats("title-menu", chats_state(2, true));
         title_menu.window_act = Some(|w, _, cx| w.title_bar.update(cx, |t, cx| t.open_menu(cx)));
         // The kit's every part, for the shots alone (the fit test leaves it
@@ -640,6 +663,9 @@ pub fn scenes() -> Vec<Scene> {
             menu,
             menu_bottom,
             peek_menu,
+            pane_header("pane-header-wide", 1, false),
+            pane_header("pane-header-medium", 1, true),
+            pane_header("pane-header-narrow", 2, true),
             title_menu,
             kit,
             renaming,

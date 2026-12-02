@@ -289,7 +289,7 @@ on from it. Views observe the models they show:
 | `title_bar.rs` | Luna's name, boards I-V, layouts 1-4, Clear board, Auto-tile, the Menu (Library, Accounts: panels below), the theme button, minimize, maximize, close | `Shell`; `Workspace`'s board, layout and auto-tile only |
 | `banner.rs` | the core banner | `CoreLink`, `Shell` |
 | `sidebar.rs` | the board's chats by folder (a folder's + opens the new-chat dialog on its path), the pin, and its status strip and hover overlay | `Workspace`, `Shell` |
-| `board.rs` | the panes in their layout, their title bars and menus, the peek | `Workspace`, `Shell` |
+| `board.rs`, `board/header.rs` | the panes in their layout, their title bars and menus, the peek | `Workspace`, `Shell` |
 | `status/bar.rs` `StatusBar` | chat and helper counts, account pills, the update, CLI and power chips, and their popovers | `Vitals`, `Shell` |
 | `status/orphan.rs` `OrphanLine` | the orphan line and its rows | `Vitals` (its count and asking, the rows while listed), `Shell` |
 | `term/` `TermPane` | one session's terminal (below) | `CoreLink`, `Shell`; its parser |
@@ -387,17 +387,36 @@ Menu instead of leaving the window: the title bar's Clear board and
 Auto-tile become rows of its Menu's list (same selectors, drawn once it is
 open). The status bar shortens the working and waiting chat labels and puts the
 update and CLI chips in a list over a "..." button. Account pills that no
-longer fit go into "+N". A pane's
-title bar shows its ID and Take off the board buttons and its details
-(model, account, context) only where the pane is `ROOMY_BAR` wide, and its
-Delete (`×`) only where it is `DELETE_BAR` wide, which a pane of two at the
-900 px window is not (`pane_width` estimates the width from the window, the
-sidebar and the layout's columns); the pane's menu has all three actions at
-any width. Its Delete, like the `×` and the sidebar row's, only opens the
-delete dialog (`seams.delete_chat`), whose question comes before anything
-goes; let go of with the chat still listed, the dialog gives the keyboard
-back to what had it (a peek's frame, where Esc still closes the peek). The
-menu opens under its bar, or over it where it does not fit below and there
+longer fit go into "+N".
+
+The pane header uses the board's measured content width and current split
+share (`board/header.rs`). Helper labels shorten at 760 logical pixels.
+Effort and context move into **…** at 700, Minimize at 520, and model at
+420. Below the mockup's 380 px example, the status becomes a dot under 340,
+the draft indicator moves at 300, and folder and account move at 260 to
+keep the remaining controls reachable. The title and pills sit together
+in a gradient capsule above the inset terminal well. The inline rename
+editor borrows the space the metadata uses. The header keeps **Close**.
+**Copy ID**, **Rename**, and **Delete** live in the menu at every width.
+The board deliberately keeps its existing Move and Swap actions after a
+separator below the mockup's menu items. Close and Delete both open the
+confirmation through `seams.delete_chat`, the path used by the sidebar's
+Delete. On cancel, the dialog returns focus to the opener's pane or peek.
+The working and waiting pills open the corresponding tabs in the helpers
+popover. **Shift+F6** takes focus to the pane controls, **Tab** cycles through
+them, and **Enter** or **Space** activates a focused button or menu action.
+
+Folder labels use a window-owned `pane_repository` lookup cached for
+visible chats, with at most two lookups in flight across board switches.
+The host resolves the chat ID against its saved launch record. It uses
+a reported worktree registered to the saved folder's own repository,
+otherwise the saved folder itself. The tooltip shows the resolved label
+and launch path after resolution, with a pending label while the lookup runs.
+The chip and its overflow action call
+`open_pane_folder` with the chat ID, so the launch path can open even
+when the chip names the main repository. The open result refreshes the
+tooltip and announces a changed target. The menu opens under its bar,
+or over it where it does not fit below and there
 is more room above (`menu_side`, from where the bar was last laid out), no
 taller than that room, its rows scrolling. The peek's strip cuts its first
 words short with an ellipsis and has no hint under 900 px, so To board and
@@ -1748,7 +1767,7 @@ it closes, the keyboard goes back to the terminal it belongs in.
   the control and moved up over it from the bottom edge. With no control noted (`dialogs::open_helpers`, the driver
   without an opener) it stands in the bottom right corner. A mouse-down
   outside its frame closes it (`on_mouse_down_out`); the layer's scrim keeps
-  that click from what is under it. The chip's counts (`rows::chip`) come from the
+  that click from what is under it. The pill counts (`rows::HelperCounts::of`) come from the
   core's rows as `Workspace` keeps them: asked of `background_helpers` as the
   core comes up, then every change the core sends (`agent://background`,
   `event::HELPERS`). A chat whose turn is over while helpers under it still
@@ -2182,6 +2201,9 @@ work:
   AppKit's Reduce Motion setting at startup and after their change
   notifications. The Linux build uses GPUI's default while it has no
   GTK/GNOME settings-change integration.
+- The folder chip shares the Library's file-manager launcher. It uses
+  Explorer on Windows, `open` on macOS, and `xdg-open` on Linux. Opening
+  folders in the native window on macOS and Linux awaits platform testing.
 - Library uses the desktop host's platform folder picker and file opener.
   Its native placement and preview controls are shared across platforms.
 - Settings shows the NVIDIA G-SYNC prompt preference on Windows. The

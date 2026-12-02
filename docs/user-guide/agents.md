@@ -117,18 +117,17 @@ can type into it and answer its model's questions with `scope: "all"`
 - Every helper runs in the **background**: no row, no pane, no terminal. Each
   turn is one run of the CLI's headless mode (`claude -p`, `codex app-server`); the
   next resumes the conversation. It needs no open window. Its parent's pane
-  shows a tag in its title bar with how many work, how many are idle and how
-  many ask: `2 working · 1 idle · !1 asks`, or `3 !1` in a narrow pane. A
-  helper that asks counts as working: its turn waits on the answer. One that
-  has exited is not counted.
+  shows how many are working and, when there are questions or permission
+  requests, how many are waiting for you. In a narrow pane the two pills
+  shorten to forms such as `2` and `!1`.
 - A chat that a helper, or a helper's helper, still owes an answer reads
   **background** between turns ([Chats: Status](chats.md#status)), also while
-  that helper asks something: the tag counts it, and the list shows the
+  that helper asks something. The waiting pill counts it, and the list shows the
   question.
   Helpers another chat started never color it.
-- A click on that tag opens the chat's helpers, **Background helpers of this
-  chat (N)**, hanging just under the tag (over it where a low window leaves
-  more room above). The aqua helper count in the status bar opens
+- A click on either pill opens the corresponding Working or Waiting tab
+  under **Background helpers of this chat (N)**, hanging just under the pill
+  (over it where a low window leaves more room above). The aqua helper count in the status bar opens
   **Background helpers (N)** for every chat. Click the yellow **waiting for
   you** pill to open directly to **Waiting**, where the helpers that need
   an answer or permission are listed. **Working** lists turns that are

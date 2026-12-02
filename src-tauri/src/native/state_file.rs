@@ -75,6 +75,14 @@ fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+/// Read the durable launch records without the import or repair side effects
+/// of the window's initial load.
+pub(super) fn saved_launches(data: &Path) -> Result<WindowState, String> {
+    let Some(bytes) = read(&file(data)).map_err(|why| why.to_string())? else { return Ok(WindowState::default()) };
+    let value = serde_json::from_slice(&bytes).map_err(|why| format!("The saved chat list is unreadable: {why}"))?;
+    WindowState::read(&value).map(|(state, _)| state).ok_or_else(|| "The saved chat list is unreadable".into())
+}
+
 /// The window's folder, made private where it is not there yet, and then
 /// synced into its parent: a file synced into a folder whose own entry is
 /// not could still be lost with the folder after a power cut (Unix; see

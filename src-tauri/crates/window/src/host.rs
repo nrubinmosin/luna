@@ -120,6 +120,12 @@ pub mod cmd {
     pub const CHECK_FILE_LINK: &str = "check_file_link";
     /// `{ path }`, answered with `{ text, lineCount, modified, encodingNote }`.
     pub const READ_TEXT_FILE: &str = "read_text_file";
+    /// `{ id }`: the saved chat's checked launch path, display name and
+    /// whether that path is in a linked worktree.
+    pub const PANE_REPOSITORY: &str = "pane_repository";
+    /// `{ id }`: open the saved chat's checked launch folder. Returns the
+    /// folder description and any error from opening it.
+    pub const OPEN_PANE_FOLDER: &str = "open_pane_folder";
 
     /// Called, each one the host must answer (a test in luna_lib holds its
     /// dispatch to this list).
@@ -139,6 +145,8 @@ pub mod cmd {
         WORKTREE_REMOVALS,
         CHECK_FILE_LINK,
         READ_TEXT_FILE,
+        PANE_REPOSITORY,
+        OPEN_PANE_FOLDER,
     ];
     /// Sent, each one the host must take (held so by the same test).
     pub const SENT: &[&str] = &[SET_WINDOW_THEME, WRITE_SESSION, RESIZE_SESSION, SAVE_WINDOW_STATE];

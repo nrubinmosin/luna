@@ -205,12 +205,6 @@ pub fn bar(c: Hsla) -> Background {
     vgrad(mix(c, white(), 0.08), 0., c, 1.)
 }
 
-/// The selection bar's gradient as a ground: a pane's active bar.
-pub fn selection_bg(p: &Palette) -> Background {
-    let (top, bottom, _) = selection(p);
-    vgrad(top, 0., bottom, 1.)
-}
-
 /// A head's ground: the title bar, a frame's or a pane's head, the status
 /// bar, as the mockups' `--barg`: the card's tone fading to the ground's.
 pub fn head(p: &Palette) -> Background {

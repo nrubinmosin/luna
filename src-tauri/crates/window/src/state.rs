@@ -174,17 +174,11 @@ pub struct SessionStart {
 }
 
 impl Chat {
-    /// Model and effort as a pane's title bar says them: `Opus · high`.
-    pub fn model_effort(&self) -> String {
-        let model = match self.provider {
-            Provider::Claude => self.model.clone().unwrap_or_default(),
-            Provider::Codex => self.model.clone().or_else(|| self.model_seen.clone()).unwrap_or_else(|| "Codex default".into()),
-        };
-        match (model.is_empty(), self.effort.is_empty()) {
-            (false, false) => format!("{model} · {}", self.effort),
-            (false, true) => model,
-            (true, false) => self.effort.clone(),
-            (true, true) => String::new(),
+    /// An explicit model wins over a Codex model reported by the session.
+    pub fn pane_model(&self) -> &str {
+        match self.provider {
+            Provider::Claude => self.model.as_deref().unwrap_or_default(),
+            Provider::Codex => self.model.as_deref().or(self.model_seen.as_deref()).unwrap_or("Codex default"),
         }
     }
 }
@@ -1907,13 +1901,13 @@ mod tests {
     }
 
     #[test]
-    fn model_and_effort_read_as_the_title_bar_says_them() {
+    fn a_codex_pane_uses_the_model_seen_when_none_is_selected() {
         let mut c = chat("a", 0);
-        assert_eq!(c.model_effort(), "Opus · high");
+        assert_eq!(c.pane_model(), "Opus");
         c.provider = Provider::Codex;
         c.model = None;
-        assert_eq!(c.model_effort(), "Codex default · high");
+        assert_eq!(c.pane_model(), "Codex default");
         c.model_seen = Some("gpt-6".into());
-        assert_eq!(c.model_effort(), "gpt-6 · high");
+        assert_eq!(c.pane_model(), "gpt-6");
     }
 }

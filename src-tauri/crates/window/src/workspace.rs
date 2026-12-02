@@ -334,7 +334,7 @@ pub struct Workspace {
     lives: HashMap<String, Status>,
     notices: FileNotices,
     /// The background helpers as the core last listed them: what a pane's
-    /// chip says (`helper_chip`).
+    /// pills say (`helper_counts`).
     helpers: Vec<crate::dialogs::rows::Helper>,
     /// Lists of them heard as events: an answer to `background_helpers`
     /// asked before the last one is older than it, and is dropped.
@@ -1106,12 +1106,6 @@ impl Workspace {
         }
     }
 
-    /// What chat `id`'s pane says of the helpers under it, in a few
-    /// characters where it has no room (`compact`); None with none.
-    pub fn helper_chip(&self, id: &str, compact: bool) -> Option<String> {
-        crate::dialogs::rows::chip(&crate::dialogs::rows::helpers_under(&self.helpers, id), compact)
-    }
-
     /// A start of `id`'s pane has answered, attached or started: an adopted
     /// orphan's next start is any chat's (`Chat::adopt`).
     pub(crate) fn start_answered(&mut self, id: &str, permission: Option<crate::dto::ResolvedPermission>, cx: &mut Context<Self>) {
@@ -1554,12 +1548,18 @@ impl Workspace {
                 }
             }
             None => {
+                let advanced = self.saver.saved < seq;
                 self.saver.saved = self.saver.saved.max(seq);
-                if self.saver.saved >= self.saver.failed && self.notices.save_error.take().is_some() {
+                let cleared = self.saver.saved >= self.saver.failed && self.notices.save_error.take().is_some();
+                if advanced || cleared {
                     cx.notify();
                 }
             }
         }
+    }
+
+    pub(crate) fn saved_sequence(&self) -> u64 {
+        self.saver.saved
     }
 
     /// The last state sent was written: nothing of the list waits.

@@ -33,10 +33,9 @@ pub use frame::{
 #[cfg(feature = "shots")]
 pub use frame::{row, section};
 pub use menu::{DropItem, Dropdown, Line, MenuItem, caret, menu};
+pub(crate) use menu::{key_target, menu_with_scroll, tab_controls};
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
-pub use paint::{
-    Gel, H, R_CARD, R_FRAME, R_WELL, bar, card_shadow, cast, fade, head, scrim, selected_text, selection_bg, sunk, sunk_deep, under_bar,
-};
+pub use paint::{Gel, H, R_CARD, R_FRAME, R_WELL, bar, card_shadow, cast, fade, head, scrim, selected_text, sunk, sunk_deep, under_bar};
 pub use scroll::scroll;
 pub use tip::{Tipped, tips_on};
 pub use window_controls::{Control, control, native_controls};

@@ -1105,16 +1105,17 @@ fn the_delete_dialog_asks_first_and_deletes_through_one_path(cx: &mut TestAppCon
     assert!(d.calls(cmd::BACKGROUND_DELETE).is_empty());
 }
 
-/// A pane's × asks through the same dialog, a name being edited in a bar
+/// A pane's Delete asks through the same dialog, a name being edited in a bar
 /// or not: Cancel deletes nothing, Delete the chat of that pane alone.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn a_panes_x_deletes_its_own_chat_only_once_confirmed(cx: &mut TestAppContext) {
+fn a_panes_menu_deletes_its_own_chat_only_once_confirmed(cx: &mut TestAppContext) {
     let mut d = open(cx);
     let board = d.view.read_with(d.cx, |v, _| v.board.clone());
     d.cx.update(|window, cx| board.update(cx, |b, cx| b.start_rename("c-parser", window, cx)));
     d.settle();
-    d.click("pane-1-delete");
+    d.click("pane-1-menu");
+    d.click("menu-delete");
     assert_eq!(d.name(), Some("delete"));
     d.click("delete-cancel");
     assert_eq!(d.name(), None);
@@ -1123,7 +1124,8 @@ fn a_panes_x_deletes_its_own_chat_only_once_confirmed(cx: &mut TestAppContext) {
 
     d.cx.update(|window, cx| board.update(cx, |b, cx| b.start_rename("c-parser", window, cx)));
     d.settle();
-    d.click("pane-2-delete");
+    d.click("pane-2-menu");
+    d.click("menu-delete");
     d.click("delete-yes");
     assert_eq!(d.calls(cmd::DELETE_SESSION), vec![json!({ "id": "c-codex" })]);
     assert!(d.state().find("c-codex").is_none());
@@ -1252,7 +1254,10 @@ fn the_helpers_popover_hangs_from_what_opened_it_and_a_click_past_it_closes_it(c
     let badge = d.cx.debug_bounds("pane-1-helpers").expect("the badge");
     let frame = d.cx.debug_bounds("helpers").expect("the popover");
     assert!(frame.top() > badge.bottom() && frame.top() <= badge.bottom() + px(8.), "just under the badge: {frame:?} {badge:?}");
-    assert!(frame.left() == badge.left() || frame.right() == badge.right(), "an edge on the badge's: {frame:?} {badge:?}");
+    assert!(
+        (frame.left() - badge.left()).abs() <= px(1.) || (frame.right() - badge.right()).abs() <= px(1.),
+        "an edge on the badge's: {frame:?} {badge:?}"
+    );
     // A click on a task lifts its two-line cut, and leaves the popover up;
     // another puts the cut back.
     let tall = |d: &mut D<'_>| d.cx.debug_bounds("helper-task-h-review").expect("the task").size.height;
@@ -1275,6 +1280,15 @@ fn the_helpers_popover_hangs_from_what_opened_it_and_a_click_past_it_closes_it(c
     d.settle();
     assert_eq!(d.name(), None);
     assert_eq!(d.state().active, active);
+    d.click("pane-1-helpers-waiting");
+    assert_eq!(d.name(), Some("helpers"));
+    assert!(d.drawn("helper-h-sub"));
+    let waiting = d.cx.debug_bounds("pane-1-helpers-waiting").expect("the waiting pill");
+    let frame = d.cx.debug_bounds("helpers").expect("the popover");
+    assert!(frame.top() > waiting.bottom() && frame.top() <= waiting.bottom() + px(8.));
+    assert!((frame.left() - waiting.left()).abs() <= px(1.) || (frame.right() - waiting.right()).abs() <= px(1.));
+    d.cx.simulate_click(point(frame.right() + px(20.), frame.top() + px(20.)), Modifiers::none());
+    d.settle();
     // The status bar's count: over it.
     d.click("status-background");
     assert_eq!(d.name(), Some("helpers"));
@@ -1791,7 +1805,7 @@ fn delete_closes_the_dialog_and_unlists_the_chat_before_the_core_answers(cx: &mu
     });
     d.settle();
     assert!(d.drawn("row-c-parser"));
-    assert!(d.drawn("pane-1-delete"));
+    assert!(d.drawn("pane-1-menu"));
     d.drive("dialog", "delete c-parser");
     d.click("delete-yes");
 

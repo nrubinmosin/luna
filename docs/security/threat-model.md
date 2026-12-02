@@ -189,6 +189,21 @@ B1 is not reused.
 
 ### B2. Window process to core process (the core's endpoint, `endpoint/`, `ipc.rs`), and the window's own commands (`native.rs`)
 
+The pane header's `pane_repository` and `open_pane_folder` are window-owned
+calls (`native/pane_folder.rs`). A call supplies a chat ID. The host resolves
+the saved launch folder and any CLI-reported worktree from that chat's
+launch record. Unknown IDs and path arguments are refused. The host uses
+a reported worktree only after verifying its registration to the saved
+folder's own repository under B5's local-drive and link policy. The lookup
+returns the display label, launch path and worktree flag. The window keeps
+at most two lookups in flight, including across board switches.
+Opening repeats the resolution and the derived path check and passes a
+directory to the desktop file manager as one path. The host returns the
+resolved description so the tooltip can show the same target. A user-selected saved
+folder can be opened as chosen. The file manager opens by pathname after
+the check, so a process able to replace a component can race that open
+(B5). These calls are outside the core and MCP command sets.
+
 | STRIDE | Threat | Status |
 | --- | --- | --- |
 | S, E | Any local process opens the core's endpoint and drives it | mitigated ([ADR-0021](../adr/0021-core-endpoint-by-os-identity.md)): no secret; the endpoint lets in only this user's unconfined processes. Windows: a named pipe whose protected DACL names the user and SYSTEM (and Administrators, below), with a medium no-read-up, no-write-up label, remote clients rejected (`endpoint/win.rs` `pipe_sddl`, `Listener::instance`). Unix: a socket in `core/` (`0700`), itself `0600` (`endpoint/unix.rs`). Before anything is read the core reads who connected (`peer/`, `coreproc.rs` `serve`) and refuses, fail closed, another user, and on Windows a token below the core's integrity; the refusal says nothing back and is logged with the pid, image and reason. Dispatch is an explicit allowlist (`corecmd::COMMANDS`). Tests: `peer/mod.rs` `another_user_is_refused_and_an_administrator_may_only_stop_it`, `peer/win.rs` `a_low_integrity_client_cannot_open_the_pipe`, `an_anonymous_client_is_refused` |
@@ -288,6 +303,25 @@ content, including the command text.
 | T, D | A process running as the same Windows user, including the helper's own CLI, interferes with a keeper | Residual (R3). With `PROCESS_DUP_HANDLE` it can take or close the keeper's handles or signal the release event. A handoff that loses the job handle without a verified empty receipt or a boot or logon change falls back to unknown activity. The core can retry while the recorded keeper process is still alive. A same-user copy can delay kill-on-close, and the successor cannot prove it is the only remaining handle owner. |
 
 ### B5. Core and window to account folders and project folders
+
+The pane's Git lookup walks through held directories and reads `.git`,
+`commondir`, and the registration's `gitdir` relative to held directories.
+Each read is bounded and checks the file and volume through its handle.
+For a CLI-reported worktree, the host compares the project named by
+its marker with the saved project's held directory before opening the
+registration. It checks the common directory and backlink's parent
+against the held Git and checkout directories. The backlink names the
+same `.git` marker read from that checkout.
+The walk refuses symlinks, junctions and other reparse points, UNC paths,
+mapped network drives, and volumes the existing viewer check recognizes
+as network or automount filesystems. Unix filesystems outside that
+detection can still be reached. Opening a derived path checks each
+directory component again. The saved folder can be opened through a
+link or share the user chose, which can delay the off-thread operation.
+The desktop shell resolves a pathname after the directory check, so an
+actor with write access to a component can race its resolution. Tests cover
+foreign worktrees, forbidden registration targets, links in ancestors,
+missing folders, files in place of directories, and UNC share spellings.
 
 The window's account settings editor
 ([ADR-0038](../adr/0038-edit-cli-account-settings-in-luna.md)) derives one

@@ -832,14 +832,7 @@ pub fn library_open(skill: Option<String>) -> Result<(), String> {
     let _guard = lock()?;
     let dirs = Dirs::current();
     let dir = directory_to_open(&dirs, skill)?;
-    let program = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    std::process::Command::new(program).arg(&dir).spawn().map(|_| ()).map_err(|e| format!("{program}: {e}"))
+    crate::desktop::open_directory(&dir)
 }
 
 fn directory_to_open(dirs: &Dirs, skill: Option<String>) -> Result<PathBuf, String> {

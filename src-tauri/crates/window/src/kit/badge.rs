@@ -37,7 +37,7 @@ pub fn capsule_raised(p: &Palette, fill: Option<(Hsla, Hsla)>, large: bool, cont
 
 /// The working and waiting helper lozenges used in the pane and status bar.
 /// The callers supply the labels and attach the popover openers.
-pub fn helper_pills(p: &Palette, working: String, waiting: Option<String>, large: bool) -> (Div, Option<Div>) {
+pub fn helper_pills(p: &Palette, working: impl IntoElement, waiting: Option<impl IntoElement>, large: bool) -> (Div, Option<Div>) {
     (
         capsule_raised(p, Some((p.info, p.on_status)), large, working),
         waiting.map(|label| capsule_raised(p, Some((p.attention, p.on_status)), large, label)),
@@ -73,7 +73,7 @@ pub fn capsule_gel(_: &Palette, g: Gel, fg: Hsla, large: bool, raised: bool, con
         .font_weight(FontWeight::BOLD)
         .whitespace_nowrap()
         .child(if raised { gel(g, px(999.)).gloss_radius(px(999.)).swell().hover() } else { gel(g, px(999.)).gloss_radius(px(999.)) })
-        .child(div().relative().flex().items_center().gap(u(5.)).child(content))
+        .child(div().relative().flex().min_w_0().items_center().gap(u(5.)).child(content))
 }
 
 /// A chat's status as a capsule with its word.

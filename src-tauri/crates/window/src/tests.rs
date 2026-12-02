@@ -263,14 +263,15 @@ fn a_chats_helpers_reach_its_pane_from_the_cores_list(cx: &mut TestAppContext) {
     let f = open(cx, ThemePref::Light, state(LinkState::Up));
     let ws = f.models.workspace.clone();
     let row = |id: &str, parent: &str, state: &str| json!({ "id": id, "parent": parent, "name": id, "provider": "claude", "state": state });
-    let rows = json!([row("h1", "chat-a", "working"), row("h2", "h1", "idle"), row("h3", "chat-b", "idle")]);
+    let rows = json!([row("h1", "chat-a", "working"), row("h2", "h1", "waiting"), row("h3", "chat-b", "idle")]);
     assert!(f.mailbox.event(event::HELPERS, rows));
     f.cx.run_until_parked();
-    assert_eq!(ws.read_with(f.cx, |w, _| w.helper_chip("chat-a", false)).as_deref(), Some("1 working · 1 idle"));
-    assert_eq!(ws.read_with(f.cx, |w, _| w.helper_chip("chat-b", false)).as_deref(), Some("1 idle"));
+    let counts = |id| ws.read_with(f.cx, |w, _| w.helper_counts(Some(id)));
+    assert_eq!(counts("chat-a"), crate::dialogs::rows::HelperCounts { working: 1, waiting: 1 });
+    assert_eq!(counts("chat-b"), crate::dialogs::rows::HelperCounts::default());
     assert!(f.mailbox.event(event::HELPERS, json!([])));
     f.cx.run_until_parked();
-    assert_eq!(ws.read_with(f.cx, |w, _| w.helper_chip("chat-a", false)), None);
+    assert_eq!(ws.read_with(f.cx, |w, _| w.helper_counts(Some("chat-a"))), crate::dialogs::rows::HelperCounts::default());
 }
 
 #[gpui::test]

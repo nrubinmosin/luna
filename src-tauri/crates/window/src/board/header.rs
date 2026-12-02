@@ -1,0 +1,666 @@
+//! A pane's responsive title bar and its overflow menu.
+
+use super::{Board, DIVIDER, MenuAt, Splits};
+use crate::dialogs::rows::HelperCounts;
+use crate::host::cmd;
+use crate::kit::{
+    Button, Gel, H, Line, MenuItem, Tipped, capsule_gel, head, helper_pills, key_target, menu_with_scroll, status_chip, status_dot,
+    tab_controls,
+};
+use crate::scale::{self, u};
+use crate::selector::Selector;
+use crate::state::{Status, WindowState};
+use crate::theme::Palette;
+use crate::workspace::Live;
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AnyElement, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, deferred, div, px,
+};
+use gpui_component::input::Input;
+use serde::Deserialize;
+use serde_json::json;
+use std::rc::Rc;
+
+const BAR_H: f32 = 30.;
+const MENU_MARGIN: f32 = 4.;
+pub(crate) const FOLDER_MAX: f32 = 180.;
+
+#[derive(Deserialize)]
+struct Repository {
+    path: String,
+    name: String,
+    worktree: bool,
+}
+
+#[derive(Deserialize)]
+struct OpenedFolder {
+    folder: Repository,
+    error: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct FolderKey {
+    id: String,
+    saved: String,
+    reported: Option<String>,
+}
+
+impl FolderKey {
+    fn for_chat(state: &WindowState, id: &str) -> Option<Self> {
+        let chat = state.find(id)?;
+        let saved = &state.folder_of(id)?.path;
+        (!saved.is_empty()).then(|| Self { id: id.into(), saved: saved.clone(), reported: chat.worktree_path.clone() })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Lookup {
+    /// Outer None is unresolved. Inner None is a host refusal.
+    answer: Option<Option<Repository>>,
+    looking_up: bool,
+    opening: bool,
+    /// Retry after a save only when the query raced a pending state write.
+    retry_after: Option<u64>,
+}
+
+const LOOKUPS: usize = 2;
+#[derive(Clone, Copy)]
+pub(super) struct BarLook {
+    pub width: f32,
+    pub peek: bool,
+}
+
+impl BarLook {
+    fn compact(self) -> bool {
+        self.width <= 760.
+    }
+
+    fn tight(self) -> bool {
+        self.width < 340.
+    }
+
+    fn shows(self, key: &str, renaming: bool) -> bool {
+        if renaming {
+            return false;
+        }
+        match key {
+            "effort" | "ctx" => self.width > 700.,
+            "unseat" => self.width > 520.,
+            "model" => self.width > 420.,
+            "draft" => self.width >= 300.,
+            "folder" | "account" => self.width >= 260.,
+            _ => true,
+        }
+    }
+}
+
+struct Detail<'a> {
+    key: &'static str,
+    title: &'static str,
+    label: &'a str,
+    tip: Vec<SharedString>,
+    gel: Gel,
+    cap: f32,
+}
+
+fn text(label: &str) -> Div {
+    div().min_w_0().truncate().child(label.replace(['\n', '\r', '\t'], " "))
+}
+
+fn pane_pill(p: &Palette, gel: Gel, raised: bool, content: impl IntoElement) -> Div {
+    capsule_gel(p, gel, gel.text, false, raised, content).h(u(19.)).text_size(u(11.))
+}
+
+/// This is the size and position of the bar as last laid out, so an open
+/// menu can use the side with room and keep its last action reachable.
+fn menu_side(bar: Bounds<Pixels>, window: Pixels, want: Pixels) -> (bool, Pixels) {
+    let below = window - bar.bottom() - u(MENU_MARGIN);
+    let above = bar.top() - u(MENU_MARGIN);
+    if want <= below || below >= above { (false, below.max(px(0.))) } else { (true, above.max(px(0.))) }
+}
+
+/// At rest, end a scrolling menu between rows so its bottom edge leaves
+/// the next label whole.
+fn menu_height(lines: &[Line], room: Pixels) -> Pixels {
+    let mut height = u(8.);
+    for line in lines {
+        let next = height + if matches!(line, Line::Rule) { u(8.) + px(1.) } else { u(H) };
+        if next > room {
+            break;
+        }
+        height = next;
+    }
+    height.min(room)
+}
+
+impl Board {
+    /// Once the board has been drawn, use the measured content width and
+    /// the very same column share as the layout, including during drags.
+    pub(super) fn pane_width(&self, state: &WindowState, splits: Splits, pane: Option<usize>, window: &Window) -> f32 {
+        let inner = self.inner.get().map_or_else(
+            || {
+                let sidebar = crate::sidebar::layout_width(state.sidebar.pinned);
+                scale::width(window) - 2. - sidebar - 8.
+            },
+            |size| f32::from(size.width) / scale::current(),
+        );
+        let Some(i) = pane else {
+            // The peek spans the board's padding, inside its own border.
+            return inner + 8. - 4.;
+        };
+        if state.layout() == 1 {
+            return inner;
+        }
+        let left = i == 0 || (state.layout() == 4 && i == 2);
+        (inner - DIVIDER) * if left { splits.col } else { 1. - splits.col }
+    }
+
+    pub(super) fn look_up_repositories(&mut self, state: &WindowState, cx: &mut Context<Self>) {
+        let folders = state.shown().into_iter().filter_map(|id| FolderKey::for_chat(state, &id)).collect::<Vec<_>>();
+        let workspace = self.workspace().read(cx);
+        let saved = workspace.saved_sequence();
+        let retry_after = (!workspace.saved_all()).then_some(saved);
+        self.repositories.retain(|key, lookup| {
+            lookup.looking_up || lookup.opening || (folders.contains(key) && lookup.retry_after.is_none_or(|seq| saved <= seq))
+        });
+        let pending = self.repositories.values().filter(|lookup| lookup.looking_up).count();
+        let start = folders
+            .into_iter()
+            .filter(|key| !self.repositories.contains_key(key))
+            .take(LOOKUPS.saturating_sub(pending))
+            .collect::<Vec<_>>();
+        for key in start {
+            self.repositories.insert(key.clone(), Lookup { looking_up: true, retry_after, ..Lookup::default() });
+            let answer = self.models.host.call(cmd::PANE_REPOSITORY, json!({ "id": key.id }));
+            cx.spawn(async move |board, cx| {
+                let repo = answer.await.ok().and_then(|v| serde_json::from_value::<Repository>(v).ok());
+                let _ = board.update(cx, |this, cx| {
+                    if let Some(slot) = this.repositories.get_mut(&key) {
+                        slot.looking_up = false;
+                        if !slot.opening && slot.answer.is_none() {
+                            slot.answer = Some(repo);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn open_launch_folder(&mut self, key: FolderKey, shown: Option<String>, cx: &mut Context<Self>) {
+        let slot = self.repositories.entry(key.clone()).or_default();
+        if slot.opening {
+            return;
+        }
+        slot.opening = true;
+        self.workspace().update(cx, crate::workspace::Workspace::flush_now);
+        let answer = self.models.host.call(cmd::OPEN_PANE_FOLDER, json!({ "id": key.id }));
+        cx.spawn(async move |board, cx| {
+            let result = answer.await.and_then(|v| serde_json::from_value::<OpenedFolder>(v).map_err(|why| why.to_string()));
+            let _ = board.update(cx, |this, cx| {
+                let slot = this.repositories.entry(key).or_default();
+                slot.opening = false;
+                let notice = match result {
+                    Ok(OpenedFolder { folder, error }) => {
+                        let changed = shown.is_some_and(|path| path != folder.path);
+                        let notice = error
+                            .map(|why| ("Could not open the launch folder", why))
+                            .or_else(|| changed.then(|| ("Launch folder changed", format!("Opened {}", folder.path))));
+                        slot.answer = Some(Some(folder));
+                        slot.retry_after = None;
+                        notice
+                    }
+                    Err(why) => {
+                        if !slot.looking_up {
+                            slot.answer.get_or_insert(None);
+                        }
+                        Some(("Could not open the launch folder", why))
+                    }
+                };
+                if let Some((title, body)) = notice {
+                    this.workspace().update(cx, |w, _| w.on_notice(title.into(), body, None));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn helpers(&self, p: &Palette, key: &str, id: &str, compact: bool, counts: HelperCounts, tab_stops: bool) -> Vec<AnyElement> {
+        let (working, waiting) = counts.labels(compact);
+        let (working_tip, waiting_tip) = counts.labels(false);
+        let (working, waiting) = helper_pills(p, text(&working), waiting.as_deref().map(text), false);
+        [("helpers", (counts.working > 0).then_some((working, working_tip))), ("helpers-waiting", waiting.zip(waiting_tip))]
+            .into_iter()
+            .filter_map(|(suffix, pill)| pill.map(|(face, tip)| (suffix, face, tip)))
+            .map(|(suffix, face, tip)| {
+                let selector = format!("{key}-{suffix}");
+                let anchor = if suffix == "helpers" { key.to_owned() } else { format!("{key}-waiting") };
+                let opener = crate::dialogs::pane_opener(&anchor, id);
+                let chat = id.to_owned();
+                face.h(u(19.))
+                    .text_size(u(11.))
+                    .max_w(u(128.))
+                    .id(SharedString::from(selector.clone()))
+                    .selector(move || selector.clone())
+                    .cursor_pointer()
+                    .map(|control| key_target(control, p).tab_stop(tab_stops))
+                    .tip(self.tips, p, vec![tip.into()])
+                    .child(crate::dialogs::opener(crate::dialogs::BOARD, opener.clone()))
+                    .on_click(move |_, window, cx| {
+                        if suffix == "helpers-waiting" {
+                            crate::dialogs::open_waiting_helpers_from(Some(&chat), &opener, window, cx)
+                        } else {
+                            crate::dialogs::open_helpers_from(Some(&chat), &opener, window, cx)
+                        }
+                    })
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    pub(super) fn title_bar(
+        &self,
+        p: &Palette,
+        state: &WindowState,
+        at: MenuAt,
+        id: &str,
+        look: BarLook,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ws = self.workspace().read(cx);
+        let Some(chat) = state.find(id) else { return div().into_any_element() };
+        let live: Live = ws.live(id);
+        let status = ws.shown_status(chat, cx);
+        let counts = ws.helper_counts(Some(id));
+        let key = match (at, look.peek) {
+            (MenuAt::Pane(i), false) => format!("pane-{}", i + 1),
+            _ => "peek".into(),
+        };
+        let editor = self.renaming.as_ref().filter(|r| r.chat == id);
+        let renaming = editor.is_some();
+        let tab_stops = look.peek || state.peek.is_none();
+        let name = match editor {
+            Some(r) => div()
+                .debug_selector(|| format!("{key}-rename"))
+                .flex_1()
+                .min_w(u(40.))
+                .child(Input::new(&r.input).h(u(22.)))
+                .into_any_element(),
+            None => text(&chat.name)
+                .flex_shrink(2.)
+                .min_w(u(20.))
+                .max_w(u(240.))
+                .font_weight(FontWeight::BOLD)
+                .debug_selector(|| format!("{key}-name"))
+                .id(SharedString::from(format!("{key}-name")))
+                .tip(self.tips, p, vec![chat.name.clone().into()])
+                .into_any_element(),
+        };
+
+        let folder = FolderKey::for_chat(state, id);
+        let folder_label = folder.as_ref().map(|key| match self.repositories.get(key).and_then(|lookup| lookup.answer.as_ref()) {
+            Some(Some(repo)) => (repo.name.as_str(), Some(repo.path.as_str()), repo.worktree),
+            Some(None) => ("Launch folder unavailable", None, false),
+            None => ("Resolving folder…", None, false),
+        });
+        let context = live.context.map(|c| format!("{:.0}%", (c * 100.).clamp(0., 100.))).unwrap_or_default();
+        let context_text = if context.is_empty() { String::new() } else { format!("ctx {context}") };
+        let account_gel = match chat.provider {
+            crate::Provider::Claude => Gel::claude(p),
+            crate::Provider::Codex => Gel::codex(p),
+        };
+        let neutral = Gel::neutral(p);
+        let details = [
+            Detail { key: "model", title: "Model", label: chat.pane_model(), tip: vec![chat.pane_model().into()], gel: neutral, cap: 110. },
+            Detail { key: "effort", title: "Effort", label: &chat.effort, tip: vec![chat.effort.clone().into()], gel: neutral, cap: 82. },
+            Detail {
+                key: "account",
+                title: "Account",
+                label: &chat.account,
+                tip: vec![chat.account.clone().into()],
+                gel: account_gel,
+                cap: 120.,
+            },
+            Detail {
+                key: "ctx",
+                title: "Context",
+                label: &context_text,
+                tip: ctx_tip(live.context_auto_compact, live.to_compact),
+                gel: neutral,
+                cap: 80.,
+            },
+        ];
+        let detail_pills = details.iter().filter(|d| !d.label.is_empty() && look.shows(d.key, renaming)).map(|d| {
+            let selector = format!("{key}-{}", d.key);
+            pane_pill(p, d.gel, false, text(d.label))
+                .flex_shrink(1.)
+                .min_w(u(30.))
+                .max_w(u(d.cap))
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(|| selector.clone())
+                .tip(self.tips, p, d.tip.clone())
+        });
+        let folder_pill =
+            folder_label.zip(folder.as_ref()).filter(|_| look.shows("folder", renaming)).map(|((label, path, worktree), folder_key)| {
+                let selector = format!("{key}-folder");
+                let icon = div()
+                    .relative()
+                    .flex_none()
+                    .w(u(11.))
+                    .h(u(7.))
+                    .mt(u(2.))
+                    .rounded(u(1.))
+                    .bg(neutral.text)
+                    .child(div().absolute().top(u(-2.)).left_0().w(u(5.)).h(u(3.)).rounded(u(1.)).bg(neutral.text));
+                let content = div()
+                    .flex()
+                    .min_w_0()
+                    .gap(u(4.))
+                    .items_center()
+                    .child(icon)
+                    .child(text(label))
+                    .children(worktree.then(|| div().flex_none().text_size(u(13.)).child("⎇")));
+                let key = folder_key.clone();
+                let shown = path.map(str::to_owned);
+                // A new target retires the old tooltip without resetting the button's focus.
+                let tip_id = SharedString::from(format!("folder-tip:{label}\n{}", path.unwrap_or_default()));
+                let tip =
+                    div().id(tip_id).absolute().inset_0().tip(self.tips, p, std::iter::once(label).chain(path).map(Into::into).collect());
+                pane_pill(p, neutral, true, content)
+                    .flex_shrink(1.)
+                    .min_w(u(if worktree { 46. } else { 32. }))
+                    .max_w(u(FOLDER_MAX))
+                    .id(SharedString::from(selector.clone()))
+                    .selector(move || selector.clone())
+                    .cursor_pointer()
+                    .map(|control| key_target(control, p).tab_stop(tab_stops))
+                    .child(tip)
+                    .on_click(cx.listener(move |b, _, _, cx| b.open_launch_folder(key.clone(), shown.clone(), cx)))
+            });
+        let control = |suffix: &str| {
+            let key = format!("{key}-{suffix}");
+            key_target(div().flex_none().id(SharedString::from(key.clone())).selector(move || key.clone()).cursor_pointer(), p)
+        };
+        let draft = live.draft_tag().map(|tag| tag.replace(" · ", ", "));
+        let show_minimize = matches!(at, MenuAt::Pane(_)) && look.shows("unseat", renaming);
+        let show_close = matches!(at, MenuAt::Pane(_));
+        let (button_w, gap, pad) = if look.width < 190. { (18., 3., 4.) } else { (H, 5., 5.) };
+        let mut bar = div()
+            .id(SharedString::from(format!("{key}-bar")))
+            .tab_group()
+            .on_key_down(tab_controls)
+            .relative()
+            .flex()
+            .flex_none()
+            .min_w_0()
+            .items_center()
+            .gap(u(gap))
+            .px(u(pad))
+            .h(u(BAR_H))
+            .mb(u(4.))
+            .rounded(u(6.))
+            .bg(head(p))
+            .text_color(p.text)
+            .child(if look.tight() {
+                status_dot(p, status)
+                    .id(SharedString::from(format!("{key}-status")))
+                    .tip(self.tips, p, vec![status.word().into()])
+                    .into_any_element()
+            } else if status == Status::Working {
+                let info = Gel::info(p);
+                capsule_gel(p, info, info.text, false, false, "WORKING").into_any_element()
+            } else {
+                status_chip(p, status).into_any_element()
+            })
+            .children(draft.as_ref().filter(|_| look.shows("draft", renaming)).map(|label| {
+                let gel = Gel::attention(p);
+                pane_pill(p, gel, false, text(label))
+                    .flex_shrink(1.)
+                    .min_w(u(30.))
+                    .max_w(u(82.))
+                    .id(SharedString::from(format!("{key}-draft")))
+                    .tip(self.tips, p, vec![label.clone().into()])
+            }))
+            .child(name)
+            .children(self.helpers(p, &key, id, look.compact() || renaming, counts, tab_stops))
+            .children(folder_pill)
+            .children(detail_pills)
+            .child(div().flex_1().min_w_0())
+            .child(
+                control("menu")
+                    .tab_stop(tab_stops)
+                    .tip(self.tips, p, vec!["Pane menu".into()])
+                    .on_click(cx.listener(move |this, click: &gpui::ClickEvent, window, cx| {
+                        if this.menu == Some(at) {
+                            this.menu = None;
+                            this.menu_return = None;
+                        } else {
+                            this.menu = Some(at);
+                            this.menu_return = window.focused(cx);
+                            this.menu_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                            if click.is_keyboard() {
+                                window.focus(&this.menu_first, cx);
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .child(Button::new("", "…").w(u(button_w)).face(p)),
+            );
+        if let (MenuAt::Pane(i), true) = (at, show_minimize) {
+            bar = bar.child(
+                control("unseat")
+                    .tab_stop(tab_stops)
+                    .tip(self.tips, p, vec!["Minimize (take off the board)".into()])
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace().update(cx, |w, cx| w.unseat(i, cx));
+                    }))
+                    .child(Button::new("", "–").flat().w(u(button_w)).face(p)),
+            );
+        }
+        if show_close {
+            let id = id.to_owned();
+            bar = bar.child(
+                control("delete")
+                    .tab_stop(tab_stops)
+                    .tip(self.tips, p, vec!["Close chat".into()])
+                    .on_click(cx.listener(move |b, _, window, cx| b.ask_delete(&id, window, cx)))
+                    .child(Button::new("", "✕").flat().w(u(button_w)).face(p)),
+            );
+        }
+        if self.menu != Some(at) || (!look.peek && state.peek.is_some()) {
+            return bar.into_any_element();
+        }
+
+        let mut lines = Vec::new();
+        for d in details.iter().filter(|d| !d.label.is_empty() && !look.shows(d.key, renaming)) {
+            let label = if d.key == "ctx" { &context } else { d.label };
+            let title = format!("{}  {label}", d.title);
+            let mut tips = vec![title.clone().into()];
+            if d.key == "ctx" {
+                tips.extend(d.tip.iter().cloned());
+            }
+            lines.push(Line::Item(MenuItem::information(format!("menu-{}", d.key), title).truncate(self.tips, tips)));
+        }
+        if let Some(((label, path, worktree), key)) = folder_label.zip(folder).filter(|_| !look.shows("folder", renaming)) {
+            let row = format!("Open folder  {label}{}", if worktree { " ⎇" } else { "" });
+            let shown = path.map(str::to_owned);
+            let tips = std::iter::once(label).chain(path).map(Into::into).collect();
+            lines.push(self.action("folder", row, tips, cx, move |b, _, cx| b.open_launch_folder(key.clone(), shown.clone(), cx)));
+        }
+        if let Some(draft) = draft.filter(|_| !look.shows("draft", renaming)) {
+            lines.push(Line::Item(MenuItem::information("menu-draft", draft.clone()).truncate(self.tips, vec![draft.into()])));
+        }
+        if let (MenuAt::Pane(i), false) = (at, show_minimize) {
+            lines.push(
+                self.action("unseat", "Minimize".into(), vec![], cx, move |b, _, cx| b.workspace().update(cx, |w, cx| w.unseat(i, cx))),
+            );
+        }
+        if !lines.is_empty() {
+            lines.push(Line::Rule);
+        }
+        let copy_label = chat.session_id.as_ref().map_or_else(|| "Copy ID".to_owned(), |id| format!("Copy ID  {id}"));
+        let copied = id.to_owned();
+        if chat.session_id.is_some() {
+            lines.push(self.action("copy-id", copy_label, vec![], cx, move |b, _, cx| b.copy_id(&copied, cx)));
+        } else {
+            lines.push(Line::Item(MenuItem::new("menu-copy-id", copy_label, Rc::new(|_, _| {})).enabled(false)));
+        }
+        let renamed = id.to_owned();
+        lines.push(self.action("rename", "Rename…".into(), vec![], cx, move |b, window, cx| b.start_rename(&renamed, window, cx)));
+        let deleted = id.to_owned();
+        lines.push(self.action("delete", "Delete…".into(), vec![], cx, move |b, window, cx| b.ask_delete(&deleted, window, cx)));
+        let layout = state.layout();
+        if at == MenuAt::Peek || layout > 1 {
+            lines.push(Line::Rule);
+        }
+        match at {
+            MenuAt::Pane(i) => {
+                for n in (0..layout).filter(|n| *n != i) {
+                    let chat = id.to_owned();
+                    lines.push(self.action(&format!("move-{}", n + 1), format!("Move to pane {}", n + 1), vec![], cx, move |b, _, cx| {
+                        b.workspace().update(cx, |w, cx| w.put(n, &chat, cx))
+                    }));
+                }
+                for n in (0..layout).filter(|n| *n != i) {
+                    lines.push(self.action(
+                        &format!("swap-{}", n + 1),
+                        format!("Swap with pane {}", n + 1),
+                        vec![],
+                        cx,
+                        move |b, _, cx| b.workspace().update(cx, |w, cx| w.swap(i, n, cx)),
+                    ));
+                }
+            }
+            MenuAt::Peek => {
+                for n in 0..layout {
+                    let chat = id.to_owned();
+                    lines.push(self.action(&format!("put-{}", n + 1), format!("Put in pane {}", n + 1), vec![], cx, move |b, _, cx| {
+                        b.workspace().update(cx, |w, cx| w.put(n, &chat, cx))
+                    }));
+                }
+            }
+        }
+        let (laid, board) = (self.menu_bar.clone(), cx.entity().downgrade());
+        let where_bar = canvas(
+            move |bounds, window, cx| {
+                let now = Some((bounds, window.viewport_size().height));
+                if laid.replace(now) != now {
+                    cx.defer(move |cx| {
+                        let _ = board.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+        let want = menu_height(&lines, u(320.));
+        let inset = u(pad + (button_w + 2. + gap) * (usize::from(show_minimize) + usize::from(show_close)) as f32);
+        let (above, room, width) = self.menu_bar.get().map_or((false, want, u(160.)), |(bar, window)| {
+            let (above, room) = menu_side(bar, window, want);
+            (above, room, (bar.right() - inset - u(MENU_MARGIN)).max(u(160.)).min(u(260.)))
+        });
+        let height = menu_height(&lines, room.min(u(320.)));
+        let popup = menu_with_scroll("pane-menu", p, width, lines, Some((&self.menu_scroll, &self.menu_first)))
+            .w(width)
+            .absolute()
+            .when(above, |d| d.bottom(u(BAR_H + 1.)))
+            .when(!above, |d| d.top(u(BAR_H + 1.)))
+            .right(inset)
+            .max_h(height)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                this.menu_return = None;
+                cx.notify();
+            }));
+        bar.child(where_bar).child(deferred(popup).with_priority(1)).into_any_element()
+    }
+
+    fn action(
+        &self,
+        key: &str,
+        label: String,
+        mut tips: Vec<SharedString>,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Board, &mut Window, &mut Context<Board>) + 'static,
+    ) -> Line {
+        if key == "copy-id" {
+            tips.push(label.clone().into());
+        }
+        let board = cx.entity().downgrade();
+        let item = MenuItem::new(
+            format!("menu-{key}"),
+            label,
+            Rc::new(move |window, cx| {
+                let _ = board.update(cx, |this, cx| {
+                    this.menu = None;
+                    if let Some(opener) = this.menu_return.take() {
+                        window.focus(&opener, cx);
+                    }
+                    run(this, window, cx);
+                    cx.notify();
+                });
+            }),
+        )
+        .danger(key == "delete")
+        .keyboard()
+        .truncate(self.tips, tips);
+        Line::Item(item)
+    }
+}
+
+/// The context meter's denominator and, when known, remaining tokens.
+pub(crate) fn ctx_tip(auto_compact: bool, to_compact: Option<u64>) -> Vec<SharedString> {
+    let basis = if auto_compact { "Share of auto-compaction limit" } else { "Share of model window" };
+    let mut lines = vec![basis.into()];
+    if let Some(tokens) = to_compact {
+        lines.push(format!("~{}k tokens to auto-compaction (estimated)", tokens / 1000).into());
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, size};
+
+    #[test]
+    fn a_menu_opens_on_the_side_with_room() {
+        let bar = |y| Bounds::new(point(px(0.), px(y)), size(px(300.), px(BAR_H)));
+        assert_eq!(menu_side(bar(30.), px(600.), px(200.)), (false, px(536.)));
+        assert_eq!(menu_side(bar(330.), px(600.), px(300.)), (true, px(326.)));
+        assert_eq!(menu_side(bar(200.), px(400.), px(300.)), (true, px(196.)));
+        assert_eq!(menu_side(bar(100.), px(400.), px(300.)), (false, px(266.)));
+    }
+
+    #[test]
+    fn a_scrolling_pane_menu_ends_between_rows_at_rest() {
+        let info = || Line::Item(MenuItem::information("row", "Model"));
+        let lines = [info(), Line::Rule, info(), info()];
+        assert_eq!(menu_height(&lines, u(75.)), u(61.));
+        assert_eq!(menu_height(&lines, u(200.)), u(83.));
+    }
+
+    #[test]
+    fn pane_details_shed_in_order_at_the_widths_of_the_pane() {
+        let look = |width| BarLook { width, peek: false };
+        for (width, compact, hidden) in [
+            (920., false, vec![]),
+            (760., true, vec![]),
+            (700., true, vec!["effort", "ctx"]),
+            (520., true, vec!["effort", "ctx", "unseat"]),
+            (380., true, vec!["effort", "ctx", "unseat", "model"]),
+            (160., true, vec!["effort", "ctx", "unseat", "model", "folder", "account"]),
+        ] {
+            assert_eq!(look(width).compact(), compact);
+            let actual: Vec<_> = ["effort", "ctx", "unseat", "model", "folder", "account"]
+                .into_iter()
+                .filter(|key| !look(width).shows(key, false))
+                .collect();
+            assert_eq!(actual, hidden);
+        }
+    }
+}

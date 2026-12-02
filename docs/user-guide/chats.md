@@ -216,10 +216,16 @@ there is no room to add a pane, the chat opens full size over the board.
 
 ## The pane title bar
 
-The title bar shows the chat's status, draft indicator, name, model, effort,
-account and context use. **ID** copies the full session id. Use **…** to rename
-or move the chat to another pane, and **_** to take it off the board. See
-[The window and panes](window.md#chats-and-boards) for board controls.
+The title bar shows the chat's status, name, helper counts, launch folder,
+model, effort, account and context use. Click the folder chip to open the
+launch folder in the file manager, or hover for its label and full path. The chip
+shows the repository name for a folder in Git. For a worktree it shows the
+main repository's name with ⎇.
+
+Open **…** for **Copy ID**, **Rename**, **Delete**, and the details and
+controls that do not fit. **Minimize** takes the chat off the board.
+**Close** asks before deleting the chat.
+See [The window and panes](window.md#chats-and-boards) for board controls.
 
 ## Status
 

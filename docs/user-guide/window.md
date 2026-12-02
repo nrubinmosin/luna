@@ -187,21 +187,22 @@ their buttons. On a row, **Enter** opens the chat, **F2** renames it, and
 the row menu. Use the arrow keys to choose an item and **Enter** to run it.
 Press **F6** again to return to the board.
 
-**Panes.** Each pane's title bar shows the chat's status, a draft, its
-helpers (how many work, are idle and ask, as "2 working · 1 idle · !1 asks";
-a click lists them in a popover hung under the tag, a card for each,
-[Agents: Helpers](agents.md#helpers)), its name, its launch folder, model and effort,
-account, how much of its context is used and **ID** (copies the session id).
-The folder, right after the name, shows its last path component, using the
-worktree's name when known; of the details it is cut short last. Hover over
-it for the full path. A chat whose own turn is
-over while a helper still works on an answer for it is in the background. **...** opens its menu: Rename, Copy session id, Move to
-pane N, Swap with pane N, Take off the board and Delete; **_** takes the chat off the
-board, and **×** asks to delete it, in the same dialog as the sidebar's
-**Delete** (its helpers listed, nothing deleted until you confirm). Chats
-and panes are not dragged: they move only through these. A pane too narrow
-for them all leaves **×** out first, then **ID**, **_** and the details; its
-menu still has every action. A bottom pane's menu opens over its title bar
+**Panes.** The title bar shows the status, draft indicator, name, helper
+counts, launch folder, model, effort, provider-colored account and context
+use. Click a helper count to open the Working or Waiting tab for that chat.
+Click the folder chip to open the launch folder, or hover for its label and
+full path. A Git folder's chip
+shows its repository name, with ⎇ for a worktree.
+
+The **…** menu always offers **Copy ID**, **Rename** and **Delete**. Use
+**Move to pane N** and **Swap with pane N** to arrange chats on the board.
+**Minimize** takes the chat off the board. As a pane narrows, the helper
+counts shorten and effort, context, Minimize and then model move into **…**.
+Folder and account names can shorten with an ellipsis. The menu offers
+**Open folder** when its chip is hidden. Header **Close** and menu
+**Delete** open the same confirmation as the sidebar's **Delete**.
+Press **Shift+F6** to focus the pane controls, **Tab** to move between them,
+and **Enter** or **Space** to use them. A bottom pane's menu opens over its title bar
 where there is no room for it below, and scrolls where the window is too
 low for all of it. The panes sit on the board, Gruvbox's warm tan in the
 light theme and a near-black a step lighter than the terminals in the dark one,

@@ -16,8 +16,8 @@ use crate::selector::Selector;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, ClickEvent, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, anchored, deferred, div,
+    AnyElement, App, ClickEvent, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels,
+    RenderOnce, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
 };
 
 /// One line of a menu.
@@ -42,6 +42,9 @@ pub struct MenuItem {
     /// Under a heading: set in.
     pub indent: bool,
     pub on_click: OnClick,
+    tip: Option<Vec<SharedString>>,
+    informational: bool,
+    keyboard: bool,
 }
 
 impl MenuItem {
@@ -56,7 +59,17 @@ impl MenuItem {
             danger: false,
             indent: false,
             on_click,
+            tip: None,
+            informational: false,
+            keyboard: false,
         }
+    }
+
+    /// A read-only value in a menu, drawn as ordinary text.
+    pub fn information(id: impl Into<String>, label: impl Into<SharedString>) -> MenuItem {
+        let mut item = Self::new(id, label, std::rc::Rc::new(|_, _| {})).enabled(false);
+        item.informational = true;
+        item
     }
 
     pub fn hint(mut self, hint: Option<SharedString>) -> Self {
@@ -88,19 +101,79 @@ impl MenuItem {
         self.danger = danger;
         self
     }
+
+    pub fn keyboard(mut self) -> Self {
+        self.keyboard = true;
+        self
+    }
+
+    /// Constrain a row to the menu's width and offer its details on hover.
+    pub fn truncate(mut self, tips: bool, lines: Vec<SharedString>) -> Self {
+        self.tip = Some(if tips { lines } else { Vec::new() });
+        self
+    }
+}
+
+pub(crate) fn key_target(d: Stateful<Div>, p: &Palette) -> Stateful<Div> {
+    let focus = p.hi;
+    d.tab_index(0).border_1().border_color(gpui::transparent_black()).focus_visible(move |s| s.border_color(focus))
+}
+
+pub(crate) fn tab_controls(event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+    let modifiers = event.keystroke.modifiers;
+    if event.keystroke.key != "tab" || modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+        return;
+    }
+    if modifiers.shift {
+        window.focus_prev(cx);
+    } else {
+        window.focus_next(cx);
+    }
+    cx.stop_propagation();
 }
 
 /// A menu's window: its lines, at least `min_w` wide, its own id and
 /// selector `id`. It takes the clicks under it (`occlude`).
 pub fn menu(id: &str, p: &Palette, min_w: Pixels, lines: Vec<Line>) -> Stateful<Div> {
-    menu_list(id, p, min_w, lines, None)
+    menu_list(id, p, min_w, lines, None, None)
 }
 
-fn menu_list(id: &str, p: &Palette, min_w: Pixels, lines: Vec<Line>, tips: Option<bool>) -> Stateful<Div> {
+pub(crate) fn menu_with_scroll(
+    id: &str,
+    p: &Palette,
+    min_w: Pixels,
+    lines: Vec<Line>,
+    keyboard: Option<(&ScrollHandle, &FocusHandle)>,
+) -> Stateful<Div> {
+    menu_list(id, p, min_w, lines, None, keyboard)
+}
+
+fn menu_list(
+    id: &str,
+    p: &Palette,
+    min_w: Pixels,
+    lines: Vec<Line>,
+    tips: Option<bool>,
+    keyboard: Option<(&ScrollHandle, &FocusHandle)>,
+) -> Stateful<Div> {
     let any_tick = lines.iter().any(|l| matches!(l, Line::Item(i) if i.ticked));
     let selector = id.to_owned();
+    let mut first = keyboard.map(|(_, first)| first);
+    let rows = lines.into_iter().enumerate().map(|(index, row)| {
+        let focus = match &row {
+            Line::Item(item) if item.enabled && item.keyboard => first.take().cloned(),
+            _ => None,
+        };
+        line(p, any_tick, row, tips, keyboard.map(|(scroll, _)| (scroll.clone(), index, focus)))
+    });
+    let area = scroll(id_of("menu-scroll"), p, div().flex().flex_col().min_h_0().p(u(4.)).children(rows));
+    let area = match keyboard {
+        Some((scroll, _)) => area.tracked(scroll),
+        None => area,
+    };
     div()
         .id(id_of(id))
+        .when(keyboard.is_some(), |menu| menu.tab_index(-1).tab_stop(false).tab_group().on_key_down(tab_controls))
         .selector(move || selector.clone())
         .occlude()
         .flex()
@@ -112,14 +185,40 @@ fn menu_list(id: &str, p: &Palette, min_w: Pixels, lines: Vec<Line>, tips: Optio
         .text_color(p.text)
         .rounded(u(R_MENU))
         .shadow(menu_shadow(p))
-        .child(scroll(
-            id_of("menu-scroll"),
-            p,
-            div().flex().flex_col().min_h_0().p(u(4.)).children(lines.into_iter().map(|l| line(p, any_tick, l, tips))),
-        ))
+        .child(area)
 }
 
-fn line(p: &Palette, any_tick: bool, l: Line, tips: Option<bool>) -> AnyElement {
+#[derive(IntoElement)]
+struct FocusRow {
+    id: SharedString,
+    row: Stateful<Div>,
+    scroll: ScrollHandle,
+    index: usize,
+    first: Option<FocusHandle>,
+}
+
+impl RenderOnce for FocusRow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = SharedString::from(format!("menu-row-focus-{}", self.id));
+        let state = window.use_keyed_state(key, cx, |_, cx| (cx.focus_handle().tab_stop(true), std::cell::Cell::new(false)));
+        let (focus, was_focused) = state.read(cx);
+        let focus = self.first.as_ref().unwrap_or(focus);
+        let focused = focus.is_focused(window);
+        let previously_focused = was_focused.replace(focused);
+        if focused && !previously_focused {
+            self.scroll.scroll_to_item(self.index);
+        }
+        self.row.track_focus(focus)
+    }
+}
+
+fn line(
+    p: &Palette,
+    any_tick: bool,
+    l: Line,
+    tips: Option<bool>,
+    scroll: Option<(ScrollHandle, usize, Option<FocusHandle>)>,
+) -> AnyElement {
     match l {
         Line::Rule => fade(p).into_any_element(),
         Line::Heading(text, selector) => div()
@@ -137,8 +236,8 @@ fn line(p: &Palette, any_tick: bool, l: Line, tips: Option<bool>) -> AnyElement 
             .child(text)
             .into_any_element(),
         Line::Item(item) => {
-            let MenuItem { id, label, hint, focus, ticked, enabled, danger, indent, on_click } = item;
-            let fg = if !enabled {
+            let MenuItem { id, label, hint, focus, ticked, enabled, danger, indent, on_click, tip, informational, keyboard } = item;
+            let fg = if !enabled && !informational {
                 disabled_text(p)
             } else if danger {
                 menu_danger_text(p)
@@ -148,7 +247,8 @@ fn line(p: &Palette, any_tick: bool, l: Line, tips: Option<bool>) -> AnyElement 
             let sel = id.clone();
             let (top, bottom, hi_fg) = menu_highlight(p);
             let highlight = vgrad(top, 0., bottom, 1.);
-            div()
+            let tip = tip.or_else(|| tips.map(|show| if show { vec![label.clone()] } else { Vec::new() }));
+            let row = div()
                 .id(id_of(&id))
                 .selector(move || sel.clone())
                 .flex()
@@ -165,10 +265,11 @@ fn line(p: &Palette, any_tick: bool, l: Line, tips: Option<bool>) -> AnyElement 
                 .when(any_tick, |d| {
                     d.child(div().relative().flex_none().w(u(12.)).font_weight(FontWeight::BOLD).children(ticked.then_some("✓")))
                 })
-                .child(div().relative().flex_1().when(tips.is_some(), |d| d.min_w_0().truncate()).child(label.clone()))
-                .tip(tips.unwrap_or(false), p, vec![label])
+                .child(div().relative().flex_1().when(tip.is_some(), |d| d.min_w_0().truncate()).child(label))
                 .children(hint.map(|hint| div().flex_none().opacity(0.75).child(hint)))
+                .when_some(tip.filter(|lines| !lines.is_empty()), |d, lines| d.tip(true, p, lines))
                 .when_some(focus, |d, focus| d.track_focus(&focus).focus_visible(|s| s.bg(highlight).text_color(hi_fg)))
+                .when(enabled && keyboard, |d| key_target(d, p))
                 .when(enabled, |d| {
                     d.when(tips.is_some(), |d| d.focusable().tab_stop(true).focus(move |s| s.bg(highlight).text_color(hi_fg)))
                         .hover(move |s| s.bg(highlight).text_color(hi_fg))
@@ -176,8 +277,12 @@ fn line(p: &Palette, any_tick: bool, l: Line, tips: Option<bool>) -> AnyElement 
                             cx.stop_propagation();
                             on_click(window, cx)
                         })
-                })
-                .into_any_element()
+                });
+            if let (true, Some((scroll, index, first))) = (enabled && keyboard, scroll) {
+                FocusRow { id: id.into(), row, scroll, index, first }.into_any_element()
+            } else {
+                row.into_any_element()
+            }
         }
     }
 }
@@ -254,7 +359,7 @@ impl Dropdown {
         });
         if open {
             let menu_width = if tips.is_some() { width.max(u(245.)) } else { width };
-            let list = menu_list(&format!("{id}-list"), p, menu_width, grouped(&id, items), tips)
+            let list = menu_list(&format!("{id}-list"), p, menu_width, grouped(&id, items), tips, None)
                 .on_mouse_down_out(move |_, window, cx| on_close(window, cx));
             // Hung under the face: anchored where it is laid out, which a
             // box just below the face's top left puts there.

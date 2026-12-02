@@ -1120,7 +1120,8 @@ mod tests {
         assert!(!read[0].promoting && read[1].promoting);
         assert_eq!((read[1].top.as_deref(), read[1].watched_by.as_slice()), (Some("chat-a"), ["chat-b".to_owned()].as_slice()));
         let under = luna_window::dialogs::rows::helpers_under(&read, "chat-a");
-        assert_eq!(luna_window::dialogs::rows::chip(&under, false).as_deref(), Some("2 working · !1 asks"));
+        use luna_window::dialogs::rows::HelperCounts;
+        assert_eq!(HelperCounts::of(&under), HelperCounts { working: 1, waiting: 1 });
     }
 
     #[test]

@@ -32,6 +32,7 @@ mod desktop;
 mod dialogs;
 mod files;
 mod import;
+mod pane_folder;
 mod panels;
 mod state_file;
 
@@ -68,6 +69,8 @@ const OWN: &[(&str, Command)] = &[
     ("saved_title", saved_title),
     (luna_window::cmd::CHECK_FILE_LINK, files::check_file_link),
     (luna_window::cmd::READ_TEXT_FILE, files::read_text_file),
+    (luna_window::cmd::PANE_REPOSITORY, pane_folder::repository),
+    (luna_window::cmd::OPEN_PANE_FOLDER, pane_folder::open),
     ("update_check", desktop::update_check),
     ("update_download", desktop::update_download),
     ("update_install", desktop::update_install),

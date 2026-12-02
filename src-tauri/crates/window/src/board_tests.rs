@@ -1933,8 +1933,10 @@ mod clicks {
     #[gpui::test]
     fn a_panes_folder_holds_while_the_name_gives_way(cx: &mut TestAppContext) {
         let mut state = demo::term_state();
-        state.find_mut(demo::DEMO_CHAT).unwrap().worktree_path = Some(format!("/work/{}", "worktree".repeat(12)));
-        let mut w = open_with(cx, demo::kept(&state), up(), demo::looks());
+        state.find_mut(demo::DEMO_CHAT).unwrap().name = "A long chat title ".repeat(9);
+        let mut w = open_as(cx, demo::kept(&state), up(), demo::looks(), |host| {
+            host.answer(cmd::PANE_REPOSITORY, json!({ "name": "worktree".repeat(12), "path": "/work/parser", "worktree": false }));
+        });
         let resize = |w: &mut W<'_>, span| {
             w.cx.simulate_resize(gpui::size(gpui::px(span), gpui::px(800.)));
             w.cx.run_until_parked();
@@ -1942,13 +1944,15 @@ mod clicks {
         resize(&mut w, 1600.);
         let name = width(&mut w, "pane-1-name");
         let folder = width(&mut w, "pane-1-folder");
-        assert!(folder <= crate::scale::u(crate::board::FOLDER_MAX) + gpui::px(0.5), "a long folder is capped: {folder:?}");
-        resize(&mut w, 1000.);
+        assert!(folder <= crate::scale::u(crate::board::header::FOLDER_MAX) + gpui::px(0.5), "a long folder is capped: {folder:?}");
+        resize(&mut w, 683.);
         let narrowed_name = width(&mut w, "pane-1-name");
         let narrowed_folder = width(&mut w, "pane-1-folder");
         assert!(narrowed_name < name, "{name:?} → {narrowed_name:?}");
-        assert!(narrowed_folder >= folder * 0.9, "the folder hardly gives way: {folder:?} → {narrowed_folder:?}");
-        assert!(folder - narrowed_folder < name - narrowed_name, "the name gives way more");
+        assert!(folder - narrowed_folder < name - narrowed_name, "the name gives way more than the folder");
+        let name_end = w.cx.debug_bounds("pane-1-name").unwrap().right();
+        let folder_start = w.cx.debug_bounds("pane-1-folder").unwrap().left();
+        assert!(folder_start - name_end <= crate::scale::u(12.), "the title and metadata are grouped");
     }
 
     #[gpui::test]
@@ -1974,27 +1978,34 @@ mod clicks {
     /// gives the denominator and any estimated tokens remaining.
     #[gpui::test]
     fn a_pane_tips_the_folder_and_context_separately(cx: &mut TestAppContext) {
-        let w = open_with(cx, demo::kept(&demo::chats_state(2, true)), up(), demo::looks());
+        let w = open_as(cx, demo::kept(&demo::chats_state(2, true)), up(), demo::looks(), |host| {
+            host.answer(cmd::PANE_REPOSITORY, json!({ "name": "parser", "path": r"C:\work\parser", "worktree": false }));
+        });
+        w.cx.simulate_resize(gpui::size(gpui::px(1920.), gpui::px(800.)));
         w.cx.executor().advance_clock(workspace::EVERY);
         w.cx.run_until_parked();
         let live = w.models.workspace.read_with(w.cx, |w, _| w.live("c-parser"));
         assert_eq!((live.context, live.to_compact), (Some(0.64), Some(347_400)));
         assert!(live.context_auto_compact);
-        let tip = |auto, left| crate::board::ctx_tip(auto, left).into_iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let tip = |auto, left| crate::board::header::ctx_tip(auto, left).into_iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(tip(true, Some(347_400)), ["Share of auto-compaction limit", "~347k tokens to auto-compaction (estimated)"]);
         assert_eq!(tip(true, None), ["Share of auto-compaction limit"]);
         assert_eq!(tip(false, None), ["Share of model window"]);
-        for (pane, first_line) in [
-            ("pane-1-folder", r"C:\work\parser"),
-            ("pane-1-ctx", "Share of auto-compaction limit"),
-            ("pane-2-ctx", "Share of model window"),
-        ] {
+        for (pane, first_line) in
+            [("pane-1-folder", "parser"), ("pane-1-ctx", "Share of auto-compaction limit"), ("pane-2-ctx", "Share of model window")]
+        {
             let at = w.cx.debug_bounds(pane).unwrap_or_else(|| panic!("no {pane} drawn")).center();
             w.cx.simulate_mouse_move(at, None, Modifiers::none());
             w.cx.executor().advance_clock(Duration::from_secs(1));
             w.cx.run_until_parked();
             assert!(w.cx.debug_bounds("tip").is_some(), "{pane}");
-            crate::kit::tip::SHOWN_TIP.with(|lines| assert_eq!(lines.borrow()[0].as_str(), first_line, "{pane}"));
+            crate::kit::tip::SHOWN_TIP.with(|lines| {
+                let lines = lines.borrow();
+                assert_eq!(lines[0].as_str(), first_line, "{pane}");
+                if pane == "pane-1-folder" {
+                    assert_eq!(lines[1].as_str(), r"C:\work\parser");
+                }
+            });
             w.cx.simulate_mouse_move(point_far(), None, Modifiers::none());
             w.cx.run_until_parked();
         }
@@ -2014,9 +2025,13 @@ mod clicks {
         click(&mut w, "pane-2-menu");
         click(&mut w, "menu-move-1");
         assert_eq!(w.seats(), [s("c-parser"), None]);
-        click(&mut w, "pane-1-copy-id");
+        click(&mut w, "pane-1-menu");
+        click(&mut w, "menu-copy-id");
         assert_eq!(*w.host.desktop.written.lock().unwrap(), ["0d6f1c2e-0000-4000-8000-000000000001"]);
-        click(&mut w, "pane-1-unseat");
+        w.cx.simulate_resize(gpui::size(gpui::px(683.), gpui::px(600.)));
+        w.cx.run_until_parked();
+        click(&mut w, "pane-1-menu");
+        click(&mut w, "menu-unseat");
         assert_eq!(w.seats(), [None, None]);
     }
 
@@ -2034,9 +2049,7 @@ mod clicks {
         assert_eq!(*asked.lock().unwrap(), ["c-notes"]);
     }
 
-    /// A pane's × and its menu's Delete only ask, through the delete
-    /// dialog's seam, as the sidebar's row does: the chat stays put until
-    /// the dialog's question is answered.
+    /// Delete goes through the dialog's seam for each pane.
     #[gpui::test]
     fn a_panes_delete_asks_first(cx: &mut TestAppContext) {
         let mut w = chats(cx, 2);
@@ -2049,6 +2062,115 @@ mod clicks {
         assert_eq!(*asked.lock().unwrap(), ["c-codex", "c-parser"]);
         assert_eq!(w.seats(), [s("c-parser"), s("c-codex")]);
         assert!(w.state().find("c-codex").is_some() && w.state().find("c-parser").is_some());
+    }
+
+    #[gpui::test]
+    fn a_pane_menu_holds_the_pills_its_column_cannot_show(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        w.cx.simulate_resize(gpui::size(gpui::px(1600.), gpui::px(800.)));
+        w.ws(|w, cx| w.set_split(0, 2, crate::state::Split::Col, 0.72, cx));
+        w.cx.run_until_parked();
+        for (model, minimize, title_id, menu, full) in [
+            ("pane-1-model", "pane-1-unseat", "pane-1-copy-id", "pane-1-menu", true),
+            ("pane-2-model", "pane-2-unseat", "pane-2-copy-id", "pane-2-menu", false),
+        ] {
+            assert_eq!(w.cx.debug_bounds(model).is_some(), full);
+            assert_eq!(w.cx.debug_bounds(minimize).is_some(), full);
+            assert!(w.cx.debug_bounds(title_id).is_none());
+            click(&mut w, menu);
+            assert_eq!(w.cx.debug_bounds("menu-model").is_some(), !full);
+            assert_eq!(w.cx.debug_bounds("menu-unseat").is_some(), !full);
+            assert!(w.cx.debug_bounds("menu-copy-id").is_some());
+            assert!(w.cx.debug_bounds("menu-rename").is_some());
+            assert!(w.cx.debug_bounds("menu-delete").is_some());
+            w.keys("escape");
+        }
+    }
+
+    #[gpui::test]
+    fn a_pane_opens_the_worktree_even_though_its_chip_names_the_main_repo(cx: &mut TestAppContext) {
+        let mut state = demo::term_state();
+        let path = r"C:\work\luna\.claude\worktrees\wt-130";
+        state.find_mut(demo::DEMO_CHAT).unwrap().worktree_path = Some(path.into());
+        let mut w = open_as(cx, demo::kept(&state), up(), demo::looks(), |host| {
+            let folder = json!({ "name": "luna", "path": path, "worktree": true });
+            host.answer(cmd::PANE_REPOSITORY, folder.clone());
+            host.answer(cmd::OPEN_PANE_FOLDER, json!({ "folder": folder }));
+        });
+        click(&mut w, "pane-1-folder");
+        assert_eq!(w.host.calls_of(cmd::OPEN_PANE_FOLDER), [json!({ "id": demo::DEMO_CHAT })]);
+        assert_eq!(w.host.calls_of(cmd::PANE_REPOSITORY), [json!({ "id": demo::DEMO_CHAT })]);
+    }
+
+    #[gpui::test]
+    fn a_pane_folder_tip_tracks_the_open_result_even_when_an_older_lookup_finishes_later(cx: &mut TestAppContext) {
+        let mut w = open_as(cx, demo::kept(&demo::term_state()), up(), demo::looks(), |host| host.defer(cmd::PANE_REPOSITORY));
+        let tip = |w: &mut W<'_>| {
+            w.cx.simulate_mouse_move(point_far(), None, Modifiers::none());
+            w.cx.run_until_parked();
+            let at = w.cx.debug_bounds("pane-1-folder").unwrap().center();
+            w.cx.simulate_mouse_move(at, None, Modifiers::none());
+            w.cx.executor().advance_clock(Duration::from_secs(1));
+            w.cx.run_until_parked();
+            crate::kit::tip::SHOWN_TIP.with(|lines| lines.borrow().iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert_eq!(tip(&mut w), ["Resolving folder…"]);
+        let worktree = json!({ "name": "parser", "path": "/work/tree", "worktree": true });
+        let saved = json!({ "name": "parser", "path": "/work/parser", "worktree": false });
+        w.host.answer(cmd::OPEN_PANE_FOLDER, json!({ "folder": worktree }));
+        click(&mut w, "pane-1-folder");
+        assert!(w.host.resolve(cmd::PANE_REPOSITORY, Ok(saved.clone())));
+        w.cx.run_until_parked();
+        assert_eq!(tip(&mut w), ["parser", "/work/tree"]);
+        w.host.answer(cmd::OPEN_PANE_FOLDER, json!({ "folder": saved }));
+        click(&mut w, "pane-1-folder");
+        assert_eq!(tip(&mut w), ["parser", "/work/parser"]);
+        assert!(w.host.desktop.notices.lock().unwrap().iter().any(|n| n.body == "Opened /work/parser"));
+    }
+
+    #[gpui::test]
+    fn a_pane_folder_can_be_opened_with_the_keyboard_when_its_chip_is_hidden(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        w.ws(|w, cx| w.set_auto_tile(false, cx));
+        w.cx.simulate_resize(gpui::size(gpui::px(683.), gpui::px(500.)));
+        w.cx.run_until_parked();
+        assert!(w.cx.debug_bounds("pane-1-folder").is_none());
+        let activate = |w: &mut W<'_>, key: &'static str| {
+            let keystroke = gpui::Keystroke::parse(key).unwrap();
+            w.cx.simulate_event(gpui::KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+            w.cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        };
+        w.keys("shift-f6");
+        activate(&mut w, "enter");
+        assert!(w.cx.debug_bounds("menu-folder").is_some());
+        activate(&mut w, "space");
+        assert_eq!(w.host.calls_of(cmd::OPEN_PANE_FOLDER), [json!({ "id": "c-parser" })]);
+        assert!(w.cx.debug_bounds("menu-folder").is_none());
+        activate(&mut w, "enter");
+        assert!(w.cx.debug_bounds("menu-folder").is_some(), "focus returned to the opener");
+        w.keys("tab");
+        activate(&mut w, "enter");
+        assert_eq!(w.seats(), [None, s("c-codex")]);
+    }
+
+    #[gpui::test]
+    fn a_pane_lookup_stays_in_flight_across_board_switches_and_leaves_one_slot_when_answered(cx: &mut TestAppContext) {
+        let mut state = demo::chats_state(4, true);
+        state.find_mut("c-old").unwrap().board = 1;
+        state.set_board(1);
+        state.put(0, "c-old");
+        state.set_board(0);
+        let mut w = open_as(cx, demo::kept(&state), up(), demo::looks(), |host| host.defer(cmd::PANE_REPOSITORY));
+        let first = w.host.calls_of(cmd::PANE_REPOSITORY);
+        assert_eq!(first.len(), 2);
+        w.ws(|w, cx| w.set_board(1, cx));
+        w.ws(|w, cx| w.set_board(0, cx));
+        w.ws(|w, cx| w.set_board(1, cx));
+        assert_eq!(w.host.calls_of(cmd::PANE_REPOSITORY), first);
+        assert!(w.host.resolve(cmd::PANE_REPOSITORY, Ok(Value::Null)));
+        w.cx.run_until_parked();
+        assert_eq!(w.host.calls_of(cmd::PANE_REPOSITORY).last(), Some(&json!({ "id": "c-old" })));
+        assert_eq!(w.host.calls_of(cmd::PANE_REPOSITORY).len(), 3);
     }
 
     #[gpui::test]
