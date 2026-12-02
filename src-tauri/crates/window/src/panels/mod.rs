@@ -106,10 +106,15 @@ pub mod cmd {
     /// `{ provider, name }`: `{ path, id }`, the folder the Delete... question
     /// names.
     pub const ACCOUNT_IDENTITY: &str = "account_identity";
+    pub const EDIT_ACCOUNT_IDENTITY: &str = "edit_account_identity";
     pub const READ_ACCOUNT_CONFIG: &str = "read_account_config";
     pub const CHECK_ACCOUNT_CONFIG: &str = "check_account_config";
     pub const FORMAT_ACCOUNT_CONFIG: &str = "format_account_config";
     pub const WRITE_ACCOUNT_CONFIG_CHECKED: &str = "write_account_config_checked";
+    pub const ACCOUNT_CONFIG_DRAFT: &str = "account_config_draft";
+    pub const REVIEW_ACCOUNT_CONFIG_DRAFT: &str = "review_account_config_draft";
+    pub const DISCARD_ACCOUNT_CONFIG_DRAFT: &str = "discard_account_config_draft";
+    pub const SET_ACCOUNT_CONFIG_DRAFT: &str = "set_account_config_draft";
     /// `{ provider, name, path, id }`: deleted only while it is still that
     /// folder.
     pub const DELETE_ACCOUNT_CHECKED: &str = "delete_account_checked";
@@ -167,10 +172,14 @@ pub mod cmd {
         RENAME_ACCOUNT,
         DELETE_ACCOUNT,
         ACCOUNT_IDENTITY,
+        EDIT_ACCOUNT_IDENTITY,
         READ_ACCOUNT_CONFIG,
         CHECK_ACCOUNT_CONFIG,
         FORMAT_ACCOUNT_CONFIG,
         WRITE_ACCOUNT_CONFIG_CHECKED,
+        ACCOUNT_CONFIG_DRAFT,
+        REVIEW_ACCOUNT_CONFIG_DRAFT,
+        DISCARD_ACCOUNT_CONFIG_DRAFT,
         DELETE_ACCOUNT_CHECKED,
         ACCOUNT_LIMITS,
         CODEX_LIMITS,
@@ -181,7 +190,7 @@ pub mod cmd {
         AGENT_BLOCKED_ACCOUNTS,
         SET_AGENT_ACCOUNT,
     ];
-    pub const SENT: &[&str] = &[SET_WINDOW_PREFS, SET_LIBRARY_DRAFT];
+    pub const SENT: &[&str] = &[SET_WINDOW_PREFS, SET_LIBRARY_DRAFT, SET_ACCOUNT_CONFIG_DRAFT];
 }
 
 /// The panels' events the inbox takes, beside `event::ALL`.
@@ -389,7 +398,7 @@ pub(crate) const CONTEXT: &str = "LunaPanel";
 
 /// Esc closes the panel up (a panel with a question open, or an editor with
 /// unsaved text, takes it first); Ctrl+S (Cmd+S on macOS) saves the text
-/// in the library's editor.
+/// in the library or account settings editor.
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Close, Some(CONTEXT)),
@@ -469,7 +478,7 @@ impl PanelLayer {
         let go = match &self.open {
             Some(Open::Library(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
             Some(Open::Settings(v)) => v.update(cx, |v, cx| v.may_close(cx)),
-            Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.may_close(cx)),
+            Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
             None => false,
         };
         if go {
@@ -689,10 +698,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             true
         }
         ("menu", Some(Open::Accounts(v))) => {
-            v.clone().update(cx, |v, cx| {
-                v.menu = Some(rest.to_owned());
-                cx.notify();
-            });
+            v.clone().update(cx, |v, cx| v.open_parent_menu(rest, cx));
             true
         }
         ("compare", Some(Open::Library(v))) => {
@@ -711,7 +717,6 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             let (provider, name) = rest.split_once(' ').unwrap_or((rest, ""));
             let Some(provider) = Provider::ALL.into_iter().find(|p| p.key() == provider) else { return false };
             v.clone().update(cx, |v, cx| {
-                v.adding = true;
                 v.add_provider = provider;
                 v.add_field_value(name, window, cx);
                 v.create(window, cx);
@@ -728,6 +733,15 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         ("adding", Some(Open::Accounts(v))) => {
             v.clone().update(cx, |v, cx| v.open_add(window, cx));
             true
+        }
+        ("edit-account", Some(Open::Accounts(v))) => {
+            let Ok(i) = rest.parse::<usize>() else { return false };
+            v.clone().update(cx, |v, cx| v.edit_nth(i, window, cx));
+            true
+        }
+        ("config", Some(Open::Accounts(v))) => {
+            let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            v.clone().update(cx, |v, cx| v.editor_drive(action, text, window, cx))
         }
         ("rename", Some(Open::Accounts(v))) => match rest.parse::<usize>() {
             Ok(i) => {

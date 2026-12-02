@@ -86,6 +86,62 @@ impl Dir {
         Ok(Dir { file })
     }
 
+    /// A chosen root can itself be a link. Check its volume through the
+    /// same handle used to reach everything below it.
+    #[cfg(windows)]
+    pub(crate) fn open_local_root(path: &Path) -> io::Result<Dir> {
+        use crate::desktop::volume::{local_drive, local_handle};
+        Self::open_local_windows_root(path, local_drive, local_handle)
+    }
+
+    #[cfg(windows)]
+    fn open_local_windows_root(
+        path: &Path,
+        local_drive: impl FnOnce(&Path) -> bool,
+        local_handle: impl FnOnce(&File) -> io::Result<bool>,
+    ) -> io::Result<Dir> {
+        if !local_drive(path) {
+            return Err(io::Error::other("the account settings editor needs a fixed local drive"));
+        }
+        let dir = Self::open_followed(path)?;
+        if !local_handle(&dir.file)? {
+            return Err(io::Error::other("the account settings editor needs a local volume"));
+        }
+        Ok(dir)
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn open_local_root(path: &Path) -> io::Result<Dir> {
+        let dir = Self::open_followed(path)?;
+        sys::viewer_volume(&dir.file)?;
+        Ok(dir)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn local_opened_name(&self) -> io::Result<String> {
+        crate::desktop::volume::local_opened_name(&self.file)
+    }
+
+    /// Renames the selected folder relative to this held parent.
+    pub(crate) fn rename_child_dir(&self, from: &str, to: &str, id: &str) -> io::Result<()> {
+        one_name(from)?;
+        one_name(to)?;
+        let child = Dir { file: sys::child_dir(&self.file, from, false, true)? };
+        sys::plain_dir(&child.file).map_err(|_| not_plain(from))?;
+        if !self.same_device(&child)? || child.id()? != id {
+            return Err(io::Error::other("the selected account folder has changed"));
+        }
+        #[cfg(not(unix))]
+        let same_target = false;
+        // A case-only rename on a case-insensitive Unix volume can name
+        // the same entry twice.
+        #[cfg(unix)]
+        let same_target = self.read_child(to)?.is_some_and(|dest| child.same_directory(&dest));
+        #[cfg(unix)]
+        sys::check_dir_entry(&self.file, &child.file, from)?;
+        self.rename(self, &child.file, from, to, same_target)
+    }
+
     /// The folder at `path` itself: a link, a junction or any other reparse
     /// point there is refused, never followed.
     pub fn open_itself(path: &Path) -> io::Result<Dir> {
@@ -879,7 +935,7 @@ mod sys {
                 && !fs.eq(b"autofs".iter().copied())
         };
         if !local {
-            return Err(io::Error::other("the file viewer needs a local, non-automounted filesystem"));
+            return Err(io::Error::other("a local, non-automounted filesystem is required"));
         }
         Ok(())
     }
@@ -1013,6 +1069,16 @@ mod sys {
         let st = lstat_at(dir, name)?;
         let m = file.metadata()?;
         Ok(st.st_dev as u64 == m.dev() && st.st_ino as u64 == m.ino() && m.nlink() == 1)
+    }
+
+    #[allow(clippy::unnecessary_cast)] // dev_t and ino_t vary by Unix.
+    pub fn check_dir_entry(dir: &File, file: &File, name: &str) -> io::Result<()> {
+        let st = lstat_at(dir, &c(name)?)?;
+        let m = file.metadata()?;
+        if st.st_dev as u64 != m.dev() || st.st_ino as u64 != m.ino() {
+            return Err(io::Error::other("the selected account folder has changed"));
+        }
+        Ok(())
     }
 
     pub fn check_staged(stage: &File, file: &File, from: &str) -> io::Result<()> {
@@ -1326,6 +1392,32 @@ mod tests {
 
     fn unlink_dir(link: &Path) {
         let _ = std::fs::remove_dir(link).or_else(|_| std::fs::remove_file(link));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn account_editor_rejects_nonlocal_root_before_the_account_walk() {
+        use crate::desktop::volume::{direct_disk_target, local_drive};
+        let unc = Path::new(r"\\server\share\accounts");
+        let mapped = Path::new(r"Z:\accounts");
+        let never = |_: &File| -> io::Result<bool> { panic!("a nonlocal path was opened") };
+        assert!(Dir::open_local_windows_root(unc, local_drive, never).is_err());
+        assert!(Dir::open_local_windows_root(mapped, |_| direct_disk_target(r"\Device\LanmanRedirector\server\share"), never).is_err());
+
+        let base = base("editor-nonlocal");
+        let target = base.join("target");
+        let link = base.join("junction");
+        std::fs::create_dir(&target).unwrap();
+        link_dir(&link, &target);
+        let target_id = Dir::open_followed(&target).unwrap().id().unwrap();
+        let result = Dir::open_local_windows_root(&link, local_drive, |file| {
+            assert_eq!(Dir::file_id(file)?, target_id);
+            // Stand in for a nonlocal volume reported for the resolved handle.
+            Ok(false)
+        });
+        assert!(result.err().unwrap().to_string().contains("needs a local volume"));
+        unlink_dir(&link);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// A folder held keeps its identity; what is reached through it is in

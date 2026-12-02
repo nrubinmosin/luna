@@ -613,6 +613,14 @@ pub fn get_accounts_root() -> Result<AccountsRootInfo, String> {
 /// list shows whatever folders the new one holds. Empty string = back to the
 /// default.
 pub fn set_accounts_root(path: String) -> Result<AccountsRootInfo, String> {
+    set_accounts_root_with(path, crate::accounts::default_accounts_root, |root| update(|s| s.accounts_root = root))
+}
+
+pub(crate) fn set_accounts_root_with(
+    path: String,
+    default_root: impl FnOnce() -> Result<PathBuf, String>,
+    save: impl FnOnce(Option<String>) -> Result<(), String>,
+) -> Result<AccountsRootInfo, String> {
     let trimmed = path.trim();
     let root = if trimmed.is_empty() {
         None
@@ -624,9 +632,14 @@ pub fn set_accounts_root(path: String) -> Result<AccountsRootInfo, String> {
         std::fs::create_dir_all(&p).map_err(|e| format!("cannot create {}: {e}", p.display()))?;
         Some(p.to_string_lossy().into_owned())
     };
+    let path = match &root {
+        Some(path) => path.clone(),
+        None => default_root()?.to_string_lossy().into_owned(),
+    };
+    let is_default = root.is_none();
     crate::log::info("settings", &format!("accounts root: {}", root.as_deref().unwrap_or("<default>")));
-    update(|s| s.accounts_root = root)?;
-    info()
+    save(root)?;
+    Ok(AccountsRootInfo { path, is_default })
 }
 
 #[cfg(test)]

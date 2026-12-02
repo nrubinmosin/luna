@@ -14,7 +14,7 @@
 //! the same account in that time would attach to the very process being
 //! killed: it waits for the end (`Ending`) before it starts its own.
 
-use super::Account;
+use super::{Account, badge, label};
 use crate::host::{Host, cmd};
 use crate::kit::{self as ui, OnClick};
 use crate::models::Models;
@@ -208,7 +208,7 @@ fn end_session(host: Arc<dyn Host>, id: String, pane: Entity<TermPane>, cx: &mut
 }
 
 impl Render for LoginWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.models.shell.read(cx).palette();
         let this = cx.weak_entity();
         let close: OnClick = Rc::new(move |_, cx| {
@@ -219,12 +219,24 @@ impl Render for LoginWindow {
             Some(pane) => div().flex_1().min_h_0().child(pane.clone()),
             None => div().flex_1().p(u(10.)).child(ui::note(&p, "Waiting for the last sign-in session to end...")),
         };
+        let tips = ui::tips_on(window);
         let body = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(div().flex_none().px(u(6.)).py(u(3.)).child(ui::path_text(&p, a.path.clone())))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(6.))
+                    .px(u(8.))
+                    .py(u(4.))
+                    .child(badge(&p, a.provider))
+                    .child(label("login-account", &p, a.name.clone(), false, tips).max_w(u(140.)))
+                    .child(label("login-path", &p, a.path.clone(), true, tips).flex_1()),
+            )
             .child(screen);
         div()
             .id("login-scrim")
@@ -237,6 +249,6 @@ impl Render for LoginWindow {
             .justify_center()
             .bg(ui::scrim(&p))
             .occlude()
-            .child(ui::frame(&p, "login", format!("Sign in - {} - {}", a.name, a.provider.label()), u(680.), close, body).h(u(500.)))
+            .child(ui::frame(&p, "login", "Sign in", u(680.), close, body).h(u(500.)))
     }
 }

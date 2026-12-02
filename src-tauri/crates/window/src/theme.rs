@@ -224,6 +224,9 @@ pub fn apply_to_components(p: &Palette, cx: &mut App) {
         t.shadow = false;
         t.focus_ring = false;
         t.cursor_blink = CursorBlink::steady();
+        let editor = &mut std::sync::Arc::make_mut(&mut t.highlight_theme).style;
+        editor.editor_gutter_background = Some(crate::kit::mix(p.well, p.text, 0.045));
+        editor.editor_active_line = Some(crate::kit::mix(p.well, p.sel_bg, 0.12));
         let m = &mut t.motion;
         for d in [&mut m.duration_instant, &mut m.duration_fast, &mut m.duration_normal, &mut m.duration_slow] {
             *d = Duration::ZERO;

@@ -1,7 +1,7 @@
 //! The accounts window: every account with its CLI and its usage limits;
 //! add, rename and delete one; the parent account whose settings file the
-//! others of its CLI copy. What the page's Accounts window does, less what
-//! ADR-0030 cut (the recommendations, the config editor, what Luna applied).
+//! others of its CLI copy. Each account's CLI settings file has its own
+//! checked editor (editor.rs).
 //! Signing an account in is the CLI's login in the terminal pane, in a window
 //! of its own over this one (login.rs).
 //!
@@ -9,6 +9,7 @@
 //! timer: their reset times are said as the clock time they fall on, which
 //! stays true while the window is up.
 
+mod editor;
 mod login;
 mod view;
 
@@ -16,7 +17,10 @@ pub use view::AccountsPanel;
 #[cfg(test)]
 pub(crate) use view::LimitsState;
 
+use crate::kit::{self as ui, Gel, Tipped};
 use crate::panels::Provider;
+use crate::theme::Palette;
+use gpui::{Div, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div};
 use serde::Deserialize;
 
 /// An account (`AccountInfo`).
@@ -41,6 +45,28 @@ pub struct Block {
 pub struct Identity {
     pub path: String,
     pub id: String,
+}
+
+/// Where the accounts live (`AccountsRootInfo`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct AccountsRoot {
+    path: String,
+    is_default: bool,
+}
+
+fn badge(p: &Palette, provider: Provider) -> Div {
+    let gel = match provider {
+        Provider::Claude => Gel::claude(p),
+        Provider::Codex => Gel::codex(p),
+    };
+    ui::capsule_gel(p, gel, gel.text, false, false, provider.label())
+}
+
+fn label(id: impl Into<SharedString>, p: &Palette, text: impl Into<SharedString>, path: bool, tips: bool) -> Stateful<Div> {
+    let text = text.into();
+    let line = if path { ui::path_text(p, text.clone()) } else { div().truncate().child(text.clone()) };
+    line.id(id.into()).min_w_0().tip(tips, p, vec![text])
 }
 
 /// One usage window: what it is, how full (0 to 1), when it resets.
@@ -116,10 +142,10 @@ impl Limits {
                     windows.push(UsageWindow { label: "5 hours".into(), used, resets_at: l.reset_h5 });
                 }
                 if let Some(used) = l.week {
-                    windows.push(UsageWindow { label: "week".into(), used, resets_at: l.reset_week });
+                    windows.push(UsageWindow { label: "Weekly".into(), used, resets_at: l.reset_week });
                 }
                 windows.extend(l.scoped.into_iter().map(|r| UsageWindow {
-                    label: format!("{} - week", r.label),
+                    label: format!("Weekly ({})", r.label),
                     used: r.used,
                     resets_at: r.resets_at,
                 }));
@@ -226,7 +252,7 @@ mod tests {
         )
         .unwrap();
         let labels: Vec<&str> = claude.windows.iter().map(|w| w.label.as_str()).collect();
-        assert_eq!(labels, ["5 hours", "week", "Fable - week"]);
+        assert_eq!(labels, ["5 hours", "Weekly", "Weekly (Fable)"]);
         assert_eq!(claude.worst(), 0.9);
         assert_eq!(claude.usage_note(), None);
         let codex =

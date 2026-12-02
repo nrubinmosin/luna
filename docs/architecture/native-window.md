@@ -1442,7 +1442,7 @@ checks its commands (`panels::cmd`) alongside `cmd::ALL`.
 | --- | --- | --- |
 | `library/` | scope-based Placement, a session preview, Files and System texts with gpui-component's Markdown editor | `library_*`, `set_library_draft` (sent) |
 | `settings/` | General (scale, frost, sound, G-SYNC prompts), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
-| `accounts/` | each account with its CLI, plan and limits; add, rename, delete, sign in, and the switch that keeps agents off it (below); the parent account whose settings the others copy | `list_accounts`, `create_account`, `rename_account` and `sync_settings_now` (the core's), `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync's, `agent_blocked_accounts` and `set_agent_account` (the row's switch for agents), `ensure_*_session` and `kill_session` for the login |
+| `accounts/` | account cards grouped by provider with plan, usage, sign-in and account actions, followed by shared settings and the accounts folder, with an editor for each account's settings file | `list_accounts`, `create_account`, `rename_account`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, and the ADR-0038 editor commands |
 
 Settings lays out all four cards in one Aqua scroller. The selected item
 comes from the scroll handle's measured card positions. Wheel and scrollbar
@@ -1594,9 +1594,8 @@ of its own (`rename_account_on_host`, `accounts_changed_by`), so the chats
 follow and the list is asked again even when the accounts window was closed
 before the answer came.
 
-**The agents' switch** (`accounts/view.rs`): each account's row has a box on
-the line that names its folder, which gives way to it (a row is kept short so
-that the third account's controls are in reach at 1024x576):
+**The agents' switch** (`accounts/view.rs`): each account card has a box
+below its usage windows:
 "Agents may spawn sessions on this account", over the core's own list of
 accounts kept from agents (`agent_blocked_accounts`, as `provider/name`, in the
 core's settings; the spawn code reads it, `agents/spawn/account.rs`). The list
@@ -1607,6 +1606,42 @@ is refused with the update freeze's reason before the core is asked
 (`Workspace::unfrozen`), as a rename is. Both commands are the panels' own in
 the host's dispatch (`native/panels.rs`); the account is named by provider and
 name, as the core's command takes it, so no path is read.
+
+**Accounts layout.** The panel scrolls through the add form, each
+provider's account cards and Shared settings, then the accounts folder.
+Folder changes use the host picker and refresh the panel and workspace
+account lists. The panel clears open rename, delete confirmation, and
+editor state when changing the root. Rename takes the selected folder's
+identity before accepting the new name. The host serializes root changes,
+rename, delete, and editor writes with the shared account-settings lock.
+The on-start sync choice applies to both providers. The
+backend provides a copy report for manual syncs in the current panel
+session. Reset labels show the local clock time. Codex sync preserves
+account-specific trust and skips a child whose TOML is invalid, so its
+card describes those backend rules.
+
+**Editing CLI settings** (`accounts/editor.rs`, ADR-0038). The editor
+obtains the account folder identity and checks its path against the
+selected card. The editor's held walk checks the root filesystem under
+the platform policy in threat-model B5. Read, Check, Format, and Save
+all carry that identity.
+The JSON and TOML editor uses GPUI's tinted gutter and diagnostic
+underline. The scrim uses a flat tint. The editor displays normalized
+text and writes the more common LF or CRLF ending from the opened file,
+with LF on a tie. Save compares the opened revision
+and shows the result from the backend. The backend returns a revision
+and save status in place of a timestamp.
+Overwrite compares the revision in the conflict response. Saving text
+that fails to parse requires a confirmation for that text and revision.
+The host keeps the latest unsaved edit and its original revision in
+`<data>/account-settings-draft.json`, with the same private writer and
+shutdown flush used for Library drafts. Automatic restoration matches the
+provider, folder path, and folder identity, with a read-only copy if the
+settings file cannot be read. If another account occupies the slot, an
+explicit review can show and copy that draft. Discard checks a digest of
+the reviewed draft before clearing it. A successful rename or deletion
+clears the matching draft. A successful root change clears the draft.
+Default resolves the Documents directory before writing the root setting.
 
 **Signing in** (`accounts/login.rs`): Sign in, offered on an account whose
 limits say signed out or could not be read, and opened by itself for the
@@ -1649,7 +1684,9 @@ The test build's driver (`drive.rs`, compiled in under `luna_test` alone):
 <to>`, `save`, `reload`, `overwrite`, `restore`, `source <folder>|default`,
 `sync`, `page updates`, `setting sound off`, `cli-check claude`, `add-account
 claude <name>`, `delete <n>`, `signin <n>` (the nth account's login
-terminal), `yes` for the library's and the accounts' questions;
+terminal), `edit-account <n>` (the nth account's settings editor),
+`config check|format|save|reload|overwrite|yes`, and `yes` for the
+library's and the accounts' questions;
 `panels::drive`), so a smoke run drives the background window
 with no global input. No line answers a question of Settings': Luna's update takes a
 person's click, and so does a CLI's rollback.
@@ -2201,6 +2238,8 @@ work:
   AppKit's Reduce Motion setting at startup and after their change
   notifications. The Linux build uses GPUI's default while it has no
   GTK/GNOME settings-change integration.
+- Accounts uses the existing host folder picker. Linux compositor and
+  folder-picker behavior await the Fedora window build.
 - The folder chip shares the Library's file-manager launcher. It uses
   Explorer on Windows, `open` on macOS, and `xdg-open` on Linux. Opening
   folders in the native window on macOS and Linux awaits platform testing.

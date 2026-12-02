@@ -168,12 +168,20 @@ const OPENS: &[Opens] = &[
     popup("settings-agents", "settings-close", "settings"),
     popup("settings-updates", "settings-close", "settings"),
     popup("settings-update-confirm", "update-install", "update-panel"),
-    popup("accounts", "accounts-add", "accounts"),
+    popup("accounts", "accounts-create", "accounts"),
     popup("accounts-add", "accounts-create", "accounts"),
     popup("accounts-parent", "accounts-parent-claude-0", "accounts-parent-claude-list"),
     popup("accounts-rename", "accounts-rename-ok-0", "accounts"),
+    popup("accounts-shared-single", "accounts-parent-codex", "accounts"),
     popup("accounts-delete", "accounts-ask-yes", "accounts-ask"),
     popup("accounts-signin", "login-close", "login"),
+    popup("accounts-editor-json", "config-check", "account-editor"),
+    popup("accounts-editor-toml", "config-check", "account-editor"),
+    popup("accounts-editor-invalid", "config-question-yes", "config-question"),
+    popup("accounts-editor-conflict", "config-overwrite", "account-editor"),
+    popup("accounts-editor-draft", "config-save", "account-editor"),
+    popup("accounts-editor-recovery", "config-copy-draft", "account-editor"),
+    popup("accounts-editor-kept-draft", "config-kept-discard", "config-kept"),
     popup("dialog-new-chat", "newchat-create", "newchat"),
     popup("dialog-new-chat-codex", "newchat-create", "newchat"),
     popup("dialog-new-chat-accounts", "newchat-account-0", "newchat-account-list"),
@@ -287,50 +295,9 @@ struct Known {
 }
 
 const KNOWN: &[Known] = &[
-    // The account rows under the question (or the sign-in window) the scene
-    // opens, which takes every wheel while it is up, as it does a person's:
-    // the same rows scroll into view in `accounts` at these sizes.
-    Known {
-        scenes: Scenes::Only(&["accounts-delete", "accounts-signin"]),
-        size: "683x400@1.5",
-        selectors: &[
-            "accounts-agents-1",
-            "accounts-agents-2",
-            "accounts-delete-1",
-            "accounts-delete-2",
-            "accounts-refresh-1",
-            "accounts-refresh-2",
-            "accounts-rename-1",
-            "accounts-rename-2",
-            "accounts-signin-2",
-        ],
-        kind: Kind::Off,
-        why: "rows under the question or the sign-in window",
-    },
-    Known {
-        scenes: Scenes::Only(&["accounts-delete", "accounts-signin"]),
-        size: "853x480@1.5",
-        selectors: &["accounts-agents-2", "accounts-delete-2", "accounts-refresh-2", "accounts-rename-2", "accounts-signin-2"],
-        kind: Kind::Off,
-        why: "rows under the question or the sign-in window",
-    },
     // A drop-down's list hangs where its face was laid out, drawn over the
     // rest (deferred), and closes only on a click outside it: wheeled out of
     // view, the face leaves its list behind.
-    Known {
-        scenes: Scenes::Only(&["accounts-parent"]),
-        size: "853x480@1.5",
-        selectors: &["accounts-parent-claude-0"],
-        kind: Kind::StaysOpen,
-        why: "the parent's list stays with its face scrolled away",
-    },
-    Known {
-        scenes: Scenes::Only(&["accounts-parent"]),
-        size: "683x400@1.5",
-        selectors: &["accounts-parent-claude-0"],
-        kind: Kind::StaysOpen,
-        why: "the parent's list stays with its face scrolled away",
-    },
     Known {
         scenes: Scenes::Only(&["dialog-new-chat-accounts"]),
         size: "683x400@1.5",
@@ -692,7 +659,7 @@ fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppCon
             }
             // The frame is measured above, as it opened.
             let frame = opened.and_then(|o| o.frame);
-            let candidates: Vec<_> = candidates().into_iter().filter(|s| Some(*s) != frame).collect();
+            let candidates: Vec<_> = candidates().into_iter().filter(|s| Some(*s) != frame && !behind_account_popup(frame, s)).collect();
             found.extend(out_of_reach(vcx, scene.name, &candidates, wsize, Reach::of(opened)));
             if let Some(o) = opened
                 && !found.iter().any(|f| f.selector == o.shows && f.kind == Kind::NotOpen)
@@ -755,6 +722,37 @@ fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppCon
         }
     }
     assert!(problems.is_empty(), "{} out of reach:\n{}", problems.len(), problems.join("\n"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn accounts_rename_controls_fit_on_a_near_limit_card(cx: &mut TestAppContext) {
+    let scene = demo::scenes().into_iter().find(|s| s.name == "accounts-rename" && s.theme == ThemePref::Light).unwrap();
+    let at = (683., 400., 1.);
+    let (_view, cx) = open(cx, &scene, at);
+    let selectors = ["accounts-rename-ok-0", "accounts-rename-cancel-0"];
+    for selector in selectors {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector} is missing from the rename row");
+    }
+    let opened = OPENS.iter().find(|o| o.scene == scene.name);
+    let findings = out_of_reach(cx, scene.name, &selectors, size(px(at.0), px(at.1)), Reach::of(opened));
+    assert!(findings.is_empty(), "{}", findings.iter().map(|f| f.why.as_str()).collect::<Vec<_>>().join("\n"));
+}
+
+/// The Accounts scene checks the whole scrollable panel. Each child popup
+/// checks the controls it brings forward. Scrolling the panel under a modal
+/// is intentionally blocked, and scrolling away from a menu dismisses it.
+fn behind_account_popup(frame: Option<&str>, selector: &str) -> bool {
+    match frame {
+        Some("accounts-ask") => selector == "accounts" || (selector.starts_with("accounts-") && !selector.starts_with("accounts-ask-")),
+        Some("login" | "account-editor" | "config-question" | "config-kept") => {
+            selector == "accounts"
+                || selector.starts_with("accounts-")
+                || (frame == Some("config-question") && selector.starts_with("config-") && !selector.starts_with("config-question-"))
+        }
+        Some("accounts-parent-claude-list") => selector.starts_with("accounts-") && !selector.starts_with("accounts-parent-claude"),
+        _ => false,
+    }
 }
 
 #[test]

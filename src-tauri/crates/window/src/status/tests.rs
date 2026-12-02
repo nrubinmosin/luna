@@ -1874,13 +1874,29 @@ fn the_updates_last_write_holds_a_rename_let_through_before_the_freeze(cx: &mut 
         h.defer(desktop::cmd::UPDATE_INSTALL);
     });
     let chat = chat_of(&mut s, "c-parser");
-    let _renamed = s.models.workspace.update(s.cx, |w, cx| w.rename_account_on_host(chat.provider, &chat.account, "renamed", cx));
+    let _renamed = s.models.workspace.update(s.cx, |w, cx| {
+        w.rename_account_on_host(
+            chat.provider,
+            &chat.account,
+            "renamed",
+            &crate::accounts::Identity { path: chat.account.clone(), id: "test".into() },
+            cx,
+        )
+    });
     s.click("status-update");
     s.click("update-install");
     s.cx.run_until_parked();
     assert!(frozen(&mut s));
     assert!(s.host.calls_of(desktop::cmd::UPDATE_INSTALL).is_empty(), "the last write waits for the rename");
-    let _refused = s.models.workspace.update(s.cx, |w, cx| w.rename_account_on_host(chat.provider, &chat.account, "again", cx));
+    let _refused = s.models.workspace.update(s.cx, |w, cx| {
+        w.rename_account_on_host(
+            chat.provider,
+            &chat.account,
+            "again",
+            &crate::accounts::Identity { path: chat.account.clone(), id: "test".into() },
+            cx,
+        )
+    });
     assert_eq!(s.host.calls_of(crate::panels::cmd::RENAME_ACCOUNT).len(), 1);
 
     assert!(s.host.resolve(crate::panels::cmd::RENAME_ACCOUNT, Ok(Value::Null)));

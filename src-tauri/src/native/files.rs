@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::Read;
-#[cfg(any(test, windows))]
+#[cfg(test)]
 use std::path::Path;
 use std::path::{Component, PathBuf};
 
@@ -152,7 +152,9 @@ fn hold_file(raw: &str) -> Result<File, String> {
         root.push(parts.next().unwrap());
     }
     #[cfg(windows)]
-    local_drive(&root)?;
+    if !crate::desktop::volume::local_drive(&root) {
+        return Err("the file viewer needs a fixed local drive".into());
+    }
     let bad_file = |e| format!("not a regular local file: {e}");
     let mut dir = Dir::viewer_root(&root).map_err(bad_file)?;
     for part in parts {
@@ -178,41 +180,6 @@ fn plain_name(name: &str) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn with_fixed_drive<T>(kind: u32, walk: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    if kind != 3 {
-        return Err("the file viewer needs a fixed local drive".into());
-    }
-    walk()
-}
-
-#[cfg(windows)]
-fn direct_disk_target(target: &[u16]) -> bool {
-    let name = target.split(|&ch| ch == 0).next().unwrap_or_default();
-    let Ok(name) = String::from_utf16(name) else { return false };
-    name.strip_prefix(r"\Device\HarddiskVolume").is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-}
-
-#[cfg(windows)]
-fn local_drive(root: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, QueryDosDeviceW};
-
-    let root: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
-    // A drive alias can hide a share or a path through a junction. Inspect
-    // the DOS name mapping before asking for the drive type or opening it.
-    let drive = [root[0], root[1], 0];
-    let mut target = [0; 1024];
-    // SAFETY: drive/root are NUL-terminated and target is writable.
-    let length = unsafe { QueryDosDeviceW(PCWSTR(drive.as_ptr()), Some(&mut target)) };
-    if length == 0 || !direct_disk_target(&target) {
-        return Err("the file viewer needs a fixed local drive".into());
-    }
-    // SAFETY: root is NUL-terminated.
-    with_fixed_drive(unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }, || Ok(()))
 }
 
 #[cfg(windows)]
@@ -350,14 +317,6 @@ mod tests {
         ] {
             assert!(checked_path(path).is_err(), "{path} reached the filesystem");
             assert!(read(Path::new(path)).is_err(), "{path}");
-        }
-        #[cfg(windows)]
-        for kind in [2, 4, 5, 6] {
-            assert!(with_fixed_drive(kind, || -> Result<(), String> { panic!("a nonfixed drive was walked") }).is_err());
-        }
-        #[cfg(windows)]
-        for target in [r"\Device\Mup\server\share", r"\Device\LanmanRedirector\server\share", r"\??\Z:\project"] {
-            assert!(!direct_disk_target(&target.encode_utf16().collect::<Vec<_>>()));
         }
         #[cfg(unix)]
         {

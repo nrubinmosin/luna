@@ -89,6 +89,7 @@ fn last_resort_dir() -> PathBuf {
 /// name may also be one being written through a temp file (`<name>.….tmp`).
 #[cfg_attr(not(windows), allow(dead_code))]
 const OWN_NAMES: &[&str] = &[
+    "account-settings-draft.json",
     "account-settings.lock",
     "agents",
     "agents.jsonl",

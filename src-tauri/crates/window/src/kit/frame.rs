@@ -154,6 +154,11 @@ pub enum Tone {
 
 /// A line in a status fill, dark text on it, a white gloss over its top.
 pub fn alert(p: &Palette, tone: Tone, text: impl Into<SharedString>) -> Div {
+    let text: SharedString = text.into();
+    alert_content(p, tone, text)
+}
+
+pub(crate) fn alert_content(p: &Palette, tone: Tone, content: impl IntoElement) -> Div {
     let fill = match tone {
         Tone::Trouble => p.error,
         Tone::Attention => p.attention,
@@ -179,12 +184,11 @@ pub fn alert(p: &Palette, tone: Tone, text: impl Into<SharedString>) -> Div {
         .font_weight(FontWeight::BOLD)
         .shadow(vec![lift])
         .child(gloss)
-        .child(div().relative().child(text.into()))
+        .child(div().relative().min_w_0().child(content))
 }
 
 /// A setting's row: its name and what it does on the left, its control on
 /// the right, and anything more under both. A tonal step under the pointer.
-#[cfg(feature = "shots")]
 pub fn row(p: &Palette, label: impl Into<SharedString>, desc: Option<SharedString>, control: impl IntoElement) -> Div {
     row_parts(
         p.raise,

@@ -1,7 +1,7 @@
 //! The native window's editor for an account's own settings file.
 
 use super::*;
-use crate::boundary::{account_in, SETTINGS_MAX};
+use crate::boundary::SETTINGS_MAX;
 use crate::held::Dir;
 use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read, Write};
@@ -41,8 +41,7 @@ impl Target {
         crate::accounts::validate_name(name)?;
         let account = root.join(provider.accounts_dir()).join(name);
         let account_path = account.to_str().ok_or("Account path is not UTF-8")?;
-        account_in(account_path, root)?;
-        let dir = crate::accounts::held_account(root, &account)?;
+        let dir = crate::accounts::held_local_account(root, &account)?;
         if dir.id().map_err(|e| format!("{}: {e}", account.display()))? != account_id {
             return Err("The account folder has changed. Open the account again.".into());
         }
@@ -55,6 +54,7 @@ impl Target {
         format!("{}: {err}", self.path.display())
     }
 
+    #[cfg(test)]
     fn hold(&self) -> Result<crate::account_use::Held, String> {
         let account = self.path.parent().expect("settings have an account").to_string_lossy().into_owned();
         crate::account_use::hold(&[account])
@@ -349,8 +349,7 @@ fn sync_child(root: &Path, provider: Provider, name: &str, state: &SyncState, ch
     let candidate = || -> Result<String, String> {
         crate::accounts::validate_name(parent)?;
         let parent = root.join(provider.accounts_dir()).join(parent);
-        account_in(parent.to_str().ok_or("Account path is not UTF-8")?, root)?;
-        let dir = crate::accounts::held_account(root, &parent)?;
+        let dir = crate::accounts::held_local_account(root, &parent)?;
         let path = config_file(provider, &parent.to_string_lossy())?;
         let file =
             dir.open_file(path.file_name().unwrap().to_str().unwrap()).map_err(|e| e.to_string())?.ok_or("Parent settings are missing")?;
@@ -372,6 +371,15 @@ fn sync_child(root: &Path, provider: Provider, name: &str, state: &SyncState, ch
         }
     };
     candidate().is_ok_and(|copy| Some(copy.as_bytes()) != child)
+}
+
+pub(crate) fn edit_account_identity(provider: Provider, name: String) -> Result<crate::accounts::AccountIdentity, String> {
+    crate::accounts::validate_name(&name)?;
+    let root = crate::accounts::accounts_root()?;
+    let dir = root.join(provider.accounts_dir()).join(name);
+    let held = crate::accounts::held_local_account(&root, &dir)?;
+    let id = held.id().map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(crate::accounts::AccountIdentity { path: dir.to_string_lossy().into_owned(), id })
 }
 
 pub(crate) fn read_account_config(provider: Provider, name: String, account_id: String) -> Result<ConfigFile, String> {
@@ -438,9 +446,12 @@ pub(crate) fn write_account_config_checked(
     let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|_| "Invalid settings payload")?;
     let text = String::from_utf8(bytes).map_err(|_| "Settings payload is not UTF-8")?;
     limit(text.len())?;
+    crate::accounts::validate_name(&name)?;
     let root = crate::accounts::accounts_root()?;
-    let target = Target::open(&root, provider, &name, &account_id)?;
-    let _account = target.hold()?;
+    let account = root.join(provider.accounts_dir()).join(&name).to_string_lossy().into_owned();
+    // Take the CLI hold before the settings lock, and start the held
+    // filesystem walk only under the lock shared with root changes.
+    let _account = crate::account_use::hold(&[account])?;
     let _editing = editing()?;
     let current_root = crate::accounts::accounts_root()?;
     if current_root != root {
@@ -616,8 +627,28 @@ mod tests {
     fn account(root: &Path, provider: Provider, name: &str) -> (PathBuf, String) {
         let path = root.join(provider.accounts_dir()).join(name);
         fs::create_dir_all(&path).unwrap();
-        let id = crate::accounts::held_account(root, &path).unwrap().id().unwrap();
+        let id = crate::accounts::held_local_account(root, &path).unwrap().id().unwrap();
         (path, id)
+    }
+
+    #[test]
+    fn account_editor_reads_and_writes_crlf_bytes() {
+        let root = dir("editor-crlf");
+        let (path, id) = account(&root, Provider::Claude, "work");
+        let file = path.join("settings.json");
+        let before = "{\r\n}\r\n";
+        fs::write(&file, before).unwrap();
+        let target = Target::open(&root, Provider::Claude, "work", &id).unwrap();
+        let opened = read_config(&target, Provider::Claude, false).unwrap();
+        assert_eq!(opened.text, before);
+        let after = "{\r\n  \"model\": \"opus\"\r\n}\r\n";
+        assert!(matches!(
+            write_config(&target, Provider::Claude, after, opened.revision.as_deref(), false, false).unwrap(),
+            ConfigWrite::Saved { .. }
+        ));
+        assert_eq!(fs::read(&file).unwrap(), after.as_bytes());
+        drop(target);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

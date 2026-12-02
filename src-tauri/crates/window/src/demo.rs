@@ -223,6 +223,9 @@ impl Scene {
         let host = FakeHost::new();
         host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::panels::demo::answer_all(&host);
+        if self.name.starts_with("accounts-editor-") {
+            crate::panels::demo::account_editor(&host, self.name);
+        }
         crate::dialogs::demo::answer_all(&host);
         if let Some((state, _)) = crate::state::WindowState::read(&self.kept["saved"]) {
             host.respond(cmd::PANE_REPOSITORY, move |arg| {
@@ -270,6 +273,9 @@ impl Scene {
         if !self.drive.is_empty() {
             // The panels' scenes list the panels' accounts.
             host.answer(cmd::LIST_ACCOUNTS, crate::panels::demo::accounts());
+        }
+        if matches!(self.name, "accounts" | "accounts-shared-single") {
+            crate::panels::demo::account_cards(&host);
         }
         host.answer(cmd::SESSIONS_META, looks());
         // The core's power rule, idle, as a core that is up says it.

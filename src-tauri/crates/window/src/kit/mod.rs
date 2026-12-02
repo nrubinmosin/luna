@@ -26,14 +26,16 @@ pub use badge::{badge, capsule, capsule_gel, capsule_raised, dot, helper_pills, 
 pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, primary, segmented, segmented_tipped, toggle};
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
 pub use choice::{check, radio, stepper, switch};
+pub(crate) use frame::alert_content;
+#[cfg(feature = "shots")]
+pub use frame::section;
 pub use frame::{
     Confirm, Tone, account_meter, alert, base_name, card, field, frame, frame_title, frame_with_controls, inset, meter, note, path_text,
-    setting_row, well,
+    row, setting_row, well,
 };
-#[cfg(feature = "shots")]
-pub use frame::{row, section};
 pub use menu::{DropItem, Dropdown, Line, MenuItem, caret, menu};
 pub(crate) use menu::{key_target, menu_with_scroll, tab_controls};
+pub(crate) use paint::mix;
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
 pub use paint::{Gel, H, R_CARD, R_FRAME, R_WELL, bar, card_shadow, cast, fade, head, scrim, selected_text, sunk, sunk_deep, under_bar};
 pub use scroll::scroll;

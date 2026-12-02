@@ -319,15 +319,21 @@ pub fn caret(open: bool, color: gpui::Hsla, enabled: bool) -> Div {
 
 impl Dropdown {
     pub fn render(self, p: &Palette) -> Stateful<Div> {
-        self.render_menu(p, None)
+        self.draw(p, None, false)
+    }
+
+    /// Constrain a long list label to the supplied width and offer its text on hover.
+    pub fn render_fitted(self, p: &Palette, list_width: Pixels, tips: bool) -> Stateful<Div> {
+        self.draw(p, Some((list_width, tips)), true)
     }
 
     /// Constrain long choices to the menu width and show their text on hover.
     pub fn render_tipped(self, p: &Palette, tips: bool) -> Stateful<Div> {
-        self.render_menu(p, Some(tips))
+        let list_width = self.width.max(u(245.));
+        self.draw(p, Some((list_width, tips)), false)
     }
 
-    fn render_menu(self, p: &Palette, tips: Option<bool>) -> Stateful<Div> {
+    fn draw(self, p: &Palette, fitted: Option<(Pixels, bool)>, tip_face: bool) -> Stateful<Div> {
         let Dropdown { id, face, open, enabled, width, items, on_toggle, on_close } = self;
         let fg = if enabled { p.text } else { disabled_text(p) };
         let (hover, shadows) = (hovered(p), sunk(p));
@@ -347,7 +353,7 @@ impl Dropdown {
             .when(enabled, |d| d.hover(move |s| s.shadow(hover)))
             .text_color(fg)
             .font_weight(FontWeight::BOLD)
-            .child(div().flex_1().min_w_0().truncate().child(face))
+            .child(div().flex_1().min_w_0().truncate().child(face.clone()))
             .child(caret(open, p.text_dim, enabled));
         let selector = id.clone();
         let toggle = on_toggle.clone();
@@ -357,10 +363,19 @@ impl Dropdown {
                 toggle(window, cx)
             })
         });
+        if let Some((_, tips)) = fitted {
+            root = root.tip(tip_face && tips && !open, p, vec![face]);
+        }
         if open {
-            let menu_width = if tips.is_some() { width.max(u(245.)) } else { width };
-            let list = menu_list(&format!("{id}-list"), p, menu_width, grouped(&id, items), tips, None)
-                .on_mouse_down_out(move |_, window, cx| on_close(window, cx));
+            let list = menu_list(
+                &format!("{id}-list"),
+                p,
+                fitted.map_or(width, |(list_width, _)| list_width),
+                grouped(&id, items),
+                fitted.map(|(_, tips)| tips),
+                None,
+            )
+            .on_mouse_down_out(move |_, window, cx| on_close(window, cx));
             // Hung under the face: anchored where it is laid out, which a
             // box just below the face's top left puts there.
             let below = div()

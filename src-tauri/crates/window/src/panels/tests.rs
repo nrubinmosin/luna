@@ -1074,7 +1074,6 @@ fn accounts_list_with_their_limits_and_add_rename_delete_and_sync(cx: &mut TestA
 
     // Add.
     a.update(f.cx, |v, cx| {
-        v.adding = true;
         v.add_provider = Provider::Codex;
         cx.notify();
     });
@@ -1084,13 +1083,18 @@ fn accounts_list_with_their_limits_and_add_rename_delete_and_sync(cx: &mut TestA
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::CREATE_ACCOUNT), vec![json!({ "provider": "codex", "name": "spare" })]);
     assert!(f.calls(cmd::LIST_ACCOUNTS).len() >= listed + 2, "the list read again, by this window and the chat list's");
-    assert!(!a.read_with(f.cx, |v, _| v.adding));
+    assert!(field.read_with(f.cx, |v, _| v.value().is_empty()));
 
     // Rename and delete; delete asks first.
-    a.update(f.cx, |v, cx| v.rename(&work, "office", cx));
+    a.update(f.cx, |v, cx| v.rename(&work, "office", &crate::accounts::Identity { path: work.path.clone(), id: "f00d:01".into() }, cx));
     f.cx.run_until_parked();
-    assert_eq!(f.calls(cmd::RENAME_ACCOUNT), vec![json!({ "provider": "claude", "name": "work", "to": "office" })]);
+    assert_eq!(
+        f.calls(cmd::RENAME_ACCOUNT),
+        vec![json!({ "provider": "claude", "name": "work", "to": "office", "path": work.path, "id": "f00d:01" })]
+    );
     // The question names the folder as it is now, and the yes is bound to it.
+    let home = account_of(&mut f, &a, 1);
+    f.host.answer(cmd::ACCOUNT_IDENTITY, json!({ "path": home.path, "id": "f00d:12" }));
     a.update(f.cx, |v, cx| v.ask_delete(1, cx));
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::ACCOUNT_IDENTITY), vec![json!({ "provider": "claude", "name": "home" })]);
@@ -1100,7 +1104,7 @@ fn accounts_list_with_their_limits_and_add_rename_delete_and_sync(cx: &mut TestA
     f.cx.run_until_parked();
     assert_eq!(
         f.calls(cmd::DELETE_ACCOUNT_CHECKED),
-        vec![json!({ "provider": "claude", "name": "home", "path": "C:\\Users\\me\\luna-accounts\\anthropic\\work", "id": "f00d:01" })]
+        vec![json!({ "provider": "claude", "name": "home", "path": home.path, "id": "f00d:12" })]
     );
     assert!(f.calls(cmd::DELETE_ACCOUNT).is_empty(), "never the unbound one");
     // A folder that cannot be named: no question, the reason said.
@@ -1111,7 +1115,7 @@ fn accounts_list_with_their_limits_and_add_rename_delete_and_sync(cx: &mut TestA
 
     // A failure is said at the top.
     f.host.fail(cmd::RENAME_ACCOUNT, Some("the account is in use"));
-    a.update(f.cx, |v, cx| v.rename(&work, "x", cx));
+    a.update(f.cx, |v, cx| v.rename(&work, "x", &crate::accounts::Identity { path: work.path.clone(), id: "f00d:01".into() }, cx));
     f.cx.run_until_parked();
     assert_eq!(a.read_with(f.cx, |v, _| v.error.clone()).as_deref(), Some("the account is in use"));
 
@@ -1131,6 +1135,272 @@ fn accounts_list_with_their_limits_and_add_rename_delete_and_sync(cx: &mut TestA
     assert_eq!(f.calls(cmd::SET_SETTINGS_SYNC_ON_START), vec![json!({ "on": true })]);
     assert_eq!(f.calls(cmd::SYNC_SETTINGS_NOW), vec![json!({ "provider": "claude" })]);
     assert_eq!(a.read_with(f.cx, |v, _| v.sync_note.get(&Provider::Claude).cloned()).as_deref(), Some("Copied to 1 account"));
+}
+
+#[gpui::test]
+fn accounts_editor_overwrite_rechecks_the_reported_revision_and_force_needs_confirmation(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| demo::account_editor(host, "accounts-editor-json"));
+    let panel = f.accounts();
+    panel.update_in(f.cx, |v, w, cx| v.edit_nth(0, w, cx));
+    f.cx.run_until_parked();
+    let binding = json!({ "provider": "claude", "name": "work", "accountId": "f00d:01" });
+    assert_eq!(f.calls(cmd::READ_ACCOUNT_CONFIG), vec![binding]);
+    let act = |f: &mut Fixture<'_>, action, text| {
+        assert!(panel.update_in(f.cx, |v, window, cx| v.editor_drive(action, text, window, cx)));
+        f.cx.run_until_parked();
+    };
+    act(&mut f, "text", "{");
+    let draft = f.host.sends_of(cmd::SET_ACCOUNT_CONFIG_DRAFT);
+    assert_eq!(draft[0]["draft"]["revision"], "opened");
+    assert_eq!(draft[0]["draft"]["text"], "{");
+    act(&mut f, "save", "");
+    let saves = f.calls(cmd::WRITE_ACCOUNT_CONFIG_CHECKED);
+    assert_eq!(saves.len(), 1);
+    assert_eq!((saves[0]["revision"].as_str(), saves[0]["force"].as_bool()), (Some("opened"), Some(false)));
+    act(&mut f, "save", "");
+    assert_eq!(f.calls(cmd::WRITE_ACCOUNT_CONFIG_CHECKED).len(), 1, "Save stays off in conflict");
+    f.host.answer(
+        cmd::WRITE_ACCOUNT_CONFIG_CHECKED,
+        json!({ "status": "invalid", "problem": { "message": "does not parse", "line": 1, "column": 1 } }),
+    );
+    act(&mut f, "overwrite", "");
+    let saves = f.calls(cmd::WRITE_ACCOUNT_CONFIG_CHECKED);
+    assert_eq!(saves.len(), 2);
+    assert_eq!((saves[1]["revision"].as_str(), saves[1]["force"].as_bool()), (Some("new-on-disk"), Some(false)));
+    act(&mut f, "save", "");
+    assert_eq!(f.calls(cmd::WRITE_ACCOUNT_CONFIG_CHECKED).len(), 2, "A second Save is not consent");
+    f.host.answer(cmd::WRITE_ACCOUNT_CONFIG_CHECKED, json!({ "status": "conflict", "revision": "newer" }));
+    act(&mut f, "yes", "");
+    let saves = f.calls(cmd::WRITE_ACCOUNT_CONFIG_CHECKED);
+    assert_eq!((saves[2]["revision"].as_str(), saves[2]["force"].as_bool()), (Some("new-on-disk"), Some(true)));
+    f.host.answer(
+        cmd::WRITE_ACCOUNT_CONFIG_CHECKED,
+        json!({ "status": "saved", "revision": "saved", "willOverwriteOnSync": false, "durabilityError": null }),
+    );
+    act(&mut f, "overwrite", "");
+    let saves = f.calls(cmd::WRITE_ACCOUNT_CONFIG_CHECKED);
+    assert_eq!((saves[3]["revision"].as_str(), saves[3]["force"].as_bool()), (Some("newer"), Some(false)));
+    assert_eq!(f.host.sends_of(cmd::SET_ACCOUNT_CONFIG_DRAFT).last().unwrap()["draft"], Value::Null);
+}
+
+#[gpui::test]
+fn codex_editor_with_a_stale_draft_reloads_on_confirmation(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        demo::account_editor(host, "accounts-editor-toml");
+        host.answer(cmd::ACCOUNT_CONFIG_DRAFT, json!({ "text": "model = \"draft\"", "revision": "old" }));
+    });
+    let panel = f.accounts();
+    panel.update_in(f.cx, |v, w, cx| v.edit_nth(2, w, cx));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::READ_ACCOUNT_CONFIG), vec![json!({ "provider": "codex", "name": "main", "accountId": "c0de:01" })]);
+    assert_eq!(f.calls(cmd::CHECK_ACCOUNT_CONFIG)[0]["text"], "model = \"draft\"");
+    let act = |f: &mut Fixture<'_>, action| {
+        assert!(panel.update_in(f.cx, |v, w, cx| v.editor_drive(action, "", w, cx)));
+        f.cx.run_until_parked();
+    };
+    act(&mut f, "save");
+    assert!(f.calls(cmd::WRITE_ACCOUNT_CONFIG_CHECKED).is_empty());
+    act(&mut f, "reload");
+    assert_eq!(f.calls(cmd::READ_ACCOUNT_CONFIG).len(), 1);
+    act(&mut f, "yes");
+    assert_eq!(f.calls(cmd::READ_ACCOUNT_CONFIG).len(), 2);
+    assert!(f.calls(cmd::CHECK_ACCOUNT_CONFIG)[1]["text"].as_str().unwrap().starts_with("# Codex settings"));
+    assert!(f.host.sends_of(cmd::SET_ACCOUNT_CONFIG_DRAFT)[0]["forget"].as_str().unwrap().starts_with("codex:c0de:01:"));
+}
+
+#[gpui::test]
+fn accounts_editor_refuses_an_identity_from_a_different_folder(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let panel = f.accounts();
+    // The test host's identity belongs to work, not the selected home.
+    panel.update_in(f.cx, |v, w, cx| v.edit_nth(1, w, cx));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::EDIT_ACCOUNT_IDENTITY), vec![json!({ "provider": "claude", "name": "home" })]);
+    assert!(f.calls(cmd::READ_ACCOUNT_CONFIG).is_empty());
+    assert!(f.calls(cmd::ACCOUNT_CONFIG_DRAFT).is_empty());
+}
+
+#[gpui::test]
+fn accounts_editor_formats_without_saving_then_saves_with_the_primary_shortcut(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        demo::account_editor(host, "accounts-editor-json");
+        host.answer(cmd::FORMAT_ACCOUNT_CONFIG, json!("{\n  \"model\": \"opus\"\n}\n"));
+    });
+    let panel = f.accounts();
+    panel.update_in(f.cx, |v, w, cx| v.edit_nth(0, w, cx));
+    f.cx.run_until_parked();
+    panel.update_in(f.cx, |v, w, cx| {
+        assert!(v.editor_drive("text", "{\"model\":\"opus\"}", w, cx));
+        assert!(v.editor_drive("format", "", w, cx));
+    });
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::FORMAT_ACCOUNT_CONFIG)[0]["text"], "{\"model\":\"opus\"}");
+    assert!(panel.read_with(f.cx, |p, cx| p.editor_state(cx).unwrap().2), "format leaves the text valid");
+    assert!(f.calls(cmd::WRITE_ACCOUNT_CONFIG_CHECKED).is_empty());
+    f.cx.simulate_keystrokes(&crate::keys::primary_chord("s"));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::WRITE_ACCOUNT_CONFIG_CHECKED)[0]["text"], "{\n  \"model\": \"opus\"\n}\n");
+}
+
+#[gpui::test]
+fn accounts_editor_recovers_a_draft_without_a_disk_baseline(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        host.fail(cmd::READ_ACCOUNT_CONFIG, Some("The settings are not UTF-8"));
+        host.answer(cmd::ACCOUNT_CONFIG_DRAFT, json!({ "text": "{ \"draft\": true }", "revision": "old" }));
+    });
+    let panel = f.accounts();
+    panel.update_in(f.cx, |v, w, cx| v.edit_nth(0, w, cx));
+    f.cx.run_until_parked();
+    let expected = ("{ \"draft\": true }".into(), false, false, true);
+    assert_eq!(panel.read_with(f.cx, |p, cx| p.editor_state(cx)), Some(expected.clone()));
+    assert_eq!(f.calls(cmd::ACCOUNT_CONFIG_DRAFT).len(), 1);
+    panel.update_in(f.cx, |v, w, cx| {
+        assert!(!v.editor_drive("text", "replacement", w, cx));
+        v.editor_drive("save", "", w, cx);
+        v.editor_drive("reload", "", w, cx);
+        v.editor_drive("yes", "", w, cx);
+    });
+    f.cx.run_until_parked();
+    assert_eq!(panel.read_with(f.cx, |p, cx| p.editor_state(cx)), Some(expected));
+    assert!(f.calls(cmd::WRITE_ACCOUNT_CONFIG_CHECKED).is_empty());
+    assert!(f.host.sends_of(cmd::SET_ACCOUNT_CONFIG_DRAFT).is_empty());
+}
+
+#[gpui::test]
+fn accounts_editor_preserves_crlf_without_a_spurious_edit(cx: &mut TestAppContext) {
+    accounts_editor_saves_with_line_ending(cx, "{\r\n}\r\n", "{\n}\n", "\r\n");
+}
+
+#[gpui::test]
+fn accounts_editor_normalizes_mixed_line_endings_when_saved(cx: &mut TestAppContext) {
+    accounts_editor_saves_with_line_ending(cx, "{\r\n\n}\r\n", "{\n\n}\n", "\r\n");
+    accounts_editor_saves_with_line_ending(cx, "{\r\n}\n", "{\n}\n", "\n");
+}
+
+fn accounts_editor_saves_with_line_ending(cx: &mut TestAppContext, disk: &str, display: &str, ending: &str) {
+    let mut f = open_as(cx, |host| {
+        demo::account_editor(host, "accounts-editor-json");
+        host.answer(cmd::READ_ACCOUNT_CONFIG, json!({ "text": disk, "revision": "old", "willOverwriteOnSync": false }));
+    });
+    let panel = f.accounts();
+    panel.update_in(f.cx, |v, w, cx| v.edit_nth(0, w, cx));
+    f.cx.run_until_parked();
+    assert_eq!(panel.read_with(f.cx, |p, cx| p.editor_state(cx)), Some((display.into(), false, true, false)));
+    panel.update_in(f.cx, |v, w, cx| v.editor_drive("save", "", w, cx));
+    assert!(f.calls(cmd::WRITE_ACCOUNT_CONFIG_CHECKED).is_empty());
+    panel.update_in(f.cx, |v, w, cx| {
+        v.editor_drive("text", "{\n  \"model\": \"opus\"\n}\n", w, cx);
+        v.editor_drive("save", "", w, cx);
+    });
+    f.cx.run_until_parked();
+    let saved = "{\n  \"model\": \"opus\"\n}\n".replace('\n', ending);
+    assert_eq!(f.host.sends_of(cmd::SET_ACCOUNT_CONFIG_DRAFT)[0]["draft"]["text"], saved);
+    assert_eq!(f.calls(cmd::WRITE_ACCOUNT_CONFIG_CHECKED)[0]["text"], saved);
+}
+
+#[gpui::test]
+fn accounts_editor_reviews_copies_and_discards_another_accounts_draft(cx: &mut TestAppContext) {
+    let old = "{\r\n  \"model\": \"opus\"\r\n}\r\n";
+    let mut f = open_as(cx, |host| demo::account_editor(host, "accounts-editor-kept-draft"));
+    let panel = f.accounts();
+    panel.update_in(f.cx, |v, w, cx| v.edit_nth(0, w, cx));
+    f.cx.run_until_parked();
+    let act = |f: &mut Fixture<'_>, action, text| {
+        let accepted = panel.update_in(f.cx, |v, w, cx| v.editor_drive(action, text, w, cx));
+        f.cx.run_until_parked();
+        accepted
+    };
+    assert!(act(&mut f, "text", "{}"));
+    assert!(!act(&mut f, "discard-kept", ""));
+    assert!(act(&mut f, "review-kept", ""));
+    assert!(act(&mut f, "copy-kept", ""));
+    assert_eq!(*f.host.desktop.written.lock().unwrap(), [old]);
+    assert!(!act(&mut f, "text", "replacement"));
+    assert!(f.calls(cmd::DISCARD_ACCOUNT_CONFIG_DRAFT).is_empty());
+    assert!(act(&mut f, "discard-kept", ""));
+    assert_eq!(f.calls(cmd::DISCARD_ACCOUNT_CONFIG_DRAFT), [json!({ "token": "reviewed" })]);
+    assert_eq!(f.host.sends_of(cmd::SET_ACCOUNT_CONFIG_DRAFT).last().unwrap()["draft"]["text"], "{}");
+    assert_eq!(panel.read_with(f.cx, |p, cx| p.editor_state(cx)).unwrap().0, "{}");
+}
+
+#[gpui::test]
+fn accounts_root_change_waits_for_mutations_and_clears_stale_state(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| demo::account_editor(host, "accounts-editor-json"));
+    let panel = f.accounts();
+    let work = account_of(&mut f, &panel, 0);
+    let identity = crate::accounts::Identity { path: work.path.clone(), id: "f00d:01".into() };
+    let change = |f: &mut Fixture<'_>| panel.update(f.cx, |v, cx| v.set_root("D:\\accounts".into(), cx));
+
+    f.host.defer(cmd::RENAME_ACCOUNT);
+    panel.update_in(f.cx, |v, w, cx| v.rename_nth(0, w, cx));
+    f.cx.run_until_parked();
+    let field = panel.read_with(f.cx, |p, _| p.rename_field()).unwrap();
+    field.update_in(f.cx, |s, w, cx| s.set_value("office", w, cx));
+    panel.update(f.cx, |v, cx| v.commit_rename(cx));
+    assert_eq!(f.calls(cmd::RENAME_ACCOUNT)[0]["id"], identity.id);
+    change(&mut f);
+    assert!(f.calls(cmd::SET_ACCOUNTS_ROOT).is_empty());
+    assert!(f.host.resolve(cmd::RENAME_ACCOUNT, Ok(Value::Null)));
+    f.cx.run_until_parked();
+
+    f.host.defer(cmd::DELETE_ACCOUNT_CHECKED);
+    panel.update(f.cx, |v, cx| v.delete(&work, &identity, cx));
+    change(&mut f);
+    assert!(f.calls(cmd::SET_ACCOUNTS_ROOT).is_empty());
+    assert!(f.host.resolve(cmd::DELETE_ACCOUNT_CHECKED, Ok(Value::Null)));
+    f.cx.run_until_parked();
+
+    f.host.defer(cmd::WRITE_ACCOUNT_CONFIG_CHECKED);
+    panel.update_in(f.cx, |v, w, cx| v.edit_nth(0, w, cx));
+    f.cx.run_until_parked();
+    panel.update_in(f.cx, |v, w, cx| {
+        v.editor_drive("text", "{}", w, cx);
+        v.editor_drive("save", "", w, cx);
+    });
+    change(&mut f);
+    assert!(f.calls(cmd::SET_ACCOUNTS_ROOT).is_empty());
+    assert!(f.host.resolve(
+        cmd::WRITE_ACCOUNT_CONFIG_CHECKED,
+        Ok(json!({
+            "status": "saved", "revision": "new", "willOverwriteOnSync": false
+        }))
+    ));
+    f.cx.run_until_parked();
+
+    f.host.defer(cmd::ACCOUNT_IDENTITY);
+    panel.update_in(f.cx, |v, w, cx| v.rename_nth(0, w, cx));
+    assert!(panel.read_with(f.cx, |p, _| p.rename_field().is_some()));
+    change(&mut f);
+    assert_eq!(f.calls(cmd::SET_ACCOUNTS_ROOT).len(), 1);
+    assert!(f.host.resolve(cmd::ACCOUNT_IDENTITY, Ok(json!({ "path": identity.path, "id": identity.id }))));
+    f.cx.run_until_parked();
+    assert!(panel.read_with(f.cx, |p, cx| p.rename_field().is_none() && p.editor_state(cx).is_none()));
+}
+
+#[gpui::test]
+fn accounts_root_lookup_failure_leaves_change_available(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| host.fail(cmd::GET_ACCOUNTS_ROOT, Some("Documents directory not found")));
+    let panel = f.accounts();
+    assert!(panel.read_with(f.cx, |p, cx| p.root_state(cx) == (true, Some("Documents directory not found"))));
+    panel.update(f.cx, |v, cx| v.set_root("D:\\accounts".into(), cx));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::SET_ACCOUNTS_ROOT).len(), 1);
+    assert!(panel.read_with(f.cx, |p, cx| p.root_state(cx) == (true, None)));
+}
+
+#[gpui::test]
+fn accounts_root_default_failure_is_shown_in_the_folder_card(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        host.answer(cmd::GET_ACCOUNTS_ROOT, json!({ "path": "D:\\accounts", "isDefault": false }));
+        host.fail(cmd::SET_ACCOUNTS_ROOT, Some("Documents directory not found"));
+    });
+    let panel = f.accounts();
+    let listed = f.calls(cmd::LIST_ACCOUNTS).len();
+    panel.update(f.cx, |v, cx| v.set_root(String::new(), cx));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::SET_ACCOUNTS_ROOT), [json!({ "path": "" })]);
+    assert_eq!(f.calls(cmd::LIST_ACCOUNTS).len(), listed);
+    assert!(panel.read_with(f.cx, |p, cx| p.root_state(cx) == (true, Some("Documents directory not found"))));
 }
 
 /// A click on the drawn control, as a person's.
@@ -1536,7 +1806,6 @@ fn a_new_account_opens_its_sign_in_on_its_own_folder(cx: &mut TestAppContext) {
     let a = f.accounts();
     let add = |f: &mut Fixture<'_>, provider: Provider, name: &str| {
         a.update(f.cx, |v, cx| {
-            v.adding = true;
             v.add_provider = provider;
             cx.notify();
         });
@@ -1650,7 +1919,7 @@ fn a_login_that_failed_stays_for_its_words_and_closing_a_live_one_ends_it(cx: &m
     exit_of(&mut f, "login:claude:work", 1);
     assert!(a.read_with(f.cx, |v, _| v.login().is_some()), "what the CLI said stays to be read");
     // Closed by hand: Esc with the terminal not holding the keyboard.
-    a.update(f.cx, |v, cx| assert!(!v.may_close(cx)));
+    a.update_in(f.cx, |v, window, cx| assert!(!v.may_close(window, cx)));
     f.cx.run_until_parked();
     assert!(a.read_with(f.cx, |v, _| v.login().is_none()));
     assert!(f.calls(crate::cmd::KILL_SESSION).is_empty());
@@ -1658,7 +1927,7 @@ fn a_login_that_failed_stays_for_its_words_and_closing_a_live_one_ends_it(cx: &m
     // One still running is killed when its window is closed.
     a.update_in(f.cx, |v, window, cx| v.sign_in(work.clone(), window, cx));
     f.cx.run_until_parked();
-    a.update(f.cx, |v, cx| assert!(!v.may_close(cx)));
+    a.update_in(f.cx, |v, window, cx| assert!(!v.may_close(window, cx)));
     f.cx.run_until_parked();
     assert_eq!(f.calls(crate::cmd::KILL_SESSION), vec![json!({ "id": "login:claude:work" })]);
 }
@@ -1671,7 +1940,7 @@ fn a_window_opened_on_an_account_waits_for_its_last_session_to_end(cx: &mut Test
     a.update_in(f.cx, |v, window, cx| v.sign_in(work.clone(), window, cx));
     f.cx.run_until_parked();
     f.host.defer(crate::cmd::KILL_SESSION);
-    a.update(f.cx, |v, cx| assert!(!v.may_close(cx)));
+    a.update_in(f.cx, |v, window, cx| assert!(!v.may_close(window, cx)));
     f.cx.run_until_parked();
     assert_eq!(f.calls(crate::cmd::KILL_SESSION).len(), 1);
     // Opened again while the kill is unanswered: no session of its own yet,
@@ -1699,6 +1968,8 @@ fn the_delete_question_names_the_chats_set_to_the_account(cx: &mut TestAppContex
         assert!(said.contains(name.as_str()), "{said}");
     }
     // An account with no chat on it says nothing of chats.
+    let main = account_of(&mut f, &a, 2);
+    f.host.answer(cmd::ACCOUNT_IDENTITY, json!({ "path": main.path, "id": "c0de:01" }));
     a.update(f.cx, |v, cx| v.ask_delete(2, cx));
     f.cx.run_until_parked();
     let said = a.read_with(f.cx, |v, cx| v.asking_text(cx)).expect("the question is up");
@@ -1715,7 +1986,7 @@ fn renaming_an_account_takes_its_chats_along(cx: &mut TestAppContext) {
     assert!(!before.is_empty());
     let a = f.accounts();
     let work = account_of(&mut f, &a, 0);
-    a.update(f.cx, |v, cx| v.rename(&work, "office", cx));
+    a.update(f.cx, |v, cx| v.rename(&work, "office", &crate::accounts::Identity { path: work.path.clone(), id: "f00d:01".into() }, cx));
     f.cx.run_until_parked();
     assert!(workspace.read_with(f.cx, |w, _| w.chats_on(claude, "work")).is_empty());
     assert_eq!(workspace.read_with(f.cx, |w, _| w.chats_on(claude, "office")), before);
@@ -1733,7 +2004,7 @@ fn a_rename_answered_after_the_accounts_window_closed_still_takes_the_chats(cx: 
     f.host.defer(cmd::RENAME_ACCOUNT);
     let a = f.accounts();
     let work = account_of(&mut f, &a, 0);
-    a.update(f.cx, |v, cx| v.rename(&work, "office", cx));
+    a.update(f.cx, |v, cx| v.rename(&work, "office", &crate::accounts::Identity { path: work.path.clone(), id: "f00d:01".into() }, cx));
     f.cx.run_until_parked();
     let gone = a.downgrade();
     drop(a);
@@ -1752,7 +2023,7 @@ fn accounts_are_not_renamed_or_deleted_before_the_chat_list_comes(cx: &mut TestA
     let mut f = open_as(cx, |h| h.defer(crate::cmd::WINDOW_STATE));
     let a = f.accounts();
     let work = account_of(&mut f, &a, 0);
-    a.update(f.cx, |v, cx| v.rename(&work, "office", cx));
+    a.update(f.cx, |v, cx| v.rename(&work, "office", &crate::accounts::Identity { path: work.path.clone(), id: "f00d:01".into() }, cx));
     f.cx.run_until_parked();
     assert!(f.calls(cmd::RENAME_ACCOUNT).is_empty());
     assert_eq!(a.read_with(f.cx, |v, _| v.error.clone()).as_deref(), Some("Loading chats..."));
@@ -1761,7 +2032,7 @@ fn accounts_are_not_renamed_or_deleted_before_the_chat_list_comes(cx: &mut TestA
     assert!(f.calls(cmd::ACCOUNT_IDENTITY).is_empty());
     assert!(f.host.resolve(crate::cmd::WINDOW_STATE, Ok(crate::demo::kept(&crate::demo::chats_state(2, true)))));
     f.cx.run_until_parked();
-    a.update(f.cx, |v, cx| v.rename(&work, "office", cx));
+    a.update(f.cx, |v, cx| v.rename(&work, "office", &crate::accounts::Identity { path: work.path.clone(), id: "f00d:01".into() }, cx));
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::RENAME_ACCOUNT).len(), 1);
 }

@@ -51,6 +51,9 @@ macro_rules! own {
 
 use crate::{account_settings as account, library as lib};
 
+mod config_draft;
+pub(super) use config_draft::flush as flush_account_draft;
+
 /// Every command of the panels' the window may call, by name.
 pub(super) const OWN: &[(&str, Command)] = &[
     // The library.
@@ -105,7 +108,10 @@ pub(super) const OWN: &[(&str, Command)] = &[
             path: OrEmpty<AbsPath>,
         }
         let A { path } = args(a)?;
-        answer(crate::settings::set_accounts_root(path.into_string())?)
+        let _editing = account::editing()?;
+        let before = crate::accounts::accounts_root().ok();
+        let root = crate::settings::set_accounts_root(path.into_string());
+        answer(finish_accounts_root_change(before.as_deref(), root, config_draft::clear)?)
     }),
     ("helper_settings", own!(ok crate::agents::spawn::helper_settings)),
     ("set_max_helpers", own!(res crate::agents::spawn::set_max_helpers, n: u32)),
@@ -130,11 +136,16 @@ pub(super) const OWN: &[(&str, Command)] = &[
     ("cli_roll_back", own!(res crate::cli::cli_roll_back, provider: Provider, from: String)),
     // Accounts.
     ("create_account", own!(res crate::accounts::create_account, provider: Provider, name: String)),
-    ("delete_account", own!(res crate::accounts::delete_account, provider: Provider, name: String)),
+    ("delete_account", own!(res delete_account, provider: Provider, name: String)),
     ("account_identity", own!(res crate::accounts::account_identity, provider: Provider, name: String)),
+    ("edit_account_identity", own!(res account::edit_account_identity, provider: Provider, name: String)),
+    ("rename_account", own!(res rename_account, provider: Provider, name: String, to: String, path: AbsPath, id: String)),
     ("read_account_config", own!(res account::read_account_config, provider: Provider, name: String, account_id: String)),
     ("check_account_config", own!(res account::check_account_config, provider: Provider, name: String, account_id: String, text: String)),
     ("format_account_config", own!(res account::format_account_config, provider: Provider, name: String, account_id: String, text: String)),
+    ("account_config_draft", config_draft::get),
+    ("review_account_config_draft", |_| config_draft::review()),
+    ("discard_account_config_draft", own!(res config_draft::discard, token: String)),
     (
         "write_account_config_checked",
         own!(
@@ -147,10 +158,7 @@ pub(super) const OWN: &[(&str, Command)] = &[
             force: bool
         ),
     ),
-    (
-        "delete_account_checked",
-        own!(res crate::accounts::delete_account_checked, provider: Provider, name: String, path: AbsPath, id: String),
-    ),
+    ("delete_account_checked", own!(res delete_account_checked, provider: Provider, name: String, path: AbsPath, id: String)),
     ("account_limits", |a| limits(a, crate::claude::limits::fetch_limits)),
     ("codex_limits", |a| limits(a, crate::codex::limits::fetch_limits)),
     ("settings_sync_state", own!(ok crate::account_settings::settings_sync_state)),
@@ -159,7 +167,42 @@ pub(super) const OWN: &[(&str, Command)] = &[
 ];
 
 /// Every command of the panels' the window may send, by name.
-pub(super) const OWN_SENT: &[(&str, Command)] = &[("set_window_prefs", set_window_prefs), ("set_library_draft", set_library_draft)];
+pub(super) const OWN_SENT: &[(&str, Command)] =
+    &[("set_window_prefs", set_window_prefs), ("set_library_draft", set_library_draft), ("set_account_config_draft", config_draft::set)];
+
+fn finish_accounts_root_change(
+    before: Option<&std::path::Path>,
+    root: Result<crate::settings::AccountsRootInfo, String>,
+    clear_draft: impl FnOnce(),
+) -> Result<crate::settings::AccountsRootInfo, String> {
+    let root = root?;
+    if before.is_none_or(|before| before.as_os_str() != std::ffi::OsStr::new(&root.path)) {
+        clear_draft();
+    }
+    Ok(root)
+}
+
+fn rename_account(provider: Provider, name: String, to: String, path: String, id: String) -> Result<Value, String> {
+    let renamed = crate::corelink::request(
+        "rename_account_checked".into(),
+        serde_json::json!({ "provider": provider, "name": name, "to": to, "path": path, "id": id }),
+    )?;
+    config_draft::forget_account(provider, &path, &id);
+    Ok(renamed)
+}
+
+fn delete_account_checked(provider: Provider, name: String, path: String, id: String) -> Result<(), String> {
+    crate::accounts::delete_account_checked(provider, name, path.clone(), id.clone())?;
+    config_draft::forget_account(provider, &path, &id);
+    Ok(())
+}
+
+fn delete_account(provider: Provider, name: String) -> Result<(), String> {
+    if let Some(identity) = crate::accounts::delete_account(provider, name)? {
+        config_draft::forget_account(provider, &identity.path, &identity.id);
+    }
+    Ok(())
+}
 
 fn save_account_config(
     provider: Provider,
@@ -441,6 +484,25 @@ pub(super) fn draft_writer() -> &'static Arc<Writer<Option<Draft>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_default_accounts_root_reset_keeps_configuration_and_draft() {
+        let configured = "C:/configured-accounts".to_owned();
+        let mut stored_root = Some(configured.clone());
+        let mut draft = Some("unsaved settings");
+        let root = crate::settings::set_accounts_root_with(
+            String::new(),
+            || Err("Documents directory not found".into()),
+            |root| {
+                stored_root = root;
+                Ok(())
+            },
+        );
+        let result = finish_accounts_root_change(Some(std::path::Path::new(&configured)), root, || draft = None);
+        assert_eq!(result.err().as_deref(), Some("Documents directory not found"));
+        assert_eq!(stored_root, Some(configured));
+        assert_eq!(draft, Some("unsaved settings"));
+    }
     use serde_json::json;
 
     #[test]

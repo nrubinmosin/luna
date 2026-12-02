@@ -1398,13 +1398,23 @@ impl Workspace {
     /// the chats on it could not follow. One let through before the list
     /// froze still has them follow, and the list's last write waits for it
     /// (`settle`).
-    pub fn rename_account_on_host(&mut self, provider: Provider, from: &str, to: &str, cx: &mut Context<Self>) -> Answer {
+    pub fn rename_account_on_host(
+        &mut self,
+        provider: Provider,
+        from: &str,
+        to: &str,
+        identity: &crate::accounts::Identity,
+        cx: &mut Context<Self>,
+    ) -> Answer {
         if let Some(why) = self.list_wait().or_else(|| self.unfrozen().err()) {
             return Box::pin(async move { Err(why) });
         }
         self.admitted += 1;
         let (from, to) = (from.to_owned(), to.to_owned());
-        let answer = self.host.call(panels_cmd::RENAME_ACCOUNT, json!({ "provider": provider, "name": from, "to": to }));
+        let answer = self.host.call(
+            panels_cmd::RENAME_ACCOUNT,
+            json!({ "provider": provider, "name": from, "to": to, "path": identity.path, "id": identity.id }),
+        );
         let (tx, rx) = futures::channel::oneshot::channel();
         cx.spawn(async move |this, cx| {
             let got = answer.await;

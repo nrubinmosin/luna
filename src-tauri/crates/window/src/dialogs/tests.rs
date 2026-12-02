@@ -1069,7 +1069,15 @@ fn a_renamed_account_stays_the_last_one_used(cx: &mut TestAppContext) {
     d.models.workspace.update(d.cx, |w, _| {
         w.state.new_chat.last_account = Some(crate::state::AccountRef { provider: Provider::Codex, name: "personal".into() });
     });
-    let _renamed = d.models.workspace.update(d.cx, |w, cx| w.rename_account_on_host(Provider::Codex, "personal", "home", cx));
+    let _renamed = d.models.workspace.update(d.cx, |w, cx| {
+        w.rename_account_on_host(
+            Provider::Codex,
+            "personal",
+            "home",
+            &crate::accounts::Identity { path: "personal".into(), id: "test".into() },
+            cx,
+        )
+    });
     d.settle();
     let last = d.state().new_chat.last_account.clone().unwrap();
     assert_eq!((last.provider, last.name.as_str()), (Provider::Codex, "home"));

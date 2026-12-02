@@ -189,6 +189,7 @@ pub fn answer_all(host: &FakeHost) {
     );
     host.answer(cmd::DELETE_ACCOUNT, Value::Null);
     host.answer(cmd::ACCOUNT_IDENTITY, json!({ "path": "C:\\Users\\me\\luna-accounts\\anthropic\\work", "id": "f00d:01" }));
+    host.answer(cmd::EDIT_ACCOUNT_IDENTITY, json!({ "path": accounts()[0]["path"], "id": "f00d:01" }));
     host.answer(cmd::DELETE_ACCOUNT_CHECKED, Value::Null);
     let sync = json!({ "claude": "work", "codex": null, "onStart": false });
     for c in [cmd::SETTINGS_SYNC_STATE, cmd::SET_SETTINGS_PARENT, cmd::SET_SETTINGS_SYNC_ON_START] {
@@ -235,8 +236,81 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("accounts", vec!["panel accounts"]),
         ("accounts-add", vec!["panel accounts", "adding"]),
         ("accounts-parent", vec!["panel accounts", "menu accounts-parent-claude"]),
+        ("accounts-shared-single", vec!["panel accounts", "menu accounts-parent-codex"]),
         ("accounts-rename", vec!["panel accounts", "rename 0"]),
         ("accounts-delete", vec!["panel accounts", "delete 0"]),
         ("accounts-signin", vec!["panel accounts", "signin 2"]),
+        ("accounts-editor-json", vec!["panel accounts", "edit-account 0"]),
+        ("accounts-editor-toml", vec!["panel accounts", "edit-account 2"]),
+        ("accounts-editor-invalid", vec!["panel accounts", "edit-account 0", "config text {", "config save"]),
+        ("accounts-editor-conflict", vec!["panel accounts", "edit-account 0", "config text {}", "config save"]),
+        ("accounts-editor-draft", vec!["panel accounts", "edit-account 0", "config text { \"model\": \"opus\" }", "config check"]),
+        ("accounts-editor-recovery", vec!["panel accounts", "edit-account 0"]),
+        ("accounts-editor-kept-draft", vec!["panel accounts", "edit-account 0", "config text {}", "config review-kept"]),
     ]
+}
+
+/// Settings editor fixtures are scoped to these scenes, leaving the shared
+/// account action fixtures alone.
+pub fn account_editor(host: &FakeHost, scene: &str) {
+    let codex = scene == "accounts-editor-toml";
+    let problem = json!({ "message": "does not parse as JSON", "line": 1, "column": 1 });
+    if codex {
+        host.answer(cmd::EDIT_ACCOUNT_IDENTITY, json!({ "path": accounts()[2]["path"], "id": "c0de:01" }));
+    }
+    host.answer(
+        cmd::READ_ACCOUNT_CONFIG,
+        json!({
+            "text": if codex {
+                "# Codex settings\nmodel = \"gpt-5.5\"\napproval_policy = \"on-request\"\n\n[tui]\nnotifications = false\n"
+            } else {
+                "{\n  \"model\": \"sonnet\",\n  \"env\": {\n    \"BASH_DEFAULT_TIMEOUT_MS\": \"120000\"\n  },\n  \"cleanupPeriodDays\": 30\n}\n"
+            },
+            "revision": "opened", "format": if codex { "toml" } else { "json" }, "willOverwriteOnSync": false
+        }),
+    );
+    host.answer(cmd::CHECK_ACCOUNT_CONFIG, Value::Null);
+    if scene == "accounts-editor-recovery" {
+        host.fail(cmd::READ_ACCOUNT_CONFIG, Some("The settings file is not UTF-8. Reload after repairing it or copy your draft."));
+        host.answer(cmd::ACCOUNT_CONFIG_DRAFT, json!({ "text": "{\r\n  \"model\": \"opus\"\r\n}\r\n", "revision": "old" }));
+    }
+    if scene == "accounts-editor-kept-draft" {
+        host.refuse(cmd::SET_ACCOUNT_CONFIG_DRAFT, 1);
+        host.answer(cmd::REVIEW_ACCOUNT_CONFIG_DRAFT, json!({ "text": "{\r\n  \"model\": \"opus\"\r\n}\r\n", "token": "reviewed" }));
+    }
+    if scene == "accounts-editor-invalid" {
+        host.answer(cmd::WRITE_ACCOUNT_CONFIG_CHECKED, json!({ "status": "invalid", "problem": problem }));
+    } else {
+        host.answer(cmd::WRITE_ACCOUNT_CONFIG_CHECKED, json!({ "status": "conflict", "revision": "new-on-disk" }));
+    }
+}
+
+pub fn account_cards(host: &FakeHost) {
+    let mut list = accounts().as_array().unwrap().clone();
+    list.insert(0, json!({ "provider": "claude", "name": "main", "path": "C:\\Users\\me\\luna-accounts\\anthropic\\main" }));
+    host.answer(cmd::LIST_ACCOUNTS, json!(list));
+    host.respond(cmd::ACCOUNT_LIMITS, |args| {
+        let path = args["accountPath"].as_str().unwrap_or_default();
+        if path.ends_with("home") {
+            return json!({ "signedIn": false });
+        }
+        let main = path.ends_with("main");
+        json!({
+            "signedIn": true, "email": if main { "you@example.com" } else { "work@example.com" },
+            "plan": if main { "Max 20x" } else { "Team" }, "haveUsage": true,
+            "h5": if main { 0.62 } else { 0.78 }, "week": if main { 0.02 } else { 0.34 },
+            "resetH5": "2026-12-02T18:14:00Z", "resetWeek": "2026-12-06T09:00:00Z",
+            "scoped": if main { json!([{ "label": "Fable", "used": 0.01, "resetsAt": "2026-12-06T09:00:00Z" }]) } else { json!([]) }
+        })
+    });
+    host.answer(
+        cmd::CODEX_LIMITS,
+        json!({ "signedIn": true, "email": "you@example.com", "plan": "Pro", "haveUsage": true,
+            "windows": [
+                { "label": "5 hours", "used": 0.02, "resetsAt": "2026-12-02T20:38:00Z" },
+                { "label": "Weekly", "used": 0.05, "resetsAt": "2026-12-08T19:11:00Z" }
+            ] }),
+    );
+    host.answer(cmd::SETTINGS_SYNC_STATE, json!({ "claude": "main", "codex": null, "onStart": true }));
+    host.answer(cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/work"]));
 }
