@@ -1120,7 +1120,7 @@ mod tests {
         let before = ledger.written.clone();
         let two = &f.accounts[..2];
         let run_two = |ledger: &mut Ledger| {
-            let units = units(&f.dirs, &lib, two, &read_skills(&f.dirs), &read_instructions(&f.dirs));
+            let units = units(&f.dirs, &lib, two, &read_skills(&f.dirs, false), &read_instructions(&f.dirs, false));
             pass(&f.dirs, two, &lib.folders, &units, ledger, true)
         };
         run_two(&mut ledger);
@@ -1493,7 +1493,9 @@ mod tests {
         assert!(p.places.iter().all(|x| x.status == Status::Failed), "{:?}", p.places);
         assert_eq!(f.read(0, "CLAUDE.md"), "Be brief.\n");
 
-        migrate_instructions(&f.dirs);
+        std::fs::create_dir(f.dirs.instructions()).unwrap();
+        let root = crate::held::Dir::open_followed(&f.dirs.root).unwrap();
+        migrate_instructions(&f.dirs, &root, true).unwrap();
         let p = f.run(&lib, &mut ledger, true);
         assert_eq!(Fixture::status(&p, &f.account(0).join("CLAUDE.md")), Status::Current);
         assert_eq!(Fixture::status(&p, &f.account(1).join("AGENTS.md")), Status::Current);

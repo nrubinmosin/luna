@@ -55,7 +55,7 @@ use crate::library as lib;
 pub(super) const OWN: &[(&str, Command)] = &[
     // The library.
     ("library_overview", own!(res lib::library_overview)),
-    ("library_sync", own!(res lib::library_sync)),
+    ("library_sync", own!(res lib::library_sync, confirmation: Option<String>)),
     ("library_set_source", |a| {
         #[derive(Deserialize)]
         struct A {

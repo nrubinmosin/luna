@@ -29,7 +29,7 @@ impl Fixture {
     pub(super) fn new(tag: &str) -> Fixture {
         let base = temp_as_on_disk().join(format!("luna-library-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let dirs = Dirs { root: base.join("library"), data: base.join("data") };
+        let dirs = Dirs { root: base.join("library"), data: base.join("data"), is_default: false };
         let accounts =
             [(Provider::Claude, "anthropic", "work"), (Provider::Codex, "openai", "home"), (Provider::Claude, "anthropic", "home")]
                 .into_iter()
@@ -56,8 +56,8 @@ impl Fixture {
         std::fs::read_to_string(self.account(i).join(file)).unwrap_or_default()
     }
     pub(super) fn run(&self, lib: &LibrarySettings, ledger: &mut Ledger, act: bool) -> Pass {
-        let skills = read_skills(&self.dirs);
-        let instructions = read_instructions(&self.dirs);
+        let skills = read_skills(&self.dirs, false);
+        let instructions = read_instructions(&self.dirs, false);
         let units = units(&self.dirs, lib, &self.accounts, &skills, &instructions);
         pass(&self.dirs, &self.accounts, &lib.folders, &units, ledger, act)
     }
@@ -168,7 +168,7 @@ impl GoldenLibrary {
         let mut ledger = Ledger::default();
         f.run(&lib, &mut ledger, true);
         codex_manifests(&lib, &f.accounts, &mut ledger);
-        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: false };
         HELD.lock().unwrap_or_else(|e| e.into_inner()).push((dirs, lib, f.accounts.clone()));
         GoldenLibrary { folder: repo.to_string_lossy().into_owned(), f }
     }
@@ -186,7 +186,7 @@ impl GoldenLibrary {
         lib.audience.instructions.insert(FIRST_INSTRUCTIONS.into(), Audience::CHATS);
         lib.audience.skills.insert("report".into(), Audience::CHATS);
         f.run(&lib, &mut Ledger::default(), true);
-        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: false };
         HELD.lock().unwrap_or_else(|e| e.into_inner()).push((dirs, lib, f.accounts.clone()));
         GoldenLibrary { folder: repo.to_string_lossy().into_owned(), f }
     }
@@ -206,7 +206,7 @@ impl GoldenLibrary {
         let mut lib = LibrarySettings { instructions: first(all()), ..Default::default() };
         lib.audience.instructions.insert(FIRST_INSTRUCTIONS.into(), audience);
         f.run(&lib, &mut Ledger::default(), true);
-        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: false };
         HELD.lock().unwrap_or_else(|e| e.into_inner()).push((dirs, lib, f.accounts.clone()));
         GoldenLibrary { folder: repo.to_string_lossy().into_owned(), f }
     }
@@ -233,6 +233,6 @@ pub(super) fn held(provider: Provider, account_path: &str) -> Option<(Dirs, Libr
     let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
     held.iter().find_map(|(dirs, lib, accounts)| {
         let a = accounts.iter().find(|a| a.provider == provider && a.path == account_path)?;
-        Some((Dirs { root: dirs.root.clone(), data: dirs.data.clone() }, lib.clone(), a.clone()))
+        Some((Dirs { root: dirs.root.clone(), data: dirs.data.clone(), is_default: false }, lib.clone(), a.clone()))
     })
 }

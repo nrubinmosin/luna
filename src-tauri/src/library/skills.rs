@@ -157,14 +157,10 @@ pub(super) fn renamed(text: &str, from: &str, to: &str) -> Result<Option<String>
 /// it. What SKILL.md says is the CLI's to judge. A `skills/` that will not
 /// list is an error, not an empty one: a skill missed reads as taken out of
 /// the library, and its copies with it.
-pub(super) fn read_skills(dirs: &Dirs) -> Result<Skills, String> {
+pub(super) fn read_skills(dirs: &Dirs, required: bool) -> Result<Skills, String> {
     let mut out = BTreeMap::new();
     let failed = |e: std::io::Error| format!("{}: {e}", dirs.skills().display());
-    let entries = match std::fs::read_dir(dirs.skills()) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(e) => return Err(failed(e)),
-    };
+    let Some(entries) = list_source(&dirs.skills(), required)? else { return Ok(out) };
     for entry in entries {
         let entry = entry.map_err(failed)?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -212,18 +208,14 @@ pub struct InstructionsInfo {
 /// list is an error, as `skills/` is; so is the old `instructions.md` not
 /// moved into it yet: read as no instructions, either would take their
 /// copies out.
-pub(super) fn read_instructions(dirs: &Dirs) -> Result<Instructions, String> {
+pub(super) fn read_instructions(dirs: &Dirs, required: bool) -> Result<Instructions, String> {
     let old = dirs.root.join(OLD_INSTRUCTIONS);
     if old.is_file() && !dirs.instructions_file(crate::settings::FIRST_INSTRUCTIONS).exists() {
         return Err(format!("{} is yet to move into {}", old.display(), dirs.instructions().display()));
     }
     let mut out = BTreeMap::new();
     let failed = |e: std::io::Error| format!("{}: {e}", dirs.instructions().display());
-    let entries = match std::fs::read_dir(dirs.instructions()) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(e) => return Err(failed(e)),
-    };
+    let Some(entries) = list_source(&dirs.instructions(), required)? else { return Ok(out) };
     for entry in entries {
         let entry = entry.map_err(failed)?;
         let file = entry.file_name().to_string_lossy().into_owned();
@@ -235,6 +227,21 @@ pub(super) fn read_instructions(dirs: &Dirs) -> Result<Instructions, String> {
         out.insert(name.to_string(), text.map(|t| (!String::from_utf8_lossy(&t).trim().is_empty()).then_some(t)));
     }
     Ok(out)
+}
+
+/// An absent, unused subfolder has no entries. A dangling link is an
+/// unreadable source even when there are no copies of that kind yet.
+pub(super) fn list_source(path: &Path, required: bool) -> Result<Option<std::fs::ReadDir>, String> {
+    use std::io::ErrorKind::NotFound;
+    match std::fs::read_dir(path) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if e.kind() == NotFound => match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == NotFound && !required => Ok(None),
+            Err(e) if e.kind() != NotFound => Err(format!("{}: {e}", path.display())),
+            _ => Err(missing_folder(path)),
+        },
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 /// What tells instructions apart in the window: their first `#` heading, or
@@ -291,18 +298,22 @@ pub(super) fn instructions_info(name: &str, text: &Result<Option<Vec<u8>>, Strin
 /// Once moved there is nothing left to move. With both there — one put back
 /// by hand, a library shared with an older Luna — neither is touched; the
 /// old one stays, and the window says so.
-pub(super) fn migrate_instructions(dirs: &Dirs) {
+pub(super) fn migrate_instructions(dirs: &Dirs, root: &crate::held::Dir, required: bool) -> Result<(), String> {
     let old = dirs.root.join(OLD_INSTRUCTIONS);
     let new = dirs.instructions_file(crate::settings::FIRST_INSTRUCTIONS);
-    if !old.is_file() || std::fs::symlink_metadata(&new).is_ok() {
-        return;
+    if root.open_file(OLD_INSTRUCTIONS).map_err(|e| format!("{}: {e}", old.display()))?.is_none() {
+        return Ok(());
     }
-    // A rename within the library: the file is at one name or the other at
-    // every moment, never at neither.
-    match std::fs::create_dir_all(dirs.instructions()).and_then(|()| std::fs::rename(&old, &new)) {
-        Ok(()) => crate::log::info("library", &format!("moved {} to {}", old.display(), new.display())),
-        Err(e) => crate::log::warn("library", &format!("could not move {} to {}: {e}", old.display(), new.display())),
+    let path = dirs.instructions();
+    let Some(_target) = root.child_dir(INSTRUCTIONS_DIR, !required).map_err(|e| format!("{}: {e}", path.display()))? else {
+        return Err(missing_folder(&path));
+    };
+    if std::fs::symlink_metadata(&new).is_ok() {
+        return Ok(());
     }
+    rename_no_replace(&old, &new).map_err(|e| format!("Could not move {} to {} ({e}). Layout is paused.", old.display(), new.display()))?;
+    crate::log::info("library", &format!("moved {} to {}", old.display(), new.display()));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -344,7 +355,7 @@ mod tests {
         put("long", &format!("# No front matter\n\ndescription: {long}\n"));
         put("Mixed Case", &format!("---\nname: something-else\ndescription: {long}\n---\n"));
         put("empty", "");
-        let found = read_skills(&f.dirs).unwrap();
+        let found = read_skills(&f.dirs, false).unwrap();
         for name in ["long", "Mixed Case", "empty"] {
             let (info, files) = &found[name];
             assert!(info.problem.is_none(), "{name}: {:?}", info.problem);
@@ -369,7 +380,7 @@ mod tests {
         let f = Fixture::new("bare-folder");
         std::fs::create_dir_all(f.dirs.skills().join("bare")).unwrap();
         std::fs::write(f.dirs.skills().join("bare/notes.md"), "x").unwrap();
-        let found = read_skills(&f.dirs).unwrap();
+        let found = read_skills(&f.dirs, false).unwrap();
         assert_eq!(found["bare"].0.problem.as_deref(), Some("There is no SKILL.md"));
         assert!(found["bare"].1.is_err());
     }
@@ -416,22 +427,23 @@ mod tests {
         let old = f.dirs.root.join(OLD_INSTRUCTIONS);
         let main = f.dirs.instructions_file(FIRST_INSTRUCTIONS);
         std::fs::write(&old, "Be brief.\n").unwrap();
-        assert!(read_instructions(&f.dirs).is_err(), "not moved yet: no instructions is not what the library has");
+        assert!(read_instructions(&f.dirs, false).is_err(), "not moved yet: no instructions is not what the library has");
 
-        migrate_instructions(&f.dirs);
+        let root = crate::held::Dir::open_followed(&f.dirs.root).unwrap();
+        migrate_instructions(&f.dirs, &root, false).unwrap();
         assert!(!old.exists());
         assert_eq!(std::fs::read_to_string(&main).unwrap(), "Be brief.\n");
-        let found = read_instructions(&f.dirs).unwrap();
+        let found = read_instructions(&f.dirs, false).unwrap();
         assert_eq!(found[FIRST_INSTRUCTIONS], Ok(Some(b"Be brief.\n".to_vec())));
-        migrate_instructions(&f.dirs);
+        migrate_instructions(&f.dirs, &root, false).unwrap();
         assert_eq!(std::fs::read_to_string(&main).unwrap(), "Be brief.\n", "a second run moves nothing");
 
         // Both there: neither is touched, and the folder's is the one read.
         std::fs::write(&old, "Older.\n").unwrap();
-        migrate_instructions(&f.dirs);
+        migrate_instructions(&f.dirs, &root, false).unwrap();
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "Older.\n");
         assert_eq!(std::fs::read_to_string(&main).unwrap(), "Be brief.\n");
-        assert_eq!(read_instructions(&f.dirs).unwrap()[FIRST_INSTRUCTIONS], Ok(Some(b"Be brief.\n".to_vec())));
+        assert_eq!(read_instructions(&f.dirs, false).unwrap()[FIRST_INSTRUCTIONS], Ok(Some(b"Be brief.\n".to_vec())));
     }
 
     #[test]

@@ -10,8 +10,9 @@ pub fn library_overview() -> Result<Overview, String> {
 }
 
 /// Lays the library out: everything that needs no asking.
-pub fn library_sync() -> Result<Overview, String> {
-    overview(true)
+pub fn library_sync(confirmation: Option<String>) -> Result<Overview, String> {
+    let _guard = lock()?;
+    overview_confirming(true, confirmation.as_deref())
 }
 
 /// A pass as Sync makes one, for a caller that only needs it done. A file
@@ -25,6 +26,18 @@ pub fn lay_out(when: &str) {
         // would not write, so a changed copy not written over): the log says
         // each place once a run, as long as it stays so.
         Ok(o) => {
+            if let Some(problem) = o.source_problem {
+                if failure_is_news(&o.root, &problem) {
+                    crate::log::warn("library", &format!("laying the library out {when}: {problem}"));
+                }
+                return;
+            }
+            if let Some(pending) = o.removal_confirmation {
+                if failure_is_news(&o.root, &pending.message) {
+                    crate::log::warn("library", &format!("laying the library out {when}: {}", pending.message));
+                }
+                return;
+            }
             for place in o.places.iter().filter(|p| p.status == Status::Failed) {
                 let problem = place.problem.as_deref().unwrap_or("no reason given");
                 if failure_is_news(&place.dest, problem) {
@@ -198,25 +211,6 @@ pub enum Entry {
     Skill(String),
     Instructions(String),
     System(String),
-}
-
-/// The library's file of `entry`, walked down from the library's root
-/// (system.rs `inside`): no link, junction or file in a folder's place on the
-/// way, and inside the library once resolved, so a `skills/` or a skill's
-/// folder planted as a link to an account's leads no read or write there.
-fn library_path(dirs: &Dirs, entry: &Entry) -> Result<PathBuf, String> {
-    match entry {
-        Entry::Skill(s) => {
-            check_skill_name(s)?;
-            in_library_dir(dirs, &dirs.skills().join(s).join(SKILL_FILE))
-        }
-        Entry::Instructions(i) => {
-            check_name(i)?;
-            in_library_dir(dirs, &dirs.instructions_file(i))
-        }
-        // Read and written by system.rs alone, which keeps to its own folder.
-        Entry::System(name) => Err(format!("{name} is a system skill")),
-    }
 }
 
 /// `path`, a path under the library's root, as `inside` walks it down.
@@ -400,6 +394,7 @@ fn save_held(
         return Ok(Err((format!("The library's folder is {now} now; this text was read from {root}. Nothing was saved."), None)));
     }
     let (folders, name) = place(entry, text)?;
+    let (bytes, ledger) = Ledger::read(dirs)?;
     let at = |e: std::io::Error| format!("{}: {e}", dirs.root.display());
     let elsewhere = || -> Result<Result<String, Conflict>, String> {
         Ok(Err((
@@ -415,8 +410,8 @@ fn save_held(
         Ok(_) => return elsewhere(),
         // None there when it was read, and none now: made here, as itself.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && root_id.is_empty() => {
-            if let Some(parent) = dirs.root.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            if !dirs.is_default || bytes.is_some() {
+                return Err(missing_folder(&dirs.root));
             }
             match std::fs::create_dir(&dirs.root) {
                 Ok(()) => Dir::open_itself(&dirs.root).map_err(at)?,
@@ -426,12 +421,15 @@ fn save_held(
         }
         Err(e) => return Err(at(e)),
     };
+    check_edit_source(dirs, &library, &ledger)?;
     let mut dir = library;
     let mut path = dirs.root.clone();
-    for folder in &folders {
+    for (depth, folder) in folders.iter().enumerate() {
         path.push(folder);
         let shown = path.display().to_string();
-        dir = dir.child_dir(folder, true).map_err(|e| format!("{shown}: {e}"))?.ok_or_else(|| format!("{shown} was not made"))?;
+        let required =
+            depth == 0 && ((folder == "skills" && ledger.has_skills()) || (folder == INSTRUCTIONS_DIR && ledger.has_instructions()));
+        dir = dir.child_dir(folder, !required).map_err(|e| format!("{shown}: {e}"))?.ok_or_else(|| missing_folder(&path))?;
     }
     path.push(&name);
     let system = matches!(entry, Entry::System(_));
@@ -513,12 +511,27 @@ pub fn library_write(entry: Entry, text: String) -> Result<Overview, String> {
     overview_locked(true)
 }
 
-/// An instructions file or a skill's SKILL.md written where `library_path`
-/// leads, over nothing but a plain file.
-fn write_entry(dirs: &Dirs, entry: &Entry, text: &str) -> Result<(), String> {
-    let path = library_path(dirs, entry)?;
-    plain_or_none(&path)?;
-    dirs.write(&path, text.as_bytes())
+/// An unchecked save still uses the same held directories as the editor.
+pub(super) fn write_entry(dirs: &Dirs, entry: &Entry, text: &str) -> Result<(), String> {
+    write_entry_from_disk(dirs, entry, text, true)
+}
+
+fn write_entry_from_disk(dirs: &Dirs, entry: &Entry, text: &str, replace: bool) -> Result<(), String> {
+    let file = read_bound(dirs, entry)?;
+    save_held(dirs, entry, text, &file.root, &file.root_id, None, replace)?.map(|_| ()).map_err(|(problem, _)| problem)
+}
+
+fn check_edit_source(dirs: &Dirs, root: &crate::held::Dir, ledger: &Ledger) -> Result<(), String> {
+    for (name, required) in [("skills", ledger.has_skills()), (INSTRUCTIONS_DIR, ledger.has_instructions())] {
+        if required {
+            let path = dirs.root.join(name);
+            let child = root.child_dir(name, false).map_err(|e| format!("{}: {e}", path.display()))?;
+            if child.is_none() {
+                return Err(missing_folder(&path));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Why this text would not do as the override of the system text
@@ -565,7 +578,7 @@ pub fn library_new_skill(name: String) -> Result<Overview, String> {
     let text = format!(
         "---\nname: {name}\ndescription: What this skill does and when to use it. The model reads only this line until it decides to.\n---\n\n# {name}\n\nThe steps, rules and examples to follow.\n"
     );
-    dirs.write(&dir.join(SKILL_FILE), text.as_bytes())?;
+    write_entry_from_disk(&dirs, &Entry::Skill(name), &text, false)?;
     overview_locked(false)
 }
 
@@ -760,7 +773,7 @@ pub fn library_new_instructions(name: String) -> Result<Overview, String> {
     if std::fs::symlink_metadata(&path).is_ok() {
         return Err(format!("The library already has instructions named {name}"));
     }
-    dirs.write(&path, b"")?;
+    write_entry_from_disk(&dirs, &Entry::Instructions(name.clone()), "", false)?;
     crate::settings::update(|s| forget_instructions(&mut s.library, &name))?;
     overview_locked(false)
 }
@@ -843,15 +856,9 @@ pub fn library_delete_instructions(name: String) -> Result<Overview, String> {
 /// Opens the library's folder, or a skill's, in the file manager — for the
 /// files beside SKILL.md, which the editor does not cover.
 pub fn library_open(skill: Option<String>) -> Result<(), String> {
+    let _guard = lock()?;
     let dirs = Dirs::current();
-    let dir = match skill {
-        Some(s) => {
-            check_skill_name(&s)?;
-            dirs.skills().join(s)
-        }
-        None => dirs.root,
-    };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dir = directory_to_open(&dirs, skill)?;
     let program = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -860,6 +867,21 @@ pub fn library_open(skill: Option<String>) -> Result<(), String> {
         "xdg-open"
     };
     std::process::Command::new(program).arg(&dir).spawn().map(|_| ()).map_err(|e| format!("{program}: {e}"))
+}
+
+fn directory_to_open(dirs: &Dirs, skill: Option<String>) -> Result<PathBuf, String> {
+    if skill.is_none() && dirs.is_default && Ledger::read(dirs)?.0.is_none() && open_source(dirs, true)?.is_none() {
+        std::fs::create_dir(&dirs.root).map_err(|e| format!("{}: {e}", dirs.root.display()))?;
+    }
+    let dir = match skill {
+        Some(s) => {
+            check_skill_name(&s)?;
+            dirs.skills().join(s)
+        }
+        None => dirs.root.clone(),
+    };
+    list_source(&dir, true)?;
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -959,7 +981,7 @@ mod tests {
             std::fs::write(lib.join("skills").join("review").join(SKILL_FILE), "v1").unwrap();
         }
         link_dir(&link, &one);
-        let dirs = Dirs { root: link.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: link.clone(), data: f.dirs.data.clone(), is_default: false };
         let entry = Entry::Skill("review".into());
         let read = read_bound(&dirs, &entry).unwrap();
         let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
@@ -982,7 +1004,7 @@ mod tests {
         }
         let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
         // Made again at the same path, with the same file in it.
-        let dirs = Dirs { root: one.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: one.clone(), data: f.dirs.data.clone(), is_default: false };
         let read = read_bound(&dirs, &entry).unwrap();
         std::fs::rename(&one, f.base.join("aside")).unwrap();
         std::fs::create_dir_all(one.join("skills").join("review")).unwrap();
@@ -991,7 +1013,7 @@ mod tests {
         assert!(refused.unwrap_err().0.contains("not the folder"));
         assert_eq!(std::fs::read_to_string(one.join("skills").join("review").join(SKILL_FILE)).unwrap(), "v1");
         // The folder read from, though, takes it.
-        let dirs = Dirs { root: f.base.join("aside"), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: f.base.join("aside"), data: f.dirs.data.clone(), is_default: false };
         let root = dirs.root.to_string_lossy().into_owned();
         save_held(&dirs, &entry, "mine", &root, &read.root_id, read.revision.as_deref(), false).unwrap().unwrap();
         assert_eq!(std::fs::read_to_string(dirs.skills().join("review").join(SKILL_FILE)).unwrap(), "mine");
@@ -1016,7 +1038,7 @@ mod tests {
             link_dir(&link, to);
         };
         link_dir(&link, &one);
-        let dirs = Dirs { root: link.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: link.clone(), data: f.dirs.data.clone(), is_default: false };
         let entry = Entry::Skill("review".into());
         let read = read_held(&dirs, &entry, || relink(&two)).unwrap();
         assert_eq!((read.text.as_str(), read.root_id.as_str()), ("from one", id_of(&one).as_str()));
@@ -1040,7 +1062,7 @@ mod tests {
     #[test]
     fn a_library_not_there_when_read_is_made_by_the_save_alone() {
         let f = Fixture::new("editor-made");
-        let dirs = Dirs { root: f.base.join("later"), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: f.dirs.data.join("library"), data: f.dirs.data.clone(), is_default: true };
         let entry = Entry::Instructions("main".into());
         let read = read_bound(&dirs, &entry).unwrap();
         assert!(read.root_id.is_empty() && !read.exists);
@@ -1049,6 +1071,37 @@ mod tests {
         std::fs::remove_dir(&dirs.root).unwrap();
         save_held(&dirs, &entry, "mine", &read.root, &read.root_id, None, false).unwrap().unwrap();
         assert_eq!(std::fs::read_to_string(dirs.instructions_file("main")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn save_new_and_open_do_not_recreate_a_missing_source() {
+        let f = Fixture::new("editor-missing-source");
+        let entry = Entry::Skill("new".into());
+        std::fs::create_dir_all(&f.dirs.data).unwrap();
+        f.skill("review", "Review it.");
+        let mut ledger = Ledger::default();
+        let lib = LibrarySettings { skills: skills(&["review"]), ..Default::default() };
+        f.run(&lib, &mut ledger, true);
+        ledger.save(&f.dirs).unwrap();
+
+        for folder in [&f.dirs.root, &f.dirs.skills()] {
+            let moved = f.base.join("original");
+            std::fs::rename(folder, &moved).unwrap();
+            let read = read_bound(&f.dirs, &entry).unwrap();
+            let problem = missing_folder(folder);
+            assert_eq!(save_held(&f.dirs, &entry, "x", &read.root, &read.root_id, None, true).unwrap_err(), problem);
+            assert_eq!(write_entry_from_disk(&f.dirs, &entry, "x", false).unwrap_err(), problem);
+            assert!(directory_to_open(&f.dirs, Some("review".into())).is_err());
+            if folder == &f.dirs.root {
+                assert_eq!(directory_to_open(&f.dirs, None).unwrap_err(), problem);
+            } else {
+                let default = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: true };
+                assert_eq!(directory_to_open(&default, None).unwrap(), f.dirs.root);
+            }
+            assert!(!folder.exists());
+            assert!(f.read(1, "skills/review/SKILL.md").contains("Review it."));
+            std::fs::rename(moved, folder).unwrap();
+        }
     }
 
     /// A rename moves the folder and the whole `name` of SKILL.md, folded
@@ -1130,7 +1183,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let c = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: false };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let entry = Entry::Instructions("main".into());
@@ -1138,7 +1191,7 @@ mod tests {
         });
         let (read, write) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("answered without waiting on a FIFO");
         assert!(read.is_some_and(|e| e.contains("not a plain entry")));
-        assert!(write.is_some_and(|e| e.contains("not a file")));
+        assert!(write.is_some_and(|e| e.contains("not a plain entry")));
     }
 
     /// A start's pass says a place it could not lay out once, and again
@@ -1243,7 +1296,7 @@ mod tests {
         let ledger = std::fs::read(dirs.ledger()).ok();
         let settings = std::fs::read(crate::paths::data_dir().join("settings.json")).ok();
 
-        let why = library_sync().err().expect("a sync is refused");
+        let why = library_sync(None).err().expect("a sync is refused");
         assert!(why.starts_with("Nothing laid out: no lock on"), "{why}");
         assert!(why.contains("lock files"), "says why it matters: {why}");
         assert!(library_set_accounts("review".into(), vec![ALL.into()]).is_err());

@@ -235,19 +235,9 @@ fn rename_back(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// The ledger's bytes (None: there is none yet) and what they say, for a
-/// rename or a deletion to change and save. Unlike `Ledger::load`, one that
-/// will not read or parse is an error, before anything moves: taken for
-/// empty, it would be saved empty, every note lost.
+/// rename or a deletion to change and save.
 fn ledger_as_it_is(dirs: &Dirs) -> Result<(Option<Vec<u8>>, Ledger), String> {
-    let path = dirs.ledger();
-    match std::fs::read(&path) {
-        Ok(bytes) => {
-            let ledger = Ledger::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok((Some(bytes), ledger))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((None, Ledger::default())),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+    Ledger::read(dirs)
 }
 
 /// The account `provider/name` at `dir` deleted (`remove`), under the

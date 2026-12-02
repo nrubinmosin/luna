@@ -41,6 +41,9 @@ pub struct Overview {
     pub is_default: bool,
     /// False while the library's folder is not there.
     pub found: bool,
+    /// Why the library cannot be used for layout.
+    pub source_problem: Option<String>,
+    pub removal_confirmation: Option<RemovalConfirmation>,
     pub instructions: Vec<Instructions>,
     /// Accounts that get no instructions however others reach them.
     pub no_instructions: Vec<String>,
@@ -65,6 +68,12 @@ pub struct Overview {
     pub written: Vec<String>,
     pub removed: Vec<String>,
     pub not_removed: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RemovalConfirmation {
+    pub token: String,
+    pub message: String,
 }
 
 /// One copy the library wants (`LibraryPlaceDto`): where, and how it stands
@@ -599,10 +608,21 @@ impl Library {
     /// Says what it wrote, took out and left alone, and what it could not do.
     pub fn sync_now(&mut self, cx: &mut Context<Self>) {
         self.sync = SyncState::Syncing;
-        let pass = self.run_answer::<Option<Overview>>(cmd::LIBRARY_SYNC, json!({}), Option::clone, cx);
+        let confirmation = self.overview.as_ref().and_then(|o| o.removal_confirmation.as_ref()).map(|pending| &pending.token);
+        let args = confirmation.map_or_else(|| json!({}), |token| json!({ "confirmation": token }));
+        let pass = self.run_answer::<Option<Overview>>(cmd::LIBRARY_SYNC, args, Option::clone, cx);
         cx.spawn(async move |this, cx| {
             let state = match pass.await {
-                Ok(Some(o)) => SyncState::Synced(SyncReport::of(&o)),
+                Ok(Some(o)) => {
+                    if let Some(problem) = &o.source_problem {
+                        SyncState::Failed(problem.clone())
+                    } else if o.removal_confirmation.is_some() {
+                        // The header shows the confirmation alongside Sync.
+                        SyncState::Idle
+                    } else {
+                        SyncState::Synced(SyncReport::of(&o))
+                    }
+                }
                 Ok(None) => SyncState::Failed("the core answered no overview".into()),
                 Err(e) => SyncState::Failed(e),
             };

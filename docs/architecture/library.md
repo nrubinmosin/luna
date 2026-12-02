@@ -498,10 +498,38 @@ writes), and the window takes the overview each of its commands returns.
   Only the folder's name is (`check_skill_name`: not empty, no separator or
   character a Windows name cannot hold, no reserved Windows name, no leading or
   trailing dot). The description the window shows is read from the front
-  matter best effort (`skills::description`), never as a gate. So is
-  everything fed by a
-  `skills/` that will not list or an instructions file that will not read.
-- A library folder that is not there wants nothing and touches nothing.
+  matter best effort (`skills::description`), never as a gate. An
+  instructions file that will not read also leaves its copies in place.
+- The overview holds the root directory open, compares its filesystem
+  identity after reading the two inventories, and rechecks source
+  subfolders that have managed copies.
+  If the root or either inventory cannot be listed, the pass leaves all
+  copies, manifests, and ledger records in place and reports a source
+  problem. A missing `skills/` or `instructions/` means an empty inventory
+  only if the ledger tracks no copies of that kind. The ledger records
+  destinations across all library sources. Saves and new entries use
+  held folders and cannot recreate a missing tracked subfolder. Legacy
+  instructions migration creates its subfolder relative to the held root
+  only if there are no tracked instructions copies, and propagates a
+  failed move as a source problem.
+- When a kind has tracked copies in scope and no readable entry is
+  planned for layout, layout pauses until the window confirms with Sync.
+  Planned copies at new destinations count, including after a rename.
+  An entry that failed to read or a skill with no SKILL.md does not count. The
+  confirmation names the observed source path, its directory identity
+  and the set of old destinations. Each confirmed pass still checks the
+  source and the ledger again. An ordinary pass can remove entries
+  already moved one by one while other entries remain.
+- On first run, a missing default root with no ledger skips layout without
+  an error. Only then may Open or an entry write create that root. If
+  the ledger is manually deleted, existing account entries carry no
+  ownership marker, so Luna cannot distinguish them from foreign files
+  and applies the same first-run rule.
+- When the ledger cannot be read or parsed, layout pauses. An acting pass
+  tries to rename a bad plain ledger to `library-state.json.unreadable`,
+  retaining its permissions and any earlier quarantine. Layout stays
+  paused until a readable ledger is restored or the quarantine is moved
+  away by hand. A read-only overview leaves the file at its original path.
 - An account's rename or deletion holds the pass lock throughout: no pass sees
   the folder moved with the ledger still on the old path.
 - Paths compare as the file system does (`ident`: on Windows either slash, any
@@ -539,8 +567,8 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
   folder's place below the library's folder on the way to a skill's SKILL.md
   or an instructions file, and what is there inside the library once
   resolved; the file is opened as itself without waiting on a FIFO
-  (`read_plain`, to 1 MB for the editor) and written over nothing but a plain
-  file (`plain_or_none`). The library's folder itself may be the person's
+  (`held::Dir::open_file`, to 1 MB for the editor) and written over nothing
+  but a plain file. The library's folder itself may be the person's
   link.
 - Unsaved editor text is kept as one private draft, `<data>/library-draft.json`,
   with its entry and the source's folder and revision (`native/panels.rs`);
@@ -612,6 +640,8 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 | Failure | Behavior |
 | --- | --- |
 | A file held open mid-save | that unit is `failed` for the pass; copies stay |
+| Library root missing or unreadable, or a required inventory cannot be listed | the whole layout pauses, all copies stay, and the overview and Sync show the source path and problem |
+| Library root changes identity while reading, every copy of a kind would be removed, or the ledger cannot be read | layout pauses. The window reports the problem or asks for Sync to confirm the removals |
 | A copy of Luna's edited in place (by hand or a model) | backed up, then the library's written over it at the next acting pass, logged; the edit is in `library-backups/` for 30 days |
 | Account instructions edited in place, then no longer wanted there | kept as the person's, ownership note dropped, logged once |
 | A skill copy edited in place, then no longer wanted there | backed up, then taken out, logged |

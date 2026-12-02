@@ -269,6 +269,9 @@ impl LibraryPanel {
 
     /// The name typed under Instructions or Skills, made and picked.
     pub(crate) fn create(&mut self, skill: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.library.read(cx).overview.as_ref().is_some_and(|o| o.source_problem.is_some()) {
+            return;
+        }
         let field = if skill { self.new_skill.clone() } else { self.new_instructions.clone() };
         let name = field.read(cx).value().trim().to_string();
         if name.is_empty() {
@@ -678,7 +681,11 @@ impl LibraryPanel {
                         self.act(cx, |v, _, cx| v.library.update(cx, |l, cx| l.sync_now(cx))),
                     )),
             )
-            .when(!o.found, |d| {
+            .children(o.source_problem.as_ref().and_then(|problem| {
+                (!matches!(sync, SyncState::Failed(e) if e == problem)).then(|| ui::alert(p, Tone::Trouble, problem.clone()))
+            }))
+            .children(o.removal_confirmation.as_ref().map(|pending| ui::alert(p, Tone::Attention, pending.message.clone())))
+            .when(!o.found && o.source_problem.is_none(), |d| {
                 d.child(ui::note(
                     p,
                     "The folder is not there yet: nothing is laid out until it is. Writing instructions or a new skill makes it.",
@@ -712,7 +719,13 @@ impl LibraryPanel {
                 .px(u(4.))
                 .py(u(2.))
                 .child(div().flex_1().min_w_0().child(ui::field(p, Input::new(field).appearance(false))))
-                .child(ui::button(id, p, "New", !busy && !empty, self.act(cx, move |v, window, cx| v.create(skill, window, cx))))
+                .child(ui::button(
+                    id,
+                    p,
+                    "New",
+                    !busy && !empty && o.source_problem.is_none(),
+                    self.act(cx, move |v, window, cx| v.create(skill, window, cx)),
+                ))
         };
         let mut col = div().flex().flex_col().pb(u(6.));
         col = col.child(heading("Instructions"));
@@ -838,7 +851,7 @@ impl LibraryPanel {
                             "lib-overwrite",
                             p,
                             "Overwrite",
-                            !saving && !busy,
+                            !saving && !busy && o.source_problem.is_none(),
                             self.act(cx, |v, _, cx| {
                                 if let Some(e) = &v.editor {
                                     e.update(cx, |e, cx| e.overwrite(cx));
@@ -850,7 +863,7 @@ impl LibraryPanel {
                         "lib-save",
                         p,
                         if saving { "Saving..." } else { "Save" },
-                        dirty && !saving && !busy,
+                        dirty && !saving && !busy && o.source_problem.is_none(),
                         self.act(cx, |v, _, cx| {
                             if let Some(e) = &v.editor {
                                 e.update(cx, |e, cx| e.save(cx));

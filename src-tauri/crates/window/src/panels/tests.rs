@@ -165,6 +165,28 @@ fn a_new_skill_is_made_picked_and_opened_in_the_editor(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn a_source_problem_blocks_new_entries_and_saving_a_draft(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let lib = f.library();
+    f.select(&lib, Sel::Skill("review".into()));
+    f.type_in_editor(&lib, "Keep this.");
+    let library = lib.read_with(f.cx, |v, _| v.library.clone());
+    f.host.answer(cmd::LIBRARY_SYNC, json!({ "sourceProblem": "The library folder is missing." }));
+    library.update(f.cx, |l, cx| l.sync_now(cx));
+    f.cx.run_until_parked();
+
+    let field = lib.read_with(f.cx, |v, _| v.new_skill_field());
+    field.update_in(f.cx, |s, window, cx| s.set_value("triage", window, cx));
+    lib.update_in(f.cx, |v, window, cx| v.create(true, window, cx));
+    f.cx.dispatch_action(super::Save);
+    f.cx.run_until_parked();
+    assert!(f.calls(cmd::LIBRARY_NEW_SKILL).is_empty());
+    assert!(f.calls(cmd::LIBRARY_WRITE_CHECKED).is_empty());
+    let doc = lib.read_with(f.cx, |v, _| v.editor.clone().unwrap());
+    assert!(doc.read_with(f.cx, |d, cx| d.dirty(cx)));
+}
+
+#[gpui::test]
 fn the_editor_loads_tracks_its_changes_checks_and_saves(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let lib = f.library();
@@ -584,10 +606,33 @@ fn a_sync_says_where_it_is_in_words(cx: &mut TestAppContext) {
     f.cx.run_until_parked();
     assert_eq!(library.read_with(f.cx, |l, _| l.sync.clone()), crate::library::SyncState::Synced(Default::default()));
     assert_eq!(f.calls(cmd::LIBRARY_SYNC).len(), 1, "one pass, nothing after it");
+    let problem = "The library folder C:\\library is not there. Nothing is laid out until it is.";
+    f.host.answer(cmd::LIBRARY_SYNC, json!({ "found": false, "sourceProblem": problem }));
+    library.update(f.cx, |l, cx| l.sync_now(cx));
+    f.cx.run_until_parked();
+    assert_eq!(library.read_with(f.cx, |l, _| l.sync.clone()), crate::library::SyncState::Failed(problem.into()));
     f.host.fail(cmd::LIBRARY_SYNC, Some("no lock"));
     library.update(f.cx, |l, cx| l.sync_now(cx));
     f.cx.run_until_parked();
     assert_eq!(library.read_with(f.cx, |l, _| l.sync.clone()), crate::library::SyncState::Failed("no lock".into()));
+}
+
+#[gpui::test]
+fn sync_sends_only_the_removal_confirmation_already_shown(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let lib = f.library();
+    let library = lib.read_with(f.cx, |v, _| v.library.clone());
+    f.host.answer(
+        cmd::LIBRARY_SYNC,
+        json!({ "found": true, "removalConfirmation": { "token": "seen", "message": "Press Sync to confirm." } }),
+    );
+    library.update(f.cx, |l, cx| l.sync_now(cx));
+    f.cx.run_until_parked();
+    assert_eq!(library.read_with(f.cx, |l, _| l.sync.clone()), crate::library::SyncState::Idle);
+    f.host.answer(cmd::LIBRARY_SYNC, json!({ "found": true }));
+    library.update(f.cx, |l, cx| l.sync_now(cx));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::LIBRARY_SYNC), vec![json!({}), json!({ "confirmation": "seen" })]);
 }
 
 /// Sync is the core's pass alone (ADR-0030): one command, after which it

@@ -79,10 +79,14 @@ pub(super) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// name is random and made new (`create_new`), so one planted ahead of it is
 /// never written into, nor removed.
 pub(super) fn write_copy(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
+    write_copy_in_place(path, bytes)
+}
+
+pub(super) fn write_copy_in_place(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}{TMP_SUFFIX}", crate::secret::random_hex(8)));
     let tmp = PathBuf::from(tmp);

@@ -92,7 +92,7 @@ pub(super) fn edited_chats_copy(dirs: &Dirs, dest: &Path, there: &Files, noted: 
     let opens = |line: &str| text.strip_prefix(line.as_bytes()).is_some_and(|t| t.starts_with(b"\n") || t.starts_with(b"\r\n"));
     let wrote = |line: &str, of: &[u8]| hashes(&Files::from([(String::new(), [line.as_bytes(), b"\n\n", of].concat())])) == *noted;
     CHATS_LINES.into_iter().any(opens)
-        || read_instructions(dirs)
+        || read_instructions(dirs, false)
             .is_ok_and(|found| found.into_values().filter_map(|t| t.ok().flatten()).any(|t| CHATS_LINES.into_iter().any(|l| wrote(l, &t))))
 }
 
@@ -527,7 +527,7 @@ mod tests {
         std::fs::remove_file(f.dirs.instructions_file("main")).unwrap();
         std::fs::remove_dir(f.dirs.instructions()).unwrap();
         std::fs::write(f.dirs.instructions(), "A file in the folder's place.\n").unwrap();
-        assert!(read_instructions(&f.dirs).is_err());
+        assert!(read_instructions(&f.dirs, false).is_err());
         assert_unlined_copy_is_kept(&f, &lib, &mut ledger);
     }
 
@@ -561,7 +561,7 @@ mod tests {
         let f = Fixture::new("audience-move-unlisted");
         let (lib, mut ledger) = left_before(&f, FOR_CHATS_LAST);
         let listed = &f.accounts[..1];
-        let units = units(&f.dirs, &lib, listed, &read_skills(&f.dirs), &read_instructions(&f.dirs));
+        let units = units(&f.dirs, &lib, listed, &read_skills(&f.dirs, false), &read_instructions(&f.dirs, false));
         pass(&f.dirs, listed, &lib.folders, &units, &mut ledger, true);
         assert!(!copy_in(&f, 0).exists());
         assert!(copy_in(&f, 1).is_file() && copy_in(&f, 2).is_file(), "not listed: untouched");

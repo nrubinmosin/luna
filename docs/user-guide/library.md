@@ -21,7 +21,9 @@ each name has a copy button, to name a skill or instructions in a chat.
   for everyone and `work` for the work account just works.
 - An account that already has its own file keeps it: Luna never writes over a
   file it did not write. The single `instructions.md` of earlier versions
-  becomes `instructions/main.md`.
+  becomes `instructions/main.md`. If Luna reports a missing
+  `instructions/` folder during that upgrade, create it in the library
+  and press Sync to move the old file into it.
 - A Codex account with an `AGENTS.override.md` reads that instead of
   `AGENTS.md`; the window says so.
 - A **skill** is a folder with a `SKILL.md` and any files beside it. It goes
@@ -242,9 +244,33 @@ a file changed in the library by another program reaches the accounts by the
 next session. It is read again whenever the library window opens.
 
 A skill folder with no `SKILL.md`, or one that will not read, is laid out
-nowhere until it does, and its copies stay as they were; so do those of a
-library that will not read for a moment (a file held open mid-save). Paths compare as the system compares them (on Windows regardless of
+nowhere until it does, and its copies stay as they were. The same applies
+to an instructions file held open mid-save. Paths compare as the system compares them (on Windows regardless of
 case), so an account renamed in case only keeps its copies.
+
+If the library folder is missing or cannot be read, the window and Sync
+show the problem and Luna pauses layout for every account. This also happens
+if `skills/` or `instructions/` disappears while Luna still tracks copies
+of that kind. A missing subfolder with no tracked copies of that kind is
+normal. Save and New are unavailable while the window shows a source
+problem. On first run, opening the default library folder or creating
+its first entry can make the folder.
+
+To clear the library on purpose, empty `skills/` and `instructions/` and
+leave both subfolders and the root in place. If there are tracked copies
+of a kind and no readable entries to lay out for that kind, the confirmation
+names the affected kinds of copies. Press **Sync** to confirm. All layout waits,
+including layout from other edits. Sessions still start with the copies
+already in their accounts. To delete the last skill in the window, use
+**Delete**, then press **Sync** after the confirmation appears. An ordinary
+removal can still happen during a file-by-file move if a pass reads the
+library after some entries have already gone.
+
+If Luna sets aside an unreadable `library-state.json` as
+`library-state.json.unreadable`, restore a readable ledger at the original
+path to resume layout. You can also move the `.unreadable` file away to
+let Luna start a new ledger. The old ledger records which copies Luna
+owned. With a new ledger, Luna can adopt copies that match the library.
 
 ## System texts
 
@@ -317,6 +343,10 @@ picked:
   It says how many copies it wrote and took out, how many places it left
   alone as not Luna's, and each copy it could not write or take out, with
   why (Syncing..., Synced, or why it failed).
+  **Change...** points Luna at the chosen folder. A bare empty folder
+  pauses layout when either missing subfolder still has tracked copies.
+  A folder with readable, empty subfolders shows the Sync confirmation
+  when it would remove all copies of a kind.
 - **On the left:** the instructions (and "(no instructions)", the accounts
   that get none), the skills, Luna's system texts and the folders, each with
   a field and New, or Add folder.... An entry that will not do is marked `!`, a
