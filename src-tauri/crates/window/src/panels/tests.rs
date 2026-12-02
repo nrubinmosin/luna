@@ -738,12 +738,13 @@ fn checking_frosted_title_bar_persists_true(cx: &mut TestAppContext) {
 fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let s = f.settings();
-    for c in [cmd::WINDOW_PREFS, cmd::GET_ACCOUNTS_ROOT, cmd::HELPER_SETTINGS, cmd::CODEX_TRUSTED_ROOTS, cmd::COPY_ON_SELECT] {
+    for c in [cmd::WINDOW_PREFS, cmd::HELPER_SETTINGS, cmd::CODEX_TRUSTED_ROOTS, cmd::COPY_ON_SELECT] {
         // The window's workspace asked for the preferences at its start too.
         let asked = if c == cmd::WINDOW_PREFS { 2 } else { 1 };
         assert_eq!(f.calls(c).len(), asked, "{c}");
     }
     assert_eq!(f.calls(cmd::CLI_STATUS), vec![json!({ "provider": "claude" }), json!({ "provider": "codex" })]);
+    assert!(f.calls(cmd::GET_ACCOUNTS_ROOT).is_empty());
 
     s.update(f.cx, |v, cx| v.set_prefs(|p| p.sound = false, cx));
     s.update(f.cx, |v, cx| v.set_prefs(|p| p.new_chat.tools = true, cx));
@@ -754,13 +755,6 @@ fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
             json!({ "prefs": { "sound": false, "newChat": { "worktree": true, "tools": true }, "gsyncAsk": true, "frostedTitleBar": false } }),
         ]
     );
-
-    *f.host.desktop.picked.lock().unwrap() = Some("D:\\accounts".into());
-    s.update_in(f.cx, |v, window, cx| v.change_root(window, cx));
-    f.cx.run_until_parked();
-    s.update(f.cx, |v, cx| v.set_root(String::new(), cx));
-    f.cx.run_until_parked();
-    assert_eq!(f.calls(cmd::SET_ACCOUNTS_ROOT), vec![json!({ "path": "D:\\accounts" }), json!({ "path": "" })]);
 
     s.update(f.cx, |v, cx| {
         v.set_max_helpers(9, cx);
@@ -1114,7 +1108,7 @@ fn the_drivers_lines_reach_the_panels(cx: &mut TestAppContext) {
     };
     assert!(drive(&mut f, "panel library"));
     assert!(drive(&mut f, "select skill review"));
-    assert!(!drive(&mut f, "page clis"), "not the library's");
+    assert!(!drive(&mut f, "page updates"), "only Settings has section navigation");
     assert!(drive(&mut f, "panel settings"));
     assert!(drive(&mut f, "setting sound off"));
     assert_eq!(f.host.sends_of(cmd::SET_WINDOW_PREFS).last().map(|v| v["prefs"]["sound"].clone()), Some(json!(false)));
@@ -1142,7 +1136,7 @@ fn the_panels_commands_are_named_once_and_beside_the_others() {
 #[cfg(debug_assertions)]
 mod title_bar {
     use super::*;
-    use gpui::Modifiers;
+    use gpui::{KeyUpEvent, Keystroke, Modifiers, ScrollDelta, ScrollEvent, point, px, size};
 
     fn click(f: &mut Fixture<'_>, selector: &'static str) {
         let at = f.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector} drawn")).center();
@@ -1155,24 +1149,23 @@ mod title_bar {
     }
 
     #[gpui::test]
-    fn its_menu_opens_the_library_and_the_accounts_and_the_status_bar_the_settings(cx: &mut TestAppContext) {
+    fn its_menu_opens_all_three_panels(cx: &mut TestAppContext) {
         let mut f = open(cx);
         assert_eq!(shown(&mut f), None);
         assert!(f.cx.debug_bounds("title-library").is_none(), "the list is closed");
-        for (key, panel) in [("library", Panel::Library), ("accounts", Panel::Accounts)] {
+        for (id, panel) in [("title-accounts", Panel::Accounts), ("title-library", Panel::Library), ("title-settings", Panel::Settings)] {
             // The layer starts below the bar: the Menu is one click away
             // with a panel up, and the window's own buttons stay reachable.
             click(&mut f, "title-menu");
-            let item: &'static str = Box::leak(format!("title-{key}").into_boxed_str());
-            click(&mut f, item);
+            click(&mut f, id);
             assert_eq!(shown(&mut f), Some(panel));
             assert!(f.cx.debug_bounds("title-library").is_none(), "the list closes once one is picked");
+            if panel == Panel::Accounts {
+                assert!(f.cx.debug_bounds("accounts-library").is_none());
+                assert!(f.cx.debug_bounds("accounts-settings").is_none());
+            }
         }
-        assert!(f.cx.debug_bounds("title-settings").is_none(), "Settings is the status bar's");
-        // The layer covers the status bar while a panel is up.
-        f.escape();
-        click(&mut f, "status-settings");
-        assert_eq!(shown(&mut f), Some(Panel::Settings));
+        assert!(f.cx.debug_bounds("status-settings").is_none());
         let bar = f.cx.debug_bounds("title-menu").unwrap();
         let scrim = f.cx.debug_bounds("panels").expect("the layer is drawn");
         assert!(scrim.top() >= bar.bottom(), "the scrim covers the bar");
@@ -1197,7 +1190,8 @@ mod title_bar {
         assert_eq!(shown(&mut f), None);
         // Settings up: the Menu still goes first, whether the panel has the
         // keyboard or the click on the title bar took it to the window.
-        click(&mut f, "status-settings");
+        click(&mut f, "title-menu");
+        click(&mut f, "title-settings");
         assert_eq!(shown(&mut f), Some(Panel::Settings));
         click(&mut f, "title-menu");
         esc(&mut f);
@@ -1207,7 +1201,8 @@ mod title_bar {
         assert_eq!(shown(&mut f), None, "the next Esc is the panel's");
         // The Menu opened with the panel's frame holding the keyboard: the
         // panel's Close is what Esc resolves to, and the Menu still goes first.
-        click(&mut f, "status-settings");
+        click(&mut f, "title-menu");
+        click(&mut f, "title-settings");
         click(&mut f, "title-menu");
         let layer = f.view.read_with(f.cx, |v, _| v.panels.clone());
         f.cx.update(|window, cx| layer.update(cx, |l, cx| l.focus_for_test(window, cx)));
@@ -1216,6 +1211,85 @@ mod title_bar {
         assert_eq!(shown(&mut f), Some(Panel::Settings), "and only the list");
         esc(&mut f);
         assert_eq!(shown(&mut f), None);
+    }
+
+    #[gpui::test]
+    fn narrow_menu_keeps_the_two_board_actions(cx: &mut TestAppContext) {
+        let mut f = open(cx);
+        f.cx.simulate_resize(size(px(1000.), px(700.)));
+        f.cx.run_until_parked();
+        let clear = f.cx.debug_bounds("clear-board").unwrap();
+        click(&mut f, "title-menu");
+        let menu = f.cx.debug_bounds("title-menu-list").unwrap();
+        assert!(!menu.contains(&clear.center()));
+        assert_eq!(f.cx.debug_bounds("clear-board"), Some(clear));
+        f.cx.simulate_keystrokes("escape");
+        f.cx.simulate_resize(size(px(683.), px(400.)));
+        f.cx.run_until_parked();
+        assert!(f.cx.debug_bounds("clear-board").is_none());
+        assert!(f.cx.debug_bounds("auto-tile").is_none());
+        click(&mut f, "title-menu");
+        let menu = f.cx.debug_bounds("title-menu-list").unwrap();
+        for id in ["title-accounts", "title-library", "title-settings", "clear-board", "auto-tile"] {
+            assert!(menu.contains(&f.cx.debug_bounds(id).unwrap().center()), "{id}");
+        }
+    }
+
+    #[gpui::test]
+    fn settings_jumps_to_sections_and_follows_the_wheel(cx: &mut TestAppContext) {
+        let mut f = open(cx);
+        f.cx.simulate_resize(size(px(683.), px(400.)));
+        f.cx.run_until_parked();
+        let panel = f.settings();
+        let section = |f: &mut Fixture<'_>| panel.read_with(f.cx, |v, _| v.visible_section());
+        assert_eq!(section(&mut f), Page::General);
+        f.cx.simulate_keystrokes("tab");
+        f.cx.simulate_keystrokes("tab");
+        f.cx.simulate_keystrokes("enter");
+        // GPUI activates focused buttons when Enter is released.
+        f.cx.simulate_event(KeyUpEvent { keystroke: Keystroke::parse("enter").unwrap() });
+        f.cx.run_until_parked();
+        assert_eq!(section(&mut f), Page::Chats);
+        click(&mut f, "settings-page-updates");
+        assert_eq!(section(&mut f), Page::Updates);
+        let frame = crate::selector::clips::of("settings-cli-check-claude").unwrap();
+        let updates = f.cx.debug_bounds("settings-section-updates").unwrap();
+        assert!((frame.top() - updates.top()).abs() < px(2.), "Updates aligns at the top");
+        for _ in 0..16 {
+            f.cx.simulate_event(ScrollEvent {
+                position: frame.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(80.))),
+                ..Default::default()
+            });
+            f.cx.run_until_parked();
+            if section(&mut f) == Page::Agents {
+                return;
+            }
+        }
+        panic!("the wheel never scrolled back into Agents");
+    }
+
+    #[gpui::test]
+    fn delegate_auto_compaction_selects_the_hosts_answer(cx: &mut TestAppContext) {
+        let mut f = open(cx);
+        f.settings();
+        click(&mut f, "settings-page-agents");
+        let cli_default = "settings-delegate-compact-0";
+        let custom = "settings-delegate-compact-1";
+        let command = cmd::SET_DELEGATE_AUTO_COMPACT_TOKENS;
+
+        // A selected segment takes no click. The host starts at zero,
+        // then returns the value written by each click on the other one.
+        click(&mut f, cli_default);
+        assert!(f.calls(command).is_empty(), "CLI default is selected for zero");
+        click(&mut f, custom);
+        assert_eq!(f.calls(command), [json!({"tokens": 400_000})]);
+        click(&mut f, custom);
+        assert_eq!(f.calls(command).len(), 1, "Custom is selected for a nonzero value");
+        click(&mut f, cli_default);
+        assert_eq!(f.calls(command), [json!({"tokens": 400_000}), json!({"tokens": 0})]);
+        click(&mut f, cli_default);
+        assert_eq!(f.calls(command).len(), 2, "the zero answer selects CLI default again");
     }
 }
 

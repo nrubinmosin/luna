@@ -274,7 +274,7 @@ impl Render for StatusBar {
             let others = updates::chip(v.phase()).map_or(0., |(_, t)| chip_w(&t)) + chip_w(&v.power_chip().text) + 60.;
             let clis: f32 = v.clis().iter().filter_map(|c| cli_text(c, false)).map(|t| chip_w(&t)).sum();
             // A narrow bar has them under its "…" button, in words.
-            !narrow && width - 4. - counts_w - others - clis - chip_w("Settings") - 4. * 12. - 28. < ACCOUNTS_MIN
+            !narrow && width - 4. - counts_w - others - clis - 4. * 11. - 28. < ACCOUNTS_MIN
         };
         for cli in v.clis() {
             let Some(provider) = cli.provider else { continue };
@@ -354,19 +354,6 @@ impl Render for StatusBar {
         }
         chips.push(power_chip.into_any_element());
 
-        let settings = {
-            let seam = seams.settings.clone();
-            div()
-                .id("status-settings")
-                .selector(|| "status-settings".into())
-                .flex_none()
-                .on_click(move |_, window, cx| match &seam {
-                    Some(seam) => seam(window, cx),
-                    None => log::warn!("settings: the panels are not in this build yet"),
-                })
-                .child(face(&p, "Settings"))
-        };
-
         // The accounts take what the rest leaves.
         let fixed = [counts.working, counts.waiting, counts.background]
             .iter()
@@ -374,28 +361,24 @@ impl Render for StatusBar {
             .map(|(n, word)| chip_w(&format!("{n} {word}")))
             .sum::<f32>()
             + reserve
-            + chip_w("Settings")
-            + 4. * (chips.len() as f32 + 6.);
+            + 4. * (chips.len() as f32 + 5.);
         // The accounts' own field has its bevel and padding, and the estimate errs short.
         let room = (width - 4. - fixed - 28.).max(0.);
         let accounts_el = if !v.accounts_loaded() {
             div()
         } else if v.accounts().is_empty() {
-            div().text_color(p.text_dim).child("No accounts yet - click to add one")
+            div().text_color(p.text_dim).child("No accounts yet")
         } else {
             let fit = usage::fit_in(v.accounts(), room, now);
             div().flex().items_center().gap(u(12.)).overflow_hidden().children(v.accounts().iter().map(|a| glance(&p, a, fit, now)))
         };
-        // A click on them is the way into the Accounts window, as the page's
-        // was: sign in, limits, agents, settings.
         let accounts = div()
             .id("status-accounts")
             .selector(|| "status-accounts".into())
             .flex_1()
             .min_w_0()
             .overflow_hidden()
-            .on_click(|_, window, cx| crate::panels::open(crate::panels::Panel::Accounts, window, cx))
-            .child(field(&p, true, None, accounts_el).w_full());
+            .child(field(&p, false, None, accounts_el).w_full());
 
         // A panel stands on the bar and no taller than the window above it.
         let max_h = window.viewport_size().height - height() - u(8.);
@@ -419,7 +402,6 @@ impl Render for StatusBar {
             .child(background)
             .child(accounts)
             .children(chips)
-            .child(settings)
             .children(panel.map(|panel| deferred(panel).with_priority(1)))
     }
 }

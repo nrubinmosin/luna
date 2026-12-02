@@ -236,7 +236,7 @@ Luna supplies Codex trust for one run via
 Background helpers use the Git checkout root or, for verified linked
 worktrees, the main repository. Outside Git the helper uses its own
 folder. The same override applies under `codexTrustedRoots` (Settings →
-Agents & trust → Trusted folders) or for a chat whose approved directory
+Agents → Trusted folders) or for a chat whose approved directory
 still matches at launch. Luna saves the chat's grant with the chat and
 leaves `config.toml` to Codex and the account owner.
 

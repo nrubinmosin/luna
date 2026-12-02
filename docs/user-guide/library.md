@@ -1,11 +1,10 @@
-# Skills and instructions
+# Library
 
 Luna keeps a library of your own: instructions files, each with a name, and any
 number of skills, in a folder of its own (`library` in Luna's data folder) or
-one you choose, such as a repository of your dotfiles. The **Skills &
-instructions** window, from the title bar's Menu (Library) or the Accounts
-window, makes, renames and edits them
-and says where each goes. Instructions are told apart by their first heading;
+one you choose, such as a repository of your dotfiles. Open **Menu → Library**
+in the title bar to make, rename, or edit them and see where each goes.
+Instructions are told apart by their first heading;
 each name has a copy button, to name a skill or instructions in a chat.
 
 ## Where things go

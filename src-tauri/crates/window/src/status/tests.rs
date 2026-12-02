@@ -291,7 +291,7 @@ fn a_row_and_a_title_say_what_the_counts_do(cx: &mut TestAppContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn waiting_goes_to_the_next_waiting_chat_and_background_and_settings_open_theirs(cx: &mut TestAppContext) {
+fn waiting_goes_to_the_next_waiting_chat_and_background_opens_its_popover(cx: &mut TestAppContext) {
     let mut s = open(cx);
     s.look();
     s.models.workspace.update(s.cx, |w, cx| w.show_chat("c-codex", cx));
@@ -301,8 +301,7 @@ fn waiting_goes_to_the_next_waiting_chat_and_background_and_settings_open_theirs
     assert_eq!(s.active().as_deref(), Some("c-parser"), "the one chat that waits, as Ctrl+Shift+W goes to it");
 
     // The dialogs' layer plugs the Background count into the helpers'
-    // popover (all chats' helpers), the panels' the Settings button into
-    // the settings panel.
+    // popover (all chats' helpers).
     let open = |s: &mut S<'_>| {
         let dialog = s.view.read_with(s.cx, |v, cx| v.dialogs.read(cx).shown());
         let panel = s.view.read_with(s.cx, |v, cx| v.panels.read(cx).shown());
@@ -313,38 +312,32 @@ fn waiting_goes_to_the_next_waiting_chat_and_background_and_settings_open_theirs
     assert_eq!(open(&mut s), (Some("helpers"), None));
     s.cx.dispatch_action(crate::dialogs::Close);
     s.cx.run_until_parked();
-    s.click("status-settings");
-    assert_eq!(open(&mut s), (None, Some(crate::panels::Panel::Settings)));
+    assert_eq!(open(&mut s), (None, None));
 }
 
-/// The accounts at a glance are the way into the Accounts window, as the
-/// page's were.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn the_accounts_field_opens_the_accounts_window(cx: &mut TestAppContext) {
+fn the_accounts_field_does_not_open_a_panel(cx: &mut TestAppContext) {
     let mut s = open(cx);
     s.tick(usage::GAP);
     let panel = |s: &mut S<'_>| s.view.read_with(s.cx, |v, cx| v.panels.read(cx).shown());
     assert_eq!(panel(&mut s), None);
     s.click("status-accounts");
-    assert_eq!(panel(&mut s), Some(crate::panels::Panel::Accounts));
+    assert_eq!(panel(&mut s), None);
 }
 
 /// A seam plugged by something else is the one called.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn a_seam_replaced_is_the_one_the_buttons_call(cx: &mut TestAppContext) {
+fn a_seam_replaced_is_the_one_the_background_button_calls(cx: &mut TestAppContext) {
     let mut s = open(cx);
-    let (helpers, settings) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
-    let (h, st) = (helpers.clone(), settings.clone());
+    let helpers = Rc::new(Cell::new(0));
+    let h = helpers.clone();
     s.models.workspace.update(s.cx, |w, _| {
         w.seams.helpers = Some(Rc::new(move |_: &mut Window, _: &mut App| h.set(h.get() + 1)));
-        w.seams.settings = Some(Rc::new(move |_: &mut Window, _: &mut App| st.set(st.get() + 1)));
     });
     s.click("status-background");
-    s.click("status-settings");
-    s.click("status-settings");
-    assert_eq!((helpers.get(), settings.get()), (1, 2));
+    assert_eq!(helpers.get(), 1);
 }
 
 // --------------------------------------------------------------- accounts
@@ -1347,7 +1340,7 @@ fn an_idle_window_draws_nothing_however_long_it_waits(cx: &mut TestAppContext) {
 fn every_field_of_the_bar_is_drawn(cx: &mut TestAppContext) {
     let mut s = open(cx);
     s.look();
-    for selector in ["status-waiting", "status-background", "status-accounts", "status-power", "status-settings"] {
+    for selector in ["status-waiting", "status-background", "status-accounts", "status-power"] {
         assert!(s.drawn(selector), "{selector}");
     }
 }
@@ -1703,14 +1696,12 @@ fn an_install_freezes_the_list_and_starts_once_the_latest_state_is_written(cx: &
     assert!(!frozen(&mut s));
 }
 
-/// The Settings' Updates page, opened from the bar's button.
+/// The Updates section, reached through Menu and the Settings navigation.
 #[cfg(debug_assertions)]
 fn settings_updates(s: &mut S<'_>) {
-    s.click("status-settings");
-    let open = s.view.read_with(s.cx, |v, cx| v.panels.read(cx).open.clone());
-    let Some(crate::panels::Open::Settings(panel)) = open else { panic!("no settings panel") };
-    panel.update(s.cx, |v, cx| v.show_page(crate::settings::Page::Updates, cx));
-    s.cx.run_until_parked();
+    s.click("title-menu");
+    s.click("title-settings");
+    s.click("settings-page-updates");
 }
 
 /// The Settings' Update... is the chip's install: one confirmation, the
@@ -2168,7 +2159,8 @@ fn the_settings_page_follows_the_bars_update(cx: &mut TestAppContext) {
     s.click("status-update");
     s.click("update-install");
     settings_updates(&mut s);
-    assert!(!s.drawn("settings-update-install"), "nothing to confirm while it downloads");
+    s.click("settings-update-install");
+    assert_eq!(s.v(Vitals::popover), None, "the install button is disabled during download");
     // A check from the page while it downloads starts nothing.
     let checks = s.host.calls_of(desktop::cmd::UPDATE_CHECK).len();
     let open = s.view.read_with(s.cx, |v, cx| v.panels.read(cx).open.clone());
@@ -2186,7 +2178,9 @@ fn the_settings_page_follows_the_bars_update(cx: &mut TestAppContext) {
     s.cx.run_until_parked();
     assert_eq!(s.phase(), Update::Idle);
     assert_eq!(s.v(Vitals::current_at), Some(T0));
-    assert!(!s.drawn("status-update") && !s.drawn("settings-update-install"));
+    assert!(!s.drawn("status-update"));
+    s.click("settings-update-install");
+    assert_eq!(s.v(Vitals::popover), None, "the install button is disabled without an offer");
 }
 
 #[cfg(debug_assertions)]

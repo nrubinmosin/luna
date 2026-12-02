@@ -7,6 +7,7 @@
 
 use super::button::{Button, OnClick, close_box, id_of};
 use super::paint::{H, R_CARD, R_FRAME, R_WELL, card_shadow, cast, fade, head, hovered, scrim, sunk, sunk_deep, under_bar, vgrad};
+use super::tip::Tipped;
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::theme::Palette;
@@ -26,6 +27,11 @@ pub fn frame(
     close: OnClick,
     body: impl IntoElement,
 ) -> Stateful<Div> {
+    frame_title(p, id, div().truncate().font_weight(FontWeight::BOLD).child(title.into()), width, close, body)
+}
+
+/// A frame whose title bar carries more than the title.
+pub fn frame_title(p: &Palette, id: &str, title: impl IntoElement, width: Pixels, close: OnClick, body: impl IntoElement) -> Stateful<Div> {
     let bar = div()
         .flex()
         .flex_none()
@@ -38,7 +44,7 @@ pub fn frame(
         .rounded_t(u(R_FRAME))
         .text_color(p.title_fg)
         .shadow(under_bar(p))
-        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(title.into()))
+        .child(div().flex_1().min_w_0().child(title))
         .child(close_box(format!("{id}-close"), p, move |window, cx| close(window, cx)));
     let selector = id.to_owned();
     div()
@@ -161,7 +167,37 @@ pub fn alert(p: &Palette, tone: Tone, text: impl Into<SharedString>) -> Div {
 /// A setting's row: its name and what it does on the left, its control on
 /// the right, and anything more under both. A tonal step under the pointer.
 pub fn row(p: &Palette, label: impl Into<SharedString>, desc: Option<SharedString>, control: impl IntoElement) -> Div {
-    let raise = p.raise;
+    row_parts(
+        p.raise,
+        div().font_weight(FontWeight::BOLD).child(label.into()),
+        desc.map(|d| div().text_color(p.text_dim).child(d)),
+        control,
+    )
+}
+
+/// A setting's description wraps beside its control. A label that runs
+/// out of room has its full text on hover.
+pub fn setting_row(
+    id: &str,
+    p: &Palette,
+    tips: bool,
+    label: impl Into<SharedString>,
+    desc: impl Into<SharedString>,
+    control: impl IntoElement,
+) -> Stateful<Div> {
+    let label = label.into();
+    row_parts(
+        p.settings_hover(),
+        div().truncate().font_weight(FontWeight::BOLD).child(label.clone()),
+        Some(div().text_color(p.settings_text()).child(desc.into())),
+        control,
+    )
+    .items_center()
+    .id(id_of(id))
+    .tip(tips, p, vec![label])
+}
+
+fn row_parts(hover: Hsla, label: Div, desc: Option<Div>, control: impl IntoElement) -> Div {
     div()
         .flex()
         .items_start()
@@ -169,16 +205,8 @@ pub fn row(p: &Palette, label: impl Into<SharedString>, desc: Option<SharedStrin
         .px(u(10.))
         .py(u(5.))
         .rounded(u(R_WELL))
-        .hover(move |s| s.bg(raise))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .child(div().font_weight(FontWeight::BOLD).child(label.into()))
-                .children(desc.map(|d| div().text_color(p.text_dim).child(d))),
-        )
+        .hover(move |s| s.bg(hover))
+        .child(div().flex().flex_col().flex_1().min_w_0().child(label).children(desc))
         .child(div().flex_none().flex().items_center().gap(u(4.)).child(control))
 }
 

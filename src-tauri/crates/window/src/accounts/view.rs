@@ -5,7 +5,7 @@ use super::{Account, Identity, Limits, SyncReport, SyncState};
 use crate::host::Answer;
 use crate::kit::{self as ui, Confirm, DropItem, Dropdown, OnClick, Tone};
 use crate::models::Models;
-use crate::panels::{Panel, PanelLayer, Provider, ask, cmd};
+use crate::panels::{PanelLayer, Provider, ask, cmd};
 use crate::scale::u;
 use crate::theme::Palette;
 use gpui::{
@@ -466,15 +466,6 @@ impl AccountsPanel {
     pub fn login_has_keyboard(&self, window: &Window, cx: &gpui::App) -> bool {
         self.login.as_ref().is_some_and(|(l, _)| l.read(cx).terminal_has_keyboard(window, cx))
     }
-
-    fn open_other(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(layer) = self.layer.upgrade() {
-            layer.update(cx, |l, cx| {
-                l.close(cx);
-                l.open(panel, window, cx);
-            });
-        }
-    }
 }
 
 impl Render for AccountsPanel {
@@ -485,36 +476,17 @@ impl Render for AccountsPanel {
                 v.close(cx);
             }
         });
-        let top = div()
-            .flex()
-            .items_center()
-            .gap(u(4.))
-            .child(ui::button(
-                "accounts-add",
-                &p,
-                if self.adding { "Adding..." } else { "Add account" },
-                !self.adding,
-                self.act(cx, |v, window, cx| {
-                    v.adding = true;
-                    v.add_name.update(cx, |f, cx| f.focus(window, cx));
-                    cx.notify();
-                }),
-            ))
-            .child(div().flex_1())
-            .child(ui::button(
-                "accounts-library",
-                &p,
-                "Skills & instructions",
-                true,
-                self.act(cx, |v, window, cx| v.open_other(Panel::Library, window, cx)),
-            ))
-            .child(ui::button(
-                "accounts-settings",
-                &p,
-                "Settings",
-                true,
-                self.act(cx, |v, window, cx| v.open_other(Panel::Settings, window, cx)),
-            ));
+        let top = div().flex().items_center().gap(u(4.)).child(ui::button(
+            "accounts-add",
+            &p,
+            if self.adding { "Adding..." } else { "Add account" },
+            !self.adding,
+            self.act(cx, |v, window, cx| {
+                v.adding = true;
+                v.add_name.update(cx, |f, cx| f.focus(window, cx));
+                cx.notify();
+            }),
+        ));
         let mut body = div().flex().flex_col().gap(u(6.)).p(u(8.)).child(top);
         if self.adding {
             body = body.child(self.add_row(&p, cx));

@@ -351,8 +351,7 @@ impl Render for TitleBar {
 }
 
 impl TitleBar {
-    /// The Menu: Library and Accounts. Settings is the status bar's, where
-    /// the page keeps it. On a narrow window (`auto_tile` is then the
+    /// The Menu opens Accounts, Library and Settings. On a narrow window (`auto_tile` is then the
     /// setting's state) Clear board and Auto-tile are its rows too.
     fn panels_menu(&self, p: &Palette, auto_tile: Option<bool>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         // Each line closes the menu, then does its part.
@@ -372,8 +371,9 @@ impl TitleBar {
             ))
         };
         let mut lines = vec![
-            line("title-library", "Library", Rc::new(|window, cx| panels::open(Panel::Library, window, cx))),
             line("title-accounts", "Accounts", Rc::new(|window, cx| panels::open(Panel::Accounts, window, cx))),
+            line("title-library", "Library", Rc::new(|window, cx| panels::open(Panel::Library, window, cx))),
+            line("title-settings", "Settings", Rc::new(|window, cx| panels::open(Panel::Settings, window, cx))),
         ];
         if let Some(on) = auto_tile {
             lines.push(Line::Rule);
@@ -382,12 +382,13 @@ impl TitleBar {
             let ws = self.models.workspace.clone();
             lines.push(line("auto-tile", auto_label(on, false), Rc::new(move |_, cx| ws.update(cx, |w, cx| w.set_auto_tile(!on, cx)))));
         }
-        let list = menu("title-menu-list", p, u(150.), lines).absolute().top(u(kit::H + 4.)).right(u(0.)).on_mouse_down_out(cx.listener(
+        let list = menu("title-menu-list", p, u(176.), lines).absolute().top(u(kit::H + 4.)).right(u(0.)).on_mouse_down_out(cx.listener(
             |this, _, _, cx| {
                 this.menu = false;
                 cx.notify();
             },
         ));
+        let label_color = if self.menu { kit::Gel::primary(p).text } else { kit::Gel::neutral(p).text };
         div()
             .id("title-menu")
             .selector(|| "title-menu".into())
@@ -397,7 +398,11 @@ impl TitleBar {
                 this.menu = !this.menu;
                 cx.notify();
             }))
-            .child(Button::new("", "Menu").on(self.menu).face(p))
+            .child(
+                Button::new("", div().flex().items_center().gap(u(2.)).child("Menu").child(kit::caret(self.menu, label_color, true)))
+                    .on(self.menu)
+                    .face(p),
+            )
             .children(self.menu.then(|| deferred(list).with_priority(1)))
     }
 }

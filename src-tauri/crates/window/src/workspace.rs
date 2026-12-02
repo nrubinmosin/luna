@@ -242,8 +242,6 @@ pub struct Seams {
     /// A chat's Delete: the dialog that asks first, with "stop or keep its
     /// helpers", which then calls `Workspace::remove_chat`.
     pub delete_chat: Option<ChatSeam>,
-    /// The status bar's Settings button: the settings panels.
-    pub settings: Option<Seam>,
     /// The Background count's click: the helpers' popover.
     pub helpers: Option<Seam>,
 }

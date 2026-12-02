@@ -175,6 +175,10 @@ pub struct DropItem {
     pub pick: OnClick,
 }
 
+pub fn caret(open: bool, color: gpui::Hsla, enabled: bool) -> Div {
+    div().relative().flex_none().size(u(12.)).child(drawn(Look::Caret { open, color }, u(R)).enabled(enabled))
+}
+
 impl Dropdown {
     pub fn render(self, p: &Palette) -> Stateful<Div> {
         let Dropdown { id, face, open, enabled, width, items, on_toggle, on_close } = self;
@@ -197,7 +201,7 @@ impl Dropdown {
             .text_color(fg)
             .font_weight(FontWeight::BOLD)
             .child(div().flex_1().min_w_0().truncate().child(face))
-            .child(div().relative().flex_none().size(u(12.)).child(drawn(Look::Caret { open, color: p.text_dim }, u(R)).enabled(enabled)));
+            .child(caret(open, p.text_dim, enabled));
         let selector = id.clone();
         let toggle = on_toggle.clone();
         let mut root = div().id(id_of(&id)).selector(move || selector.clone()).flex_none().child(inner).when(enabled, |d| {

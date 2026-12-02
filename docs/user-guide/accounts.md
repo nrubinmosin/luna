@@ -4,16 +4,14 @@
 
 An account is a folder under one root, by default `Documents/luna-accounts`,
 split by vendor: `anthropic/<name>` for Claude Code, `openai/<name>` for Codex.
-Everything about accounts is in the **Accounts** window, from the status bar
-(click the accounts) or the title bar's Menu, as a window over the main one.
+Open **Menu → Accounts** in the title bar to manage them.
 Each account shows its CLI, its plan or why it has none (signed out, limits
 unavailable), its folder, and a bar for each of its usage windows with how
 full it is and the clock time it resets. **Add account** asks which CLI and a
 name, and **Create** makes the folder and opens its sign-in. **Delete...** asks
 first, naming the folder it deletes and the chats still set to the account,
 which have nowhere to start; if the folder there is no longer that one when you
-say yes, nothing is deleted. **Skills & instructions** opens the library, and
-**Settings** moves the root anywhere.
+say yes, nothing is deleted.
 
 A Claude Code session starts with `CLAUDE_CONFIG_DIR=<account folder>`, a Codex
 session with `CODEX_HOME=<account folder>`, so logins, settings and history are
@@ -35,8 +33,8 @@ Luna is passed at every start ([What Luna passes at every start](#what-luna-pass
   Codex leaves `auth.json` as it is when its own renewal is refused, so a
   Codex account shows signed out only once its tokens are gone or blank.
 - **Rename** on the account's row: the folder is renamed and every
-  chat on it, the agents' list, the settings parent and what Skills &
-  instructions knows of its copies follow. Not while a chat
+  chat on it, the agents' list, the settings parent and what Library
+  knows of its copies follow. Not while a chat
   or background helper on it is running. An account's name cannot end in a dot
   or a space.
 - **Agents' use:** every account is available to agents unless switched off:
@@ -98,7 +96,7 @@ Luna writes the CLI's own trust bit for a folder before a session starts:
 `--worktree`, and Codex follows its trust screen with a Windows sandbox
 question. Codex can also be trusted for one run (`-c projects=…`), which writes
 nothing: background Codex helpers are trusted that way wherever they are sent,
-and so is any Codex session under a folder in Settings → Agents & trust →
+and so is any Codex session under a folder in Settings → Agents →
 Trusted folders. Codex matches trust by the exact path, so a parent folder in its
 config would not do.
 

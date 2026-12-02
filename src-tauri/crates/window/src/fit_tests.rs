@@ -95,7 +95,6 @@ const ALWAYS: &[&str] = &[
     "status-background",
     "status-accounts",
     "status-power",
-    "status-settings",
 ];
 
 /// AppKit draws its own caption buttons outside GPUI's selector tree.
@@ -134,7 +133,7 @@ const OPENS: &[Opens] = &[
     popup("pane-menu", "menu-delete", "pane-menu"),
     popup("pane-menu-bottom", "menu-delete", "pane-menu"),
     popup("peek-menu", "menu-delete", "pane-menu"),
-    popup("title-menu", "title-library", "title-menu-list"),
+    popup("title-menu", "title-settings", "title-menu-list"),
     opens("sidebar-rename", "rename-input"),
     popup("status-update-panel", "update-install", "update-panel"),
     popup("status-update-unsaved", "update-retry", "update-panel"),
@@ -153,7 +152,6 @@ const OPENS: &[Opens] = &[
     popup("settings", "settings-close", "settings"),
     popup("settings-chats", "settings-close", "settings"),
     popup("settings-agents", "settings-close", "settings"),
-    popup("settings-clis", "settings-close", "settings"),
     popup("settings-updates", "settings-close", "settings"),
     popup("settings-update-confirm", "update-install", "update-panel"),
     popup("accounts", "accounts-add", "accounts"),

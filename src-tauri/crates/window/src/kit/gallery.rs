@@ -42,7 +42,7 @@ pub fn gallery(p: &Palette) -> impl IntoElement {
         .child(check("k-c3", p, "Off", true, false, none()))
         .child(switch("k-t1", p, true, true, none()))
         .child(switch("k-t2", p, false, true, none()))
-        .child(stepper("k-step", p, "12", true, none(), none()));
+        .child(stepper("k-step", p, "12", Some(none()), Some(none())));
     let drop = Dropdown {
         id: "k-drop".into(),
         face: "Opus · medium".into(),
@@ -111,13 +111,9 @@ pub fn gallery(p: &Palette) -> impl IntoElement {
         p,
         u(180.),
         vec![
-            Line::Item(MenuItem::new("k-m1", "Library", none())),
-            Line::Item(MenuItem::new("k-m2", "Accounts", none())),
-            Line::Rule,
-            Line::Heading("Theme".into(), None),
-            Line::Item(MenuItem::new("k-m3", "System", none()).ticked(true).indent(true)),
-            Line::Item(MenuItem::new("k-m4", "Dark", none()).indent(true)),
-            Line::Item(MenuItem::new("k-m5", "Off", none()).enabled(false).indent(true)),
+            Line::Item(MenuItem::new("k-m1", "Accounts", none())),
+            Line::Item(MenuItem::new("k-m2", "Library", none())),
+            Line::Item(MenuItem::new("k-m-settings", "Settings", none())),
         ],
     );
     let lines: Vec<Div> = (1..=14).map(|i| div().child(format!("A line of a scrolling area, number {i}"))).collect();
@@ -150,6 +146,7 @@ pub fn gallery(p: &Palette) -> impl IntoElement {
         .child(window_buttons)
         .child(section(p, "Cards, lists and menus"))
         .child(cards)
+        .child(setting_row("k-setting-row", p, true, "Window scale", "The window and terminal size.", face(p, "100%")))
         .child(div().flex().gap(u(16.)).items_start().child(source).child(menu));
     div().absolute().top_0().left_0().size_full().p(u(16.)).bg(p.ground).text_color(p.text).occlude().child(frame(
         p,

@@ -30,7 +30,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// The commands the panels name, beside `cmd::ALL` and the desktop's (a test
@@ -413,14 +412,8 @@ impl gpui::Global for Layer {}
 impl PanelLayer {
     pub fn new(models: Models, cx: &mut Context<Self>) -> PanelLayer {
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
-        let me = cx.weak_entity();
-        cx.set_global(Layer(me.clone()));
-        // The status bar's Settings button.
-        models.workspace.update(cx, |w, _| {
-            w.seams.settings = Some(Rc::new(move |window, cx| {
-                let _ = me.update(cx, |l, cx| l.open(Panel::Settings, window, cx));
-            }));
-        });
+        let layer = Layer(cx.weak_entity());
+        cx.set_global(layer);
         PanelLayer { models, open: None, focus: cx.focus_handle() }
     }
 
@@ -441,7 +434,11 @@ impl PanelLayer {
             Panel::Settings => Open::Settings(cx.new(|cx| SettingsPanel::new(models, layer, window, cx))),
             Panel::Accounts => Open::Accounts(cx.new(|cx| AccountsPanel::new(models, layer, window, cx))),
         });
-        self.focus.focus(window, cx);
+        let focus = match &self.open {
+            Some(Open::Settings(v)) => v.read(cx).focus.clone(),
+            _ => self.focus.clone(),
+        };
+        focus.focus(window, cx);
         cx.notify();
     }
 
@@ -633,7 +630,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         }
         ("page", Some(Open::Settings(v))) => match crate::settings::Page::ALL.into_iter().find(|p| p.key() == rest) {
             Some(page) => {
-                v.clone().update(cx, |v, cx| v.show_page(page, cx));
+                v.clone().update(cx, |v, cx| v.jump_to(page, false, cx));
                 true
             }
             None => false,

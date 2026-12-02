@@ -191,6 +191,16 @@ impl Palette {
         }
     }
 
+    /// Settings' descriptions and group labels use the mockup's muted text.
+    pub(crate) fn settings_text(&self) -> Hsla {
+        c(if self.dark { gb::LIGHT4 } else { gb::DARK3 })
+    }
+
+    pub(crate) fn settings_hover(&self) -> Hsla {
+        // A softer hover step keeps the muted text readable on the card.
+        crate::kit::paint::mix(self.surface, self.raise, if self.dark { 0.1 } else { 0.5 })
+    }
+
     pub fn of(dark: bool) -> Palette {
         if dark { Palette::dark() } else { Palette::light() }
     }
@@ -322,6 +332,16 @@ mod tests {
             assert!(contrast(p.sel_fg, p.sel_bg) >= 4.5, "{p:?}");
             for fill in [p.ok, p.attention, p.info, p.error] {
                 assert!(contrast(p.on_status, fill) >= 4.5, "{fill:?} in {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_muted_text_meets_aa_on_cards_and_hovered_rows() {
+        for p in [Palette::dark(), Palette::light()] {
+            for fill in [p.surface, p.settings_hover(), p.ground] {
+                let ratio = contrast(p.settings_text(), fill);
+                assert!(ratio >= 4.5, "Settings text, dark={}: {ratio:.2}:1", p.dark);
             }
         }
     }

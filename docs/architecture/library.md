@@ -32,7 +32,7 @@ User-facing behavior: [user guide](../user-guide/library.md).
 | `library/overview.rs` | what the window is shown |
 | `library/commands.rs` | the window's commands |
 | `library/system.rs` | the system texts (the roles' defaults and the note): each resolved, Luna's own or the override in `system/`; the override read, written, compared and sent to the backups; 0.21's overrides of `note-lead` and `note-helper` made `note`'s as a core starts (`merge_old_notes`) |
-| `src-tauri/crates/window/src/library/` | the Skills & instructions panel, reach and role controls, folder overrides, system texts and editor |
+| `src-tauri/crates/window/src/library/` | the Library panel, reach and role controls, folder overrides, system texts and editor |
 
 ## Reaches
 

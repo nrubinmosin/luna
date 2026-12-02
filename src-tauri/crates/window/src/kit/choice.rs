@@ -72,9 +72,10 @@ pub fn switch(id: &str, p: &Palette, on: bool, enabled: bool, on_click: OnClick)
 }
 
 /// A stepper: a number between a minus and a plus, in one well.
-#[cfg_attr(not(feature = "shots"), allow(dead_code))]
-pub fn stepper(id: &str, p: &Palette, value: impl Into<SharedString>, enabled: bool, dec: OnClick, inc: OnClick) -> Stateful<Div> {
-    let part = |key: &str, label: &'static str, on_click: OnClick| {
+pub fn stepper(id: &str, p: &Palette, value: impl Into<SharedString>, dec: Option<OnClick>, inc: Option<OnClick>) -> Stateful<Div> {
+    let text = if dec.is_some() || inc.is_some() { p.text } else { disabled_text(p) };
+    let part = |key: &str, label: &'static str, on_click: Option<OnClick>| {
+        let enabled = on_click.is_some();
         let g = Gel::neutral(p);
         let sel = format!("{id}-{key}");
         let face = div()
@@ -89,7 +90,7 @@ pub fn stepper(id: &str, p: &Palette, value: impl Into<SharedString>, enabled: b
             .font_weight(FontWeight::BOLD)
             .child(gel(g, r()).enabled(enabled).hover())
             .child(div().relative().child(label));
-        div().id(id_of(&sel)).selector(move || sel.clone()).child(face).when(enabled, |d| {
+        div().id(id_of(&sel)).selector(move || sel.clone()).child(face).when_some(on_click, |d, on_click| {
             d.on_click(move |_: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 on_click(window, cx)
@@ -109,6 +110,6 @@ pub fn stepper(id: &str, p: &Palette, value: impl Into<SharedString>, enabled: b
         .bg(p.well)
         .shadow(sunk(p))
         .child(part("dec", "−", dec))
-        .child(div().w(u(50.)).flex().justify_center().font_weight(FontWeight::BOLD).text_color(p.text).child(value.into()))
+        .child(div().w(u(50.)).flex().justify_center().font_weight(FontWeight::BOLD).text_color(text).child(value.into()))
         .child(part("inc", "+", inc))
 }

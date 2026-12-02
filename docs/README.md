@@ -8,7 +8,7 @@
   clipboard and terminal input
 - [Accounts](user-guide/accounts.md): account folders, live limits, trust,
   what Luna passes at every start, shared settings
-- [Skills and instructions](user-guide/library.md): the library, reaches,
+- [Library](user-guide/library.md): skills and instructions, reaches,
   folder overrides, managed copies
 - [Sessions and cleanup](user-guide/sessions.md): the core, quitting, restarts,
   orphans, the log

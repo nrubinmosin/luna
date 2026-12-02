@@ -50,9 +50,9 @@ can type into it and answer its model's questions with `scope: "all"`
   `DONE`, `BLOCKED`, `QUESTION`, `FAILED` or `PLAN`. Once they are all done and
   it has said nothing, Luna wakes the lead itself, once, and its parent hears
   what came of that, or that it seems stuck.
-- **Delegates' auto-compaction** in Settings → Agents & trust → Helpers
-  sets a value in tokens at each delegate CLI start, including resumes.
-  The default is 400,000. Off leaves compaction to the CLI's own settings.
+- **Delegates' auto-compaction** in Settings → Agents → Helpers starts on
+  **CLI default**, which leaves compaction to each CLI.
+  Custom sets the limit at each delegate CLI start, including resumes.
   Codex starts a process for each turn. Claude Code can take follow-up turns
   in the same process, so a change in Luna takes effect at its next CLI
   start. Claude Code compacts roughly 33,000 tokens below the selected
@@ -174,7 +174,7 @@ can type into it and answer its model's questions with `scope: "all"`
   view says the same above its conversation.
 - Each of your chats has a number of places for the sessions at work under
   it, its helpers' helpers included: 16 unless you change it in Settings →
-  Agents & trust → Helpers (1 to 64). Only a helper at work takes a place: a
+  Agents → Helpers (1 to 64). Only a helper at work takes a place: a
   turn running or waiting on a question, and a spawn under way. A helper
   between turns takes none, even with a background command it left running,
   so a chat may keep more helpers than it has places. `luna_session_get` with

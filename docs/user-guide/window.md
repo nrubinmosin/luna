@@ -158,8 +158,7 @@ no free pane grows the board by one pane, up to four, and taking a chat off
 the board shrinks it), and the theme. In a window narrower than 980 px the
 captions "Board" and "Panes" go and Auto-tile and the theme button say less
 (Auto-tile is pressed in while on), so every button stays in reach at the
-smallest size. **Menu** opens the library (Library) and the Accounts window;
-Settings is on the status bar. In a window narrower than 800 px, Clear board
+smallest size. **Menu** opens Accounts, Library, and Settings. In a window narrower than 800 px, Clear board
 and Auto-tile move into Menu too. A board's or a layout's button names itself (and the layout's
 key) when the pointer rests on it. You can click any board's button, including
 one whose sidebar is empty.
@@ -274,8 +273,7 @@ the update's and the CLIs' chips gather under a **...** button.
   the meters, then every window but the fullest. The numbers are asked for
   about once a minute (less often after an error or a rate limit), one
   account at a time, so the countdowns are up to a minute old; a Refresh or
-  a sign-in in the Accounts window shows here at once. Click the field to
-  open the Accounts window.
+  a sign-in in the Accounts window shows here at once.
 - **A new Luna** (`update 0.20.1`): click for the release notes and what the
   update does to your sessions (the ones it stops, by name, those at work
   first), then **Download and install**, or **Later** to close the panel. The
@@ -316,7 +314,6 @@ the update's and the CLIs' chips gather under a **...** button.
   as none is known. While sessions hold the PC, the tray icon carries a dot
   and its tooltip says so as the chip does (`Luna — awake · 2`); the chip's
   panel names them.
-- **Settings** opens the settings.
 
 Above it, **N orphan sessions** appears only while a session runs that no chat
 reaches (a chat lost to a damaged list, say). **Show** lists them, each with

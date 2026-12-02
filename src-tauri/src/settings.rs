@@ -433,7 +433,7 @@ impl Default for Settings {
             agent_blocked_accounts: Vec::new(),
             provider_account_health: Default::default(),
             max_helpers: crate::agents::spawn::HELPERS_DEFAULT,
-            delegate_auto_compact_tokens: luna_window::DELEGATE_COMPACT_DEFAULT,
+            delegate_auto_compact_tokens: 0,
             settings_parents: SettingsParents::default(),
             settings_sync_on_start: false,
             codex_trusted_roots: Vec::new(),
@@ -682,16 +682,20 @@ mod tests {
             serde_json::from_str(r#"{"maxHelpers": 7, "leadHandoff": {"on": true, "threshold": 60}, "helperContextPct": 40}"#)
                 .expect("a 0.19 file reads");
         assert_eq!(old.max_helpers, 7, "the rest of it as written");
-        assert_eq!(old.delegate_auto_compact_tokens, 400_000, "older settings get the default");
+        assert_eq!(old.delegate_auto_compact_tokens, 0, "a file without the key uses the CLI default");
         let json = serde_json::to_value(&old).unwrap();
         assert!(json.get("helperContextPct").is_none());
         assert!(json.get("leadHandoff").is_none(), "nothing keeps it, so a write leaves it out");
     }
 
     #[test]
-    fn delegate_auto_compaction_keeps_off_and_bounds_token_values() {
-        let off: Settings = serde_json::from_value(serde_json::json!({ "delegateAutoCompactTokens": 0 })).unwrap();
-        assert_eq!(delegate_auto_compact_tokens(off.delegate_auto_compact_tokens), None);
+    fn delegate_auto_compaction_defaults_to_the_cli_and_keeps_saved_values() {
+        assert_eq!(delegate_auto_compact_tokens(Settings::default().delegate_auto_compact_tokens), None);
+        for tokens in [0, 400_000] {
+            let saved: Settings = serde_json::from_value(serde_json::json!({ "delegateAutoCompactTokens": tokens })).unwrap();
+            assert_eq!(saved.delegate_auto_compact_tokens, tokens);
+            assert_eq!(serde_json::to_value(saved).unwrap()["delegateAutoCompactTokens"], tokens);
+        }
         assert_eq!(delegate_auto_compact_tokens(1), Some(100_000));
         assert_eq!(delegate_auto_compact_tokens(449_999), Some(400_000));
         assert_eq!(delegate_auto_compact_tokens(u32::MAX), Some(1_000_000));

@@ -816,11 +816,10 @@ black text; a count with nothing in it is a plain sunken reading.
 | Surface | From the host | Does |
 | --- | --- | --- |
 | Counts | the chats' status in `Workspace` (`shown_status`: the core's lifecycle record of the session from the power state where it has one, given by `Vitals::recount` through `Workspace::set_lives`, else the chat's own; none while the core is not up), the same word a sidebar row and a pane's title show | Waiting calls `Workspace::next_waiting`, as Ctrl+Shift+W does; Background opens the helpers popover for every chat (`Seams::helpers`, plugged by `DialogLayer`) |
-| Accounts | `list_accounts` (the workspace's list), `account_limits` / `codex_limits` per account, and what the Accounts window reads (`Vitals::took_limits`) | the dot, provider tag, name and per window its key (5H, W, a model's initial), meter, percent and time to reset; a click opens the Accounts window (`panels::open`) |
+| Accounts | `list_accounts` (the workspace's list), `account_limits` / `codex_limits` per account, and what the Accounts window reads (`Vitals::took_limits`) | the dot, provider tag, name and per window its key (5H, W, a model's initial), meter, percent and time to reset |
 | Luna update | `update_check` once at start, `update://progress`, `update_download`, `update_install { generation, reason, anyway, core }`, `stop_all_sessions { core, confirmed }`, `update_called_off` | the chip and its confirmation, the bar's own panel, which the Settings' Update... opens too |
 | CLIs | `cli_status` at start and `cli://status` | a chip per provider while its update pass downloads (loud while it is the first) or has failed (a click runs `cli_update_now`) |
 | Power | `power_state` each time the core comes up, `power://state`, `set_keep_awake`, `arm_power_off`, `disarm_power_off`; `tray_awake` goes out | the chip, its panel, the countdown's Cancel (Retry after one that failed); "power: no core" while the core is out of reach |
-| Settings | none | a button that opens the settings panel (`Seams::settings`, plugged by `PanelLayer`) |
 | Orphans | `orphan_sessions { known }` every 30 s while the core is up (the timer runs only then) and the chat list has been read, on a change of the chat list and when the core comes up, one look at a time and given up after 20 s; none while the window is hidden to the tray, one as it is shown again; `kill_orphan { id, start }`, `orphan_live { id, start }`, and `attach` on an adopted pane's first ensure | "N orphan sessions" with Show and Kill all; Show lists each (title, folder, CLI, status, pid) with Adopt and Kill; a kill asks once before it kills, and kills only the sessions it asked about |
 
 The commands are in `status::cmd` and the events in `status::event`
@@ -1076,14 +1075,11 @@ the install again, except a refusal because another offer is up now
 list is written as memory has it, and a place held back is kept. The tests
 hold each of these paths, the download and the stop included.
 
-**Seams** (`Workspace::seams`, plugged by the slices that own the thing
-behind them): `settings` (the Settings button; `PanelLayer` opens the settings
-panel), `helpers` (the Background count; `DialogLayer` opens the helpers
-popover for every chat). Where a seam is not plugged, what calls for it is
-logged and does nothing. Luna's update has no seam: every install goes
+The Background count uses `Workspace::seams.helpers` to open the helpers
+popover for every chat through `DialogLayer`. Every install goes
 through the bar's update panel and `Vitals::install`, so each one freezes
 the list, stops the sessions for another core and has the write confirmed
-before the installer starts. The Settings' Updates page shows the bar's
+before the installer starts. The Settings Updates section shows the bar's
 `Update` as it stands, its Check is `Vitals::check`, and its Update... (or
 Choose... for an install refused as unsaved) closes the settings panel and
 opens the bar's panel (`Vitals::open_update`): one confirmation.
@@ -1391,15 +1387,10 @@ the editor's text is replaced or closed goes through that one question
 Back to Luna's..., Make it the override..., Add folder..., the library's
 folder changed or set back to Luna's own (which then leaves nothing picked
 and nothing in the editor), restoring a draft, and Esc. The editor takes no
-input until its file is read. The title bar's Menu lists Library and Accounts and opens
-one with `panels::open`, which the demo scenes and the test build's driver
-(below) call too. Settings opens from the status bar.
-They are in a menu, not buttons, for the bar's width: with the Menu it
-needed about 930 px (measured in the shots at 1000), a little over the
-smallest window's 900, which the status bar taking the theme button and
-Settings is to bring back under. The layer
-starts below the title bar, so the window's own buttons and the Menu stay
-in reach, and the Menu switches panels.
+input until its file is read. The title bar's Menu opens Accounts, Library,
+and Settings through `panels::open`. The demo scenes and the test driver use
+the same entry point. The layer starts below the title bar, keeping the
+Menu and the window controls reachable while a panel is open.
 
 Each panel has its own module. The host dispatch test in `native.rs`
 checks its commands (`panels::cmd`) alongside `cmd::ALL`.
@@ -1407,8 +1398,21 @@ checks its commands (`panels::cmd`) alongside `cmd::ALL`.
 | Module | Shows | Commands |
 | --- | --- | --- |
 | `library/` | the library's folder and its sync; its instructions, skills, system texts and folders in a list; the one picked: whom it is meant for (`reach_items`), whose sessions it is for (chats, leads, helpers), what each account and folder gets, and its file in gpui-component's editor (Markdown highlighted by tree-sitter, a steady caret) | `library_*`, `set_library_draft` (sent) |
-| `settings/` | General (sound, the accounts folder), Chats (the new chat's boxes, copy on select for both CLIs), Agents & trust (helpers, trusted folders), CLIs (version, Check, Roll back, what the automatic rollback turned away; no other version is chosen here, ADR-0030), Updates (Luna's, as the status bar has it, Update... opening the bar's confirmation; the core's restart) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
+| `settings/` | General (scale, frost, sound, G-SYNC prompts), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
 | `accounts/` | each account with its CLI, plan and limits; add, rename, delete, sign in, and the switch that keeps agents off it (below); the parent account whose settings the others copy | `list_accounts`, `create_account`, `rename_account` and `sync_settings_now` (the core's), `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync's, `agent_blocked_accounts` and `set_agent_account` (the row's switch for agents), `ensure_*_session` and `kill_session` for the login |
+
+Settings lays out all four cards in one Aqua scroller. The selected item
+comes from the scroll handle's measured card positions. Wheel and scrollbar
+movement update it after layout. The buttons animate the offset over 350 ms
+and align to the section immediately with reduced motion. The extra space
+after Updates lets its header reach the top. Below 900 logical pixels at
+100% window scale, the navigation narrows and the ten scale choices move
+below their description.
+Descriptions wrap beside their controls, and labels that run out of room
+show their full text on hover. The muted text meets 4.5:1 on the cards and
+hovered rows in both themes.
+The updates preserve the existing install and rollback confirmations, and
+the core restart uses the same direct action as the core banner.
 
 The host answers them in native/panels.rs over the functions that do the
 work, each path argument read through boundary.rs's `AbsPath`,
@@ -1556,7 +1560,7 @@ The test build's driver (`drive.rs`, compiled in under `luna_test` alone):
 (`keys ctrl-s`, `text ...`) and the panels' own lines (`panel library`,
 `select skill review`, `new instructions <name>`, `rename skill <from>
 <to>`, `save`, `reload`, `overwrite`, `restore`, `source <folder>|default`,
-`sync`, `page clis`, `setting sound off`, `cli-check claude`, `add-account
+`sync`, `page updates`, `setting sound off`, `cli-check claude`, `add-account
 claude <name>`, `delete <n>`, `signin <n>` (the nth account's login
 terminal), `yes` for the library's and the accounts' questions;
 `panels::drive`), so a smoke run drives the background window
@@ -2108,3 +2112,5 @@ work:
   AppKit's Reduce Motion setting at startup and after their change
   notifications. The Linux build uses GPUI's default while it has no
   GTK/GNOME settings-change integration.
+- Settings shows the NVIDIA G-SYNC prompt preference on Windows. The
+  Frosted title bar switch depends on the desktop host's capability check.

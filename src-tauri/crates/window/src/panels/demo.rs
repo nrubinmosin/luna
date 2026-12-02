@@ -107,7 +107,7 @@ pub fn answer_all(host: &FakeHost) {
     host.answer(cmd::GET_ACCOUNTS_ROOT, json!({ "path": "C:\\Users\\me\\luna-accounts", "isDefault": true }));
     host.answer(cmd::SET_ACCOUNTS_ROOT, json!({ "path": "D:\\accounts", "isDefault": false }));
     let helpers = json!({ "maxHelpers": 16, "min": 1, "max": 64,
-        "delegateAutoCompactTokens": crate::settings::DELEGATE_COMPACT_DEFAULT, "leadHandoff": { "on": true, "threshold": 60 } });
+        "delegateAutoCompactTokens": 0, "leadHandoff": { "on": true, "threshold": 60 } });
     for c in [cmd::HELPER_SETTINGS, cmd::SET_MAX_HELPERS] {
         host.answer(c, helpers.clone());
     }
@@ -203,7 +203,6 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("settings", vec!["panel settings"]),
         ("settings-chats", vec!["panel settings", "page chats"]),
         ("settings-agents", vec!["panel settings", "page agents"]),
-        ("settings-clis", vec!["panel settings", "page clis"]),
         ("settings-updates", vec!["panel settings", "page updates", "update-check"]),
         ("settings-update-confirm", vec!["panel settings", "page updates", "update-check", "update-confirm"]),
         ("accounts", vec!["panel accounts"]),

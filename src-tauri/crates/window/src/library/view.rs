@@ -610,7 +610,7 @@ impl Render for LibraryPanel {
                 .children(error.map(|e| ui::alert(&p, Tone::Trouble, e)))
                 .child(div().flex().flex_1().min_h_0().gap(u(8.)).child(self.list(o, busy, &p, cx)).child(self.detail(o, busy, &p, cx))),
         };
-        let frame = ui::frame(&p, "library", "Skills & instructions", u(960.), close, body).h(u(660.)).relative();
+        let frame = ui::frame(&p, "library", "Library", u(960.), close, body).h(u(660.)).relative();
         let frame = frame.on_action(cx.listener(Self::save));
         match self.ask.clone() {
             Some(ask) => frame.child(self.question(ask, &p, cx).render(&p, "lib-ask")),
