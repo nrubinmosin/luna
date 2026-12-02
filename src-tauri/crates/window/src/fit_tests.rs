@@ -144,8 +144,7 @@ const OPENS: &[Opens] = &[
     popup("library-skill", "lib-save", "library"),
     popup("library-instructions", "lib-save", "library"),
     popup("library-reach", "lib-reach-0", "lib-reach-list"),
-    popup("library-folder", "lib-folder-ins-0", "library"),
-    popup("library-folder-menu", "lib-folder-ins-0-0", "lib-folder-ins-0-list"),
+    popup("library-folder", "lib-folder-remove", "library"),
     popup("library-system", "lib-compare", "library"),
     popup("library-sync", "lib-sync", "library"),
     popup("settings", "settings-close", "settings"),
@@ -221,9 +220,6 @@ impl Reach {
 /// The drop-downs whose face scrolls with what is round it, as `(scene,
 /// face, an item of its list)`: wheeled until the face is cut off by its
 /// view, the list must be gone rather than hang over what is not there.
-/// Each must be scrolled away at one size at least, or the check would pass
-/// on nothing: the library's folder page fits at every size, so the face of
-/// `library-folder-menu` never moves and it is not here.
 const SCROLL_AWAY: &[(&str, &str, &str)] = &[
     ("dialog-new-chat-accounts", "newchat-account", "newchat-account-0"),
     ("dialog-new-chat-models", "newchat-model", "newchat-model-0"),

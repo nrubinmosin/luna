@@ -11,9 +11,6 @@ pub struct FolderInfo {
     /// The accounts whose sessions here get a skill, by the skills it says
     /// anything of.
     pub skills: BTreeMap<String, Reach>,
-    /// The instructions its sessions get in place of their account's, by the
-    /// reach entry they are for; None: none at all.
-    pub instructions: BTreeMap<String, Option<String>>,
     pub found: bool,
     /// The accounts, as `provider/name`, whose sessions here would get each
     /// skill were the folder to say nothing of it (`inherited`); a skill no
@@ -55,6 +52,7 @@ pub struct Overview {
     pub found: bool,
     /// Why the library cannot be used for layout.
     pub source_problem: Option<String>,
+    pub settings_problems: Vec<String>,
     pub removal_confirmation: Option<RemovalConfirmation>,
     pub instructions: Vec<InstructionsInfo>,
     /// The accounts that get no instructions however others reach them.
@@ -105,7 +103,26 @@ pub(super) fn overview_locked(act: bool) -> Result<Overview, String> {
     overview_confirming(act, None)
 }
 
-pub(super) fn overview_confirming(act: bool, confirmation: Option<&str>) -> Result<Overview, String> {
+#[derive(Clone, Copy)]
+pub(super) enum Confirmation<'a> {
+    Token(&'a str),
+    SourceChanged(&'a SelectedSource),
+}
+
+pub(super) struct SelectedSource {
+    root: Dir,
+    path: String,
+    id: String,
+}
+
+pub(super) fn select_source(dirs: &Dirs, save: impl FnOnce() -> Result<(), String>) -> Result<SelectedSource, String> {
+    let root = open_source(dirs, false)?.expect("a required source");
+    let id = root.id().map_err(|error| format!("{}: {error}", dirs.root.display()))?;
+    save()?;
+    Ok(SelectedSource { root, path: ident(&dirs.root), id })
+}
+
+pub(super) fn overview_confirming(act: bool, confirmation: Option<Confirmation<'_>>) -> Result<Overview, String> {
     // A pass goes by settings as the file has them now, or not at all.
     let mut lib = if act { crate::settings::get_checked()?.library } else { crate::settings::get().library };
     let dirs = Dirs::for_source(lib.source.as_deref());
@@ -119,51 +136,91 @@ pub(super) fn overview_confirming(act: bool, confirmation: Option<&str>) -> Resu
 }
 
 pub(super) fn open_source(dirs: &Dirs, first_run: bool) -> Result<Option<Dir>, String> {
-    let Some(_) = list_source(&dirs.root, !first_run)? else { return Ok(None) };
-    Dir::open_followed(&dirs.root).map(Some).map_err(|e| format!("{}: {e}", dirs.root.display()))
+    use std::io::ErrorKind::NotFound;
+    match Dir::open_followed(&dirs.root) {
+        Ok(root) => Ok(Some(root)),
+        Err(e) if e.kind() == NotFound => match std::fs::symlink_metadata(&dirs.root) {
+            Err(e) if e.kind() == NotFound && first_run => Ok(None),
+            Err(e) if e.kind() != NotFound => Err(format!("{}: {e}", dirs.root.display())),
+            _ => Err(missing_folder(&dirs.root)),
+        },
+        Err(e) => Err(format!("{}: {e}", dirs.root.display())),
+    }
 }
+
+#[cfg(test)]
+thread_local! {
+    static INVENTORY_HOOK: std::cell::RefCell<Option<InventoryHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+type InventoryHook = Box<dyn FnMut(bool)>;
 
 fn overview_for(
     dirs: &Dirs,
     lib: LibrarySettings,
     accounts: Vec<AccountInfo>,
     act: bool,
-    confirmation: Option<&str>,
+    confirmation: Option<Confirmation<'_>>,
 ) -> Result<Overview, String> {
     let (first_run, mut ledger, mut source_problem) = match Ledger::for_layout(dirs, act) {
         Ok((bytes, ledger)) => (dirs.is_default && bytes.is_none(), ledger, None),
         Err(e) => (false, Ledger::default(), Some(e)),
     };
-    let root = match open_source(dirs, first_run) {
-        Ok(root) => root,
-        Err(e) => {
-            source_problem.get_or_insert(e);
-            None
+    let ledger_was_read = source_problem.is_none();
+    let selected = match confirmation {
+        Some(Confirmation::SourceChanged(source)) if source.path == ident(&dirs.root) => Some(source),
+        Some(Confirmation::SourceChanged(_)) => return Err("The configured library folder changed during selection".into()),
+        _ => None,
+    };
+    let opened = if selected.is_some() {
+        None
+    } else {
+        match open_source(dirs, first_run) {
+            Ok(root) => root,
+            Err(e) => {
+                source_problem.get_or_insert(e);
+                None
+            }
         }
     };
+    let root = selected.map(|source| &source.root).or(opened.as_ref());
     let mut found = root.is_some();
-    let root_id = root.as_ref().and_then(|root| match root.id() {
-        Ok(id) => Some(id),
-        Err(e) => {
-            source_problem.get_or_insert_with(|| format!("{}: {e}", dirs.root.display()));
-            None
-        }
+    let root_id = selected.map(|source| source.id.clone()).or_else(|| {
+        root.and_then(|root| match root.id() {
+            Ok(id) => Some(id),
+            Err(e) => {
+                source_problem.get_or_insert_with(|| format!("{}: {e}", dirs.root.display()));
+                None
+            }
+        })
     });
-    if let Some(root) = root.as_ref().filter(|_| act && source_problem.is_none()) {
+    let token = match confirmation {
+        Some(Confirmation::Token(token)) => Some(token),
+        _ => None,
+    };
+    let source_changed = selected.is_some();
+    let replaced = root_id.as_deref().and_then(|id| confirm_replacement(dirs, id, ledger.source.as_ref()?));
+    let root_confirmed = replaced.as_ref().is_some_and(|pending| Some(pending.token.as_str()) == token);
+    let replacement_pending = replaced.filter(|_| !source_changed && !root_confirmed);
+    if let Some(root) = root.filter(|_| act && source_problem.is_none() && replacement_pending.is_none()) {
         if let Err(e) = migrate_instructions(dirs, root, ledger.has_instructions()) {
             source_problem = Some(e);
         }
     }
-    let skills = if found { read_skills(dirs, ledger.has_skills()) } else { Ok(BTreeMap::new()) };
-    let instructions = if found { read_instructions(dirs, ledger.has_instructions()) } else { Ok(BTreeMap::new()) };
+    #[cfg(test)]
+    INVENTORY_HOOK.with(|hook| hook.borrow_mut().iter_mut().for_each(|f| f(true)));
+    let skills = root.map_or_else(|| Ok(BTreeMap::new()), |root| read_skills_in(dirs, root, ledger.has_skills()));
+    let instructions = root.map_or_else(|| Ok(BTreeMap::new()), |root| read_instructions_in(dirs, root, ledger.has_instructions()));
+    #[cfg(test)]
+    INVENTORY_HOOK.with(|hook| hook.borrow_mut().iter_mut().for_each(|f| f(false)));
     if let Some(id) = &root_id {
-        // A directory can disappear even after read_dir opened it. Check
-        // the folders with managed copies again before using the inventory.
         let inventory_problem = skills.as_ref().err().or_else(|| instructions.as_ref().err()).cloned().or_else(|| {
-            [(dirs.skills(), ledger.has_skills()), (dirs.instructions(), ledger.has_instructions())]
+            let root = root?;
+            [("skills", dirs.skills(), ledger.has_skills()), (INSTRUCTIONS_DIR, dirs.instructions(), ledger.has_instructions())]
                 .into_iter()
-                .filter(|&(_, required)| required)
-                .find_map(|(path, _)| list_source(&path, true).err())
+                .filter(|&(_, _, required)| required)
+                .find_map(|(name, path, _)| inventory_dir(root, name, &path, true).err())
         });
         if let Err(e) = check_source_identity(dirs, id) {
             found = false;
@@ -172,16 +229,25 @@ fn overview_for(
         source_problem = source_problem.or(inventory_problem);
     }
     let units = if found { units(dirs, &lib, &accounts, &skills, &instructions) } else { Vec::new() };
-    let removal_confirmation = root_id
-        .filter(|_| source_problem.is_none())
-        .and_then(|id| confirm_removal(dirs, &id, &lib, &accounts, &units, &ledger))
-        .filter(|pending| Some(pending.token.as_str()) != confirmation);
-    let lay_out = act && found && source_problem.is_none() && removal_confirmation.is_none();
-    let p = pass(dirs, &accounts, &lib.folders, &units, &mut ledger, lay_out);
+    let ready = root_id.as_deref().filter(|_| source_problem.is_none());
+    let removal_confirmation = ready.and_then(|id| {
+        replacement_pending
+            .or_else(|| confirm_removal(dirs, id, &lib, &accounts, &units, &ledger).filter(|pending| Some(pending.token.as_str()) != token))
+    });
+    let lay_out = act && ready.is_some() && removal_confirmation.is_none();
+    let p = pass(dirs, &accounts, &lib.folders, &units, &instructions, &mut ledger, lay_out);
     if lay_out {
         codex_manifests(&lib, &accounts, &mut ledger);
         prune_folder_dirs(dirs);
+    }
+    // Choosing a source binds the directory we opened, even when its
+    // inventory is incomplete. A later replacement still needs confirmation.
+    let bind = if source_changed && ledger_was_read { root_id.as_deref() } else { ready.filter(|_| lay_out || root_confirmed) };
+    if let Some(id) = bind.filter(|_| act) {
+        ledger.source = Some(SourceIdentity { path: dirs.root.to_string_lossy().into_owned(), id: id.to_string() });
         ledger.save(dirs)?;
+    }
+    if lay_out {
         sweep_backups(dirs);
     }
     // Where instructions do go, a file Luna did not write is the place's own
@@ -197,8 +263,10 @@ fn overview_for(
         })
         .collect();
     let have = |name: &str| instructions.as_ref().map_or(true, |found| found.contains_key(name));
-    let instructions_for =
-        accounts.iter().filter_map(|a| Some((format!("{}/{}", a.provider.as_str(), a.name), chosen(&lib, have, a)?.to_string()))).collect();
+    let instructions_for = accounts
+        .iter()
+        .filter_map(|a| Some((format!("{}/{}", a.provider.as_str(), a.name), chosen(&lib, have, a).ok()??.to_string())))
+        .collect();
     let old_instructions = dirs.root.join(OLD_INSTRUCTIONS);
     let skills: Vec<SkillInfo> = skills
         .unwrap_or_default()
@@ -221,7 +289,6 @@ fn overview_for(
                 .collect(),
             path: f.path.clone(),
             skills: f.skills.clone(),
-            instructions: f.instructions.clone(),
         })
         .collect();
     let overridden = accounts
@@ -237,17 +304,34 @@ fn overview_for(
         i.problem = i.problem.or_else(|| over.remove(name));
         i
     };
+    let settings_problems = lib
+        .instructions
+        .iter()
+        .filter(|(name, _)| laid_into_accounts(&lib, name))
+        .filter_map(|(name, reach)| {
+            Some(format!(
+                "Instructions {name} has an invalid reach. Affected copies are paused. {}",
+                account_instruction_reach(reach).err()?
+            ))
+        })
+        .chain(
+            account_instruction_reach(&lib.no_instructions)
+                .err()
+                .map(|e| format!("The no-instructions reach is invalid. Affected copies are paused. {e}")),
+        )
+        .collect();
     Ok(Overview {
         root: dirs.root.to_string_lossy().into_owned(),
         is_default: lib.source.is_none(),
         found,
         source_problem,
+        settings_problems,
         removal_confirmation,
         instructions: instructions.as_ref().map(|i| i.iter().map(|(name, text)| info(name, text)).collect()).unwrap_or_default(),
         instructions_for,
         old_instructions: old_instructions.is_file().then(|| old_instructions.to_string_lossy().into_owned()),
         skills,
-        no_instructions: lib.no_instructions,
+        no_instructions: account_instruction_reach(&lib.no_instructions).unwrap_or_default().to_vec(),
         accounts,
         folders,
         places: p.places,
@@ -261,7 +345,7 @@ fn overview_for(
     })
 }
 
-fn check_source_identity(dirs: &Dirs, id: &str) -> Result<(), String> {
+pub(super) fn check_source_identity(dirs: &Dirs, id: &str) -> Result<(), String> {
     let current = open_source(dirs, false)?.expect("a required source");
     let current_id = current.id().map_err(|e| format!("{}: {e}", dirs.root.display()))?;
     if current_id != id {
@@ -276,6 +360,34 @@ pub struct RemovalConfirmation {
     pub(super) message: String,
 }
 
+fn confirm_replacement(dirs: &Dirs, id: &str, old: &SourceIdentity) -> Option<RemovalConfirmation> {
+    let path = ident(&dirs.root);
+    if source_matches(dirs, id, old) {
+        return None;
+    }
+    let noted = serde_json::to_vec(&("source replacement", path, ident(Path::new(&old.path)), &old.id, id)).expect("strings serialize");
+    let token = sha256_hex(&noted);
+    let message = format!(
+        "The library folder {} is a different folder than last time. Nothing is laid out until you confirm with Sync.",
+        dirs.root.display()
+    );
+    Some(RemovalConfirmation { token, message })
+}
+
+pub(super) fn source_matches(dirs: &Dirs, id: &str, source: &SourceIdentity) -> bool {
+    id == source.id && ident(&dirs.root) == ident(Path::new(&source.path))
+}
+
+pub(super) fn confirmed_source(dirs: &Dirs) -> Option<(Dir, String)> {
+    let (_, ledger) = Ledger::read(dirs).ok()?;
+    let root = Dir::open_followed(&dirs.root).ok()?;
+    let id = root.id().ok()?;
+    if ledger.source.as_ref().is_some_and(|source| !source_matches(dirs, &id, source)) {
+        return None;
+    }
+    Some((root, id))
+}
+
 /// Confirm only the set of old copies shown for this particular source.
 fn confirm_removal(
     dirs: &Dirs,
@@ -285,6 +397,11 @@ fn confirm_removal(
     units: &[Unit],
     ledger: &Ledger,
 ) -> Option<RemovalConfirmation> {
+    let frozen_instructions: BTreeSet<_> = accounts
+        .iter()
+        .filter(|a| frozen_instructions(lib, a).is_some())
+        .map(|a| ident(&Path::new(&a.path).join(instructions_name(a.provider))))
+        .collect();
     let mut kinds = Vec::new();
     let mut selection = Vec::new();
     for (file, kind) in [(false, "skill copies"), (true, "instructions copies")] {
@@ -293,7 +410,12 @@ fn confirm_removal(
         if units.iter().any(|u| u.file == file && u.source.is_ok()) {
             continue;
         }
-        let copies: Vec<_> = ledger.written.iter().filter(|(_, h)| is_file(h) == file).map(|(path, _)| path).collect();
+        let copies: Vec<_> = ledger
+            .written
+            .iter()
+            .filter(|(path, h)| is_file(h) == file && (!file || !frozen_instructions.contains(&ident(Path::new(path)))))
+            .map(|(path, _)| path)
+            .collect();
         if copies.iter().any(|path| top_of(dirs, accounts, &lib.folders, Path::new(path)).is_some()) {
             kinds.push(kind);
             selection.extend(copies);
@@ -406,6 +528,334 @@ mod tests {
         assert_eq!(o.source_problem, Some(missing_folder(&configured.root)));
     }
 
+    fn replace_source(f: &Fixture, backup: &str) {
+        fs::rename(&f.dirs.root, f.base.join(backup)).unwrap();
+        f.skill("review", "Replacement.");
+    }
+
+    #[test]
+    fn a_replaced_root_with_a_wanted_skill_waits_for_matching_confirmation() {
+        let f = Fixture::new("source-replaced");
+        f.skill("review", "Original.");
+        f.skill("notes", "Write notes.");
+        let lib = LibrarySettings { skills: skills(&["review", "notes"]), ..Default::default() };
+        assert_eq!(run(&f, &lib, true).written.len(), 6);
+        let ledger = fs::read(f.dirs.ledger()).unwrap();
+
+        replace_source(&f, "original");
+        let first = run(&f, &lib, false).removal_confirmation.unwrap();
+        assert!(first.message.contains("a different folder than last time"));
+        let o = run(&f, &lib, true);
+        assert_eq!(o.removal_confirmation.unwrap().token, first.token);
+        assert!(o.written.is_empty() && o.removed.is_empty());
+        assert_eq!(fs::read(f.dirs.ledger()).unwrap(), ledger);
+        assert!(f.read(1, "skills/review/SKILL.md").contains("Original."));
+        assert!(f.read(1, "skills/notes/SKILL.md").contains("Write notes."));
+
+        let confirm = |token| overview_for(&f.dirs, lib.clone(), f.accounts.clone(), true, Some(Confirmation::Token(token))).unwrap();
+        replace_source(&f, "first-replacement");
+        let o = confirm(&first.token);
+        assert!(o.written.is_empty() && o.removed.is_empty());
+        let second = o.removal_confirmation.unwrap();
+        assert_ne!(second.token, first.token);
+        let o = confirm(&second.token);
+        assert!(o.removal_confirmation.is_none());
+        assert_eq!((o.written.len(), o.removed.len()), (3, 3));
+        assert!(f.read(1, "skills/review/SKILL.md").contains("Replacement."));
+        assert!(run(&f, &lib, true).removal_confirmation.is_none());
+    }
+
+    #[test]
+    fn choosing_the_source_again_rebinds_its_identity() {
+        let f = Fixture::new("source-rebind");
+        f.skill("review", "Original.");
+        let lib = LibrarySettings { skills: skills(&["review"]), ..Default::default() };
+        run(&f, &lib, true);
+
+        replace_source(&f, "original");
+        assert!(run(&f, &lib, false).removal_confirmation.is_some());
+        let selected = select_source(&f.dirs, || Ok(())).unwrap();
+        let o = overview_for(&f.dirs, lib.clone(), f.accounts.clone(), true, Some(Confirmation::SourceChanged(&selected))).unwrap();
+        assert!(o.removal_confirmation.is_none());
+        assert_eq!(o.written.len(), 3);
+        assert!(run(&f, &lib, true).removal_confirmation.is_none());
+    }
+
+    #[test]
+    fn choosing_an_incomplete_source_binds_it_before_any_inventory_can_be_used() {
+        let f = Fixture::new("source-select-incomplete");
+        f.skill("review", "Original.");
+        f.skill("notes", "Keep notes.");
+        let lib = LibrarySettings { skills: skills(&["review", "notes"]), ..Default::default() };
+        assert_eq!(run(&f, &lib, true).written.len(), 6);
+        let b = Dirs { root: f.base.join("b"), data: f.dirs.data.clone(), is_default: false };
+        fs::create_dir(&b.root).unwrap();
+        let set = |confirmation| overview_for(&b, lib.clone(), f.accounts.clone(), true, confirmation).unwrap();
+        let selected = select_source(&b, || Ok(())).unwrap();
+        let o = overview_for(&b, lib.clone(), f.accounts.clone(), true, Some(Confirmation::SourceChanged(&selected))).unwrap();
+        assert_eq!(o.source_problem, Some(missing_folder(&b.skills())));
+        let binding = Ledger::load(&b).source.unwrap();
+        assert_eq!(Path::new(&binding.path), b.root);
+        assert_eq!(binding.id, Dir::open_followed(&b.root).unwrap().id().unwrap());
+        drop(selected);
+
+        fs::rename(&b.root, f.base.join("b-before")).unwrap();
+        write_file(&b.skills().join("review/SKILL.md"), b"Replacement.").unwrap();
+        let o = set(None);
+        assert!(o.removal_confirmation.is_some());
+        assert!(o.written.is_empty() && o.removed.is_empty());
+        assert!(f.read(1, "skills/review/SKILL.md").contains("Original."));
+        assert!(f.read(1, "skills/notes/SKILL.md").contains("Keep notes."));
+    }
+
+    #[test]
+    fn an_unbound_path_requires_confirmation_unless_chosen_explicitly() {
+        let f = Fixture::new("source-new-path");
+        f.skill("review", "Original.");
+        let lib = LibrarySettings { skills: skills(&["review"]), ..Default::default() };
+        run(&f, &lib, true);
+        let b = Dirs { root: f.base.join("b"), data: f.dirs.data.clone(), is_default: false };
+        write_file(&b.skills().join("review/SKILL.md"), b"Chosen.").unwrap();
+        let set = |confirmation| overview_for(&b, lib.clone(), f.accounts.clone(), true, confirmation).unwrap();
+        let pending = set(None);
+        assert!(pending.removal_confirmation.is_some() && pending.written.is_empty());
+        let selected = select_source(&b, || Ok(())).unwrap();
+        let accepted = set(Some(Confirmation::SourceChanged(&selected)));
+        assert!(accepted.removal_confirmation.is_none());
+        assert_eq!(accepted.written.len(), 3);
+        assert_eq!(Path::new(&Ledger::load(&b).source.unwrap().path), b.root);
+    }
+
+    #[test]
+    fn a_replacement_confirmation_does_not_confirm_removing_all_copies() {
+        let f = Fixture::new("source-two-confirmations");
+        f.skill("review", "Original.");
+        let lib = LibrarySettings { skills: skills(&["review"]), ..Default::default() };
+        run(&f, &lib, true);
+        fs::rename(&f.dirs.root, f.base.join("original")).unwrap();
+        fs::create_dir_all(f.dirs.skills()).unwrap();
+
+        let replace = run(&f, &lib, false).removal_confirmation.unwrap();
+        let confirm = |token| overview_for(&f.dirs, lib.clone(), f.accounts.clone(), true, Some(Confirmation::Token(token))).unwrap();
+        let o = confirm(&replace.token);
+        assert!(o.removed.is_empty());
+        assert_eq!(Ledger::load(&f.dirs).source.unwrap().id, Dir::open_followed(&f.dirs.root).unwrap().id().unwrap());
+        let removal = o.removal_confirmation.unwrap();
+        assert!(removal.message.contains("removal of copies"));
+        assert_ne!(removal.token, replace.token);
+        assert_eq!(confirm(&removal.token).removed.len(), 3);
+    }
+
+    #[test]
+    fn inventory_reads_stay_on_the_held_root_when_a_link_flips_and_flips_back() {
+        let f = Fixture::new("source-aba");
+        f.skill("review", "Original.");
+        f.skill("notes", "Keep notes.");
+        let b = f.base.join("replacement");
+        write_file(&b.join("skills/review/SKILL.md"), b"Wrong tree.").unwrap();
+        write_file(&b.join("instructions/main.md"), b"Wrong instructions.").unwrap();
+        f.instructions(FIRST_INSTRUCTIONS, "Original instructions.");
+        let link = f.base.join("active");
+        link_dir(&link, &f.dirs.root);
+        let linked = Dirs { root: link.clone(), data: f.dirs.data.clone(), is_default: false };
+        fs::create_dir_all(&linked.data).unwrap();
+        let lib = LibrarySettings { skills: skills(&["review", "notes"]), instructions: first(all()), ..Default::default() };
+        let run = || overview_for(&linked, lib.clone(), f.accounts.clone(), true, None).unwrap();
+        assert_eq!(run().written.len(), 9);
+        f.skill("review", "Updated original.");
+        f.instructions(FIRST_INSTRUCTIONS, "Updated instructions.");
+        let a = f.dirs.root.clone();
+        INVENTORY_HOOK.with(|hook| {
+            hook.replace(Some(Box::new(move |before| {
+                unlink_dir(&link);
+                link_dir(&link, if before { &b } else { &a });
+            })));
+        });
+        let o = run();
+        INVENTORY_HOOK.with(|hook| hook.replace(None));
+        assert!(o.source_problem.is_none() && o.removal_confirmation.is_none());
+        assert_eq!((o.written.len(), o.removed.len()), (6, 0));
+        assert!(f.read(1, "skills/review/SKILL.md").contains("Updated original."));
+        assert!(f.read(1, "skills/notes/SKILL.md").contains("Keep notes."));
+        assert_eq!(f.read(1, "AGENTS.md"), "Updated instructions.");
+    }
+
+    #[test]
+    fn sessions_get_no_role_instructions_or_folder_plugins_from_an_unconfirmed_root() {
+        let f = Fixture::new("source-session");
+        f.skill("review", "Original skill.");
+        f.instructions(FIRST_INSTRUCTIONS, "Original instructions.");
+        let folder = f.base.join("project");
+        fs::create_dir(&folder).unwrap();
+        let folder = folder.to_string_lossy().into_owned();
+        let mut lib = LibrarySettings {
+            folders: vec![LibraryFolder { path: folder.clone(), skills: skills(&["review"]), ..Default::default() }],
+            instructions: first(all()),
+            ..Default::default()
+        };
+        lib.audience.instructions.insert(FIRST_INSTRUCTIONS.into(), Audience::CHATS);
+        run(&f, &lib, true);
+        let args = |i: usize| folder_args(&f.dirs, &lib, &f.accounts[i], &folder, Role::Chat);
+        assert_eq!(args(0).plugins.len(), 1);
+        assert_eq!(args(1).role_entries.len(), 1);
+        assert!(!args(1).args.is_empty());
+        replace_source(&f, "original");
+        f.instructions(FIRST_INSTRUCTIONS, "Replacement instructions.");
+        for i in [0, 1] {
+            assert_eq!(args(i), SessionSkills::default());
+        }
+    }
+
+    #[test]
+    fn a_hand_edited_account_exclusion_is_frozen_and_reported() {
+        let f = Fixture::new("source-invalid-reach");
+        f.instructions("main", "Valid instructions.");
+        f.instructions("invalid", "Should not be laid out.");
+        let lib: LibrarySettings = serde_json::from_str(
+            r#"{"instructions":{"main":["all"],"invalid":["codex","!claude"]},"noInstructions":["all","!codex/home"]}"#,
+        )
+        .unwrap();
+        let o = run(&f, &lib, true);
+        assert_eq!(o.settings_problems.len(), 2);
+        assert!(o.settings_problems.iter().any(|problem| problem.contains("Instructions invalid")));
+        assert!(o.settings_problems.iter().any(|problem| problem.contains("no-instructions")));
+        assert!(o.instructions_for.is_empty());
+        assert!(o.written.is_empty());
+        assert!(!f.account(1).join("AGENTS.md").exists());
+    }
+
+    #[test]
+    fn invalid_instruction_reaches_freeze_existing_account_copies_and_their_ledger() {
+        for (tag, no_instructions, fallback) in [("removal", false, false), ("replacement", false, true), ("no-instructions", true, true)] {
+            let f = Fixture::new(&format!("source-invalid-{tag}"));
+            f.instructions("work", "Original work.");
+            f.instructions("main", "Replacement.");
+            let mut lib = LibrarySettings::default();
+            lib.instructions.insert("work".into(), reach(&["codex/home"]));
+            assert_eq!(run(&f, &lib, true).written.len(), 1);
+            let ledger = fs::read(f.dirs.ledger()).unwrap();
+
+            if no_instructions {
+                lib.no_instructions = reach(&["codex/home", "!claude"]);
+                f.instructions("work", "Updated work.");
+            } else {
+                lib.instructions.insert("work".into(), reach(&["codex/home", "!claude"]));
+            }
+            if fallback {
+                lib.instructions.insert("main".into(), reach(&["codex"]));
+            }
+            let o = run(&f, &lib, true);
+            assert!(o.removal_confirmation.is_none(), "{tag}");
+            assert!(!o.settings_problems.is_empty(), "{tag}");
+            assert!(o.written.is_empty() && o.removed.is_empty(), "{tag}");
+            assert_eq!(f.read(1, "AGENTS.md"), "Original work.", "{tag}");
+            assert_eq!(fs::read(f.dirs.ledger()).unwrap(), ledger, "{tag}");
+
+            lib.no_instructions.clear();
+            lib.instructions.insert("work".into(), reach(&["codex/home"]));
+            f.instructions("work", "Repaired work.");
+            assert_eq!(run(&f, &lib, true).written.len(), 1, "{tag}");
+            assert_eq!(f.read(1, "AGENTS.md"), "Repaired work.", "{tag}");
+        }
+    }
+
+    #[test]
+    fn selecting_an_unavailable_source_cannot_redirect_a_ledger_from_before_bindings() {
+        let f = Fixture::new("source-select-absent");
+        f.skill("review", "Original.");
+        f.skill("notes", "Keep notes.");
+        let mut lib = LibrarySettings {
+            source: Some(f.dirs.root.to_string_lossy().into_owned()),
+            skills: skills(&["review", "notes"]),
+            ..Default::default()
+        };
+        assert_eq!(run(&f, &lib, true).written.len(), 6);
+        let mut old = Ledger::load(&f.dirs);
+        old.source = None;
+        old.save(&f.dirs).unwrap();
+        let settings_path = f.dirs.data.join("settings.json");
+        fs::write(&settings_path, serde_json::to_vec(&lib).unwrap()).unwrap();
+        let b = Dirs { root: f.base.join("unavailable"), data: f.dirs.data.clone(), is_default: false };
+        let error = select_source(&b, || {
+            lib.source = Some(b.root.to_string_lossy().into_owned());
+            fs::write(&settings_path, serde_json::to_vec(&lib).unwrap()).map_err(|e| e.to_string())
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error, missing_folder(&b.root));
+        let lib: LibrarySettings = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+        assert_eq!(Path::new(lib.source.as_deref().unwrap()), f.dirs.root);
+        assert!(Ledger::load(&f.dirs).source.is_none());
+
+        write_file(&b.skills().join("review/SKILL.md"), b"Wrong tree.").unwrap();
+        let configured = Dirs { root: PathBuf::from(lib.source.as_ref().unwrap()), data: f.dirs.data.clone(), is_default: false };
+        let o = overview_for(&configured, lib, f.accounts.clone(), true, None).unwrap();
+        assert!(o.written.is_empty() && o.removed.is_empty());
+        assert!(f.read(1, "skills/review/SKILL.md").contains("Original."));
+        assert!(f.read(1, "skills/notes/SKILL.md").contains("Keep notes."));
+    }
+
+    #[test]
+    fn a_pending_replacement_keeps_chats_only_account_skills_hidden_from_helpers() {
+        let f = Fixture::new("source-hide-installed");
+        f.skill("report", "Chats only.");
+        let mut lib = LibrarySettings { skills: skills(&["report"]), ..Default::default() };
+        lib.audience.skills.insert("report".into(), Audience::CHATS);
+        assert_eq!(run(&f, &lib, true).written.len(), 3);
+        fs::rename(&f.dirs.root, f.base.join("original")).unwrap();
+        f.skill("report", "Replacement.");
+        assert!(run(&f, &lib, false).removal_confirmation.is_some());
+        for i in [0, 1] {
+            let account = &f.accounts[i];
+            assert!(f.account(i).join("skills/report/SKILL.md").is_file());
+            let helper = folder_args(&f.dirs, &lib, account, &account.path, Role::Helper);
+            assert_eq!(helper.audience, ["skill report (chats only)"]);
+            if i == 0 {
+                assert_eq!(helper.hidden, ["report"]);
+            } else {
+                assert_eq!(helper.hidden, [format!("{}/skills/report/SKILL.md", account.path.replace('\\', "/"))]);
+                assert!(helper.args[1].contains("enabled=false"));
+            }
+            let chat = folder_args(&f.dirs, &lib, account, &account.path, Role::Chat);
+            assert!(chat.hidden.is_empty() && chat.args.is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn legacy_instructions_and_a_case_variant_of_main_can_coexist_without_pausing_layout() {
+        let f = Fixture::new("source-legacy-capitalized");
+        write_file(&f.dirs.root.join(OLD_INSTRUCTIONS), b"Legacy.").unwrap();
+        write_file(&f.dirs.instructions().join("Main.md"), b"Existing Main.").unwrap();
+        assert!(f.dirs.instructions_file(FIRST_INSTRUCTIONS).is_file(), "the test needs a case-insensitive volume");
+        f.skill("review", "Review it.");
+        let lib = LibrarySettings { instructions: first(all()), skills: skills(&["review"]), ..Default::default() };
+        let o = run(&f, &lib, true);
+        assert!(o.source_problem.is_none());
+        assert!(o.old_instructions.is_some());
+        assert_eq!(o.written.len(), 6);
+        assert_eq!(f.read(1, "AGENTS.md"), "Existing Main.");
+        assert_eq!(fs::read(f.dirs.root.join(OLD_INSTRUCTIONS)).unwrap(), b"Legacy.");
+        assert_eq!(fs::read(f.dirs.instructions().join("Main.md")).unwrap(), b"Existing Main.");
+    }
+
+    #[test]
+    fn a_ledger_without_a_source_identity_binds_silently_on_layout() {
+        let f = Fixture::new("source-upgrade");
+        f.skill("review", "Review it.");
+        let lib = LibrarySettings { skills: skills(&["review"]), ..Default::default() };
+        fs::create_dir_all(&f.dirs.data).unwrap();
+        crate::secret::write_private(&f.dirs.ledger(), br#"{"format":1,"written":{}}"#).unwrap();
+        assert!(run(&f, &lib, false).removal_confirmation.is_none());
+        assert!(Ledger::load(&f.dirs).source.is_none());
+        let o = run(&f, &lib, true);
+        assert!(o.removal_confirmation.is_none());
+        assert_eq!(o.written.len(), 3);
+        let source = Ledger::load(&f.dirs).source.unwrap();
+        assert_eq!(Path::new(&source.path), f.dirs.root);
+        assert_eq!(source.id, Dir::open_followed(&f.dirs.root).unwrap().id().unwrap());
+    }
+
     #[test]
     fn deleting_the_last_entries_removes_their_copies_only_after_confirmation() {
         let f = Fixture::new("source-delete-entries");
@@ -422,7 +872,8 @@ mod tests {
         assert!(f.account(1).join("AGENTS.md").exists());
         let pending = o.removal_confirmation.unwrap();
         assert!(pending.message.contains("skill copies and instructions copies"));
-        let confirmed = |token: &str| overview_for(&f.dirs, lib.clone(), f.accounts.clone(), true, Some(token)).unwrap();
+        let confirmed =
+            |token: &str| overview_for(&f.dirs, lib.clone(), f.accounts.clone(), true, Some(Confirmation::Token(token))).unwrap();
         assert!(confirmed("another source").removed.is_empty());
         let other = Dirs { root: f.base.join("other"), data: f.dirs.data.clone(), is_default: false };
         fs::create_dir(&other.root).unwrap();
@@ -430,7 +881,7 @@ mod tests {
         assert!(change(None).source_problem.is_some(), "a bare root cannot be confirmed");
         fs::create_dir(other.skills()).unwrap();
         fs::create_dir(other.instructions()).unwrap();
-        let o = change(Some(&pending.token));
+        let o = change(Some(Confirmation::Token(&pending.token)));
         assert!(o.removed.is_empty());
         assert_ne!(o.removal_confirmation.unwrap().token, pending.token);
         let o = confirmed(&pending.token);

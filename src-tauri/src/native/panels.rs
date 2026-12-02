@@ -69,10 +69,6 @@ pub(super) const OWN: &[(&str, Command)] = &[
     ("library_set_audience", own!(res lib::library_set_audience, entry: lib::Entry, audience: Audience)),
     ("library_set_folder", own!(res lib::library_set_folder, path: AbsPath, listed: bool)),
     ("library_set_folder_skill", own!(res lib::library_set_folder_skill, path: AbsPath, skill: String, accounts: Option<Vec<String>>)),
-    (
-        "library_set_folder_instructions",
-        own!(res lib::library_set_folder_instructions, path: AbsPath, account: String, inherit: bool, name: Option<String>),
-    ),
     ("library_read", own!(res lib::library_read, entry: lib::Entry)),
     ("library_write", own!(res lib::library_write, entry: lib::Entry, text: String)),
     (
@@ -455,7 +451,6 @@ mod tests {
         for (cmd, args) in [
             ("library_set_folder", json!({ "path": "relative/folder", "listed": true })),
             ("library_set_folder_skill", json!({ "path": "C:/a/../b", "skill": "x", "accounts": null })),
-            ("library_set_folder_instructions", json!({ "path": "/a/./b", "account": "claude/a", "inherit": true, "name": null })),
             ("library_set_source", json!({ "path": "not/absolute" })),
             ("set_accounts_root", json!({ "path": "not/absolute" })),
             ("set_codex_trusted_roots", json!({ "roots": ["/fine", "nope"] })),

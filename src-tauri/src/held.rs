@@ -43,6 +43,13 @@ pub struct Dir {
     file: File,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    Directory,
+    File,
+    Link,
+}
+
 /// A link, a junction or another reparse point, where a plain folder or file
 /// was asked for.
 fn not_plain(name: &str) -> io::Error {
@@ -65,7 +72,11 @@ impl Dir {
     /// the person chose (the library's, the accounts root), which may be a
     /// link of their choosing. What it leads to is held from here on.
     pub fn open_followed(path: &Path) -> io::Result<Dir> {
-        sys::open_path(path, true).map(|file| Dir { file })
+        let file = sys::open_path(path, true)?;
+        if !file.metadata()?.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(Dir { file })
     }
 
     /// The folder at `path` itself: a link, a junction or any other reparse
@@ -121,8 +132,8 @@ impl Dir {
     #[cfg(unix)]
     pub(crate) fn install_from(&self, stage: &Self, file: &File, from: &str, to: &str, replace: bool) -> io::Result<()> {
         one_name(from)?;
-        one_name(to)?;
-        sys::rename_from(&stage.file, &self.file, file, from, to, replace)
+        sys::check_staged(&stage.file, file, from)?;
+        stage.rename(self, file, from, to, replace)
     }
 
     #[cfg(unix)]
@@ -158,12 +169,32 @@ impl Dir {
         Ok(Some(Dir { file }))
     }
 
+    pub(crate) fn read_child(&self, name: &str) -> io::Result<Option<Dir>> {
+        one_name(name)?;
+        match sys::read_child(&self.file, name) {
+            Ok(file) => {
+                sys::plain_dir(&file).map_err(|_| not_plain(name))?;
+                Ok(Some(Dir { file }))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn entries(&self) -> io::Result<Vec<(String, EntryKind)>> {
+        sys::entries(&self.file)
+    }
+
     /// The file `name` in this folder, opened as itself for reading and
     /// held by the handle's own word to a plain file (no link, no reparse
     /// point, no FIFO waited on); None where nothing is there.
     pub fn open_file(&self, name: &str) -> io::Result<Option<File>> {
         one_name(name)?;
-        let file = match sys::open_file(&self.file, name) {
+        self.open_file_with(name, false)
+    }
+
+    fn open_file_with(&self, name: &str, moving: bool) -> io::Result<Option<File>> {
+        let file = match sys::open_file(&self.file, name, moving) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             #[cfg(unix)]
@@ -174,6 +205,12 @@ impl Dir {
             return Err(not_plain(name));
         }
         Ok(Some(file))
+    }
+
+    pub(crate) fn move_file(&self, from: &str, target: &Dir, to: &str) -> io::Result<()> {
+        one_name(from)?;
+        let file = self.open_file_with(from, true)?.ok_or(io::ErrorKind::NotFound)?;
+        self.rename(target, &file, from, to, false)
     }
 
     /// A new file `name` in this folder, made there and nowhere else (one
@@ -192,13 +229,13 @@ impl Dir {
         sys::create_new_with_access(&self.file, name, true, windows::Win32::Storage::FileSystem::WRITE_DAC.0)
     }
 
-    /// Renames `file`, at `from` in this folder, onto `to` in it: in place of
+    /// Renames `file`, at `from` in this folder, onto `to` in `target`: in place of
     /// what is there where `replace` (that entry goes; nothing is written
     /// into what it named), else only while nothing is (`AlreadyExists`).
-    pub fn rename(&self, file: &File, from: &str, to: &str, replace: bool) -> io::Result<()> {
+    pub fn rename(&self, target: &Self, file: &File, from: &str, to: &str, replace: bool) -> io::Result<()> {
         one_name(from)?;
         one_name(to)?;
-        sys::rename(&self.file, file, from, to, replace)
+        sys::rename(&self.file, &target.file, file, from, to, replace)
     }
 
     /// Takes away a file a write that failed left at `name`, best effort.
@@ -462,11 +499,23 @@ mod sys {
         )
     }
 
-    pub fn open_file(parent: &File, name: &str) -> io::Result<File> {
+    pub fn read_child(parent: &File, name: &str) -> io::Result<File> {
         create(
             parent,
             &wide(name),
-            FILE_GENERIC_READ.0,
+            FILE_LIST_DIRECTORY.0 | FILE_TRAVERSE.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+        )
+    }
+
+    pub fn open_file(parent: &File, name: &str, moving: bool) -> io::Result<File> {
+        create(
+            parent,
+            &wide(name),
+            FILE_GENERIC_READ.0 | if moving { DELETE.0 } else { 0 },
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
             FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
@@ -498,7 +547,7 @@ mod sys {
 
     /// `NtSetInformationFile`'s rename, as Win32's `SetFileInformationByHandle`
     /// refuses one relative to a folder's handle.
-    pub fn rename(dir: &File, file: &File, _from: &str, to: &str, replace: bool) -> io::Result<()> {
+    pub fn rename(_source: &File, dir: &File, file: &File, _from: &str, to: &str, replace: bool) -> io::Result<()> {
         let name = wide(to);
         // The struct and the name's bytes after it, as Microsoft documents
         // the length: more than the name needs past `FileName`, which leaves
@@ -608,6 +657,24 @@ mod sys {
                 at += next;
             }
         }
+    }
+
+    pub fn entries(dir: &File) -> io::Result<Vec<(String, super::EntryKind)>> {
+        use super::EntryKind;
+        list(dir)?
+            .into_iter()
+            .map(|(name, attrs)| {
+                let name = String::from_utf16(&name).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                let kind = if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                    EntryKind::Link
+                } else if attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                    EntryKind::Directory
+                } else {
+                    EntryKind::File
+                };
+                Ok((name, kind))
+            })
+            .collect()
     }
 
     pub fn sweep_temps(dir: &File, prefix: &str) -> io::Result<()> {
@@ -768,7 +835,11 @@ mod sys {
         open_dir_at(parent, &name)
     }
 
-    pub fn open_file(parent: &File, name: &str) -> io::Result<File> {
+    pub fn read_child(parent: &File, name: &str) -> io::Result<File> {
+        open_dir_at(parent, &c(name)?)
+    }
+
+    pub fn open_file(parent: &File, name: &str, _moving: bool) -> io::Result<File> {
         let name = c(name)?;
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
         // SAFETY: the held folder's descriptor and a NUL-terminated name.
@@ -816,30 +887,26 @@ mod sys {
         Ok(st.st_dev as u64 == m.dev() && st.st_ino as u64 == m.ino() && m.nlink() == 1)
     }
 
-    pub fn rename_from(stage: &File, dir: &File, file: &File, from: &str, to: &str, replace: bool) -> io::Result<()> {
-        let (from, to) = (c(from)?, c(to)?);
+    pub fn check_staged(stage: &File, file: &File, from: &str) -> io::Result<()> {
         // Unix renames names, not file descriptors. Within a held 0700
         // directory other users cannot exchange the verified source entry.
-        if !same_entry(stage, &from, file)? {
+        if !same_entry(stage, &c(from)?, file)? {
             return Err(io::Error::other("The staged settings file was replaced"));
         }
-        rename_at(stage, dir, &from, &to, replace)
+        Ok(())
     }
 
-    pub fn rename(dir: &File, _file: &File, from: &str, to: &str, replace: bool) -> io::Result<()> {
-        rename_at(dir, dir, &c(from)?, &c(to)?, replace)
-    }
-
-    fn rename_at(stage: &File, dir: &File, from: &CStr, to: &CStr, replace: bool) -> io::Result<()> {
-        let (src, fd) = (stage.as_raw_fd(), dir.as_raw_fd());
+    pub fn rename(source: &File, target: &File, _file: &File, from: &str, to: &str, replace: bool) -> io::Result<()> {
+        let (from, to) = (c(from)?, c(to)?);
+        let (src, dst) = (source.as_raw_fd(), target.as_raw_fd());
         if replace {
-            // SAFETY: the held folder's descriptor twice, and NUL-terminated names.
-            return last(unsafe { libc::renameat(src, from.as_ptr(), fd, to.as_ptr()) }, ());
+            // SAFETY: both held folder descriptors and NUL-terminated names.
+            return last(unsafe { libc::renameat(src, from.as_ptr(), dst, to.as_ptr()) }, ());
         }
         #[cfg(target_os = "linux")]
         {
             // SAFETY: as above.
-            let r = unsafe { libc::renameat2(src, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_NOREPLACE) };
+            let r = unsafe { libc::renameat2(src, from.as_ptr(), dst, to.as_ptr(), libc::RENAME_NOREPLACE) };
             match last(r, ()) {
                 // A file system without it: a link and an unlink do the same.
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) => {}
@@ -849,14 +916,14 @@ mod sys {
         #[cfg(target_os = "macos")]
         {
             // SAFETY: as above.
-            let r = unsafe { libc::renameatx_np(src, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) };
+            let r = unsafe { libc::renameatx_np(src, from.as_ptr(), dst, to.as_ptr(), libc::RENAME_EXCL) };
             match last(r, ()) {
                 Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => {}
                 other => return other,
             }
         }
         // SAFETY: as above.
-        last(unsafe { libc::linkat(src, from.as_ptr(), fd, to.as_ptr(), 0) }, ())?;
+        last(unsafe { libc::linkat(src, from.as_ptr(), dst, to.as_ptr(), 0) }, ())?;
         // SAFETY: as above.
         unsafe { libc::unlinkat(src, from.as_ptr(), 0) };
         Ok(())
@@ -875,7 +942,7 @@ mod sys {
             if !super::settings_temp(text, prefix) {
                 continue;
             }
-            let Ok(file) = open_file(dir, text) else { continue };
+            let Ok(file) = open_file(dir, text, false) else { continue };
             if plain_file(&file)? && super::stale_temp(&file)? {
                 remove_staged(dir, &file, text);
             }
@@ -910,9 +977,28 @@ mod sys {
         unsafe { libc::rewinddir(stream) };
         let mut out = Vec::new();
         loop {
+            #[cfg(target_os = "linux")]
+            // SAFETY: this thread's errno, read below only after readdir returns null.
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
+            #[cfg(target_os = "macos")]
+            // SAFETY: as above.
+            unsafe {
+                *libc::__error() = 0;
+            }
             // SAFETY: the stream is open; the entry is read before the next call.
             let entry = unsafe { libc::readdir(stream) };
             if entry.is_null() {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() != Some(0) {
+                        // SAFETY: the stream, closed once.
+                        unsafe { libc::closedir(stream) };
+                        return Err(error);
+                    }
+                }
                 break;
             }
             // SAFETY: d_name is NUL-terminated within the entry.
@@ -935,6 +1021,22 @@ mod sys {
 
     fn shown(name: &CStr) -> String {
         std::ffi::OsStr::from_bytes(name.to_bytes()).to_string_lossy().into_owned()
+    }
+
+    pub fn entries(dir: &File) -> io::Result<Vec<(String, super::EntryKind)>> {
+        use super::EntryKind;
+        list(dir)?
+            .into_iter()
+            .map(|name| {
+                let kind = match lstat_at(dir, &name)?.st_mode & libc::S_IFMT {
+                    libc::S_IFDIR => EntryKind::Directory,
+                    libc::S_IFLNK => EntryKind::Link,
+                    _ => EntryKind::File,
+                };
+                let name = name.into_string().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                Ok((name, kind))
+            })
+            .collect()
     }
 
     /// Walks the tree `dir` is open on, each folder opened as itself and on
@@ -1036,13 +1138,19 @@ mod sys {
     pub fn child_dir(_: &File, _: &str, _: bool, _: bool) -> io::Result<File> {
         none()
     }
-    pub fn open_file(_: &File, _: &str) -> io::Result<File> {
+    pub fn read_child(_: &File, _: &str) -> io::Result<File> {
+        none()
+    }
+    pub fn entries(_: &File) -> io::Result<Vec<(String, super::EntryKind)>> {
+        none()
+    }
+    pub fn open_file(_: &File, _: &str, _: bool) -> io::Result<File> {
         none()
     }
     pub fn create_new(_: &File, _: &str, _: bool) -> io::Result<File> {
         none()
     }
-    pub fn rename(_: &File, _: &File, _: &str, _: &str, _: bool) -> io::Result<()> {
+    pub fn rename(_: &File, _: &File, _: &File, _: &str, _: &str, _: bool) -> io::Result<()> {
         none()
     }
     pub fn remove_file(_: &File, _: &File, _: &str) {}
@@ -1099,7 +1207,7 @@ mod tests {
         // Written through the handle, the file lands where it was held.
         let mut f = held.create_new("a.tmp", false).unwrap();
         f.write_all(b"x").unwrap();
-        held.rename(&f, "a.tmp", "a.md", false).unwrap();
+        held.rename(&held, &f, "a.tmp", "a.md", false).unwrap();
         drop(f);
         assert!(one.join("a.md").is_file() && !two.join("a.md").exists());
         // As itself, the link is refused.
@@ -1116,15 +1224,37 @@ mod tests {
         std::fs::write(b.join("a.md"), "theirs").unwrap();
         let mut f = held.create_new("a.tmp", false).unwrap();
         f.write_all(b"mine").unwrap();
-        let e = held.rename(&f, "a.tmp", "a.md", false).unwrap_err();
+        let e = held.rename(&held, &f, "a.tmp", "a.md", false).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
         assert_eq!(std::fs::read(b.join("a.md")).unwrap(), b"theirs");
-        held.rename(&f, "a.tmp", "a.md", true).unwrap();
+        held.rename(&held, &f, "a.tmp", "a.md", true).unwrap();
         drop(f);
         assert_eq!(std::fs::read(b.join("a.md")).unwrap(), b"mine");
         // Made new only: a name taken is not opened.
         assert!(held.create_new("a.md", true).is_err());
         drop(held);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn a_move_between_held_directories_does_not_replace_an_existing_file() {
+        let b = base("cross-directory-move");
+        let target_path = b.join("target");
+        std::fs::create_dir(&target_path).unwrap();
+        std::fs::write(b.join("old.md"), "source").unwrap();
+        std::fs::write(target_path.join("main.md"), "existing").unwrap();
+        let source = Dir::open_itself(&b).unwrap();
+        let target = source.child_dir("target", false).unwrap().unwrap();
+
+        let e = source.move_file("old.md", &target, "main.md").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(std::fs::read(b.join("old.md")).unwrap(), b"source");
+        assert_eq!(std::fs::read(target_path.join("main.md")).unwrap(), b"existing");
+
+        source.move_file("old.md", &target, "moved.md").unwrap();
+        assert!(!b.join("old.md").exists());
+        assert_eq!(std::fs::read(target_path.join("moved.md")).unwrap(), b"source");
+        drop((source, target));
         let _ = std::fs::remove_dir_all(&b);
     }
 

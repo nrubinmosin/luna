@@ -192,7 +192,7 @@ impl Target {
             #[cfg(unix)]
             let installed = self.dir.install_from(stage, &file, &temp, &self.file, replace);
             #[cfg(not(unix))]
-            let installed = self.dir.rename(&file, &temp, &self.file, replace);
+            let installed = stage.rename(&self.dir, &file, &temp, &self.file, replace);
             match installed {
                 Ok(()) => {
                     replaced = true;

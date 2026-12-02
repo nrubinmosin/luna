@@ -43,6 +43,7 @@ pub struct Overview {
     pub found: bool,
     /// Why the library cannot be used for layout.
     pub source_problem: Option<String>,
+    pub settings_problems: Vec<String>,
     pub removal_confirmation: Option<RemovalConfirmation>,
     pub instructions: Vec<Instructions>,
     /// Accounts that get no instructions however others reach them.
@@ -138,25 +139,10 @@ pub struct Folder {
     /// The accounts whose sessions here get a skill, by the skills it says
     /// anything of.
     pub skills: BTreeMap<String, Vec<String>>,
-    /// The instructions its sessions get in place of their account's, by the
-    /// reach entry they are for; None in a value: none at all.
-    pub instructions: BTreeMap<String, Option<String>>,
     pub found: bool,
     /// The accounts whose sessions here get each skill were the folder to
     /// say nothing of it.
     pub inherited: BTreeMap<String, Vec<String>>,
-}
-
-impl Folder {
-    /// What the folder says for `a`'s sessions here, the way the core picks
-    /// it (folders.rs `folder_instructions`): the account's own entry, its
-    /// CLI's, every account's; None where none does and it goes by what
-    /// holds outside it. Some(None): none at all.
-    pub fn instructions_for(&self, a: &AccountRef) -> Option<(String, Option<String>)> {
-        [a.key(), a.provider.key().to_owned(), ALL.to_owned()]
-            .into_iter()
-            .find_map(|k| self.instructions.get(&k).map(|choice| (k, choice.clone())))
-    }
 }
 
 /// One of Luna's system texts as it is served now (`SystemSkillState`).
@@ -406,20 +392,50 @@ pub struct SystemCompare {
 /// How a reach takes in an account, the closest first (library/reach.rs
 /// `closeness`): the closest reach wins it.
 pub fn how(reach: &[String], a: &AccountRef) -> Option<String> {
-    if reach.contains(&a.key()) {
-        Some("named for it".into())
-    } else if reach.iter().any(|r| r == a.provider.key()) {
-        Some(format!("as every {} account", a.provider.label()))
-    } else if reach.iter().any(|r| r == ALL) {
-        Some("as every account".into())
-    } else {
-        None
+    let key = a.key();
+    for (selector, label) in [
+        (key.as_str(), "named for it".to_owned()),
+        (a.provider.key(), format!("as every {} account", a.provider.label())),
+        (ALL, "as every account".to_owned()),
+    ] {
+        if selector != ALL && excluded(reach, selector) {
+            return None;
+        }
+        if reach.iter().any(|r| r == selector) {
+            return Some(label);
+        }
     }
+    None
+}
+
+fn excluded(reach: &[String], selector: &str) -> bool {
+    reach.iter().any(|r| r.strip_prefix('!') == Some(selector))
+}
+
+fn give_instruction_reach(o: &Overview, instructions: Option<&str>, account: &AccountRef) -> Vec<String> {
+    let reach = match instructions {
+        Some(n) => o.instructions.iter().find(|i| i.name == n).map(|i| i.accounts.as_slice()).unwrap_or_default(),
+        None => &o.no_instructions,
+    };
+    // Keep an explicit named choice even when a wider include covers it.
+    // An account edit repairs exclusions only in the reach being sent.
+    let mut edited: Vec<_> = reach.iter().filter(|r| !r.starts_with('!')).cloned().collect();
+    let key = account.key();
+    if !edited.contains(&key) {
+        edited.push(key);
+    }
+    edited
 }
 
 /// A reach as the core keeps it (reach.rs `tidy_reach`): `all` alone, a CLI
-/// without its own accounts, nothing twice.
-pub fn tidy(reach: Vec<String>) -> Vec<String> {
+/// without its own accounts, nothing twice. Keep narrower selectors
+/// alongside exclusions since they can restore reach.
+pub fn tidy(mut reach: Vec<String>) -> Vec<String> {
+    if reach.iter().any(|r| r.starts_with('!')) {
+        let mut seen = std::collections::BTreeSet::new();
+        reach.retain(|r| seen.insert(r.clone()));
+        return reach;
+    }
     if reach.iter().any(|r| r == ALL) {
         return vec![ALL.into()];
     }
@@ -435,24 +451,39 @@ pub fn tidy(reach: Vec<String>) -> Vec<String> {
 
 /// What a reach picker's face says.
 pub fn describe(reach: &[String]) -> String {
-    if reach.is_empty() {
+    let excludes: Vec<_> = reach.iter().filter_map(|r| r.strip_prefix('!')).collect();
+    let (reincluded, includes): (Vec<_>, Vec<_>) = reach
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !r.starts_with('!') && !excludes.contains(r))
+        .partition(|r| r.split_once('/').is_some_and(|(provider, _)| excludes.contains(&provider)));
+    if includes.is_empty() && reincluded.is_empty() {
         return "Nowhere".into();
     }
-    if reach.iter().any(|r| r == ALL) {
+    if includes.contains(&ALL) && excludes.is_empty() {
         return "All accounts".into();
     }
-    reach
-        .iter()
-        .map(|r| match r.split_once('/') {
-            Some((_, name)) => name.to_owned(),
-            None => match r.as_str() {
-                "claude" => "All Claude Code".to_owned(),
-                "codex" => "All Codex".to_owned(),
-                other => other.to_owned(),
-            },
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    fn label(selector: &str) -> &str {
+        match selector {
+            ALL => "All accounts",
+            "claude" => "All Claude Code",
+            "codex" => "All Codex",
+            other => other,
+        }
+    }
+    if includes.is_empty() {
+        return reincluded.join(", ");
+    }
+    let mut text = includes.into_iter().map(label).collect::<Vec<_>>().join(", ");
+    if !excludes.is_empty() {
+        text.push_str(" except ");
+        text.push_str(&excludes.into_iter().map(label).collect::<Vec<_>>().join(", "));
+    }
+    if !reincluded.is_empty() {
+        text.push_str(", but ");
+        text.push_str(&reincluded.join(", "));
+    }
+    text
 }
 
 /// The accounts by CLI, Claude Code's first, each CLI's in the order listed.
@@ -694,7 +725,13 @@ impl Library {
     }
 
     /// The accounts an entry is meant for.
-    pub fn set_reach(&mut self, entry: &Entry, reach: Vec<String>, cx: &mut Context<Self>) -> Task<bool> {
+    pub fn set_reach(&mut self, entry: &Entry, mut reach: Vec<String>, cx: &mut Context<Self>) -> Task<bool> {
+        if let Entry::Instructions(n) = entry {
+            let into_accounts = self.overview.as_ref().is_some_and(|o| o.instructions.iter().any(|i| i.name == *n && !i.per_session));
+            if into_accounts {
+                reach.retain(|r| !r.starts_with('!'));
+            }
+        }
         let reach = tidy(reach);
         match entry {
             Entry::Skill(n) => self.run(cmd::LIBRARY_SET_ACCOUNTS, json!({ "skill": n, "accounts": reach }), cx),
@@ -707,13 +744,7 @@ impl Library {
     /// none at all), taken from whichever named it before.
     pub fn give(&mut self, instructions: Option<&str>, account: &AccountRef, cx: &mut Context<Self>) -> Task<bool> {
         let Some(o) = &self.overview else { return Task::ready(false) };
-        let mut reach = match instructions {
-            Some(n) => o.instructions.iter().find(|i| i.name == n).map(|i| i.accounts.clone()).unwrap_or_default(),
-            None => o.no_instructions.clone(),
-        };
-        // Not tidied: the account named is what the core takes from the
-        // instructions that named it before, even where `all` covers it.
-        reach.push(account.key());
+        let reach = give_instruction_reach(o, instructions, account);
         self.run(cmd::LIBRARY_SET_INSTRUCTIONS, json!({ "name": instructions, "accounts": reach }), cx)
     }
 
@@ -731,26 +762,6 @@ impl Library {
     pub fn set_folder_skill(&mut self, path: &str, skill: &str, reach: Option<Vec<String>>, cx: &mut Context<Self>) -> Task<bool> {
         let reach = reach.map(tidy);
         self.run(cmd::LIBRARY_SET_FOLDER_SKILL, json!({ "path": path, "skill": skill, "accounts": reach }), cx)
-    }
-
-    /// What sessions on `account` in a folder get in place of its
-    /// instructions: as outside it (`None`), none (`Some(None)`) or others.
-    pub fn set_folder_instructions(
-        &mut self,
-        path: &str,
-        account: &AccountRef,
-        choice: Option<Option<String>>,
-        cx: &mut Context<Self>,
-    ) -> Task<bool> {
-        let (inherit, name) = match choice {
-            None => (true, None),
-            Some(name) => (false, name),
-        };
-        self.run(
-            cmd::LIBRARY_SET_FOLDER_INSTRUCTIONS,
-            json!({ "path": path, "account": account.key(), "inherit": inherit, "name": name }),
-            cx,
-        )
     }
 
     /// Back to Luna's own text: the override goes to the backups.
@@ -790,7 +801,41 @@ mod tests {
         assert_eq!(tidy(r(&["claude/work", "all", "codex"])), r(&["all"]));
         assert_eq!(tidy(r(&["claude/work", "claude", "codex/x", "codex/x"])), r(&["claude", "codex/x"]));
         assert_eq!(describe(&[]), "Nowhere");
-        assert_eq!(describe(&r(&["claude", "codex/home"])), "All Claude Code, home");
+        assert_eq!(describe(&r(&["claude", "codex/home"])), "All Claude Code, codex/home");
+    }
+
+    #[test]
+    fn reach_exclusions_survive_tidy_and_control_the_accounts_shown() {
+        let work = acc(Provider::Claude, "work");
+        let r = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let except_work = r(&["all", "!claude/work"]);
+        assert_eq!(tidy(r(&["all", "!claude/work", "!claude/work"])), except_work);
+        assert_eq!(describe(&except_work), "All accounts except claude/work");
+        assert_eq!(
+            describe(&r(&["!claude", "all", "!codex/home", "claude/work"])),
+            "All accounts except All Claude Code, codex/home, but claude/work"
+        );
+        assert_eq!(describe(&r(&["all", "!claude", "claude/work"])), "All accounts except All Claude Code, but claude/work");
+        assert_eq!(describe(&r(&["!claude", "!codex/home"])), "Nowhere");
+        assert_eq!(how(&except_work, &work), None);
+        assert_eq!(how(&r(&["all", "claude/work", "!claude/work"]), &work), None);
+        assert_eq!(how(&r(&["all", "!claude", "claude/work"]), &work).as_deref(), Some("named for it"));
+    }
+
+    #[test]
+    fn choosing_an_account_repairs_only_the_instructions_reach_being_sent() {
+        let o: Overview = serde_json::from_value(json!({
+            "instructions": [
+                {"name": "work", "accounts": ["codex/home", "!claude"]},
+                {"name": "backup", "accounts": ["codex/home", "!codex"]}
+            ],
+            "noInstructions": ["all", "!codex"]
+        }))
+        .unwrap();
+        let home = acc(Provider::Codex, "home");
+        assert_eq!(give_instruction_reach(&o, Some("work"), &home), ["codex/home"]);
+        assert_eq!(o.instructions[1].accounts, ["codex/home", "!codex"]);
+        assert_eq!(give_instruction_reach(&o, None, &home), ["all", "codex/home"]);
     }
 
     #[test]
@@ -839,16 +884,5 @@ mod tests {
         assert!(!r.clean());
         assert!(r.said().starts_with("Synced, but not everything"), "{}", r.said());
         assert!(r.said().contains("Not done: /a/skills/x: its backup would not write."));
-    }
-
-    #[test]
-    fn a_folder_decides_for_an_account_by_its_closest_entry() {
-        let mut f = Folder::default();
-        let work = acc(Provider::Claude, "work");
-        assert_eq!(f.instructions_for(&work), None);
-        f.instructions.insert("all".into(), Some("main".into()));
-        assert_eq!(f.instructions_for(&work), Some(("all".into(), Some("main".into()))));
-        f.instructions.insert("claude/work".into(), None);
-        assert_eq!(f.instructions_for(&work), Some(("claude/work".into(), None)));
     }
 }

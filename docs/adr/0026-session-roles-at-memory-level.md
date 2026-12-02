@@ -10,6 +10,10 @@
 
 > **Note (0.20).** Role instructions stay. Luna's admission rules govern access to sessions, and each CLI applies its own permission settings.
 
+> **Note (2026-12-02).** [ADR-0037](0037-library-folders-are-for-skills.md)
+> supersedes the folder instructions described below. Role layers still
+> include instructions selected by account and role.
+
 ## Context
 
 Up to 0.17 a helper was told what it is twice: by `--append-system-prompt`

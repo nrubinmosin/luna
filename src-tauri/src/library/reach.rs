@@ -7,18 +7,23 @@ use super::*;
 pub(super) const ALL: &str = "all";
 
 /// How closely a reach takes in this account: 2 by its name, 1 by its
-/// provider, 0 as one of all; None when it does not.
+/// provider, 0 as one of all; None when excluded or unmatched.
 pub(super) fn closeness(reach: &[String], a: &AccountInfo) -> Option<u8> {
     let provider = a.provider.as_str();
-    reach
+    let (rank, excluded) = reach
         .iter()
-        .filter_map(|r| match r {
-            r if r.split_once('/') == Some((provider, a.name.as_str())) => Some(2),
-            r if r == provider => Some(1),
-            r if r == ALL => Some(0),
-            _ => None,
+        .filter_map(|r| {
+            let (selector, excluded) = r.strip_prefix('!').map_or((r.as_str(), false), |s| (s, true));
+            let rank = match selector {
+                s if s.split_once('/') == Some((provider, a.name.as_str())) => 2,
+                s if s == provider => 1,
+                ALL if !excluded => 0,
+                _ => return None,
+            };
+            Some((rank, excluded))
         })
-        .max()
+        .max()?;
+    (!excluded).then_some(rank)
 }
 
 /// Whether a reach takes in this account.
@@ -26,23 +31,58 @@ pub(super) fn reaches(reach: &[String], a: &AccountInfo) -> bool {
     closeness(reach, a).is_some()
 }
 
-/// Each entry `all`, a provider or `provider/account`.
-pub(super) fn check_reach(reach: &[String]) -> Result<(), String> {
+/// Each entry `all`, a provider or `provider/account`, with exclusions
+/// allowed for providers and named accounts.
+pub(super) fn check_reach(reach: &[String], allow_exclusions: bool) -> Result<(), String> {
     let provider = |p: &str| Provider::ALL.iter().any(|x| x.as_str() == p);
     for r in reach {
-        let fits = r == ALL || provider(r) || r.split_once('/').is_some_and(|(p, n)| provider(p) && !n.is_empty() && !n.contains('/'));
+        if !allow_exclusions && r.starts_with('!') {
+            return Err(format!("{r} is an exclusion. Only skills and instructions for some roles can use exclusions"));
+        }
+        let selector = r.strip_prefix('!').unwrap_or(r);
+        let fits = r == ALL
+            || provider(selector)
+            || selector.split_once('/').is_some_and(|(p, n)| provider(p) && !n.is_empty() && !n.contains('/'));
         if !fits {
-            return Err(format!("{r} is not all, a provider or provider/account"));
+            return Err(format!("{r} is not all, a provider, provider/account, or a provider or account exclusion"));
         }
     }
     Ok(())
 }
 
-/// A reach as the user ticked it, checked and made the shortest that takes in
-/// the same accounts: `all` alone, a provider without its own accounts,
-/// nothing twice.
-pub(super) fn tidy_reach(reach: Vec<String>) -> Result<Reach, String> {
-    check_reach(&reach)?;
+/// An invalid account reach stays in settings until repaired.
+pub(crate) fn account_instruction_reach(reach: &[String]) -> Result<&[String], String> {
+    if let Some(r) = reach.iter().find(|r| r.starts_with('!')) {
+        check_reach(std::slice::from_ref(r), false)?;
+    }
+    Ok(reach)
+}
+
+/// An invalid exclusion cannot narrow a selection. Freeze the accounts its
+/// positive entries cover, or all accounts if there is no positive scope.
+pub(super) fn frozen_instructions(lib: &LibrarySettings, account: &AccountInfo) -> Option<String> {
+    let problem = |reach: &[String]| {
+        let error = account_instruction_reach(reach).err()?;
+        let mut includes = reach.iter().filter(|entry| check_reach(std::slice::from_ref(*entry), false).is_ok()).peekable();
+        (includes.peek().is_none() || includes.any(|entry| reaches(std::slice::from_ref(entry), account))).then_some(error)
+    };
+    problem(&lib.no_instructions).map(|error| format!("The no-instructions reach needs repair. {error}")).or_else(|| {
+        lib.instructions
+            .iter()
+            .filter(|(name, _)| laid_into_accounts(lib, name))
+            .find_map(|(name, reach)| Some(format!("The reach for {name} needs repair. {}", problem(reach)?)))
+    })
+}
+
+/// Collapse redundant includes in positive-only reaches. With exclusions,
+/// keep narrower includes since they can restore reach.
+pub(super) fn tidy_reach(mut reach: Vec<String>) -> Result<Reach, String> {
+    check_reach(&reach, true)?;
+    if reach.iter().any(|r| r.starts_with('!')) {
+        let mut seen = BTreeSet::new();
+        reach.retain(|r| seen.insert(r.clone()));
+        return Ok(reach);
+    }
     if reach.iter().any(|r| r == ALL) {
         return Ok(vec![ALL.into()]);
     }
@@ -72,13 +112,13 @@ pub(super) fn give_instructions(lib: &mut LibrarySettings, name: Option<&str>, m
     let competes = name.is_none_or(|n| laid_into_accounts(lib, n));
     let laid: BTreeSet<String> = lib.instructions.keys().filter(|n| laid_into_accounts(lib, n)).cloned().collect();
     for (n, r) in lib.instructions.iter_mut() {
-        if Some(n.as_str()) != name && competes && laid.contains(n) {
+        if Some(n.as_str()) != name && competes && laid.contains(n) && account_instruction_reach(r).is_ok() {
             r.retain(|x| !reach.contains(x));
         }
     }
     match name {
         Some(n) => {
-            if competes {
+            if competes && account_instruction_reach(&lib.no_instructions).is_ok() {
                 lib.no_instructions.retain(|x| !reach.contains(x));
             }
             lib.instructions.insert(n.to_string(), reach);
@@ -88,22 +128,33 @@ pub(super) fn give_instructions(lib: &mut LibrarySettings, name: Option<&str>, m
     lib.instructions.retain(|_, r| !r.is_empty());
 }
 
+pub(crate) fn set_instruction_reach(lib: &mut LibrarySettings, name: Option<&str>, reach: Reach) -> Result<(), String> {
+    let allow_exclusions = name.is_some_and(|name| !laid_into_accounts(lib, name));
+    check_reach(&reach, allow_exclusions)?;
+    give_instructions(lib, name, reach);
+    Ok(())
+}
+
 /// The instructions an account's own file gets, of those `have` says the
 /// library has and that are laid into accounts (audience.rs
 /// `laid_into_accounts`): the one whose reach takes it in most closely, or
 /// none when that is `no_instructions`' (which wins a tie, as the safer
 /// side). Two at one closeness only come of settings edited by hand: the
 /// first by name wins.
-pub(super) fn chosen<'a>(lib: &'a LibrarySettings, have: impl Fn(&str) -> bool, a: &AccountInfo) -> Option<&'a str> {
-    let mut best: Option<(u8, Option<&str>)> = closeness(&lib.no_instructions, a).map(|c| (c, None));
+pub(super) fn chosen<'a>(lib: &'a LibrarySettings, have: impl Fn(&str) -> bool, a: &AccountInfo) -> Result<Option<&'a str>, String> {
+    if let Some(problem) = frozen_instructions(lib, a) {
+        return Err(problem);
+    }
+    let mut best: Option<(u8, Option<&str>)> =
+        closeness(account_instruction_reach(&lib.no_instructions).unwrap_or_default(), a).map(|c| (c, None));
     for (name, reach) in lib.instructions.iter().filter(|(n, _)| have(n) && laid_into_accounts(lib, n)) {
-        if let Some(c) = closeness(reach, a) {
+        if let Some(c) = account_instruction_reach(reach).ok().and_then(|reach| closeness(reach, a)) {
             if best.is_none_or(|(b, _)| c > b) {
                 best = Some((c, Some(name.as_str())));
             }
         }
     }
-    best.and_then(|(_, n)| n)
+    Ok(best.and_then(|(_, n)| n))
 }
 
 /// An account renamed (`to`) or deleted (None), as `provider/name`: every
@@ -114,20 +165,22 @@ pub fn rename_account(lib: &mut LibrarySettings, from: &str, to: Option<&str>) {
     let reaches =
         lib.instructions.values_mut().chain(lib.skills.values_mut()).chain(std::iter::once(&mut lib.no_instructions)).chain(folders);
     for reach in reaches {
+        let excluded = format!("!{from}");
         match to {
-            Some(to) => reach.iter_mut().filter(|r| *r == from).for_each(|r| *r = to.to_string()),
-            None => reach.retain(|r| r != from),
+            Some(to) => {
+                for r in reach {
+                    if r == from {
+                        *r = to.to_string();
+                    } else if *r == excluded {
+                        *r = format!("!{to}");
+                    }
+                }
+            }
+            None => reach.retain(|r| r != from && *r != excluded),
         }
     }
     lib.instructions.retain(|_, reach| !reach.is_empty());
     lib.skills.retain(|_, reach| !reach.is_empty());
-    for f in &mut lib.folders {
-        if let Some(choice) = f.instructions.remove(from) {
-            if let Some(to) = to {
-                f.instructions.insert(to.to_string(), choice);
-            }
-        }
-    }
 }
 
 /// What a rename of an account changes in the settings, for accounts.rs to
@@ -309,11 +362,67 @@ mod tests {
     }
 
     #[test]
+    fn exclusions_keep_skills_from_matching_accounts_and_keep_broad_defaults() {
+        let mut f = Fixture::new("reach-exclusions");
+        f.skill("review", "Review it.");
+        let lib = LibrarySettings {
+            skills: BTreeMap::from([("review".into(), tidy_reach(reach(&["all", "!claude/home"])).unwrap())]),
+            ..Default::default()
+        };
+        let mut ledger = Ledger::default();
+        f.run(&lib, &mut ledger, true);
+        assert!(f.account(0).join("skills/review/SKILL.md").is_file());
+        assert!(f.account(1).join("skills/review/SKILL.md").is_file());
+        assert!(!f.account(2).join("skills/review").exists());
+        let path = f.base.join("accounts/anthropic/new");
+        std::fs::create_dir_all(&path).unwrap();
+        f.accounts.push(AccountInfo { provider: Provider::Claude, name: "new".into(), path: path.to_string_lossy().into_owned() });
+        f.run(&lib, &mut ledger, true);
+        assert!(path.join("skills/review/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn the_closest_selector_wins_with_exclusions_winning_ties() {
+        let f = Fixture::new("reach-ties");
+        let a = &f.accounts[2];
+        for r in [
+            &["all", "claude", "!claude/home"][..],
+            &["claude/home", "!claude/home"],
+            &["!claude/home", "claude/home"],
+            &["claude", "!claude"],
+        ] {
+            assert_eq!(closeness(&reach(r), a), None, "{r:?}");
+        }
+        let override_reach = reach(&["all", "!claude", "claude/home"]);
+        assert_eq!(tidy_reach(override_reach.clone()).unwrap(), override_reach);
+        assert_eq!(closeness(&override_reach, &f.accounts[0]), None);
+        assert_eq!(closeness(&override_reach, &f.accounts[1]), Some(0));
+        assert_eq!(closeness(&override_reach, a), Some(2));
+        for r in ["!all", "!!claude", "!unknown/home", "!claude/", "!claude/home/extra"] {
+            assert!(check_reach(&reach(&[r]), true).is_err(), "{r}");
+        }
+    }
+
+    #[test]
+    fn account_instruction_reaches_refuse_exclusions() {
+        let except_home = reach(&["all", "!claude/home"]);
+        let mut lib = LibrarySettings::default();
+        assert!(set_instruction_reach(&mut lib, Some("main"), except_home.clone())
+            .unwrap_err()
+            .contains("Only skills and instructions for some roles"));
+        lib.audience.instructions.insert("main".into(), Audience::CHATS);
+        assert!(set_instruction_reach(&mut lib, Some("main"), except_home.clone()).is_ok());
+        assert!(set_instruction_reach(&mut lib, None, except_home).is_err());
+        let role = r#"{"instructions":{"main":["all","!claude"]},"audience":{"roles":{"instructions":{"main":["chat"]}}}}"#;
+        assert_eq!(serde_json::from_str::<LibrarySettings>(role).unwrap().instructions["main"], reach(&["all", "!claude"]));
+    }
+
+    #[test]
     fn a_renamed_account_keeps_its_reach_and_a_deleted_one_leaves_it() {
         let mut lib = LibrarySettings {
             instructions: BTreeMap::from([("main".into(), reach(&["claude/work", "codex"])), ("work".into(), reach(&["claude/work"]))]),
             no_instructions: reach(&["claude/work"]),
-            skills: BTreeMap::from([("review".into(), vec!["claude/work".into()]), ("notes".into(), all())]),
+            skills: BTreeMap::from([("review".into(), vec!["claude/work".into()]), ("notes".into(), reach(&["all", "!claude/work"]))]),
             ..Default::default()
         };
         rename_account(&mut lib, "claude/work", Some("claude/office"));
@@ -321,6 +430,7 @@ mod tests {
         assert_eq!(lib.instructions["work"], reach(&["claude/office"]));
         assert_eq!(lib.no_instructions, reach(&["claude/office"]));
         assert_eq!(lib.skills["review"], vec!["claude/office".to_string()]);
+        assert_eq!(lib.skills["notes"], reach(&["all", "!claude/office"]));
         rename_account(&mut lib, "claude/office", None);
         assert_eq!(lib.instructions["main"], reach(&["codex"]));
         assert!(!lib.instructions.contains_key("work"), "instructions that go nowhere any more are dropped");
@@ -367,8 +477,8 @@ mod tests {
         lib.instructions.insert("beta".into(), reach(&["codex/home"]));
         lib.instructions.insert("gamma".into(), reach(&["codex/home"]));
         let have = |_: &str| true;
-        assert_eq!(chosen(&lib, have, &f.accounts[2]), None);
-        assert_eq!(chosen(&lib, have, &f.accounts[1]), Some("beta"));
+        assert_eq!(chosen(&lib, have, &f.accounts[2]).unwrap(), None);
+        assert_eq!(chosen(&lib, have, &f.accounts[1]).unwrap(), Some("beta"));
     }
 
     #[test]
@@ -416,12 +526,7 @@ mod tests {
         let lib = LibrarySettings {
             instructions: first(all()),
             skills: BTreeMap::from([("review".into(), reach(&["claude/work", "codex/home"])), ("old".into(), all())]),
-            folders: vec![LibraryFolder {
-                path: repo.to_string_lossy().into_owned(),
-                skills: skills(&["notes"]),
-                slug: "repo".into(),
-                ..Default::default()
-            }],
+            folders: vec![LibraryFolder { path: repo.to_string_lossy().into_owned(), skills: skills(&["notes"]), slug: "repo".into() }],
             ..Default::default()
         };
         let mut ledger = Ledger::default();

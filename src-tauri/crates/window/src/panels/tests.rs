@@ -538,13 +538,9 @@ fn a_folder_is_added_through_the_picker_and_says_its_own(cx: &mut TestAppContext
     assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER).len(), 1);
 
     let library = lib.read_with(f.cx, |v, _| v.library.clone());
-    let work = AccountRef { provider: Provider::Claude, name: "work".into() };
     library.update(f.cx, |l, cx| {
         l.set_folder_skill("E:\\Projects\\luna", "review", Some(vec!["claude/work".into()]), cx).detach();
         l.set_folder_skill("E:\\Projects\\luna", "release", None, cx).detach();
-        l.set_folder_instructions("E:\\Projects\\luna", &work, None, cx).detach();
-        l.set_folder_instructions("E:\\Projects\\luna", &work, Some(None), cx).detach();
-        l.set_folder_instructions("E:\\Projects\\luna", &work, Some(Some("terse".into())), cx).detach();
         l.set_folder("E:\\Projects\\luna", false, cx).detach();
     });
     f.cx.run_until_parked();
@@ -553,14 +549,6 @@ fn a_folder_is_added_through_the_picker_and_says_its_own(cx: &mut TestAppContext
         vec![
             json!({ "path": "E:\\Projects\\luna", "skill": "review", "accounts": ["claude/work"] }),
             json!({ "path": "E:\\Projects\\luna", "skill": "release", "accounts": null }),
-        ]
-    );
-    assert_eq!(
-        f.calls(cmd::LIBRARY_SET_FOLDER_INSTRUCTIONS),
-        vec![
-            json!({ "path": "E:\\Projects\\luna", "account": "claude/work", "inherit": true, "name": null }),
-            json!({ "path": "E:\\Projects\\luna", "account": "claude/work", "inherit": false, "name": null }),
-            json!({ "path": "E:\\Projects\\luna", "account": "claude/work", "inherit": false, "name": "terse" }),
         ]
     );
     assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER).last(), Some(&json!({ "path": "E:\\Projects\\luna", "listed": false })));

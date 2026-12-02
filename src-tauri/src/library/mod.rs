@@ -278,6 +278,12 @@ fn missing_folder(path: &Path) -> String {
     format!("The library folder {} is not there. Nothing is laid out until it is.", path.display())
 }
 
+#[derive(Serialize, Deserialize)]
+struct SourceIdentity {
+    path: String,
+    id: String,
+}
+
 /// What Luna last wrote at each destination, file by file.
 #[derive(Serialize, Deserialize, Default)]
 struct Ledger {
@@ -285,6 +291,8 @@ struct Ledger {
     /// none (0) before.
     #[serde(default, serialize_with = "this_format")]
     format: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<SourceIdentity>,
     written: BTreeMap<String, Hashes>,
     /// Places Luna is never to adopt, by destination: edited account
     /// instructions left by a pass and copies 0.19 left as no longer wanted

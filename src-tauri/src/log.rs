@@ -49,9 +49,14 @@ fn stamp() -> String {
 /// the file outlives updates, and a warning means little without knowing
 /// which build it came from.
 pub fn write(level: &str, source: &str, message: &str) {
+    let _ = write_checked(level, source, message);
+}
+
+/// Records a notice whose caller needs to know whether the append succeeded.
+pub(crate) fn write_checked(level: &str, source: &str, message: &str) -> std::io::Result<()> {
     let at = stamp();
     let p = path();
-    let Ok(_guard) = lock().lock() else { return };
+    let _guard = lock().lock().map_err(|_| std::io::Error::other("log lock is poisoned"))?;
     // Other processes of this Luna (its exit watcher) write here too: the
     // rotation and the append happen under a lock file, so no line is lost to
     // a rename in the middle of it.
@@ -67,7 +72,8 @@ pub fn write(level: &str, source: &str, message: &str) {
         let _ = std::fs::rename(p, p.with_extension("log.1"));
     }
 
-    if let Ok(mut f) = crate::secret::append_private(p) {
+    {
+        let mut f = crate::secret::append_private(p)?;
         // One write for each line: appends from two processes interleave
         // between writes, never inside one.
         let mut put = |at: &str, level: &str, source: &str, message: &str| {
@@ -77,15 +83,16 @@ pub fn write(level: &str, source: &str, message: &str) {
                 None => source.to_string(),
             };
             let line = format!("{} {} {:<5} [{}] {}\n", at, env!("CARGO_PKG_VERSION"), level, source, one_line);
-            let _ = f.write_all(line.as_bytes());
+            f.write_all(line.as_bytes())
         };
-        put(&at, level, source, message);
+        put(&at, level, source, message)?;
         // What was moved aside, this file included, said here and not as it
         // happened: the log's own file is opened the same way.
         for note in crate::secret::take_notes() {
-            put(&stamp(), "WARN", "app", &note);
+            let _ = put(&stamp(), "WARN", "app", &note);
         }
     }
+    Ok(())
 }
 
 /// The line that opens every run, so a restart — and an update with it — is

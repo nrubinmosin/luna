@@ -1804,8 +1804,7 @@ scenes include the new chat with its worktree box ticked
 menu account|model`), and a quick chat (`dialog-quick-chat`); the
 accounts' their add form (`accounts-add`, driver line `adding`), a name in
 edit (`accounts-rename`, `rename <n>`) and the parent's list open
-(`accounts-parent`, `menu <id>`); the library's a folder's instructions list
-open (`library-folder-menu`); the board's the peek's menu (`peek-menu`) and
+(`accounts-parent`, `menu <id>`); the board's the peek's menu (`peek-menu`) and
 a bottom pane's of four (`pane-menu-bottom`); the
 helpers' fourteen at work under one chat (`dialog-helpers-many`), and the
 popover hung from what opened it (driver line `dialog helpers <chat>|all

@@ -49,7 +49,6 @@ pub mod cmd {
     pub const LIBRARY_SET_AUDIENCE: &str = "library_set_audience";
     pub const LIBRARY_SET_FOLDER: &str = "library_set_folder";
     pub const LIBRARY_SET_FOLDER_SKILL: &str = "library_set_folder_skill";
-    pub const LIBRARY_SET_FOLDER_INSTRUCTIONS: &str = "library_set_folder_instructions";
     pub const LIBRARY_READ: &str = "library_read";
     pub const LIBRARY_WRITE: &str = "library_write";
     /// `{ entry, text, root, rootId, revision, force }`: `Written`, a save bound to
@@ -134,7 +133,6 @@ pub mod cmd {
         LIBRARY_SET_AUDIENCE,
         LIBRARY_SET_FOLDER,
         LIBRARY_SET_FOLDER_SKILL,
-        LIBRARY_SET_FOLDER_INSTRUCTIONS,
         LIBRARY_READ,
         LIBRARY_WRITE,
         LIBRARY_WRITE_CHECKED,

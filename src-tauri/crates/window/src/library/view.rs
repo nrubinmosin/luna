@@ -452,7 +452,7 @@ fn reach_items(own: Option<&[String]>, inherit: Option<&[String]>, accounts: &[A
     let reach: Vec<String> = own.or(inherit).unwrap_or(&[]).to_vec();
     let without = |keys: &[&str]| reach.iter().filter(|r| !keys.contains(&r.as_str())).cloned().collect::<Vec<_>>();
     let with = |key: &str| {
-        let mut r = without(&[key]);
+        let mut r = without(&[key, &format!("!{key}")]);
         r.push(key.to_owned());
         r
     };
@@ -471,29 +471,36 @@ fn reach_items(own: Option<&[String]>, inherit: Option<&[String]>, accounts: &[A
         label: "All accounts".into(),
         checked: all,
         enabled: true,
-        next: Some(if all { Vec::new() } else { vec![super::ALL.into()] }),
+        next: Some(if all {
+            without(&[super::ALL])
+        } else if reach.iter().any(|r| r.starts_with('!')) {
+            with(super::ALL)
+        } else {
+            vec![super::ALL.into()]
+        }),
     });
     for p in Provider::ALL {
         let mine: Vec<&AccountRef> = accounts.iter().filter(|a| a.provider == p).collect();
         let named = reach.iter().any(|r| r == p.key());
-        if mine.is_empty() && !named {
+        let excluded = super::excluded(&reach, p.key());
+        if mine.is_empty() && !named && !excluded {
             continue;
         }
-        let wide = all || named;
+        let wide = (all || named) && !excluded;
         out.push(ReachItem {
             label: format!("All {}", p.label()),
             checked: wide,
-            enabled: !all,
-            next: Some(if named { without(&[p.key()]) } else { with(p.key()) }),
+            enabled: !all || excluded,
+            next: Some(if named && !excluded { without(&[p.key()]) } else { with(p.key()) }),
         });
         for a in mine {
             let key = a.key();
-            let has = reach.contains(&key);
+            let checked = how(&reach, a).is_some();
             out.push(ReachItem {
                 label: format!("    {}", a.name),
-                checked: wide || has,
-                enabled: !wide,
-                next: Some(if has { without(&[key.as_str()]) } else { with(&key) }),
+                checked,
+                enabled: !wide || !checked,
+                next: Some(if checked { without(&[key.as_str()]) } else { with(&key) }),
             });
         }
     }
@@ -685,6 +692,7 @@ impl LibraryPanel {
                 (!matches!(sync, SyncState::Failed(e) if e == problem)).then(|| ui::alert(p, Tone::Trouble, problem.clone()))
             }))
             .children(o.removal_confirmation.as_ref().map(|pending| ui::alert(p, Tone::Attention, pending.message.clone())))
+            .children(o.settings_problems.iter().cloned().map(|problem| ui::alert(p, Tone::Attention, problem)))
             .when(!o.found && o.source_problem.is_none(), |d| {
                 d.child(ui::note(
                     p,
@@ -791,7 +799,7 @@ impl LibraryPanel {
                 None => ui::note(p, "Not a system text of this Luna.").into_any_element(),
             },
             Some(Sel::Folder(path)) => match o.folders.iter().find(|f| f.path == path) {
-                Some(f) => self.folder_info(o, f, busy, p, cx).into_any_element(),
+                Some(f) => self.folder_info(f, busy, p, cx).into_any_element(),
                 None => ui::note(p, "Not listed any more.").into_any_element(),
             },
         };
@@ -951,7 +959,7 @@ impl LibraryPanel {
             let line = if i.per_session {
                 // For some roles only: no account's file, so no radio among
                 // the others; whether its sessions on the account get it.
-                let named = i.accounts.contains(&key);
+                let named = way.is_some() && i.accounts.contains(&key);
                 let (name, reach) = (i.name.clone(), i.accounts.clone());
                 let k = key.clone();
                 ui::check(
@@ -964,7 +972,10 @@ impl LibraryPanel {
                         let next = if named {
                             reach.iter().filter(|r| **r != k).cloned().collect()
                         } else {
-                            [reach.clone(), vec![k.clone()]].concat()
+                            let mut next = reach.clone();
+                            next.retain(|r| r.strip_prefix('!') != Some(k.as_str()));
+                            next.push(k.clone());
+                            next
                         };
                         v.library.update(cx, |l, cx| l.set_reach(&Entry::Instructions(name.clone()), next, cx)).detach();
                     }),
@@ -1173,9 +1184,9 @@ impl LibraryPanel {
         d
     }
 
-    fn folder_info(&self, o: &Overview, f: &super::Folder, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
+    fn folder_info(&self, f: &super::Folder, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
         let path = f.path.clone();
-        let mut d = div()
+        div()
             .flex()
             .flex_col()
             .gap(u(4.))
@@ -1204,65 +1215,7 @@ impl LibraryPanel {
                 "For the sessions Luna starts here, worktrees included: given at their start, nothing written into the folder. \
                  In a folder inside another, the inner one decides.",
             ))
-            .child(ui::section(p, "Instructions here, in place of the account's"));
-        let names: Vec<String> = o.instructions.iter().map(|i| i.name.clone()).collect();
-        for (n, a) in by_cli(&o.accounts).into_iter().enumerate() {
-            let label = format!("{} ({})", a.name, a.provider.label());
-            if a.provider == Provider::Codex {
-                d = d.child(ui::row(
-                    p,
-                    label,
-                    Some("Codex reads its account's AGENTS.md in every session: a folder cannot change it.".into()),
-                    div(),
-                ));
-                continue;
-            }
-            let decides = f.instructions_for(&a);
-            let face = match &decides {
-                None => "As outside".to_owned(),
-                Some((_, None)) => "None".to_owned(),
-                Some((_, Some(name))) => name.clone(),
-            };
-            let id = format!("lib-folder-ins-{n}");
-            let open = self.menu.as_deref() == Some(id.as_str());
-            let mut choices: Vec<(String, Option<Option<String>>)> = vec![("As outside".into(), None), ("None".into(), Some(None))];
-            choices.extend(names.iter().map(|n| (n.clone(), Some(Some(n.clone())))));
-            let items = choices
-                .into_iter()
-                .map(|(label, choice)| {
-                    let chosen = label == face;
-                    let (path, a) = (f.path.clone(), a.clone());
-                    DropItem {
-                        label: label.into(),
-                        chosen,
-                        enabled: !busy,
-                        group: None,
-                        pick: self.act(cx, move |v, _, cx| {
-                            v.library.update(cx, |l, cx| l.set_folder_instructions(&path, &a, choice.clone(), cx)).detach();
-                            v.close_menu(cx);
-                        }),
-                    }
-                })
-                .collect();
-            let toggle = id.clone();
-            d = d.child(ui::row(
-                p,
-                label,
-                None,
-                Dropdown {
-                    id,
-                    face: face.into(),
-                    open,
-                    enabled: !busy,
-                    width: u(180.),
-                    items,
-                    on_toggle: self.act(cx, move |v, _, cx| v.toggle_menu(&toggle, cx)),
-                    on_close: self.act(cx, |v, _, cx| v.close_menu(cx)),
-                }
-                .render(p),
-            ));
-        }
-        d.child(ui::note(p, "Which skills the sessions here get: pick a skill on the left, under Sessions in folders."))
+            .child(ui::note(p, "Which skills the sessions here get: pick a skill on the left, under Sessions in folders."))
     }
 
     fn question(&self, ask: Ask, _p: &Palette, cx: &Context<Self>) -> Confirm {
@@ -1413,5 +1366,32 @@ mod tests {
         assert!(items.iter().find(|i| i.label.trim() == "x").unwrap().checked);
         let items = reach_items(Some(&s(&[])), Some(&s(&["codex/x"])), &accounts);
         assert_eq!(items[0].next, None, "ticked, the folder says nothing again");
+    }
+
+    #[test]
+    fn the_reach_picker_keeps_exclusions_and_reinclusions_when_editing() {
+        let accounts = vec![acc(Provider::Claude, "work"), acc(Provider::Claude, "home"), acc(Provider::Codex, "personal")];
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let mixed = s(&["all", "!claude", "claude/work", "!codex/personal"]);
+        let items = reach_items(Some(&mixed), None, &accounts);
+        assert!(items[0].enabled && items[0].checked);
+        assert_eq!(items[0].next, Some(s(&["!claude", "claude/work", "!codex/personal"])));
+        assert!(items[1].enabled && !items[1].checked, "All Claude Code is excluded under All");
+        assert_eq!(items[1].next, Some(s(&["all", "claude/work", "!codex/personal", "claude"])));
+        assert!(items[2].enabled && items[2].checked);
+        assert_eq!(items[2].next, Some(s(&["all", "!claude", "!codex/personal"])));
+        assert!(items[3].enabled && !items[3].checked);
+        assert_eq!(items[3].next, Some(s(&["all", "!claude", "claude/work", "!codex/personal", "claude/home"])));
+        assert!(!items[4].enabled && items[4].checked);
+        assert!(items[5].enabled && !items[5].checked);
+        assert_eq!(items[5].next, Some(s(&["all", "!claude", "claude/work", "codex/personal"])));
+
+        let narrow = s(&["claude", "!codex", "codex/personal"]);
+        let items = reach_items(Some(&narrow), Some(&mixed), &accounts);
+        assert_eq!(items[0].next, None);
+        assert_eq!(items[1].next, Some(s(&["claude", "!codex", "codex/personal", "all"])));
+        assert_eq!(items[2].next, Some(s(&["!codex", "codex/personal"])));
+        let inherited = reach_items(None, Some(&mixed), &accounts);
+        assert_eq!(inherited[0].next, Some(mixed));
     }
 }

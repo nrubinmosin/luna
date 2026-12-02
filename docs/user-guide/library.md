@@ -13,12 +13,26 @@ each name has a copy button, to name a skill or instructions in a chat.
 - Each skill and instructions file goes into the accounts you pick: every
   account, every account of one CLI, or accounts by name. A renamed account keeps
   what was picked for it.
+- In `settings.json`, skills and instructions for some roles can exclude an
+  account or provider with `!`.
+  For example, `["all", "!claude/home"]` includes every account except
+  `claude/home`, including accounts added later. A named account takes
+  priority over its provider, and a provider takes priority over `all`.
+  At the same level an exclusion wins, so `["all", "!claude", "claude/work"]`
+  includes Codex accounts and `claude/work`. Named exclusions follow account
+  renames and are removed when the account is deleted.
 - **Instructions** go in as `CLAUDE.md` in a Claude Code account, `AGENTS.md` in
   a Codex one: the files each CLI reads at the start of every session in every
   project. One file serves both CLIs, and an account gets one at most (a radio
   per account in the window). Where several take an account in, the one naming
   it wins over one for its CLI, and that over one for every account, so `main`
   for everyone and `work` for the work account just works.
+  To pick another file or no instructions for an account, use the account's
+  instructions choices. These choices use positive selectors.
+  If a hand edit or downgrade leaves an exclusion in an account instructions
+  reach, Luna reports it in the library and preserves affected account files
+  and their ownership records until the reach is repaired. You can repair
+  one reach at a time.
 - An account that already has its own file keeps it: Luna never writes over a
   file it did not write. The single `instructions.md` of earlier versions
   becomes `instructions/main.md`. If Luna reports a missing
@@ -72,6 +86,8 @@ one off. At least one stays on.
   by name beats a provider, a provider beats **all**, and Claude Code and
   Codex together hold all): only one could go into the account's file, and
   this one would reach nobody there. Change either one's accounts first.
+  Remove any exclusions from the file's reach before turning all three roles
+  back on.
 - **Instructions for your chats only** go per session like any other file
   for some roles, on Claude Code and Codex alike. An earlier Luna put them
   into the accounts with a line before them ("For chats with a person
@@ -114,9 +130,7 @@ outweighs a note on a prompt and survives a compaction:
    caveats beside their claims, to send nothing outward and to change nothing
    machine-wide unless the task says so; a lead also that it owns what its
    helpers report;
-2. the library's instructions for its role, in name order (in a folder that
-   gives a Claude Code session other instructions than its account's, those
-   come first);
+2. the library's instructions for its role, in name order;
 3. its **constraints**: what the agents above it asked of every session under
    them when they spawned it, word for word ([agents](agents.md#spawning-options)).
 
@@ -176,11 +190,6 @@ skills to each.
   `library-folders/` for these sessions, and 0.20 with its `claudeFolderCopies`
   setting (gone since), are taken out at the library's next pass, one you
   changed there to the backups first.
-- **Instructions per folder** (Claude Code only): a folder can give its sessions
-  other instructions than their account's, or none, read again at every start,
-  a resume's too. Codex reads its account's `AGENTS.md` in every session with no
-  way to leave it out, so a folder does not change a Codex account's
-  instructions.
 - So every combination holds: a skill on one account everywhere and on another
   only in one repository; on every account but kept out of one folder; only in
   one folder and only on Claude Code there.
@@ -188,6 +197,11 @@ skills to each.
   reads "As outside: " and what the folder's sessions get anyway; once it
   picks, the accounts it picks. Its choices are **As outside this folder**
   (pick nothing again), **All accounts**, all of one CLI's, and each account.
+
+Listed folders control skills on Claude Code and Codex. Both CLIs get library
+instructions by account and role. Luna logs old folder choices on first
+load in each process. The next settings save drops choices once they have
+been logged.
 
 ## Copies and changes
 
@@ -255,6 +269,16 @@ of that kind. A missing subfolder with no tracked copies of that kind is
 normal. Save and New are unavailable while the window shows a source
 problem. On first run, opening the default library folder or creating
 its first entry can make the folder.
+
+Luna remembers which directory you selected or last laid out from. If that
+directory is replaced, such as by retargeting a junction to a backup, or the
+configured path changes outside the window, Luna keeps existing copies and
+asks you to confirm with **Sync**. Folder skills and role-specific instructions
+from the new source wait for confirmation too. Sessions use Luna's bundled
+role texts and note while waiting, and keep hiding installed skills according
+to their role. **Change…** requires a folder Luna can open and identify. It
+accepts that identity even if the inventories need repair. The
+first layout with a new or older ledger remembers the directory without asking.
 
 To clear the library on purpose, empty `skills/` and `instructions/` and
 leave both subfolders and the root in place. If there are tracked copies

@@ -570,7 +570,7 @@ mod tests {
     fn a_chats_settings_carry_its_hooks_and_the_renderer_a_helpers_do_not() {
         let library = crate::library::SessionSkills {
             hidden: vec!["deploy".to_string()],
-            excluded: vec!["E:/acc/work/CLAUDE.md".to_string()],
+            memory_off: vec!["E:/project/CLAUDE.md".to_string()],
             ..Default::default()
         };
         let chat = claude_settings(Some("/usr/bin/curl"), &library, "/d/core", None);
@@ -580,7 +580,7 @@ mod tests {
         assert!(chat["hooks"]["Stop"].is_array() && chat["hooks"]["SubagentStop"].is_array());
         assert_eq!(chat["tui"], "fullscreen");
         assert_eq!(chat["skillOverrides"]["deploy"], "off");
-        assert_eq!(chat["claudeMdExcludes"], serde_json::json!(["E:/acc/work/CLAUDE.md"]));
+        assert_eq!(chat["claudeMdExcludes"], serde_json::json!(["E:/project/CLAUDE.md"]));
         let none = crate::library::SessionSkills::default();
         let helper = claude_settings(None, &none, "/d/core", Some(crate::claude::launch::HelperSettings { connectors: false }));
         assert!(helper.get("hooks").is_none(), "no hooks of its own: its stream says it all");

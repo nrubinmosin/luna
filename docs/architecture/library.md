@@ -38,8 +38,14 @@ User-facing behavior: [user guide](../user-guide/library.md).
 
 Each skill and instructions file has a **reach** in `settings.json`: `all`,
 `claude` / `codex` (a provider's every account), or `provider/name` (the key
-`agents/` uses too). Renames and deletions carry along; an account a reach stops
-taking in loses Luna's copy.
+`agents/` uses too). In a skill's or a role-specific file's reach, a leading
+`!` excludes a provider or named account.
+`closeness` evaluates the most specific match, with exclusions winning ties.
+For example, `["all", "!claude/home"]` applies to future accounts too, and
+`["all", "!claude", "claude/work"]` includes a specific Claude Code account
+alongside all Codex accounts. Named includes and exclusions both follow
+renames and are dropped on deletion. An account a reach stops taking in
+loses the copy Luna manages for that entry.
 
 An account's rename carries along, under the pass lock from before its folder
 moves to after the settings are written (`rename_account_held`): its reaches,
@@ -61,8 +67,16 @@ account is refused rather than made on the old path.
 
 An account has one instructions file, so the closest reach decides (`chosen`):
 named beats a provider beats `all`; `library.noInstructions` names accounts
-that get none. Setting a reach takes each entry from every other instructions
-(`give_instructions`), so two never tie. An account's own file where no
+that get none. These account-level reaches accept positive selectors.
+An invalid exclusion freezes destinations covered by the reach's positive
+selectors, or all account instructions if it has no positive scope. The
+overview reports the problem, and layout leaves their copies and ledger
+records in place until the reach is repaired. Edits validate the reach
+they change, preserving other reaches for separate repair.
+Setting a reach takes each selector from other account instructions
+(`give_instructions`). If settings contain competing files at the same
+closeness, the first by name wins and the no-instructions choice takes
+priority. An account's own file where no
 instructions go can be taken in as new instructions named after it. The old
 single `instructions.md` moves to `instructions/main.md` at the first pass; with
 both present neither is touched and every instructions unit is `failed` until
@@ -96,8 +110,8 @@ in `folder_args`, keeps from it what is not for its role and gives it what is:
   among entries laid into accounts. Made every session's, such an entry would
   join that competition with a reach it was never given against them:
   `library_set_audience` refuses it while another laid entry, or
-  `no_instructions`, names one of its reach's entries
-  (`every_session_refused`), naming the entry and the accounts. The person's
+  `no_instructions`, holds the accounts it would reach, or while it has
+  exclusions (`every_session_refused`). The person's
   chats' entries are no exception (`laid_into_accounts` is `is_every` alone),
   on either CLI.
 - **The chats' copies of before.** Up to 0.21 Luna kept laying the person's
@@ -126,20 +140,11 @@ in `folder_args`, keeps from it what is not for its role and gives it what is:
   back: a pass writes and takes out instructions files under running
   sessions as ever (it runs before every start, `lay_out_for`, and a CLI
   never writes the file back), so there is no `account_use` hold here.
-- **Claude Code:** the instructions a session would read from its account or
-  a folder — a folder's (`folder_instructions`), else the account's own — if
-  not for its role, are none: the account's `CLAUDE.md` goes in
-  `claudeMdExcludes`. A folder's instructions for its role go first in its role
-  layers, in the account's place. A skill not for its role is kept from it
+- **Claude Code:** a skill outside the role's audience is kept from it
   wherever it would come from: the account's copy hidden in `skillOverrides`
   (`hidden_here`), a folder's left out of the session's plugin (`folder_args`
   puts in it only what the session is to have, as `skillOverrides` does not
-  reach a plugin's skills). The account's file is left out by its path taken literally
-  (`glob_literal`), and only where that pattern cannot also match one of the
-  session's own instruction files in Claude Code's matcher
-  (`pty::claude_account_excludes`, through #30's `keep_own_memory`): one that
-  could is read after all and said as the Workaround
-  `library.account-instructions-kept`.
+  reach a plugin's skills).
 - **Codex:** skills as above, in `skills.config`, each by the path of its
   `SKILL.md`. Its account's
   `AGENTS.md` cannot be left out of one session (0.167.2: the app-server
@@ -150,7 +155,7 @@ in `folder_args`, keeps from it what is not for its role and gives it what is:
   chat in its `developer_instructions` and a Codex helper in its thread's.
 - What the audience decided goes in `SessionSkills::audience` and is applied
   as `library.audience` (a UserAction, ADR-0016) beside the mechanism's own
-  items (`library.hidden-skills`, `library.account-instructions-off`).
+  items (`library.hidden-skills`).
 - Nothing is written into an account per launch.
 
 ## Role layers
@@ -158,11 +163,10 @@ in `folder_args`, keeps from it what is not for its role and gives it what is:
 What a session is told of its role (ADR-0026, `library/role.rs`), after its
 account's file, in this order: Luna's default for its role (the system texts
 `role-lead`, `role-helper`; a chat has none, `role_text_name`), the library's
-entries for its role (`role_entries`; a Claude Code folder's instructions
-first, in the account's place), then its constraints (agents/spawn
-`Constraint`), each under a heading of its own (`compose_layers`). Nothing at
-all is none: a chat with no entries for chats and no folder instructions gets
-no file, no `--append-system-prompt-file` and no `-c developer_instructions`.
+entries for its role (`role_entries`), then its constraints (agents/spawn
+`Constraint`), each under a heading of its own (`compose_layers`). A chat
+with no entries for chats needs no role layer file,
+`--append-system-prompt-file`, or `-c developer_instructions`.
 
 - **Claude Code:** written at every start and every helper turn to
   `hooks/<id>/CLAUDE.md` (owner-only, `secret::write_private`,
@@ -323,12 +327,11 @@ it lies in.
 - Settings from before reaches (`folders_only`, a folder's ticked `skills` and
   `off`) read as reaches: a tick is `all`, or the skill's reach for one that was
   folders only (and then none as a whole); off is none.
-- **Instructions per folder**, Claude Code only (`folder_instructions`): the
-  account's `CLAUDE.md` in `claudeMdExcludes`, the other file first in the
-  session's [role layers](#role-layers), written at every start to
-  `hooks/<id>/CLAUDE.md`, which a resume reads again. Codex reads its account's
-  `AGENTS.override.md` or `AGENTS.md` with no way to turn it off, so Codex
-  columns are disabled.
+- Listed folders contain only skill reaches. The settings reader accepts
+  legacy folder instructions for migration and logs each folder, selector,
+  and choice once per process. A save retries any failed log append and
+  keeps the settings file intact if it still cannot record the choice.
+  See [ADR-0037](../adr/0037-library-folders-are-for-skills.md).
 
 ## The pass
 
@@ -500,9 +503,10 @@ writes), and the window takes the overview each of its commands returns.
   trailing dot). The description the window shows is read from the front
   matter best effort (`skills::description`), never as a gate. An
   instructions file that will not read also leaves its copies in place.
-- The overview holds the root directory open, compares its filesystem
-  identity after reading the two inventories, and rechecks source
-  subfolders that have managed copies.
+- The overview holds the root directory open. The inventories and their
+  files are read through that handle and its child handles. The pass rechecks
+  the configured path after reading, and a temporary retarget cannot switch
+  the tree that supplies the inventory.
   If the root or either inventory cannot be listed, the pass leaves all
   copies, manifests, and ledger records in place and reports a source
   problem. A missing `skills/` or `instructions/` means an empty inventory
@@ -512,6 +516,17 @@ writes), and the window takes the overview each of its commands returns.
   instructions migration creates its subfolder relative to the held root
   only if there are no tracked instructions copies, and propagates a
   failed move as a source problem.
+- The ledger records the configured path and directory identity on selection
+  or first layout. Source selection opens and identifies the root before it
+  changes settings. Layout and session content wait when the configured
+  path or its identity disagrees with that binding. Launches read role and
+  note overrides through the confirmed root handle and use the bundled
+  texts while waiting. The account's installed skills still get session
+  hiding rules. Sync confirms the new
+  path and identity with a token tied to the old binding. Choosing the source
+  explicitly binds its opened directory even if an inventory fails. A
+  separate confirmation for removing all copies of a kind still applies.
+  A ledger without an identity accepts the root on its first layout.
 - When a kind has tracked copies in scope and no readable entry is
   planned for layout, layout pauses until the window confirms with Sync.
   Planned copies at new destinations count, including after a rename.

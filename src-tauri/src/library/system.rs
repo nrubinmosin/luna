@@ -720,6 +720,23 @@ pub(super) fn compare_system(dirs: &Dirs, name: &str) -> Result<SystemCompare, S
 /// What the system text `name` is served as now: the override when there is
 /// one that will do, else Luna's own. None for a name that is no system text.
 pub(super) fn resolve_text(dirs: &Dirs, name: &str) -> Option<Resolved> {
+    resolve_using(dirs, name, |text| read_override(dirs, text))
+}
+
+pub(super) fn resolve_text_in(dirs: &Dirs, root: Option<&crate::held::Dir>, name: &str) -> Option<Resolved> {
+    resolve_using(dirs, name, |t| {
+        let Some(root) = root else { return Ok(None) };
+        let path = dirs.system(t.name).join(TEXT_FILE);
+        let failed = |e| format!("{}: {e}", path.display());
+        let Some(system) = root.read_child(SYSTEM_DIR).map_err(failed)? else { return Ok(None) };
+        let Some(dir) = system.read_child(t.name).map_err(failed)? else { return Ok(None) };
+        let file = dir.open_file(TEXT_FILE).map_err(failed)?.ok_or_else(|| format!("There is no {TEXT_FILE}"))?;
+        let bytes = read_own_handle(&path, file, t.kind.max_bytes() as u64 + 1)?;
+        checked_text(t, bytes).map(Some)
+    })
+}
+
+fn resolve_using(dirs: &Dirs, name: &str, read: impl FnOnce(&SystemText) -> Result<Option<String>, String>) -> Option<Resolved> {
     let t = text_of(name).ok()?;
     let path = dirs.system(t.name).join(TEXT_FILE);
     let luna = |problem: Option<String>| Resolved {
@@ -731,7 +748,7 @@ pub(super) fn resolve_text(dirs: &Dirs, name: &str) -> Option<Resolved> {
         path: path.clone(),
         problem,
     };
-    Some(match read_override(dirs, t) {
+    Some(match read(t) {
         Ok(None) => luna(None),
         Ok(Some(text)) => Resolved {
             name: t.name,
@@ -757,12 +774,16 @@ fn read_override(dirs: &Dirs, t: &SystemText) -> Result<Option<String>, String> 
     let Some(dir) = override_dir(dirs, t.name)? else { return Ok(None) };
     let (file, max) = (TEXT_FILE, t.kind.max_bytes());
     let bytes = read_own_file(&dir, file, max as u64 + 1)?.ok_or_else(|| format!("There is no {file}"))?;
-    if bytes.len() > max {
+    checked_text(t, bytes).map(Some)
+}
+
+fn checked_text(t: &SystemText, bytes: Vec<u8>) -> Result<String, String> {
+    if bytes.len() > t.kind.max_bytes() {
         return Err(too_large(t.kind));
     }
-    let text = String::from_utf8(bytes).map_err(|_| format!("{file} is not UTF-8 text"))?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("{TEXT_FILE} is not UTF-8 text"))?;
     check_override(t.name, &text)?;
-    Ok(Some(text))
+    Ok(text)
 }
 
 /// The override's `file` in `dir` (`open_plain`), held to a plain file of
@@ -772,6 +793,10 @@ fn read_override(dirs: &Dirs, t: &SystemText) -> Result<Option<String>, String> 
 fn read_own_file(dir: &Path, file: &str, cap: u64) -> Result<Option<Vec<u8>>, String> {
     let path = dir.join(file);
     let Some(file) = open_plain(&path)? else { return Ok(None) };
+    read_own_handle(&path, file, cap).map(Some)
+}
+
+fn read_own_handle(path: &Path, file: std::fs::File, cap: u64) -> Result<Vec<u8>, String> {
     // The person's own file, in a folder of theirs that need not be private
     // (a library of their choosing keeps its folder's access): of their
     // making, of one name, not another user's or another file's second name.
@@ -780,7 +805,7 @@ fn read_own_file(dir: &Path, file: &str, cap: u64) -> Result<Option<Vec<u8>>, St
         Ok(Err(why)) => return Err(format!("{} is not a file of yours ({why}); the override is your own", path.display())),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     }
-    read_capped(&path, file, cap).map(Some)
+    read_capped(path, file, cap)
 }
 
 /// A file of the library's at `path`, opened as itself

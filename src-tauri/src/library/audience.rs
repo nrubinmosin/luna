@@ -85,15 +85,16 @@ const CHATS_LINES: [&str; 2] = [
 /// as the library has them now. Used where every-session instructions want
 /// the same path. If the line is gone and the old text has changed, was
 /// deleted, or cannot be read or listed, the hash cannot identify the copy.
-pub(super) fn edited_chats_copy(dirs: &Dirs, dest: &Path, there: &Files, noted: &Hashes) -> bool {
+pub(super) fn edited_chats_copy(instructions: &Result<Instructions, String>, dest: &Path, there: &Files, noted: &Hashes) -> bool {
     let named = Provider::ALL.into_iter().any(|p| dest.file_name().is_some_and(|f| f == instructions_name(p)));
     let Some(text) = there.get("").filter(|_| named && is_file(noted) && hashes(there) != *noted) else { return false };
     let text = text.strip_prefix("\u{feff}".as_bytes()).unwrap_or(text);
     let opens = |line: &str| text.strip_prefix(line.as_bytes()).is_some_and(|t| t.starts_with(b"\n") || t.starts_with(b"\r\n"));
     let wrote = |line: &str, of: &[u8]| hashes(&Files::from([(String::new(), [line.as_bytes(), b"\n\n", of].concat())])) == *noted;
     CHATS_LINES.into_iter().any(opens)
-        || read_instructions(dirs, false)
-            .is_ok_and(|found| found.into_values().filter_map(|t| t.ok().flatten()).any(|t| CHATS_LINES.into_iter().any(|l| wrote(l, &t))))
+        || instructions.as_ref().is_ok_and(|found| {
+            found.values().filter_map(|t| t.as_ref().ok()?.as_deref()).any(|t| CHATS_LINES.into_iter().any(|l| wrote(l, t)))
+        })
 }
 
 /// Said once when the pass gives an edited instructions copy to the person.
@@ -142,12 +143,20 @@ pub(super) fn every_session_refused(lib: &LibrarySettings, name: &str) -> Option
         return None;
     }
     let reach = lib.instructions.get(name)?;
+    if reach.iter().any(|r| r.starts_with('!')) {
+        return Some(format!("Remove the exclusions from {name}'s reach before making it for every session"));
+    }
     let words = |r: &str| match r {
         ALL => "every account".to_string(),
         r if !r.contains('/') => format!("every {r} account"),
         r => r.to_string(),
     };
-    let laid: Vec<(&String, &Reach)> = lib.instructions.iter().filter(|(n, _)| n.as_str() != name && laid_into_accounts(lib, n)).collect();
+    let laid: Vec<(&String, &[String])> = lib
+        .instructions
+        .iter()
+        .filter(|(n, _)| n.as_str() != name && laid_into_accounts(lib, n))
+        .filter_map(|(n, r)| Some((n, account_instruction_reach(r).ok()?)))
+        .collect();
     let mut clashes: Vec<String> = Vec::new();
     for r in reach {
         let mut by: BTreeSet<&str> = BTreeSet::new();
@@ -156,7 +165,7 @@ pub(super) fn every_session_refused(lib: &LibrarySettings, name: &str) -> Option
         for a in stand_ins(lib, r) {
             let c = closeness(std::slice::from_ref(r), &a);
             let over: Vec<&str> = laid.iter().filter(|(_, theirs)| closeness(theirs, &a) >= c).map(|(n, _)| n.as_str()).collect();
-            let kept_out = closeness(&lib.no_instructions, &a) >= c;
+            let kept_out = closeness(account_instruction_reach(&lib.no_instructions).unwrap_or_default(), &a) >= c;
             if over.is_empty() && !kept_out {
                 wins = true;
                 break;
@@ -450,7 +459,6 @@ mod tests {
         for (i, a) in f.accounts.iter().enumerate() {
             for role in Role::ALL {
                 let s = folder_args(&f.dirs, &lib, a, &elsewhere, role);
-                assert!(s.excluded.is_empty() && s.instructions.is_none(), "account {i} {role:?}: read as the account's own");
                 assert_eq!(s.role_entries.is_empty(), role != Role::Chat, "account {i} {role:?}");
             }
         }
@@ -561,8 +569,9 @@ mod tests {
         let f = Fixture::new("audience-move-unlisted");
         let (lib, mut ledger) = left_before(&f, FOR_CHATS_LAST);
         let listed = &f.accounts[..1];
-        let units = units(&f.dirs, &lib, listed, &read_skills(&f.dirs, false), &read_instructions(&f.dirs, false));
-        pass(&f.dirs, listed, &lib.folders, &units, &mut ledger, true);
+        let instructions = read_instructions(&f.dirs, false);
+        let units = units(&f.dirs, &lib, listed, &read_skills(&f.dirs, false), &instructions);
+        pass(&f.dirs, listed, &lib.folders, &units, &instructions, &mut ledger, true);
         assert!(!copy_in(&f, 0).exists());
         assert!(copy_in(&f, 1).is_file() && copy_in(&f, 2).is_file(), "not listed: untouched");
         assert_eq!(ledger.written.len(), 2, "their notes kept");
@@ -683,10 +692,9 @@ mod tests {
             let chat = folder_args(&f.dirs, &lib, a, &elsewhere, Role::Chat);
             assert_eq!(chat.role_entries, [("main".to_string(), "Be brief.\n".to_string())], "{:?}", a.provider);
             assert_eq!(chat.audience, ["instructions main (chats only): given to this session alone"]);
-            assert!(chat.excluded.is_empty() && chat.instructions.is_none());
             for role in [Role::Lead, Role::Helper] {
                 let s = folder_args(&f.dirs, &lib, a, &elsewhere, role);
-                assert!(s.role_entries.is_empty() && s.excluded.is_empty() && s.instructions.is_none(), "{:?} {role:?}", a.provider);
+                assert!(s.role_entries.is_empty(), "{:?} {role:?}", a.provider);
                 assert!(s.audience.is_empty(), "{:?}", s.audience);
             }
         }
@@ -708,7 +716,6 @@ mod tests {
             path: repo.to_string_lossy().into_owned(),
             skills: BTreeMap::from([("solo".into(), all())]),
             slug: "repo".into(),
-            ..Default::default()
         };
         let mut lib = LibrarySettings {
             instructions: first(all()),
@@ -737,14 +744,11 @@ mod tests {
         for role in [Role::Helper, Role::Lead] {
             let helper = folder_args(&f.dirs, &lib, a, &elsewhere, role);
             assert_eq!(helper.hidden, ["report"]);
-            assert!(helper.excluded.is_empty(), "the account's own file holds nothing of the chats'");
-            assert_eq!(helper.instructions, None);
             assert!(helper.role_entries.is_empty());
             assert_eq!(helper.audience, ["skill report (chats only)"]);
         }
         let chat = folder_args(&f.dirs, &lib, a, &elsewhere, Role::Chat);
         assert_eq!(chat.hidden, ["cleanup"]);
-        assert!(chat.excluded.is_empty());
         assert_eq!(chat.role_entries, [("main".to_string(), "Speak Russian to me.\n".to_string())]);
         assert_eq!(
             chat.audience,
@@ -778,7 +782,6 @@ mod tests {
         let helper = folder_args(&f.dirs, &lib, a, &elsewhere, Role::Helper);
         assert_eq!(helper.args, off(&[own("report")]));
         assert_eq!(helper.hidden, [own("report")]);
-        assert!(helper.excluded.is_empty(), "Codex reads the account's instructions");
         assert!(helper.role_entries.is_empty());
         assert!(!f.account(1).join("AGENTS.md").exists(), "nothing of the chats' in the account for Codex to read");
         assert_eq!(helper.audience, ["skill report (chats only)"]);
@@ -811,7 +814,7 @@ mod tests {
                 for role in [Role::Lead, Role::Helper] {
                     assert_eq!(folder_args(&f.dirs, &lib, a, folder, role), chat);
                 }
-                assert!(chat.audience.is_empty() && chat.hidden.is_empty() && chat.excluded.is_empty() && chat.role_entries.is_empty());
+                assert!(chat.audience.is_empty() && chat.hidden.is_empty() && chat.role_entries.is_empty());
             }
         }
     }
@@ -844,7 +847,6 @@ mod tests {
         assert_eq!(entries(&lib, 1, Role::Helper), [pair("helper", "Be brief.\n")]);
         assert!(entries(&lib, 0, Role::Chat).is_empty());
         let lead = folder_args(&f.dirs, &lib, &f.accounts[0], &elsewhere, Role::Lead);
-        assert!(lead.excluded.is_empty(), "the account's own is every session's: read as ever");
         assert_eq!(
             lead.audience,
             [
@@ -863,18 +865,21 @@ mod tests {
     }
 
     #[test]
-    fn instructions_a_folder_gives_that_are_not_for_the_session_are_none() {
-        let f = Fixture::new("audience-folder-instructions");
-        let (mut lib, repo, _) = audiences(&f);
-        f.instructions("terse", "Say less.\n");
-        lib.audience.instructions = BTreeMap::from([("terse".into(), Audience::CHATS)]);
-        lib.folders[0].instructions = BTreeMap::from([("claude".into(), Some("terse".into()))]);
-        let a = &f.accounts[0];
-        let chat = folder_args(&f.dirs, &lib, a, &repo, Role::Chat);
-        assert_eq!(chat.instructions, Some(f.dirs.instructions_file("terse")));
-        let helper = folder_args(&f.dirs, &lib, a, &repo, Role::Helper);
-        assert_eq!(helper.instructions, None);
-        assert_eq!(helper.excluded, chat.excluded, "the account's left out all the same");
-        assert_eq!(helper.audience[0], "instructions terse (chats only)");
+    fn exclusions_keep_role_instructions_out_of_the_named_account() {
+        let f = Fixture::new("audience-reach-exclusion");
+        f.instructions("review", "Review it.\n");
+        let mut lib = LibrarySettings::default();
+        lib.audience.instructions.insert("review".into(), Audience::of(&[Role::Lead]));
+        give_instructions(&mut lib, Some("review"), reach(&["all", "!claude/home"]));
+        for (i, account) in f.accounts.iter().enumerate() {
+            let args = folder_args(&f.dirs, &lib, account, &account.path, Role::Lead);
+            assert_eq!(args.role_entries.len(), usize::from(i != 2), "{}", account.name);
+        }
+        give_instructions(&mut lib, Some("review"), reach(&["all", "!claude", "claude/work"]));
+        for (i, account) in f.accounts.iter().enumerate() {
+            let args = folder_args(&f.dirs, &lib, account, &account.path, Role::Lead);
+            assert_eq!(args.role_entries.len(), usize::from(i != 2), "{}", account.name);
+        }
+        assert!(every_session_refused(&lib, "review").unwrap().contains("Remove the exclusions"));
     }
 }

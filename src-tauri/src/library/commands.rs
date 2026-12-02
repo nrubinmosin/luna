@@ -12,7 +12,7 @@ pub fn library_overview() -> Result<Overview, String> {
 /// Lays the library out: everything that needs no asking.
 pub fn library_sync(confirmation: Option<String>) -> Result<Overview, String> {
     let _guard = lock()?;
-    overview_confirming(true, confirmation.as_deref())
+    overview_confirming(true, confirmation.as_deref().map(Confirmation::Token))
 }
 
 /// A pass as Sync makes one, for a caller that only needs it done. A file
@@ -96,8 +96,12 @@ pub fn library_set_source(path: String) -> Result<Overview, String> {
     if !path.is_empty() && !Path::new(&path).is_absolute() {
         return Err("The library's folder must be an absolute path".into());
     }
-    crate::log::info("library", &format!("library folder: {}", if path.is_empty() { "<default>" } else { &path }));
-    change(|l| l.source = (!path.is_empty()).then_some(path))
+    let _guard = lock()?;
+    let configured = (!path.is_empty()).then_some(path);
+    let dirs = Dirs::for_source(configured.as_deref());
+    let source = select_source(&dirs, || crate::settings::update(|s| s.library.source = configured))?;
+    crate::log::info("library", &format!("library folder: {}", dirs.root.display()));
+    overview_confirming(true, Some(Confirmation::SourceChanged(&source)))
 }
 
 /// The accounts instructions go into (`name` None: the accounts that get
@@ -107,8 +111,9 @@ pub fn library_set_instructions(name: Option<String>, accounts: Vec<String>) -> 
     if let Some(n) = &name {
         check_name(n)?;
     }
-    check_reach(&accounts)?;
-    change(|l| give_instructions(l, name.as_deref(), accounts))
+    let _guard = lock()?;
+    crate::settings::update_checked(|s| set_instruction_reach(&mut s.library, name.as_deref(), accounts))?;
+    overview_locked(true)
 }
 
 /// The accounts a skill goes into; empty = none.
@@ -164,26 +169,6 @@ pub fn library_set_folder_skill(path: String, skill: String, accounts: Option<Ve
         match reach {
             Some(reach) => f.skills.insert(skill, reach),
             None => f.skills.remove(&skill),
-        };
-    })
-}
-
-/// What sessions on an account (a reach entry: as a rule `provider/name`) in
-/// a listed folder get in place of its instructions: `name`'s, or none at all
-/// (None); `inherit`, what holds outside the folder.
-pub fn library_set_folder_instructions(path: String, account: String, inherit: bool, name: Option<String>) -> Result<Overview, String> {
-    check_reach(std::slice::from_ref(&account))?;
-    if let Some(n) = &name {
-        check_name(n)?;
-    }
-    if crate::settings::get().library.folders.iter().all(|f| !crate::pty::same_dir(&f.path, &path)) {
-        return Err(format!("{path} is not one of the library's folders"));
-    }
-    change(|l| {
-        let Some(f) = l.folders.iter_mut().find(|f| crate::pty::same_dir(&f.path, &path)) else { return };
-        match inherit {
-            true => f.instructions.remove(&account),
-            false => f.instructions.insert(account, name),
         };
     })
 }
@@ -483,7 +468,7 @@ fn save_held(
         return Ok(Err(changed(last)));
     }
     let replace = force || revision.is_some();
-    match dir.rename(&file, &tmp, &name, replace) {
+    match dir.rename(&dir, &file, &tmp, &name, replace) {
         Ok(()) => Ok(Ok(sha256_hex(text.as_bytes()))),
         Err(e) => {
             dir.remove_file(&file, &tmp);
@@ -787,19 +772,13 @@ fn forget_instructions(lib: &mut LibrarySettings, name: &str) {
 
 /// Instructions `from` renamed `to` in the settings: their reach and
 /// audience move with them, or the next pass would take for every session's
-/// what is given per session; the folders that gave them give them under the
-/// new name.
+/// what is given per session.
 fn rename_instructions(lib: &mut LibrarySettings, from: &str, to: &str) {
     if let Some(reach) = lib.instructions.remove(from) {
         lib.instructions.insert(to.to_string(), reach);
     }
     if let Some(audience) = lib.audience.instructions.remove(from) {
         lib.audience.instructions.insert(to.to_string(), audience);
-    }
-    for choice in lib.folders.iter_mut().flat_map(|f| f.instructions.values_mut()) {
-        if choice.as_deref() == Some(from) {
-            *choice = Some(to.to_string());
-        }
     }
 }
 
@@ -842,13 +821,7 @@ pub fn library_delete_instructions(name: String) -> Result<Overview, String> {
         back_up(&dirs, &path, &files)?;
         std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    crate::settings::update(|s| {
-        forget_instructions(&mut s.library, &name);
-        // A folder that gave them goes by what holds outside it again.
-        for f in &mut s.library.folders {
-            f.instructions.retain(|_, choice| choice.as_deref() != Some(name.as_str()));
-        }
-    })?;
+    crate::settings::update(|s| forget_instructions(&mut s.library, &name))?;
     crate::log::info("library", &format!("instructions {name} taken out of the library"));
     overview_locked(true)
 }

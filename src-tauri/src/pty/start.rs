@@ -119,44 +119,6 @@ pub(crate) fn claude_memory_off(
     claude_launch::keep_own_memory(patterns, &own)
 }
 
-/// `excluded`, the account's instructions file that a folder or an entry's
-/// audience leaves out of a Claude Code session (library/folders.rs
-/// `folder_args`), less one whose literal pattern Claude Code's matcher would
-/// also take for one of the session's own instruction files
-/// (`keep_own_memory`): that file is read after all, said in the second list.
-/// The others' memory counts as the session's own only where the library's
-/// instructions have it read (`instructions`).
-pub(crate) fn claude_account_excludes(
-    excluded: Vec<String>,
-    luna_dirs: &[String],
-    account_path: &str,
-    folder: &str,
-    instructions: Option<&str>,
-) -> (Vec<String>, Vec<String>) {
-    if excluded.is_empty() {
-        return (excluded, Vec::new());
-    }
-    let (added, patterns) = match instructions {
-        Some(_) => {
-            let added = claude_added_dirs(luna_dirs, account_path, folder);
-            let patterns = claude_launch::memory_excludes(&added, &resolved_path(folder));
-            (added, patterns)
-        }
-        None => (Vec::new(), Vec::new()),
-    };
-    let own = own_memory(folder, &added, &patterns, instructions);
-    let (mut kept, mut notes) = (Vec::new(), Vec::new());
-    for path in excluded {
-        let (safe, said) = claude_launch::keep_own_memory(vec![claude_launch::glob_literal(&path)], &own);
-        if safe.is_empty() {
-            notes.extend(said);
-        } else {
-            kept.push(path);
-        }
-    }
-    (kept, notes)
-}
-
 /// Every folder a Claude Code session is added beside the one it works in:
 /// Luna's (`luna_dirs`) and the user's settings', as `memory_excludes` takes
 /// them.
@@ -257,10 +219,9 @@ fn lexical_path(path: &str) -> String {
     out.to_string_lossy().into_owned()
 }
 
-/// A Claude Code session's role layers (library/role.rs `role_layers`: the
-/// instructions a folder of the library gives in place of its account's, its
-/// role's default, the library's instructions for its role, its
-/// constraints), as the `CLAUDE.md` of a folder of its own (`hooks/<id>/`).
+/// A Claude Code session's role layers (library/role.rs `role_layers`):
+/// its role's default, library instructions for its role, and constraints,
+/// as the `CLAUDE.md` of a folder of its own (`hooks/<id>/`).
 /// A helper is given the folder by `--add-dir` and reads it as memory, with
 /// `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` set — that of every folder
 /// it is given then, Luna's own holding none: memory outweighs
@@ -804,10 +765,6 @@ pub async fn ensure_claude_session(
         let instructions_file = instructions.map(|dir| dir.join("CLAUDE.md"));
         // The role layers go in the system prompt, not as memory of an added
         // folder, so no added folder's memory is read and none is left out.
-        // The account's instructions left out only where that takes nothing
-        // of the project's own.
-        (skills.excluded, skills.excluded_kept) =
-            claude_account_excludes(std::mem::take(&mut skills.excluded), &[], &account_path, &folder, None);
         // Rewritten at every spawn: the listener's port is new with every Luna run.
         // Mandatory: it carries the core-folder deny (threat model F3). If it
         // cannot be written, the session does not start rather than run
@@ -1814,7 +1771,7 @@ mod tests {
     fn golden_claude_resume_uses_fresh_prompt_until_its_layers_are_removed() {
         const ID: &str = "golden-claude-resume-layers";
         const SID: &str = "0a1b2c3d-0000-4000-8000-00000000c1a1";
-        let lib = crate::library::GoldenLibrary::new("pane-claude-resume-layers");
+        let lib = crate::library::GoldenLibrary::per_session("pane-claude-resume-layers", crate::settings::Audience::CHATS);
         let r = library_redact(ID, &lib, &lib.claude());
         let projects = std::path::Path::new(&lib.claude()).join("projects").join("golden");
         std::fs::create_dir_all(&projects).unwrap();
@@ -1826,8 +1783,9 @@ mod tests {
         assert!(s.args.windows(2).any(|pair| pair == claude_launch::FRESH_PROMPT));
         assert!(s.instructions.is_some());
 
-        // Resuming outside the library folder gives neither its layers nor skills.
-        let s = ClaudeAsk { account: lib.claude(), resume: Some(SID.into()), ..ClaudeAsk::chat() }.start(ID, &r);
+        lib.remove_main_instructions();
+        let s =
+            ClaudeAsk { folder: lib.folder.clone(), account: lib.claude(), resume: Some(SID.into()), ..ClaudeAsk::chat() }.start(ID, &r);
         assert!(s.args.windows(2).any(|pair| pair == ["--resume", SID]));
         assert!(!s.args.iter().any(|arg| arg == "--system-prompt-snapshot"));
         assert_eq!(s.instructions, None);
@@ -2055,7 +2013,7 @@ mod tests {
     /// Its folder's skills are a plugin of the chat's own, and nothing but the
     /// account's skill the folder keeps is hidden by name.
     #[test]
-    fn golden_claude_chat_in_a_library_folder_gets_its_skills_and_instructions() {
+    fn golden_claude_chat_in_a_library_folder_gets_its_skills() {
         const ID: &str = "golden-claude-library";
         let lib = crate::library::GoldenLibrary::new("pane-claude");
         let r = library_redact(ID, &lib, &lib.claude());
@@ -2071,8 +2029,6 @@ mod tests {
                 "default",
                 "--settings",
                 "<settings-file>",
-                "--append-system-prompt-file",
-                "<instructions-file>",
                 "--system-prompt-snapshot",
                 "off",
                 "--plugin-dir",
@@ -2081,8 +2037,7 @@ mod tests {
         );
         let mut settings = golden::claude_chat_settings();
         settings["skillOverrides"] = serde_json::json!({ "review": "off" });
-        settings["claudeMdExcludes"] = serde_json::json!(["<acc>/CLAUDE.md"]);
-        assert_eq!(s.settings, Some(settings), "the folder keeps review and the account's instructions from it");
+        assert_eq!(s.settings, Some(settings), "the folder keeps review from it");
         assert_eq!(s.value("library.skills"), Some("--plugin-dir <plugin-dir>"));
         assert_eq!(s.value("library.hidden-skills"), Some("skillOverrides off: review"));
         assert_eq!(s.value("library.memory-narrowed"), None, "no folder of skills is added: no memory to leave out");
@@ -2098,7 +2053,7 @@ mod tests {
     #[test]
     fn a_claude_chat_whose_role_layers_will_not_write_starts_without_them_and_says_so() {
         const ID: &str = "golden-claude-layers-unwritable";
-        let lib = crate::library::GoldenLibrary::new("pane-claude-unwritable");
+        let lib = crate::library::GoldenLibrary::per_session("pane-claude-unwritable", crate::settings::Audience::CHATS);
         let r = library_redact(ID, &lib, &lib.claude());
         // A file where its folder goes: the write fails as on a locked or full disk.
         let dir = crate::paths::data_dir().join("hooks").join(crate::paths::id_file_name(ID));
@@ -2106,11 +2061,8 @@ mod tests {
         std::fs::write(&dir, b"in the way").unwrap();
         let s = ClaudeAsk { folder: lib.folder.clone(), account: lib.claude(), ..ClaudeAsk::chat() }.start(ID, &r);
         let _ = std::fs::remove_file(&dir);
-        crate::library::drop_plugins(ID);
         assert!(!s.args.iter().any(|a| a == "<instructions-file>" || a == "--append-system-prompt-file"), "{:?}", s.args);
         assert_eq!(s.instructions, None);
-        assert_eq!(s.value("library.skills"), Some("--plugin-dir <plugin-dir>"));
-        assert!(s.args.windows(2).any(|pair| pair == claude_launch::FRESH_PROMPT), "the plugin alone needs a fresh prompt");
         assert_eq!(s.value("role.layers"), None);
         let off = s.value("role.layers-off").expect("the chat says it starts without them");
         assert!(off.contains("could not write its role layers"), "{off}");
@@ -2661,9 +2613,7 @@ mod tests {
         assert_eq!(s.envs, claude_envs(ID, "<acc>"));
         assert_eq!(s.settings, Some(golden::claude_chat_settings()), "nothing hidden, nothing left out");
         assert_eq!(s.instructions, Some(chats_only_layers()));
-        for key in ["library.hidden-skills", "library.account-instructions-off"] {
-            assert_eq!(s.value(key), None, "{key}");
-        }
+        assert_eq!(s.value("library.hidden-skills"), None);
     }
 
     #[test]
@@ -2773,10 +2723,9 @@ mod tests {
         let patterns = memory_excludes(&[dir], "E:/work/a");
         assert_eq!(patterns[0], "E:/work/[[]ab[]]/CLAUDE.md", "not a class that matches E:/work/a/CLAUDE.md");
         assert!(patterns.iter().all(|p| p.starts_with("E:/work/[[]ab[]]/")), "{patterns:?}");
-        // The account's instructions file, a path too, goes in literally.
-        let library = crate::library::SessionSkills { excluded: vec!["E:/acc/[x]/CLAUDE.md".into()], ..Default::default() };
+        let library = crate::library::SessionSkills { memory_off: patterns.clone(), ..Default::default() };
         let settings = claude_settings(None, &library, "/d/core", None);
-        assert_eq!(settings["claudeMdExcludes"], serde_json::json!(["E:/acc/[[]x[]]/CLAUDE.md"]));
+        assert_eq!(settings["claudeMdExcludes"], serde_json::json!(patterns));
     }
 
     /// The patterns `memory_excludes` makes for folders named with every
@@ -2868,36 +2817,6 @@ mod tests {
         // Four memory files for each spelling of [ab].
         assert!(!off.is_empty() && off.len() % 4 == 0 && kept.is_empty(), "{off:?} {kept:?}");
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn an_account_file_whose_pattern_reads_as_the_projects_is_read_after_all() {
-        let root = std::env::temp_dir().join(format!("luna-acc-collide-{}", std::process::id()));
-        // The account [ab]: its file's pattern <root>/[[]ab[]]/CLAUDE.md is
-        // also, in picomatch's shortcut, the CLAUDE.md of a project [[]ab[]].
-        let (project, account, plain) = (root.join("[[]ab[]]"), root.join("[ab]"), root.join("plain"));
-        for d in [&project, &account, &plain] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        let file = account.join("CLAUDE.md").to_string_lossy().replace('\\', "/");
-        let acc = account.to_string_lossy().into_owned();
-        let (kept, notes) = claude_account_excludes(vec![file.clone()], &[], &acc, &project.to_string_lossy(), None);
-        assert!(kept.is_empty(), "the project's own instructions are not to be taken with it: {kept:?}");
-        assert!(notes.len() == 1 && notes[0].contains("collides with this project's instruction path"), "{notes:?}");
-        let (kept, notes) = claude_account_excludes(vec![file.clone()], &[], &acc, &plain.to_string_lossy(), None);
-        assert_eq!((kept, notes.len()), (vec![file], 0), "elsewhere it is left out as asked");
-        // Said as a Workaround of what Luna applied.
-        let library = crate::library::SessionSkills { excluded_kept: notes_of(&project, &account), ..Default::default() };
-        let applied = crate::claude::launch::settings_applied("/s.json", false, &library, "/d/core", None);
-        let item = applied.iter().find(|a| a.key == "library.account-instructions-kept").expect("said");
-        assert_eq!(item.class, crate::applied::Class::Workaround);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// What `claude_account_excludes` says of the account's file in `project`.
-    fn notes_of(project: &std::path::Path, account: &std::path::Path) -> Vec<String> {
-        let file = account.join("CLAUDE.md").to_string_lossy().replace('\\', "/");
-        claude_account_excludes(vec![file], &[], &account.to_string_lossy(), &project.to_string_lossy(), None).1
     }
 
     #[test]

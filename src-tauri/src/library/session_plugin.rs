@@ -35,13 +35,10 @@ pub struct FolderPlugin {
 
 /// The files of the library's skill `name`, when it is one fit to be laid out
 /// (`read_skills`): a folder of its own, not a link, with a SKILL.md in it.
-pub(super) fn skill_files(dirs: &Dirs, name: &str) -> Option<Files> {
-    let dir = dirs.skills().join(name);
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    if !meta.is_dir() || crate::boundary::is_link(&meta) || check_skill_name(name).is_err() {
-        return None;
-    }
-    read_dir_files(&dir).ok().filter(|f| f.contains_key(SKILL_FILE))
+#[cfg(test)]
+fn skill_files(dirs: &Dirs, name: &str) -> Option<Files> {
+    let root = crate::held::Dir::open_followed(&dirs.root).ok()?;
+    read_skill(&root.read_child("skills").ok()??, &dirs.skills(), name).ok()
 }
 
 /// Makes the plugins `skills` names for `session` and has its start pass them

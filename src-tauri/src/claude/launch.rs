@@ -198,13 +198,6 @@ pub(crate) fn settings_applied(
     if !library.hidden.is_empty() {
         applied.push(Item::LibraryHidden.with(format!("skillOverrides off: {}", library.hidden.join(", "))));
     }
-    if !library.excluded.is_empty() {
-        applied.push(
-            Item::LibraryAccountInstructions
-                .with(format!("claudeMdExcludes {}", library.excluded.iter().map(|p| glob_literal(p)).collect::<Vec<_>>().join(", "))),
-        );
-    }
-    applied.extend(library.excluded_kept.iter().map(|note| Item::LibraryAccountInstructionsKept.with(note)));
     applied.extend(crate::library::audience_applied(library));
     if !library.memory_off.is_empty() {
         applied.push(Item::MemoryNarrowed.with(format!("claudeMdExcludes {}", library.memory_off.join(", "))));
@@ -490,10 +483,8 @@ pub(crate) fn claude_settings(
     if !library.hidden.is_empty() {
         settings.insert("skillOverrides".into(), library.hidden.iter().map(|n| (n.clone(), serde_json::json!("off"))).collect());
     }
-    // The account's instructions file is a path, not a pattern: taken literally.
-    let excluded: Vec<String> = library.excluded.iter().map(|p| glob_literal(p)).chain(library.memory_off.iter().cloned()).collect();
-    if !excluded.is_empty() {
-        settings.insert("claudeMdExcludes".into(), excluded.into());
+    if !library.memory_off.is_empty() {
+        settings.insert("claudeMdExcludes".into(), serde_json::json!(library.memory_off));
     }
     settings
 }
