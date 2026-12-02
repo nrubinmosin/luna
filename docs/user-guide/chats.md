@@ -247,7 +247,9 @@ Luna keeps the name you set.
 ## Going on with a chat on another account
 
 Luna moves no chat between accounts (that went in 0.20). To carry on with one
-on another account, say when its account nears a limit, do it by hand:
+on another account, say when its account nears a limit, do it by hand. A
+chat with Luna tools knows these steps: `luna_guide_get` gives them under the
+topic `handoff`.
 
 1. Have the old chat write down where the work stands, in a file in the
    project, with the paths of what the new chat will need, its own
