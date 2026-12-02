@@ -22,4 +22,18 @@ document.addEventListener('click',function(e){
  if((x=T.closest('[data-seg]>.btn')))[].forEach.call(x.parentNode.children,function(c2){c2.classList.toggle('on',c2===x)});
  if((x=T.closest('[data-rg] .opt-r'))){[].forEach.call(x.closest('[data-rg]').querySelectorAll('.opt-r .rd'),function(q){q.classList.remove('on')});var q2=x.querySelector('.rd');if(q2)q2.classList.add('on')}
 });
+/* maximize <-> restore glyph, as a real window would swap it */
+document.addEventListener('click',function(e){var b=e.target.closest('.wb');if(!b||b.classList.contains('x'))return;
+ var t=b.getAttribute('title');if(t!=='Maximize'&&t!=='Restore')return;
+ var max=t==='Maximize';b.setAttribute('title',max?'Restore':'Maximize');
+ b.innerHTML=max?'<svg viewBox="0 0 10 10"><path d="M3 1.5h5.5V7M1.5 3H7v5.5H1.5z"/></svg>':'<svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" rx="1"/></svg>'});
+/* any label that ends in an ellipsis and really is cut gets its full text as a tooltip (mockup stand-in for the real title attribute) */
+var tt;function titles(){[].forEach.call(document.querySelectorAll('body *'),function(el){
+ if(getComputedStyle(el).textOverflow!=='ellipsis')return;
+ var cut=el.scrollWidth>el.clientWidth+1;
+ if(cut&&!el.title){el.title=el.textContent.replace(/\s+/g,' ').trim();el.setAttribute('data-autotitle','1')}
+ else if(!cut&&el.getAttribute('data-autotitle')){el.removeAttribute('title');el.removeAttribute('data-autotitle')}})}
+function later(){clearTimeout(tt);tt=setTimeout(titles,150)}
+window.addEventListener('load',later);window.addEventListener('resize',later);
+if(window.MutationObserver)new MutationObserver(later).observe(document.documentElement,{childList:true,subtree:true,characterData:true});
 })();

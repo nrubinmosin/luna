@@ -86,7 +86,7 @@
  <div class="cell"><div class="stripe"><span class="an sp gl rm sd">Claude Code</span></div><b>5 · Shadows and text</b><div class="d">Tight drop shadow (0 2px 3px, 25% black) + a longer one tinted with the body color (0 5px 9px −3px, 55%); text with a 1px soft shadow. Done.</div></div>
 </div>
 <div class="demo"><span class="lab">Pressed</span><div class="stripe"><span class="an sp gl rm sd pr">Claude Code</span></div><span class="dim">Scale .97, drop shadows collapse to a hairline (0 0 1px, 65%), an inset shadow appears inside, gloss fades to half, brightness .92. Hover does the opposite: lift 1px, caustic and glow brighter.</span></div>
-<div class="note"><b>Same recipe everywhere.</b> One set of custom properties drives it: <code>--c1 --c2 --c2s --c3</code> (top edge, body, step, bottom), <code>--a</code> body alpha (95%), <code>--rim</code>, <code>--tc</code> text, <code>--sp</code> gloss alpha, <code>--gh</code> gloss height, <code>--gf</code> gloss lower-edge factor, <code>--gl</code> glow. Buttons, pills, badges, traffic-light orbs, the on-state of toggles, checkboxes and radios, and the selected segment / nav item all use it. Highlights are white alpha, shadows are black alpha or the gel's color; only the body is Gruvbox.</div></div>
+<div class="note"><b>Same recipe everywhere.</b> One set of custom properties drives it: <code>--c1 --c2 --c2s --c3</code> (top edge, body, step, bottom), <code>--a</code> body alpha (95%), <code>--rim</code>, <code>--tc</code> text, <code>--sp</code> gloss alpha, <code>--gh</code> gloss height, <code>--gf</code> gloss lower-edge factor, <code>--gl</code> glow. Buttons, pills, badges, the on-state of toggles, checkboxes and radios, and the selected segment / nav item all use it. Highlights are white alpha, shadows are black alpha or the gel's color; only the body is Gruvbox.</div></div>
 
 <div class="card"><h3>Before / after <span class="dim" style="font-weight:400">the same gels on a striped ground: the first opaque recipe vs the Aqua-faithful one (live, follows the theme)</span></h3>
 <div class="ba">
@@ -196,16 +196,19 @@
 </div>
 <div class="note"><b>Why Codex is gray.</b> Blue / aqua is Luna's own color (selection, primary button, focus ring), so a blue Codex pill would read as "selected". OpenAI's black / white / neutral branding maps to Gruvbox gray: fg4 #928374 top edge, fg3 #bdae93 body, fg4 #a89984 step, fg2 #d5c4a1 bottom, rim #7c6f64, text #1d2021. The gloss, caustic and rim are identical to the orange pill, so the two sit side by side as equals.</div></div>
 
-<div class="card"><h3>Window controls: traffic-light orbs <span class="dim" style="font-weight:400">.tl &gt; .orb.r .y .g · symbols appear when the pointer is over the group</span></h3>
+<div class="card"><h3>Window controls <span class="dim" style="font-weight:400">.wc &gt; .wb (+ .x for close) · minimize, maximize / restore, close, on the right of the title bar</span></h3>
 <div class="demo">
- <span class="tl" style="background:var(--raise);border-radius:999px;padding:7px 14px"><span class="orb r" title="Close"><i>×</i></span><span class="orb y" title="Minimize"><i>–</i></span><span class="orb g" title="Maximize"><i>+</i></span></span>
- <span class="dim">red = close, yellow = minimize, green = maximize; they sit on the right of the title bar. Hover the group: all three symbols show; hover one: it swells (spring, 140 ms); press: it dips. Same Aqua recipe in circular form: deep top edge, step at the middle, gloss over the top half, caustic, rim, tinted shadow.</span>
-</div></div>
+ <span class="wc"><button class="wb" title="Minimize"><svg viewBox="0 0 10 10"><path d="M1 5h8"/></svg></button><button class="wb" title="Maximize"><svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" rx="1"/></svg></button><button class="wb x" title="Close"><svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg></button></span>
+ <span class="dim">Live: hover, press, Tab; click maximize to see the restore glyph.</span>
+ <span class="lab" style="width:auto">Hover</span><span class="wc"><button class="wb" style="background:var(--raise);color:var(--text)"><svg viewBox="0 0 10 10"><path d="M1 5h8"/></svg></button><button class="wb x" style="background:#cc241d;color:#fbf1c7"><svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg></button></span>
+ <span class="lab" style="width:auto">Restore</span><span class="wc"><button class="wb"><svg viewBox="0 0 10 10"><path d="M3 1.5h5.5V7M1.5 3H7v5.5H1.5z"/></svg></button></span>
+</div>
+<div class="note">30 × 22 px, radius 6, thin glyphs (stroke 1.3) in the text color. Hover = a plain tonal step (bg2, text brightens); press = bg3. Close hovers in the red accent #cc241d with a #fbf1c7 glyph (6.9:1) and presses #9d0006. Order is minimize, maximize / restore, close, close outermost, as on Windows and Linux desktops. No gel, no gloss: window chrome stays quiet so the gel buttons in the content keep the attention.</div></div>
 
 <div class="card"><h3>Frosted glass bar <span class="dim" style="font-weight:400">.glass: translucent ground, backdrop blur, glossy top line, soft shadow below</span></h3>
 <div class="pad">
  <div class="wall">
-  <div class="winbar glass"><b>Luna</b><span class="pill cc">team-claude</span><span class="pill cx">team-codex</span><span class="grow"></span><span class="tl"><span class="orb r"><i>×</i></span><span class="orb y"><i>–</i></span><span class="orb g"><i>+</i></span></span></div>
+  <div class="winbar glass"><b>Luna</b><span class="pill cc">team-claude</span><span class="pill cx">team-codex</span><span class="grow"></span><span class="wc"><button class="wb" title="Minimize"><svg viewBox="0 0 10 10"><path d="M1 5h8"/></svg></button><button class="wb" title="Maximize"><svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" rx="1"/></svg></button><button class="wb x" title="Close"><svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg></button></span></div>
   <div class="winbody">Window content, opaque. The bar above is 74% of the ground color over a 18 px blur of the wallpaper (saturation 1.5), so the colors behind the window glow through.</div>
  </div>
  <div class="note" style="margin:8px 0 0">Only the title bar is glass. The window itself is transparent behind that bar; the body and the status bar stay opaque so text is never read over a busy background. <b>Open question for the gpui build:</b> backdrop blur needs OS support (Mica / Acrylic on Windows 11, vibrancy on macOS); without it, fall back to the same bar at 100% opacity.</div>
@@ -312,7 +315,7 @@
 <tr><td>Gel button, press</td><td>translateY(+1px) scale .97, shadows collapse to a hairline (0 0 1px, 65%), inset shadow inside, gloss .5, brightness .92</td><td>60 ms in, 140 ms out</td><td>ease-in, then ease-out</td></tr>
 <tr><td>Focus (any control, keyboard)</td><td>Aqua ring: 3 px #83a598 (#076678 in light) + 10 px soft glow; fields get it on :focus</td><td>120 ms</td><td>ease-out</td></tr>
 <tr><td>Pill, hover / press</td><td>scale 1.06 + glow in its color + brightness 1.08; clickable pill press: scale .95</td><td>160 ms / 60 ms</td><td>spring / ease-in</td></tr>
-<tr><td>Traffic-light orb</td><td>hover: scale 1.14 + brightness; press: scale .92; symbol opacity 0 → 1 when the pointer enters the group</td><td>140 / 120 ms</td><td>spring / linear</td></tr>
+<tr><td>Window button</td><td>hover: background → bg2 (close: red #cc241d, glyph #fbf1c7); press: one step deeper (close: #9d0006); no movement</td><td>100 ms</td><td>linear</td></tr>
 <tr><td>Segmented, select</td><td>selected lozenge pops: scale .86 → 1.08 → 1; unselected hover: tonal step + lift shadow</td><td>200 ms</td><td>ease-out (keyframes)</td></tr>
 <tr><td>Checkbox, radio</td><td>on: pop keyframe; check mark scales 0 → 1; hover ring 4 px; press scale .88</td><td>200 / 180 / 120 ms</td><td>ease-out / spring</td></tr>
 <tr><td>Toggle</td><td>knob slides 16 px; knob widens 12 → 16 px while pressed</td><td>160 ms</td><td>spring</td></tr>
@@ -336,7 +339,7 @@
 <tr><td>Prompt block vs terminal</td><td>Tonal step (dark bg0 on bg0_h; light bg1 on bg0) and rounded corners; no border</td></tr>
 <tr><td>Cards, menus, dialogs</td><td>Tonal step + soft drop shadow (light: stronger 10 px / 20 px shadow and a white highlight line)</td></tr>
 <tr><td>Fields, tracks, editors, checkboxes</td><td>Inset shadow + a thin soft ring (visible in the light theme)</td></tr>
-<tr><td>Pills, gel buttons, orbs</td><td>Opaque rim in the darker shade of their own color (neutral light: #7c6f64) plus a tinted drop shadow</td></tr>
+<tr><td>Pills, gel buttons</td><td>Opaque rim in the darker shade of their own color (neutral light: #7c6f64) plus a tinted drop shadow</td></tr>
 <tr><td>Rows in a list or a card</td><td>Fade line (transparent ends) or zebra tint; hover = a plain tonal step</td></tr>
 <tr><td>Side navigation, sidebar, lists</td><td>Darker inset region; the selected row is the Snow Leopard selection bar (blue gradient, full width, inset 2 px, radius 5; gray when inactive); no accent bars anywhere</td></tr>
 <tr><td>Scrolling areas</td><td>Aqua scrollbar: rounded inset-well track, gray gel thumb (blue while dragged), no arrows, thin → wider on hover</td></tr>

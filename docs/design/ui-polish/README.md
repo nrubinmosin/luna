@@ -12,6 +12,8 @@ press and focus states.
   title bar, the status bar's account pills, the frosted title bar.
 - `settings.html`, `accounts.html`, `library.html`, `viewer.html`: those
   panels.
+- `properties.html`: one session's properties (identity, launch, state,
+  MCP, library), opened from a pane's "…" menu or a chat-list row.
 
 The look follows [ADR-0036](../../adr/0036-gruvbox-aqua-look.md): Mac OS X
 Aqua in Gruvbox hard. The mockups are the spec the code was built from, not a

@@ -25,20 +25,41 @@
 .body{flex:1;display:flex;gap:6px;padding:6px 6px 4px;position:relative;min-height:0;background:var(--ground)}
 /* sidebar: a rounded region; strip = 26 px, hover overlays the board */
 .sbwrap{flex:none;width:26px;position:relative;z-index:30}
-.win[data-sb=pinned] .sbwrap{width:200px}
+.win[data-sb=pinned] .sbwrap{width:232px}
 .sb{position:absolute;left:0;top:0;bottom:0;width:26px;background:var(--region);border-radius:10px;overflow:hidden;transition:width .15s var(--ease),box-shadow .15s var(--ease);display:flex;flex-direction:column;box-shadow:inset 0 1px 0 var(--hi),0 1px 2px var(--sh1)}
-.win[data-sb=pinned] .sb{width:200px}
-.win[data-sb=hover] .sb,.win[data-sb=strip] .sbwrap:hover .sb{width:200px;box-shadow:inset 0 1px 0 var(--hi),0 14px 30px var(--sh2),0 2px 6px var(--sh1)}
-.sbin{width:200px;flex:1;display:flex;flex-direction:column;min-height:0}
+.win[data-sb=pinned] .sb{width:232px}
+.win[data-sb=hover] .sb,.win[data-sb=strip] .sbwrap:hover .sb{width:232px;box-shadow:inset 0 1px 0 var(--hi),0 14px 30px var(--sh2),0 2px 6px var(--sh1)}
+/* two renderings, never one clipped by the other: the strip (26 px: pin, one status dot per chat, a short rule per folder) and the full list (232 px) */
+.sbin{width:232px;flex:1;display:none;flex-direction:column;min-height:0}
+.win[data-sb=pinned] .sbin,.win[data-sb=hover] .sbin,.win[data-sb=strip] .sbwrap:hover .sbin{display:flex}
+.sbstrip{width:26px;flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;padding:3px 0 6px;min-height:0;overflow:hidden}
+.win[data-sb=pinned] .sbstrip,.win[data-sb=hover] .sbstrip,.win[data-sb=strip] .sbwrap:hover .sbstrip{display:none}
+.sbstrip .pin{width:22px;height:22px;flex:none;padding:0;justify-content:center;margin-bottom:2px}
+.sbstrip .sd{width:20px;height:20px;border-radius:6px;display:grid;place-items:center;flex:none;cursor:pointer}
+.sbstrip .sd:hover:not(.sel){background:var(--raise)}
+.sbstrip .sd.sel{background:linear-gradient(to bottom,var(--sel1),var(--sel2));box-shadow:inset 0 1px 0 rgba(255,255,255,.4),inset 0 -1px 2px rgba(0,0,0,.28)}
+.sbstrip .gm{width:12px;height:2px;border-radius:1px;background:var(--faint);margin:5px 0 2px;flex:none}
 .sbtop{display:flex;align-items:center;gap:4px;padding:2px 4px 2px 2px;height:28px}
 .sbtop .pin{width:22px;height:22px;flex:none;padding:0;justify-content:center}
-.sbtop .nc{flex:1;justify-content:center}
-.sbhead{display:flex;align-items:center;gap:6px;height:22px;margin:4px 2px 0;padding:0 8px 0 7px;color:var(--text2);font-weight:700}
-.sbhead .n{margin-left:auto;color:var(--dim);font-weight:400}
-.sbrow{display:flex;align-items:center;gap:8px;height:22px;margin:0 2px;padding:0 8px 0 7px;white-space:nowrap;cursor:pointer;border-radius:6px;--hr:6px}
+.sbtop .nc{flex:1;min-width:0;justify-content:center;overflow:hidden}
+.sbhead{display:flex;align-items:center;gap:6px;height:22px;margin:4px 2px 0;padding:0 8px 0 7px;color:var(--text2);font-weight:700;min-width:0}
+.sbhead .tri{flex:none}.sbhead .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sbhead .n{flex:none;color:var(--dim);font-weight:400}
+.sbrow{display:flex;align-items:center;gap:8px;height:22px;margin:0 2px;padding:0 8px 0 7px;white-space:nowrap;cursor:pointer;border-radius:6px;--hr:6px;min-width:0;overflow:hidden}
 .sbrow:hover:not(.sel){background:var(--raise)}
-.sbrow .acc{margin-left:auto;color:var(--dim)}.sbrow.sel .acc{color:var(--selt)}
-.sbfoot{margin-top:auto;padding:6px 10px;text-align:right;color:var(--dim)}
+.sbrow .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.sbrow .acc{flex:none;color:var(--dim)}.sbrow.sel .acc{color:var(--selt)}
+/* the row's "…" (same menu as a right-click): shown on hover, on the selected row and while its menu is open */
+.sbrow .ra{display:none;flex:none;width:18px;height:18px;margin:0 -3px 0 -2px;padding:0;border:0;border-radius:5px;background:transparent;color:inherit;cursor:pointer;place-items:center}
+.sbrow .ra svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.2;stroke-linejoin:round;stroke-linecap:round}
+.sbrow .ra+.ra{margin-left:1px}
+.sbrow:hover .ra,.sbrow.sel .ra,.sbrow.ctx .ra{display:grid}
+.sbrow:hover .acc,.sbrow.sel .acc,.sbrow.ctx .acc{display:none}
+.sbrow .ra:hover{background:var(--raise2)}.sbrow.sel .ra:hover{background:rgba(255,255,255,.2)}
+.sbrow .ra.del:hover{background:var(--err);color:#fbf1c7}
+.sbrow.ctx:not(.sel){background:var(--raise)}
+#rowmenu{position:absolute;width:0;height:0;z-index:70}
+.sbfoot{margin-top:auto;padding:6px 10px;text-align:right;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* board: an inset region; panes are cards on it */
 .board{flex:1;min-width:0;padding:4px;display:flex;gap:4px;background:var(--region);border-radius:14px;box-shadow:inset 0 2px 8px var(--sh2)}
 .pane{display:flex;flex-direction:column;gap:4px;min-width:0;padding:4px;border-radius:10px;background:var(--card);box-shadow:inset 0 1px 0 var(--hi),0 1px 2px var(--sh1),0 8px 16px -8px var(--sh2);container-type:inline-size;container-name:pane}
@@ -48,10 +69,10 @@
 .pill.shr{flex:0 1 auto;min-width:30px}.pill .t{overflow:hidden;text-overflow:ellipsis}
 .pill .short{display:none}
 /* the bar sheds parts as the PANE (not the window) narrows */
-.in-8,.in-6,.in-5,.in-4,.sep.in-8{display:none}
+.in-8,.in-6,.in-5,.in-4{display:none}
 @container pane (max-width:860px){.h8{display:none!important}.mi.in-8{display:flex}.sep.in-8{display:block}}
 @container pane (max-width:760px){.long{display:none!important}.short{display:inline!important}}
-@container pane (max-width:700px){.h6{display:none!important}.mi.in-6{display:flex}}
+@container pane (max-width:700px){.h6{display:none!important}.mi.in-6{display:flex}.sep.in-6{display:block}}
 @container pane (max-width:520px){.h5{display:none!important}.mi.in-5{display:flex}}
 @container pane (max-width:420px){.h4{display:none!important}.mi.in-4{display:flex}}
 /* terminal: output on top, the CLI's prompt block (kit .pbox) pinned to the bottom */
@@ -109,7 +130,7 @@
       </div>
     </span>
     <button class="btn" data-themebtn title="Theme: stays as it is">Theme</button>
-    <span class="tl"><span class="orb r" title="Close"><i>×</i></span><span class="orb y" title="Minimize"><i>–</i></span><span class="orb g" title="Maximize"><i>+</i></span></span>
+    <span class="wc"><button class="wb" title="Minimize"><svg viewBox="0 0 10 10"><path d="M1 5h8"/></svg></button><button class="wb" title="Maximize"><svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" rx="1"/></svg></button><button class="wb x" title="Close"><svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg></button></span>
   </div>
 
   <div class="body">
@@ -123,17 +144,32 @@
             </button>
             <button class="btn nc">+ New chat</button>
           </div>
-          <div class="sbhead">▾ luna <span class="n">3</span></div>
-          <div class="sbrow sel"><span class="dot info pulse"></span>Mockups for UI polish<span class="acc">team-claude</span></div>
-          <div class="sbrow"><span class="dot att"></span>Fix tray overlay<span class="acc">backend</span></div>
-          <div class="sbrow"><span class="dot"></span>Release 0.25.1 notes<span class="acc">team-codex</span></div>
-          <div class="sbhead">▾ dotfiles <span class="n">1</span></div>
-          <div class="sbrow"><span class="dot"></span>nvim keymaps<span class="acc">backend</span></div>
-          <div class="sbhead">▾ scratch <span class="n">1</span></div>
-          <div class="sbrow"><span class="dot err"></span>CI red on slice/ui<span class="acc">team-codex</span></div>
+          <div class="sbhead" title="luna · 3 chats"><span class="tri">▾</span><span class="nm">luna</span><span class="n">3</span></div>
+          <div class="sbrow sel" title="Mockups for UI polish · team-claude"><span class="dot info pulse"></span><span class="t">Mockups for UI polish</span><span class="acc">team-claude</span><button class="ra" title="Rename…"><svg viewBox="0 0 12 12"><path d="M2 10l.6-2.4L8.2 2l1.8 1.8L4.4 9.4z"/></svg></button><button class="ra del" title="Delete…"><svg viewBox="0 0 12 12"><path d="M2.5 3.5h7M5 3.5V2h2v1.5M3.5 3.5l.6 6.5h3.8l.6-6.5"/></svg></button></div>
+          <div class="sbrow" title="Fix tray overlay · backend"><span class="dot att"></span><span class="t">Fix tray overlay</span><span class="acc">backend</span><button class="ra" title="Rename…"><svg viewBox="0 0 12 12"><path d="M2 10l.6-2.4L8.2 2l1.8 1.8L4.4 9.4z"/></svg></button><button class="ra del" title="Delete…"><svg viewBox="0 0 12 12"><path d="M2.5 3.5h7M5 3.5V2h2v1.5M3.5 3.5l.6 6.5h3.8l.6-6.5"/></svg></button></div>
+          <div class="sbrow" title="Release 0.25.1 notes · team-codex"><span class="dot"></span><span class="t">Release 0.25.1 notes</span><span class="acc">team-codex</span><button class="ra" title="Rename…"><svg viewBox="0 0 12 12"><path d="M2 10l.6-2.4L8.2 2l1.8 1.8L4.4 9.4z"/></svg></button><button class="ra del" title="Delete…"><svg viewBox="0 0 12 12"><path d="M2.5 3.5h7M5 3.5V2h2v1.5M3.5 3.5l.6 6.5h3.8l.6-6.5"/></svg></button></div>
+          <div class="sbhead" title="dotfiles · 1 chat"><span class="tri">▾</span><span class="nm">dotfiles</span><span class="n">1</span></div>
+          <div class="sbrow" title="nvim keymaps · backend"><span class="dot"></span><span class="t">nvim keymaps</span><span class="acc">backend</span><button class="ra" title="Rename…"><svg viewBox="0 0 12 12"><path d="M2 10l.6-2.4L8.2 2l1.8 1.8L4.4 9.4z"/></svg></button><button class="ra del" title="Delete…"><svg viewBox="0 0 12 12"><path d="M2.5 3.5h7M5 3.5V2h2v1.5M3.5 3.5l.6 6.5h3.8l.6-6.5"/></svg></button></div>
+          <div class="sbhead" title="scratch · 1 chat"><span class="tri">▾</span><span class="nm">scratch</span><span class="n">1</span></div>
+          <div class="sbrow" title="CI red on slice/ui · team-codex"><span class="dot err"></span><span class="t">CI red on slice/ui</span><span class="acc">team-codex</span><button class="ra" title="Rename…"><svg viewBox="0 0 12 12"><path d="M2 10l.6-2.4L8.2 2l1.8 1.8L4.4 9.4z"/></svg></button><button class="ra del" title="Delete…"><svg viewBox="0 0 12 12"><path d="M2.5 3.5h7M5 3.5V2h2v1.5M3.5 3.5l.6 6.5h3.8l.6-6.5"/></svg></button></div>
           <div class="sbfoot">5 chats · 2 helpers</div>
         </div>
+        <div class="sbstrip">
+          <button class="btn pin" title="Pin the sidebar open" data-pin><svg width="12" height="12" viewBox="0 0 12 12"><path d="M4 1h4v1.2L7 3.3v2.2L9 7v1H6.5V11h-1V8H3V7l2-1.5V3.3L4 2.2z" fill="currentColor"/></svg></button>
+          <div class="gm" title="luna · 3 chats"></div>
+          <div class="sd sel" title="Mockups for UI polish · team-claude"><span class="dot info pulse"></span></div>
+          <div class="sd" title="Fix tray overlay · backend"><span class="dot att"></span></div>
+          <div class="sd" title="Release 0.25.1 notes · team-codex"><span class="dot"></span></div>
+          <div class="gm" title="dotfiles · 1 chat"></div>
+          <div class="sd" title="nvim keymaps · backend"><span class="dot"></span></div>
+          <div class="gm" title="scratch · 1 chat"></div>
+          <div class="sd" title="CI red on slice/ui · team-codex"><span class="dot err"></span></div>
+        </div>
       </aside>
+      <!-- the chat list's context menu: right-click a row -->
+      <span class="dd left" id="rowmenu"><div class="menu" style="min-width:176px">
+        <div class="mi" onclick="location.href='properties.html'">Properties…</div><div class="mi">Rename…</div><div class="mi">Copy ID <span class="k">#7f3a9c</span></div><div class="sep"></div><div class="mi" style="color:var(--err)">Delete…</div>
+      </div></span>
     </div>
 
     <!-- ======== board ======== -->
@@ -197,14 +233,14 @@
   </div>
 </div>
 </div>
-<p class="cap">Real hover works: with "Unpinned strip", move the mouse over the 26 px strip at the left. The pin never moves; the strip shows the same rows clipped to their status dots. Hover any pill, button or orb for the motion; hover the three orbs to see × – +. The wallpaper behind the window exists only for this mockup, so the frosted title bar has something to blur.</p>
+<p class="cap">Real hover works: with "Unpinned strip", move the mouse over the 26 px strip at the left. The pin never moves; the strip shows the same rows clipped to their status dots. Hover any pill or button for the motion; hover the three window buttons at the right of the title bar (the close button turns red). The wallpaper behind the window exists only for this mockup, so the frosted title bar has something to blur.</p>
 
 <div class="wrap">
 <div class="card"><h3>Pane title bar at three widths <span class="dim" style="font-weight:400">pills shed as the pane narrows; the "…" menu always holds exactly what is not visible</span></h3>
 <div class="demo3" id="demo3">
-  <div class="cp">Wide (920 px): everything visible; "…" holds only Rename and Delete.</div>
+  <div class="cp">Wide (920 px): every pill visible; "…" holds Copy ID, Properties, Rename and Delete. The ID is never a pill: it lives in "…" at every width.</div>
   <section class="pane" style="--w:920px" data-demo="w"></section>
-  <div class="cp">Medium (640 px): ID leaves, helper pills turn into "5" and "!1", then effort and context leave (≤ 700 px).</div>
+  <div class="cp">Medium (640 px): helper pills turn into "5" and "!1", then effort and context leave (≤ 700 px).</div>
   <section class="pane" style="--w:640px" data-demo="m"></section>
   <div class="cp">Narrow (380 px): minimize and model also move into "…"; the folder chip and account pill shrink with an ellipsis.</div>
   <section class="pane" style="--w:380px" data-demo="n"></section>
@@ -214,9 +250,9 @@
 <table class="t">
 <tr><th style="width:230px">Part</th><th>Behavior</th></tr>
 <tr><td><b>Helper pills</b></td><td>"N working": helpers whose turn is running, <i>not</i> counting those waiting on an answer (aqua lozenge, like the WORKING badge). "N waiting for you": helpers waiting on a question or a permission; attention-yellow, and <b>only drawn when there are any</b> (pane B has none). Compact: "5" and "!1". Click: opens the chat's helpers popover (as today).</td></tr>
-<tr><td><b>Pane pills</b></td><td>Folder chip (clickable), model, effort, account (colored by provider, no "Claude Code:" prefix), context %, ID. No "·" separators. The chip shows the launch folder, or the repo name; for a worktree the <i>project's</i> name with ⎇ (not "sparkling-popping-fox"). Click opens it in the file manager; hover shows the path.</td></tr>
+<tr><td><b>Pane pills</b></td><td>Folder chip (clickable), model, effort, account (colored by provider, no "Claude Code:" prefix), context %. The ID is not a pill: "…" holds Copy ID at every width. No "·" separators. The chip shows the launch folder, or the repo name; for a worktree the <i>project's</i> name with ⎇ (not "sparkling-popping-fox"). Click opens it in the file manager; hover shows the path.</td></tr>
 <tr><td><b>Account pill (status bar)</b></td><td>[dot] name [meter] % [time to reset]. Fill = provider (orange gel for Claude Code, gray gel for Codex). One meter per account: windows with the same reset merge (higher % wins); different resets: the most used. Meter green &lt; 70%, yellow 70–89%, red ≥ 90%. Time in one unit: days ≥ 24 h, hours ≥ 1 h, else minutes. Hover: every window. Click: nothing. No Settings button.</td></tr>
-<tr><td><b>Window controls</b></td><td>Three Aqua orbs at the right edge of the title bar: red = close, yellow = minimize, green = maximize. The symbols × – + show while the pointer is over the group; each orb swells on hover and dips on press.</td></tr>
+<tr><td><b>Window controls</b></td><td>Three ordinary desktop window buttons at the right edge of the title bar: minimize (−), maximize / restore (□), close (×), in that order, close outermost. Soft rounded buttons with thin glyphs; hover is a plain tonal step, close hovers in the red accent.</td></tr>
 <tr><td><b>Terminal prompt</b></td><td>The CLI's input area is one soft block (bg0 on the terminal's bg0_h, radius 6, 7 × 11 px padding, full width) with ❯ and a block cursor; the hint line sits under it.</td></tr>
 </table></div>
 
@@ -233,11 +269,12 @@
 
 <div class="notes"><h2>Notes</h2>
 <ul>
-<li><b>Sidebar:</b> one pin button, top-left, in both states, in front of "+ New chat". Pinned (blue) = 200 px of layout. Unpinned = 26 px strip; hovering widens it to 200 px <i>over</i> the board in 150 ms ease-out with a growing shadow; leaving shrinks it. The strip is the same rows clipped to their status dots (working chats pulse softly). The selected chat is a full-width selection bar (blue gradient #458588 → #076678, light top line, soft inner shadow, bold text; gray when the window is inactive).</li>
+<li><b>Sidebar:</b> one pin button, top-left, in both states, in front of "+ New chat". Pinned (blue) = 232 px of layout. Unpinned = 26 px strip; hovering widens it to 232 px <i>over</i> the board in 150 ms ease-out with a growing shadow; leaving shrinks it. The strip is its own rendering, never a clipped copy of the list: the pin, one status dot per chat (working chats pulse softly; the selected chat's dot sits on a small selection-blue chip) and a short rule between folders; names live in tooltips. In the full list a title truncates with an ellipsis (full text in the tooltip), the account name stays whole at the right, and the folder name truncates before its count; nothing is drawn past the rounded edge. The selected chat is a full-width selection bar (blue gradient #458588 → #076678, light top line, soft inner shadow, bold text; gray when the window is inactive).</li>
+<li><b>Chat-list row actions:</b> hovering a row, or the selected row, shows a Rename (pencil) and a Delete (bin) button at its right end in place of the account name; either works without selecting the chat first. Delete hovers red and still asks in its dialog. Right-click opens the full row menu (Properties…, Rename…, Copy ID, Delete…).</li>
 <li><b>Menu</b> holds Accounts, Library, Settings only; Theme and window controls stay beside it. No panel links to another. Narrow windows still move Clear board and Auto-tile into the Menu below 800 px (today's rule). Open question: keep?</li>
 <li><b>Helper pills:</b> "working" excludes helpers that wait for you, so the two numbers never double count; the yellow pill appears only when something waits. Open question: should clicking the yellow pill open the popover on its Waiting tab directly? I assumed yes.</li>
 <li><b>Frosted title bar:</b> the bar is the Gruvbox ground at 74% opacity over an 18 px backdrop blur (saturation 1.5) with a glossy 1 px white top line and a soft shadow below it. The window is transparent behind the bar only; the board area and the status bar are opaque so no text is ever read over the wallpaper. Open question: the gpui window needs Mica / Acrylic (Windows 11) or vibrancy (macOS) for the blur; where the OS has none, the bar falls back to 100% ground with the same gloss.</li>
-<li><b>Traffic-light orbs:</b> red / yellow / green = close / minimize / maximize, Gruvbox gel orbs with the same gloss, glow, rim and shadow as the pills; × – + appear on hover of the group. They sit on the right, where Windows users look for them. Open question: Windows order is minimize, maximize, close (close outermost); Mac order is close, minimize, maximize. I drew the Mac order left to right; say if close should be the rightmost orb.</li>
+<li><b>Window buttons:</b> minimize, maximize / restore, close on the right, as on Windows and Linux desktops (the gel orbs are gone). 30 × 22 px, radius 6, thin glyphs (− □ ×) in the text color; hover = a plain tonal step (bg2), press = one step deeper; close hovers in the red accent #cc241d with a light glyph (6.9:1) and presses #9d0006. Maximize turns into the restore glyph (two squares) while the window is maximized (click it in the mock). Keyboard focus shows the kit's focus ring.</li>
 <li><b>Look:</b> Aqua gels in Gruvbox: every pill and button is a lozenge (kit.html → anatomy: saturated base with a darker band, white specular gloss over the top half, bottom glow, thin rim, soft shadow); gradient bars; hover lifts and glows, press sinks, focus rings glow blue, menus fade and drop, tooltips fade up after 220 ms. Durations and curves: kit.html → Motion. Everything is off under prefers-reduced-motion.</li>
 <li><b>Terminal prompt block:</b> the CLI paints its input area with a single background, so the terminal view can draw that run of cells as one rounded rectangle (radius 6, padding 7 × 11, full width) on the darker terminal ground, with ❯ and a block cursor. No border; the tonal step alone separates it.</li>
 <li><b>Separation techniques used (carry into code):</b>
@@ -249,7 +286,7 @@
  (6) sidebar overlay vs board: <i>drop shadow</i> only; menus and tooltips: raised tone + shadow;
  (7) menu groups: <i>fade line</i>; (8) fields and meter tracks: <i>inset shadow</i>; (9) lozenges: a thin rim in the faded shade of their own color plus a tinted shadow.</li>
 <li><b>Light theme depth:</b> window ground #f9f5d7 (bg0_h) → board / sidebar region #ebdbb2 (bg1) → panes, terminals and cards #fbf1c7 (bg0) → controls: neutral gels bg2 → bg3 (#d5c4a1 → #bdae93) with a #7c6f64 rim and a visible shadow. The terminal sits on bg0 like its pane, separated by the inset shadow and the 4 px gap; the prompt block is bg1 on it. Hover on a sidebar row is a plain step to bg2 (no bar, no accent line); the selected chat is the Snow Leopard selection bar. Numbers: kit.html → Contrast and depth.</li>
-<li><b>Radii:</b> window 8 (OS), board 14, sidebar 10, panes 10, header, terminal and prompt block 6 (10 − 4), buttons 5, pills and orbs fully round.</li>
+<li><b>Radii:</b> window 8 (OS), board 14, sidebar 10, panes 10, header, terminal and prompt block 6 (10 − 4), buttons 5, window buttons 6, pills fully round.</li>
 <li><b>Account pill colors:</b> Claude Code = orange gel #d65d0e (bright #fe8019 top and bottom, rim #af3a03); Codex = neutral gray gel #a89984 (fg3 #bdae93 top and bottom, rim #7c6f64), both with #1d2021 text, same in both themes. Why gray: blue / aqua is Luna's own selection and focus color, so a blue Codex pill read as "selected"; gray matches OpenAI's black / white / neutral branding and stays out of the status hues (green, yellow, red, aqua) and out of Luna's blue. Dot and meter carry status, never the fill. Open question: veto on orange next to red?</li>
 <li><b>Pane breakpoints</b> (860 / 760 / 700 / 520 / 420) are my estimates; real code should measure the pane's width, not the window's. Time rounds down (23h 59m reads "23h").</li>
 </ul></div>
@@ -263,11 +300,11 @@ function hdr(o){
  +(o.work?'<span class="pill info click" title="'+o.work+' helpers working"><span class="long">'+o.work+' working</span><span class="short">'+o.work+'</span></span>':'')
  +(o.wait?'<span class="pill att click" title="'+o.wait+' helper waiting on a question or permission"><span class="long">'+o.wait+' waiting for you</span><span class="short">!'+o.wait+'</span></span>':'')
  +'<span class="pill click shr" title="Open the folder">'+FOLDER+'<span class="t">'+o.chip+'</span>'+(o.wt?'<span class="dim" style="font-weight:400">⎇</span>':'')+'<span class="tip">'+o.tip+'</span></span>'
- +'<span class="pill h4">'+o.model+'</span><span class="pill h6">'+o.effort+'</span><span class="pill '+o.pc+' shr"><span class="t">'+o.acct+'</span></span><span class="pill soft h6">ctx '+o.ctx+'%</span><span class="pill soft click h8" title="Click to copy the ID">'+o.id+'</span>'
+ +'<span class="pill h4">'+o.model+'</span><span class="pill h6">'+o.effort+'</span><span class="pill '+o.pc+' shr"><span class="t">'+o.acct+'</span></span><span class="pill soft h6">ctx '+o.ctx+'%</span>'
  +'<span class="dd open"><button class="btn sq" data-dd>…</button><div class="menu" style="min-width:176px">'
  +'<div class="mi in-4">Model <span class="k">'+o.model+'</span></div><div class="mi in-6">Effort <span class="k">'+o.effort+'</span></div><div class="mi in-6">Context <span class="k">'+o.ctx+'%</span></div>'
- +'<div class="mi in-8">Copy ID <span class="k">'+o.id+'</span></div><div class="mi in-5">Minimize</div><div class="sep in-8"></div>'
- +'<div class="mi">Rename…</div><div class="mi" style="color:var(--err)">Delete…</div></div></span>'
+ +'<div class="mi in-5">Minimize</div><div class="sep in-6"></div>'
+ +'<div class="mi">Copy ID <span class="k">'+o.id+'</span></div><div class="mi" onclick="location.href=\'properties.html\'">Properties…</div><div class="mi">Rename…</div><div class="mi" style="color:var(--err)">Delete…</div></div></span>'
  +'<button class="btn sq flat h5" title="Minimize">–</button><button class="btn sq flat" title="Close">✕</button></div>';
 }
 var A={state:'WORKING',badge:'info',name:'Mockups for UI polish',work:5,wait:1,chip:'luna',wt:true,tip:'Open E:\\Projects\\Personal\\luna in Explorer (worktree: the project\'s name)',model:'Opus 5.5',effort:'medium',acct:'team-claude',pc:'cc',ctx:37,id:'#7f3a9c'};
@@ -279,7 +316,16 @@ document.getElementById('pb').insertAdjacentHTML('afterbegin',hdr(B));
 function pinSync(){var w=document.getElementById('win'),p=document.getElementById('pin'),s=w.getAttribute('data-sb');p.classList.toggle('on',s==='pinned');p.title=s==='pinned'?'Pinned: click to collapse to a strip':'Pin the sidebar open';
  [].forEach.call(document.querySelectorAll('[data-set^="#win|data-sb"]'),function(b){b.classList.toggle('on',b.getAttribute('data-set').split('|')[2]===s)})}
 document.addEventListener('click',function(e){if(e.target.closest('[data-pin]')){var w=document.getElementById('win');w.setAttribute('data-sb',w.getAttribute('data-sb')==='pinned'?'strip':'pinned')}setTimeout(pinSync,0)});
-pinSync();})();
+pinSync();
+/* chat-list row menu: right-click a row; its rename and delete buttons act directly */
+var rm=document.getElementById('rowmenu'),wrap=rm.parentNode,cur=null;
+function rmClose(){rm.classList.remove('open');if(cur){cur.classList.remove('ctx');cur=null}}
+function rmOpen(row,x){rmClose();cur=row;row.classList.add('ctx');var a=wrap.getBoundingClientRect(),r=row.getBoundingClientRect();
+ rm.style.left=Math.max(8,Math.min(x-a.left,200))+'px';rm.style.top=(r.bottom-a.top+2)+'px';rm.classList.add('open')}
+document.addEventListener('contextmenu',function(e){var r=e.target.closest('.sbrow');if(r){e.preventDefault();rmOpen(r,e.clientX)}});
+document.addEventListener('click',function(e){if(e.target.closest('.sbrow .ra'))return;
+ if(!e.target.closest('#rowmenu'))rmClose();else if(e.target.closest('.mi'))rmClose()});
+})();
 </script>
 </body>
 </html>

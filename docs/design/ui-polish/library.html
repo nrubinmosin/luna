@@ -10,7 +10,7 @@
 .lw{width:1240px;height:1080px;margin:16px auto;border-radius:14px;background:var(--panel);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 16px 40px var(--sh2),0 2px 6px var(--sh1);position:relative}
 .ptitle .seg{margin-left:12px}
 .src-bar{flex:none;display:flex;align-items:center;gap:8px;padding:8px 14px;flex-wrap:wrap}
-.src-bar .path{padding:2px 9px;border-radius:6px;background:var(--well);box-shadow:inset 0 1px 3px var(--sh2),0 1px 0 var(--hi),0 0 0 1px var(--wr)}
+.src-bar .path{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 9px;border-radius:6px;background:var(--well);box-shadow:inset 0 1px 3px var(--sh2),0 1px 0 var(--hi),0 0 0 1px var(--wr)}
 #stat{display:flex;align-items:center;gap:8px}
 .probs{position:absolute;right:14px;top:76px;width:620px;z-index:30;margin:0;padding:6px;box-shadow:0 12px 28px var(--sh2),0 0 0 1px var(--menurim)}
 .model{flex:none;margin:0 8px 8px;padding:6px 12px;border-radius:6px;background:var(--region);box-shadow:inset 0 1px 3px var(--sh1);color:var(--text)}
@@ -24,7 +24,9 @@
 .nav .it{display:flex;flex-direction:column;padding:3px 10px;cursor:pointer}
 .nav .it.d1{padding-left:22px}.nav .it.d2{padding-left:38px}
 .nav .it .s{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.nav .it b{display:flex;align-items:center;gap:6px}
+.nav .it b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.li b,.vr b{white-space:nowrap}.vr b{overflow:hidden;text-overflow:ellipsis}.vr>*{min-width:0}
+.li>.ann,.li>.dim{min-width:0;overflow:hidden;text-overflow:ellipsis}.li>.dim{white-space:nowrap}
 .nav .add{padding:3px 10px;color:var(--accent);font-weight:700;cursor:pointer;border-radius:5px;margin:0 2px}
 .nav .hint{padding:8px 10px 2px;color:var(--dim)}
 .lmain{flex:1;overflow:auto;padding:4px 6px;min-width:0}
