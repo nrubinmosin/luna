@@ -20,7 +20,7 @@ passes it as the helper's `folder`, and removes it when done. The tools and a sh
 about 2,500 tokens with every request of a tooled session ([what Luna adds to a
 model's context](context.md)); the manual is `luna_guide_get`'s, read only when
 the model asks, a topic at a time (a tool's name, `notices`, `restart`,
-`helpers`), or with no topic its opening and the topics. A chat without the box
+`helpers`, `moving`), or with no topic its opening and the topics. A chat without the box
 knows nothing of Luna, and neither does a background helper spawned without
 tools. Such a chat can still receive: another of your chats with Luna tools
 can type into it and answer its model's questions with `scope: "all"`

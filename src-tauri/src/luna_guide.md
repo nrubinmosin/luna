@@ -200,3 +200,31 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
   the sessions active now, and of those `waitingForAPerson`. After `restart` Luna
   starts at the next sign-in; that takes a person.
 - `luna_guide_get` with no topic gives the topics; each tool's name is one.
+
+## Moving to another account
+- Luna moves no session between accounts: it starts each CLI on its account's own folder, and
+  a Claude Code transcript or Codex rollout stays in that folder. What goes over is a document
+  and the working folders. Moving is the user's call, done from the user's chats: when your
+  account nears a limit or is blocked (`luna_account_list`), tell the user and wait. A lead or
+  helper puts what it knows in its report instead.
+- Once the user asks, write a file the new chat can work from alone: the goal and agreed plan,
+  the user's decisions, open questions, what is done, pending or blocked, each branch and
+  worktree with its full path and state, each helper's brief or where it is, what is still
+  running, and the next steps in order. Mark what you inferred. Images and files pasted into
+  the conversation do not carry over: name them, so the user can attach them again.
+- If the old chat cannot write it (its account blocked), another of the user's chats reads it
+  with `scope: "all"`: `luna_session_get` with `include: ["paths"]` gives its `transcript` when
+  Luna finds one, and with `include: ["diagnostics"]` its CLI's `sessionId` when known (the id a
+  user may quote, not Luna's). A long transcript is read by a read-only helper that returns the
+  file's text as its report, not loaded whole.
+- The user starts the new chat (account, folder, Luna tools) and points it at the file.
+- Helpers stay with the old chat, each on its own account. The new chat reads and waits on them
+  with `scope: "all"`, but cannot send to, answer, stop or delete them: let them finish or have
+  the user stop them, take their results from their reports, and spawn your own in the
+  worktrees made for them to go on.
+- Deleting a Claude Code chat that runs in a worktree its CLI made lets Claude Code remove
+  that worktree when git sees it clean, with what git ignores in it and worktrees nested
+  there. So the file, the new chat and its helpers stay outside it, and what they need is
+  moved out of it before the delete. Codex keeps its worktree. Files elsewhere stay where they
+  are, Claude Code's scratchpad included (one per session, under the system temp folder).
+- The user deletes the old chat last, ticking the box that deletes its helpers too.
