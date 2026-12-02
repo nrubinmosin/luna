@@ -149,10 +149,20 @@ const OPENS: &[Opens] = &[
     popup("library", "library-close", "library"),
     popup("library-skill", "lib-save", "library"),
     popup("library-instructions", "lib-save", "library"),
-    popup("library-reach", "lib-reach-0", "lib-reach-list"),
+    popup("library-where", "lib-where-0", "lib-where-list"),
+    popup("library-except", "lib-except-skill-review-0", "lib-except-skill-review-list"),
+    popup("library-preview-account", "lib-preview-account-0", "lib-preview-account-list"),
+    popup("library-preview-role", "lib-preview-role-0", "lib-preview-role-list"),
+    popup("library-preview-where", "lib-preview-where-0", "lib-preview-where-list"),
+    popup("library-create", "lib-create", "lib-create-sheet"),
+    popup("library-split", "lib-save", "library"),
     popup("library-folder", "lib-folder-remove", "library"),
     popup("library-system", "lib-compare", "library"),
-    popup("library-sync", "lib-sync", "library"),
+    popup("library-overview", "lib-overview-sheet-close", "lib-overview-sheet"),
+    popup("library-problems", "lib-problem-list-close", "lib-problem-list"),
+    popup("library-paused", "lib-confirm-layout", "library"),
+    popup("library-replacement", "lib-confirm-layout", "library"),
+    popup("library-source-missing", "lib-change", "library"),
     popup("settings", "settings-close", "settings"),
     popup("settings-chats", "settings-close", "settings"),
     popup("settings-agents", "settings-close", "settings"),
@@ -228,7 +238,6 @@ impl Reach {
 const SCROLL_AWAY: &[(&str, &str, &str)] = &[
     ("dialog-new-chat-accounts", "newchat-account", "newchat-account-0"),
     ("dialog-new-chat-models", "newchat-model", "newchat-model-0"),
-    ("library-reach", "lib-reach", "lib-reach-0"),
     ("accounts-parent", "accounts-parent-claude", "accounts-parent-claude-0"),
 ];
 
@@ -321,20 +330,6 @@ const KNOWN: &[Known] = &[
         selectors: &["accounts-parent-claude-0"],
         kind: Kind::StaysOpen,
         why: "the parent's list stays with its face scrolled away",
-    },
-    Known {
-        scenes: Scenes::Only(&["library-reach"]),
-        size: "853x480@1.5",
-        selectors: &["lib-reach-0"],
-        kind: Kind::StaysOpen,
-        why: "the reach list stays with its face scrolled away",
-    },
-    Known {
-        scenes: Scenes::Only(&["library-reach"]),
-        size: "683x400@1.5",
-        selectors: &["lib-reach-0"],
-        kind: Kind::StaysOpen,
-        why: "the reach list stays with its face scrolled away",
     },
     Known {
         scenes: Scenes::Only(&["dialog-new-chat-accounts"]),
@@ -634,6 +629,23 @@ fn scroll_away(cx: &mut VisualTestContext, face: &'static str, item: &'static st
         }
     }
     None
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn library_split_has_usable_content_at_the_smallest_size(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene = demo::scenes()
+        .into_iter()
+        .find(|scene| scene.name == "library-split" && scene.theme == ThemePref::Light)
+        .expect("Library Split scene");
+    let (_, vcx) = open(cx, &scene, *SIZES.last().unwrap());
+    let panel = vcx.debug_bounds("library").unwrap();
+    for id in ["lib-source-content", "lib-preview-content"] {
+        let content = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} was not drawn"));
+        assert!(content.size.height >= px(64.) && content.size.width >= px(125.), "{id}: {}", rect(content));
+        assert!(panel.contains(&content.origin) && panel.contains(&content.bottom_right()), "{id} is outside Library: {}", rect(content));
+    }
 }
 
 #[cfg(debug_assertions)]

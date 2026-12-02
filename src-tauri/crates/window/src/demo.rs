@@ -652,6 +652,35 @@ pub fn scenes() -> Vec<Scene> {
         for (name, drive) in crate::panels::demo::scenes().into_iter().chain(crate::dialogs::demo::scenes()) {
             let mut scene = Scene { drive, ..one(name, up.clone(), vec![]) };
             match name {
+                "library-except" | "library-preview-account" | "library-preview-where" | "library-create" => {
+                    let mut overview = crate::panels::demo::overview();
+                    overview["accounts"].as_array_mut().expect("demo accounts").push(json!({
+                        "provider": "codex", "name": "a-very-long-account-name-for-testing-narrow-placement-lists"
+                    }));
+                    overview["folders"].as_array_mut().expect("demo folders").push(json!({
+                        "path": "E:\\Projects\\A very long project folder for narrow placement menus", "found": true
+                    }));
+                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
+                }
+                "library-paused" | "library-replacement" => {
+                    let mut overview = crate::panels::demo::overview();
+                    let replacement = name == "library-replacement";
+                    let message = if replacement {
+                        "The library folder is a different folder than last time."
+                    } else {
+                        "The library has no readable skills to lay out. Confirm removal of copies no longer wanted."
+                    };
+                    overview["removalConfirmation"] = json!({ "token": "demo", "message": message, "replacement": replacement });
+                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
+                }
+                "library-source-missing" => {
+                    let overview = json!({
+                        "root": "D:\\Library",
+                        "found": false,
+                        "sourceProblem": "The library folder D:\\Library is not there. Layout is paused."
+                    });
+                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
+                }
                 // Chats on the account the question names.
                 "accounts-delete" => scene.kept = kept(&chats_state(2, true)),
                 // Four panes: a bottom one's badge.

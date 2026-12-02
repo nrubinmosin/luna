@@ -22,6 +22,7 @@ use crate::models::Models;
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::settings::SettingsPanel;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyView, App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding, ParentElement, Render, Styled,
     Window, actions, div,
@@ -494,6 +495,20 @@ impl Render for PanelLayer {
             .selector(|| "panels".into())
             .key_context(CONTEXT)
             .track_focus(&self.focus)
+            .when(matches!(open, Open::Library(_)), |d| {
+                d.tab_group().on_key_down(|e: &gpui::KeyDownEvent, window, cx| {
+                    let key = &e.keystroke;
+                    let m = &key.modifiers;
+                    if key.key == "tab" && !(m.control || m.alt || m.platform || m.function) {
+                        if m.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                })
+            })
             .on_action(cx.listener(|this, _: &Close, window, cx| this.ask_close(window, cx)))
             .absolute()
             .top(crate::title_bar::height())
@@ -531,7 +546,7 @@ pub(crate) fn describe(cx: &App) -> String {
 /// <name>`, `rename skill|instructions <from> <to>`, `save`, `reload`,
 /// `overwrite`, `restore` (the draft on offer), `source <folder>|default`
 /// (the library's folder), `sync`, `menu <id>` (the library's or the
-/// accounts' drop-down open), `compare <system text>`,
+/// accounts' drop-down open), `library-overview`, `library-problems`, `compare <system text>`,
 /// `page <key>`, `setting sound on|off`, `setting copy-on-select
 /// off|on|account`, `cli-check claude|codex`,
 /// `update-check`, `update-confirm`, `add-account claude|codex <name>`,
@@ -618,6 +633,22 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         ("sync", Some(Open::Library(v))) => {
             let library = v.read(cx).library.clone();
             library.update(cx, |l, cx| l.sync_now(cx));
+            true
+        }
+        ("library-overview" | "library-problems", Some(Open::Library(v))) => {
+            v.clone().update(cx, |v, cx| if verb == "library-overview" { v.show_map(cx) } else { v.show_layout_problems(cx) });
+            true
+        }
+        ("library-create", Some(Open::Library(v))) => {
+            v.clone().update(cx, |v, cx| v.demo_creation(rest, window, cx));
+            true
+        }
+        ("library-split", Some(Open::Library(v))) => {
+            v.clone().update(cx, |v, cx| v.demo_split(cx));
+            true
+        }
+        ("library-except", Some(Open::Library(v))) => {
+            v.clone().update(cx, LibraryPanel::demo_except);
             true
         }
         ("yes", Some(Open::Library(v))) => {

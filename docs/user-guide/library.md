@@ -2,18 +2,19 @@
 
 Luna keeps a library of your own: instructions files, each with a name, and any
 number of skills, in a folder of its own (`library` in Luna's data folder) or
-one you choose, such as a repository of your dotfiles. Open **Menu → Library**
-in the title bar to make, rename, or edit them and see where each goes.
-Instructions are told apart by their first heading;
-each name has a copy button, to name a skill or instructions in a chat.
+one you choose, such as a repository of your dotfiles. Open **Menu → Library** in the title bar. **Placement** controls where each entry goes, **Files**
+creates and edits instructions and skills, and **System texts** edits Luna's
+own role and note texts.
 
 ## Where things go
 
 - Each skill and instructions file goes into the accounts you pick: every
   account, every account of one CLI, or accounts by name. A renamed account keeps
   what was picked for it.
-- In `settings.json`, skills and instructions for some roles can exclude an
-  account or provider with `!`.
+- In **Placement**, skills and instructions for some roles can exclude an
+  account or provider. Use **Except…** at a broader scope, or clear the check
+  at the scope you want to keep out. **Use inherited** clears the scope's
+  choice. In `settings.json`, exclusions start with `!`.
   For example, `["all", "!claude/home"]` includes every account except
   `claude/home`, including accounts added later. A named account takes
   priority over its provider, and a provider takes priority over `all`.
@@ -22,12 +23,12 @@ each name has a copy button, to name a skill or instructions in a chat.
   renames and are removed when the account is deleted.
 - **Instructions** go in as `CLAUDE.md` in a Claude Code account, `AGENTS.md` in
   a Codex one: the files each CLI reads at the start of every session in every
-  project. One file serves both CLIs, and an account gets one at most (a radio
-  per account in the window). Where several take an account in, the one naming
+  project. One file serves both CLIs, and an account gets one at most.
+  Where several take an account in, the one naming
   it wins over one for its CLI, and that over one for every account, so `main`
   for everyone and `work` for the work account just works.
-  To pick another file or no instructions for an account, use the account's
-  instructions choices. These choices use positive selectors.
+  At each scope choose **Inherit**, a file, or **None**. The account file's
+  choices use positive selectors.
   If a hand edit or downgrade leaves an exclusion in an account instructions
   reach, Luna reports it in the library and preserves affected account files
   and their ownership records until the reach is repaired. You can repair
@@ -36,7 +37,7 @@ each name has a copy button, to name a skill or instructions in a chat.
   file it did not write. The single `instructions.md` of earlier versions
   becomes `instructions/main.md`. If Luna reports a missing
   `instructions/` folder during that upgrade, create it in the library
-  and press Sync to move the old file into it.
+  so the next layout pass can move the old file into it.
 - A Codex account with an `AGENTS.override.md` reads that instead of
   `AGENTS.md`; the window says so.
 - A **skill** is a folder with a `SKILL.md` and any files beside it. It goes
@@ -60,7 +61,7 @@ briefed by an agent rather than by you, so what you wrote for your own chat
 with you first) and a skill only your chat uses cost it context and mislead
 it, and a lead needs rules a helper does not.
 
-Each skill and instructions file has a **For** column of three toggles,
+Each skill and instructions file has a **Written for** row on **Files**,
 **Chats**, **Leads** and **Helpers**, all on (every session) until you turn
 one off. At least one stays on.
 
@@ -78,9 +79,9 @@ one off. At least one stays on.
   it tells the session of its role ([below](#what-a-session-is-told-of-its-role)):
   every such file whose accounts take the session's account, in name order.
   They reach only sessions Luna starts, not one you start by hand. Their row
-  has a box per account rather than a radio: they compete with no other file
-  for an account. Turning all three roles back on is refused, naming the other
-  file, while other files for every session (or **no instructions**) hold
+  has a checkbox at each scope. More than one file can reach the same account.
+  Turning all three roles back on is refused, naming the other
+  file, while other files for every session (or **None**) hold
   every account one of its choices takes in, as closely or more (an account
   by name beats a provider, a provider beats **all**, and Claude Code and
   Codex together hold all): only one could go into the account's file, and
@@ -92,7 +93,7 @@ one off. At least one stays on.
   into the accounts with a line before them ("For chats with a person
   only: …"), which Codex leads and helpers read all the same, since Codex
   reads its account's `AGENTS.md` in every session. The first library pass
-  of this Luna (a Sync, or any session's start) removes an unwanted copy
+  of this Luna removes an unwanted copy
   only while it is still exactly what Luna wrote. Once it is gone,
   the instructions no longer reach chats you start by hand outside Luna, nor
   Codex leads and helpers. A copy you edited in the account is yours from then
@@ -134,7 +135,7 @@ outweighs a note on a prompt and survives a compaction:
    them when they spawned it, word for word ([agents](agents.md#spawning-options)).
 
 A chat of yours gets no role text and no constraints: what shapes it is your
-library alone (the instructions and skills whose **For** column takes chats)
+library alone (the instructions and skills written for chats)
 and the **Luna tools** box. A chat the library gives nothing per session is
 started with no layers at all.
 
@@ -161,12 +162,13 @@ says so, a lead's or helper's turn is not started.
 A lead's or helper's task also carries a one-line note after it: that it comes
 from another agent, not a person, and that rules written for a chat with a
 person do not apply. The note is a system text too.
+
 ## Folders
 
 A folder you add (a repository, say) is for what belongs to one project but not
-to everyone who works on it. **Add folder...** lists the new-chat dialog's folders
-and any other through the picker; one holding several repositories gives its
-skills to each.
+to everyone who works on it. On **Placement**, open **Where** and choose
+**Add folder…** to select a folder with the desktop picker. A folder holding
+several repositories gives its skills to each.
 
 - **Skills per folder:** for each skill a folder can pick the accounts whose
   sessions there get it: every account, a CLI's, some by name, or none. The
@@ -192,10 +194,11 @@ skills to each.
 - So every combination holds: a skill on one account everywhere and on another
   only in one repository; on every account but kept out of one folder; only in
   one folder and only on Claude Code there.
-- A skill has **Open folder**, and a drop-down for each folder. While the folder picks nothing it
-  reads "As outside: " and what the folder's sessions get anyway; once it
-  picks, the accounts it picks. Its choices are **As outside this folder**
-  (pick nothing again), **All accounts**, all of one CLI's, and each account.
+- Select a folder in **Where**, then choose **Set for this folder** on a
+  skill to start with the accounts that currently inherit it. Tick the
+  scopes that should get it. An inherited tick shows which scope supplies it.
+  **Use inherited reach** restores the closest outer folder's reach or the
+  **Everywhere** reach when no outer folder has its own setting.
 
 Listed folders control skills on Claude Code and Codex. Both CLIs get library
 instructions by account and role. Luna logs old folder choices on first
@@ -244,25 +247,23 @@ under 0.19's Needs a look as changed there has the library's written over it
 they stay where they are, Luna never takes them back even if they come to hold
 just what the library has, and the log names them once.
 
-**Sync**, at the top of the window, lays the library out at once. A copy
-that cannot be laid out (a skill folder with no `SKILL.md`, or one that will
-not read) stays as it is until it can.
-
 ## When it is laid out
 
 Before every session Luna starts (a chat, a resume, each turn of a helper;
 not a sign-in terminal), on every change made in the window that touches
-copies (saving a system text only reads the library again) and on Sync, so
-a file changed in the library by another program reaches the accounts by the
-next session. It is read again whenever the library window opens.
+copies (saving a system text only reads the library again). Opening Library
+checks the source and runs layout if there are missing or outdated copies, or copies to remove,
+and no pending confirmation. External edits reach the accounts by the next
+session start or an applicable layout pass.
 
 A skill folder with no `SKILL.md`, or one that will not read, is laid out
 nowhere until it does, and its copies stay as they were. The same applies
 to an instructions file held open mid-save. Paths compare as the system compares them (on Windows regardless of
 case), so an account renamed in case only keeps its copies.
 
-If the library folder is missing or cannot be read, the window and Sync
-show the problem and Luna pauses layout for every account. This also happens
+If the library folder is missing or cannot be read, the window shows the
+problem and Luna pauses layout for every account. Use **Change…** to select
+another folder or **Default** to return to the default folder. This also happens
 if `skills/` or `instructions/` disappears while Luna still tracks copies
 of that kind. A missing subfolder with no tracked copies of that kind is
 normal. Save and New are unavailable while the window shows a source
@@ -272,7 +273,7 @@ its first entry can make the folder.
 Luna remembers which directory you selected or last laid out from. If that
 directory is replaced, such as by retargeting a junction to a backup, or the
 configured path changes outside the window, Luna keeps existing copies and
-asks you to confirm with **Sync**. Folder skills and role-specific instructions
+asks you to choose **Confirm replacement**. Folder skills and role-specific instructions
 from the new source wait for confirmation too. Sessions use Luna's bundled
 role texts and note while waiting, and keep hiding installed skills according
 to their role. **Change…** requires a folder Luna can open and identify. It
@@ -282,10 +283,10 @@ first layout with a new or older ledger remembers the directory without asking.
 To clear the library on purpose, empty `skills/` and `instructions/` and
 leave both subfolders and the root in place. If there are tracked copies
 of a kind and no readable entries to lay out for that kind, the confirmation
-names the affected kinds of copies. Press **Sync** to confirm. All layout waits,
+names the affected kinds of copies. Choose **Confirm removal** to proceed. All layout waits,
 including layout from other edits. Sessions still start with the copies
 already in their accounts. To delete the last skill in the window, use
-**Delete**, then press **Sync** after the confirmation appears. An ordinary
+**Delete**, then choose **Confirm removal** when it appears. An ordinary
 removal can still happen during a file-by-file move if a pass reads the
 library after some entries have already gone.
 
@@ -304,7 +305,7 @@ which you may override, each with one file for every session it is served to:
   their role ([above](#what-a-session-is-told-of-its-role)). Your override is
   `system/<name>/TEXT.md`, plain Markdown with no front matter, at most 8 KB;
   an empty one says nothing. A chat has no role text: to tell your chats
-  something, give them instructions whose **For** column takes chats.
+  something, give them instructions written for chats.
   `system/role-chat/TEXT.md`, which Luna up to 0.20.2 served to every chat,
   is no longer read or listed; Luna leaves the file where it is, for you to
   move into an instructions file for chats or delete. Luna stops giving it to
@@ -325,12 +326,10 @@ which you may override, each with one file for every session it is served to:
 What stays Luna's own and is not a text you can change: its tools' schemas and
 refusals, the facts of its guide, the tag a note opens on.
 
-The window's **System texts** section, below your skills and set apart from
-them, has each system text on a row of its own: what it is, whose text is
-served now, and what can be done about it. None has accounts, a **For** column
-or folders: there is one text for every session it is served to. The editor,
-**Compare with Luna's** and **Back to Luna's...** below work the same for every
-one of them, each checked as its kind is.
+The **System texts** tab lists each text and shows which version serves now.
+Each text serves the same roles across all accounts and folders. The tab
+offers **Compare with Luna's** and **Back to Luna's...** for overrides, and
+the editor checks each text against the rules for its kind.
 
 - **Luna's own** is built in, of its version: the row says which, and the
   first 12 characters of the text's SHA-256.
@@ -351,42 +350,37 @@ one of them, each checked as its kind is.
   backups, kept 30 days like any file the library replaces. Where the backups
   are on another drive than the library, it is copied there and checked; if a
   save changed it meanwhile, it is kept aside in `system/` instead, not served,
-  and the section names where, for you to move or delete.
+  and the tab names where, for you to move or delete.
+
 ## The window
 
-The library is a window over the main one, laid out as a list and the entry
-picked:
+The header shows the library folder, **Open**, **Change…**, **Default** and
+layout status. Open the problem count for details about files, settings or
+copies that need attention.
 
-- **Across the top:** the library's folder with Open, Change... and Default
-  (with unsaved text in the editor, either asks first; the new folder opens
-  with nothing picked), and Sync, which lays the library out now
-  ([above](#copies-and-changes)): Luna's own copies are written
-  over with the library's or put back, those no longer wanted taken out, a
-  changed one backed up first, and a file Luna did not write is left alone.
-  It says how many copies it wrote and took out, how many places it left
-  alone as not Luna's, and each copy it could not write or take out, with
-  why (Syncing..., Synced, or why it failed).
-  **Change...** points Luna at the chosen folder. A bare empty folder
-  pauses layout when either missing subfolder still has tracked copies.
-  A folder with readable, empty subfolders shows the Sync confirmation
-  when it would remove all copies of a kind.
-- **On the left:** the instructions (and "(no instructions)", the accounts
-  that get none), the skills, Luna's system texts and the folders, each with
-  a field and New, or Add folder.... An entry that will not do is marked `!`, a
-  system text of yours `yours`, a folder that is not there `gone`.
-- **On the right, the entry picked:** its name with Copy name, to name it
-  in a chat, then Rename and Delete... (a skill can be
-  renamed too: its folder, its SKILL.md's `name` and everything the library
-  says of it follow, and its copies under the old name go; a rename that
-  fails partway is undone, and if even that fails the window says what is
-  left where); whom it is meant
-  for; whose sessions it is for (Chats, Leads,
-  Helpers); for instructions, which instructions each account gets, one at
-  most; for a skill, which accounts' sessions get it in each folder; for a
-  folder, its path, **Stop giving skills here** (the folder leaves the
-  list), and the instructions its sessions on each Claude Code account get in
-  place of the account's, or "The folder is not there." when it is gone; for a
-  system text, Compare with Luna's and Back to Luna's....
+- **Placement:** select **Everywhere** or a project folder in **Where**,
+  then choose **All accounts**, a provider, or an account in **Scopes**.
+  Set a folder skill's reach to replace the outside reach, or choose
+  **Use inherited reach** to go by the closest outer folder with a setting
+  for that skill. A folder reach with no accounts keeps the skill out of
+  every session there. Folder pages hold skills for Claude Code and Codex.
+  **Overview** shows the scope decisions for the selected location.
+- **Session preview:** choose a role and an account. Its **Where** selector
+  follows the placement view, and vice versa. Each line says what the
+  session gets, where it comes from, or why it was left out. Select
+  **Show scope** to see the deciding placement or **File** to view the
+  roles written into that entry. In a short window, choose **Show** to
+  expand the preview. Codex project configuration can affect delivery of
+  additional instructions.
+- **Files:** edit skills and instructions and choose the roles they are
+  written for. **Source**, **Split**, and **Preview** switch between editing
+  and rendered Markdown. **Reload** reads the latest file from disk.
+  **Open Placement** opens the scope where the file is configured.
+  **Copy name** copies a name you can use in a chat. **Rename**
+  changes the file's name and follows its placement. A skill's folder and
+  its SKILL.md name go with it. **Delete…** moves the file into backups.
+- **System texts:** see which text is served, compare an override with Luna's
+  built-in text, or restore Luna's own text.
 - **Under it, the editor:** the entry's file, Markdown highlighted, with Save
   (Ctrl+S, Cmd+S on macOS). A system text is checked a moment after you stop
   typing and saved even when it does not do yet; a SKILL.md is not checked. Anything that

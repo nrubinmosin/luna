@@ -6,7 +6,9 @@
 //! says where one thing ends.
 
 use super::button::{Button, OnClick, close_box, id_of};
-use super::paint::{H, R_CARD, R_FRAME, R_WELL, card_shadow, cast, fade, head, hovered, scrim, sunk, sunk_deep, under_bar, vgrad};
+#[cfg(feature = "shots")]
+use super::paint::fade;
+use super::paint::{H, R_CARD, R_FRAME, R_WELL, card_shadow, cast, head, hovered, scrim, sunk, sunk_deep, under_bar, vgrad};
 use super::tip::Tipped;
 use crate::scale::u;
 use crate::selector::Selector;
@@ -28,6 +30,21 @@ pub fn frame(
     body: impl IntoElement,
 ) -> Stateful<Div> {
     frame_title(p, id, div().truncate().font_weight(FontWeight::BOLD).child(title.into()), width, close, body)
+}
+
+/// A framed panel with controls beside its title.
+pub fn frame_with_controls(
+    p: &Palette,
+    id: &str,
+    title: impl Into<SharedString>,
+    width: Pixels,
+    close: OnClick,
+    body: impl IntoElement,
+    controls: impl IntoElement,
+) -> Stateful<Div> {
+    let title = div().min_w_0().truncate().font_weight(FontWeight::BOLD).child(title.into());
+    let title = div().flex().min_w_0().items_center().gap(u(8.)).child(title).child(controls);
+    frame_title(p, id, title, width, close, body)
 }
 
 /// A frame whose title bar carries more than the title.
@@ -103,6 +120,7 @@ impl Confirm {
 }
 
 /// A section's heading, a fade line under it.
+#[cfg(feature = "shots")]
 pub fn section(p: &Palette, label: impl Into<SharedString>) -> Div {
     div()
         .flex()
@@ -166,6 +184,7 @@ pub fn alert(p: &Palette, tone: Tone, text: impl Into<SharedString>) -> Div {
 
 /// A setting's row: its name and what it does on the left, its control on
 /// the right, and anything more under both. A tonal step under the pointer.
+#[cfg(feature = "shots")]
 pub fn row(p: &Palette, label: impl Into<SharedString>, desc: Option<SharedString>, control: impl IntoElement) -> Div {
     row_parts(
         p.raise,

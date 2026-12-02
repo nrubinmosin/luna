@@ -343,8 +343,16 @@ fn write_spill_in(spill: &Spill, session: &str, live: &dyn Fn(&str) -> bool) -> 
 /// A start there is refused (a lead's or helper's) or goes without its layers
 /// (a chat's); the Library window shows it on each such entry. Layers that
 /// merely are long go in that file and are not listed.
-pub(super) fn codex_overflows(dirs: &Dirs, lib: &LibrarySettings, accounts: &[AccountInfo]) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+#[derive(Serialize)]
+pub(super) struct RoleProblem {
+    pub account: String,
+    pub role: Role,
+    pub entry: String,
+    pub message: String,
+}
+
+pub(super) fn codex_overflows(dirs: &Dirs, lib: &LibrarySettings, accounts: &[AccountInfo]) -> Vec<RoleProblem> {
+    let mut out = Vec::new();
     for a in accounts.iter().filter(|a| a.provider == Provider::Codex) {
         let stack = crate::codex::config::developer_instructions_in(&a.path, &a.path, None).value;
         for role in Role::ALL {
@@ -369,13 +377,16 @@ pub(super) fn codex_overflows(dirs: &Dirs, lib: &LibrarySettings, accounts: &[Ac
                 Role::Helper => "helpers",
             };
             for (name, _) in entries {
-                out.entry(name).or_insert_with(|| {
-                    format!(
+                out.push(RoleProblem {
+                    account: format!("codex/{}", a.name),
+                    role,
+                    entry: name,
+                    message: format!(
                         "Too long for Codex: {}'s own developer_instructions take so much of a command line that neither these \
                          instructions for {whose} nor a pointer to a file that holds them fits beside it. A lead or helper there \
                          is not started; a chat starts without them",
                         a.name
-                    )
+                    ),
                 });
             }
         }
@@ -747,11 +758,14 @@ mod tests {
         let own = format!("developer_instructions = \"{}\"\n", "s".repeat(CODEX_ROLE_MAX - 100));
         std::fs::write(f.account(1).join("config.toml"), own).unwrap();
         let over = codex_overflows(&f.dirs, &lib, &f.accounts);
-        assert_eq!(over.keys().collect::<Vec<_>>(), ["big", "small"], "both go into a Codex helper's one value");
-        assert!(over["big"].contains("home's own") && over["big"].contains("not started"), "{}", over["big"]);
+        assert!(over.iter().any(|problem| problem.entry == "big" && problem.role == Role::Helper));
+        assert!(over.iter().any(|problem| problem.entry == "small" && problem.role == Role::Helper));
+        assert!(over[0].message.contains("home's own") && over[0].message.contains("not started"), "{}", over[0].message);
         // Any instructions for the role: no room is no room, however short.
         lib.audience.instructions.insert("small".into(), Audience::of(&[Role::Lead]));
-        assert_eq!(codex_overflows(&f.dirs, &lib, &f.accounts).keys().collect::<Vec<_>>(), ["big", "small"]);
+        let over = codex_overflows(&f.dirs, &lib, &f.accounts);
+        assert!(over.iter().any(|problem| problem.entry == "small" && problem.role == Role::Lead));
+        assert!(!over.iter().any(|problem| problem.entry == "small" && problem.role == Role::Helper));
         // Claude Code reads them from a file: no command line, nothing to flag.
         for name in ["big", "small"] {
             lib.instructions.insert(name.into(), vec!["claude".into()]);

@@ -7,7 +7,7 @@ use crate::accounts::AccountsPanel;
 use crate::demo::FakeHost;
 use crate::dto::{CoreState, LinkState, ThemePref};
 use crate::host::{Mailbox, mailbox};
-use crate::library::{AccountRef, Audience, Entry, LibraryPanel, Sel};
+use crate::library::{Audience, Entry, LibraryPanel, Sel};
 use crate::panels::Provider;
 use crate::root::LunaWindow;
 use crate::settings::{Page, SettingsPanel};
@@ -141,6 +141,124 @@ fn the_library_reads_its_overview_and_shows_it(cx: &mut TestAppContext) {
     // The roles' two and the note; the handoff's skill, which ADR-0030 cut,
     // is not shown.
     assert_eq!(names, (3, 3, 3));
+}
+
+#[gpui::test]
+fn opening_the_library_repairs_missing_copies_without_confirmation(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        let mut o = demo::overview();
+        o["places"] = json!([{ "status": "missing" }]);
+        host.answer(cmd::LIBRARY_OVERVIEW, o);
+    });
+    f.library();
+    assert_eq!(f.calls(cmd::LIBRARY_SYNC), vec![json!({})]);
+}
+
+#[gpui::test]
+fn opening_the_library_lays_out_only_pending_removals_without_confirmation(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        let mut o = demo::overview();
+        o["pendingRemovals"] = json!(true);
+        host.answer(cmd::LIBRARY_OVERVIEW, o);
+    });
+    f.library();
+    assert_eq!(f.calls(cmd::LIBRARY_SYNC), vec![json!({})]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn placement_account_file_radio_activates_from_the_keyboard(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
+    f.library();
+    press(&mut f, "lib-instructions-choice-0");
+    f.cx.simulate_keystrokes("tab tab"); // Edit for this file, then the next choice.
+    press_enter(&mut f);
+    assert_eq!(f.calls(cmd::LIBRARY_SET_INSTRUCTIONS), vec![json!({ "name": "terse", "accounts": ["claude/work", "all"] })]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn library_placement_links_activate_from_the_keyboard(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
+    let lib = f.library();
+    press(&mut f, "lib-preview-where");
+    press(&mut f, "lib-preview-where");
+    f.cx.simulate_keystrokes("tab");
+    press_enter(&mut f); // Show scope for the preview's account instructions.
+    assert!(f.cx.debug_bounds("lib-instructions-inherit").is_some());
+    f.cx.simulate_keystrokes("tab");
+    press_enter(&mut f); // File for the preview's lead-only instructions.
+    assert_eq!(lib.read_with(f.cx, |v, _| v.selected.clone()), Some(Sel::Instructions("lead-rules".into())));
+
+    press(&mut f, "lib-skill-review");
+    f.cx.simulate_keystrokes("tab tab tab"); // The remaining skills, then Open Placement.
+    press_enter(&mut f);
+    assert!(f.cx.debug_bounds("lib-scope-all").is_some());
+    assert!(f.cx.debug_bounds("lib-instructions-inherit").is_none());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn library_remove_folder_activates_from_the_keyboard(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
+    let lib = f.library();
+    f.select(&lib, Sel::Folder("E:\\Projects\\luna".into()));
+    press(&mut f, "lib-where");
+    press(&mut f, "lib-where");
+    f.cx.simulate_keystrokes("tab");
+    press_enter(&mut f);
+    assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER), vec![json!({ "path": "E:\\Projects\\luna", "listed": false })]);
+}
+
+#[gpui::test]
+fn opening_the_library_leaves_a_pending_replacement_for_the_operator(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        let mut o = demo::overview();
+        o["places"] = json!([{ "status": "missing" }]);
+        o["removalConfirmation"] = json!({
+            "token": "replacement", "message": "Confirm replacement.", "replacement": true
+        });
+        host.answer(cmd::LIBRARY_OVERVIEW, o);
+    });
+    f.library();
+    assert!(f.calls(cmd::LIBRARY_SYNC).is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn placement_preserves_a_broad_account_file_when_an_account_chooses_none(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    f.library();
+    press(&mut f, "lib-scope-claude/work");
+    press(&mut f, "lib-instructions-choice-2");
+    assert_eq!(f.calls(cmd::LIBRARY_SET_INSTRUCTIONS), vec![json!({ "name": null, "accounts": ["claude/work"] })]);
+    press(&mut f, "lib-instructions-inherit");
+    assert_eq!(f.calls(cmd::LIBRARY_SET_INSTRUCTIONS).last(), Some(&json!({ "name": "terse", "accounts": [] })));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn placement_can_exclude_a_provider_and_reinclude_one_account(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
+    f.library();
+    press(&mut f, "lib-scope-claude");
+    let mut o = demo::overview();
+    o["skills"][0]["accounts"] = json!(["all", "!claude"]);
+    f.host.answer(cmd::LIBRARY_SET_ACCOUNTS, o.clone());
+    press(&mut f, "lib-place-skill-review");
+    press(&mut f, "lib-scope-claude/work");
+    press(&mut f, "lib-place-skill-review");
+    assert_eq!(
+        f.calls(cmd::LIBRARY_SET_ACCOUNTS),
+        vec![
+            json!({ "skill": "review", "accounts": ["all", "!claude"] }),
+            json!({ "skill": "review", "accounts": ["all", "!claude", "claude/work"] }),
+        ]
+    );
 }
 
 #[gpui::test]
@@ -500,25 +618,17 @@ fn a_skill_rename_says_whether_it_was_done_undone_or_left_partly(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn reach_audience_and_each_accounts_instructions_go_to_the_host(cx: &mut TestAppContext) {
+fn reach_and_audience_go_to_the_host(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let lib = f.library();
     let library = lib.read_with(f.cx, |v, _| v.library.clone());
-    let work = AccountRef { provider: Provider::Claude, name: "work".into() };
     library.update(f.cx, |l, cx| {
         l.set_reach(&Entry::Skill("release".into()), vec!["claude".into(), "claude/work".into(), "codex/main".into()], cx).detach();
         l.set_audience(&Entry::Skill("review".into()), Audience { chat: true, lead: true, helper: false }, cx).detach();
-        // The radio: main for work, which terse names now.
-        l.give(Some("main"), &work, cx).detach();
-        l.give(None, &work, cx).detach();
     });
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::LIBRARY_SET_ACCOUNTS), vec![json!({ "skill": "release", "accounts": ["claude", "codex/main"] })]);
     assert_eq!(f.calls(cmd::LIBRARY_SET_AUDIENCE), vec![json!({ "entry": { "skill": "review" }, "audience": ["chat", "lead"] })]);
-    assert_eq!(
-        f.calls(cmd::LIBRARY_SET_INSTRUCTIONS),
-        vec![json!({ "name": "main", "accounts": ["all", "claude/work"] }), json!({ "name": null, "accounts": ["claude/work"] })]
-    );
 }
 
 #[gpui::test]
@@ -606,21 +716,21 @@ fn a_sync_says_where_it_is_in_words(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn sync_sends_only_the_removal_confirmation_already_shown(cx: &mut TestAppContext) {
+fn only_the_confirmation_action_sends_the_token_already_shown(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let lib = f.library();
     let library = lib.read_with(f.cx, |v, _| v.library.clone());
-    f.host.answer(
-        cmd::LIBRARY_SYNC,
-        json!({ "found": true, "removalConfirmation": { "token": "seen", "message": "Press Sync to confirm." } }),
-    );
+    f.host.answer(cmd::LIBRARY_SYNC, json!({ "found": true, "removalConfirmation": { "token": "seen", "message": "Confirm removal." } }));
     library.update(f.cx, |l, cx| l.sync_now(cx));
     f.cx.run_until_parked();
     assert_eq!(library.read_with(f.cx, |l, _| l.sync.clone()), crate::library::SyncState::Idle);
-    f.host.answer(cmd::LIBRARY_SYNC, json!({ "found": true }));
+    library.update(f.cx, |l, cx| l.confirm_layout("stale", cx));
     library.update(f.cx, |l, cx| l.sync_now(cx));
     f.cx.run_until_parked();
-    assert_eq!(f.calls(cmd::LIBRARY_SYNC), vec![json!({}), json!({ "confirmation": "seen" })]);
+    f.host.answer(cmd::LIBRARY_SYNC, json!({ "found": true }));
+    library.update(f.cx, |l, cx| l.confirm_layout("seen", cx));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::LIBRARY_SYNC), vec![json!({}), json!({}), json!({ "confirmation": "seen" })]);
 }
 
 /// Sync is the core's pass alone (ADR-0030): one command, after which it
@@ -1028,6 +1138,14 @@ fn accounts_list_with_their_limits_and_add_rename_delete_and_sync(cx: &mut TestA
 fn press(f: &mut Fixture<'_>, selector: &'static str) {
     let at = f.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector} drawn")).center();
     f.cx.simulate_click(at, gpui::Modifiers::none());
+    f.cx.run_until_parked();
+}
+
+#[cfg(debug_assertions)]
+fn press_enter(f: &mut Fixture<'_>) {
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    f.cx.simulate_event(gpui::KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+    f.cx.simulate_event(gpui::KeyUpEvent { keystroke });
     f.cx.run_until_parked();
 }
 

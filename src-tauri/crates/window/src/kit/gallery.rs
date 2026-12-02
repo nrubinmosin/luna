@@ -53,8 +53,20 @@ pub fn gallery(p: &Palette) -> impl IntoElement {
         on_toggle: none(),
         on_close: none(),
     };
-    let fields =
-        line("Fields").child(drop.render(p)).child(div().w(u(200.)).child(field(p, div().text_color(p.text_dim).child("new-skill-name"))));
+    let tipped = Dropdown {
+        id: "k-tipped".into(),
+        face: "A project folder with a longer name".into(),
+        open: false,
+        enabled: true,
+        width: u(165.),
+        items: Vec::new(),
+        on_toggle: none(),
+        on_close: none(),
+    };
+    let fields = line("Fields")
+        .child(drop.render(p))
+        .child(tipped.render_tipped(p, true))
+        .child(div().w(u(200.)).child(field(p, div().text_color(p.text_dim).child("new-skill-name"))));
     let badges = line("Badges")
         .child(status_chip(p, Status::Working))
         .child(status_chip(p, Status::Waiting))
@@ -149,12 +161,13 @@ pub fn gallery(p: &Palette) -> impl IntoElement {
         .child(cards)
         .child(setting_row("k-setting-row", p, true, "Window scale", "The window and terminal size.", face(p, "100%")))
         .child(div().flex().gap(u(16.)).items_start().child(source).child(menu));
-    div().absolute().top_0().left_0().size_full().p(u(16.)).bg(p.ground).text_color(p.text).occlude().child(frame(
+    div().absolute().top_0().left_0().size_full().p(u(16.)).bg(p.ground).text_color(p.text).occlude().child(frame_with_controls(
         p,
         "kit",
         "Luna kit",
         u(860.),
         none(),
         body,
+        segmented("k-frame-tabs", p, vec![("Controls".into(), true, none()), ("Examples".into(), false, none())], true),
     ))
 }

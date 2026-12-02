@@ -21,7 +21,7 @@ pub fn overview() -> Value {
         "found": true,
         "instructions": [
             { "name": "main", "description": "Talking to the operator", "problem": null, "accounts": ["all"], "audience": "every", "perSession": false },
-            { "name": "terse", "description": "Short answers", "problem": null, "accounts": ["claude/work"], "audience": ["chat"], "perSession": false },
+            { "name": "terse", "description": "Short answers", "problem": null, "accounts": ["claude/work"], "audience": "every", "perSession": false },
             { "name": "lead-rules", "description": "", "problem": "The file is blank", "accounts": [], "audience": ["lead"], "perSession": true },
         ],
         "noInstructions": [],
@@ -29,7 +29,7 @@ pub fn overview() -> Value {
         "oldInstructions": null,
         "skills": [
             { "name": "review", "description": "Reviews a change for correctness bugs before it is committed.", "problem": null, "accounts": ["all"], "audience": "every" },
-            { "name": "release", "description": "Cuts a release end to end.", "problem": null, "accounts": ["claude"], "audience": ["chat", "lead"] },
+            { "name": "release", "description": "Cuts a release end to end.", "problem": null, "accounts": ["all", "!claude/home"], "audience": ["chat", "lead"] },
             { "name": "draft", "description": "", "problem": "The front matter has no description", "accounts": [], "audience": "every" },
         ],
         "accounts": [
@@ -38,8 +38,9 @@ pub fn overview() -> Value {
             { "provider": "codex", "name": "main" },
         ],
         "folders": [
+            { "path": "E:\\Projects", "skills": { "review": ["codex"] }, "found": true },
             { "path": "E:\\Projects\\luna", "skills": { "release": [] }, "found": true,
-              "inherited": { "review": ["claude/work", "claude/home", "codex/main"], "release": ["claude/work", "claude/home"] } },
+              "parents": ["E:\\Projects"] },
         ],
         "overridden": [],
         "system": [
@@ -49,7 +50,16 @@ pub fn overview() -> Value {
             { "name": "session-handoff", "kind": "skill", "state": "luna", "version": "0.19.0", "sha256": "0011223344556677", "path": "", "problem": null },
         ],
         "systemAside": [],
-        "places": [],
+        "places": [
+            { "instructions": "terse", "target": { "kind": "account", "provider": "claude", "name": "work" }, "status": "current" },
+            { "instructions": "main", "target": { "kind": "account", "provider": "claude", "name": "home" }, "status": "current" },
+            { "instructions": "main", "target": { "kind": "account", "provider": "codex", "name": "main" }, "status": "current" },
+            { "skill": "review", "target": { "kind": "account", "provider": "claude", "name": "work" }, "status": "current" },
+            { "skill": "review", "target": { "kind": "account", "provider": "claude", "name": "home" }, "status": "current" },
+            { "skill": "review", "target": { "kind": "account", "provider": "codex", "name": "main" }, "status": "current" },
+            { "skill": "release", "target": { "kind": "account", "provider": "claude", "name": "work" }, "status": "current" },
+            { "skill": "release", "target": { "kind": "account", "provider": "codex", "name": "main" }, "status": "current" }
+        ],
     })
 }
 
@@ -196,10 +206,27 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("library", vec!["panel library"]),
         ("library-skill", vec!["panel library", "select skill review"]),
         ("library-instructions", vec!["panel library", "select instructions terse"]),
-        ("library-reach", vec!["panel library", "select skill review", "menu lib-reach"]),
+        ("library-where", vec!["panel library", "menu lib-where"]),
+        ("library-except", vec!["panel library", "library-except"]),
+        ("library-preview-account", vec!["panel library", "menu lib-preview-account"]),
+        ("library-preview-role", vec!["panel library", "menu lib-preview-role"]),
+        ("library-preview-where", vec!["panel library", "menu lib-preview-where"]),
+        (
+            "library-create",
+            vec![
+                "panel library",
+                "select folder E:\\Projects\\A very long project folder for narrow placement menus",
+                "library-create a-skill-name-long-enough-to-exercise-the-name-field",
+            ],
+        ),
+        ("library-split", vec!["panel library", "select skill review", "library-split"]),
         ("library-folder", vec!["panel library", "select folder E:\\Projects\\luna"]),
         ("library-system", vec!["panel library", "select system role-lead", "compare role-lead"]),
-        ("library-sync", vec!["panel library", "sync"]),
+        ("library-overview", vec!["panel library", "library-overview"]),
+        ("library-problems", vec!["panel library", "library-problems"]),
+        ("library-paused", vec!["panel library"]),
+        ("library-replacement", vec!["panel library"]),
+        ("library-source-missing", vec!["panel library"]),
         ("settings", vec!["panel settings"]),
         ("settings-chats", vec!["panel settings", "page chats"]),
         ("settings-agents", vec!["panel settings", "page agents"]),

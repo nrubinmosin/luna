@@ -1,35 +1,70 @@
-//! The library window: the library's folder and its sync across the top; on
-//! the left every entry (instructions, skills, Luna's system texts, the
-//! folders that say otherwise for their sessions); on the right the one
-//! picked: which accounts it is meant for, whose sessions it is for, what
-//! each account or folder gets, and its file in the editor.
+//! The library window's tabs, source status, and file editor.
+
+mod scopes;
 
 use super::editor::{StatusKind, forget};
+use super::placement::Scope;
 use super::{
-    AccountRef, Audience, Draft, EditorDoc, Entry, Library, Overview, Role, SyncState, SystemCompare, by_cli, describe, how, shown_system,
+    AccountRef, Audience, AudienceChange, Draft, EditorDoc, Entry, Library, Overview, Role, SyncState, SystemCompare, describe,
+    shown_system,
 };
 use crate::desktop::{Pick, PickKind};
-use crate::kit::{self as ui, Confirm, DropItem, Dropdown, OnClick, Tone};
+use crate::kit::{self as ui, Confirm, OnClick, Tipped, Tone};
 use crate::models::Models;
-use crate::panels::{PanelLayer, Provider, Save, ask, cmd};
+use crate::panels::{PanelLayer, Save, ask, cmd};
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div,
+    AnyElement, App, AppContext, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, relative,
 };
 use gpui_component::input::{Editor, Input, InputEvent, InputState};
+use gpui_component::text::{FrontmatterPlugin, MarkdownExtensions, TextView};
 use serde_json::json;
 use std::rc::Rc;
 
-/// What is picked on the left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Placement,
+    Files,
+    System,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorView {
+    Source,
+    Split,
+    Preview,
+}
+
+#[derive(Clone)]
+struct Creation {
+    skill: bool,
+    audience: Audience,
+    placement: Option<(Scope, Option<String>)>,
+}
+
+impl Creation {
+    fn account_file_slot_taken(&self, overview: Option<&Overview>) -> bool {
+        !self.skill
+            && self.audience.every()
+            && self.placement.as_ref().zip(overview).is_some_and(|((scope, _), o)| !super::placement::account_files(o, scope).is_empty())
+    }
+}
+
+struct FileInfo<'a> {
+    description: &'a str,
+    problem: Option<&'a str>,
+    audience: Audience,
+    reach: &'a [String],
+}
+
+/// What is picked in a list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sel {
     Instructions(String),
-    /// The accounts that get no instructions.
-    NoInstructions,
     Skill(String),
     System(String),
     Folder(String),
@@ -42,7 +77,7 @@ impl Sel {
             Sel::Instructions(n) => Some(Entry::Instructions(n.clone())),
             Sel::Skill(n) => Some(Entry::Skill(n.clone())),
             Sel::System(n) => Some(Entry::System(n.clone())),
-            Sel::NoInstructions | Sel::Folder(_) => None,
+            Sel::Folder(_) => None,
         }
     }
 }
@@ -52,6 +87,8 @@ impl Sel {
 enum Ask {
     Delete(Entry),
     Reset(String),
+    Audience(Entry, Audience, String),
+    AudienceRefused(String),
     /// Unsaved text in the editor, before what replaces or closes it.
     Discard(Next),
 }
@@ -61,6 +98,11 @@ enum Ask {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Next {
     Select(Sel),
+    Tab(Tab),
+    Placement {
+        scope: String,
+        folder: Option<String>,
+    },
     /// The window closes.
     Close,
     Rename(Entry, String),
@@ -80,15 +122,26 @@ pub struct LibraryPanel {
     pub library: Entity<Library>,
     pub selected: Option<Sel>,
     pub editor: Option<Entity<EditorDoc>>,
+    editor_view: EditorView,
+    tab: Tab,
+    scope: Scope,
+    folder: Option<String>,
+    preview_account: Option<AccountRef>,
+    preview_role: Role,
+    preview_open: bool,
+    show_overview: bool,
+    show_problems: bool,
+    scope_scroll: ScrollHandle,
+    placement_scroll: ScrollHandle,
+    preview_scroll: ScrollHandle,
+    tips: bool,
+    creation: Option<Creation>,
     pub(crate) new_instructions: Entity<InputState>,
     pub(crate) new_skill: Entity<InputState>,
     /// The entry being renamed, and its name field.
     renaming: Option<(Entry, Entity<InputState>)>,
     /// The drop-down list open, by its id.
     menu: Option<String>,
-    /// The reach last sent from the open list, which the next tick builds
-    /// on before the answer to the last one is in.
-    draft: Option<Option<Vec<String>>>,
     ask: Option<Ask>,
     /// Luna's own text of a system text beside yours, while it is shown.
     compare: Option<(String, Result<SystemCompare, String>)>,
@@ -111,11 +164,13 @@ impl LibraryPanel {
                 if matches!(e, InputEvent::PressEnter { .. }) {
                     this.create(false, window, cx);
                 }
+                cx.notify();
             }),
             cx.subscribe_in(&new_skill, window, |this, _, e: &InputEvent, window, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
                     this.create(true, window, cx);
                 }
+                cx.notify();
             }),
         ];
         let kept = ask::<Option<Draft>>(&models.host, cmd::LIBRARY_DRAFT, json!({}));
@@ -134,11 +189,24 @@ impl LibraryPanel {
             library,
             selected: None,
             editor: None,
+            editor_view: EditorView::Source,
+            tab: Tab::Placement,
+            scope: Scope::All,
+            folder: None,
+            preview_account: None,
+            preview_role: Role::Chat,
+            preview_open: false,
+            show_overview: false,
+            show_problems: false,
+            scope_scroll: ScrollHandle::new(),
+            placement_scroll: ScrollHandle::new(),
+            preview_scroll: ScrollHandle::new(),
+            tips: false,
+            creation: None,
             new_instructions,
             new_skill,
             renaming: None,
             menu: None,
-            draft: None,
             ask: None,
             compare: None,
             offer: None,
@@ -161,8 +229,13 @@ impl LibraryPanel {
     /// asks once; the window closes after.
     pub fn may_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         cx.notify();
-        if self.ask.take().is_some() || self.menu.take().is_some() || self.renaming.take().is_some() {
-            self.draft = None;
+        if self.ask.take().is_some()
+            || std::mem::take(&mut self.show_overview)
+            || std::mem::take(&mut self.show_problems)
+            || self.creation.take().is_some()
+            || self.menu.take().is_some()
+            || self.renaming.take().is_some()
+        {
             return false;
         }
         if self.dirty(cx) {
@@ -186,6 +259,23 @@ impl LibraryPanel {
     fn go(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
         match next {
             Next::Select(sel) => self.show(sel, None, window, cx),
+            Next::Tab(tab) => {
+                self.reset(cx);
+                self.tab = tab;
+            }
+            Next::Placement { scope: key, folder } => {
+                let scope = self
+                    .library
+                    .read(cx)
+                    .overview
+                    .as_ref()
+                    .and_then(|o| Scope::all(o).into_iter().find(|scope| scope.key() == key))
+                    .unwrap_or_default();
+                self.reset(cx);
+                self.tab = Tab::Placement;
+                self.folder = folder;
+                self.pick_scope(scope, cx);
+            }
             Next::Close => self.close(cx),
             Next::Rename(entry, to) => self.rename(entry, to, window, cx),
             Next::Delete(entry) => self.ask = Some(Ask::Delete(entry)),
@@ -196,7 +286,10 @@ impl LibraryPanel {
                 // left open on the new one.
                 cx.spawn(async move |this, cx| {
                     if task.await {
-                        let _ = this.update(cx, |v, cx| v.reset(cx));
+                        let _ = this.update(cx, |v, cx| {
+                            v.reset(cx);
+                            v.folder = None;
+                        });
                     }
                 })
                 .detach();
@@ -207,6 +300,8 @@ impl LibraryPanel {
                     if task.await {
                         let _ = this.update(cx, |v, cx| {
                             v.reset(cx);
+                            v.tab = Tab::Placement;
+                            v.folder = Some(path.clone());
                             v.selected = Some(Sel::Folder(path));
                         });
                     }
@@ -253,6 +348,14 @@ impl LibraryPanel {
 
     /// `sel` in the editor; with `draft`, its text over the file's.
     fn show(&mut self, sel: Sel, draft: Option<Draft>, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab = match &sel {
+            Sel::System(_) => Tab::System,
+            Sel::Folder(path) => {
+                self.folder = Some(path.clone());
+                Tab::Placement
+            }
+            _ => Tab::Files,
+        };
         self.renaming = None;
         self.menu = None;
         self.compare = None;
@@ -269,7 +372,8 @@ impl LibraryPanel {
 
     /// The name typed under Instructions or Skills, made and picked.
     pub(crate) fn create(&mut self, skill: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.library.read(cx).overview.as_ref().is_some_and(|o| o.source_problem.is_some()) {
+        let library = self.library.read(cx);
+        if library.busy() || library.overview.as_ref().is_some_and(|o| o.source_problem.is_some()) {
             return;
         }
         let field = if skill { self.new_skill.clone() } else { self.new_instructions.clone() };
@@ -277,18 +381,62 @@ impl LibraryPanel {
         if name.is_empty() {
             return;
         }
-        let entry = if skill { Entry::Skill(name.clone()) } else { Entry::Instructions(name.clone()) };
+        let entry = if skill { Entry::Skill(name) } else { Entry::Instructions(name) };
+        let setup = self.creation.clone().filter(|setup| setup.skill == skill);
+        let library = self.library.clone();
         let task = self.library.update(cx, |l, cx| l.create(&entry, cx));
         cx.spawn_in(window, async move |this, cx| {
             if task.await {
+                if let Some(setup) = setup {
+                    if !setup.audience.every() {
+                        let task = library.update(cx, |l, cx| l.set_audience(&entry, setup.audience, cx));
+                        if !task.await {
+                            let _ = this.update_in(cx, |v, w, cx| v.finish_creation(field, &entry, w, cx));
+                            return;
+                        }
+                    }
+                    if let Some((scope, folder)) = &setup.placement {
+                        let reach = vec![scope.key()];
+                        let task = library.update(cx, |l, cx| {
+                            if setup.account_file_slot_taken(l.overview.as_ref()) {
+                                return gpui::Task::ready(false);
+                            }
+                            if let Some(folder) = folder {
+                                l.set_folder_skill(folder, entry.name(), Some(reach), cx)
+                            } else {
+                                l.set_reach(&entry, reach, cx)
+                            }
+                        });
+                        task.await;
+                    }
+                }
                 let _ = this.update_in(cx, |v, window, cx| {
-                    field.update(cx, |f, cx| f.set_value("", window, cx));
-                    let sel = if skill { Sel::Skill(name) } else { Sel::Instructions(name) };
-                    v.select(sel, window, cx);
+                    v.finish_creation(field, &entry, window, cx);
                 });
             }
         })
         .detach();
+    }
+
+    fn finish_creation(&mut self, field: Entity<InputState>, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        field.update(cx, |f, cx| f.set_value("", window, cx));
+        self.creation = None;
+        self.editor_view = EditorView::Source;
+        self.select(scopes::select_entry(entry), window, cx);
+    }
+
+    fn start_creation(&mut self, skill: bool, place: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let field = if skill { &self.new_skill } else { &self.new_instructions };
+        field.update(cx, |f, cx| {
+            f.set_value("", window, cx);
+            f.focus(window, cx);
+        });
+        self.creation = Some(Creation {
+            skill,
+            audience: if place && !skill { Audience { chat: true, lead: false, helper: false } } else { Audience::default() },
+            placement: place.then(|| (self.scope.clone(), self.folder.clone())),
+        });
+        cx.notify();
     }
 
     fn start_rename(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
@@ -366,6 +514,10 @@ impl LibraryPanel {
                 })
                 .detach();
             }
+            Ask::Audience(entry, next, _) => {
+                self.library.update(cx, |l, cx| l.set_audience(&entry, next, cx)).detach();
+            }
+            Ask::AudienceRefused(_) => {}
             Ask::Discard(next) => {
                 if let Some(e) = self.editor.take() {
                     e.update(cx, |e, _| e.forget_draft());
@@ -407,14 +559,15 @@ impl LibraryPanel {
     }
 
     pub(crate) fn toggle_menu(&mut self, id: &str, cx: &mut Context<Self>) {
+        if id.starts_with("lib-preview-") {
+            self.preview_open = true;
+        }
         self.menu = if self.menu.as_deref() == Some(id) { None } else { Some(id.to_owned()) };
-        self.draft = None;
         cx.notify();
     }
 
     fn close_menu(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
-        self.draft = None;
         cx.notify();
     }
 
@@ -436,136 +589,23 @@ impl LibraryPanel {
     }
 }
 
-/// One line of a reach picker's list.
-struct ReachItem {
-    label: String,
-    checked: bool,
-    enabled: bool,
-    /// The reach it sends; None: the folder says nothing of it.
-    next: Option<Vec<String>>,
-}
-
-/// The reach picker's lines (the page's ReachPicker): every account, each
-/// CLI's every account, each account; for a folder's, first a line for
-/// going by what holds outside it, whose accounts the ticks show then.
-fn reach_items(own: Option<&[String]>, inherit: Option<&[String]>, accounts: &[AccountRef]) -> Vec<ReachItem> {
-    let reach: Vec<String> = own.or(inherit).unwrap_or(&[]).to_vec();
-    let without = |keys: &[&str]| reach.iter().filter(|r| !keys.contains(&r.as_str())).cloned().collect::<Vec<_>>();
-    let with = |key: &str| {
-        let mut r = without(&[key, &format!("!{key}")]);
-        r.push(key.to_owned());
-        r
-    };
-    let mut out = Vec::new();
-    if inherit.is_some() {
-        let outside = own.is_none();
-        out.push(ReachItem {
-            label: "As outside this folder".into(),
-            checked: outside,
-            enabled: true,
-            next: if outside { Some(reach.clone()) } else { None },
-        });
-    }
-    let all = reach.iter().any(|r| r == super::ALL);
-    out.push(ReachItem {
-        label: "All accounts".into(),
-        checked: all,
-        enabled: true,
-        next: Some(if all {
-            without(&[super::ALL])
-        } else if reach.iter().any(|r| r.starts_with('!')) {
-            with(super::ALL)
-        } else {
-            vec![super::ALL.into()]
-        }),
-    });
-    for p in Provider::ALL {
-        let mine: Vec<&AccountRef> = accounts.iter().filter(|a| a.provider == p).collect();
-        let named = reach.iter().any(|r| r == p.key());
-        let excluded = super::excluded(&reach, p.key());
-        if mine.is_empty() && !named && !excluded {
-            continue;
-        }
-        let wide = (all || named) && !excluded;
-        out.push(ReachItem {
-            label: format!("All {}", p.label()),
-            checked: wide,
-            enabled: !all || excluded,
-            next: Some(if named && !excluded { without(&[p.key()]) } else { with(p.key()) }),
-        });
-        for a in mine {
-            let key = a.key();
-            let checked = how(&reach, a).is_some();
-            out.push(ReachItem {
-                label: format!("    {}", a.name),
-                checked,
-                enabled: !wide || !checked,
-                next: Some(if checked { without(&[key.as_str()]) } else { with(&key) }),
-            });
-        }
-    }
-    out
-}
-
 impl LibraryPanel {
-    /// A reach picker: `own` the reach as saved (None: the folder says
-    /// nothing, `inherit` who gets it then); `set` sends a new one.
-    fn reach_picker(
-        &self,
-        id: &str,
-        own: Option<Vec<String>>,
-        inherit: Option<Vec<String>>,
-        accounts: &[AccountRef],
-        set: Rc<dyn Fn(&mut Self, Option<Vec<String>>, &mut Context<Self>)>,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let p = &self.models.shell.read(cx).palette();
-        let open = self.menu.as_deref() == Some(id);
-        // While open, the last sent reach stands for the saved one.
-        let own = if open { self.draft.clone().unwrap_or(own) } else { own };
-        let face = match (&own, &inherit) {
-            (None, Some(gets)) => format!("As outside: {}", if gets.is_empty() { "none".into() } else { describe(gets) }),
-            (Some(r), _) => describe(r),
-            (None, None) => describe(&[]),
-        };
-        let items = reach_items(own.as_deref(), inherit.as_deref(), accounts)
+    fn segments(p: &Palette, id: &str, choices: impl IntoIterator<Item = (SharedString, bool, OnClick)>, enabled: bool) -> Div {
+        choices
             .into_iter()
-            .map(|item| {
-                let set = set.clone();
-                let next = item.next.clone();
-                DropItem {
-                    label: item.label.into(),
-                    chosen: item.checked,
-                    enabled: item.enabled,
-                    group: None,
-                    pick: self.act(cx, move |v, _, cx| {
-                        v.draft = Some(next.clone());
-                        set(v, next.clone(), cx);
-                        cx.notify();
-                    }),
-                }
+            .enumerate()
+            .fold(ui::Segmented::new().enabled(enabled).keyboard(), |segments, (i, (label, on, on_click))| {
+                segments.segment(ui::Segment { id: format!("{id}-{i}"), label, on, tip: None, on_click })
             })
-            .collect();
-        let toggle_id = id.to_owned();
-        Dropdown {
-            id: id.to_owned(),
-            face: face.into(),
-            open,
-            enabled: true,
-            width: u(220.),
-            items,
-            on_toggle: self.act(cx, move |v, _, cx| v.toggle_menu(&toggle_id, cx)),
-            on_close: self.act(cx, |v, _, cx| v.close_menu(cx)),
-        }
-        .render(p)
-        .into_any_element()
+            .render(p, false)
     }
 
-    fn audience_boxes(&self, entry: &Entry, audience: Audience, p: &Palette, cx: &Context<Self>) -> Div {
-        div().flex().gap(u(12.)).children(Role::ALL.map(|role| {
+    fn audience_boxes(&self, entry: &Entry, audience: Audience, reach: &[String], busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
+        div().flex().flex_wrap().gap(u(12.)).children(Role::ALL.map(|role| {
             let on = audience.has(role);
             let next = audience.flipped(role);
             let entry = entry.clone();
+            let reach = reach.to_vec();
             let id = format!("lib-audience-{}", role.key());
             // The last role ticked stays: nobody's is no audience at all.
             ui::check(
@@ -573,10 +613,21 @@ impl LibraryPanel {
                 p,
                 role.label(),
                 on,
-                next.is_some(),
+                !busy && next.is_some(),
                 self.act(cx, move |v, _, cx| {
                     if let Some(next) = next {
-                        v.library.update(cx, |l, cx| l.set_audience(&entry, next, cx)).detach();
+                        if matches!(entry, Entry::Instructions(_)) && next.every() != audience.every() && !reach.is_empty() {
+                            let change = v.library.read(cx).overview.as_ref().and_then(|o| o.audience_changes.get(entry.name()));
+                            let summary = audience_summary(change, audience, next);
+                            v.ask = Some(if change.is_some_and(|c| c.refusal.is_some()) {
+                                Ask::AudienceRefused(summary)
+                            } else {
+                                Ask::Audience(entry.clone(), next, summary)
+                            });
+                            cx.notify();
+                        } else {
+                            v.library.update(cx, |l, cx| l.set_audience(&entry, next, cx)).detach();
+                        }
                     }
                 }),
             )
@@ -584,8 +635,43 @@ impl LibraryPanel {
     }
 }
 
+fn audience_summary(change: Option<&AudienceChange>, before: Audience, after: Audience) -> String {
+    let Some(change) = change else { return "The instructions have no placement on current accounts.".into() };
+    if let Some(refusal) = &change.refusal {
+        return refusal.clone();
+    }
+    let role_names =
+        |audience: Audience| Role::ALL.into_iter().filter(|role| audience.has(*role)).map(Role::label).collect::<Vec<_>>().join(", ");
+    let layer = |audience: Audience| if audience.every() { "Account file" } else { "Session instructions" };
+    let accounts = |list: &[String]| if list.is_empty() { "none".into() } else { list.join(", ") };
+    let mut text = format!(
+        "Configured before · {} for {} · {}\nConfigured after · {} for {} · {}",
+        layer(before),
+        role_names(before),
+        accounts(&change.before),
+        layer(after),
+        role_names(after),
+        accounts(&change.after)
+    );
+    if !change.competing.is_empty() {
+        let kept = change
+            .competing
+            .iter()
+            .map(|(account, winner)| format!("{account} ({})", winner.as_deref().unwrap_or("None")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!("\nCloser account choices stay in effect for {kept}."));
+    }
+    let lost = Role::ALL.into_iter().filter(|role| before.has(*role) && !after.has(*role)).map(Role::label).collect::<Vec<_>>();
+    if !lost.is_empty() {
+        text.push_str(&format!("\nPlacement is removed for {}.", lost.join(", ")));
+    }
+    text
+}
+
 impl Render for LibraryPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tips = ui::tips_on(window);
         let p = self.models.shell.read(cx).palette();
         let library = self.library.read(cx);
         let (overview, error, busy, sync) = (library.overview.clone(), library.error.clone(), library.busy(), library.sync.clone());
@@ -595,8 +681,8 @@ impl Render for LibraryPanel {
             }
         });
         let body = match &overview {
-            None => div().p(u(10.)).child(match error {
-                Some(e) => ui::alert(&p, Tone::Trouble, e),
+            None => div().p(u(10.)).child(match &error {
+                Some(e) => ui::alert(&p, Tone::Trouble, e.clone()),
                 None => ui::note(&p, "Reading the library..."),
             }),
             Some(o) => div()
@@ -606,28 +692,146 @@ impl Render for LibraryPanel {
                 .min_h_0()
                 .p(u(8.))
                 .gap(u(6.))
-                .child(self.header(o, &sync, busy, &p, cx))
-                .children(error.map(|e| ui::alert(&p, Tone::Trouble, e)))
-                .child(div().flex().flex_1().min_h_0().gap(u(8.)).child(self.list(o, busy, &p, cx)).child(self.detail(o, busy, &p, cx))),
+                .child(self.header(o, error.as_deref(), &sync, busy, &p, cx))
+                .when(!self.show_overview && !self.show_problems && self.creation.is_none(), |d| {
+                    d.child(match self.tab {
+                        Tab::Placement => self.placement(o, busy, window.viewport_size().height < u(520.), &p, cx),
+                        Tab::Files | Tab::System => div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .gap(u(8.))
+                            .child(self.list(o, busy, &p, cx))
+                            .child(self.detail(o, busy, window.viewport_size(), &p, cx)),
+                    })
+                }),
         };
-        let frame = ui::frame(&p, "library", "Library", u(960.), close, body).h(u(660.)).relative();
+        let tabs = Self::segments(
+            &p,
+            "lib-tab",
+            [(Tab::Placement, "Placement"), (Tab::Files, "Files"), (Tab::System, "System texts")]
+                .into_iter()
+                .map(|(tab, name)| (name.into(), self.tab == tab, self.act(cx, move |v, w, cx| v.change_tab(tab, w, cx)))),
+            true,
+        );
+        let frame = ui::frame_with_controls(&p, "library", "Library", u(1240.), close, body, tabs).h(u(1080.)).relative();
         let frame = frame.on_action(cx.listener(Self::save));
-        match self.ask.clone() {
-            Some(ask) => frame.child(self.question(ask, &p, cx).render(&p, "lib-ask")),
-            None => frame,
+        if let Some(ask) = self.ask.clone() {
+            if matches!(ask, Ask::Audience(..) | Ask::AudienceRefused(_)) {
+                let question = self.question(ask, &p, cx);
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(u(8.))
+                    .p(u(10.))
+                    .children(question.body.lines().map(|line| ui::note(&p, line.to_owned())))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(u(6.))
+                            .child(ui::button("lib-ask-no", &p, "Cancel", true, question.on_no.clone()))
+                            .child(ui::primary("lib-ask-yes", &p, question.yes, true, question.on_yes)),
+                    );
+                return frame.child(self.sheet("lib-ask", &question.title, body, question.on_no, &p));
+            }
+            return frame.child(self.question(ask, &p, cx).render(&p, "lib-ask"));
         }
+        if let Some(creation) = &self.creation {
+            return frame.child(self.creation_sheet(creation, busy, &p, cx));
+        }
+        frame.children(overview.as_ref().and_then(|o| {
+            if self.show_overview {
+                Some(self.overview_sheet(o, window.viewport_size().width, &p, cx))
+            } else if self.show_problems {
+                Some(self.problems_sheet(o, error.as_deref(), &sync, &p, cx))
+            } else {
+                None
+            }
+        }))
     }
 }
 
 impl LibraryPanel {
-    fn header(&self, o: &Overview, sync: &SyncState, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
-        let state = match sync {
-            SyncState::Idle => None,
-            SyncState::Syncing => Some(ui::alert(p, Tone::Working, "Syncing: laying the library out into every account...")),
-            SyncState::Synced(r) if r.clean() => Some(ui::alert(p, Tone::Done, r.said())),
-            SyncState::Synced(r) => Some(ui::alert(p, Tone::Attention, r.said())),
-            SyncState::Failed(e) => Some(ui::alert(p, Tone::Trouble, format!("Sync failed: {e}"))),
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn demo_creation(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_creation(true, true, window, cx);
+        self.new_skill.update(cx, |field, cx| field.set_value(label, window, cx));
+    }
+
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn demo_split(&mut self, cx: &mut Context<Self>) {
+        self.editor_view = EditorView::Split;
+        cx.notify();
+    }
+
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn demo_except(&mut self, cx: &mut Context<Self>) {
+        self.placement_scroll.scroll_to_bottom();
+        self.toggle_menu("lib-except-skill-review", cx);
+    }
+
+    fn change_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if tab == self.tab {
+            return;
+        }
+        let o = self.library.read(cx).overview.as_ref();
+        let pick = match tab {
+            Tab::Placement => None,
+            Tab::Files => o.and_then(|o| {
+                o.instructions
+                    .first()
+                    .map(|i| Sel::Instructions(i.name.clone()))
+                    .or_else(|| o.skills.first().map(|s| Sel::Skill(s.name.clone())))
+            }),
+            Tab::System => o.and_then(|o| shown_system(o).next()).map(|s| Sel::System(s.name.clone())),
         };
+        if let Some(pick) = pick {
+            self.select(pick, window, cx);
+        } else if self.dirty(cx) {
+            self.ask = Some(Ask::Discard(Next::Tab(tab)));
+            cx.notify();
+        } else {
+            self.go(Next::Tab(tab), window, cx);
+        }
+    }
+
+    fn header(&self, o: &Overview, error: Option<&str>, sync: &SyncState, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
+        let problems = self.problems(o, error, sync);
+        let waiting = o.pending_removals || o.places.iter().any(|place| matches!(place.status.as_str(), "missing" | "behind"));
+        let state = if busy {
+            ui::badge(p, Some(p.info), "Laying out…")
+        } else if !problems.is_empty() {
+            return self.header_with_status(
+                o,
+                busy,
+                p,
+                cx,
+                ui::button(
+                    "lib-problems",
+                    p,
+                    if problems.len() == 1 { "1 problem ▸".into() } else { format!("{} problems ▸", problems.len()) },
+                    true,
+                    self.act(cx, |v, _, cx| v.show_layout_problems(cx)),
+                ),
+            );
+        } else if let Some(pending) = &o.removal_confirmation {
+            ui::badge(p, Some(p.attention), if pending.replacement { "Replacement pending" } else { "Layout paused" })
+        } else if !o.found {
+            ui::badge(p, None, "Folder missing")
+        } else if waiting {
+            ui::badge(p, Some(p.attention), "Layout pending")
+        } else {
+            ui::badge(p, Some(p.ok), "All up to date")
+        };
+        let state = match sync {
+            SyncState::Synced(report) => state.id("lib-layout-status").tip(self.tips, p, vec![report.said().into()]).into_any_element(),
+            _ => state.into_any_element(),
+        };
+        self.header_with_status(o, busy, p, cx, state)
+    }
+
+    fn header_with_status(&self, o: &Overview, busy: bool, p: &Palette, cx: &Context<Self>, status: impl IntoElement) -> Div {
         let offer = self.offer.as_ref().map(|d| {
             let restore = d.clone();
             div()
@@ -657,13 +861,17 @@ impl LibraryPanel {
                     .flex()
                     .items_center()
                     .gap(u(6.))
-                    .child(div().flex_none().font_weight(FontWeight::BOLD).child("Library"))
-                    .child(ui::path_text(p, o.root.clone()).flex_1())
+                    .child(div().flex_none().text_color(p.text_dim).child("Library folder"))
+                    .child(ui::well(p, ui::path_text(p, o.root.clone())).flex_1().id("lib-root").tip(
+                        self.tips,
+                        p,
+                        vec![o.root.clone().into()],
+                    ))
                     .child(ui::button(
                         "lib-open",
                         p,
                         "Open",
-                        true,
+                        o.found || (o.is_default && o.source_problem.is_none()),
                         self.act(cx, |v, _, cx| v.library.update(cx, |l, cx| l.open_folder(None, cx))),
                     ))
                     .child(ui::button(
@@ -680,35 +888,56 @@ impl LibraryPanel {
                         !busy && !o.is_default,
                         self.act(cx, |v, window, cx| v.guard(Next::Source(String::new()), window, cx)),
                     ))
-                    .child(ui::button(
-                        "lib-sync",
-                        p,
-                        if matches!(sync, SyncState::Syncing) { "Syncing..." } else { "Sync" },
-                        !busy,
-                        self.act(cx, |v, _, cx| v.library.update(cx, |l, cx| l.sync_now(cx))),
-                    )),
+                    .child(status),
             )
-            .children(o.source_problem.as_ref().and_then(|problem| {
-                (!matches!(sync, SyncState::Failed(e) if e == problem)).then(|| ui::alert(p, Tone::Trouble, problem.clone()))
+            .children(o.source_problem.as_ref().map(|problem| self.short_text("lib-source-problem", problem.clone(), Some(p.error), p)))
+            .children(o.removal_confirmation.as_ref().map(|pending| {
+                let token = pending.token.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(6.))
+                    .child(ui::badge(p, Some(p.attention), if pending.replacement { "Source changed" } else { "Paused" }))
+                    .child(self.short_text("lib-paused-message", pending.message.clone(), Some(p.attention), p))
+                    .child(ui::button(
+                        "lib-confirm-layout",
+                        p,
+                        if pending.replacement { "Confirm replacement" } else { "Confirm removal" },
+                        !busy,
+                        self.act(cx, move |v, _, cx| v.library.update(cx, |l, cx| l.confirm_layout(&token, cx))),
+                    ))
             }))
-            .children(o.removal_confirmation.as_ref().map(|pending| ui::alert(p, Tone::Attention, pending.message.clone())))
-            .children(o.settings_problems.iter().cloned().map(|problem| ui::alert(p, Tone::Attention, problem)))
             .when(!o.found && o.source_problem.is_none(), |d| {
                 d.child(ui::note(
                     p,
                     "The folder is not there yet: nothing is laid out until it is. Writing instructions or a new skill makes it.",
                 ))
             })
-            .children(state)
             .children(offer)
     }
 
-    fn line(&self, id: String, label: String, sel: Sel, flag: Option<&str>, p: &Palette, cx: &Context<Self>) -> AnyElement {
+    fn line(&self, id: String, text: (String, String), sel: Sel, flag: Option<&str>, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let (label, details) = text;
         let chosen = self.selected.as_ref() == Some(&sel);
         let selector = id.clone();
-        ui::list::label_row(p, chosen, label)
+        ui::list::row(p, chosen)
+            .h(u(38.))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().child(label.clone()))
+                    .child(div().truncate().font_weight(FontWeight::NORMAL).text_size(u(11.)).child(details.clone())),
+            )
             .id(SharedString::from(id))
             .selector(move || selector.clone())
+            .focusable()
+            .tab_stop(true)
+            .focus(|style| style.bg(p.raise))
+            .tip(self.tips, p, vec![label.into(), details.into()])
             .children(flag.map(|f| ui::badge(p, Some(p.attention), f.to_owned())))
             .on_click({
                 let act = self.act(cx, move |v, window, cx| v.select(sel.clone(), window, cx));
@@ -717,91 +946,250 @@ impl LibraryPanel {
             .into_any_element()
     }
 
+    fn short_text(&self, id: impl Into<SharedString>, label: String, color: Option<Hsla>, p: &Palette) -> Stateful<Div> {
+        div().id(id.into()).flex_1().min_w_0().truncate().when_some(color, |d, color| d.text_color(color)).child(label.clone()).tip(
+            self.tips,
+            p,
+            vec![label.into()],
+        )
+    }
+
+    fn source_list(&self, id: &str, p: &Palette, content: impl IntoElement, handle: Option<&ScrollHandle>) -> Div {
+        let list = ui::scroll(SharedString::from(id.to_owned()), p, div().size_full().child(content));
+        let list = match handle {
+            Some(handle) => list.tracked(handle),
+            None => list,
+        };
+        ui::inset(p, list).w(relative(0.27)).max_w(u(262.)).flex_none()
+    }
+
+    fn problems(&self, o: &Overview, error: Option<&str>, sync: &SyncState) -> Vec<String> {
+        let mut problems = o.settings_problems.clone();
+        problems.extend(o.not_removed.iter().cloned());
+        problems.extend(scopes::instruction_ties(o));
+        problems.extend(o.source_problem.iter().cloned());
+        problems.extend(o.old_instructions.iter().map(|old| format!("The old instructions file at {old} is unused.")));
+        problems.extend(o.system_aside.iter().map(|path| format!("System text set aside at {path}.")));
+        problems
+            .extend(o.overridden.iter().map(|account| format!("codex/{account} reads AGENTS.override.md in place of its account file.")));
+        problems.extend(o.places.iter().filter_map(|place| {
+            let problem =
+                place.problem.as_deref().or_else(|| (place.status == "taken").then_some("This destination holds a file of your own."))?;
+            Some(format!("{} · {problem}", place.dest))
+        }));
+        problems.extend(o.instructions.iter().filter_map(|i| Some(format!("{} · {}", i.name, i.problem.as_ref()?))));
+        problems.extend(o.skills.iter().filter_map(|s| Some(format!("{} · {}", s.name, s.problem.as_ref()?))));
+        problems.extend(o.system.iter().filter_map(|s| Some(format!("{} · {}", s.name, s.problem.as_ref()?))));
+        problems.extend(o.not_removed.iter().cloned());
+        problems.extend(error.map(str::to_owned));
+        if let SyncState::Failed(problem) = sync {
+            problems.push(problem.clone());
+        }
+        problems.sort();
+        problems.dedup();
+        problems
+    }
+
+    fn problems_sheet(&self, o: &Overview, error: Option<&str>, sync: &SyncState, p: &Palette, cx: &Context<Self>) -> Div {
+        let close = self.act(cx, |v, _, cx| {
+            v.show_problems = false;
+            cx.notify();
+        });
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(u(5.))
+            .p(u(10.))
+            .children(self.problems(o, error, sync).into_iter().map(|problem| ui::alert(p, Tone::Attention, problem)));
+        self.sheet("lib-problem-list", "Layout problems", body, close, p)
+    }
+
+    fn sheet(&self, id: &str, title: &str, content: Div, close: OnClick, p: &Palette) -> Div {
+        div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().px(u(22.)).bg(ui::scrim(p)).occlude().child(
+            ui::frame(
+                p,
+                id,
+                title.to_owned(),
+                u(1100.),
+                close,
+                ui::scroll(SharedString::from(format!("{id}-scroll")), p, div().flex_1().min_h_0().child(content)),
+            )
+            .h(relative(0.84)),
+        )
+    }
+
     fn list(&self, o: &Overview, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
         let heading = |label: &str| ui::list::heading(p, label.to_owned());
-        let new_row = |field: &Entity<InputState>, id: &str, skill: bool| {
-            let empty = field.read(cx).value().trim().is_empty();
-            div()
-                .flex()
-                .gap(u(4.))
-                .px(u(4.))
-                .py(u(2.))
-                .child(div().flex_1().min_w_0().child(ui::field(p, Input::new(field).appearance(false))))
-                .child(ui::button(
-                    id,
-                    p,
-                    "New",
-                    !busy && !empty && o.source_problem.is_none(),
-                    self.act(cx, move |v, window, cx| v.create(skill, window, cx)),
-                ))
+        let new_row = |id: &str, label: &'static str, skill: bool| {
+            div().px(u(4.)).py(u(2.)).child(ui::button(
+                id,
+                p,
+                label,
+                !busy && o.source_problem.is_none(),
+                self.act(cx, move |v, w, cx| v.start_creation(skill, false, w, cx)),
+            ))
         };
         let mut col = div().flex().flex_col().pb(u(6.));
-        col = col.child(heading("Instructions"));
-        for i in &o.instructions {
-            let flag = i.problem.as_ref().map(|_| "!");
-            col = col.child(self.line(format!("lib-ins-{}", i.name), i.name.clone(), Sel::Instructions(i.name.clone()), flag, p, cx));
-        }
-        col = col.child(self.line("lib-ins-none".into(), "(no instructions)".into(), Sel::NoInstructions, None, p, cx));
-        col = col.child(new_row(&self.new_instructions, "lib-new-ins", false));
-        col = col.child(heading("Skills"));
-        for s in &o.skills {
-            let flag = s.problem.as_ref().map(|_| "!");
-            col = col.child(self.line(format!("lib-skill-{}", s.name), s.name.clone(), Sel::Skill(s.name.clone()), flag, p, cx));
-        }
-        col = col.child(new_row(&self.new_skill, "lib-new-skill", true));
-        let system: Vec<_> = shown_system(o).collect();
-        if !system.is_empty() {
+        if self.tab == Tab::System {
             col = col.child(heading("System texts"));
-            for s in system {
+            for s in shown_system(o) {
                 let flag = match s.state.as_str() {
                     "library" => Some("yours"),
                     "broken" => Some("!"),
                     _ => None,
                 };
-                col = col.child(self.line(format!("lib-sys-{}", s.name), s.name.clone(), Sel::System(s.name.clone()), flag, p, cx));
+                col = col.child(self.line(
+                    format!("lib-sys-{}", s.name),
+                    (s.name.clone(), s.state_words()),
+                    Sel::System(s.name.clone()),
+                    flag,
+                    p,
+                    cx,
+                ));
             }
+        } else {
+            col = col.child(heading("Instructions"));
+            for i in &o.instructions {
+                let flag = i.problem.as_ref().map(|_| "!");
+                let details = i.problem.as_deref().filter(|_| i.description.is_empty()).unwrap_or(&i.description);
+                let details = if details.is_empty() { "Instructions" } else { details };
+                col = col.child(self.line(
+                    format!("lib-ins-{}", i.name),
+                    (i.name.clone(), details.into()),
+                    Sel::Instructions(i.name.clone()),
+                    flag,
+                    p,
+                    cx,
+                ));
+            }
+            col = col.child(new_row("lib-new-ins", "New instructions…", false)).child(heading("Skills"));
+            for s in &o.skills {
+                let flag = s.problem.as_ref().map(|_| "!");
+                let details = s.problem.as_deref().filter(|_| s.description.is_empty()).unwrap_or(&s.description);
+                let details = if details.is_empty() { "Skill" } else { details };
+                col = col.child(self.line(
+                    format!("lib-skill-{}", s.name),
+                    (s.name.clone(), details.into()),
+                    Sel::Skill(s.name.clone()),
+                    flag,
+                    p,
+                    cx,
+                ));
+            }
+            col = col.child(new_row("lib-new-skill", "New skill…", true));
         }
-        col = col.child(heading("Folders"));
-        for (n, f) in o.folders.iter().enumerate() {
-            let flag = (!f.found).then_some("gone");
-            col = col.child(self.line(format!("lib-folder-{n}"), ui::base_name(&f.path), Sel::Folder(f.path.clone()), flag, p, cx));
-        }
-        col = col.child(div().px(u(4.)).py(u(2.)).child(ui::button(
-            "lib-add-folder",
-            p,
-            "Add folder...",
-            !busy,
-            self.act(cx, |v, window, cx| v.add_folder(window, cx)),
-        )));
-        ui_well(p, ui::scroll("lib-list", p, div().size_full().child(col))).w(u(250.)).flex_none()
+        self.source_list("lib-list", p, col, None)
     }
 
-    fn detail(&self, o: &Overview, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
-        let info: AnyElement = match self.selected.clone() {
-            None => ui::note(
-                p,
-                "Pick instructions, a skill, a system text or a folder on the left. Instructions are read by both CLIs at the start of every \
-                 session (CLAUDE.md, AGENTS.md): an account gets one at most. A skill is a folder with a SKILL.md, whose description is all \
-                 the model sees until it opens it.",
+    fn creation_sheet(&self, setup: &Creation, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
+        let skill = setup.skill;
+        let field = if skill { &self.new_skill } else { &self.new_instructions };
+        let slot_taken = setup.account_file_slot_taken(self.library.read(cx).overview.as_ref());
+        let close = self.act(cx, |v, _, cx| {
+            v.creation = None;
+            cx.notify();
+        });
+        let create = ui::primary(
+            "lib-create",
+            p,
+            if setup.placement.is_some() && !slot_taken { "Create and place here" } else { "Create" },
+            !busy && !field.read(cx).value().trim().is_empty(),
+            self.act(cx, move |v, w, cx| v.create(skill, w, cx)),
+        )
+        .when(!busy && !field.read(cx).value().trim().is_empty(), |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise)));
+        let body = div()
+            .flex()
+            .flex_col()
+            .p(u(10.))
+            .gap(u(8.))
+            .child(div().flex().items_center().gap(u(8.)).child("Name").child(ui::field(p, Input::new(field).appearance(false)).flex_1()))
+            .child(div().flex().items_center().gap(u(8.)).child("Written for").children(Role::ALL.map(|role| {
+                let next = setup.audience.flipped(role);
+                ui::check(
+                    &format!("lib-create-{}", role.key()),
+                    p,
+                    role.label(),
+                    setup.audience.has(role),
+                    !busy && next.is_some(),
+                    self.act(cx, move |v, _, cx| {
+                        if let Some((setup, next)) = v.creation.as_mut().zip(next) {
+                            setup.audience = next;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .when(!busy && next.is_some(), |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise)))
+            })))
+            .when_some(setup.placement.as_ref(), |d, (scope, folder)| {
+                let location = folder.as_ref().map_or_else(|| scope.label(), |f| format!("{} · {}", ui::base_name(f), scope.label()));
+                d.child(ui::note(
+                    p,
+                    if slot_taken {
+                        format!("{} already has a choice. Select the new file in Placement after creating it.", scope.label())
+                    } else {
+                        format!("Placement · {location}")
+                    },
+                ))
+            })
+            .children(
+                self.library
+                    .read(cx)
+                    .error
+                    .as_ref()
+                    .map(|error| self.short_text("lib-create-error", error.clone(), Some(p.error), p).flex_none()),
             )
-            .into_any_element(),
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(u(6.))
+                    .child(ui::button("lib-create-cancel", p, "Cancel", !busy, close.clone()))
+                    .child(create),
+            );
+        div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().bg(ui::scrim(p)).occlude().child(ui::frame(
+            p,
+            "lib-create-sheet",
+            if skill { "New skill" } else { "New instructions" },
+            u(520.),
+            close,
+            body,
+        ))
+    }
+
+    fn detail(&self, o: &Overview, busy: bool, viewport: gpui::Size<gpui::Pixels>, p: &Palette, cx: &Context<Self>) -> Div {
+        let info: AnyElement = match self.selected.clone() {
+            None => {
+                ui::note(p, if self.tab == Tab::System { "Choose a system text." } else { "Choose or create a file." }).into_any_element()
+            }
             Some(Sel::Instructions(name)) => match o.instructions.iter().find(|i| i.name == name) {
-                Some(i) => self.instructions_info(o, i, busy, p, cx).into_any_element(),
+                Some(i) => self
+                    .file_info(
+                        Entry::Instructions(name),
+                        FileInfo { description: &i.description, problem: i.problem.as_deref(), audience: i.audience, reach: &i.accounts },
+                        busy,
+                        p,
+                        cx,
+                    )
+                    .into_any_element(),
                 None => ui::note(p, "Not in the library any more.").into_any_element(),
             },
-            Some(Sel::NoInstructions) => self.none_info(o, busy, p, cx).into_any_element(),
             Some(Sel::Skill(name)) => match o.skills.iter().find(|s| s.name == name) {
-                Some(s) => self.skill_info(o, s, busy, p, cx).into_any_element(),
+                Some(s) => self
+                    .file_info(
+                        Entry::Skill(name),
+                        FileInfo { description: &s.description, problem: s.problem.as_deref(), audience: s.audience, reach: &s.accounts },
+                        busy,
+                        p,
+                        cx,
+                    )
+                    .into_any_element(),
                 None => ui::note(p, "Not in the library any more.").into_any_element(),
             },
             Some(Sel::System(name)) => match o.system.iter().find(|s| s.name == name) {
                 Some(s) => self.system_info(s, busy, p, cx).into_any_element(),
                 None => ui::note(p, "Not a system text of this Luna.").into_any_element(),
             },
-            Some(Sel::Folder(path)) => match o.folders.iter().find(|f| f.path == path) {
-                Some(f) => self.folder_info(f, busy, p, cx).into_any_element(),
-                None => ui::note(p, "Not listed any more.").into_any_element(),
-            },
+            Some(Sel::Folder(_)) => div().into_any_element(),
         };
         let Some(editor) = self.editor.clone() else {
             return div().flex_1().min_w_0().child(ui::scroll("lib-detail", p, div().size_full().child(info)));
@@ -810,7 +1198,28 @@ impl LibraryPanel {
         let (kind, said) = doc.status(cx);
         let (dirty, saving, loaded, conflict) = (doc.dirty(cx), doc.saving, doc.file.is_some(), doc.conflict.is_some());
         let state = doc.state.clone();
+        let built_in = match (&self.compare, &self.selected) {
+            (Some((name, Ok(comparison))), Some(Sel::System(selected))) if name == selected => Some(&comparison.luna),
+            _ => None,
+        };
+        let files = self.tab == Tab::Files;
+        let short_split = files && self.editor_view == EditorView::Split && viewport.height < u(520.);
+        let stack = viewport.width < u(790.) && (built_in.is_some() || !short_split);
+        let preview = (files && loaded && self.editor_view != EditorView::Source).then(|| {
+            let image = std::sync::Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                include_bytes!("../../../../icons/32x32.png").to_vec(),
+            ));
+            TextView::markdown("lib-markdown", doc.text(cx))
+                .markdown_extensions(MarkdownExtensions::default().frontmatter())
+                .plugin(FrontmatterPlugin::new())
+                // Previewing a file must not read its image paths or open its links.
+                .image_source(move |_| gpui::ImageSource::Image(image.clone()))
+                .on_link_click(|_, _, _, _| {})
+        });
+        let source = doc.file.as_ref().map(|f| f.path.clone());
         let status = match kind {
+            StatusKind::Plain if source.as_ref() == Some(&said) => ui::note(p, "Up to date"),
             StatusKind::Plain => ui::note(p, said),
             StatusKind::Working => ui::alert(p, Tone::Working, said),
             StatusKind::Attention => ui::alert(p, Tone::Attention, said),
@@ -826,18 +1235,91 @@ impl LibraryPanel {
             // What the file is, which scrolls and gives way first where the
             // window is short, so that the editor keeps its room and Save
             // stays in the window under it.
-            .child(ui::scroll("lib-detail", p, div().flex_shrink(1.).max_h(u(250.)).child(info)))
+            .child(ui::scroll("lib-detail", p, div().flex_shrink(1.).max_h(u(if short_split { 80. } else { 250. })).child(info)))
+            .when(files, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(u(5.))
+                        .child(Self::segments(
+                            p,
+                            "lib-editor-view",
+                            [(EditorView::Source, "Source"), (EditorView::Split, "Split"), (EditorView::Preview, "Preview")]
+                                .into_iter()
+                                .map(|(mode, label)| {
+                                    (
+                                        label.into(),
+                                        self.editor_view == mode,
+                                        self.act(cx, move |v, _, cx| {
+                                            v.editor_view = mode;
+                                            cx.notify();
+                                        }),
+                                    )
+                                }),
+                            loaded,
+                        ))
+                        .child(
+                            ui::button(
+                                "lib-reload",
+                                p,
+                                "Reload",
+                                (loaded || doc.error.is_some()) && !saving,
+                                self.act(cx, move |v, w, cx| {
+                                    if v.ask.is_none()
+                                        && let Some(selected) = v.selected.clone()
+                                    {
+                                        v.guard(Next::Select(selected), w, cx);
+                                    }
+                                }),
+                            )
+                            .when((loaded || doc.error.is_some()) && !saving, |d| {
+                                d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))
+                            }),
+                        ),
+                )
+            })
             .child(
                 div()
+                    .flex()
                     .flex_1()
-                    .min_h(u(100.))
-                    .p(u(3.))
-                    .rounded(u(ui::R_WELL))
-                    .bg(p.well)
-                    .shadow(ui::sunk_deep(p))
-                    // No typing before the file is in: what was typed would
-                    // be lost under it.
-                    .child(Editor::new(&state).h_full().bg(p.well).disabled(!loaded)),
+                    .min_h(u(80.))
+                    .gap(u(8.))
+                    .when(stack && (built_in.is_some() || preview.is_some()), |d| d.flex_col().gap(u(4.)))
+                    .when(!files || self.editor_view != EditorView::Preview, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .gap(u(3.))
+                                .children(source.map(|path| self.short_text("lib-editor-path", path, Some(p.text_dim), p).flex_none()))
+                                .child(
+                                    ui::inset(p, Editor::new(&state).h_full().bg(p.well).disabled(!loaded))
+                                        .min_h_0()
+                                        .flex_1()
+                                        .p(u(3.))
+                                        .id("lib-source-content")
+                                        .debug_selector(|| "lib-source-content".into()),
+                                ),
+                        )
+                    })
+                    .children(preview.map(|preview| {
+                        ui::inset(p, ui::scroll("lib-markdown-scroll", p, div().h_full().p(u(5.)).child(preview)))
+                            .min_w_0()
+                            .min_h_0()
+                            .flex_1()
+                            .id("lib-preview-content")
+                            .debug_selector(|| "lib-preview-content".into())
+                    }))
+                    .children(built_in.map(|text| {
+                        div().flex().flex_col().min_w_0().min_h_0().gap(u(3.)).flex_1().child(ui::note(p, "Luna's own · read-only")).child(
+                            ui::inset(p, ui::scroll("lib-luna-text", p, div().h_full().p(u(5.)).child(text.clone()))).min_h_0().flex_1(),
+                        )
+                    })),
             )
             .child(
                 div()
@@ -845,7 +1327,7 @@ impl LibraryPanel {
                     .items_center()
                     .gap(u(6.))
                     .child(div().flex_1().min_w_0().child(status))
-                    .when(conflict, |d| {
+                    .when(conflict && !files, |d| {
                         d.child(ui::button(
                             "lib-reload",
                             p,
@@ -857,7 +1339,9 @@ impl LibraryPanel {
                                 }
                             }),
                         ))
-                        .child(ui::button(
+                    })
+                    .when(conflict, |d| {
+                        d.child(ui::button(
                             "lib-overwrite",
                             p,
                             "Overwrite",
@@ -897,7 +1381,7 @@ impl LibraryPanel {
     /// An entry's name with its copy button, and Rename beside it or the
     /// field renaming it.
     fn title_row(&self, entry: &Entry, extra: Vec<AnyElement>, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
-        let row = div().flex().items_center().gap(u(6.));
+        let row = div().flex().flex_wrap().items_center().gap(u(6.));
         if let Some((renamed, field)) = &self.renaming
             && renamed == entry
         {
@@ -916,7 +1400,7 @@ impl LibraryPanel {
                 ));
         }
         let (copy, rename, delete) = (entry.clone(), entry.clone(), entry.clone());
-        row.child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(entry.name().to_owned()))
+        row.child(self.short_text("lib-file-name", entry.name().to_owned(), None, p).font_weight(FontWeight::BOLD))
             .child(ui::button("lib-copy-name", p, "Copy name", true, self.act(cx, move |v, _, cx| v.copy_name(&copy, cx))))
             .child(ui::button(
                 "lib-rename",
@@ -940,200 +1424,88 @@ impl LibraryPanel {
         self.pick_folder("Give skills to the sessions Luna starts in a folder", window, cx, Next::AddFolder);
     }
 
-    fn instructions_info(&self, o: &Overview, i: &super::Instructions, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
-        let entry = Entry::Instructions(i.name.clone());
-        let set_entry = entry.clone();
-        let reach = self.reach_picker(
-            "lib-reach",
-            Some(i.accounts.clone()),
-            None,
-            &o.accounts,
-            Rc::new(move |v, r, cx| {
-                v.library.update(cx, |l, cx| l.set_reach(&set_entry, r.unwrap_or_default(), cx)).detach();
-            }),
-            cx,
-        );
-        let mut accounts = div().flex().flex_col();
-        for a in by_cli(&o.accounts) {
-            let key = a.key();
-            let way = how(&i.accounts, &a);
-            let id = format!("lib-gets-{key}");
-            let line = if i.per_session {
-                // For some roles only: no account's file, so no radio among
-                // the others; whether its sessions on the account get it.
-                let named = way.is_some() && i.accounts.contains(&key);
-                let (name, reach) = (i.name.clone(), i.accounts.clone());
-                let k = key.clone();
-                ui::check(
-                    &id,
-                    p,
-                    format!("{} ({}){}", a.name, a.provider.label(), way.as_ref().map(|w| format!(": {w}")).unwrap_or_default()),
-                    way.is_some(),
-                    !busy && (way.is_none() || named),
-                    self.act(cx, move |v, _, cx| {
-                        let next = if named {
-                            reach.iter().filter(|r| **r != k).cloned().collect()
-                        } else {
-                            let mut next = reach.clone();
-                            next.retain(|r| r.strip_prefix('!') != Some(k.as_str()));
-                            next.push(k.clone());
-                            next
-                        };
-                        v.library.update(cx, |l, cx| l.set_reach(&Entry::Instructions(name.clone()), next, cx)).detach();
-                    }),
-                )
-            } else {
-                let gets = o.instructions_for.get(&key).is_some_and(|n| *n == i.name);
-                let other = o.instructions_for.get(&key).filter(|n| **n != i.name).cloned();
-                let label = match (gets, other) {
-                    (true, _) => format!("{} ({}) gets it, {}", a.name, a.provider.label(), way.unwrap_or_default()),
-                    (false, Some(n)) => format!("{} ({}) gets {n}", a.name, a.provider.label()),
-                    (false, None) => format!("{} ({}) gets none", a.name, a.provider.label()),
-                };
-                let name = i.name.clone();
-                ui::radio(
-                    &id,
-                    p,
-                    label,
-                    gets,
-                    !busy,
-                    self.act(cx, move |v, _, cx| {
-                        v.library.update(cx, |l, cx| l.give(Some(&name), &a, cx)).detach();
-                    }),
-                )
-            };
-            accounts = accounts.child(line);
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(u(4.))
-            .child(self.title_row(&entry, Vec::new(), busy, p, cx))
-            .child(match &i.problem {
-                Some(problem) => ui::alert(p, Tone::Attention, problem.clone()),
-                None => ui::note(p, if i.description.is_empty() { "No heading yet.".to_owned() } else { i.description.clone() }),
-            })
-            .child(ui::row(p, "Meant for", Some("Every account, every one of a CLI, or those you name.".into()), reach))
-            .child(ui::row(
-                p,
-                "For",
-                Some(if i.per_session {
-                    "For some roles only: given to each of their sessions as Luna starts it, never put into an account.".into()
-                } else {
-                    "Whose sessions get it: your chats, leads (helpers with Luna's tools), helpers.".into()
-                }),
-                self.audience_boxes(&entry, i.audience, p, cx),
-            ))
-            .child(ui::section(p, "Which accounts get it"))
-            .child(accounts)
-            .when(!o.overridden.is_empty(), |d| {
-                d.child(ui::note(
-                    p,
-                    format!(
-                        "Codex reads AGENTS.override.md instead of AGENTS.md in {}: the library's instructions do not reach it there.",
-                        o.overridden.join(", ")
-                    ),
-                ))
-            })
-            .when_some(o.old_instructions.clone(), |d, old| {
-                d.child(ui::note(
-                    p,
-                    format!(
-                        "The library still has the instructions.md of before there could be several ({old}): nothing is laid out from it."
-                    ),
-                ))
-            })
-    }
-
-    fn none_info(&self, o: &Overview, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
-        let mut accounts = div().flex().flex_col();
-        for a in by_cli(&o.accounts) {
-            let key = a.key();
-            let none = !o.instructions_for.contains_key(&key);
-            accounts = accounts.child(ui::radio(
-                &format!("lib-none-{key}"),
-                p,
-                format!("{} ({}){}", a.name, a.provider.label(), if none { " gets none" } else { "" }),
-                none,
-                !busy,
-                self.act(cx, move |v, _, cx| {
-                    v.library.update(cx, |l, cx| l.give(None, &a, cx)).detach();
-                }),
-            ));
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(u(4.))
-            .child(div().font_weight(FontWeight::BOLD).child("No instructions"))
-            .child(ui::note(p, "Nothing from the library; the account's own file, if any, is left alone."))
-            .child(accounts)
-    }
-
-    fn skill_info(&self, o: &Overview, s: &super::Skill, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
-        let entry = Entry::Skill(s.name.clone());
-        let open = s.name.clone();
-        let extra = vec![
-            ui::button(
-                "lib-open-skill",
-                p,
-                "Open folder",
-                true,
-                self.act(cx, move |v, _, cx| v.library.update(cx, |l, cx| l.open_folder(Some(&open), cx))),
-            )
-            .into_any_element(),
-        ];
-        let mut d = div().flex().flex_col().gap(u(4.)).child(self.title_row(&entry, extra, busy, p, cx)).child(match &s.problem {
-            Some(problem) => ui::alert(p, Tone::Attention, problem.clone()),
-            None => ui::note(p, s.description.clone()),
-        });
-        let set_entry = entry.clone();
-        d = d
-            .child(ui::row(
-                p,
-                "Meant for",
-                Some("The accounts whose skills/ it goes into, wherever no folder says otherwise.".into()),
-                self.reach_picker(
-                    "lib-reach",
-                    Some(s.accounts.clone()),
-                    None,
-                    &o.accounts,
-                    Rc::new(move |v, r, cx| {
-                        v.library.update(cx, |l, cx| l.set_reach(&set_entry, r.unwrap_or_default(), cx)).detach();
-                    }),
-                    cx,
-                ),
-            ))
-            .child(ui::row(
-                p,
-                "For",
-                Some("Whose sessions get it: your chats, leads (helpers with Luna's tools), helpers.".into()),
-                self.audience_boxes(&entry, s.audience, p, cx),
-            ));
-        if !o.folders.is_empty() {
-            d = d.child(ui::section(p, "Sessions in folders"));
-            for (n, f) in o.folders.iter().enumerate() {
-                let own = f.skills.get(&s.name).cloned();
-                let inherited = f.inherited.get(&s.name).cloned().unwrap_or_default();
-                let (path, skill) = (f.path.clone(), s.name.clone());
-                d = d.child(ui::row(
-                    p,
-                    ui::base_name(&f.path),
-                    Some(f.path.clone().into()),
-                    self.reach_picker(
-                        &format!("lib-folder-reach-{n}"),
-                        own,
-                        Some(inherited),
-                        &o.accounts,
-                        Rc::new(move |v, r, cx| {
-                            v.library.update(cx, |l, cx| l.set_folder_skill(&path, &skill, r, cx)).detach();
-                        }),
-                        cx,
-                    ),
-                ));
+    fn file_info(&self, entry: Entry, file: FileInfo<'_>, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
+        let extra = match &entry {
+            Entry::Skill(name) => {
+                let name = name.clone();
+                vec![
+                    ui::button(
+                        "lib-open-skill",
+                        p,
+                        "Open folder",
+                        true,
+                        self.act(cx, move |v, _, cx| v.library.update(cx, |l, cx| l.open_folder(Some(&name), cx))),
+                    )
+                    .into_any_element(),
+                ]
             }
-        }
-        d
+            _ => Vec::new(),
+        };
+        let scope = file.reach.iter().find(|selector| !selector.starts_with('!')).cloned();
+        let folders: Vec<_> = self
+            .library
+            .read(cx)
+            .overview
+            .iter()
+            .flat_map(|o| &o.folders)
+            .filter(|f| matches!(entry, Entry::Skill(_)) && f.skills.contains_key(entry.name()))
+            .collect();
+        let reach = if folders.is_empty() {
+            describe(file.reach)
+        } else {
+            let names = folders.iter().map(|f| ui::base_name(&f.path)).collect::<Vec<_>>().join(", ");
+            format!("Everywhere · {} · Folder settings in {names}", describe(file.reach))
+        };
+        let target = Next::Placement {
+            folder: folders.first().filter(|_| scope.is_none()).map(|f| f.path.clone()),
+            scope: scope.unwrap_or_else(|| Scope::All.key()),
+        };
+        let kind = match entry {
+            Entry::Skill(_) => "Skill",
+            _ if file.audience.every() => "Account instructions",
+            _ => "Session instructions",
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(u(6.))
+            .child(self.title_row(&entry, extra, busy, p, cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(6.))
+                    .child(ui::badge(p, None, kind))
+                    .child(self.short_text("lib-file-reach", reach, Some(p.text_dim), p))
+                    .child(
+                        ui::Button::new("lib-open-placement", "Open Placement")
+                            .small()
+                            .flat()
+                            .on_click_rc(self.act(cx, move |v, w, cx| v.guard(target.clone(), w, cx)))
+                            .render(p)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus(|style| style.bg(p.raise)),
+                    ),
+            )
+            .when_some(file.problem, |d, problem| d.child(ui::alert(p, Tone::Attention, problem.to_owned())))
+            .when(!file.description.is_empty(), |d| {
+                d.child(self.short_text("lib-description", file.description.to_owned(), Some(p.text_dim), p).flex_none())
+            })
+            .child(
+                ui::card(p)
+                    .gap(u(4.))
+                    .child("Written for")
+                    .child(ui::note(
+                        p,
+                        match entry {
+                            Entry::Skill(_) => "Sessions of the other roles have this skill switched off at start.",
+                            _ if file.audience.every() => "All roles use the account file chosen in Placement.",
+                            _ => "Luna adds this file when sessions of these roles start.",
+                        },
+                    ))
+                    .child(self.audience_boxes(&entry, file.audience, file.reach, busy, p, cx)),
+            )
     }
 
     fn system_info(&self, s: &super::SystemText, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
@@ -1150,7 +1522,8 @@ impl LibraryPanel {
                     .flex()
                     .items_center()
                     .gap(u(6.))
-                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(s.name.clone()))
+                    .child(self.short_text("lib-system-name", s.name.clone(), None, p).font_weight(FontWeight::BOLD))
+                    .child(ui::badge(p, None, if s.kind == "note" { "Note" } else { "Role text" }))
                     .child(ui::button(
                         "lib-compare",
                         p,
@@ -1168,56 +1541,14 @@ impl LibraryPanel {
             )
             .child(ui::note(p, s.what()))
             .child(if s.state == "broken" { ui::alert(p, Tone::Attention, s.state_words()) } else { ui::note(p, s.state_words()) });
-        if let Some(c) = compared {
-            d = d.child(match c {
-                Err(e) => ui::alert(p, Tone::Trouble, e),
-                Ok(c) => match c.yours {
-                    None => ui::note(p, "There is no override: Luna's own is served."),
-                    Some(y) if y == c.luna => ui::note(p, "Yours is Luna's own, word for word."),
-                    Some(_) => div()
-                        .flex()
-                        .flex_col()
-                        .gap(u(2.))
-                        .child(div().font_weight(FontWeight::BOLD).child("Luna's own text (yours is in the editor):"))
-                        .child(ui_well(p, ui::scroll("lib-luna-text", p, div().max_h(u(150.)).p(u(4.)).child(c.luna)))),
-                },
-            });
+        match compared {
+            Some(Err(e)) => d = d.child(ui::alert(p, Tone::Trouble, e)),
+            Some(Ok(c)) if c.yours.as_ref() == Some(&c.luna) => {
+                d = d.child(ui::note(p, "Both texts are identical."));
+            }
+            _ => {}
         }
         d
-    }
-
-    fn folder_info(&self, f: &super::Folder, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
-        let path = f.path.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap(u(4.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(6.))
-                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(ui::base_name(&f.path)))
-                    .child(ui::button(
-                        "lib-folder-remove",
-                        p,
-                        "Stop giving skills here",
-                        !busy,
-                        self.act(cx, move |v, _, cx| {
-                            v.library.update(cx, |l, cx| l.set_folder(&path, false, cx)).detach();
-                            v.selected = None;
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(ui::path_text(p, f.path.clone()))
-            .when(!f.found, |d| d.child(ui::alert(p, Tone::Attention, "The folder is not there.")))
-            .child(ui::note(
-                p,
-                "For the sessions Luna starts here, worktrees included: given at their start, nothing written into the folder. \
-                 In a folder inside another, the inner one decides.",
-            ))
-            .child(ui::note(p, "Which skills the sessions here get: pick a skill on the left, under Sessions in folders."))
     }
 
     fn question(&self, ask: Ask, _p: &Palette, cx: &Context<Self>) -> Confirm {
@@ -1245,6 +1576,8 @@ impl LibraryPanel {
                 "Back to Luna's",
             ),
             Ask::Discard(_) => ("Unsaved changes", "The editor has changes not saved. Throw them away?".to_owned(), "Throw away"),
+            Ask::Audience(_, _, summary) => ("Change who gets these instructions?", summary.clone(), "Change roles"),
+            Ask::AudienceRefused(why) => ("Role change unavailable", why.clone(), "Close"),
         };
         Confirm {
             title: title.into(),
@@ -1262,6 +1595,16 @@ impl LibraryPanel {
 /// What the driver's lines and the tests do as a click would.
 #[cfg(any(test, luna_test, feature = "shots"))]
 impl LibraryPanel {
+    pub(crate) fn show_map(&mut self, cx: &mut Context<Self>) {
+        self.show_overview = true;
+        cx.notify();
+    }
+
+    pub(crate) fn show_layout_problems(&mut self, cx: &mut Context<Self>) {
+        self.show_problems = true;
+        cx.notify();
+    }
+
     /// The question up answered yes, as its button does.
     pub fn answer_yes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.yes(window, cx);
@@ -1326,74 +1669,5 @@ impl LibraryPanel {
     /// The system text Luna's own is shown beside.
     pub fn comparing(&self) -> Option<&str> {
         self.compare.as_ref().map(|(n, _)| n.as_str())
-    }
-}
-
-/// A sunken well around `content`, white (black in the dark theme).
-fn ui_well(p: &Palette, content: impl IntoElement) -> Div {
-    ui::inset(p, content)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn acc(p: Provider, n: &str) -> AccountRef {
-        AccountRef { provider: p, name: n.into() }
-    }
-
-    /// The picker's ticks send the reach the page's would: a CLI's line takes
-    /// its accounts' in, an account's goes once the CLI's is ticked, and a
-    /// folder's first line hands it back to what holds outside.
-    #[test]
-    fn the_reach_pickers_ticks_send_what_the_page_sends() {
-        let accounts = vec![acc(Provider::Claude, "work"), acc(Provider::Claude, "home"), acc(Provider::Codex, "x")];
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let items = reach_items(Some(&s(&["claude/work"])), None, &accounts);
-        let labels: Vec<&str> = items.iter().map(|i| i.label.trim()).collect();
-        assert_eq!(labels, ["All accounts", "All Claude Code", "work", "home", "All Codex", "x"]);
-        assert!(items[2].checked && !items[3].checked);
-        assert_eq!(items[3].next, Some(s(&["claude/work", "claude/home"])));
-        assert_eq!(items[2].next, Some(s(&[])));
-        assert_eq!(items[1].next, Some(s(&["claude/work", "claude"])));
-        assert_eq!(items[0].next, Some(s(&["all"])));
-        // Every Claude Code account: its accounts' boxes are ticked and fixed.
-        let items = reach_items(Some(&s(&["claude"])), None, &accounts);
-        assert!(items[2].checked && !items[2].enabled);
-        // A folder that says nothing: its ticks show who gets it outside.
-        let items = reach_items(None, Some(&s(&["codex/x"])), &accounts);
-        assert_eq!(items[0].label, "As outside this folder");
-        assert!(items[0].checked);
-        assert_eq!(items[0].next, Some(s(&["codex/x"])), "unticked, the folder's own starts from it");
-        assert!(items.iter().find(|i| i.label.trim() == "x").unwrap().checked);
-        let items = reach_items(Some(&s(&[])), Some(&s(&["codex/x"])), &accounts);
-        assert_eq!(items[0].next, None, "ticked, the folder says nothing again");
-    }
-
-    #[test]
-    fn the_reach_picker_keeps_exclusions_and_reinclusions_when_editing() {
-        let accounts = vec![acc(Provider::Claude, "work"), acc(Provider::Claude, "home"), acc(Provider::Codex, "personal")];
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let mixed = s(&["all", "!claude", "claude/work", "!codex/personal"]);
-        let items = reach_items(Some(&mixed), None, &accounts);
-        assert!(items[0].enabled && items[0].checked);
-        assert_eq!(items[0].next, Some(s(&["!claude", "claude/work", "!codex/personal"])));
-        assert!(items[1].enabled && !items[1].checked, "All Claude Code is excluded under All");
-        assert_eq!(items[1].next, Some(s(&["all", "claude/work", "!codex/personal", "claude"])));
-        assert!(items[2].enabled && items[2].checked);
-        assert_eq!(items[2].next, Some(s(&["all", "!claude", "!codex/personal"])));
-        assert!(items[3].enabled && !items[3].checked);
-        assert_eq!(items[3].next, Some(s(&["all", "!claude", "claude/work", "!codex/personal", "claude/home"])));
-        assert!(!items[4].enabled && items[4].checked);
-        assert!(items[5].enabled && !items[5].checked);
-        assert_eq!(items[5].next, Some(s(&["all", "!claude", "claude/work", "codex/personal"])));
-
-        let narrow = s(&["claude", "!codex", "codex/personal"]);
-        let items = reach_items(Some(&narrow), Some(&mixed), &accounts);
-        assert_eq!(items[0].next, None);
-        assert_eq!(items[1].next, Some(s(&["claude", "!codex", "codex/personal", "all"])));
-        assert_eq!(items[2].next, Some(s(&["!codex", "codex/personal"])));
-        let inherited = reach_items(None, Some(&mixed), &accounts);
-        assert_eq!(inherited[0].next, Some(mixed));
     }
 }

@@ -172,6 +172,7 @@ fn gel_of(p: &Palette, kind: Kind) -> Gel {
 pub struct Segmented {
     items: Vec<Segment>,
     enabled: bool,
+    keyboard: bool,
     /// The chosen segment takes its click too: choosing it again does
     /// something (a layout chosen again puts the board back in view).
     again: bool,
@@ -187,7 +188,7 @@ pub struct Segment {
 
 impl Segmented {
     pub fn new() -> Segmented {
-        Segmented { items: Vec::new(), enabled: true, again: false }
+        Segmented { items: Vec::new(), enabled: true, keyboard: false, again: false }
     }
 
     pub fn segment(mut self, s: Segment) -> Self {
@@ -200,6 +201,11 @@ impl Segmented {
         self
     }
 
+    pub fn keyboard(mut self) -> Self {
+        self.keyboard = true;
+        self
+    }
+
     pub fn again(mut self) -> Self {
         self.again = true;
         self
@@ -208,7 +214,7 @@ impl Segmented {
     /// The row, each segment's tooltip shown where `tips` (`tips_on`).
     pub fn render(self, p: &Palette, tips: bool) -> Div {
         use super::tip::Tipped;
-        let Segmented { items, enabled, again } = self;
+        let Segmented { items, enabled, again, keyboard } = self;
         let h = u(H - 2.);
         div().flex().flex_none().flex_wrap().gap(u(2.)).p(u(2.)).rounded(u(7.)).bg(p.well).shadow(sunk(p)).children(items.into_iter().map(
             |s| {
@@ -242,10 +248,12 @@ impl Segmented {
                     .child(face)
                     .when_some(s.tip.filter(|_| tips), |d, lines| d.tip(true, p, lines))
                     .when(enabled && (again || !s.on), |d| {
-                        d.on_click(move |_: &ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            click(window, cx)
-                        })
+                        d.when(keyboard, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))).on_click(
+                            move |_: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                click(window, cx)
+                            },
+                        )
                     })
             },
         ))

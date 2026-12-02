@@ -9,6 +9,7 @@ use super::paint::{
     H, R, R_MENU, R_WELL, disabled_text, fade, hovered, menu_danger_text, menu_ground, menu_highlight, menu_shadow, sunk, vgrad,
 };
 use super::scroll::scroll;
+use super::tip::Tipped;
 use crate::glow::{Look, drawn};
 use crate::scale::u;
 use crate::selector::Selector;
@@ -92,6 +93,10 @@ impl MenuItem {
 /// A menu's window: its lines, at least `min_w` wide, its own id and
 /// selector `id`. It takes the clicks under it (`occlude`).
 pub fn menu(id: &str, p: &Palette, min_w: Pixels, lines: Vec<Line>) -> Stateful<Div> {
+    menu_list(id, p, min_w, lines, None)
+}
+
+fn menu_list(id: &str, p: &Palette, min_w: Pixels, lines: Vec<Line>, tips: Option<bool>) -> Stateful<Div> {
     let any_tick = lines.iter().any(|l| matches!(l, Line::Item(i) if i.ticked));
     let selector = id.to_owned();
     div()
@@ -101,6 +106,7 @@ pub fn menu(id: &str, p: &Palette, min_w: Pixels, lines: Vec<Line>) -> Stateful<
         .flex()
         .flex_col()
         .min_w(min_w)
+        .when(tips.is_some(), |d| d.w(min_w))
         .max_h(u(320.))
         .bg(menu_ground(p))
         .text_color(p.text)
@@ -109,11 +115,11 @@ pub fn menu(id: &str, p: &Palette, min_w: Pixels, lines: Vec<Line>) -> Stateful<
         .child(scroll(
             id_of("menu-scroll"),
             p,
-            div().flex().flex_col().min_h_0().p(u(4.)).children(lines.into_iter().map(|l| line(p, any_tick, l))),
+            div().flex().flex_col().min_h_0().p(u(4.)).children(lines.into_iter().map(|l| line(p, any_tick, l, tips))),
         ))
 }
 
-fn line(p: &Palette, any_tick: bool, l: Line) -> AnyElement {
+fn line(p: &Palette, any_tick: bool, l: Line, tips: Option<bool>) -> AnyElement {
     match l {
         Line::Rule => fade(p).into_any_element(),
         Line::Heading(text, selector) => div()
@@ -159,14 +165,17 @@ fn line(p: &Palette, any_tick: bool, l: Line) -> AnyElement {
                 .when(any_tick, |d| {
                     d.child(div().relative().flex_none().w(u(12.)).font_weight(FontWeight::BOLD).children(ticked.then_some("✓")))
                 })
-                .child(div().relative().flex_1().child(label))
+                .child(div().relative().flex_1().when(tips.is_some(), |d| d.min_w_0().truncate()).child(label.clone()))
+                .tip(tips.unwrap_or(false), p, vec![label])
                 .children(hint.map(|hint| div().flex_none().opacity(0.75).child(hint)))
                 .when_some(focus, |d, focus| d.track_focus(&focus).focus_visible(|s| s.bg(highlight).text_color(hi_fg)))
                 .when(enabled, |d| {
-                    d.hover(move |s| s.bg(highlight).text_color(hi_fg)).on_click(move |_: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        on_click(window, cx)
-                    })
+                    d.when(tips.is_some(), |d| d.focusable().tab_stop(true).focus(move |s| s.bg(highlight).text_color(hi_fg)))
+                        .hover(move |s| s.bg(highlight).text_color(hi_fg))
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            on_click(window, cx)
+                        })
                 })
                 .into_any_element()
         }
@@ -205,6 +214,15 @@ pub fn caret(open: bool, color: gpui::Hsla, enabled: bool) -> Div {
 
 impl Dropdown {
     pub fn render(self, p: &Palette) -> Stateful<Div> {
+        self.render_menu(p, None)
+    }
+
+    /// Constrain long choices to the menu width and show their text on hover.
+    pub fn render_tipped(self, p: &Palette, tips: bool) -> Stateful<Div> {
+        self.render_menu(p, Some(tips))
+    }
+
+    fn render_menu(self, p: &Palette, tips: Option<bool>) -> Stateful<Div> {
         let Dropdown { id, face, open, enabled, width, items, on_toggle, on_close } = self;
         let fg = if enabled { p.text } else { disabled_text(p) };
         let (hover, shadows) = (hovered(p), sunk(p));
@@ -235,8 +253,9 @@ impl Dropdown {
             })
         });
         if open {
-            let list =
-                menu(&format!("{id}-list"), p, width, grouped(&id, items)).on_mouse_down_out(move |_, window, cx| on_close(window, cx));
+            let menu_width = if tips.is_some() { width.max(u(245.)) } else { width };
+            let list = menu_list(&format!("{id}-list"), p, menu_width, grouped(&id, items), tips)
+                .on_mouse_down_out(move |_, window, cx| on_close(window, cx));
             // Hung under the face: anchored where it is laid out, which a
             // box just below the face's top left puts there.
             let below = div()

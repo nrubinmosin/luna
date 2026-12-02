@@ -12,21 +12,22 @@ pub struct FolderInfo {
     /// anything of.
     pub skills: BTreeMap<String, Reach>,
     pub found: bool,
-    /// The accounts, as `provider/name`, whose sessions here would get each
-    /// skill were the folder to say nothing of it (`inherited`); a skill no
-    /// account's would get is not there.
-    pub inherited: BTreeMap<String, Vec<String>>,
+    /// Outer folders, nearest first, in the same path identity used for layout.
+    pub parents: Vec<String>,
+}
+
+fn outer_folders<'a>(lib: &'a LibrarySettings, f: &'a LibraryFolder) -> impl Iterator<Item = &'a LibraryFolder> {
+    let path = Path::new(&f.path);
+    let id = ident(path);
+    lib.folders.iter().filter(move |g| ident(Path::new(&g.path)) != id && within(path, Path::new(&g.path)))
 }
 
 /// The accounts whose sessions in a folder would get a skill were it to say
 /// nothing of it — by what the skill is meant for, or by the deepest folder
 /// it lies in that says something.
+#[cfg(test)]
 pub(super) fn inherited(lib: &LibrarySettings, accounts: &[AccountInfo], f: &LibraryFolder, name: &str) -> Vec<String> {
-    let outer: Vec<&LibraryFolder> = lib
-        .folders
-        .iter()
-        .filter(|g| ident(Path::new(&g.path)) != ident(Path::new(&f.path)) && within(Path::new(&f.path), Path::new(&g.path)))
-        .collect();
+    let outer: Vec<_> = outer_folders(lib, f).collect();
     accounts
         .iter()
         .filter(|a| gets_in(lib, outer.iter().copied(), name, a))
@@ -55,6 +56,8 @@ pub struct Overview {
     pub settings_problems: Vec<String>,
     pub removal_confirmation: Option<RemovalConfirmation>,
     pub instructions: Vec<InstructionsInfo>,
+    pub(super) role_problems: Vec<RoleProblem>,
+    pub(super) audience_changes: BTreeMap<String, AudienceChange>,
     /// The accounts that get no instructions however others reach them.
     pub no_instructions: Reach,
     /// The instructions each account gets, by `provider/name`; an account
@@ -68,6 +71,7 @@ pub struct Overview {
     pub accounts: Vec<AccountInfo>,
     pub folders: Vec<FolderInfo>,
     pub places: Vec<Place>,
+    pub pending_removals: bool,
     pub found_instructions: Vec<FoundFile>,
     /// Codex accounts with an `AGENTS.override.md`, which Codex reads instead
     /// of the `AGENTS.md` Luna writes.
@@ -267,6 +271,12 @@ fn overview_for(
         .iter()
         .filter_map(|a| Some((format!("{}/{}", a.provider.as_str(), a.name), chosen(&lib, have, a).ok()??.to_string())))
         .collect();
+    let audience_changes = lib
+        .instructions
+        .keys()
+        .filter(|name| have(name))
+        .map(|name| (name.clone(), audience_change(&lib, name, &accounts, have)))
+        .collect();
     let old_instructions = dirs.root.join(OLD_INSTRUCTIONS);
     let skills: Vec<SkillInfo> = skills
         .unwrap_or_default()
@@ -280,15 +290,10 @@ fn overview_for(
     let folders = lib
         .folders
         .iter()
-        .map(|f| FolderInfo {
-            found: Path::new(&f.path).is_dir(),
-            inherited: skills
-                .iter()
-                .map(|s| (s.name.clone(), inherited(&lib, &accounts, f, &s.name)))
-                .filter(|(_, gets)| !gets.is_empty())
-                .collect(),
-            path: f.path.clone(),
-            skills: f.skills.clone(),
+        .map(|f| {
+            let mut parents: Vec<_> = outer_folders(&lib, f).map(|p| p.path.clone()).collect();
+            parents.sort_by_cached_key(|p| std::cmp::Reverse(ident(Path::new(p)).len()));
+            FolderInfo { found: Path::new(&f.path).is_dir(), path: f.path.clone(), skills: f.skills.clone(), parents }
         })
         .collect();
     let overridden = accounts
@@ -298,10 +303,10 @@ fn overview_for(
         .collect();
     // An entry given per session that some Codex session could not be given
     // at all, its config's own developer_instructions leaving no room (role.rs).
-    let mut over = if found { codex_overflows(dirs, &lib, &accounts) } else { BTreeMap::new() };
-    let mut info = |name: &String, text| {
+    let role_problems = if found { codex_overflows(dirs, &lib, &accounts) } else { Vec::new() };
+    let info = |name: &String, text| {
         let mut i = instructions_info(name, text, &lib);
-        i.problem = i.problem.or_else(|| over.remove(name));
+        i.problem = i.problem.or_else(|| role_problems.iter().find(|p| &p.entry == name).map(|p| p.message.clone()));
         i
     };
     let settings_problems = lib
@@ -328,6 +333,8 @@ fn overview_for(
         settings_problems,
         removal_confirmation,
         instructions: instructions.as_ref().map(|i| i.iter().map(|(name, text)| info(name, text)).collect()).unwrap_or_default(),
+        role_problems,
+        audience_changes,
         instructions_for,
         old_instructions: old_instructions.is_file().then(|| old_instructions.to_string_lossy().into_owned()),
         skills,
@@ -335,6 +342,7 @@ fn overview_for(
         accounts,
         folders,
         places: p.places,
+        pending_removals: p.pending_removals,
         written: p.written,
         removed: p.removed,
         not_removed: p.not_removed,
@@ -358,6 +366,7 @@ pub(super) fn check_source_identity(dirs: &Dirs, id: &str) -> Result<(), String>
 pub struct RemovalConfirmation {
     pub(super) token: String,
     pub(super) message: String,
+    pub(super) replacement: bool,
 }
 
 fn confirm_replacement(dirs: &Dirs, id: &str, old: &SourceIdentity) -> Option<RemovalConfirmation> {
@@ -368,10 +377,10 @@ fn confirm_replacement(dirs: &Dirs, id: &str, old: &SourceIdentity) -> Option<Re
     let noted = serde_json::to_vec(&("source replacement", path, ident(Path::new(&old.path)), &old.id, id)).expect("strings serialize");
     let token = sha256_hex(&noted);
     let message = format!(
-        "The library folder {} is a different folder than last time. Nothing is laid out until you confirm with Sync.",
+        "The library folder {} is a different folder than last time. Layout is paused until you confirm the replacement.",
         dirs.root.display()
     );
-    Some(RemovalConfirmation { token, message })
+    Some(RemovalConfirmation { token, message, replacement: true })
 }
 
 pub(super) fn source_matches(dirs: &Dirs, id: &str, source: &SourceIdentity) -> bool {
@@ -426,11 +435,8 @@ fn confirm_removal(
     }
     let noted = serde_json::to_vec(&(dirs.root.to_string_lossy(), id, &kinds, selection)).expect("string lists serialize");
     let token = sha256_hex(&noted);
-    let message = format!(
-        "No readable entries would be laid out as {}. Press Sync to confirm removal of copies no longer wanted.",
-        kinds.join(" and ")
-    );
-    Some(RemovalConfirmation { token, message })
+    let message = format!("No readable entries would be laid out as {}. Confirm removal of copies no longer wanted.", kinds.join(" and "));
+    Some(RemovalConfirmation { token, message, replacement: false })
 }
 
 /// A settings change, then a pass to lay it out: under the lock from the
@@ -485,6 +491,24 @@ mod tests {
         let default = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: true };
         let o = overview_for(&default, LibrarySettings::default(), f.accounts.clone(), true, None).unwrap();
         assert_eq!(o.source_problem, Some(missing_folder(&f.dirs.root)));
+    }
+
+    #[test]
+    fn folder_parents_are_nearest_first_regardless_of_settings_order() {
+        let f = Fixture::new("source-folder-parents");
+        let outer = f.base.join("project");
+        let middle = outer.join("src");
+        let inner = middle.join("nested");
+        let other = f.base.join("projects");
+        let lib = LibrarySettings {
+            folders: [&outer, &inner, &other, &middle]
+                .map(|p| LibraryFolder { path: p.to_string_lossy().into_owned(), ..Default::default() })
+                .into(),
+            ..Default::default()
+        };
+        let o = run(&f, &lib, false);
+        assert_eq!(o.folders[1].parents, [middle.to_string_lossy(), outer.to_string_lossy()]);
+        assert!(o.folders[2].parents.is_empty());
     }
 
     #[test]
@@ -544,6 +568,7 @@ mod tests {
 
         replace_source(&f, "original");
         let first = run(&f, &lib, false).removal_confirmation.unwrap();
+        assert!(first.replacement);
         assert!(first.message.contains("a different folder than last time"));
         let o = run(&f, &lib, true);
         assert_eq!(o.removal_confirmation.unwrap().token, first.token);
@@ -872,6 +897,7 @@ mod tests {
         assert!(f.account(1).join("AGENTS.md").exists());
         let pending = o.removal_confirmation.unwrap();
         assert!(pending.message.contains("skill copies and instructions copies"));
+        assert!(!pending.replacement);
         let confirmed =
             |token: &str| overview_for(&f.dirs, lib.clone(), f.accounts.clone(), true, Some(Confirmation::Token(token))).unwrap();
         assert!(confirmed("another source").removed.is_empty());
@@ -898,6 +924,10 @@ mod tests {
         let lib = LibrarySettings { skills: skills(&["review", "notes"]), ..Default::default() };
         assert_eq!(run(&f, &lib, true).written.len(), 6);
         fs::remove_dir_all(f.dirs.skills().join("review")).unwrap();
+        let pending = run(&f, &lib, false);
+        assert!(pending.pending_removals);
+        assert!(pending.removal_confirmation.is_none());
+        assert!(pending.places.iter().all(|place| place.status == Status::Current));
         let o = run(&f, &lib, true);
         assert!(o.removal_confirmation.is_none());
         assert_eq!(o.removed.len(), 3);

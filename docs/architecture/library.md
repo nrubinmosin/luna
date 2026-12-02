@@ -322,8 +322,8 @@ it lies in.
   the rest stay visible in chats. The launch records them as
   `library.hidden-trimmed` (`SessionSkills::unhidden`). The pane shows the
   count from the PTY's attach response, including when reopening a running chat.
-  The window shows per cell what a folder's sessions would get with no reach of
-  their own (`inherited`).
+  Placement shows the closest folder that sets each skill's reach. Setting
+  a folder's own reach starts with the accounts that currently inherit it.
 - Settings from before reaches (`folders_only`, a folder's ticked `skills` and
   `off`) read as reaches: a tick is `all`, or the skill's reach for one that was
   folders only (and then none as a whole); off is none.
@@ -463,8 +463,8 @@ where they are, the person's own, never adopted, until nothing is there.
 into the library, is not read.
 
 Passes run before every session start (a chat, a resume, each helper turn;
-not a sign-in terminal), after every change in the window that touches copies
-and on Sync, one at a time under a lock file beside the
+not a sign-in terminal), after every change in the window that touches copies,
+and on opening Library with pending copy changes, one at a time under a lock file beside the
 ledger shared by window and core. Whatever writes takes it or is refused
 (`lock`, `Nothing laid out: no lock on ...`), a settings change before it writes
 the settings; only the overview reads without it (`lock_to_read`, said once a
@@ -477,7 +477,7 @@ start.
 The overview a pass answers says what it did (`Pass` in pass.rs): the copies
 it wrote, those it took out, and those it
 could not take out with why (`written`, `removed`, `notRemoved`; empty on a
-look), which the native window's Sync reports. Where `lay_out` runs in a
+look), which the Library header reports. Where `lay_out` runs in a
 start:
 
 - **A chat** (`pty/start.rs`): inside the launch closure, so under that chat's
@@ -488,8 +488,10 @@ start:
 - **A background helper's turn** (`background/run.rs`): before the background
   registry is locked for the command line, since every helper's events wait on
   that lock and a pass reads and writes every account's copies. The native host runs library calls on a `luna-window-call` thread, off the
-window's (`native.rs`). Opening the library window reads the overview (no
-writes), and the window takes the overview each of its commands returns.
+window's (`native.rs`). Opening Library reads the overview, then schedules a
+tokenless pass for missing or outdated copies or pending removals when no
+confirmation or source problem is present. The window takes the overview
+each command returns.
 
 ## Invariants
 
@@ -522,13 +524,13 @@ writes), and the window takes the overview each of its commands returns.
   path or its identity disagrees with that binding. Launches read role and
   note overrides through the confirmed root handle and use the bundled
   texts while waiting. The account's installed skills still get session
-  hiding rules. Sync confirms the new
+  hiding rules. **Confirm replacement** accepts the new
   path and identity with a token tied to the old binding. Choosing the source
   explicitly binds its opened directory even if an inventory fails. A
   separate confirmation for removing all copies of a kind still applies.
   A ledger without an identity accepts the root on its first layout.
 - When a kind has tracked copies in scope and no readable entry is
-  planned for layout, layout pauses until the window confirms with Sync.
+  planned for layout, layout pauses until the user chooses **Confirm removal**.
   Planned copies at new destinations count, including after a rename.
   An entry that failed to read or a skill with no SKILL.md does not count. The
   confirmation names the observed source path, its directory identity
@@ -655,8 +657,8 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 | Failure | Behavior |
 | --- | --- |
 | A file held open mid-save | that unit is `failed` for the pass; copies stay |
-| Library root missing or unreadable, or a required inventory cannot be listed | the whole layout pauses, all copies stay, and the overview and Sync show the source path and problem |
-| Library root changes identity while reading, every copy of a kind would be removed, or the ledger cannot be read | layout pauses. The window reports the problem or asks for Sync to confirm the removals |
+| Library root missing or unreadable, or a required inventory cannot be listed | the whole layout pauses, all copies stay, and Library shows the source path and problem |
+| Library root changes identity while reading, every copy of a kind would be removed, or the ledger cannot be read | layout pauses. Library reports the problem or offers **Confirm removal** when all copies of a kind would go |
 | A copy of Luna's edited in place (by hand or a model) | backed up, then the library's written over it at the next acting pass, logged; the edit is in `library-backups/` for 30 days |
 | Account instructions edited in place, then no longer wanted there | kept as the person's, ownership note dropped, logged once |
 | A skill copy edited in place, then no longer wanted there | backed up, then taken out, logged |
@@ -666,6 +668,6 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 | `library-backups` is a link or junction | no backup written, so no changed copy written over or taken out; the sweep takes nothing |
 | Files added inside a skill's folder of Luna's | not part of the copy: never compared, backed up or removed |
 | Settings unreadable | no pass (`get_checked`) |
-| The lock file cannot be opened or locked (tried three times, 50 ms apart; a disk that cannot lock files) | every change, Sync all, a take-in and an adoption refused with `Nothing laid out: no lock on ...`, nothing written; a session or a helper's turn starts without its pass, said in the log; the overview still reads |
+| The lock file cannot be opened or locked (tried three times, 50 ms apart; a disk that cannot lock files) | changes and layout passes are refused with `Nothing laid out: no lock on ...`. A session or a helper's turn starts without its pass and Luna logs it. The overview still reads |
 | Sessions started outside Luna | see the account's copies only, not folder skills |
 | A Claude Code session's plugin will not write, or a link stands in its place | the session starts without its folder skills, said as `library.skills-off`; a link at `session-skills` or the session's folder is left alone, logged, never written or removed through; a leftover of a core that died or a refused launch is swept ten minutes after it was made, once its session is neither running nor a helper |

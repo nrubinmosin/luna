@@ -193,6 +193,49 @@ pub(super) fn every_session_refused(lib: &LibrarySettings, name: &str) -> Option
     })
 }
 
+#[derive(Serialize)]
+pub(super) struct AudienceChange {
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+    pub competing: BTreeMap<String, Option<String>>,
+    pub refusal: Option<String>,
+}
+
+/// The account-level effect of crossing between account and per-session
+/// instructions. The setter rechecks the refusal when the user confirms.
+pub(super) fn audience_change(
+    lib: &LibrarySettings,
+    name: &str,
+    accounts: &[AccountInfo],
+    have: impl Fn(&str) -> bool + Copy,
+) -> AudienceChange {
+    let every = laid_into_accounts(lib, name);
+    let refusal = (!every).then(|| every_session_refused(lib, name)).flatten();
+    let reach = lib.instructions.get(name).map_or(&[] as &[String], Vec::as_slice);
+    let mut next = lib.clone();
+    if every {
+        next.audience.instructions.insert(name.into(), Audience::CHATS);
+    } else {
+        next.audience.instructions.remove(name);
+    }
+    let mut change = AudienceChange { before: Vec::new(), after: Vec::new(), competing: BTreeMap::new(), refusal };
+    for account in accounts {
+        let account_key = format!("{}/{}", account.provider.as_str(), account.name);
+        let before = chosen(lib, have, account).ok().flatten();
+        let after = chosen(&next, have, account).ok().flatten();
+        let per_session = reaches(reach, account);
+        if (every && before == Some(name)) || (!every && per_session) {
+            change.before.push(account_key.clone());
+        }
+        if (every && per_session) || (!every && after == Some(name)) {
+            change.after.push(account_key.clone());
+        } else if !every && per_session {
+            change.competing.insert(account_key, after.map(str::to_owned));
+        }
+    }
+    change
+}
+
 /// An account of `provider` called `name`, for `stand_ins`.
 fn stand_in(provider: Provider, name: &str) -> AccountInfo {
     AccountInfo { provider, name: name.into(), path: String::new() }
@@ -295,6 +338,23 @@ mod tests {
         assert!(why.contains("main already goes into every codex account, and the rest of it is set to get none"), "{why}");
         lib.no_instructions.clear();
         assert_eq!(every_session_refused(&lib, "review"), None, "every other codex account is its");
+    }
+
+    #[test]
+    fn a_role_change_predicts_the_same_competing_account_file_and_refusal() {
+        let account = |provider, name| stand_in(provider, name);
+        let accounts = [account(Provider::Claude, "work"), account(Provider::Codex, "home")];
+        let mut lib = LibrarySettings::default();
+        lib.instructions.insert("main".into(), vec!["claude/work".into()]);
+        lib.instructions.insert("review".into(), all());
+        lib.audience.instructions.insert("review".into(), LEADS_AND_HELPERS);
+        let change = audience_change(&lib, "review", &accounts, |_| true);
+        assert_eq!(change.before, ["claude/work", "codex/home"]);
+        assert_eq!(change.after, ["codex/home"]);
+        assert_eq!(change.competing.get("claude/work"), Some(&Some("main".into())));
+        assert_eq!(change.refusal, None);
+        lib.instructions.insert("main".into(), all());
+        assert_eq!(audience_change(&lib, "review", &accounts, |_| true).refusal, every_session_refused(&lib, "review"));
     }
 
     #[test]

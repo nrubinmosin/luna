@@ -67,6 +67,7 @@ pub struct Place {
 #[derive(Default)]
 pub(super) struct Pass {
     pub(super) places: Vec<Place>,
+    pub(super) pending_removals: bool,
     /// What this pass did, for a Sync to say: the copies it wrote the
     /// library's into, those it took out, and those it could not take out
     /// (`dest: why`). Empty on a look.
@@ -233,16 +234,12 @@ pub(super) fn pass(
             Err(e) => out.places.push(place(Status::Failed, Some(e))),
         }
     }
+    let mut gone = ledger.written.keys().filter(|k| {
+        let id = ident(Path::new(k));
+        !frozen.contains(&id) && wanted.get(&id) != Some(*k)
+    });
     if act {
-        let gone: Vec<String> = ledger
-            .written
-            .keys()
-            .filter(|k| {
-                let id = ident(Path::new(k));
-                !frozen.contains(&id) && wanted.get(&id) != Some(*k)
-            })
-            .cloned()
-            .collect();
+        let gone: Vec<_> = gone.cloned().collect();
         for key in gone {
             let h = ledger.written.remove(&key).unwrap_or_default();
             let dest = PathBuf::from(&key);
@@ -355,6 +352,11 @@ pub(super) fn pass(
                 }
             }
         }
+    } else {
+        out.pending_removals = gone.any(|key| {
+            let dest = Path::new(key);
+            !wanted.contains_key(&ident(dest)) && !in_library(dirs, dest) && top_of(dirs, accounts, folders, dest).is_some()
+        });
     }
     out
 }

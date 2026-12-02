@@ -1421,7 +1421,7 @@ checks its commands (`panels::cmd`) alongside `cmd::ALL`.
 
 | Module | Shows | Commands |
 | --- | --- | --- |
-| `library/` | the library's folder and its sync; its instructions, skills, system texts and folders in a list; the one picked: whom it is meant for (`reach_items`), whose sessions it is for (chats, leads, helpers), what each account and folder gets, and its file in gpui-component's editor (Markdown highlighted by tree-sitter, a steady caret) | `library_*`, `set_library_draft` (sent) |
+| `library/` | scope-based Placement, a session preview, Files and System texts with gpui-component's Markdown editor | `library_*`, `set_library_draft` (sent) |
 | `settings/` | General (scale, frost, sound, G-SYNC prompts), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
 | `accounts/` | each account with its CLI, plan and limits; add, rename, delete, sign in, and the switch that keeps agents off it (below); the parent account whose settings the others copy | `list_accounts`, `create_account`, `rename_account` and `sync_settings_now` (the core's), `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync's, `agent_blocked_accounts` and `set_agent_account` (the row's switch for agents), `ensure_*_session` and `kill_session` for the login |
 
@@ -1441,7 +1441,51 @@ the core restart uses the same direct action as the core banner.
 The host answers them in native/panels.rs over the functions that do the
 work, each path argument read through boundary.rs's `AbsPath`,
 `AccountPath` or `OrEmpty` (stricter than the function where that takes a
-plain string). The window-local commands include the following.
+plain string).
+
+Library placement uses the backend's selectors directly. Account files
+accept positive selectors and resolve conflicts at the chosen scope through
+`library_set_instructions`. If settings were edited by hand and several
+choices tie, the backend chooses None first, then the first file by name.
+The panel reports the tie and lets the user choose a single file or None.
+The backend collapses redundant positive skill
+selectors and retains more specific selectors alongside exclusions. Folder
+reaches replace the outside reach. The window seeds a new folder reach from
+the accounts with effective inherited placement and edits it with positive
+ticks. Older folder reaches with exclusions still resolve until edited.
+The overview includes the nearest outer folders in layout order,
+so the preview names the folder that actually supplies the reach. It
+reports saved placement decisions alongside the matching host copy status
+and known source or role-specific problems. Codex role instructions carry
+a project-config qualification because launch resolves settings with the
+actual work folder and trust context.
+
+The window reads the library on open and runs a pass for missing or
+outdated copies and pending removals. The backend also runs layout for placement and file
+changes and before session start. An external edit appears at the next
+read or pass. The overview carries the current copy state, so the status
+shows that state without a last-layout timestamp. `library_sync` takes a
+confirmation token only through the
+displayed removal or replacement action. The backend validates the token
+against the current source identity and removal candidates.
+
+The native design uses the existing desktop folder picker for adding one
+folder at a time. Overview and Layout problems temporarily occupy the main
+Library area and preserve its placement and preview scroll positions.
+The preview scrolls within Placement and starts collapsed in short windows.
+The overview breaks wide matrices into groups of columns at narrow widths.
+Files can switch between source, a native Markdown preview, or both. Split
+keeps the panes side by side in short windows and limits the file details
+above them so both panes have room. Preview
+links are inert and images use a fixed bundled placeholder. System texts use
+the regular source editor with Luna's read-only text beside it, or below it
+at narrow widths, when comparison is enabled. When a role
+change moves a file between account and per-session instructions, the
+window displays configured placement before and after the move using the host's account
+selection and refusal rules. The backend keeps the whole reach on a
+successful role change.
+
+The window-local commands include the following.
 
 - `app_version`, Luna's version (the window crate has its own).
 - `window_prefs` and `set_window_prefs`, its own preferences (the
@@ -2138,5 +2182,7 @@ work:
   AppKit's Reduce Motion setting at startup and after their change
   notifications. The Linux build uses GPUI's default while it has no
   GTK/GNOME settings-change integration.
+- Library uses the desktop host's platform folder picker and file opener.
+  Its native placement and preview controls are shared across platforms.
 - Settings shows the NVIDIA G-SYNC prompt preference on Windows. The
   Frosted title bar switch depends on the desktop host's capability check.

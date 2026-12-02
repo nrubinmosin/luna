@@ -3,8 +3,8 @@
 //! sessions other ones, and Luna's own system texts, with an editor for any
 //! of their files. What the page's library dialog does, less what ADR-0030
 //! cut: no "Needs a look", no diffs, nothing kept or left out by hand. The
-//! library is the source of truth; the core lays it out after every change
-//! and on Sync, which writes the library's over Luna's own copies, puts back
+//! library is the source of truth; the core lays it out after changes
+//! and as sessions start, which writes the library's over Luna's own copies, puts back
 //! those deleted and takes out those no longer wanted, leaves a file not
 //! Luna's alone, and says so.
 //!
@@ -13,6 +13,7 @@
 //! `EditorDoc` (editor.rs) is one file open in the editor.
 
 mod editor;
+mod placement;
 mod view;
 
 pub use editor::EditorDoc;
@@ -46,6 +47,8 @@ pub struct Overview {
     pub settings_problems: Vec<String>,
     pub removal_confirmation: Option<RemovalConfirmation>,
     pub instructions: Vec<Instructions>,
+    pub role_problems: Vec<RoleProblem>,
+    pub audience_changes: BTreeMap<String, AudienceChange>,
     /// Accounts that get no instructions however others reach them.
     pub no_instructions: Vec<String>,
     /// The instructions each account gets, by `provider/name`.
@@ -63,6 +66,7 @@ pub struct Overview {
     pub system_aside: Vec<String>,
     /// Every copy the library wants, and where it stands.
     pub places: Vec<Place>,
+    pub pending_removals: bool,
     /// What the pass behind this answer did (library/pass.rs `Pass`):
     /// the copies it wrote the library's into, those it took out, and those
     /// it could not take out (`dest: why`). Empty on a look.
@@ -75,6 +79,24 @@ pub struct Overview {
 pub struct RemovalConfirmation {
     pub token: String,
     pub message: String,
+    #[serde(default)]
+    pub replacement: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RoleProblem {
+    pub account: String,
+    pub role: Role,
+    pub entry: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct AudienceChange {
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+    pub competing: BTreeMap<String, Option<String>>,
+    pub refusal: Option<String>,
 }
 
 /// One copy the library wants (`LibraryPlaceDto`): where, and how it stands
@@ -86,6 +108,16 @@ pub struct Place {
     pub dest: String,
     pub status: String,
     pub problem: Option<String>,
+    pub target: Option<PlaceTarget>,
+    pub instructions: Option<String>,
+    pub skill: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum PlaceTarget {
+    Account(AccountRef),
+    Folder { path: String, provider: Provider, name: String },
 }
 
 impl Overview {
@@ -140,9 +172,8 @@ pub struct Folder {
     /// anything of.
     pub skills: BTreeMap<String, Vec<String>>,
     pub found: bool,
-    /// The accounts whose sessions here get each skill were the folder to
-    /// say nothing of it.
-    pub inherited: BTreeMap<String, Vec<String>>,
+    /// Outer folders, nearest first, with the backend comparing their paths.
+    pub parents: Vec<String>,
 }
 
 /// One of Luna's system texts as it is served now (`SystemSkillState`).
@@ -204,7 +235,8 @@ pub fn shown_system(o: &Overview) -> impl Iterator<Item = &SystemText> {
 }
 
 /// The kinds of session: the person's own chat, a lead, a helper.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Role {
     Chat,
     Lead,
@@ -412,21 +444,6 @@ fn excluded(reach: &[String], selector: &str) -> bool {
     reach.iter().any(|r| r.strip_prefix('!') == Some(selector))
 }
 
-fn give_instruction_reach(o: &Overview, instructions: Option<&str>, account: &AccountRef) -> Vec<String> {
-    let reach = match instructions {
-        Some(n) => o.instructions.iter().find(|i| i.name == n).map(|i| i.accounts.as_slice()).unwrap_or_default(),
-        None => &o.no_instructions,
-    };
-    // Keep an explicit named choice even when a wider include covers it.
-    // An account edit repairs exclusions only in the reach being sent.
-    let mut edited: Vec<_> = reach.iter().filter(|r| !r.starts_with('!')).cloned().collect();
-    let key = account.key();
-    if !edited.contains(&key) {
-        edited.push(key);
-    }
-    edited
-}
-
 /// A reach as the core keeps it (reach.rs `tidy_reach`): `all` alone, a CLI
 /// without its own accounts, nothing twice. Keep narrower selectors
 /// alongside exclusions since they can restore reach.
@@ -486,12 +503,7 @@ pub fn describe(reach: &[String]) -> String {
     text
 }
 
-/// The accounts by CLI, Claude Code's first, each CLI's in the order listed.
-pub fn by_cli(accounts: &[AccountRef]) -> Vec<AccountRef> {
-    Provider::ALL.iter().flat_map(|p| accounts.iter().filter(move |a| a.provider == *p).cloned()).collect()
-}
-
-/// Where a sync of the library stands: shown in words beside its button.
+/// Where a layout pass of the library stands.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum SyncState {
     #[default]
@@ -580,7 +592,24 @@ impl Library {
     /// Asks for the overview at once.
     pub fn new(host: Arc<dyn Host>, cx: &mut Context<Self>) -> Library {
         let mut library = Library { host, overview: None, error: None, pending: 0, sync: SyncState::Idle, asked: 0, shown: 0 };
-        library.run(cmd::LIBRARY_OVERVIEW, json!({}), cx).detach();
+        let read = library.run(cmd::LIBRARY_OVERVIEW, json!({}), cx);
+        cx.spawn(async move |this, cx| {
+            if read.await {
+                let _ = this.update(cx, |l, cx| {
+                    if !l.busy()
+                        && l.overview.as_ref().is_some_and(|o| {
+                            o.source_problem.is_none()
+                                && o.removal_confirmation.is_none()
+                                && (o.pending_removals
+                                    || o.places.iter().any(|place| matches!(place.status.as_str(), "missing" | "behind")))
+                        })
+                    {
+                        l.sync_now(cx);
+                    }
+                });
+            }
+        })
+        .detach();
         library
     }
 
@@ -621,6 +650,9 @@ impl Library {
                         if let Some(o) = overview_of(t) {
                             l.overview = Some(o);
                         }
+                        if matches!(l.sync, SyncState::Failed(_)) {
+                            l.sync = SyncState::Idle;
+                        }
                         l.error = None;
                     }
                     Ok(_) => {}
@@ -638,8 +670,17 @@ impl Library {
     /// changed one backed up first; a file Luna did not write left alone.
     /// Says what it wrote, took out and left alone, and what it could not do.
     pub fn sync_now(&mut self, cx: &mut Context<Self>) {
+        self.lay_out(None, cx);
+    }
+
+    pub fn confirm_layout(&mut self, token: &str, cx: &mut Context<Self>) {
+        if self.overview.as_ref().and_then(|o| o.removal_confirmation.as_ref()).is_some_and(|p| p.token == token) {
+            self.lay_out(Some(token), cx);
+        }
+    }
+
+    fn lay_out(&mut self, confirmation: Option<&str>, cx: &mut Context<Self>) {
         self.sync = SyncState::Syncing;
-        let confirmation = self.overview.as_ref().and_then(|o| o.removal_confirmation.as_ref()).map(|pending| &pending.token);
         let args = confirmation.map_or_else(|| json!({}), |token| json!({ "confirmation": token }));
         let pass = self.run_answer::<Option<Overview>>(cmd::LIBRARY_SYNC, args, Option::clone, cx);
         cx.spawn(async move |this, cx| {
@@ -648,7 +689,7 @@ impl Library {
                     if let Some(problem) = &o.source_problem {
                         SyncState::Failed(problem.clone())
                     } else if o.removal_confirmation.is_some() {
-                        // The header shows the confirmation alongside Sync.
+                        // The header shows the new confirmation, if any.
                         SyncState::Idle
                     } else {
                         SyncState::Synced(SyncReport::of(&o))
@@ -740,12 +781,13 @@ impl Library {
         }
     }
 
-    /// The radio in an account's column: it gets these instructions (None:
-    /// none at all), taken from whichever named it before.
-    pub fn give(&mut self, instructions: Option<&str>, account: &AccountRef, cx: &mut Context<Self>) -> Task<bool> {
-        let Some(o) = &self.overview else { return Task::ready(false) };
-        let reach = give_instruction_reach(o, instructions, account);
-        self.run(cmd::LIBRARY_SET_INSTRUCTIONS, json!({ "name": instructions, "accounts": reach }), cx)
+    fn set_account_file(&mut self, file: &placement::AccountFile, scope: &placement::Scope, set: bool, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        let Some(o) = &self.overview else { return };
+        let reach = placement::change_reach(file.reach(o), scope, set.then_some(true));
+        self.run(cmd::LIBRARY_SET_INSTRUCTIONS, json!({ "name": file.name(), "accounts": reach }), cx).detach();
     }
 
     pub fn set_audience(&mut self, entry: &Entry, audience: Audience, cx: &mut Context<Self>) -> Task<bool> {
@@ -820,22 +862,6 @@ mod tests {
         assert_eq!(how(&except_work, &work), None);
         assert_eq!(how(&r(&["all", "claude/work", "!claude/work"]), &work), None);
         assert_eq!(how(&r(&["all", "!claude", "claude/work"]), &work).as_deref(), Some("named for it"));
-    }
-
-    #[test]
-    fn choosing_an_account_repairs_only_the_instructions_reach_being_sent() {
-        let o: Overview = serde_json::from_value(json!({
-            "instructions": [
-                {"name": "work", "accounts": ["codex/home", "!claude"]},
-                {"name": "backup", "accounts": ["codex/home", "!codex"]}
-            ],
-            "noInstructions": ["all", "!codex"]
-        }))
-        .unwrap();
-        let home = acc(Provider::Codex, "home");
-        assert_eq!(give_instruction_reach(&o, Some("work"), &home), ["codex/home"]);
-        assert_eq!(o.instructions[1].accounts, ["codex/home", "!codex"]);
-        assert_eq!(give_instruction_reach(&o, None, &home), ["all", "codex/home"]);
     }
 
     #[test]
