@@ -131,7 +131,7 @@ and the fake host over `FakeDesktop`:
 | `Desktop` | Shape |
 | --- | --- |
 | `has_tray()` | whether closing hides the window |
-| `notify(Notice { title, body, chat_id, sound })` | a toast; a click sends `Request::Show` and `ui://open-chat` `{ chatId }` |
+| `notify(Notice { title, body, chat_id, sound })` | a toast; on Windows shown by one worker thread, in order (it waits on COM, which dispatches the window's messages while it waits, into an App update that holds the App); a click sends `Request::Show` and `ui://open-chat` `{ chatId }` |
 | `read_clipboard()` | `Pending<Clip>`: `Empty`, `Text`, `Files(paths)`, `Image` (an image is only noticed; the CLI reads it at its own paste key) |
 | `write_clipboard_text(text)` | `Pending<()>` |
 | `pick(Pick { kind: Folder or File, title, start, filters }, parent)` | `LocalPending<Option<PathBuf>>`, modal to `parent` (a gpui `Window`) |

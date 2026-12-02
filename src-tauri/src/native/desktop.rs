@@ -325,7 +325,17 @@ impl luna_window::Desktop for NativeHost {
     }
 
     fn notify(&self, n: Notice) -> Result<(), String> {
-        notify::show(notify::Notice { title: n.title, body: n.body, chat_id: n.chat_id, sound: n.sound })
+        let notice = notify::Notice { title: n.title, body: n.body, chat_id: n.chat_id, sound: n.sound };
+        // Elsewhere the call stays as it was: macOS wants its notifications
+        // from the main run loop, and the re-entry seen is Windows COM's.
+        #[cfg(windows)]
+        {
+            queue_toast(move || notify::show(notice))
+        }
+        #[cfg(not(windows))]
+        {
+            notify::show(notice)
+        }
     }
 
     fn read_clipboard(&self) -> Pending<Clip> {
@@ -492,6 +502,37 @@ impl raw_window_handle::HasDisplayHandle for Over<'_> {
     fn display_handle(&self) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
         self.0.display_handle()
     }
+}
+
+/// A toast, handed to the one thread that shows them, in the order asked, and
+/// returned from at once; its failure is said there. On Windows showing it
+/// waits on a COM call (activating the notification classes) that dispatches
+/// the window's messages meanwhile: a paint or a hit test reaches gpui in the
+/// middle of the App update that asked for the toast and finds the App
+/// borrowed. One thread, so a shell that stalls holds up the toasts behind it
+/// and nothing else.
+#[cfg(windows)]
+fn queue_toast(show: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<(), String> {
+    type Job = Box<dyn FnOnce() -> Result<(), String> + Send>;
+    static WORKER: OnceLock<Option<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, jobs) = std::sync::mpsc::channel::<Job>();
+        let spawned = std::thread::Builder::new().name("luna-notify".into()).spawn(move || {
+            for job in jobs {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => crate::log::warn("window", &format!("notify: {e}")),
+                    Err(_) => crate::log::warn("window", "notify: showing the notification panicked"),
+                }
+            }
+        });
+        spawned.ok().map(|_| tx)
+    });
+    worker
+        .as_ref()
+        .ok_or_else(|| "cannot start the notification thread".to_string())?
+        .send(Box::new(show))
+        .map_err(|_| "the notification thread has ended".to_string())
 }
 
 /// `f` on a thread of its own, its answer awaited.
@@ -1348,5 +1389,40 @@ mod tests {
         );
         assert_eq!(rect(fitted.bounds), Rect { x: 320.0, y: 120.0, width: 1280.0, height: 800.0 });
         assert_eq!(clip(clipboard::Clip::Text("a".into())), Clip::Text("a".into()));
+    }
+
+    /// Toasts are shown by one thread, in the order asked, while the caller is
+    /// already back; the caller's thread never shows one.
+    #[cfg(windows)]
+    #[test]
+    fn toasts_are_queued_to_one_worker_and_the_caller_does_not_wait() {
+        const WAIT: Duration = Duration::from_secs(10);
+        let (shown, shown_rx) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (asked, asked_rx) = std::sync::mpsc::channel();
+        // The window's thread, asking for two toasts while the first is stuck.
+        std::thread::spawn(move || {
+            let (first, second) = (shown.clone(), shown);
+            queue_toast(move || {
+                first.send((1, std::thread::current().id(), std::thread::current().name().map(str::to_owned))).unwrap();
+                held.recv_timeout(WAIT).ok();
+                Ok(())
+            })
+            .unwrap();
+            queue_toast(move || {
+                second.send((2, std::thread::current().id(), None)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            asked.send(std::thread::current().id()).unwrap();
+        });
+        let caller = asked_rx.recv_timeout(WAIT).expect("asking for a toast waited for it to be shown");
+        let (n1, worker, name) = shown_rx.recv_timeout(WAIT).unwrap();
+        release.send(()).unwrap();
+        let (n2, again, _) = shown_rx.recv_timeout(WAIT).unwrap();
+        assert_eq!((n1, n2), (1, 2));
+        assert_eq!(worker, again);
+        assert_ne!(worker, caller);
+        assert_eq!(name.as_deref(), Some("luna-notify"));
     }
 }

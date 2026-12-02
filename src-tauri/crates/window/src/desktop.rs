@@ -40,6 +40,9 @@ pub trait Desktop: Send + Sync + 'static {
 
     /// A desktop notification. A click on it brings the window up
     /// (`Request::Show`) and, for one about a chat, sends `event::OPEN_CHAT`.
+    /// On Windows it returns at once: showing it waits on COM, which
+    /// dispatches the window's messages meanwhile, so it is not done on the
+    /// window's thread, whose App an update may hold.
     fn notify(&self, notice: Notice) -> Result<(), String>;
 
     /// What a paste would put in a terminal.
