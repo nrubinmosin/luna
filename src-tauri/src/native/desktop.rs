@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(any(windows, target_os = "macos"))]
+mod motion;
+
 /// The window's mailbox, for the requests of the tray, a toast, a second
 /// launch and an update.
 static WINDOW: OnceLock<Mailbox> = OnceLock::new();
@@ -330,6 +333,16 @@ impl luna_window::Desktop for NativeHost {
 
     fn has_tray(&self) -> bool {
         TRAY_UP.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn reduce_motion(&self) -> bool {
+        motion::reduced()
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn watch_motion(&self, parent: &dyn Parent) {
+        motion::watch(parent);
     }
 
     fn notify(&self, n: Notice) -> Result<(), String> {

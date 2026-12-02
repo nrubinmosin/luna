@@ -438,9 +438,9 @@ impl Render for DialogLayer {
         // control is known; a dialog is in the middle. Either fades in with
         // its scrim as it opens.
         let layer = if popover {
-            layer.items_end().justify_end().bg(p.frame.opacity(0.12)).child(open.view())
+            layer.items_end().justify_end().bg(crate::kit::scrim(&p).opacity(0.2)).child(open.view())
         } else {
-            layer.items_center().justify_center().bg(p.frame.opacity(0.45)).child(open.view())
+            layer.items_center().justify_center().bg(crate::kit::scrim(&p)).child(open.view())
         };
         crate::motion::fade_in(open.name(), layer)
     }

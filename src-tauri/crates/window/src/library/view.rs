@@ -773,7 +773,7 @@ impl LibraryPanel {
             !busy,
             self.act(cx, |v, window, cx| v.add_folder(window, cx)),
         )));
-        ui_well(p, div().id("lib-list").size_full().overflow_y_scroll().child(col)).w(u(250.)).flex_none()
+        ui_well(p, ui::scroll("lib-list", p, div().size_full().child(col))).w(u(250.)).flex_none()
     }
 
     fn detail(&self, o: &Overview, busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
@@ -804,7 +804,7 @@ impl LibraryPanel {
             },
         };
         let Some(editor) = self.editor.clone() else {
-            return div().flex_1().min_w_0().child(div().id("lib-detail").size_full().overflow_y_scroll().child(info));
+            return div().flex_1().min_w_0().child(ui::scroll("lib-detail", p, div().size_full().child(info)));
         };
         let doc = editor.read(cx);
         let (kind, said) = doc.status(cx);
@@ -826,13 +826,15 @@ impl LibraryPanel {
             // What the file is, which scrolls and gives way first where the
             // window is short, so that the editor keeps its room and Save
             // stays in the window under it.
-            .child(div().id("lib-detail").flex_shrink(1.).max_h(u(250.)).overflow_y_scroll().child(info))
+            .child(ui::scroll("lib-detail", p, div().flex_shrink(1.).max_h(u(250.)).child(info)))
             .child(
                 div()
                     .flex_1()
                     .min_h(u(100.))
-                    .border_1()
-                    .border_color(p.frame)
+                    .p(u(3.))
+                    .rounded(u(ui::R_WELL))
+                    .bg(p.well)
+                    .shadow(ui::sunk_deep(p))
                     // No typing before the file is in: what was typed would
                     // be lost under it.
                     .child(Editor::new(&state).h_full().bg(p.well).disabled(!loaded)),
@@ -1177,7 +1179,7 @@ impl LibraryPanel {
                         .flex_col()
                         .gap(u(2.))
                         .child(div().font_weight(FontWeight::BOLD).child("Luna's own text (yours is in the editor):"))
-                        .child(ui_well(p, div().id("lib-luna-text").max_h(u(150.)).overflow_y_scroll().p(u(4.)).child(c.luna))),
+                        .child(ui_well(p, ui::scroll("lib-luna-text", p, div().max_h(u(150.)).p(u(4.)).child(c.luna)))),
                 },
             });
         }

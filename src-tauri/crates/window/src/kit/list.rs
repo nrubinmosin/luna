@@ -1,13 +1,15 @@
 //! A source list, as the sidebar, Settings' pages and the Library's lists
-//! are: on the well, a group's heading in small dim capitals, rows lit
-//! under the pointer, the selected one the gel.
+//! are: on the well, a group's heading in small dim capitals, rows that
+//! step to a lighter tone under the pointer, the selected one Snow
+//! Leopard's selection bar: a blue gradient the width of the list, inset a
+//! little from its edges, gray while the window is not the active one.
 
-use super::paint::bar;
-use crate::glow::glow;
+use super::paint::{R, selected_text, selection};
+use crate::glow::{Look, bar};
 use crate::scale::u;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
-use gpui::{Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui::{Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, div};
 
 /// A group's heading.
 pub fn heading(p: &Palette, text: impl Into<SharedString>) -> Div {
@@ -16,7 +18,7 @@ pub fn heading(p: &Palette, text: impl Into<SharedString>) -> Div {
         .flex()
         .items_center()
         .gap(u(4.))
-        .px(u(10.))
+        .px(u(12.))
         .pt(u(8.))
         .pb(u(2.))
         .overflow_hidden()
@@ -27,12 +29,14 @@ pub fn heading(p: &Palette, text: impl Into<SharedString>) -> Div {
         .child(text.into().to_uppercase())
 }
 
-/// A row's face: `selected` the gel; lit under the pointer otherwise. The
-/// caller gives it its id, click and children.
+/// A row's face: `selected` the selection bar; a tonal step under the
+/// pointer otherwise. The caller gives it its id, click and children.
 pub fn row(p: &Palette, selected: bool) -> Div {
-    let d = div().relative().flex().flex_none().items_center().gap(u(6.)).px(u(10.)).h(u(24.)).whitespace_nowrap();
-    let d = if selected { d.bg(bar(p.sel_bg)).text_color(p.sel_fg) } else { d.text_color(p.text) };
-    d.child(glow(px(0.))).when(selected, |d| d.font_weight(FontWeight::BOLD))
+    let (top, bottom, _) = selection(p);
+    let look = Look::Bar { top, bottom, hover: p.raise, selected };
+    let d = div().relative().flex().flex_none().items_center().gap(u(6.)).mx(u(2.)).px(u(10.)).h(u(24.)).whitespace_nowrap();
+    let d = if selected { d.text_color(selected_text(p)) } else { d.text_color(p.text) };
+    d.child(bar(look, u(R))).when(selected, |d| d.font_weight(FontWeight::BOLD))
 }
 
 /// A row with just a label in it.

@@ -814,8 +814,6 @@ impl Render for NewChat {
             .justify_end()
             .gap(u(6.))
             .p(u(8.))
-            .border_t_1()
-            .border_color(p.frame)
             .child(ui::button("newchat-cancel", &p, "Cancel", !self.creating, close.clone()))
             .child(ui::primary(
                 "newchat-create",
@@ -824,26 +822,22 @@ impl Render for NewChat {
                 can,
                 self.act(cx, |v, window, cx| v.create(window, cx)),
             ));
-        let scroll = div().id("newchat-scroll").flex_1().min_h_0().overflow_y_scroll().child(body);
-        ui::frame(&p, "newchat", "New chat", u(520.), close, div().flex().flex_col().flex_1().min_h_0().child(scroll).child(foot))
+        let scroll = ui::scroll("newchat-scroll", &p, div().flex_1().min_h_0().child(body));
+        ui::frame(
+            &p,
+            "newchat",
+            "New chat",
+            u(520.),
+            close,
+            div().flex().flex_col().flex_1().min_h_0().child(scroll).child(ui::fade(&p)).child(foot),
+        )
     }
 }
 
 impl NewChat {
     fn folders(&self, p: &Palette, cx: &Context<Self>) -> Div {
         let offered = self.models.workspace.read(cx).offered_folders(self.also.as_deref());
-        let mut list = div()
-            .id("newchat-folders")
-            .flex()
-            .flex_col()
-            .max_h(u(132.))
-            .overflow_y_scroll()
-            .bg(p.well)
-            .py(u(2.))
-            .rounded(u(5.))
-            .border_1()
-            .border_color(p.frame)
-            .shadow(ui::sunk());
+        let mut list = div().flex().flex_col().max_h(u(132.)).bg(p.well).py(u(2.)).rounded(u(ui::R_WELL)).shadow(ui::sunk(p));
         if offered.is_empty() {
             list = list.child(div().px(u(6.)).py(u(4.)).text_color(p.text_dim).child("Nothing here yet: browse for a folder."));
         }
@@ -880,8 +874,13 @@ impl NewChat {
                     ),
             );
         }
-        let mut section =
-            div().flex().flex_col().gap(u(4.)).child(div().font_weight(gpui::FontWeight::BOLD).child("Folder")).child(list).child(
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(u(4.))
+            .child(div().font_weight(gpui::FontWeight::BOLD).child("Folder"))
+            .child(ui::scroll("newchat-folders", p, list))
+            .child(
                 div()
                     .flex()
                     .items_center()
@@ -910,6 +909,7 @@ impl NewChat {
                 .flex_col()
                 .gap(u(3.))
                 .p(u(6.))
+                .rounded(u(ui::R_WELL))
                 .border_1()
                 .border_color(p.attention)
                 .child(ui::check("newchat-trust", p, label, ticked, true, self.act(cx, |v, _, cx| v.tick_trust(cx))))

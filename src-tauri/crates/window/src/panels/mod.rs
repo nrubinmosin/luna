@@ -509,7 +509,7 @@ impl Render for PanelLayer {
             .p(u(16.))
             // A dither would be the period's; a flat tint is what GPUI draws
             // without a texture, and it stays still.
-            .bg(p.frame.opacity(0.45))
+            .bg(crate::kit::scrim(&p))
             // Nothing under it takes a click or a hover while a panel is up.
             .occlude()
             .child(open.view())

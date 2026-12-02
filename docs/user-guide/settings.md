@@ -45,7 +45,8 @@ CLIs' channels, Use, marks, known-good list and Keep it. Long work says where
 it is in words (Checking..., Downloading 0.171.0: 50%), and a time is the clock
 time it happened. Auto-tile is on the title bar ([the window](window.md)). The title bar effect, sound, and the new chat's boxes are kept in
 `window.json` in Luna's data folder; the window scale is kept with the chat
-list (`window\chats.json`), and Ctrl+=, Ctrl+- and Ctrl+0 change it too.
+list (`window\chats.json`), and Ctrl+=, Ctrl+- and Ctrl+0 change it too
+(Cmd on macOS).
 
 **Roll back** asks once, naming the CLI and both versions ("Roll back Claude
 Code from 2.1.330 to 2.1.328?"), and then says what it did ("Rolled back Claude

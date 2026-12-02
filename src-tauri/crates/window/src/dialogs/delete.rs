@@ -14,9 +14,7 @@ use crate::models::Models;
 use crate::panels::ask;
 use crate::scale::u;
 use crate::state::Chat;
-use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div,
-};
+use gpui::{Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, Task, WeakEntity, Window, div};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -249,18 +247,16 @@ impl Render for DeleteChat {
             .justify_end()
             .gap(u(6.))
             .p(u(8.))
-            .border_t_1()
-            .border_color(p.frame)
             .child(ui::button("delete-cancel", &p, "Cancel", true, close.clone()))
             .child(ui::primary("delete-yes", &p, "Delete", true, confirm));
-        let scroll = div().id("delete-scroll").flex_1().min_h_0().overflow_y_scroll().child(body);
+        let scroll = ui::scroll("delete-scroll", &p, div().flex_1().min_h_0().child(body));
         ui::frame(
             &p,
             "delete",
             format!("Delete \"{name}\"?"),
             u(520.),
             close,
-            div().flex().flex_col().flex_1().min_h_0().child(scroll).child(foot),
+            div().flex().flex_col().flex_1().min_h_0().child(scroll).child(ui::fade(&p)).child(foot),
         )
     }
 }

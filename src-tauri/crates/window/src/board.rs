@@ -26,7 +26,7 @@
 //!   core only the shown ones start again: the warm ones are let go, as the
 //!   page's were. A chat whose account is not known yet says why it waits.
 
-use crate::kit::{Line, MenuItem, Tipped, badge, bar as bar_ground, face, lifted, menu, status_chip, tips_on};
+use crate::kit::{Line, MenuItem, R_CARD, Tipped, badge, card_shadow, face, head, menu, selection_bg, status_chip, tips_on};
 use crate::models::{Models, NewEpoch};
 use crate::rename::Renaming;
 use crate::scale::u;
@@ -63,10 +63,10 @@ const DELETE_BAR: f32 = 310.;
 
 /// A line of a pane's menu as laid out at 100% (kit `menu`), for whether
 /// the menu fits below its bar.
-const MENU_ROW: f32 = crate::kit::H + 2.;
-/// What a menu takes beside its lines: its padding and border, and the
+const MENU_ROW: f32 = crate::kit::H;
+/// What a menu takes beside its lines: its padding, and the
 /// rule before Delete.
-const MENU_FRAME: f32 = 2. * 4. + 2. + 7.;
+const MENU_FRAME: f32 = 2. * 4. + 9.;
 
 /// The least a pane's menu keeps from the window's edges.
 const MENU_MARGIN: f32 = 4.;
@@ -418,8 +418,8 @@ impl Board {
         let Some(chat) = state.find(id) else { return div().into_any_element() };
         let live: Live = ws.live(id);
         let status = ws.shown_status(chat, cx);
-        // The active pane's bar is the gel; the others are plain bars.
-        let (bg, fg) = if active { (p.sel_bg, p.sel_fg) } else { (p.surface, p.text_dim) };
+        // The active pane's bar is the selection's gel; the others are plain bars.
+        let (bar_bg, fg) = if active { (selection_bg(p), crate::kit::selected_text(p)) } else { (head(p), p.text_dim) };
         let key = match at {
             MenuAt::Pane(i) => format!("pane-{}", i + 1),
             MenuAt::Peek => "peek".into(),
@@ -475,11 +475,9 @@ impl Board {
             .gap(u(4.))
             .px(u(4.))
             .h(u(24.))
-            .rounded_t(u(5.))
-            .bg(bar_ground(bg))
+            .rounded_t(u(R_CARD))
+            .bg(bar_bg)
             .text_color(fg)
-            .border_b_1()
-            .border_color(p.frame)
             .child(status_chip(p, status))
             .children(live.draft_tag().map(|t| badge(p, Some(p.attention), t)))
             .children(ws.helper_chip(id, !roomy).map(|t| {
@@ -642,18 +640,21 @@ impl Board {
             .map(|(key, label, run)| {
                 let board = board.clone();
                 let run: Rc<dyn Fn(&mut Board, &mut Window, &mut Context<Board>)> = Rc::from(run);
-                Line::Item(MenuItem::new(
-                    format!("menu-{key}"),
-                    label,
-                    Rc::new(move |window, cx| {
-                        let run = run.clone();
-                        let _ = board.update(cx, |this, cx| {
-                            this.menu = None;
-                            run(this, window, cx);
-                            cx.notify();
-                        });
-                    }),
-                ))
+                Line::Item(
+                    MenuItem::new(
+                        format!("menu-{key}"),
+                        label,
+                        Rc::new(move |window, cx| {
+                            let run = run.clone();
+                            let _ = board.update(cx, |this, cx| {
+                                this.menu = None;
+                                run(this, window, cx);
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    .danger(key == "delete"),
+                )
             })
             .collect();
         // Delete stands apart, under a rule.
@@ -879,12 +880,10 @@ impl Board {
             // A card: rounded, lifted off the board, its terminal ending a
             // little above its lower edge so the rounded corners show (gpui
             // clips to rectangles only, and the terminal fills its own).
-            .rounded(u(6.))
+            .rounded(u(R_CARD))
             .pb(u(4.))
-            .border_1()
-            .border_color(p.frame)
             .bg(p.surface)
-            .shadow(lifted())
+            .shadow(card_shadow(p))
             .capture_any_mouse_down(move |_, _, cx| ws.update(cx, |w, cx| w.set_active_pane(i, cx)));
         let Some(id) = state.seat(i).map(str::to_owned) else {
             // The hint wraps within its pane: a narrow pane would otherwise
@@ -998,8 +997,6 @@ impl Board {
                     .h(u(26.))
                     .bg(p.info)
                     .text_color(p.on_status)
-                    .border_b_1()
-                    .border_color(p.frame)
                     .child(lead("Peek: this chat is not on the board.".to_owned()))
                     .children(hint.map(|hint| div().flex_1().min_w_0().child(hint)))
                     .child(to_board)
@@ -1014,8 +1011,6 @@ impl Board {
                 .h(u(26.))
                 .bg(p.info)
                 .text_color(p.on_status)
-                .border_b_1()
-                .border_color(p.frame)
                 .child(lead(format!("Pane {} held up over the board.", i + 1)))
                 .children(hint.map(|hint| div().flex_1().min_w_0().child(hint)))
                 .child(close.child(face(p, "Back"))),

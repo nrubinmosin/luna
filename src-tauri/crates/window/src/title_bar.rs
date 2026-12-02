@@ -20,8 +20,9 @@
 //! lights stay, in a title bar made transparent over this one, and take the
 //! buttons' place.
 
+use crate::desktop::{self, Keeper};
 use crate::dto::ThemePref;
-use crate::kit::{self, Button, Line, MenuItem, Segment, Segmented, bar as bar_ground, face, menu, tips_on, toggle};
+use crate::kit::{self, Button, Control, Line, MenuItem, Segment, Segmented, face, head, menu, tips_on, toggle};
 use crate::models::{Models, Shell};
 use crate::panels::{self, Panel};
 use crate::scale::{self, u};
@@ -30,8 +31,8 @@ use crate::state::{BOARDS, board_label};
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Bounds, Context, Element, ElementId, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Image, ImageFormat, InspectorElementId,
-    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Position, Render,
+    App, Bounds, Context, Element, ElementId, Entity, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Image, ImageFormat,
+    InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Position, Render,
     StatefulInteractiveElement, Style, Styled, Window, WindowControlArea, canvas, deferred, div, img,
 };
 use std::cell::{Cell, RefCell};
@@ -66,7 +67,6 @@ pub const COMPACT_BELOW: f32 = 980.;
 pub const NARROW_BELOW: f32 = 800.;
 
 /// Room left for macOS's traffic lights, at the bar's left.
-#[cfg(target_os = "macos")]
 const TRAFFIC_LIGHTS: Pixels = gpui::px(72.);
 
 pub struct TitleBar {
@@ -77,6 +77,7 @@ pub struct TitleBar {
     menu: bool,
     /// Where its drag area and window buttons were last laid out.
     pub(crate) controls: Controls,
+    pub(crate) keeper: Option<Entity<Keeper>>,
 }
 
 /// The bar's window control areas as last laid out (window coordinates),
@@ -211,7 +212,11 @@ impl TitleBar {
             }
         })
         .detach();
-        TitleBar { models, renders: 0, menu: false, controls: Controls::default() }
+        TitleBar { models, renders: 0, menu: false, controls: Controls::default(), keeper: None }
+    }
+
+    pub(crate) fn close(&self, window: &mut Window, cx: &mut App) -> bool {
+        desktop::on_close(&self.models.host, self.keeper.as_ref(), window, cx)
     }
 }
 
@@ -238,22 +243,13 @@ impl Render for TitleBar {
         let narrow = scale::width(window) < NARROW_BELOW;
         let tips = tips_on(window);
 
-        let bar = div()
-            .size_full()
-            .flex()
-            .items_center()
-            .gap(u(4.))
-            .px(u(4.))
-            .bg(bar_ground(p.title_bg))
-            .text_color(p.title_fg)
-            .border_b_1()
-            .border_color(p.frame);
+        let bar =
+            div().size_full().flex().items_center().gap(u(4.)).px(u(4.)).bg(head(&p)).text_color(p.title_fg).shadow(kit::under_bar(&p));
         let bar = bar.when(self.models.workspace.read(cx).prefs().frosted_title_bar, |bar| {
             let bottom = self.controls.bottom.clone();
             bar.relative().child(canvas(move |bounds, _, _| bottom.set(bounds.bottom()), |_, _, _, _| {}).absolute().inset_0())
         });
-        #[cfg(target_os = "macos")]
-        let bar = bar.pl(TRAFFIC_LIGHTS);
+        let bar = bar.when(kit::native_controls(), |bar| bar.pl(TRAFFIC_LIGHTS));
 
         let name = div()
             .flex()
@@ -338,6 +334,7 @@ impl Render for TitleBar {
 
         let panels = self.panels_menu(&p, narrow.then_some(auto_tile), cx);
 
+        let maximized = window.is_maximized();
         bar.child(name)
             .children((!compact).then(|| div().flex_none().child("Board")))
             .child(boards)
@@ -349,7 +346,7 @@ impl Render for TitleBar {
             .child(drag)
             .child(panels)
             .child(theme)
-            .children(window_buttons(&p, &self.controls))
+            .children(window_buttons(&p, &self.controls, maximized, cx))
     }
 }
 
@@ -440,41 +437,37 @@ fn layout_glyph(n: usize) -> String {
 
 /// A layout button's tooltip: what its digit means, and its key.
 fn layout_name(n: usize) -> String {
-    format!("{n} pane{} (Ctrl+Shift+{n})", if n == 1 { "" } else { "s" })
+    format!("{n} pane{} ({})", if n == 1 { "" } else { "s" }, crate::keys::layout_shortcut(n))
 }
 
-/// Minimize, maximize and close, except on macOS, whose own buttons stay.
-fn window_buttons(p: &Palette, controls: &Controls) -> Vec<gpui::AnyElement> {
-    if cfg!(target_os = "macos") {
+/// The custom buttons are hit-test areas on Windows. Linux handles the
+/// clicks here, using the same close handler as the system's close.
+fn window_buttons(p: &Palette, controls: &Controls, maximized: bool, cx: &Context<TitleBar>) -> Vec<gpui::AnyElement> {
+    if kit::native_controls() {
         return Vec::new();
     }
-    let part = |id: &'static str, area: WindowControlArea, label: &'static str| {
-        let face = Button::new("", label);
-        let face = if matches!(area, WindowControlArea::Close) { face.danger() } else { face }.face(p);
-        div()
-            .id(id)
+    let part = |id: &'static str, area: WindowControlArea, which: Control| {
+        kit::control(id, p, which, maximized)
             .selector(move || id.into())
-            .flex_none()
-            .relative()
-            .on_click(move |_, window, _| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 // Windows does these itself, from the hit-test.
                 if !cfg!(windows) {
                     match area {
                         WindowControlArea::Min => window.minimize_window(),
                         WindowControlArea::Max => window.zoom_window(),
-                        WindowControlArea::Close => window.remove_window(),
+                        WindowControlArea::Close => {
+                            this.close(window, cx);
+                        }
                         WindowControlArea::Drag => {}
                     }
                 }
-            })
-            .child(face.w(u(28.)).px_0())
+            }))
             .child(controls.record(area))
             .into_any_element()
     };
     vec![
-        div().w(u(8.)).into_any_element(),
-        part("window-min", WindowControlArea::Min, "–"),
-        part("window-max", WindowControlArea::Max, "□"),
-        part("window-close", WindowControlArea::Close, "×"),
+        part("window-min", WindowControlArea::Min, Control::Minimize),
+        part("window-max", WindowControlArea::Max, Control::Maximize),
+        part("window-close", WindowControlArea::Close, Control::Close),
     ]
 }

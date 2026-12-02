@@ -1779,7 +1779,7 @@ impl Workspace {
         }
         self.quitting = false;
         self.notices.quit_error = Some(why);
-        crate::desktop::on_request(crate::desktop::Request::Show, cx);
+        crate::desktop::on_request(crate::desktop::Request::Show, &*self.host, cx);
         cx.notify();
     }
 

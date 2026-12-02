@@ -51,7 +51,7 @@ pub const LIGHT: TermPalette = TermPalette {
         0x928374, 0x9d0006, 0x79740e, 0xb57614, 0x076678, 0x8f3f71, 0x427b58, 0x3c3836,
     ],
     fg: 0x282828,
-    bg: 0xf9f5d7,
+    bg: 0xfbf1c7,
     cursor: 0x3c3836,
     selection_fg: 0xfbf1c7,
     selection_bg: 0x504945,

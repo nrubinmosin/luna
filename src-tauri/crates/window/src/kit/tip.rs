@@ -1,7 +1,7 @@
-//! Tooltips: a line per entry, on the plain face, rounded, lifted; and
+//! Tooltips: a line per entry, on the menu's ground, rounded, lifted; and
 //! whether the window offers them now.
 
-use super::paint::{lifted, r};
+use super::paint::{R_MENU, menu_ground, menu_shadow};
 use crate::font::FAMILY;
 use crate::scale::{self, u};
 use crate::selector::Selector;
@@ -77,11 +77,11 @@ fn tip(p: &Palette, lines: Vec<SharedString>) -> impl Fn(&mut Window, &mut App) 
         let width = (widest + px(1.)).min(u(TIP_MAX)).min(room);
         let lines = lines.clone();
         Tooltip::element(move |_, _| div().selector(|| "tip".into()).w(width).flex().flex_col().children(lines.clone()))
-            .bg(p.surface)
+            .bg(menu_ground(&p))
             .text_color(p.text)
-            .border_color(p.frame)
-            .rounded(r())
-            .shadow(lifted())
+            .border_color(menu_ground(&p))
+            .rounded(u(R_MENU))
+            .shadow(menu_shadow(&p))
             .text_size(size)
             .build(window, cx)
     }

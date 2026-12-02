@@ -75,12 +75,9 @@ const WHEEL: f32 = 40.;
 const WHEELS: usize = 400;
 
 /// What a scene must draw whatever it shows: the title bar's and the status
-/// bar's controls (`required`: on macOS the system's traffic lights take the
-/// window's own buttons' place).
+/// bar's controls.
+const CAPTION_BUTTONS: [&str; 3] = ["window-min", "window-max", "window-close"];
 const ALWAYS: &[&str] = &[
-    "window-min",
-    "window-max",
-    "window-close",
     "board-1",
     "board-2",
     "board-3",
@@ -100,6 +97,12 @@ const ALWAYS: &[&str] = &[
     "status-power",
     "status-settings",
 ];
+
+/// AppKit draws its own caption buttons outside GPUI's selector tree.
+fn required_selectors(native_controls: bool) -> impl Iterator<Item = &'static str> {
+    let caption = if native_controls { &[][..] } else { &CAPTION_BUTTONS[..] };
+    ALWAYS.iter().chain(caption).copied()
+}
 
 /// What a scene that opens something (an act, a menu, a click or driver
 /// lines) must then draw, `shows`, or the check would measure the scene
@@ -238,7 +241,7 @@ enum Kind {
     Squeezed,
     /// Something drawn over its middle takes the click.
     Covered,
-    /// One of `ALWAYS` not drawn.
+    /// A required control not drawn.
     NotDrawn,
     /// Gone once something was scrolled to bring it into view.
     Vanished,
@@ -356,12 +359,7 @@ const KNOWN: &[Known] = &[
     },
 ];
 
-/// Whether `selector`, one of `ALWAYS`, must be drawn on this platform.
-fn required(selector: &str) -> bool {
-    !(cfg!(target_os = "macos") && selector.starts_with("window-"))
-}
-
-/// Whether `selector`, one of `ALWAYS`, is a row of the title bar's Menu in
+/// Whether the required `selector` is a row of the title bar's Menu in
 /// the scene `scene` at `width`, drawn only where the Menu is open: on a
 /// narrow window Clear board and Auto-tile leave the bar for it (title_bar.rs
 /// `NARROW_BELOW`).
@@ -516,13 +514,13 @@ struct Finding {
 }
 
 /// Every selector out of reach in the window of `cx` at `size`, the scene
-/// named `scene`: `candidates` each, and `ALWAYS` not drawn; covered, those
+/// named `scene`: `candidates` each, and required controls not drawn; covered, those
 /// `reach` checks.
 fn out_of_reach(cx: &mut VisualTestContext, scene: &str, candidates: &[&'static str], size: Size<Pixels>, reach: Reach) -> Vec<Finding> {
     let mut out = Vec::new();
     for &selector in candidates {
         let Some(mut b) = cx.debug_bounds(selector) else {
-            if ALWAYS.contains(&selector) && required(selector) && !in_menu(selector, scene, size.width) {
+            if required_selectors(crate::kit::native_controls()).any(|s| s == selector) && !in_menu(selector, scene, size.width) {
                 out.push(Finding { selector, kind: Kind::NotDrawn, why: "not drawn".into() });
             }
             continue;
@@ -548,12 +546,12 @@ fn out_of_reach(cx: &mut VisualTestContext, scene: &str, candidates: &[&'static 
     out
 }
 
-/// The selectors the probes have noted, and `ALWAYS`, in order, each kept
+/// The selectors the probes have noted, and the required controls, in order, each kept
 /// for the life of the program (`debug_bounds` takes its key so) and once.
 fn candidates() -> Vec<&'static str> {
     static KEPT: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
     let mut kept = KEPT.lock().unwrap();
-    let mut all: Vec<&'static str> = ALWAYS.to_vec();
+    let mut all: Vec<&'static str> = required_selectors(crate::kit::native_controls()).collect();
     for s in clips::noted() {
         let s = match kept.get(s.as_str()) {
             Some(&k) => k,
@@ -730,8 +728,7 @@ fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppCon
             Scenes::Only(names) => names.to_vec(),
         };
         for &scene in &names {
-            // On macOS the window's own buttons are not drawn to be out of reach.
-            for &selector in k.selectors.iter().filter(|s| required(s)) {
+            for &selector in k.selectors {
                 if !known_seen.contains(&(i, scene, selector)) {
                     problems.push(format!("{scene} at {}: {selector} is no longer {:?} ({}); take it off KNOWN", k.size, k.kind, k.why));
                 }
@@ -744,6 +741,14 @@ fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppCon
         }
     }
     assert!(problems.is_empty(), "{} out of reach:\n{}", problems.len(), problems.join("\n"));
+}
+
+#[test]
+fn caption_buttons_are_required_when_gpui_draws_them() {
+    for selector in CAPTION_BUTTONS {
+        assert!(required_selectors(false).any(|s| s == selector), "{selector}");
+        assert!(!required_selectors(true).any(|s| s == selector), "{selector}");
+    }
 }
 
 /// A frame with a Send button in it, for the check's own test: the frame on

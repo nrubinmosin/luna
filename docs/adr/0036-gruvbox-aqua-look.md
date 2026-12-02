@@ -37,9 +37,10 @@ are not). Dark: ground `#1d2021` (the terminal's, the wells, the frames),
 the board `#282828` and the chrome and bars `#32302f`, lit edges `#504945`,
 text `#fbf1c7`/`#d5c4a1`, and Gruvbox's bright accents (`#fb4934`,
 `#b8bb26`, `#fabd2f`, `#83a598`, `#d3869b`, `#8ec07c`, `#fe8019`). Light:
-ground `#f9f5d7` (the terminal's, the wells, lit edges), the board
-`#ebdbb2` and the chrome and bars `#f2e5bc`, frames `#7c6f64`, text
-`#1d2021`/`#3c3836`. What is chosen (a chosen board, a default button, a
+ground `#f9f5d7`, the board and the wells `#ebdbb2`, and the cards, panes and
+the terminal on a warm `#fbf1c7`, a row under the pointer `#d5c4a1`, text
+`#1d2021`/`#3c3836`. Each level of that ladder steps off the one below it
+by tone and a soft shadow, in the light theme as in the dark. What is chosen (a chosen board, a default button, a
 selected row, the selection) is Gruvbox's faded blue `#076678`, as a gel, in
 both themes. Status fills keep their meaning (green working, yellow waiting,
 aqua background, red failed) in Gruvbox's bright hues. The terminal's 16
@@ -53,32 +54,47 @@ one of the scheme, never kept. The terminal's contrast floor for a
 program's own colors rises from 4.5:1 to 7:1 for ordinary text and from
 3:1 to 4.5:1 for SGR dim.
 
-**Shape.** Controls are raised: a vertical gradient with a lit top edge, a
-4-6 px radius and a small drop shadow; pressed, they sink (an inset shadow,
-the gradient reversed). Choices in a row (boards, panes) are one segmented
-control. Status chips are capsules. Bars (the title bar, a pane's header,
-the status bar) are unified gradients. Panes and dialogs cast a shadow;
-dialogs open as sheets from the bar above them. The title bar shows Luna's
-icon (`icons/32x32.png`) where a colored square stood. The parts are built
-once, in one kit (`kit/`): its tokens (sizes, rounding, the gloss and the
-glass, the shadows) and its components (buttons, segments, boxes and
-radios, drop-downs and menus, source lists, fields, capsules, badges and
-dots, frames and sheets, alerts, meters, tooltips). Views compose them and
-paint no face of their own, which a test holds, so a look changed in the
-kit changes everywhere.
+**Shape.** Mac OS X Snow Leopard's Aqua, in Gruvbox's colors. Every pill,
+badge and button is a gel lozenge: a body at 95% that is deep at its top
+edge, steps to a deeper band at the half and lightens toward the bottom, a
+white gloss capsule over the upper half, a caustic pooled inside the bottom
+edge, a rim one shade darker than the body, a tight drop shadow and one
+tinted with the gel's own color. Neutral gels are gray (bg2 to bg3 in the
+light theme, with a visible shadow); what is chosen or main is Gruvbox's
+faded blue, what destroys its red, the status fills the bright hues, Claude
+Code orange and Codex gray (blue is Luna's own). A list's chosen row is
+Snow Leopard's selection bar, a blue gradient the list's width, inset a
+little, gray while the window is inactive, and a row under the pointer
+steps to bg2. Nothing is ruled off by a line: levels are told apart by tone,
+soft shadow, an inset well or a fade line, and the radius steps down from
+the region (14) through the pane and card (10), the row and well (6) to the
+control (5). Choices in a row are flat segments in a well, the chosen one a
+gel; checkboxes, radios, toggles and steppers are drawn; every scrolling
+area has an Aqua scrollbar; on Windows and Linux the window's controls are the ordinary three
+(minimize, maximize or restore, close) as clear glyphs on the title bar's
+right, a rounded tonal step under the pointer and the red accent on close,
+selected by `kit::native_controls()`, which keeps AppKit's traffic lights
+on the left on macOS. The parts are built once, in one kit (`kit/`): its tokens (sizes,
+the radius ladder, the gels, the shadows) and its components. Views compose
+them and paint no face of their own, which a test holds, so a look changed
+in the kit changes everywhere.
 
 **Motion.** Motion is allowed where an event starts it and ends on its own,
 in under a quarter of a second: a dialog fades in with its scrim, a
 question over a panel comes down as a sheet, a status bar panel rises into
-place (`motion.rs`, gpui's one-shot animations). A control's glass
-brightens under the pointer and darkens while held, easing over 120 ms
-(`glow.rs`): gpui's own hover styles switch at once, so the window eases
+place (`motion.rs`, gpui's one-shot animations). A control's face
+answers the pointer over the durations and curves of the mockups' "Motion"
+table (`glow.rs`, `motion.rs`): a gel lifts and glows, a capsule swells, a
+chosen segment or box pops, a toggle's knob slides, a row steps to bg2, each
+in 60 to 200 ms; gpui's own hover styles switch at once, so the window eases
 them itself, asking for frames only while one moves. Nothing loops: no pulsing status, no
 spinners that run while waiting, and the caret stays steady, since any of
 these would draw frames for as long as it lasts. gpui-component's own
 motion stays off: of its widgets the window hosts only fields and the
 editor, which need none. Where `App::reduce_motion` is set, gpui draws each
-animation at its end at once.
+animation at its end at once. The desktop host follows the Windows and
+macOS accessibility preferences. Menus switch the selection fill and its
+text color together so the label stays legible.
 
 ## Consequences
 
@@ -95,6 +111,11 @@ animation at its end at once.
 - The demo scenes' shots, the README screenshots and the docs that
   describe the look (`architecture/native-window.md`, `user-guide/window.md`)
   change with the slices that carry this out.
+- gpui draws a face from rectangles, rounded quads and two-stop gradients,
+  with no radial gradient and no text shadow, so the gel's caustic is a
+  linear approximation and its body a silhouette painted twice under a mask
+  of each half. The mockups' working-dot pulse and cursor blink are not
+  carried over: a loop would draw frames for as long as it lasts.
 - Gruvbox's colors are used, not its code; it is MIT, and no notice is owed
   for a palette, but its name is credited in `theme.rs`.
 - The approved mockups of the rework that carries this out, with the

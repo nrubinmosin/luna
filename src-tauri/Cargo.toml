@@ -166,12 +166,15 @@ notify-rust = "4.18"
 # The pasteboard on macOS (src/desktop/clipboard.rs): text, file URLs, and
 # whether an image is there. The versions muda and rfd link there.
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSOperation", "NSString", "NSURL", "block2"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
+    "NSAccessibility",
     "NSPasteboard",
     "NSPasteboardItem",
+    "NSWorkspace",
 ] }
 
 # Checked by `cargo clippy --all-targets -- -D warnings` on both Linux and

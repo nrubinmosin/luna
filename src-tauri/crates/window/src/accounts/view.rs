@@ -9,8 +9,8 @@ use crate::panels::{Panel, PanelLayer, Provider, ask, cmd};
 use crate::scale::u;
 use crate::theme::Palette;
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div,
+    AnyElement, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled,
+    Subscription, WeakEntity, Window, div,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use serde_json::{Value, json};
@@ -534,7 +534,7 @@ impl Render for AccountsPanel {
             }
         };
         body = body.child(self.shared(&p, cx)).child(list);
-        let scroll = div().id("accounts-scroll").flex_1().min_h_0().overflow_y_scroll().child(body);
+        let scroll = ui::scroll("accounts-scroll", &p, div().flex_1().min_h_0().child(body));
         let frame = ui::frame(&p, "accounts", "Accounts", u(720.), close, scroll).h(u(600.)).relative();
         let frame = match self.deleting.clone() {
             Some((a, id)) => frame.child(self.question(a, id, cx).render(&p, "accounts-ask")),
@@ -686,17 +686,7 @@ impl AccountsPanel {
                 v.set_agents_may(&toggle, !now, cx);
             }),
         );
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .gap(u(2.))
-            .p(u(6.))
-            .rounded(u(ui::R_FRAME - 2.))
-            .border_1()
-            .border_color(p.frame)
-            .bg(p.surface)
-            .shadow(ui::lifted())
-            .child(head);
+        let mut card = ui::card(p).gap(u(2.)).p(u(6.)).child(head);
         card = card.child(div().flex().items_center().gap(u(12.)).child(div().flex_1().min_w_0().child(place)).child(switch));
         if let Some(block) = &a.blocked {
             let text = chrono::DateTime::from_timestamp_millis(block.last_seen_at_ms).map_or_else(
@@ -727,14 +717,7 @@ impl AccountsPanel {
     fn shared(&self, p: &Palette, cx: &Context<Self>) -> Div {
         let Some(state) = &self.sync else { return div() };
         let Some(accounts) = self.accounts.as_ref().filter(|a| !a.is_empty()) else { return div() };
-        let mut d = div()
-            .flex()
-            .flex_col()
-            .gap(u(4.))
-            .p(u(6.))
-            .border_1()
-            .border_color(p.frame)
-            .child(div().font_weight(FontWeight::BOLD).child("Shared settings"));
+        let mut d = ui::card(p).gap(u(4.)).p(u(6.)).child(div().font_weight(FontWeight::BOLD).child("Shared settings"));
         let mut any = false;
         for prov in Provider::ALL {
             let mine: Vec<&Account> = accounts.iter().filter(|a| a.provider == prov).collect();

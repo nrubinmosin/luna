@@ -1151,14 +1151,14 @@ fn a_pane_waits_for_the_core_and_for_an_account_it_knows(cx: &mut TestAppContext
 #[gpui::test]
 fn the_windows_keys_work_with_no_terminal_focused(cx: &mut TestAppContext) {
     let mut w = chats(cx, 2);
-    w.keys("ctrl-shift-1");
+    w.keys(&crate::keys::layout_chord(1));
     assert_eq!(w.state().layout(), 1);
-    w.keys("ctrl-shift-4");
+    w.keys(&crate::keys::layout_chord(4));
     assert_eq!(w.state().layout(), 4);
     // The keyboard's terminal taken off the board: the keys still work.
     w.focus("c-parser");
     w.ws(|w, cx| w.unseat(0, cx));
-    w.keys("ctrl-shift-2");
+    w.keys(&crate::keys::layout_chord(2));
     assert_eq!(w.state().layout(), 2);
 }
 
@@ -1166,14 +1166,14 @@ fn the_windows_keys_work_with_no_terminal_focused(cx: &mut TestAppContext) {
 fn the_windows_keys_do_what_the_pages_did(cx: &mut TestAppContext) {
     let mut w = chats(cx, 2);
     w.focus("c-parser");
-    w.keys("ctrl-shift-3");
+    w.keys(&crate::keys::layout_chord(3));
     assert_eq!(w.state().layout(), 3);
-    w.keys("ctrl-shift-1");
+    w.keys(&crate::keys::layout_chord(1));
     assert_eq!(w.state().layout(), 1);
     // One pane: the digits count through the list.
     w.keys("ctrl-2");
     assert_eq!(w.seats(), [s("c-codex")]);
-    w.keys("ctrl-shift-2");
+    w.keys(&crate::keys::layout_chord(2));
     w.keys("ctrl-2");
     assert_eq!(w.state().active_pane, 1);
     w.keys("ctrl-tab");
@@ -1301,18 +1301,20 @@ fn the_scale_keys_step_the_window_scale_and_the_terminal_follows(cx: &mut TestAp
         w.cx.update(|_, cx| board.read(cx).terminal_of("c-parser").map(|t| t.read(cx).geom().cols)).unwrap()
     };
     let (typed, sized, before) = (w.typed("c-parser").len(), resized(&w), cols(&mut w));
-    w.keys("ctrl-=");
+    w.keys(&crate::keys::primary_chord("="));
     assert_eq!(w.state().ui_scale, 110);
     assert!((crate::scale::current() - 1.1).abs() < 1e-6);
-    w.keys("ctrl-+ ctrl-= ctrl-=");
+    for key in ["+", "=", "="] {
+        w.keys(&crate::keys::primary_chord(key));
+    }
     assert_eq!(w.state().ui_scale, 175);
     assert!((crate::scale::current() - 1.75).abs() < 1e-6);
     assert_eq!(w.cx.update(|window, _| window.rem_size()), gpui::px(28.));
     assert!(cols(&mut w) < before, "bigger cells, fewer of them");
     assert!(resized(&w) > sized, "the PTY is told");
-    w.keys("ctrl--");
+    w.keys(&crate::keys::primary_chord("-"));
     assert_eq!(w.state().ui_scale, 150);
-    w.keys("ctrl-0");
+    w.keys(&crate::keys::primary_chord("0"));
     assert_eq!(w.state().ui_scale, 100);
     assert_eq!(crate::scale::current(), 1.);
     assert_eq!(cols(&mut w), before);
@@ -1320,10 +1322,10 @@ fn the_scale_keys_step_the_window_scale_and_the_terminal_follows(cx: &mut TestAp
     w.tick();
     assert_eq!(w.saves().last().map(|s| s.ui_scale), Some(100));
     w.ws(|w, cx| w.set_ui_scale(250, cx));
-    w.keys("ctrl-=");
+    w.keys(&crate::keys::primary_chord("="));
     assert_eq!(w.state().ui_scale, 250, "the top step stays");
     // The scale is the thread's: left as it was found.
-    w.keys("ctrl-0");
+    w.keys(&crate::keys::primary_chord("0"));
 }
 
 #[gpui::test]

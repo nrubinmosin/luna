@@ -14,8 +14,7 @@ use super::power::{self, Kind};
 use super::updates::{self, Tone, Update};
 use super::usage::{self, CELL, Fit, METER_W, Usage};
 use super::vitals::{self, Arm, Popover, Vitals};
-use crate::glow::glow;
-use crate::kit::{self, Button, badge, bar, cast, face, toggle};
+use crate::kit::{self, Button, badge, cast, face, head, scroll, toggle};
 use crate::models::Models;
 use crate::scale::{self, u};
 use crate::selector::Selector;
@@ -74,10 +73,8 @@ impl StatusBar {
 /// fill with its text, under the glass.
 fn field(p: &Palette, raised: bool, fill: Option<(Hsla, Hsla)>, content: impl IntoElement) -> Div {
     match (fill, raised) {
-        (Some(_), _) => {
-            let c = kit::capsule(p, fill, true, content);
-            if raised { c.child(glow(u(kit::H / 2.))) } else { c }
-        }
+        (Some(_), true) => kit::capsule_raised(p, fill, true, content),
+        (Some(_), false) => kit::capsule(p, fill, true, content),
         (None, true) => Button::new("", content).face(p),
         (None, false) => kit::well(p, content),
     }
@@ -415,10 +412,8 @@ impl Render for StatusBar {
             .items_center()
             .gap(u(4.))
             .px(u(2.))
-            .bg(bar(p.surface))
+            .bg(head(&p))
             .text_color(p.text)
-            .border_t_1()
-            .border_color(p.frame)
             .child(working)
             .child(waiting)
             .child(background)
@@ -451,14 +446,12 @@ fn panel_frame(
         .max_h(max_h)
         .flex()
         .flex_col()
-        .bg(p.surface)
+        .bg(p.board)
         .text_color(p.text)
         // Not clipped: a frame that cut its body would hide what scrolls
         // into its last pixels; its bar is rounded to match instead.
         .rounded(u(kit::R_FRAME))
-        .border_1()
-        .border_color(p.frame)
-        .shadow(cast())
+        .shadow(cast(p))
         .occlude()
         .child(
             div()
@@ -469,16 +462,15 @@ fn panel_frame(
                 .pl(u(10.))
                 .pr(u(5.))
                 .h(u(26.))
-                .bg(bar(p.title_bg))
-                .rounded_t(u(kit::R_FRAME - 1.))
+                .bg(head(p))
+                .rounded_t(u(kit::R_FRAME))
                 .text_color(p.title_fg)
-                .border_b_1()
-                .border_color(p.frame)
+                .shadow(kit::under_bar(p))
                 .font_weight(FontWeight::BOLD)
                 .child(div().flex_1().child(SharedString::from(title.to_owned())))
                 .child(kit::close_box(format!("{id}-close"), p, close)),
         )
-        .child(div().id(SharedString::from(format!("{id}-body"))).flex_1().min_h_0().overflow_y_scroll().child(body.p(u(8.)).gap(u(6.))))
+        .child(scroll(SharedString::from(format!("{id}-body")), p, div().flex_1().min_h_0().child(body.p(u(8.)).gap(u(6.)))))
 }
 
 impl StatusBar {
@@ -506,11 +498,9 @@ impl StatusBar {
             .items_start()
             .gap(u(4.))
             .p(u(6.))
-            .bg(p.surface)
-            .rounded(u(kit::R_FRAME - 1.))
-            .border_1()
-            .border_color(p.frame)
-            .shadow(cast())
+            .bg(p.board)
+            .rounded(u(kit::R_FRAME))
+            .shadow(cast(p))
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.more = false;
@@ -705,33 +695,31 @@ impl StatusBar {
                 // (`Confirmation::stops`), none where they keep running.
                 let stops = power::stopping(v.power(), &seen.stops(), |id| v.chat_name(id, cx));
                 if !stops.is_empty() {
-                    body = body.child(
-                        div()
-                            .id("update-sessions")
-                            .selector(|| "update-sessions".into())
-                            .flex()
-                            .flex_col()
-                            .max_h(u(140.))
-                            .overflow_y_scroll()
-                            .pl(u(8.))
-                            .children(stops.into_iter().map(|(busy, line)| {
+                    body = body.child(scroll(
+                        "update-sessions",
+                        p,
+                        div().selector(|| "update-sessions".into()).flex().flex_col().max_h(u(140.)).pl(u(8.)).children(
+                            stops.into_iter().map(|(busy, line)| {
                                 let row = div().child(SharedString::from(line));
                                 if busy { row.font_weight(FontWeight::BOLD).text_color(p.text) } else { row.text_color(p.text_dim) }
-                            })),
-                    );
+                            }),
+                        ),
+                    ));
                 }
                 if let Some(notes) = offer.notes.as_ref().filter(|n| !n.trim().is_empty()) {
-                    body = body.child(
+                    body = body.child(scroll(
+                        "update-notes",
+                        p,
                         div()
-                            .id("update-notes")
                             .selector(|| "update-notes".into())
                             .max_h(u(140.))
-                            .overflow_y_scroll()
-                            .p(u(4.))
+                            .p(u(6.))
+                            .rounded(u(kit::R_WELL))
                             .bg(p.well)
+                            .shadow(kit::sunk_deep(p))
                             .text_color(p.text)
                             .child(SharedString::from(notes.trim().to_owned())),
-                    );
+                    ));
                 }
                 // A panel that cannot say which sessions run offers no
                 // install: its click would go on a word it did not give.

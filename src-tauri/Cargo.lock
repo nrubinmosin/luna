@@ -4170,6 +4170,7 @@ name = "luna"
 version = "0.25.0"
 dependencies = [
  "base64 0.23.1",
+ "block2 0.6.2",
  "dirs 7.0.0",
  "embed-resource",
  "encoding_rs",

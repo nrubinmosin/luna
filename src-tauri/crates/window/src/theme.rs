@@ -21,11 +21,86 @@ fn c(hex: u32) -> Hsla {
 const SEL_BG: u32 = 0x076678;
 const SEL_FG: u32 = 0xfbf1c7;
 
+/// Gruvbox's named colors (morhetz/gruvbox, hard contrast), the only ones
+/// anything of the kit's paints with; `ALL` is checked against the palette.
+/// A face's lighter and darker shades are derived from these in paint.rs.
+pub mod gb {
+    pub const DARK0_H: u32 = 0x1d2021;
+    pub const DARK0_S: u32 = 0x32302f;
+    pub const DARK1: u32 = 0x3c3836;
+    pub const DARK2: u32 = 0x504945;
+    pub const DARK3: u32 = 0x665c54;
+    pub const DARK4: u32 = 0x7c6f64;
+    pub const GRAY: u32 = 0x928374;
+    pub const LIGHT4: u32 = 0xa89984;
+    pub const LIGHT3: u32 = 0xbdae93;
+    pub const LIGHT2: u32 = 0xd5c4a1;
+    pub const LIGHT0: u32 = 0xfbf1c7;
+    pub const BRIGHT_RED: u32 = 0xfb4934;
+    pub const BRIGHT_GREEN: u32 = 0xb8bb26;
+    pub const BRIGHT_YELLOW: u32 = 0xfabd2f;
+    pub const BRIGHT_BLUE: u32 = 0x83a598;
+    pub const BRIGHT_AQUA: u32 = 0x8ec07c;
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
+    pub const BRIGHT_ORANGE: u32 = 0xfe8019;
+    pub const NEUTRAL_RED: u32 = 0xcc241d;
+    pub const NEUTRAL_GREEN: u32 = 0x98971a;
+    pub const NEUTRAL_YELLOW: u32 = 0xd79921;
+    pub const NEUTRAL_BLUE: u32 = 0x458588;
+    pub const NEUTRAL_AQUA: u32 = 0x689d6a;
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
+    pub const NEUTRAL_ORANGE: u32 = 0xd65d0e;
+    pub const FADED_RED: u32 = 0x9d0006;
+    pub const FADED_GREEN: u32 = 0x79740e;
+    pub const FADED_YELLOW: u32 = 0xb57614;
+    pub const FADED_BLUE: u32 = 0x076678;
+    pub const FADED_AQUA: u32 = 0x427b58;
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
+    pub const FADED_ORANGE: u32 = 0xaf3a03;
+
+    #[cfg(test)]
+    pub(crate) const ALL: [u32; 29] = [
+        DARK0_H,
+        DARK0_S,
+        DARK1,
+        DARK2,
+        DARK3,
+        DARK4,
+        GRAY,
+        LIGHT4,
+        LIGHT3,
+        LIGHT2,
+        LIGHT0,
+        BRIGHT_RED,
+        BRIGHT_GREEN,
+        BRIGHT_YELLOW,
+        BRIGHT_BLUE,
+        BRIGHT_AQUA,
+        BRIGHT_ORANGE,
+        NEUTRAL_RED,
+        NEUTRAL_GREEN,
+        NEUTRAL_YELLOW,
+        NEUTRAL_BLUE,
+        NEUTRAL_AQUA,
+        NEUTRAL_ORANGE,
+        FADED_RED,
+        FADED_GREEN,
+        FADED_YELLOW,
+        FADED_BLUE,
+        FADED_AQUA,
+        FADED_ORANGE,
+    ];
+}
+
 /// The colors every view paints with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub dark: bool,
-    /// Controls and bars.
+    /// The window is the active one: what is chosen is lit in the gel, and
+    /// in gray when it is not (a list's bar, as Snow Leopard's was).
+    pub active: bool,
+    /// What a card, a pane and a terminal are: the top of the tone ladder
+    /// (ground, region, card), a step off the region round it.
     pub surface: Hsla,
     pub text: Hsla,
     pub text_dim: Hsla,
@@ -40,8 +115,13 @@ pub struct Palette {
     /// button that is on. Gruvbox's faded blue as a gel, in either theme.
     pub sel_bg: Hsla,
     pub sel_fg: Hsla,
-    /// What the panes sit on.
+    /// The region the panes and cards sit on.
     pub board: Hsla,
+    /// The window's own ground, under its regions.
+    pub ground: Hsla,
+    /// A row, a list item or a menu line under the pointer: bg2, a plain
+    /// tonal step.
+    pub raise: Hsla,
     /// A sunken field: an input, a meter's track.
     pub well: Hsla,
     /// Text on a status fill, whatever the theme.
@@ -58,6 +138,7 @@ impl Palette {
     pub fn dark() -> Palette {
         Palette {
             dark: true,
+            active: true,
             surface: c(0x32302f),  // bg0_s
             text: c(0xfbf1c7),     // fg0, 11.6:1 on surface
             text_dim: c(0xd5c4a1), // fg2, 7.7:1 on surface
@@ -71,6 +152,8 @@ impl Palette {
             // A step lighter than the panes and their terminals' bg0_h, so
             // each pane reads as a dark card on it, as in the mockup.
             board: c(0x282828), // bg0
+            ground: c(0x1d2021),
+            raise: c(0x504945), // bg2
             well: c(0x1d2021),
             on_status: c(0x1d2021),
             ok: c(0xb8bb26),
@@ -83,9 +166,10 @@ impl Palette {
     pub fn light() -> Palette {
         Palette {
             dark: false,
-            surface: c(0xf2e5bc),  // bg0_s
-            text: c(0x1d2021),     // dark bg0_h, 13:1 on surface
-            text_dim: c(0x3c3836), // fg1, 9.3:1 on surface
+            active: true,
+            surface: c(0xfbf1c7),  // bg0, warm: cards, panes and the terminal
+            text: c(0x1d2021),     // dark bg0_h, 14:1 on surface
+            text_dim: c(0x3c3836), // fg1, 10:1 on surface
             hi: c(0xf9f5d7),       // bg0_h
             lo: c(0x7c6f64),       // fg4
             frame: c(0x7c6f64),
@@ -93,9 +177,12 @@ impl Palette {
             title_fg: c(0x1d2021),
             sel_bg: c(SEL_BG),
             sel_fg: c(SEL_FG),
-            // A step darker than the panes and their terminals' bg0_h.
+            // A step darker than the panes and the terminals on it, a step
+            // off the ground (bg0_h) the window itself is.
             board: c(0xebdbb2), // bg1
-            well: c(0xf9f5d7),
+            ground: c(0xf9f5d7),
+            raise: c(0xd5c4a1), // bg2
+            well: c(0xebdbb2),
             on_status: c(0x1d2021),
             ok: c(0xb8bb26),
             attention: c(0xfabd2f),
@@ -168,9 +255,12 @@ pub fn apply_to_components(p: &Palette, cx: &mut App) {
         k.title_bar_border = p.frame;
         k.window_border = p.frame;
         k.overlay = p.frame.opacity(0.4);
-        k.scrollbar = p.well;
-        k.scrollbar_thumb = p.hi;
-        k.scrollbar_thumb_hover = p.hi;
+        // The scrollbars of its own widgets (the editor's, a field's): a
+        // well's track and a gray thumb, as kit/scroll.rs draws the
+        // window's.
+        k.scrollbar = p.well.opacity(0.5);
+        k.scrollbar_thumb = p.raise;
+        k.scrollbar_thumb_hover = p.raise;
         k.success = p.ok;
         k.success_foreground = p.on_status;
         k.warning = p.attention;
@@ -236,10 +326,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn menu_text_meets_aa_on_both_themes() {
+        use crate::kit::paint::{menu_danger_text, menu_ground, menu_highlight, mix};
+
+        for p in [Palette::dark(), Palette::light()] {
+            let (top, bottom, text) = menu_highlight(&p);
+            for step in 0..=20 {
+                let ratio = contrast(text, mix(top, bottom, step as f32 / 20.));
+                assert!(ratio >= 4.5, "menu highlight at step {step}, dark={}: {ratio:.2}:1", p.dark);
+            }
+            let ratio = contrast(menu_danger_text(&p), menu_ground(&p));
+            assert!(ratio >= 4.5, "destructive menu text, dark={}: {ratio:.2}:1", p.dark);
+        }
+    }
+
     fn hex(c: Hsla) -> u32 {
         let c = c.to_rgb();
         let ch = |v: f32| (v * 255.).round() as u32;
         (ch(c.r) << 16) | (ch(c.g) << 8) | ch(c.b)
+    }
+
+    /// The kit's named colors are Gruvbox's.
+    #[test]
+    fn named_colors_are_gruvbox() {
+        for v in gb::ALL {
+            assert!(GRUVBOX.contains(&v), "{v:#08x} is not in Gruvbox's palette");
+        }
     }
 
     /// Every color of either palette, and every entry of both terminal
@@ -251,6 +364,7 @@ mod tests {
             let name = if p.dark { "dark" } else { "light" };
             let Palette {
                 dark: _,
+                active: _,
                 surface,
                 text,
                 text_dim,
@@ -262,6 +376,8 @@ mod tests {
                 sel_bg,
                 sel_fg,
                 board,
+                ground,
+                raise,
                 well,
                 on_status,
                 ok,
@@ -281,6 +397,8 @@ mod tests {
                 ("sel_bg", sel_bg),
                 ("sel_fg", sel_fg),
                 ("board", board),
+                ("ground", ground),
+                ("raise", raise),
                 ("well", well),
                 ("on_status", on_status),
                 ("ok", ok),

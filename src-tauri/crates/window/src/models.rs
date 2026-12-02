@@ -112,6 +112,9 @@ pub struct Shell {
     system_dark: bool,
     /// The theme button was pressed this run.
     cycled: bool,
+    /// The window is the active one (theme.rs `Palette::active`): true until its
+    /// activation changes, which is all the shots' window ever sees of it.
+    active: bool,
 }
 
 impl Shell {
@@ -128,7 +131,16 @@ impl Shell {
     }
 
     pub fn palette(&self) -> Palette {
-        Palette::of(self.dark())
+        Palette { active: self.active, ..Palette::of(self.dark()) }
+    }
+
+    /// The window was activated or deactivated: what is chosen shows lit or
+    /// in gray.
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active != self.active {
+            self.active = active;
+            cx.notify();
+        }
     }
 
     /// The window's appearance changed (the system's light or dark mode).
@@ -185,7 +197,7 @@ impl Models {
         let panes: Rc<RefCell<Vec<WeakEntity<TermPane>>>> = Rc::default();
         let status = cx.new(|cx| Vitals::new(host.clone(), workspace.clone(), core.clone(), panes.clone(), cx));
         let home = cx.focus_handle();
-        let shell = cx.new(|_| Shell { pref: theme, system_dark, cycled: false });
+        let shell = cx.new(|_| Shell { pref: theme, system_dark, cycled: false, active: true });
         let to = shell.clone();
         cx.subscribe(&workspace, move |_, ThemeTaken(theme), cx| to.update(cx, |s, cx| s.take_imported(*theme, cx))).detach();
         Models { host, core, shell, workspace, status, home, panes }
@@ -252,7 +264,7 @@ pub(crate) fn deliver(models: &Models, message: Message, cx: &mut App) {
     match message {
         Message::Run(f) => f(),
         Message::Event { name, payload } => on_event(models, &name, payload, cx),
-        Message::Request(request) => crate::desktop::on_request(request, cx),
+        Message::Request(request) => crate::desktop::on_request(request, &*models.host, cx),
         // The inbox hands these out as the event they stand for.
         Message::Latest(_) => {}
     }

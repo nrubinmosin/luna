@@ -786,7 +786,7 @@ impl HelpersView {
         let names = self.names(cx);
         // The list gives way to a short window and scrolls, so its last card
         // stays in reach.
-        let mut list = div().id("helpers-rows").flex().flex_col().gap(u(6.)).min_h_0().max_h(u(420.)).overflow_y_scroll();
+        let mut list = div().flex().flex_col().gap(u(6.)).min_h_0().max_h(u(420.));
         if !self.loaded {
             list = list.child(ui::note(p, "Asking the core for the helpers..."));
         } else if shown.is_empty() {
@@ -795,7 +795,8 @@ impl HelpersView {
         for h in shown {
             list = list.child(self.card(p, h, now, &names, cx));
         }
-        let mut body = div().flex().flex_col().flex_1().min_h_0().gap(u(6.)).p(u(8.)).child(tabs).child(list);
+        let mut body =
+            div().flex().flex_col().flex_1().min_h_0().gap(u(6.)).p(u(8.)).child(tabs).child(ui::scroll("helpers-rows", p, list));
         if let Some(e) = &self.error {
             body = body.child(ui::alert(p, Tone::Trouble, e.clone()));
         }
@@ -938,17 +939,7 @@ impl HelpersView {
         if w.passed_over {
             head.push_str(" · earlier parts and very long entries not read");
         }
-        let mut messages = div()
-            .id("helpers-watch-messages")
-            .flex()
-            .flex_col()
-            .gap(u(8.))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&w.scroll)
-            .bg(p.well)
-            .p(u(6.));
+        let mut messages = div().flex().flex_col().gap(u(8.)).flex_1().min_h_0().bg(p.well).p(u(6.));
         if w.messages.is_empty() && !w.loading {
             messages = messages.child(ui::note(p, "Nothing in its conversation yet."));
         }
@@ -982,7 +973,7 @@ impl HelpersView {
             .when_some(marks, |body, marks| {
                 body.child(div().id("helpers-watch-marks").selector(|| "helpers-watch-marks".into()).text_color(p.text_dim).child(marks))
             })
-            .child(messages);
+            .child(ui::scroll("helpers-watch-messages", p, messages).tracked(&w.scroll));
         ui::frame(p, "helpers-watch", format!("{} - read-only", w.name), u(760.), close, body).h(u(560.))
     }
 }

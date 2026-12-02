@@ -183,9 +183,6 @@ fn the_window_controls_stay_control_areas_in_a_frame_that_reuses_the_bar(cx: &mu
     // are debug builds' only; CI's Windows tests run in release).
     #[cfg(debug_assertions)]
     for (selector, area) in [("window-min", Min), ("window-max", Max), ("window-close", Close)] {
-        if cfg!(target_os = "macos") {
-            break;
-        }
         let at = laid.iter().find(|&&(a, _)| a == area).map(|&(_, b)| b);
         assert_eq!(at, f.cx.debug_bounds(selector), "{selector} is its button");
     }
@@ -199,6 +196,50 @@ fn the_window_controls_stay_control_areas_in_a_frame_that_reuses_the_bar(cx: &mu
     assert_eq!(after.0, bar, "with the title bar reused");
     assert!(controls.painted.get() > painted, "the control areas were made so in it");
     assert_eq!(controls.laid(), laid);
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn custom_close_uses_the_desktop_close_handler(cx: &mut TestAppContext) {
+    let f = open(cx, ThemePref::Light, state(LinkState::Up));
+    f.host.desktop.tray.store(true, std::sync::atomic::Ordering::SeqCst);
+    let close = f.view.read_with(f.cx, |v, cx| {
+        let bar = v.title_bar.read(cx);
+        bar.controls.laid().into_iter().find(|&(area, _)| area == gpui::WindowControlArea::Close).unwrap().1.center()
+    });
+    f.cx.simulate_click(close, gpui::Modifiers::none());
+    f.cx.update(|_, cx| assert!(cx.global::<crate::desktop::Shown>().hidden));
+}
+
+#[gpui::test]
+fn each_advertised_layout_and_scale_shortcut_is_bound(cx: &mut TestAppContext) {
+    use crate::keys::*;
+    let f = open(cx, ThemePref::Light, state(LinkState::Up));
+    let layouts: [&dyn gpui::Action; 4] = [&Layout1, &Layout2, &Layout3, &Layout4];
+    let scale: [(&str, &dyn gpui::Action); 3] = [("=", &ZoomIn), ("-", &ZoomOut), ("0", &ZoomReset)];
+    f.cx.update(|window, cx| {
+        let bound = |keys: &str, action: &dyn gpui::Action| {
+            let typed = gpui::Keystroke::parse_with_os(keys, cx.platform_info().os).unwrap();
+            window.bindings_for_action(action).iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&typed)) == Some(false))
+        };
+        let (want, layout) = if cfg!(target_os = "macos") { ("Cmd", "Option") } else { ("Ctrl", "Shift") };
+        assert_eq!(primary_modifier(), want);
+        for (i, action) in layouts.into_iter().enumerate() {
+            let n = i + 1;
+            let label = layout_shortcut(n);
+            assert_eq!(label, format!("{want}+{layout}+{n}"));
+            let keys = label.to_lowercase().replace("option", "alt").replace('+', "-");
+            assert!(bound(&keys, action), "{label}");
+        }
+        for (key, action) in scale {
+            assert!(bound(&format!("{}-{key}", want.to_lowercase()), action), "{want}+{key}");
+        }
+        if cfg!(target_os = "linux") {
+            for (shifted, action) in ["!", "@", "#", "$"].into_iter().zip(layouts) {
+                assert!(bound(&primary_chord(shifted), action), "{shifted}");
+            }
+        }
+    });
 }
 
 /// The host's word that G-SYNC stays on for Luna (src/desktop/gsync.rs) is

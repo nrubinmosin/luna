@@ -70,8 +70,11 @@ impl LunaWindow {
         scale::read_system();
         cx.observe_in(&models.workspace, window, |this, _, window, cx| this.rescale(window, cx)).detach();
         cx.observe_window_bounds(window, |this, window, cx| this.rescale(window, cx)).detach();
-        cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+        let shell = models.shell.clone();
+        cx.observe_window_activation(window, move |this, window, cx| {
+            let active = window.is_window_active();
+            shell.update(cx, |s, cx| s.set_active(active, cx));
+            if active {
                 scale::read_system();
                 this.rescale(window, cx);
             }
@@ -203,9 +206,9 @@ impl Render for LunaWindow {
             .relative()
             .flex()
             .flex_col()
-            .bg(p.surface)
+            .bg(p.ground)
             .border_1()
-            .border_color(p.frame)
+            .border_color(p.raise)
             .child(self.title_bar.clone().cached(bar))
             // Uncached: the bar's control areas, in every frame (title_bar.rs).
             .child(title_bar::ControlAreas { controls: controls.clone(), host: self.models.host.clone(), frosted })
@@ -304,8 +307,6 @@ fn notice(p: &crate::theme::Palette, models: &Models, n: StateNotice) -> gpui::S
         .py(u(3.))
         .bg(crate::kit::bar(p.attention))
         .text_color(p.on_status)
-        .border_b_1()
-        .border_color(p.frame)
         .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(n.text))
         .children(n.retry.then(|| action("retry", "Retry")))
         .children(n.ok.then(|| action("ok", "OK")))

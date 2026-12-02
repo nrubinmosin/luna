@@ -235,7 +235,7 @@ impl Render for LoginWindow {
             .flex()
             .items_center()
             .justify_center()
-            .bg(p.frame.opacity(0.35))
+            .bg(ui::scrim(&p))
             .occlude()
             .child(ui::frame(&p, "login", format!("Sign in - {} - {}", a.name, a.provider.label()), u(680.), close, body).h(u(500.)))
     }

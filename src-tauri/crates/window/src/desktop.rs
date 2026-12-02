@@ -43,6 +43,15 @@ pub trait Desktop: Send + Sync + 'static {
     /// hides it rather than quit.
     fn has_tray(&self) -> bool;
 
+    /// The desktop's motion preference, on the window thread.
+    fn reduce_motion(&self) -> bool {
+        false
+    }
+
+    /// Subscribe to changes for the lifetime of the main window. The host
+    /// sends `Request::RefreshMotion` without carrying platform data across.
+    fn watch_motion(&self, _parent: &dyn Parent) {}
+
     /// A desktop notification. A click on it brings the window up
     /// (`Request::Show`) and, for one about a chat, sends `event::OPEN_CHAT`.
     /// On Windows it returns at once: showing it waits on COM, which
@@ -171,6 +180,8 @@ pub enum Request {
     Hide,
     /// Quit the app: the window's process ends, the core runs on.
     Quit,
+    /// Read the desktop's motion preference again.
+    RefreshMotion,
 }
 
 /// The commands of the desktop's the window names, beside `cmd::ALL` and
@@ -338,7 +349,7 @@ pub(crate) fn on_event(name: &str, payload: &Value, cx: &mut App) {
 }
 
 /// One of the host's requests, on the window's thread.
-pub(crate) fn on_request(request: Request, cx: &mut App) {
+pub(crate) fn on_request(request: Request, host: &dyn Host, cx: &mut App) {
     match request {
         Request::Show => {
             set_hidden(false, cx);
@@ -355,6 +366,7 @@ pub(crate) fn on_request(request: Request, cx: &mut App) {
         }
         // Once the chat list is written (workspace.rs `quit`).
         Request::Quit => crate::workspace::quit(cx),
+        Request::RefreshMotion => cx.set_reduce_motion(host.reduce_motion()),
     }
 }
 
@@ -696,6 +708,7 @@ pub struct FakeDesktop {
     pub frosted: std::sync::atomic::AtomicBool,
     pub title_heights: std::sync::Mutex<Vec<u32>>,
     pub tray: std::sync::atomic::AtomicBool,
+    pub reduce_motion: std::sync::atomic::AtomicBool,
     pub notices: std::sync::Mutex<Vec<Notice>>,
     pub clip: std::sync::Mutex<Clip>,
     /// While Some, a read waits here until the test answers it.
@@ -719,6 +732,10 @@ impl Desktop for crate::demo::FakeHost {
 
     fn has_tray(&self) -> bool {
         self.desktop.tray.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn reduce_motion(&self) -> bool {
+        self.desktop.reduce_motion.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn notify(&self, notice: Notice) -> Result<(), String> {
@@ -813,6 +830,17 @@ mod tests {
             assert_eq!(cx.global::<OpenChat>().0, None);
             assert_eq!(cx.global::<UpdateProgress>().0, Some((10, Some(40))));
         });
+    }
+
+    #[gpui::test]
+    fn a_motion_preference_change_reaches_gpui(cx: &mut TestAppContext) {
+        let (host, mailbox, _keeper, cx) = open(cx, false);
+        for reduced in [true, false] {
+            host.desktop.reduce_motion.store(reduced, Ordering::SeqCst);
+            assert!(mailbox.request(Request::RefreshMotion));
+            cx.run_until_parked();
+            cx.update(|_, cx| assert_eq!(cx.reduce_motion(), reduced));
+        }
     }
 
     #[gpui::test]

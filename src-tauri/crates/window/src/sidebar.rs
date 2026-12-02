@@ -273,8 +273,6 @@ impl Render for Sidebar {
                 .gap(u(4.))
                 .py(u(4.))
                 .bg(p.surface)
-                .border_r_1()
-                .border_color(p.frame)
                 .child(
                     div()
                         .id("sidebar-pin")
@@ -381,8 +379,6 @@ impl Render for Sidebar {
             .flex_col()
             .flex_none()
             .bg(p.surface)
-            .border_r_1()
-            .border_color(p.frame)
             // A source list's heading: small, dim capitals on the list's
             // own ground.
             .child(
@@ -401,16 +397,12 @@ impl Render for Sidebar {
                     .child(format!("CHATS · BOARD {}", board_label(board))),
             )
             .child(
-                div()
-                    .id("chat-list")
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .bg(p.well)
-                    .children(sections)
-                    .children(empty),
+                crate::kit::scroll(
+                    "chat-list",
+                    &p,
+                    div().flex_1().min_h_0().flex().flex_col().bg(p.well).children(sections).children(empty),
+                )
+                .gutter_on_overflow(),
             )
             // What the list does, at its foot: New chat the gel, and the
             // button that folds the sidebar to its strip.

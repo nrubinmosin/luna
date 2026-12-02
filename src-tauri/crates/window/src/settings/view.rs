@@ -350,10 +350,9 @@ impl Render for SettingsPanel {
             .flex_none()
             .w(u(170.))
             .py(u(4.))
-            .bg(p.well)
-            .rounded(u(ui::R_FRAME - 2.))
-            .border_1()
-            .border_color(p.frame)
+            .bg(p.ground)
+            .rounded(u(ui::R_CARD))
+            .shadow(ui::sunk_deep(&p))
             .children(Page::ALL.map(|page| {
                 let chosen = page == self.page;
                 let id = format!("settings-page-{}", page.key());
@@ -373,16 +372,16 @@ impl Render for SettingsPanel {
             Page::Updates => self.updates(&p, cx),
         };
         let error = self.error.as_ref().filter(|(page, _)| *page == self.page).map(|(_, e)| ui::alert(&p, Tone::Trouble, e.clone()));
-        let body = div().flex().flex_1().min_h_0().gap(u(10.)).p(u(8.)).child(nav).child(
+        let body = div().flex().flex_1().min_h_0().gap(u(10.)).p(u(8.)).child(nav).child(ui::scroll(
+            "settings-scroll",
+            &p,
             div()
-                .id("settings-scroll")
                 .flex_1()
                 .min_w_0()
-                .overflow_y_scroll()
                 .child(div().font_weight(FontWeight::BOLD).text_size(u(14.)).child(self.page.title()))
                 .children(error)
                 .child(page),
-        );
+        ));
         let frame = ui::frame(&p, "settings", "Settings", u(820.), close, body).h(u(600.)).relative();
         match self.ask.clone() {
             Some(ask) => frame.child(self.question(ask, &p, cx).render(&p, "settings-ask")),
@@ -416,7 +415,9 @@ impl SettingsPanel {
             })
             .collect();
         let system = scale::system();
-        let mut about = "Everything in the window, the terminals included. Ctrl+= and Ctrl+- step it, Ctrl+0 goes back to 100%.".to_owned();
+        let key = crate::keys::primary_modifier();
+        let mut about =
+            format!("Everything in the window, the terminals included. {key}+= and {key}+- step it, {key}+0 goes back to 100%.");
         if (system - 1.).abs() > 0.01 {
             about.push_str(&format!(" The system's text size, {:.0}%, is on top of it.", system * 100.));
         }

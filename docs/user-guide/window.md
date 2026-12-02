@@ -3,14 +3,16 @@
 Luna's native window has a sidebar of chats, a board of terminal panes and a
 status bar. The title bar holds the board controls, Menu and the theme switch. Drag it
 to move the window or double-click it to maximize. The window uses Cascadia
-Mono and offers light, dark and system themes. Screen readers are unsupported.
+Mono and offers light, dark and system themes. On Windows and macOS Luna
+follows the system preference for reduced motion. Screen readers are unsupported.
 
 **Size.** The window follows the display's scaling (Windows' "Scale" for each
 monitor, including a move to a monitor with another), and on Windows its
 "Text size" (Settings, Accessibility) as well, as the 0.19 window did. On
 top of both, **Window scale** in Settings (80% to 250%, 100% to start)
 makes everything in the window bigger or smaller, the terminals included:
-Ctrl+= (or Ctrl++) and Ctrl+- step it, Ctrl+0 puts it back to 100%. The
+Ctrl+= (or Ctrl++) and Ctrl+- step it, Ctrl+0 puts it back to 100% (Cmd on
+macOS). The
 choice is kept with the chat list and applies at once; each terminal
 measures its cells again and the CLI is told its new size. A change to
 Windows' text size applies the next time the window is brought to the front.
@@ -221,16 +223,16 @@ peek whatever has the keyboard. The peek's top line says which it is now.
 | Keys | Action |
 | --- | --- |
 | Ctrl+N / Ctrl+Shift+N | new chat / quick chat |
-| Ctrl+Shift+1..4 | layout |
+| Ctrl+Shift+1..4 (Cmd+Option+1..4 on macOS) | layout |
 | Ctrl+1..4 | the keyboard into that pane; with one pane, that chat of the list |
 | Alt+1..4 | hold the chat in that pane up over the board (the peek); the same key again puts it back |
 | Ctrl+Shift+W | the next chat waiting for you |
 | Ctrl+Tab | the next board with chats in its sidebar, wrapping from V to I. Chats in folded folders count. If no other board has chats, stay on the current board. Ctrl+Shift+Tab is Claude Code's. |
 | Esc | close a menu, a rename, or a peek whose terminal you have not clicked or typed in; otherwise it goes to the CLI |
 | Shift+Esc | close the peek |
-| Ctrl+= or Ctrl++ / Ctrl+- / Ctrl+0 | window scale a step up / a step down / back to 100% (Ctrl+0 by the key, as the digits) |
+| Ctrl+= or Ctrl++ / Ctrl+- / Ctrl+0 (Cmd on macOS) | window scale a step up / a step down / back to 100% |
 
-The digits are the keys of the digit row (or the keypad) whatever your
+On Windows the digits are the keys of the digit row (or the keypad) whatever your
 keyboard layout prints on them: on a French keyboard, Ctrl+1 is Ctrl with
 the `&` key. A key that means nothing at the moment (Ctrl+3 with two panes,
 Alt+2 with one pane or an empty second pane, Esc with nothing up) goes to

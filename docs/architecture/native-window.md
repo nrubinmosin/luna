@@ -355,8 +355,11 @@ the bar records where its drag area and buttons were laid out
 to make them control areas in every frame; before, a frame drawn for a
 terminal alone left none, and a click on close only took the keyboard off
 the terminal. Elsewhere the drag area starts the move and a
-double-click zooms. On macOS the system's traffic lights take the buttons'
-place. Below 980 px (`title_bar::COMPACT_BELOW`) the bar is compact: the
+double-click zooms. `kit::native_controls()` selects macOS's AppKit traffic
+lights on the left. Windows and Linux draw minimize, maximize (restore
+while maximized) and close on the right. The Linux close button and the
+system close both go through Luna's desktop close handler. Below 980 px
+(`title_bar::COMPACT_BELOW`) the bar is compact: the
 captions "Board" and "Panes" go, Auto-tile shows its state by its face
 alone and the theme button names the choice alone ("System", "Light",
 "Dark"), so the whole bar (about 930 px full, 810 compact) keeps every button
@@ -1748,53 +1751,95 @@ stands for the folder the picker would return.
 ## Theme and font
 
 Two palettes (`theme.rs`) from Gruvbox's hard contrast, dark and light
-(ADR-0036): warm grounds (dark on `#1d2021`/`#282828`/`#32302f`, light on
-`#f9f5d7`/`#f2e5bc`/`#ebdbb2`), Gruvbox's bright accents as status fills with
-its darkest ground as text on them; every color is exactly Gruvbox's (a test
-holds it). Every part is the kit's (`kit/`, below):
-buttons rounded and lit from above with glass on their upper half and a
-small shadow, a choice that is on (a board, a layout, the active pane's
-bar, the active chat's row) in Gruvbox's faded blue as a gel, status chips
-as capsules and dots, bars on a gradient, fields sunken and rounded. Body text is at 7:1 or better, text
-on a status fill and on the gel at 4.5:1 (a test holds them). The theme is system, light or dark, as on the page, and system
-follows the window's appearance. The import takes 0.19's `luna.theme`
-(the same three names) where `window.json` keeps no theme, and the window
-shows it at once (`ThemeTaken`, `Shell::take_imported`) unless the theme
-button was pressed meanwhile. gpui-component's theme is set to match
-(colors, the buttons' rounding, no shadow, no motion, a steady caret), for the
-widgets of it the window hosts later.
+(ADR-0036), on a tone ladder in which every level reads against the one
+below: dark, ground `#1d2021` → region `#282828` → card `#32302f`; light,
+window ground `#f9f5d7` → region `#ebdbb2` → card, pane and terminal
+`#fbf1c7` (a warm bg0, the terminal's background too). A row, a list item
+or a menu line under the pointer steps to bg2 (`Palette::raise`), nothing
+else. Gruvbox's bright accents are the status fills, with its darkest
+ground as text on them; every color is exactly Gruvbox's (a test holds it),
+shadows, glosses and fades being black or white (or a palette color) at an
+opacity. Every part is the kit's (`kit/`, below): Mac OS X Snow Leopard's
+Aqua. Body text is at 7:1 or better, text on a status fill and on the gel
+at 4.5:1 (a test holds them). The theme is system, light or dark, as on the
+page, and system follows the window's appearance. The import takes 0.19's
+`luna.theme` (the same three names) where `window.json` keeps no theme, and
+the window shows it at once (`ThemeTaken`, `Shell::take_imported`) unless
+the theme button was pressed meanwhile. gpui-component's theme is set to
+match (colors, the buttons' rounding, no shadow, no motion, a steady caret,
+its scrollbar's colors), for the widgets of it the window hosts: fields and
+the editor.
 
-Motion is the window's own (`motion.rs`, ADR-0036): a dialog fades in with
+Nothing is ruled off with a line. A level is told from the one below by its
+tone and a soft shadow (a card, a pane, a menu, a dialog), by an inset
+shadow and a thin soft ring (a well: a field, a track, a checkbox off, a
+list's ground), or by a fade line (`kit::fade`: a hairline whose ends fade
+out, between a section's heading and its rows). The radius ladder is the
+window 8 (the OS's) > region 14 (a dialog, a panel) > pane and card 10 >
+inner well, row, header 6 > selection bar and control 5 > capsule; a child
+that hugs its parent's corner takes the parent's radius less its padding.
+
+Motion is the window's own (`motion.rs`, ADR-0036). A dialog fades in with
 its scrim (`fade_in`), a panel's question comes down as a sheet and the
 status bar's panels rise into place (`come_in`), each once, in 180 ms, as
-it first appears. They are gpui's one-shot animations, which ask for frames
-only while they run, so an idle window still draws nothing; nothing loops.
-The shots set `reduce_motion` and catch each at its end; the tests get none.
-A button, segment, sidebar row or the status bar's raised fields carries a
-glow (`glow.rs`): an element laid over its face under the label, which
-brightens it under the pointer and darkens it while the left button is
-held, easing over 120 ms. It keeps where it stands in its element state,
-keyed by the control's id, asks for a frame only while a change eases and
-redraws its view only when the hover or the press changes, so it handles
-no click and lets every event through.
+it first appears (gpui's one-shot animations). The controls' answer to the
+pointer is `glow.rs`'s `Face`, an element that paints the control's face
+itself and eases it over the mockups' durations and curves (the "Motion"
+table: ease-out `cubic-bezier(.2,.7,.2,1)`, spring `(.34,1.56,.64,1)`,
+ease-in; `motion::Curve`): a gel lifts 1 px and its glow and caustic
+brighten (140 ms), sinks and loses its gloss while the left button is held
+(60 ms in, 140 out); a capsule swells (160 ms, spring); a chosen segment, a checkbox and a radio pop (200 ms) and a check
+mark springs in; a toggle's knob slides (160 ms) and widens while held; a
+drop-down's caret turns (180 ms); a list row steps to its hover fill
+(100 ms, linear). The face is the control's first
+child and the label draws over it. It keeps where it stands in its element
+state, keyed by the control's id, asks for a frame only while a change
+eases and redraws its view only when the hover or the press changes, so it
+handles no click and lets every event through, and an idle window still
+draws nothing; nothing loops. The shots set `reduce_motion` and catch each
+change at its end; the tests get none. (The working dot's pulse and the
+prompt's cursor blink of the mockup's table are not carried over: both
+would draw frames for as long as they last.)
 
 The kit (`kit/`) is the one place a face is painted. `paint.rs` holds the
-tokens: a control's height (20, 16 for a small one), its rounding (5, 7
-for a window inside the window), the gloss (a face lit from above), the
-glass (white over the upper half, following the face's outline, so a
-capsule's stays inside its round ends) and the shadows (lifted, cast,
-sunk). The components: `Button` (plain, the gel, the red gel for what
-destroys, on, disabled, small) and `Segmented`; `checkbox` and
-`radio`, the gel with a tick or a dot when on; `Dropdown`, a raised face
-with the choice and ▾ whose list is a `menu`; `menu`, a rounded window
-whose lines light in the gel under the pointer, with a tick, a heading and
-a rule; `list`, the source list of the sidebar, Settings' pages,
-the Library and the new-chat dialog's folders; `field` and `well`, sunken;
-`capsule`, `badge` and `dot`; `frame` with its close box and `Confirm`'s
-sheet; `alert`, `meter`, `section`, `note`, `row` and the tooltips (`tip`).
-Each interactive one carries the glow. A test (`kit::tests`) refuses a
-gradient or a shadow built outside the kit, and the `kit` shot shows every
-part at once in both themes (`kit/gallery.rs`, the shots' build only).
+tokens: the control's height (22; 16 for a small one), the radius ladder,
+the shadows (a card's, a well's, a dialog's, a menu's, under a bar) and the
+`Gel`: the Aqua lozenge's colors for each use (neutral, the blue gel for
+what is chosen or main, the red one, the status fills, Claude Code's
+orange, Codex's gray). `glow.rs` paints a gel as the recipe has it: a body
+at 95% that is deep at its top edge, steps to a deeper band at the half and
+lightens toward the bottom (the silhouette painted twice, under a mask of
+each half, which gpui's two-stop gradients need), a white gloss capsule over
+the upper half, a caustic pooled inside the bottom edge, a rim one shade
+darker and a tight drop shadow beside one tinted with the gel's own color.
+The components: `Button` (plain, the gel, the red gel, flat, on, disabled,
+small) and `Segmented` (flat segments in a well, the chosen one a gel that
+pops); `check`, `radio` and `switch`, drawn, never a font's glyph;
+`stepper`; `Dropdown`, a sunken field with the choice and a caret whose list
+is a `menu`; `menu`, a rounded window whose hover changes the selection
+background and text color together, with a tick, a heading and a fade
+line. The hover gradient and the theme-specific red for destructive text
+meet 4.5:1 contrast with their text and surface, respectively. `list` is the
+source list of the sidebar, Settings' pages, the Library and the new-chat
+dialog's folders, whose chosen row is Snow Leopard's selection bar (a blue
+gradient, a lighter line along its top, inset 2 px from the list's edges,
+gray while the window is not the active one: `Palette::active`); `field` and
+`well`, sunken; `capsule`, `badge` and `dot`; `frame` with its close box and
+`Confirm`'s sheet; `card`, `alert`, `meter`, `section`, `note`, `row`, the
+tooltips (`tip`) and the window's controls (`window_controls`:
+`native_controls()`, the seam that selects AppKit's traffic lights;
+`control`, one button, a clear glyph, a rounded tonal step under the
+pointer and the red accent on close). Layout tooltips and scale help use
+the primary modifier from `keys.rs`, shared with their bindings. `scroll` is the Aqua
+scrollbar of every scrolling area the window has: an inset well for a
+track, a gray gel thumb, thin while idle, wider while the pointer is over
+the lane and blue while dragged, in a gutter beside the content. The
+sidebar reserves that gutter while its scrollbar is visible. Long
+menus and drop-downs use the same scrollbar. The wheel scrolls as gpui's
+own does and a handle can be kept with `.tracked`.
+A test (`kit::tests`) refuses a gradient or a shadow built outside the kit,
+and the `kit` shot shows every part at once in both themes
+(`kit/gallery.rs`, the shots' build only).
 
 One font for the whole window, Cascadia Mono, carried in the exe
 (`font.rs`, `include_bytes!`) so macOS draws the same letters: the static
@@ -2044,3 +2089,22 @@ its graph, and gpui-pre-platform's `font-kit` feature gives it CoreText
 (without it no glyph is drawn) and `runtime_shaders` compiles the Metal
 shaders at startup. Linux compiles and runs the tests, with no window system
 of its own: gpui's X11 and Wayland backends are not turned on.
+
+### Platform gaps
+
+What the window still assumes of Windows, left for the Fedora and macOS
+work:
+
+- Windows uses system hit testing for caption buttons. macOS reserves room
+  for AppKit's traffic lights. Linux uses GPUI's minimize and zoom methods
+  and shares Luna's native close handler. The real Linux compositor paths
+  await a build with the X11 and Wayland backends.
+- Layout uses Cmd+Option+1–4 on macOS to avoid the system's screenshot
+  shortcuts, and Ctrl+Shift+1–4 on Windows and Linux. Scale uses Cmd on
+  macOS and Ctrl on Windows and Linux.
+  Windows resolves digits by their physical keys. The other platforms use
+  the names GPUI receives from the keyboard layout.
+- The desktop host reads Windows' client-area animation setting and
+  AppKit's Reduce Motion setting at startup and after their change
+  notifications. The Linux build uses GPUI's default while it has no
+  GTK/GNOME settings-change integration.
