@@ -43,6 +43,7 @@ pub mod status;
 mod term;
 mod theme;
 mod title_bar;
+mod viewer;
 pub mod workspace;
 
 #[cfg(test)]
@@ -54,7 +55,7 @@ mod tests;
 
 pub use desktop::{Desktop, Request};
 pub use dto::ThemePref;
-pub use host::{Answer, Host, Inbox, Mailbox, OutputSink, cmd, event, mailbox};
+pub use host::{Answer, FileRead, Host, Inbox, Mailbox, OutputSink, cmd, event, mailbox};
 pub use import::{chat_list_size, import_lost, reads_old_prefs_again};
 #[cfg(feature = "shots")]
 pub use shots::{bench, run as shots};

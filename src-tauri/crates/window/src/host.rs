@@ -19,7 +19,13 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 /// A command's answer, or why there is none.
-pub type Answer = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+pub type Answer<T = Value> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
+
+/// A viewer snapshot and a check tied to its admitted folder and file name.
+pub struct FileRead {
+    pub contents: Value,
+    pub modified: Option<Box<dyn Fn() -> Answer + Send + Sync>>,
+}
 
 /// What the window asks of the app: its commands, and the desktop's
 /// services (desktop.rs).
@@ -28,6 +34,11 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
     /// the answer is there, and the window waits for it on a task, never on
     /// its thread.
     fn call(&self, cmd: &str, args: Value) -> Answer;
+
+    fn read_text_file(self: Arc<Self>, path: String) -> Answer<FileRead> {
+        let answer = self.call(cmd::READ_TEXT_FILE, serde_json::json!({ "path": path }));
+        Box::pin(async move { Ok(FileRead { contents: answer.await?, modified: None }) })
+    }
 
     /// Keystrokes, resizes and the window's own settings: handed over on the
     /// window's thread in the order they come, never answered. An error says
@@ -116,10 +127,9 @@ pub mod cmd {
     /// name }]`, as `event::PTY_REMOVING` lists them: asked as a core comes
     /// up, a window having heard none of the events before it.
     pub const WORKTREE_REMOVALS: &str = "worktree_removals";
-    /// `{ path }`, answered with whether the viewer can read it as local text.
-    pub const CHECK_FILE_LINK: &str = "check_file_link";
     /// `{ path }`, answered with `{ text, lineCount, modified, encodingNote }`.
     pub const READ_TEXT_FILE: &str = "read_text_file";
+    pub const OPEN_TEXT_FILE_FOLDER: &str = "open_text_file_folder";
     /// `{ id }`: the saved chat's checked launch path, display name and
     /// whether that path is in a linked worktree.
     pub const PANE_REPOSITORY: &str = "pane_repository";
@@ -143,8 +153,8 @@ pub mod cmd {
         SESSIONS_META,
         SAVED_TITLE,
         WORKTREE_REMOVALS,
-        CHECK_FILE_LINK,
         READ_TEXT_FILE,
+        OPEN_TEXT_FILE_FOLDER,
         PANE_REPOSITORY,
         OPEN_PANE_FOLDER,
     ];

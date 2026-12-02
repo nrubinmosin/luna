@@ -40,6 +40,8 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features =
 # settings use JSON and TOML highlighting. The grammars are C, compiled by
 # clang-cl on Windows.
 gpui-component = { version = "=0.10.0", features = ["tree-sitter-markdown", "tree-sitter-toml"] }
+# The pinned renderer's native link and heading colors.
+gpui-base = "=0.10.0"
 # The clock times the panels say (a limit's reset, a check's), on the local
 # zone; the version the app already links.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

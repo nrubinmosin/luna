@@ -67,8 +67,8 @@ const OWN: &[(&str, Command)] = &[
         Ok(Value::Array(listed))
     }),
     ("saved_title", saved_title),
-    (luna_window::cmd::CHECK_FILE_LINK, files::check_file_link),
     (luna_window::cmd::READ_TEXT_FILE, files::read_text_file),
+    (luna_window::cmd::OPEN_TEXT_FILE_FOLDER, files::open_text_file_folder),
     (luna_window::cmd::PANE_REPOSITORY, pane_folder::repository),
     (luna_window::cmd::OPEN_PANE_FOLDER, pane_folder::open),
     ("update_check", desktop::update_check),
@@ -133,17 +133,12 @@ pub(crate) struct NativeHost;
 
 impl Host for NativeHost {
     fn call(&self, cmd: &str, args: Value) -> Answer {
-        let (tx, rx) = futures::channel::oneshot::channel();
         let what = cmd.to_owned();
-        let spawned = std::thread::Builder::new().name("luna-window-call".into()).spawn(move || {
-            let answer = dispatch(&what, args);
-            let _ = tx.send(answer);
-        });
-        let cmd = cmd.to_owned();
-        Box::pin(async move {
-            spawned.map_err(|e| format!("cannot run {cmd}: {e}"))?;
-            rx.await.unwrap_or_else(|_| Err(format!("{cmd} ended without an answer")))
-        })
+        off_thread(cmd, move || dispatch(&what, args))
+    }
+
+    fn read_text_file(self: Arc<Self>, path: String) -> Answer<luna_window::FileRead> {
+        off_thread(luna_window::cmd::READ_TEXT_FILE, move || files::read_watched(&path))
     }
 
     fn send(&self, cmd: &str, args: Value) -> Result<(), String> {
@@ -156,6 +151,18 @@ impl Host for NativeHost {
     fn route_output(&self, session: &str, sink: Option<Arc<dyn OutputSink>>) {
         outputs().route(session, sink);
     }
+}
+
+fn off_thread<T: Send + 'static>(cmd: &str, work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Answer<T> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let spawned = std::thread::Builder::new().name("luna-window-call".into()).spawn(move || {
+        let _ = tx.send(work());
+    });
+    let cmd = cmd.to_owned();
+    Box::pin(async move {
+        spawned.map_err(|e| format!("cannot run {cmd}: {e}"))?;
+        rx.await.unwrap_or_else(|_| Err(format!("{cmd} ended without an answer")))
+    })
 }
 
 /// The sinks the window routed sessions' output to (`Host::route_output`),

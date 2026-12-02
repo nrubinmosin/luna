@@ -81,61 +81,49 @@ fn open(cx: &mut TestAppContext) -> Pane<'_> {
 }
 
 #[gpui::test]
-fn terminal_file_links_check_only_on_a_completed_modified_click(cx: &mut TestAppContext) {
+fn terminal_file_links_read_only_on_a_completed_modified_click(cx: &mut TestAppContext) {
     let mut p = open(cx);
     let file = if cfg!(windows) { "C:/work/notes.txt" } else { "/work/notes.txt" };
     let path: PathBuf = std::path::Path::new(file).components().collect();
     let url = if cfg!(windows) { "file:///C:/work/notes.txt" } else { "file:///work/notes.txt" };
-    p.host.defer(cmd::CHECK_FILE_LINK);
-    let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let view = p.view.clone();
-    let _events = p.cx.update(|_, cx| {
-        let opened = opened.clone();
-        cx.subscribe(&view, move |_, event: &super::OpenFile, _| opened.borrow_mut().push((event.path.clone(), event.line)))
-    });
+    p.host.defer(cmd::READ_TEXT_FILE);
+    let viewer = p.view.read_with(p.cx, |view, _| view.models.viewer.clone());
     // Luna runs Claude Code's full-screen renderer on the alternate screen.
     p.output(format!("\x1b[?1049h\x1b]8;;{url}\x07notes\x1b]8;;\x07\r\n").as_bytes());
     let position = p.at(2., 0.);
     let modifier = link_modifier();
     p.cx.simulate_event(gpui::MouseMoveEvent { position, modifiers: Modifiers::none(), pressed_button: None });
-    assert!(p.host.calls_of(cmd::CHECK_FILE_LINK).is_empty());
+    assert!(p.host.calls_of(cmd::READ_TEXT_FILE).is_empty());
     p.cx.simulate_event(gpui::ModifiersChangedEvent { modifiers: modifier, ..Default::default() });
-    assert!(p.host.calls_of(cmd::CHECK_FILE_LINK).is_empty());
-    p.cx.executor().advance_clock(super::LINK_NOTICE);
+    assert!(p.host.calls_of(cmd::READ_TEXT_FILE).is_empty());
     p.cx.run_until_parked();
-    assert!(p.host.calls_of(cmd::CHECK_FILE_LINK).is_empty());
+    assert!(p.host.calls_of(cmd::READ_TEXT_FILE).is_empty());
     p.cx.simulate_mouse_down(position, MouseButton::Left, modifier);
-    assert!(opened.borrow().is_empty());
+    assert!(viewer.read_with(p.cx, |viewer, _| viewer.opened().is_none()));
     let away = p.at(8., 0.);
     p.cx.simulate_mouse_up(away, MouseButton::Left, modifier);
-    assert!(opened.borrow().is_empty());
-    assert!(p.host.calls_of(cmd::CHECK_FILE_LINK).is_empty());
+    assert!(viewer.read_with(p.cx, |viewer, _| viewer.opened().is_none()));
+    assert!(p.host.calls_of(cmd::READ_TEXT_FILE).is_empty());
     p.cx.simulate_mouse_down(position, MouseButton::Left, modifier);
     p.cx.simulate_mouse_up(position, MouseButton::Left, modifier);
-    assert_eq!(p.host.calls_of(cmd::CHECK_FILE_LINK), vec![json!({"path": path})]);
-    assert!(opened.borrow().is_empty());
-    assert!(p.host.resolve(cmd::CHECK_FILE_LINK, Ok(Value::Null)));
+    assert_eq!(p.host.calls_of(cmd::READ_TEXT_FILE), vec![json!({"path": path})]);
+    assert!(p.host.resolve(cmd::READ_TEXT_FILE, Ok(json!({"text": "notes"}))));
     p.cx.run_until_parked();
-    assert_eq!(&*opened.borrow(), &[(path.to_str().unwrap().to_owned(), None)]);
-    assert_eq!(p.view.read_with(p.cx, |view, _| view.link_notice), Some("File viewer comes in a later build"));
+    viewer.read_with(p.cx, |viewer, _| assert_eq!(viewer.opened(), Some((path.to_str().unwrap(), None, None))));
     assert!(p.host.calls_of("open_file").is_empty());
 
-    let checks = p.host.calls_of(cmd::CHECK_FILE_LINK).len();
+    let reads = p.host.calls_of(cmd::READ_TEXT_FILE).len();
     p.output(format!("{file}:77\r\n").as_bytes());
     let missing = p.at(3., 1.);
     p.cx.simulate_event(gpui::MouseMoveEvent { position: missing, modifiers: modifier, pressed_button: None });
     p.cx.run_until_parked();
-    assert_eq!(p.host.calls_of(cmd::CHECK_FILE_LINK).len(), checks);
+    assert_eq!(p.host.calls_of(cmd::READ_TEXT_FILE).len(), reads);
     p.cx.simulate_mouse_down(missing, MouseButton::Left, modifier);
     p.cx.simulate_mouse_up(missing, MouseButton::Left, modifier);
-    assert_eq!(p.host.calls_of(cmd::CHECK_FILE_LINK).len(), checks + 1);
-    assert!(p.host.resolve(cmd::CHECK_FILE_LINK, Err("file does not exist".into())));
+    assert_eq!(p.host.calls_of(cmd::READ_TEXT_FILE).len(), reads + 1);
+    assert!(p.host.resolve(cmd::READ_TEXT_FILE, Err("file does not exist".into())));
     p.cx.run_until_parked();
-    assert_eq!(opened.borrow().len(), 1);
-    assert_eq!(p.view.read_with(p.cx, |view, _| view.link_notice), Some("File is missing or cannot be displayed"));
-    p.cx.executor().advance_clock(super::LINK_NOTICE);
-    p.cx.run_until_parked();
-    assert_eq!(p.view.read_with(p.cx, |view, _| view.link_notice), None);
+    viewer.read_with(p.cx, |viewer, _| assert_eq!(viewer.opened(), Some((path.to_str().unwrap(), Some(77), Some("file does not exist")))));
 }
 
 fn link_modifier() -> Modifiers {
@@ -153,7 +141,7 @@ fn terminal_file_links_resolve_relative_paths_against_the_start_folder(cx: &mut 
     let view = p.view.clone();
     p.cx.update(|_, cx| view.update(cx, |pane, _| pane.spec.args["folder"] = json!("/elsewhere")));
     p.output(b"reference.txt:25:7\r\n");
-    p.host.answer(cmd::CHECK_FILE_LINK, Value::Null);
+    p.host.answer(cmd::READ_TEXT_FILE, json!({"text": "line"}));
     let modifiers = link_modifier();
     let position = p.at(3., 0.);
     let spec = spec(Provider::Claude);
@@ -165,7 +153,7 @@ fn terminal_file_links_resolve_relative_paths_against_the_start_folder(cx: &mut 
     p.cx.simulate_mouse_down(position, MouseButton::Left, modifiers);
     p.cx.simulate_mouse_up(position, MouseButton::Left, modifiers);
     p.cx.run_until_parked();
-    assert_eq!(p.host.calls_of(cmd::CHECK_FILE_LINK), vec![json!({ "path": expected })]);
+    assert_eq!(p.host.calls_of(cmd::READ_TEXT_FILE), vec![json!({ "path": expected })]);
 }
 
 #[gpui::test]
@@ -196,7 +184,7 @@ fn terminal_file_links_wrap_and_scroll_the_full_target_in_a_narrow_pane(cx: &mut
     assert_eq!(offset, shown.len().div_ceil(cols) - rows);
     let last = super::element::link_preview_lines(&shown, shape, offset).collect::<String>();
     assert_eq!(last, shown[offset * cols..]);
-    assert!(p.host.calls_of(cmd::CHECK_FILE_LINK).is_empty());
+    assert!(p.host.calls_of(cmd::READ_TEXT_FILE).is_empty());
 }
 
 impl Pane<'_> {

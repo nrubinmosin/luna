@@ -116,6 +116,18 @@ impl FakeHost {
 }
 
 impl Host for FakeHost {
+    fn read_text_file(self: Arc<Self>, path: String) -> Answer<crate::FileRead> {
+        let answer = self.call(cmd::READ_TEXT_FILE, json!({ "path": path }));
+        Box::pin(async move {
+            let contents = answer.await?;
+            let modified = contents
+                .get("modified")
+                .is_some()
+                .then(|| Box::new(move || self.call("test_file_modified", Value::Null)) as Box<dyn Fn() -> Answer + Send + Sync>);
+            Ok(crate::FileRead { contents, modified })
+        })
+    }
+
     fn call(&self, cmd: &str, args: Value) -> Answer {
         self.calls.lock().unwrap().push((cmd.to_owned(), args.clone()));
         if let Some(why) = self.failures.lock().unwrap().get(cmd).cloned() {
@@ -227,6 +239,7 @@ impl Scene {
             crate::panels::demo::account_editor(&host, self.name);
         }
         crate::dialogs::demo::answer_all(&host);
+        crate::viewer::demo::answer(&host, self.name);
         if let Some((state, _)) = crate::state::WindowState::read(&self.kept["saved"]) {
             host.respond(cmd::PANE_REPOSITORY, move |arg| {
                 let Some(id) = arg["id"].as_str() else { return Value::Null };
@@ -681,6 +694,13 @@ pub fn scenes() -> Vec<Scene> {
             aside,
         ]);
         out.extend(crate::status::demo::scenes(theme));
+        for (name, act) in crate::viewer::demo::scenes() {
+            let pinned = matches!(name, "viewer-narrow-board" | "viewer-stress-board");
+            let state = chats_state(if pinned { 1 } else { 2 }, pinned);
+            let mut scene = chats(name, state);
+            scene.window_act = Some(act);
+            out.push(scene);
+        }
         for (name, drive) in crate::panels::demo::scenes().into_iter().chain(crate::dialogs::demo::scenes()) {
             let mut scene = Scene { drive, ..one(name, up.clone(), vec![]) };
             match name {

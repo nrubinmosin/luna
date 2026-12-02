@@ -62,7 +62,7 @@ impl<E: StatefulInteractiveElement> Tipped for E {}
 /// wrap and a long name or path would run out of the window. The text gets
 /// a width of its own: its widest line's, at most `TIP_MAX` and the
 /// window's width less the frame, and wraps there.
-fn tip(p: &Palette, lines: Vec<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+pub(crate) fn tip(p: &Palette, lines: Vec<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let p = *p;
     move |window, cx| {
         #[cfg(test)]

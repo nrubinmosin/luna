@@ -4219,6 +4219,7 @@ dependencies = [
  "alacritty_terminal",
  "chrono",
  "futures",
+ "gpui-base",
  "gpui-component",
  "gpui-pre",
  "gpui-pre-platform",

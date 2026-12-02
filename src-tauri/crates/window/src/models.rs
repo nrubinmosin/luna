@@ -180,6 +180,7 @@ pub struct Models {
     pub workspace: Entity<Workspace>,
     /// What the status bar and the orphan line show (status/).
     pub status: Entity<Vitals>,
+    pub(crate) viewer: Entity<crate::viewer::Viewer>,
     /// The window's own focus, where the keyboard is when no terminal has
     /// it: the window's keys (keys.rs) are bound in its context, which a key
     /// reaches only from something focused inside it.
@@ -198,9 +199,10 @@ impl Models {
         let status = cx.new(|cx| Vitals::new(host.clone(), workspace.clone(), core.clone(), panes.clone(), cx));
         let home = cx.focus_handle();
         let shell = cx.new(|_| Shell { pref: theme, system_dark, cycled: false, active: true });
+        let viewer = cx.new(|cx| crate::viewer::Viewer::new(host.clone(), shell.clone(), home.clone(), cx));
         let to = shell.clone();
         cx.subscribe(&workspace, move |_, ThemeTaken(theme), cx| to.update(cx, |s, cx| s.take_imported(*theme, cx))).detach();
-        Models { host, core, shell, workspace, status, home, panes }
+        Models { host, core, shell, workspace, status, viewer, home, panes }
     }
 
     /// The panes showing `session`, the ones gone let go of.

@@ -6,7 +6,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::Read;
-#[cfg(test)]
 use std::path::Path;
 use std::path::{Component, PathBuf};
 
@@ -22,40 +21,80 @@ fn file_path(args: Value) -> Result<String, String> {
     serde_json::from_value::<FileArgs>(args).map(|a| a.path.into()).map_err(|e| format!("bad file path: {e}"))
 }
 
-pub(super) fn check_file_link(args: Value) -> Result<Value, String> {
-    let path = file_path(args)?;
-    without_drive_dialogs(|| text_bytes(&path))?;
-    Ok(Value::Null)
+pub(super) fn read_text_file(args: Value) -> Result<Value, String> {
+    read_watched(&file_path(args)?).map(|read| read.contents)
 }
 
-pub(super) fn read_text_file(args: Value) -> Result<Value, String> {
-    let path = file_path(args)?;
-    let (bytes, modified, encoding) = without_drive_dialogs(|| text_bytes(&path))?;
-    let (text, encoding_note) = match encoding {
+pub(super) fn read_watched(raw: &str) -> Result<luna_window::FileRead, String> {
+    let path = checked_path(raw)?;
+    let name = path.file_name().and_then(|p| p.to_str()).ok_or("not a regular file")?.to_owned();
+    let (dir, bytes, modified, encoding) = without_drive_dialogs(|| {
+        let (_, dir) = hold_parent(&path)?;
+        let (bytes, modified, encoding) = text_bytes(viewer_file(&dir, &name)?)?;
+        Ok::<_, String>((dir, bytes, modified, encoding))
+    })?;
+    let size = bytes.len();
+    let (text, encoding, encoding_note) = match encoding {
         TextEncoding::Utf16 { little_endian } => {
             let text = char::decode_utf16(utf16_words(&bytes[2..], little_endian))
                 .collect::<Result<String, _>>()
                 .map_err(|_| "not a text file")?;
-            let note = if little_endian { "Decoded as UTF-16 LE." } else { "Decoded as UTF-16 BE." };
-            (text, Some(note))
+            let (encoding, note) =
+                if little_endian { ("UTF-16 LE", "Decoded as UTF-16 LE.") } else { ("UTF-16 BE", "Decoded as UTF-16 BE.") };
+            (text, encoding, Some(note))
         }
         TextEncoding::Bytes => {
             let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
             match std::str::from_utf8(bytes) {
-                Ok(text) => (text.to_owned(), None),
+                Ok(text) => (text.to_owned(), "UTF-8", None),
                 Err(_) => (
                     encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes).0.into_owned(),
+                    "Windows-1252",
                     Some("The file is not UTF-8. It is displayed as Windows-1252."),
                 ),
             }
         }
     };
-    Ok(json!({
+    let contents = json!({
         "lineCount": text.lines().count(),
         "text": text,
         "modified": modified.to_string(),
+        "size": size,
+        "encoding": encoding,
         "encodingNote": encoding_note,
-    }))
+    });
+    // The viewer owns this check. It can only reopen the admitted leaf inside
+    // this parent, and dropping it releases the handle once any check ends.
+    let dir = std::sync::Arc::new(dir);
+    let modified = Box::new(move || {
+        let dir = dir.clone();
+        let name = name.clone();
+        super::off_thread("file modification check", move || {
+            without_drive_dialogs(|| {
+                let file = viewer_file(&dir, &name)?;
+                let modified = modified_time(&file.metadata().map_err(|e| e.to_string())?)?;
+                Ok(json!(modified.to_string()))
+            })
+        })
+    });
+    Ok(luna_window::FileRead { contents, modified: Some(modified) })
+}
+
+pub(super) fn open_text_file_folder(args: Value) -> Result<Value, String> {
+    open_folder(args, crate::desktop::open_directory)?;
+    Ok(Value::Null)
+}
+
+fn open_folder(args: Value, launch: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let path = checked_path(&file_path(args)?)?;
+    let (parent, _held) = without_drive_dialogs(|| hold_parent(&path))?;
+    // The launcher needs a pathname. The file manager resolves that name
+    // again, independently of the held directory we checked.
+    launch(parent)
+}
+
+fn modified_time(meta: &std::fs::Metadata) -> Result<jiff::Timestamp, String> {
+    jiff::Timestamp::try_from(meta.modified().map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
 enum TextEncoding {
@@ -84,14 +123,13 @@ fn text_encoding(bytes: &[u8]) -> Result<TextEncoding, String> {
     Ok(TextEncoding::Bytes)
 }
 
-fn text_bytes(raw: &str) -> Result<(Vec<u8>, jiff::Timestamp, TextEncoding), String> {
-    let file = hold_file(raw)?;
+fn text_bytes(file: File) -> Result<(Vec<u8>, jiff::Timestamp, TextEncoding), String> {
     let meta = file.metadata().map_err(|e| e.to_string())?;
     let too_large = |size| format!("the file is {size} bytes, above the {DISPLAY_MAX}-byte display limit");
     if meta.len() > DISPLAY_MAX {
         return Err(too_large(meta.len()));
     }
-    let modified = jiff::Timestamp::try_from(meta.modified().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let modified = modified_time(&meta)?;
     let mut bytes = Vec::new();
     let mut reader = file.take(DISPLAY_MAX + 1);
     let mut chunk = [0; 16 * 1024];
@@ -142,9 +180,15 @@ fn checked_path(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn hold_file(raw: &str) -> Result<File, String> {
-    let path = checked_path(raw)?;
-    let name = path.file_name().and_then(|p| p.to_str()).ok_or("not a regular file")?;
+fn viewer_file(dir: &Dir, name: &str) -> Result<File, String> {
+    dir.viewer_file(name).map_err(bad_file)?.ok_or("file does not exist".into())
+}
+
+fn bad_file(error: std::io::Error) -> String {
+    format!("not a regular local file: {error}")
+}
+
+fn hold_parent(path: &Path) -> Result<(&Path, Dir), String> {
     let parent = path.parent().ok_or("not a regular file")?;
     let mut parts = parent.components().peekable();
     let mut root = PathBuf::new();
@@ -155,13 +199,12 @@ fn hold_file(raw: &str) -> Result<File, String> {
     if !crate::desktop::volume::local_drive(&root) {
         return Err("the file viewer needs a fixed local drive".into());
     }
-    let bad_file = |e| format!("not a regular local file: {e}");
     let mut dir = Dir::viewer_root(&root).map_err(bad_file)?;
     for part in parts {
         let part = part.as_os_str().to_str().ok_or("invalid path component")?;
         dir = dir.viewer_child(part).map_err(bad_file)?;
     }
-    dir.viewer_file(name).map_err(bad_file)?.ok_or("file does not exist".into())
+    Ok((parent, dir))
 }
 
 fn plain_name(name: &str) -> Result<(), String> {
@@ -210,7 +253,7 @@ mod tests {
     }
 
     fn check(path: &Path) -> bool {
-        check_file_link(json!({"path": path})).is_ok()
+        read_text_file(json!({"path": path})).is_ok()
     }
 
     #[test]
@@ -230,8 +273,18 @@ mod tests {
             std::fs::write(&file, b"one\r\ntw\x80").unwrap();
             let reply = read(&file).unwrap();
             assert_eq!(reply["text"], "one\r\ntw\u{20ac}");
+            assert_eq!(reply["size"], 8);
+            assert_eq!(reply["encoding"], "Windows-1252");
             assert_eq!(reply["lineCount"], 2);
             assert!(reply["modified"].as_str().unwrap().parse::<jiff::Timestamp>().is_ok());
+            let watch = read_watched(file.to_str().unwrap()).unwrap().modified.unwrap();
+            assert_eq!(futures::executor::block_on(watch()).unwrap(), reply["modified"]);
+            drop(watch);
+            open_folder(json!({ "path": root.join("missing.md") }), |parent| {
+                assert_eq!(parent, root);
+                Ok(())
+            })
+            .unwrap();
             assert!(reply["encodingNote"].as_str().unwrap().contains("Windows-1252"));
             for (bytes, text, note) in [
                 (b"\xef\xbb\xbfhi".as_slice(), "hi", None),
@@ -275,6 +328,7 @@ mod tests {
                 .success());
             assert!(read(&link.join("notes.txt")).is_err());
             assert!(!check(&link.join("notes.txt")));
+            assert!(open_folder(json!({ "path": link.join("notes.txt") }), |_| panic!("a reparse path reached the launcher")).is_err());
             #[cfg(windows)]
             std::fs::remove_dir(&link).unwrap();
             #[cfg(unix)]
@@ -284,6 +338,8 @@ mod tests {
             let moved = root.join("after");
             std::fs::create_dir(&folder).unwrap();
             std::fs::write(folder.join("before.txt"), b"original").unwrap();
+            let watched = folder.join("before.txt");
+            let watch = read_watched(watched.to_str().unwrap()).unwrap().modified.unwrap();
             let dir = Dir::viewer_root(&root).unwrap().viewer_child("before").unwrap();
             let mut retained = dir.viewer_file("before.txt").unwrap().unwrap();
             std::fs::rename(folder.join("before.txt"), folder.join("after.txt")).unwrap();
@@ -293,8 +349,17 @@ mod tests {
             drop(retained);
             std::fs::rename(&folder, &moved).unwrap();
             assert!(dir.viewer_file("after.txt").unwrap().is_some());
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(&watched, b"replacement folder").unwrap();
+            assert_eq!(futures::executor::block_on(watch()).unwrap_err(), "file does not exist");
+            std::fs::rename(moved.join("after.txt"), moved.join("before.txt")).unwrap();
+            let modified = modified_time(&std::fs::metadata(moved.join("before.txt")).unwrap()).unwrap();
+            assert_eq!(futures::executor::block_on(watch()).unwrap(), modified.to_string());
+            drop(watch);
             drop(dir);
-            std::fs::remove_file(moved.join("after.txt")).unwrap();
+            std::fs::remove_file(watched).unwrap();
+            std::fs::remove_dir(&folder).unwrap();
+            std::fs::remove_file(moved.join("before.txt")).unwrap();
             std::fs::remove_dir(&moved).unwrap();
         }
         std::fs::remove_file(&file).unwrap();
@@ -317,6 +382,7 @@ mod tests {
         ] {
             assert!(checked_path(path).is_err(), "{path} reached the filesystem");
             assert!(read(Path::new(path)).is_err(), "{path}");
+            assert!(open_folder(json!({ "path": path }), |_| panic!("a device or network path reached the launcher")).is_err());
         }
         #[cfg(unix)]
         {

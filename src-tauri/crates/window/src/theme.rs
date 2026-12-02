@@ -12,6 +12,8 @@ use std::time::Duration;
 
 /// The one text size of the window's chrome, at 100% (scale.rs `text`).
 pub const TEXT_SIZE: Pixels = px(12.);
+/// GPUI resolves this proportional family to the platform UI font and its fallbacks.
+pub(crate) const UI_FONT_FAMILY: &str = ".SystemUIFont";
 
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -203,6 +205,14 @@ impl Palette {
 
     pub fn of(dark: bool) -> Palette {
         if dark { Palette::dark() } else { Palette::light() }
+    }
+
+    pub(crate) fn markdown_link(&self) -> Hsla {
+        c(if self.dark { gb::BRIGHT_BLUE } else { gb::FADED_BLUE })
+    }
+
+    pub(crate) fn markdown_heading(&self) -> Hsla {
+        c(if self.dark { gb::BRIGHT_YELLOW } else { gb::FADED_ORANGE })
     }
 }
 

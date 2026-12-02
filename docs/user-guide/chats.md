@@ -292,6 +292,22 @@ regardless of a later `cd`.
 Quotes can enclose a path with spaces. Luna recognizes
 `path:line:column` and terminal hyperlinks to local files.
 
-Click while holding the key to check whether the file is readable local
-text. Luna shows a short notice for missing or refused files. For a readable
-file, Luna shows the notice that the viewer comes in a later build.
+Click while holding the key to open the file in a read-only panel over the
+board. Text files show line numbers. If the link includes a line number,
+Luna scrolls to it and highlights it. Markdown opens rendered unless the
+link names a line, and you can switch between Rendered and Source.
+
+A link in rendered Markdown can open another local text file in the same
+panel. Relative links use the displayed file's folder. Luna shows a message
+for unsupported links and for files it can't read, including missing files,
+binary files, and files over 2 MiB.
+
+Source wraps long lines and lets you select and copy text. **Ctrl+F**
+(**Cmd+F** on macOS) opens Find when the viewer has keyboard focus and no
+panel or dialog is in front. Find switches rendered Markdown to Source.
+The terminal keeps the shortcut while it has keyboard focus.
+**Open folder** opens the file's parent in the file manager.
+If the file changes on disk, **Reload** refreshes the displayed snapshot.
+
+The terminal keeps the keyboard when the panel opens. Click inside the
+panel to focus it, or use Escape or the close button to dismiss it.

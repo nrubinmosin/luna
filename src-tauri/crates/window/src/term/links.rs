@@ -183,6 +183,10 @@ fn target(text: &str, folder: &str) -> Option<(String, Option<u32>)> {
         return Some((file_uri(text)?, None));
     }
     let (name, line) = location(text);
+    Some((local_path(name, folder)?, line))
+}
+
+fn local_path(name: &str, folder: &str) -> Option<String> {
     if name.contains("://")
         || network_name(name)
         || name.ends_with(std::path::is_separator)
@@ -211,7 +215,48 @@ fn target(text: &str, folder: &str) -> Option<(String, Option<u32>)> {
         return None;
     }
     let clean: PathBuf = path.components().collect();
-    Some((clean.into_os_string().into_string().ok()?, line))
+    clean.into_os_string().into_string().ok()
+}
+
+/// Resolve URL escaping and dot segments before the host's held walk. A
+/// fragment never forms part of the name passed to the reader.
+pub(crate) fn markdown_target(destination: &str, current: &str) -> Result<String, &'static str> {
+    let bad = "This link has an invalid local file path.";
+    let (name, fragment) = destination.split_once('#').map_or((destination, None), |(name, tail)| (name, Some(tail)));
+    if name.is_empty() && fragment.is_some() {
+        return Ok(current.to_owned());
+    }
+    if name.is_empty() || name.len() > MAX_PATH || name.contains(['?', '\\']) || name.chars().any(char::is_control) {
+        return Err(bad);
+    }
+    let uri = file_scheme(name);
+    let name = if uri { name[7..].strip_prefix('/').ok_or("File links cannot name a network authority.")? } else { name };
+    if network_name(name) || (uri && name.starts_with('/')) {
+        return Err("File links cannot name a network authority.");
+    }
+    let drive = cfg!(windows) && matches!(name.as_bytes(), [letter, b':', b'/', ..] if letter.is_ascii_alphabetic());
+    let (mut path, rest) = if drive {
+        (PathBuf::from(&name[..3]), &name[3..])
+    } else if uri && !cfg!(windows) {
+        (PathBuf::from("/"), name)
+    } else if !cfg!(windows) && name.starts_with('/') {
+        (PathBuf::from("/"), &name[1..])
+    } else if uri || name.starts_with('/') || name.contains(':') {
+        return Err("Only local file URIs and paths open in the viewer.");
+    } else {
+        (Path::new(current).parent().ok_or(bad)?.to_path_buf(), name)
+    };
+    for part in rest.split('/') {
+        match decode_component(part).ok_or(bad)?.as_str() {
+            "." => {}
+            ".." if !path.pop() => return Err("This link goes above the filesystem root."),
+            ".." => {}
+            name => path.push(name),
+        }
+    }
+    path.file_name().ok_or(bad)?;
+    let clean: PathBuf = path.components().collect();
+    clean.into_os_string().into_string().map_err(|_| bad)
 }
 
 fn network_name(path: &str) -> bool {
@@ -242,6 +287,11 @@ fn file_uri(uri: &str) -> Option<String> {
 }
 
 fn uri_component(part: &str) -> Option<String> {
+    let decoded = decode_component(part)?;
+    (!matches!(decoded.as_str(), "." | "..")).then_some(decoded)
+}
+
+fn decode_component(part: &str) -> Option<String> {
     let mut bytes = part.bytes();
     let mut decoded = Vec::with_capacity(part.len());
     while let Some(byte) = bytes.next() {
@@ -258,7 +308,7 @@ fn uri_component(part: &str) -> Option<String> {
         }
     }
     let part = String::from_utf8(decoded).ok()?;
-    if matches!(part.as_str(), "" | "." | "..") || (cfg!(windows) && part.contains(':')) || part.chars().any(char::is_control) {
+    if part.is_empty() || (cfg!(windows) && part.contains(':')) || part.chars().any(char::is_control) {
         return None;
     }
     Some(part)

@@ -41,7 +41,7 @@ mod io;
 #[cfg(test)]
 pub(crate) use io::HELD_GAP;
 mod keys;
-mod links;
+pub(crate) mod links;
 mod mouse;
 mod parser;
 pub mod paste;
@@ -120,7 +120,6 @@ const CLI_RESTARTS: u8 = 2;
 /// How long a paste waits for the clipboard: past it, the paste is dropped,
 /// said in the pane, and what waited behind it goes.
 const CLIPBOARD_WAIT: Duration = Duration::from_secs(5);
-const LINK_NOTICE: Duration = Duration::from_secs(3);
 
 /// The most input waiting behind pastes still reading the clipboard: past
 /// it, more is dropped, and said once.
@@ -200,14 +199,6 @@ pub struct Exited {
 }
 
 impl EventEmitter<Exited> for TermPane {}
-
-/// A checked file reference the user opened in the window.
-pub struct OpenFile {
-    pub path: String,
-    pub line: Option<u32>,
-}
-
-impl EventEmitter<OpenFile> for TermPane {}
 
 /// Input waiting behind a paste whose clipboard has not been read yet.
 enum Queued {
@@ -307,8 +298,6 @@ pub struct TermPane {
     link_cell: Option<(usize, usize)>,
     link_preview_scroll: Option<(links::Link, usize)>,
     pressed_link: Option<links::Link>,
-    link_notice: Option<&'static str>,
-    link_notice_timer: Option<Task<()>>,
     scroll_acc: f32,
     /// Files dragged in from outside the window, while they are over the
     /// pane (`drag_moved`).
@@ -376,8 +365,6 @@ impl TermPane {
             link_cell: None,
             link_preview_scroll: None,
             pressed_link: None,
-            link_notice: None,
-            link_notice_timer: None,
             scroll_acc: 0.0,
             dragging: None,
             shown: true,
@@ -1213,36 +1200,6 @@ impl TermPane {
         }
     }
 
-    fn open_file(&self, link: links::Link, cx: &mut Context<Self>) {
-        let answer = self.models.host.call(cmd::CHECK_FILE_LINK, json!({ "path": link.path }));
-        cx.spawn(async move |pane, cx| {
-            let checked = answer.await.is_ok();
-            let _ = pane.update(cx, |pane, cx| {
-                let said = if checked {
-                    cx.emit(OpenFile { path: link.path, line: link.line });
-                    log::info!("Terminal requested the in-app file viewer");
-                    "File viewer comes in a later build"
-                } else {
-                    "File is missing or cannot be displayed"
-                };
-                pane.show_link_notice(said, cx);
-            });
-        })
-        .detach();
-    }
-
-    fn show_link_notice(&mut self, said: &'static str, cx: &mut Context<Self>) {
-        self.link_notice = Some(said);
-        cx.notify();
-        self.link_notice_timer = Some(cx.spawn(async move |pane, cx| {
-            cx.background_executor().timer(LINK_NOTICE).await;
-            let _ = pane.update(cx, |pane, cx| {
-                pane.link_notice = None;
-                cx.notify();
-            });
-        }));
-    }
-
     fn file_at(&self, pos: Point<Pixels>, mods: gpui::Modifiers) -> Option<links::Link> {
         if !links::modifier(mods) {
             return None;
@@ -1324,12 +1281,12 @@ impl TermPane {
         }
     }
 
-    fn mouse_up(&mut self, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if ev.button == MouseButton::Left
             && let Some(pressed) = self.pressed_link.take()
         {
             if self.file_at(ev.position, ev.modifiers).as_ref() == Some(&pressed) {
-                self.open_file(pressed, cx);
+                self.models.viewer.update(cx, |viewer, cx| viewer.open(pressed.path, pressed.line, window, cx));
             }
             cx.stop_propagation();
             return;
@@ -1536,7 +1493,7 @@ impl Render for TermPane {
         }
         let shell = self.models.shell.read(cx).palette();
         let palette = self.palette(cx);
-        let strip = self.link_notice.or_else(|| self.waiting(cx)).map(|said| {
+        let strip = self.waiting(cx).map(|said| {
             div()
                 .id("term-waiting")
                 .selector(|| "term-waiting".into())

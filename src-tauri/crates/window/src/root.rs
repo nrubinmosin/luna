@@ -17,7 +17,7 @@ use crate::models::Models;
 use crate::panels::PanelLayer;
 use crate::scale::{self, u};
 use crate::selector::Selector;
-use crate::sidebar::{Sidebar, layout_width};
+use crate::sidebar::Sidebar;
 use crate::status::{self, OrphanLine, StatusBar};
 use crate::title_bar::{self, TitleBar};
 use crate::workspace::StateNotice;
@@ -129,6 +129,16 @@ impl LunaWindow {
         &self.models
     }
 
+    #[cfg(any(test, feature = "shots"))]
+    pub(crate) fn demo_file(&self, path: String, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        self.models.viewer.update(cx, |viewer, cx| viewer.open(path, line, window, cx));
+    }
+
+    #[cfg(any(test, feature = "shots"))]
+    pub(crate) fn demo_viewer_changed(&self, cx: &mut Context<Self>) {
+        self.models.viewer.update(cx, |viewer, cx| viewer.demo_changed(cx));
+    }
+
     fn layout(&mut self, n: usize, cx: &mut Context<Self>) {
         self.models.workspace.update(cx, |w, cx| w.set_layout(n, cx));
     }
@@ -158,6 +168,9 @@ impl LunaWindow {
             self.panels.update(cx, |l, cx| l.ask_close(window, cx));
             return;
         }
+        if self.models.viewer.update(cx, |v, cx| v.close(window, cx)) {
+            return;
+        }
         let terminal = self.board.read(cx).terminal_has_keyboard(window, cx);
         if (force || !terminal) && self.models.workspace.update(cx, |w, cx| w.close_peek(cx)) {
             return;
@@ -171,6 +184,10 @@ impl LunaWindow {
         if self.title_bar.update(cx, |t, cx| t.close_menu(cx)) || self.sidebar.update(cx, |s, cx| s.close_menu(window, cx)) {
             cx.stop_propagation();
         }
+    }
+
+    fn overlay_open(&self, cx: &gpui::App) -> bool {
+        self.panels.read(cx).shown().is_some() || self.dialogs.read(cx).open.is_some()
     }
 
     fn seam(&mut self, quick: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -188,7 +205,7 @@ impl Render for LunaWindow {
         let p = self.models.shell.read(cx).palette();
         let ws = self.models.workspace.read(cx);
         let notices = ws.notices();
-        let side = layout_width(ws.state.sidebar.pinned);
+        let side = self.sidebar.read(cx).reserved_width(ws.state.sidebar.pinned);
         // Laid out at these sizes rather than measured: a cached view needs
         // a definite size.
         let bar = StyleRefinement::default().w_full().h(title_bar::height()).flex_none();
@@ -221,7 +238,16 @@ impl Render for LunaWindow {
                     .w_full()
                     // Paint the sidebar above the board while keeping it on the left.
                     .flex_row_reverse()
-                    .child(self.board.clone().cached(board))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .h_full()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.board.clone().cached(board))
+                            .child(self.models.viewer.clone()),
+                    )
                     .child(self.sidebar.clone().cached(sidebar)),
             )
             .child(self.orphans.clone())
@@ -269,7 +295,7 @@ impl Render for LunaWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &keys::FocusChatList, window, cx| {
-                if this.panels.read(cx).shown().is_some() || this.dialogs.read(cx).open.is_some() {
+                if this.overlay_open(cx) {
                     cx.propagate();
                     return;
                 }
@@ -278,8 +304,18 @@ impl Render for LunaWindow {
             .capture_action(cx.listener(|this, _: &keys::ClosePeek, window, cx| this.menu_first(window, cx)))
             .capture_action(cx.listener(|this, _: &crate::panels::Close, window, cx| this.menu_first(window, cx)))
             .capture_action(cx.listener(|this, _: &crate::dialogs::Close, window, cx| this.menu_first(window, cx)))
+            .capture_action(cx.listener(|this, _: &gpui_component::input::Search, window, cx| {
+                if this.overlay_open(cx) && this.models.viewer.read(cx).has_focus(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &keys::ClosePeek, window, cx| this.escape(false, window, cx)))
             .on_action(cx.listener(|this, _: &keys::ForceClosePeek, window, cx| this.escape(true, window, cx)))
+            .on_action(cx.listener(|this, _: &keys::FindFile, window, cx| {
+                if this.overlay_open(cx) || !this.models.viewer.update(cx, |viewer, cx| viewer.find(window, cx)) {
+                    cx.propagate();
+                }
+            }))
             .size_full()
             .relative()
             .font_family(FAMILY)

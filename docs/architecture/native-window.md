@@ -1179,19 +1179,44 @@ already known when it asks for the session. That folder anchors relative
 paths regardless of a later `cd`. Parent traversal is refused.
 
 Hover reads only the terminal grid. A modified click has to reach the same
-target on press and release. The native host checks it through held handles
-off the UI thread, then the pane emits `OpenFile { path, line }` on success.
-The current stub logs the request and briefly says the viewer comes in a
-later build. A failed check shows a short notice.
+target on press and release. The terminal opens the window's single
+`viewer::Viewer` over the board, keeping its keyboard focus until the
+viewer is clicked. The sidebar, title bar and status bar remain outside
+the overlay. Escape and the close button dismiss it. Closing it restores
+the focus the viewer took, or the window's focus if the previous control
+has since left the board.
 
-The viewer's `read_text_file` call is also local to the window process.
+The viewer's `read_text_file` call is local to the window process.
 It reads from the checked file handle, up to 2 MiB, and returns text, line
-count, UTC modification time and an optional encoding note. It strips a
+count, byte size, UTC modification time and encoding. It strips a
 UTF-8 BOM, decodes UTF-16 LE or BE when marked with a BOM, and uses
-Windows-1252 for other bytes that fail UTF-8. The click uses the same checks
-without constructing decoded display text. The
+Windows-1252 for other bytes that fail UTF-8. Each new click replaces the
+outstanding request. A refusal goes into the panel's body. The
 [threat model](../security/threat-model.md#b2-window-process-to-core-process-the-cores-endpoint-endpoint-ipcrs-and-the-windows-own-commands-nativers)
 describes the path restrictions.
+
+Source uses GPUI's read-only editor with line numbers, soft wrap, selection,
+and Find with previous and next matches. Find switches rendered Markdown
+to Source. A line reference opens Source and marks the requested line, or
+the last line if the reference is past it. Markdown uses GPUI Base's text
+renderer with raw HTML and image loading disabled. A left click resolves
+a local link relative to the file's directory, normalizes parent segments
+within the filesystem root, and ignores a URL fragment. Other destinations
+receive an in-panel message. Hover shows the resolved path or refusal.
+
+While it shows a successful read, the viewer checks the admitted file name
+in the parent handle retained by that read every two seconds. A changed or
+unavailable file gets a Reload prompt while the viewer keeps its snapshot.
+Reload repeats the path admission on the explicit click. The Open
+folder button checks the named file's parent with the held directory walk
+before passing that parent pathname to the desktop file manager.
+
+The viewer uses the kit scrim without backdrop blur and a leading ellipsis
+on the full path to keep its filename end visible. Source is plain
+monospace. GPUI supports styling its native Markdown grid, with no row
+striping hook. The full file is refused above the read cap. Open in editor
+is held for the operator's decision. Launching a program on an
+agent-chosen file path requires a host command and a threat-model row.
 
 **Background blocks.** The background pass joins same-color runs in
 adjacent rows. Identical spans make one quad. Adjacent colors share a
@@ -2240,6 +2265,9 @@ work:
   GTK/GNOME settings-change integration.
 - Accounts uses the existing host folder picker. Linux compositor and
   folder-picker behavior await the Fedora window build.
+- The viewer uses the platform's native paths and plain local file checks.
+  Windows paths must use a fixed, unmapped drive. The existing drive
+  remapping residual is recorded in the threat model.
 - The folder chip shares the Library's file-manager launcher. It uses
   Explorer on Windows, `open` on macOS, and `xdg-open` on Linux. Opening
   folders in the native window on macOS and Linux awaits platform testing.

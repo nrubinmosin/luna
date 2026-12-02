@@ -24,6 +24,8 @@
 //!   window's, as it is Windows Terminal's.
 //! - Ctrl+Shift+W: the next chat waiting for the person.
 //! - Ctrl+Tab: the next board with chats. Ctrl+Shift+Tab is Claude Code's own.
+//! - Ctrl+F (Cmd+F on macOS): Find while the file viewer has focus and no
+//!   panel or dialog is in front. The terminal keeps the shortcut otherwise.
 //! - Esc: what is up over the board goes back, while the peek's frame has
 //!   the keyboard; once its terminal has it, Esc is the CLI's (root.rs).
 //!   Shift+Esc closes the peek whoever has the keyboard.
@@ -118,6 +120,7 @@ actions!(
         FocusPaneControls,
         ClosePeek,
         ForceClosePeek,
+        FindFile,
         ZoomIn,
         ZoomOut,
         ZoomReset
@@ -155,6 +158,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("shift-f6", FocusPaneControls, Some(CONTEXT)),
         KeyBinding::new("escape", ClosePeek, Some(CONTEXT)),
         KeyBinding::new("shift-escape", ForceClosePeek, Some(CONTEXT)),
+        primary_binding("f", FindFile, cx),
         // `+` is Shift+= on US keyboards, its own key on German ones, and
         // the keypad's; Windows names a key typed with Shift by its shifted
         // character (see above).

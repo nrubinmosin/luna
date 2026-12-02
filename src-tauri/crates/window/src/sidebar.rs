@@ -109,6 +109,8 @@ pub struct Sidebar {
     scroll: ScrollHandle,
     #[cfg(any(test, feature = "shots"))]
     demo_open: bool,
+    #[cfg(all(feature = "shots", not(test)))]
+    demo_width: Option<f32>,
 }
 
 impl Sidebar {
@@ -131,6 +133,8 @@ impl Sidebar {
             scroll: ScrollHandle::new(),
             #[cfg(any(test, feature = "shots"))]
             demo_open: false,
+            #[cfg(all(feature = "shots", not(test)))]
+            demo_width: None,
         }
     }
 
@@ -158,6 +162,24 @@ impl Sidebar {
     pub(crate) fn demo_expand(&mut self, cx: &mut Context<Self>) {
         self.demo_open = true;
         cx.notify();
+    }
+
+    #[cfg(all(feature = "shots", not(test)))]
+    pub(crate) fn demo_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.demo_width = Some(width);
+        cx.notify();
+    }
+
+    fn expanded_width(&self) -> f32 {
+        #[cfg(all(feature = "shots", not(test)))]
+        if let Some(width) = self.demo_width {
+            return width;
+        }
+        WIDTH
+    }
+
+    pub(crate) fn reserved_width(&self, pinned: bool) -> f32 {
+        if pinned { self.expanded_width() + 2. * INSET } else { layout_width(false) }
     }
 
     #[cfg(any(test, feature = "shots"))]
@@ -637,7 +659,7 @@ impl Render for Sidebar {
             self.menu = None;
         }
         let progress = self.progress(pinned, window, cx);
-        let width = STRIP + (WIDTH - STRIP) * progress;
+        let width = STRIP + (self.expanded_width() - STRIP) * progress;
         // The narrow rendering stays legible at the beginning and end of
         // the slide, before there is room for the full list and its buttons.
         let full = width >= 200.;
