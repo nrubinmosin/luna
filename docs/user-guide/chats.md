@@ -9,9 +9,7 @@ Its conversation ID is the one Claude Code or Codex uses to resume.
 
 Select any field to copy its text. IDs and paths also have copy buttons.
 **Launch** includes the redacted command and **What Luna applied**, which
-explains each setting. In Claude Code chats, Luna sets
-`autoScrollEnabled=false` to preserve your scroll position when a message
-is submitted. Launch details from before the current core may be unavailable.
+explains each setting. Launch details from before the current core may be unavailable.
 Unrecognized launch models and effort levels show their length. A Codex
 reroute appears under **Current turn** while the last answered model stays
 visible.
@@ -317,7 +315,6 @@ What does not come along:
 [The terminal](window.md#the-terminal) covers selection, copy, paste and
 scrollback. Alt+Left and Alt+Right move a word where the CLI supports that
 movement. Files paste as quoted paths.
-Claude Code stays where you scrolled after you send a message or receive a Luna delivery.
 
 ## Opening a file from a chat
 

@@ -225,6 +225,7 @@ impl NewChat {
     }
 
     /// The accounts the dialog offers, in the list's order.
+    #[cfg(any(test, luna_test, feature = "shots"))]
     pub(crate) fn accounts(&self, cx: &gpui::App) -> Vec<Account> {
         self.models.workspace.read(cx).accounts().map(<[Account]>::to_vec).unwrap_or_default()
     }

@@ -19,7 +19,9 @@ mod view;
 pub use editor::EditorDoc;
 #[cfg(test)]
 pub use editor::StatusKind;
-pub use view::{LibraryPanel, Next, Sel};
+#[cfg(any(test, luna_test, feature = "shots"))]
+pub use view::Next;
+pub use view::{LibraryPanel, Sel};
 
 use crate::host::Host;
 use crate::panels::{Provider, ask, cmd};

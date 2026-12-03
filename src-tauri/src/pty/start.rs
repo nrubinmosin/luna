@@ -1555,7 +1555,6 @@ mod tests {
             ("permission-mode", UserAction, "--permission-mode default"),
             ("activity-hooks", Runtime, golden::claude_hooks_applied().unwrap_or_default()),
             ("core-read-deny", Boundary, "permissions.deny Read(//<core-dir>/**) in --settings <settings-file>"),
-            ("claude.auto-scroll", Runtime, "autoScrollEnabled=false in --settings"),
             ("claude.fullscreen", Runtime, "tui: fullscreen in --settings <settings-file>, CLAUDE_CODE_NO_FLICKER=1"),
             // Settings' default; the golden account has no `.claude.json`,
             // and none is made (claude/config.rs has the writes).
@@ -1855,7 +1854,7 @@ mod tests {
                 "--permission-mode",
                 "default",
                 "--settings",
-                r#"{"autoScrollEnabled":false,"permissions":{"deny":["Read(//<core-dir>/**)"]},"tui":"fullscreen"}"#,
+                r#"{"permissions":{"deny":["Read(//<core-dir>/**)"]},"tui":"fullscreen"}"#,
             ])
         );
         let envs =
@@ -1864,7 +1863,6 @@ mod tests {
         assert!(s.settings.is_none() && s.mcp.is_none() && s.instructions.is_none(), "no file of Luna's: the core's deny goes inline");
         assert_eq!(s.cwd, ACC);
         assert_eq!(s.value("core-read-deny").map(|v| v.starts_with("permissions.deny Read(//<core-dir>/**) in --settings {")), Some(true));
-        assert_eq!(s.value("claude.auto-scroll"), Some("autoScrollEnabled=false in --settings"));
         assert!(!s.keys().iter().any(|k| ["activity-hooks", "luna-tools", "notes-dir", "copy-on-select"].contains(k)), "{:?}", s.keys());
     }
 
@@ -1992,7 +1990,6 @@ mod tests {
             "permission-mode",
             "activity-hooks",
             "core-read-deny",
-            "claude.auto-scroll",
             "notes-dir",
             "agent",
             "read-only",

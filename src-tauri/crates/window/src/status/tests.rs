@@ -207,9 +207,8 @@ impl S<'_> {
 fn the_counts_follow_the_chats_and_go_with_the_core(cx: &mut TestAppContext) {
     let mut s = open(cx);
     s.look();
-    // Two working, one waiting, and three idle. A chat with a job still
-    // running in the background is not idle.
-    assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 1, idle: 3 });
+    // The session metadata includes a chat running a background job.
+    assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 1, idle: 3, background: 1 });
     // Where no core is up, nothing is known to work.
     let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2 };
     s.tell(host_event::CORE_STATE, serde_json::to_value(down).unwrap());
@@ -232,22 +231,28 @@ fn the_counts_go_by_the_cores_lifecycle_record_where_it_has_one(cx: &mut TestApp
     s.look();
     // `c-old` has no live session in `sessions_meta` (resting), and nothing
     // says more of it: it counts as idle.
-    assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 1, idle: 3 });
+    assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 1, idle: 3, background: 1 });
     // The core's record has it not known yet (a session with no hooks, no
     // transcript): unknown counts as active, so as working, as the power
     // popover says "mid-turn".
     s.tell(event::POWER_STATE, recorded(json!({ "phase": "unknown", "background": {} })));
-    assert_eq!(s.v(Vitals::counts), Counts { working: 3, waiting: 1, idle: 2 });
+    assert_eq!(s.v(Vitals::counts), Counts { working: 3, waiting: 1, idle: 2, background: 1 });
     // The record moves, and the bar with it.
     s.tell(event::POWER_STATE, recorded(json!({ "phase": "asking", "background": {} })));
-    assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 2, idle: 2 });
+    assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 2, idle: 2, background: 1 });
     s.tell(event::POWER_STATE, recorded(json!({ "phase": "ended", "background": { "shells": 1 } })));
-    assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 1, idle: 2 });
+    let counts = s.v(Vitals::counts);
+    assert_eq!(counts, Counts { working: 2, waiting: 1, idle: 2, background: 2 });
+    let chats_with_core = s
+        .models
+        .workspace
+        .read_with(s.cx, |w, cx| w.state.chats().filter(|chat| w.shown_status(chat, cx) != crate::state::Status::NoCore).count());
+    assert_eq!(counts.working + counts.waiting + counts.idle + counts.background, chats_with_core);
     s.tell(event::POWER_STATE, recorded(json!({ "phase": "ended", "background": {} })));
-    assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 1, idle: 3 });
+    assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 1, idle: 3, background: 1 });
     // A state with no record for it is no word on it.
     s.tell(event::POWER_STATE, holding());
-    assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 1, idle: 3 });
+    assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 1, idle: 3, background: 1 });
     // And nothing is known to work where no core is up.
     s.tell(event::POWER_STATE, recorded(json!({ "phase": "unknown" })));
     let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2 };
@@ -292,17 +297,50 @@ fn a_row_and_a_title_say_what_the_counts_do(cx: &mut TestAppContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn waiting_goes_to_the_next_waiting_chat_and_background_opens_its_popover(cx: &mut TestAppContext) {
+fn waiting_responds_to_the_mouse_only_while_a_chat_waits(cx: &mut TestAppContext) {
     let mut s = open(cx);
     s.look();
+    let face = crate::theme::Palette::light().raise.into();
+    let hover_waiting = |s: &mut S<'_>| {
+        s.cx.simulate_mouse_move(gpui::point(gpui::px(0.), gpui::px(0.)), None, gpui::Modifiers::none());
+        s.cx.run_until_parked();
+        let at = s.cx.debug_bounds("status-waiting").expect("waiting count drawn").center();
+        let paints_face = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| {
+                let at = at.scale(window.scale_factor());
+                window.painted_quads().iter().any(|q| q.bounds.contains(&at) && q.background == face)
+            })
+        };
+        assert!(!paints_face(s.cx));
+        s.cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+        s.cx.run_until_parked();
+        paints_face(s.cx)
+    };
     s.models.workspace.update(s.cx, |w, cx| w.show_chat("c-codex", cx));
     s.cx.run_until_parked();
     assert_eq!(s.active().as_deref(), Some("c-codex"));
+    assert!(hover_waiting(&mut s));
     s.click("status-waiting");
     assert_eq!(s.active().as_deref(), Some("c-parser"), "the one chat that waits, as Ctrl+Shift+W goes to it");
 
-    // The dialogs' layer plugs the Background count into the helpers'
-    // popover (all chats' helpers).
+    let mut power = recorded(json!({ "phase": "ended", "background": {} }));
+    power["summary"]["sessions"][0]["id"] = json!("c-parser");
+    s.tell(event::POWER_STATE, power);
+    assert_eq!(s.v(Vitals::counts).waiting, 0);
+    s.models.workspace.update(s.cx, |w, cx| w.show_chat("c-codex", cx));
+    s.cx.run_until_parked();
+    assert_eq!(s.active().as_deref(), Some("c-codex"));
+    assert!(!hover_waiting(&mut s));
+    s.click("status-waiting");
+    assert_eq!(s.active().as_deref(), Some("c-codex"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_helper_pill_opens_the_helpers_popover(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.look();
+    // The dialogs' layer plugs the helper pill into the popover for all chats.
     let open = |s: &mut S<'_>| {
         let dialog = s.view.read_with(s.cx, |v, cx| v.dialogs.read(cx).shown());
         let panel = s.view.read_with(s.cx, |v, cx| v.panels.read(cx).shown());
@@ -343,6 +381,27 @@ fn plus_count_opens_accounts_that_did_not_fit_in_the_bar(cx: &mut TestAppContext
     s.cx.simulate_keystrokes("escape");
     s.cx.run_until_parked();
     assert!(!s.drawn("status-accounts-list"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn narrow_bar_hides_empty_idle_and_background_counts(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.look();
+    s.cx.simulate_resize(gpui::size(gpui::px(683.), gpui::px(400.)));
+    s.cx.run_until_parked();
+    assert!(s.drawn("status-idle"));
+    assert!(s.drawn("status-chat-background"));
+
+    s.tell(host_event::CORE_STATE, down(2));
+    assert!(!s.drawn("status-idle"));
+    assert!(!s.drawn("status-chat-background"));
+    assert!(s.drawn("status-waiting"));
+
+    s.cx.simulate_resize(gpui::size(gpui::px(800.), gpui::px(400.)));
+    s.cx.run_until_parked();
+    assert!(s.drawn("status-idle"));
+    assert!(s.drawn("status-chat-background"));
 }
 
 #[cfg(debug_assertions)]
@@ -1398,7 +1457,7 @@ fn an_idle_window_draws_nothing_however_long_it_waits(cx: &mut TestAppContext) {
 fn every_field_of_the_bar_is_drawn(cx: &mut TestAppContext) {
     let mut s = open(cx);
     s.look();
-    for selector in ["status-waiting", "status-background", "status-account-0", "status-power"] {
+    for selector in ["status-waiting", "status-chat-background", "status-background", "status-account-0", "status-power"] {
         assert!(s.drawn(selector), "{selector}");
     }
 }

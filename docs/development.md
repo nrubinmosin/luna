@@ -63,7 +63,7 @@ full gates run one after another there, while CI runs them in parallel.
 | --- | --- |
 | `./scripts/ci-wait.ps1` | waits for the `ci.yml` run of a commit (`-Sha`, HEAD by default) on a branch (`-Branch`, the current one by default) in the origin repository (`-Repo`), first for it to appear (GitHub may lag behind the push), then to finish; `-TimeoutMinutes` (60) and `-PollSeconds` (30). Read-only: it reruns and cancels nothing. Prints the run's id, url and each job's conclusion; on a failure each failed job with its failing steps and the last `-LogLines` (40) lines of its log. Needs `gh`, logged in. Exits 0 on success, 1 on a failed run, 2 on timeout, 3 when `gh` is missing or not logged in, the repository, branch or commit cannot be worked out, or `gh` fails five times in a row while it polls. Its decisions are tested on sample JSON by `scripts/ci-wait-lib.test.ps1`, a step of the gate |
 | `./scripts/gate.ps1` | US English, PowerShell script tests, toolchain pins, Rust formatting and lints, Linux tests and the macOS bundle script tests. Stops at the first failure and reports a summary |
-| `./scripts/gate.ps1 -Group scripts` | the PowerShell checks and commit-message tests on the host. Other groups are `rust` and `windows`; `-Group scripts,rust` runs several |
+| `./scripts/gate.ps1 -Group scripts` | the PowerShell checks and commit-message tests on the host. Other groups are `rust`, `windows`, and `release`; `-Group scripts,rust` runs several |
 | `./scripts/check-changes.ps1` | validates changelog fragments and requires one for product changes on feature branches |
 | `./scripts/labels.ps1` | creates or updates the issue labels CONTRIBUTING.md lists; `-Prune` deletes every other label, `-DryRun` prints the `gh` calls instead. Needs `gh`, logged in |
 | `./scripts/gate.ps1 -Windows` | adds clippy over the Windows build |
@@ -280,8 +280,15 @@ PR merged on the operator's yes. `./scripts/ci-wait.ps1` reads the outcome:
 | --- | --- |
 | `scripts` | `gate.ps1 -Group scripts` for the US English and changelog fragment checks and PowerShell tests, then the commit-message check over the pushed range |
 | `rust-linux` | `gate.ps1 -Group rust` in `docker/linux-check.Dockerfile`'s image |
-| `windows-build` | `gate.ps1 -Group windows`, `windows-tests.ps1 -Build` and `third-party-notices.ps1` (as the release makes it on a Linux runner), then uploads the test executables |
+| `windows-build` | `gate.ps1 -Group windows,release`, `windows-tests.ps1 -Build` and `third-party-notices.ps1` (as the release makes it on a Linux runner), then uploads the test executables |
 | `windows-tests` | runs those executables on a `windows-2025` runner |
+
+Run `./scripts/gate.ps1 -Group release` to check the app library and binary
+and their window crate in the Windows release profile. The check uses the
+release's MSVC target and default features, with `LUNA_FLAVOR` unset and
+without test targets or the `shots` feature. The gate adds `-D warnings` to the
+MSVC target's Rust flags so warnings fail the check. `cargo xwin check` skips
+code generation, linking, and installer packaging.
 
 `.github/workflows/pr.yml` runs `pr-message` on every pull request when it is
 opened, edited or pushed to: its title, with GitHub's ` (#N)`, and its
