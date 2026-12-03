@@ -8,6 +8,23 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.26.2] - 2026-12-04
+
+Claude Code chats follow new output again, and the status bar counts
+every chat and tells helpers apart from chats.
+
+### Changed
+
+- Claude Code chats follow new output again by default. If you set
+  `autoScrollEnabled` in your Claude Code account settings, that choice applies.
+- The status bar says “1 helper” or “N helpers” for running helpers.
+
+### Fixed
+
+- The status bar counts chats with background jobs after their turns end.
+  Narrow windows hide the idle and background counts when they are zero.
+- The waiting chat count acts like a button only when a chat is waiting.
+
 ## [0.26.1] - 2026-12-03
 
 Every screen is redrawn to one design: Settings on one page, accounts
@@ -2490,7 +2507,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.26.1...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.26.2...HEAD
+[0.26.2]: https://github.com/nrubinmosin/luna/compare/v0.26.1...v0.26.2
 [0.26.1]: https://github.com/nrubinmosin/luna/compare/v0.26.0...v0.26.1
 [0.26.0]: https://github.com/nrubinmosin/luna/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/nrubinmosin/luna/compare/v0.24.1...v0.25.0
