@@ -8,6 +8,110 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-03
+
+Every screen is redrawn to one design: Settings on one page, accounts
+as usage pills, a chat list that folds away, compact pane headers, a
+Library organized by account, and a viewer for files an agent points at.
+
+### Added
+
+- `luna_guide_get` has a `moving` topic: how to carry a chat's work to another
+  account, its helpers and worktrees included, so a session can prepare the
+  move without the user's guide.
+- Edit a Claude Code account's settings.json or a Codex account's
+  config.toml from Accounts. Luna checks and formats the file, keeps the
+  latest unsaved edit, and asks before saving invalid text.
+- Set an editor command in Settings to open files directly from the
+  read-only file viewer.
+- On Windows 11, turn on **Settings → General → Frosted title bar** to blur
+  the desktop through the top bar. The rest of the window stays opaque.
+- Skills and role-specific instructions support reaches such as
+  `["all", "!claude/home"]` to cover every account except one.
+- An older Luna treats selectors starting with `!` as matching nothing.
+- Open Session Properties from a pane menu or a chat list row to inspect
+  identity, launch settings, activity, MCP, and the library settings Luna
+  applied. The launch command is redacted before the window receives it.
+- Ctrl-click a terminal file path (Cmd-click on macOS) to open it in a
+  read-only viewer with numbered source, line highlighting, rendered
+  Markdown, Find, and a reload when the file changes on disk.
+
+### Changed
+
+- Accounts groups usage cards and shared settings by provider. Change
+  the accounts folder from the same panel.
+- Successful launch handovers, planned exits, routine core replacements, and
+  event-loop recovery now appear as info in the Luna log.
+- The window's controls are glossy Aqua gel in Gruvbox. Checkboxes,
+  toggles and steppers are drawn, fields are sunken, the selected row is a
+  full-width bar, and every scrolling area has an Aqua scrollbar. Windows
+  and macOS follow the system's reduced-motion setting. The light theme is
+  deeper, with a warm background and clearly shadowed buttons.
+- Library groups placement by account scope with a session preview that
+  explains each decision. Files and System texts have tabs of their own.
+- Library shows automatic layout status and prompts separately for a paused
+  removal or a replacement library folder.
+- The Files editor has Source, Split, and Preview modes. Placement controls
+  support keyboard navigation.
+- Open Accounts, Library, and Settings from the title bar's Menu. Account
+  meters stay in view while you work.
+- Settings scrolls through General, Chats, Agents, and Updates on one page.
+  The navigation follows the section in view.
+- Delegates use their CLI's auto-compaction settings by default. A Custom
+  limit starts at 400,000 tokens when selected.
+- Pane headers show separate working and waiting helper counts, a clickable
+  launch-folder chip, and pills for model, effort, account and context. Narrow
+  panes move details and Minimize into the pane menu. Copy ID, Rename and
+  Delete are available in that menu at every width, and Close stays in the
+  header. Press Shift+F6 to reach the pane controls from the keyboard.
+- The status bar shows an orange Claude Code pill or a gray Codex pill
+  for each account, with one usage meter and all reported limits on hover.
+  **+N** opens the accounts that overflow the row.
+- Background helpers show separate working and waiting counts. The yellow
+  pill opens the list directly to helpers that need an answer or permission.
+- The chat list pins from the top left or folds to a strip of status dots.
+  Hovering opens it over the board. Chat names shorten with an ellipsis
+  and keep their full names in tooltips. The selected row and the one
+  under the pointer offer Rename and Delete, and a right-click menu adds
+  Copy ID with a short ID hint. Use F6 to focus the sidebar and Tab to
+  move through its rows and actions.
+- Multiline terminal backgrounds have rounded outer corners.
+- Claude Code keeps its scroll position on a Luna delivery or your own submit.
+- The window is now painted in Gruvbox's hard contrast, light and dark, with
+  every color taken from its palette. The dark theme is darker: the title
+  bar, the pane bars and the board behind the panes are near-black instead
+  of gray. What is selected is Gruvbox's faded blue, and the terminal's 16
+  colors follow Gruvbox's own terminal scheme.
+
+### Removed
+
+- Listed library folders now control skills on both CLIs. Library instructions
+  apply by account and role. Luna logs old folder choices on first load in each
+  process and drops them on the next successful settings save.
+
+### Fixed
+
+- The user guide's steps for going on with a chat on another account no
+  longer say a new chat cannot wait on the old one's helpers, and warn that
+  deleting a Claude Code chat can remove the worktree it ran in.
+- Luna pauses library layout when the configured path points to a different
+  folder and waits for confirmation before replacing or removing copies.
+- While a replacement waits for confirmation, sessions use bundled role
+  texts and keep hiding installed skills according to their role.
+- Invalid account instructions reaches preserve the affected copies until
+  repaired. Each reach can be repaired separately.
+- Luna keeps every account copy when the library goes missing and shows the
+  problem in the library window and on Sync.
+- Luna asks for confirmation before removing every skill or instructions
+  copy. An unreadable ownership ledger pauses layout so copies keep their
+  ownership records.
+- Small usage readings stay inside the rounded meters in the status bar and
+  Accounts panel.
+- Showing a desktop notification no longer lets the window's own paints,
+  hover checks and input run in the middle of it. They hit the window busy
+  and were dropped (a missed frame, a hit test that fell back, a lost
+  click or key), which the log showed as "RefCell already borrowed" errors.
+
 ## [0.25.0] - 2026-12-01
 
 Luna has a new look: warm Gruvbox colors in both themes and glossy,
@@ -2374,7 +2478,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.26.0...HEAD
+[0.26.0]: https://github.com/nrubinmosin/luna/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/nrubinmosin/luna/compare/v0.24.1...v0.25.0
 [0.24.1]: https://github.com/nrubinmosin/luna/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/nrubinmosin/luna/compare/v0.23.0...v0.24.0
