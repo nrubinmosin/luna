@@ -1,6 +1,6 @@
 #Requires -Version 7.4
 # The steps of the gate: formatting, lints and Rust tests in Docker, and
-# PowerShell checks on the host. CI runs this script one group per job
+# PowerShell checks on the host. CI runs these groups by platform
 # (.github/workflows/ci.yml), and CI on GitHub is the gate a change passes
 # (scripts/ci-wait.ps1 reads it); a run here is for narrowing a failure down,
 # one group at a time, as it holds the machine's build lock throughout.
@@ -8,13 +8,14 @@
 #   ./scripts/gate.ps1                    the scripts and Linux Rust checks
 #   ./scripts/gate.ps1 -Windows           and clippy over the Windows build too
 #   ./scripts/gate.ps1 -Group scripts     script checks, with no Docker
+#   ./scripts/gate.ps1 -Group release     check the Windows release flavor
 #
 # Stops at the first step that fails and ends on a summary of every step. The
 # Windows unit tests are scripts/windows-tests.ps1: they run on a Windows host,
 # not in a container.
 param(
     [switch]$Windows,
-    [ValidateSet('scripts', 'rust', 'windows')]
+    [ValidateSet('scripts', 'rust', 'windows', 'release')]
     [string[]]$Group = @()
 )
 . "$PSScriptRoot/lib.ps1"
@@ -33,7 +34,7 @@ $images = @{}
 $steps = @(
     @{
         Name  = 'toolchain pins agree'
-        Group = 'scripts', 'rust', 'windows'
+        Group = 'scripts', 'rust', 'windows', 'release'
         Run   = { Assert-ToolchainPins }
     }
     @{
@@ -161,7 +162,7 @@ cargo test --locked --workspace --lib --bins
     }
     @{
         Name  = 'Windows toolchain image'
-        Group = 'windows'
+        Group = 'windows', 'release'
         Run   = { $images.windows = Build-Image luna-winbuild windows-build.Dockerfile }
     }
     @{
@@ -174,6 +175,18 @@ cd src-tauri
 cargo xwin clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 cargo xwin clippy --locked -p luna-window --features shots --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 '@ $TestBuildEnv
+        }
+    }
+    @{
+        Name  = 'cargo check (Windows release)'
+        Group = 'release'
+        # Use the same image, target and flavor as build-windows.ps1.
+        Run   = {
+            Invoke-WinBuild 'cargo xwin check' $build $images.windows @'
+cd src-tauri
+export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="$CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS -D warnings"
+cargo xwin check --locked --release --lib --bins --target x86_64-pc-windows-msvc
+'@
         }
     }
 )

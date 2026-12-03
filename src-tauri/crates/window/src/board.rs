@@ -216,6 +216,7 @@ impl Board {
     }
 
     /// The terminal in pane `pane` of the board on screen, if one is made.
+    #[cfg(any(test, luna_test))]
     pub(crate) fn terminal_in(&self, pane: usize, cx: &App) -> Option<Entity<TermPane>> {
         let state = &self.workspace().read(cx).state;
         state.seat(pane).and_then(|id| self.terms.get(id).cloned())
