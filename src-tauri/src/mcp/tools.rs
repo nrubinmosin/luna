@@ -213,7 +213,7 @@ pub(super) fn tools_as(persons: bool) -> Value {
         },
         {
             "name": "luna_guide_get",
-            "description": "How Luna works, a topic at a time: a tool's name, notices, restart, helpers. None: the topics.",
+            "description": "How Luna works, a topic at a time: a tool's name, notices, restart, helpers, moving (to another account). None: the topics.",
             "inputSchema": s(json!({ "topic": { "type": "string", "enum": topics } }), &[]),
             "annotations": reads,
             "_meta": rare
@@ -356,6 +356,21 @@ mod tests {
         for id in ["tr-took", "tr-top", "tr-plain", "tr-lead"] {
             agents::forget(id);
         }
+    }
+
+    /// Moving work to another account has a topic of its own, offered to a
+    /// chat and a lead alike and named in the tool's description.
+    #[test]
+    fn the_guide_tells_how_to_move_to_another_account() {
+        use super::super::guide::{guide_text, guide_text_as};
+        let text = guide_text(Some("moving")).unwrap();
+        assert!(text.starts_with("## Moving to another account") && text.contains("user's chats"), "{text}");
+        assert_eq!(guide_text_as(Some("moving"), false).unwrap(), text);
+        assert!(guide_text(None).unwrap().contains("Moving to another account: moving"));
+        let tools = tools();
+        let guide = tools.as_array().unwrap().iter().find(|t| t["name"] == "luna_guide_get").unwrap();
+        assert!(guide["description"].as_str().unwrap().contains("moving"));
+        assert!(guide["inputSchema"]["properties"]["topic"]["enum"].as_array().unwrap().iter().any(|t| t == "moving"));
     }
 
     /// What a lead reads in the guide and hears in an error names only what

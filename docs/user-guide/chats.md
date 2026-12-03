@@ -280,26 +280,37 @@ Luna keeps the name you set.
 ## Going on with a chat on another account
 
 Luna moves no chat between accounts (that went in 0.20). To carry on with one
-on another account, say when its account nears a limit, do it by hand:
+on another account, say when its account nears a limit, do it by hand. A
+chat with Luna tools knows these steps: `luna_guide_get` gives them under the
+topic `moving`.
 
 1. Have the old chat write down where the work stands, in a file in the
    project, with the paths of what the new chat will need, its own
    scratchpad included (Claude Code keeps one per session, under the system's
-   temp folder).
-2. Start a new chat on the other account in the same folder, and point it at
-   that file.
+   temp folder). If the old chat runs in a worktree its Claude Code made, the
+   file and anything else the new chat needs go outside that worktree (see
+   step 2).
+2. Start a new chat on the other account in the same project, and point it at
+   that file. If the old one is a Claude Code chat running in a worktree its
+   CLI made, start the new one outside that worktree: deleting the old chat
+   lets Claude Code remove it when git sees it clean ([Creating a chat](#creating-a-chat)).
 3. Let the old chat's helpers finish, or stop them, then delete the old chat
    with them: in its Delete dialog, tick **Also delete the N helpers its
    agent runs**.
 
+If the old chat cannot write the file (its account is blocked), another chat
+of yours with Luna tools can: it reads the old chat and its helpers with
+`scope: "all"`.
+
 What does not come along:
 
-- **Helpers.** They stay on the old account and answer only the old chat: the
-  new one cannot send to them, wait on them or read them as its own. Their
-  transcripts stay in the old account's folder.
-- **The scratchpad.** It stays where it was, under the old session's id, and
-  nothing deletes it with the chat; the new chat has a scratchpad of its own
-  and finds the old one only at the path it is given.
+- **Helpers.** They stay on their own accounts and answer only the old chat.
+  The new chat, given Luna tools, can read them and wait on them with
+  `scope: "all"`, but cannot send to, answer, stop or delete them. Their
+  transcripts stay in their accounts' folders.
+- **The scratchpad** (Claude Code). It stays where it was, under the old
+  session's id, and nothing deletes it with the chat; the new chat has a
+  scratchpad of its own and finds the old one only at the path it is given.
 
 ## Terminal input and clipboard
 
