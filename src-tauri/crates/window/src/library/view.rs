@@ -1592,8 +1592,6 @@ impl LibraryPanel {
     }
 }
 
-/// What the driver's lines and the tests do as a click would.
-#[cfg(any(test, luna_test, feature = "shots"))]
 impl LibraryPanel {
     pub(crate) fn show_map(&mut self, cx: &mut Context<Self>) {
         self.show_overview = true;
@@ -1604,7 +1602,11 @@ impl LibraryPanel {
         self.show_problems = true;
         cx.notify();
     }
+}
 
+/// What the driver's lines and the tests do as a click would.
+#[cfg(any(test, luna_test, feature = "shots"))]
+impl LibraryPanel {
     /// The question up answered yes, as its button does.
     pub fn answer_yes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.yes(window, cx);
