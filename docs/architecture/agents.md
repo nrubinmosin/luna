@@ -50,7 +50,7 @@ Each delegate CLI start reads `Settings::delegate_auto_compact_tokens` before
 `env` overrides. Follow-up turns in the same Claude Code process retain its
 launch environment (`background/events.rs`, `LISTEN_MS`). Codex gets
 `-c model_auto_compact_token_limit=<n>` on its app-server command line each
-turn, including on cold resume. Off omits the override. Luna records what it
+turn, including on cold resume. CLI default omits the override. Luna records what it
 applied and keeps the launch inputs for the estimate in `background/rows.rs`,
 which reads token usage from the transcript or rollout. Claude Code's
 settings are reread when they change. Codex's `config/read` snapshot

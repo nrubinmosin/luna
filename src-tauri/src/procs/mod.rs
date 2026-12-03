@@ -54,6 +54,8 @@ pub use leftovers::*;
 /// A core's death, for a test of what a tie does to a job across the crate.
 #[cfg(all(test, windows))]
 pub use imp::close_as_in_a_death;
+#[cfg(windows)]
+pub(crate) use imp::resume_primary;
 pub use imp::{
     adopt, alive, also_marked, await_environment, end, end_last_ties, gone, join, keeper_from_args, let_go, marked, pin, started_of, tie,
     Job, Pin,

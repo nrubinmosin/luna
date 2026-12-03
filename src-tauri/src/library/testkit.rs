@@ -29,7 +29,7 @@ impl Fixture {
     pub(super) fn new(tag: &str) -> Fixture {
         let base = temp_as_on_disk().join(format!("luna-library-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let dirs = Dirs { root: base.join("library"), data: base.join("data") };
+        let dirs = Dirs { root: base.join("library"), data: base.join("data"), is_default: false };
         let accounts =
             [(Provider::Claude, "anthropic", "work"), (Provider::Codex, "openai", "home"), (Provider::Claude, "anthropic", "home")]
                 .into_iter()
@@ -56,10 +56,10 @@ impl Fixture {
         std::fs::read_to_string(self.account(i).join(file)).unwrap_or_default()
     }
     pub(super) fn run(&self, lib: &LibrarySettings, ledger: &mut Ledger, act: bool) -> Pass {
-        let skills = read_skills(&self.dirs);
-        let instructions = read_instructions(&self.dirs);
+        let skills = read_skills(&self.dirs, false);
+        let instructions = read_instructions(&self.dirs, false);
         let units = units(&self.dirs, lib, &self.accounts, &skills, &instructions);
-        pass(&self.dirs, &self.accounts, &lib.folders, &units, ledger, act)
+        pass(&self.dirs, &self.accounts, &lib.folders, &units, &instructions, ledger, act)
     }
     pub(super) fn status(p: &Pass, dest: &Path) -> Status {
         // By components: a test's `join("a/b")` keeps its slash on Windows.
@@ -127,8 +127,7 @@ pub(super) fn reach(r: &[&str]) -> Reach {
 
 /// A library with one folder in it, for the launch golden tests (pty/start.rs,
 /// background/command.rs): a repository whose sessions get `notes` from it and
-/// not `review`, which their accounts have as a whole, and on Claude Code its
-/// `terse` instructions in place of the account's. While it is held,
+/// skip `review`, which their accounts have as a whole. While it is held,
 /// `session_args` reads it for its accounts (`held`).
 pub(crate) struct GoldenLibrary {
     f: Fixture,
@@ -140,10 +139,28 @@ pub(crate) struct GoldenLibrary {
 static HELD: Mutex<Vec<(Dirs, LibrarySettings, Vec<AccountInfo>)>> = Mutex::new(Vec::new());
 
 impl GoldenLibrary {
-    /// What its `terse` instructions say.
-    pub(crate) const INSTRUCTIONS: &'static str = "# Terse\n\nSay less.\n";
     /// The name its folder's skills wait under.
     pub(crate) const SLUG: &'static str = "golden";
+
+    pub(crate) fn with_bound_role_source(&self, run: impl FnOnce(&Path)) {
+        let dirs = &self.f.dirs;
+        std::fs::create_dir_all(&dirs.data).unwrap();
+        let id = crate::held::Dir::open_followed(&dirs.root).unwrap().id().unwrap();
+        let mut ledger = Ledger::load(dirs);
+        ledger.source = Some(SourceIdentity { path: dirs.root.to_string_lossy().into_owned(), id });
+        ledger.save(dirs).unwrap();
+        ROLE_SOURCE.with(|source| {
+            assert!(source.replace(Some(Dirs { root: dirs.root.clone(), data: dirs.data.clone(), is_default: false })).is_none());
+            struct Reset<'a>(&'a std::cell::RefCell<Option<Dirs>>);
+            impl Drop for Reset<'_> {
+                fn drop(&mut self) {
+                    self.0.replace(None);
+                }
+            }
+            let _reset = Reset(source);
+            run(&dirs.root);
+        });
+    }
 
     pub(crate) fn new(tag: &str) -> Self {
         Self::with_folder_exclusions(tag, &["review"])
@@ -155,20 +172,18 @@ impl GoldenLibrary {
             f.skill(name, "v1");
         }
         f.skill("notes", "v1");
-        f.instructions("terse", Self::INSTRUCTIONS);
         let repo = f.base.join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         let folder = LibraryFolder {
             path: repo.to_string_lossy().into_owned(),
             skills: std::iter::once(("notes".into(), all())).chain(hidden.iter().map(|n| ((*n).into(), Vec::new()))).collect(),
-            instructions: BTreeMap::from([("claude".into(), Some("terse".into()))]),
             slug: Self::SLUG.into(),
         };
         let lib = LibrarySettings { skills: skills(hidden), folders: vec![folder], ..Default::default() };
         let mut ledger = Ledger::default();
         f.run(&lib, &mut ledger, true);
         codex_manifests(&lib, &f.accounts, &mut ledger);
-        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: false };
         HELD.lock().unwrap_or_else(|e| e.into_inner()).push((dirs, lib, f.accounts.clone()));
         GoldenLibrary { folder: repo.to_string_lossy().into_owned(), f }
     }
@@ -186,7 +201,7 @@ impl GoldenLibrary {
         lib.audience.instructions.insert(FIRST_INSTRUCTIONS.into(), Audience::CHATS);
         lib.audience.skills.insert("report".into(), Audience::CHATS);
         f.run(&lib, &mut Ledger::default(), true);
-        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: false };
         HELD.lock().unwrap_or_else(|e| e.into_inner()).push((dirs, lib, f.accounts.clone()));
         GoldenLibrary { folder: repo.to_string_lossy().into_owned(), f }
     }
@@ -206,9 +221,13 @@ impl GoldenLibrary {
         let mut lib = LibrarySettings { instructions: first(all()), ..Default::default() };
         lib.audience.instructions.insert(FIRST_INSTRUCTIONS.into(), audience);
         f.run(&lib, &mut Ledger::default(), true);
-        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: false };
         HELD.lock().unwrap_or_else(|e| e.into_inner()).push((dirs, lib, f.accounts.clone()));
         GoldenLibrary { folder: repo.to_string_lossy().into_owned(), f }
+    }
+
+    pub(crate) fn remove_main_instructions(&self) {
+        std::fs::remove_file(self.f.dirs.instructions_file(FIRST_INSTRUCTIONS)).unwrap();
     }
 
     /// Its Claude Code account, `claude/work`.
@@ -233,6 +252,6 @@ pub(super) fn held(provider: Provider, account_path: &str) -> Option<(Dirs, Libr
     let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
     held.iter().find_map(|(dirs, lib, accounts)| {
         let a = accounts.iter().find(|a| a.provider == provider && a.path == account_path)?;
-        Some((Dirs { root: dirs.root.clone(), data: dirs.data.clone() }, lib.clone(), a.clone()))
+        Some((Dirs { root: dirs.root.clone(), data: dirs.data.clone(), is_default: false }, lib.clone(), a.clone()))
     })
 }

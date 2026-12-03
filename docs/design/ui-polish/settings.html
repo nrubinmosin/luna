@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Luna mockup · Settings</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="kit.css">
+<style>
+.panel{height:650px}.sub{color:var(--dim)}.ver{font-weight:700}
+.pmain{padding:4px 8px 4px 6px}
+/* one scrolling page: each section is one card with its own title, groups inside it by label + fade line */
+.sec{padding:6px 6px 8px;margin-bottom:12px}
+.sec>h2{margin:2px 0 4px;padding:6px 10px 2px;display:flex;align-items:center;gap:8px;font-size:14px}
+.sec .grp{padding:8px 10px 2px;color:var(--dim);font-weight:700;display:flex;align-items:center;gap:8px}
+.sec .grp.first{padding-top:2px}
+.spacer{height:300px;flex:none}
+.sidenav .it{display:block;border:0;font:inherit;font-weight:700}
+.sidenav .hd{padding:4px 10px 6px;color:var(--dim);font-weight:700}
+</style>
+</head>
+<body>
+<header class="mk"><a href="index.html">← Index</a><b>Settings · one scrolling page</b><span class="dim">Scroll the right side: the left list follows. Click a name on the left: the page scrolls to it smoothly.</span><span class="grow"></span><button class="btn" data-themebtn>Theme</button></header>
+
+<div class="panel">
+  <div class="ptitle"><b>Settings</b><span class="dim">Luna's own behavior</span><span class="grow"></span><button class="btn sq flat" title="Close (Esc)">✕</button></div>
+  <div class="pbody">
+    <nav class="sidenav" id="nav">
+      <div class="hd">Jump to</div>
+      <button class="it on" data-go="#general">General</button>
+      <button class="it" data-go="#chats">Chats</button>
+      <button class="it" data-go="#agents">Agents</button>
+      <button class="it" data-go="#updates">Updates</button>
+    </nav>
+    <div class="pmain" id="main">
+
+      <section class="card sec" id="general">
+        <h2>General</h2>
+        <div class="grp first">Window</div>
+        <div class="row"><div><b>Window scale</b><div class="d">Everything in the window, the terminals included. Ctrl+= and Ctrl+- step it, Ctrl+0 goes back to 100%.</div></div>
+          <div class="ctl"><span class="seg" data-seg><button class="btn">80%</button><button class="btn">90%</button><button class="btn on">100%</button><button class="btn">110%</button><button class="btn">125%</button><button class="btn">150%</button></span></div></div>
+        <div class="fade"></div>
+        <div class="grp">Notifications</div>
+        <div class="row"><div><b>Play a sound</b><div class="d">Desktop notifications play the system's notification sound.</div></div><div class="ctl"><span class="tog on"></span></div></div>
+        <div class="fade"></div>
+        <div class="grp">Display <span class="badge info">Windows only</span></div>
+        <div class="row"><div><b>Ask to turn G-SYNC off</b><div class="d">Where an NVIDIA profile of another program's holds Luna's exe name, Luna asks before turning G-SYNC off there.</div></div><div class="ctl"><span class="tog on"></span></div></div>
+      </section>
+
+      <section class="card sec" id="chats">
+        <h2>Chats</h2>
+        <div class="grp first">New chats</div>
+        <div class="row"><div><b>New chats start in a git worktree</b><div class="d">A new chat in a folder in git starts in a worktree of its own. The box in the new-chat dialog is for that chat alone.</div></div><div class="ctl"><span class="tog on"></span></div></div>
+        <div class="row"><div><b>New chats get Luna tools</b><div class="d">Such as starting helpers. Costs about 2,500 tokens with every request.</div></div><div class="ctl"><span class="tog"></span></div></div>
+        <div class="fade"></div>
+        <div class="grp">Selection</div>
+        <div class="row"><div><b>Copy on select</b><div class="d">What selecting text in a terminal does. "As the account has it" writes nothing and leaves the CLI's own setting.</div></div>
+          <div class="ctl"><span class="seg" data-seg><button class="btn on">Off</button><button class="btn">On</button><button class="btn">As the account has it</button></span></div></div>
+      </section>
+
+      <section class="card sec" id="agents">
+        <h2>Agents</h2>
+        <div class="grp first">Helpers</div>
+        <div class="row"><div><b>Helpers per chat</b><div class="d">How many helpers at work one chat may have under it (1 to 64).</div></div>
+          <div class="ctl"><span class="step"><button class="btn" data-step="-1">−</button><input class="val" value="16"><button class="btn" data-step="1">+</button></span></div></div>
+        <div class="row"><div><b>Delegates' auto-compaction</b><div class="d">Set at each delegate CLI start, in thousands of tokens. Off leaves compaction to the CLI's own settings.</div></div>
+          <div class="ctl"><span class="step" id="compact"><button class="btn" data-step="-50">−</button><input class="val" value="400"><button class="btn" data-step="50">+</button></span><span class="sub">k tokens</span><span class="tog on" data-gate="#compact"></span></div></div>
+        <div class="fade"></div>
+        <div class="grp">Trusted folders</div>
+        <div class="row"><div><b>Folders whose projects Codex trusts</b><div class="d">A Codex session in a project under any of these starts trusted: its own .codex/ config, hooks and rules load. Nothing is written to the account.</div></div>
+          <div class="ctl"><button class="btn">Add folder…</button></div></div>
+        <div class="li"><span class="p">E:\Projects\Personal</span><button class="btn">Remove</button></div>
+        <div class="li"><span class="p">D:\work\client-site</span><button class="btn">Remove</button></div>
+        <div class="li"><span class="p">C:\Users\you\src</span><button class="btn">Remove</button></div>
+      </section>
+
+      <section class="card sec" id="updates">
+        <h2>Updates</h2>
+        <div class="grp first">Luna</div>
+        <div class="row"><div><b>Version <span class="ver">0.25.0</span></b><div class="d"><span class="dot"></span> This is the newest version (checked 2 minutes ago).</div></div>
+          <div class="ctl"><button class="btn">Check</button><button class="btn" disabled>Update…</button></div></div>
+        <div class="row"><div><b>Luna core</b><div class="d"><span class="dot"></span> Running since 09:14, pid 4120. Same version as Luna.</div></div>
+          <div class="ctl"><button class="btn">Restart…</button></div></div>
+        <div class="note">Restarting the core ends the sessions in it; the chats resume in the new one from their transcripts.</div>
+        <div class="fade"></div>
+        <div class="grp">Claude Code <span class="pill cc">Claude Code</span></div>
+        <div class="row"><div><b>Version <span class="ver">2.1.281</span></b><div class="d"><span class="dot att"></span> New version: its first three sessions are watched. Two early failures roll it back by itself.</div></div>
+          <div class="ctl"><button class="btn">Check</button><button class="btn">Roll back to 2.1.280</button></div></div>
+        <div class="fade"></div>
+        <div class="grp">Codex <span class="pill cx">Codex</span></div>
+        <div class="row"><div><b>Version <span class="ver">0.171.0</span></b><div class="d"><span class="dot"></span> Newest release (checked 2 minutes ago).</div></div>
+          <div class="ctl"><button class="btn">Check</button><button class="btn">Roll back to 0.170.1</button></div></div>
+        <div class="row"><div><b>Rolled back from 0.172.0</b><div class="d">0.172.0 answered wrong to a flag Luna passes. Not taken again while it is the newest release.</div></div><div class="ctl"><span class="badge err">Turned away</span></div></div>
+        <div class="note"><b>About rolling back.</b> It goes to the version kept before the current one, never below the oldest this Luna runs, and refuses with the reason when nothing is kept or its files no longer match their checksums. Running sessions keep their version; new ones start on the one you roll back to.</div>
+      </section>
+
+      <div class="spacer"></div>
+    </div>
+  </div>
+</div>
+
+<div class="notes"><h2>Notes</h2>
+<ul>
+<li><b>One page, four sections.</b> General, Chats, Agents and Updates are stacked cards in one scrolling column. The left list is navigation, not tabs: a click scrolls the page smoothly (about 350 ms) to the section's top; while scrolling by hand, the item of the section in view becomes the selection bar (scroll-spy: the last section whose top has passed the top of the viewport; at the very bottom, the last one). Keyboard: the items are real buttons, Tab and Enter work.</li>
+<li><b>A spacer</b> after the last section lets "Updates" scroll all the way to the top when clicked, so the highlight and the scroll position always agree.</li>
+<li><b>One row layout everywhere</b> (kit <code>.row</code>): label (bold) + one-line description left, control right. Inside a section card, small bold labels (Window, Notifications, Display…) group the rows, with a fade line between groups. The Trusted folders list sits under its row as <code>.li</code> rows.</li>
+<li><b>Only Luna's own behavior.</b> The accounts folder moved to Accounts; no link to any other panel.</li>
+<li><b>Luna's version is shown once</b> (Updates → Luna). The core row says "same version as Luna" and would show its own number only when it differs. Each CLI: one version, one check, with its provider pill (orange Claude Code, gray Codex). CLI rollback notes follow docs/user-guide/updates.md; there is no canary channel today, so the note is "new version: first three sessions watched". Open question: show the install date?</li>
+<li><b>Auto-compaction:</b> toggle + stepper on one row; the stepper dims when off.</li>
+<li><b>Separation techniques used:</b> panel over the board = <i>drop shadow</i> + radius 14; title bar vs content: <i>soft shadow</i> under the bar (no rule); side navigation = darker <i>inset region</i> (tonal step down + inset shadow), the section in view = the Snow Leopard <i>selection bar</i> (blue gradient, full width, no accent line); section cards = <i>tonal step</i> (bg0_s on bg0) + soft shadow, radius 10; groups inside a card = label + <i>fade line</i>; rows = a plain tonal step on hover; scrolling = the kit's Aqua scrollbar; controls (segmented, stepper, toggle) sit in <i>inset wells</i>; the note = a quiet inset tone, no outline.</li>
+<li><b>Open question:</b> "Restart…" and "Update…" keep their confirm dialogs (not drawn). Roll back asks once naming both versions, as today.</li>
+</ul></div>
+<script src="kit.js"></script>
+<script>
+(function(){
+var main=document.getElementById('main'),nav=document.getElementById('nav');
+var items=[].slice.call(nav.querySelectorAll('[data-go]')),lock=0,lockT;
+var reduce=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
+function top(el){return el.getBoundingClientRect().top-main.getBoundingClientRect().top}
+function mark(id){items.forEach(function(b){b.classList.toggle('on',b.getAttribute('data-go')==='#'+id)})}
+function spy(){
+ if(lock)return;
+ var cur=items[0].getAttribute('data-go').slice(1);
+ items.forEach(function(b){var id=b.getAttribute('data-go').slice(1);if(top(document.getElementById(id))<=24)cur=id});
+ if(main.scrollTop+main.clientHeight>=main.scrollHeight-2)cur=items[items.length-1].getAttribute('data-go').slice(1);
+ mark(cur)}
+main.addEventListener('scroll',spy);
+items.forEach(function(b){b.addEventListener('click',function(){
+ var id=b.getAttribute('data-go').slice(1),el=document.getElementById(id);
+ mark(id);lock=1;clearTimeout(lockT);lockT=setTimeout(function(){lock=0;spy()},reduce?60:700);
+ main.scrollTo({top:main.scrollTop+top(el)-2,behavior:reduce?'auto':'smooth'})})});
+spy();
+})();
+</script>
+</body>
+</html>

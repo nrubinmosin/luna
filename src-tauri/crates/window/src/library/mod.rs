@@ -3,8 +3,8 @@
 //! sessions other ones, and Luna's own system texts, with an editor for any
 //! of their files. What the page's library dialog does, less what ADR-0030
 //! cut: no "Needs a look", no diffs, nothing kept or left out by hand. The
-//! library is the source of truth; the core lays it out after every change
-//! and on Sync, which writes the library's over Luna's own copies, puts back
+//! library is the source of truth; the core lays it out after changes
+//! and as sessions start, which writes the library's over Luna's own copies, puts back
 //! those deleted and takes out those no longer wanted, leaves a file not
 //! Luna's alone, and says so.
 //!
@@ -13,6 +13,7 @@
 //! `EditorDoc` (editor.rs) is one file open in the editor.
 
 mod editor;
+mod placement;
 mod view;
 
 pub use editor::EditorDoc;
@@ -41,7 +42,13 @@ pub struct Overview {
     pub is_default: bool,
     /// False while the library's folder is not there.
     pub found: bool,
+    /// Why the library cannot be used for layout.
+    pub source_problem: Option<String>,
+    pub settings_problems: Vec<String>,
+    pub removal_confirmation: Option<RemovalConfirmation>,
     pub instructions: Vec<Instructions>,
+    pub role_problems: Vec<RoleProblem>,
+    pub audience_changes: BTreeMap<String, AudienceChange>,
     /// Accounts that get no instructions however others reach them.
     pub no_instructions: Vec<String>,
     /// The instructions each account gets, by `provider/name`.
@@ -59,12 +66,37 @@ pub struct Overview {
     pub system_aside: Vec<String>,
     /// Every copy the library wants, and where it stands.
     pub places: Vec<Place>,
+    pub pending_removals: bool,
     /// What the pass behind this answer did (library/pass.rs `Pass`):
     /// the copies it wrote the library's into, those it took out, and those
     /// it could not take out (`dest: why`). Empty on a look.
     pub written: Vec<String>,
     pub removed: Vec<String>,
     pub not_removed: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RemovalConfirmation {
+    pub token: String,
+    pub message: String,
+    #[serde(default)]
+    pub replacement: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RoleProblem {
+    pub account: String,
+    pub role: Role,
+    pub entry: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct AudienceChange {
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+    pub competing: BTreeMap<String, Option<String>>,
+    pub refusal: Option<String>,
 }
 
 /// One copy the library wants (`LibraryPlaceDto`): where, and how it stands
@@ -76,6 +108,16 @@ pub struct Place {
     pub dest: String,
     pub status: String,
     pub problem: Option<String>,
+    pub target: Option<PlaceTarget>,
+    pub instructions: Option<String>,
+    pub skill: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum PlaceTarget {
+    Account(AccountRef),
+    Folder { path: String, provider: Provider, name: String },
 }
 
 impl Overview {
@@ -129,25 +171,9 @@ pub struct Folder {
     /// The accounts whose sessions here get a skill, by the skills it says
     /// anything of.
     pub skills: BTreeMap<String, Vec<String>>,
-    /// The instructions its sessions get in place of their account's, by the
-    /// reach entry they are for; None in a value: none at all.
-    pub instructions: BTreeMap<String, Option<String>>,
     pub found: bool,
-    /// The accounts whose sessions here get each skill were the folder to
-    /// say nothing of it.
-    pub inherited: BTreeMap<String, Vec<String>>,
-}
-
-impl Folder {
-    /// What the folder says for `a`'s sessions here, the way the core picks
-    /// it (folders.rs `folder_instructions`): the account's own entry, its
-    /// CLI's, every account's; None where none does and it goes by what
-    /// holds outside it. Some(None): none at all.
-    pub fn instructions_for(&self, a: &AccountRef) -> Option<(String, Option<String>)> {
-        [a.key(), a.provider.key().to_owned(), ALL.to_owned()]
-            .into_iter()
-            .find_map(|k| self.instructions.get(&k).map(|choice| (k, choice.clone())))
-    }
+    /// Outer folders, nearest first, with the backend comparing their paths.
+    pub parents: Vec<String>,
 }
 
 /// One of Luna's system texts as it is served now (`SystemSkillState`).
@@ -209,7 +235,8 @@ pub fn shown_system(o: &Overview) -> impl Iterator<Item = &SystemText> {
 }
 
 /// The kinds of session: the person's own chat, a lead, a helper.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Role {
     Chat,
     Lead,
@@ -397,20 +424,35 @@ pub struct SystemCompare {
 /// How a reach takes in an account, the closest first (library/reach.rs
 /// `closeness`): the closest reach wins it.
 pub fn how(reach: &[String], a: &AccountRef) -> Option<String> {
-    if reach.contains(&a.key()) {
-        Some("named for it".into())
-    } else if reach.iter().any(|r| r == a.provider.key()) {
-        Some(format!("as every {} account", a.provider.label()))
-    } else if reach.iter().any(|r| r == ALL) {
-        Some("as every account".into())
-    } else {
-        None
+    let key = a.key();
+    for (selector, label) in [
+        (key.as_str(), "named for it".to_owned()),
+        (a.provider.key(), format!("as every {} account", a.provider.label())),
+        (ALL, "as every account".to_owned()),
+    ] {
+        if selector != ALL && excluded(reach, selector) {
+            return None;
+        }
+        if reach.iter().any(|r| r == selector) {
+            return Some(label);
+        }
     }
+    None
+}
+
+fn excluded(reach: &[String], selector: &str) -> bool {
+    reach.iter().any(|r| r.strip_prefix('!') == Some(selector))
 }
 
 /// A reach as the core keeps it (reach.rs `tidy_reach`): `all` alone, a CLI
-/// without its own accounts, nothing twice.
-pub fn tidy(reach: Vec<String>) -> Vec<String> {
+/// without its own accounts, nothing twice. Keep narrower selectors
+/// alongside exclusions since they can restore reach.
+pub fn tidy(mut reach: Vec<String>) -> Vec<String> {
+    if reach.iter().any(|r| r.starts_with('!')) {
+        let mut seen = std::collections::BTreeSet::new();
+        reach.retain(|r| seen.insert(r.clone()));
+        return reach;
+    }
     if reach.iter().any(|r| r == ALL) {
         return vec![ALL.into()];
     }
@@ -426,32 +468,42 @@ pub fn tidy(reach: Vec<String>) -> Vec<String> {
 
 /// What a reach picker's face says.
 pub fn describe(reach: &[String]) -> String {
-    if reach.is_empty() {
+    let excludes: Vec<_> = reach.iter().filter_map(|r| r.strip_prefix('!')).collect();
+    let (reincluded, includes): (Vec<_>, Vec<_>) = reach
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !r.starts_with('!') && !excludes.contains(r))
+        .partition(|r| r.split_once('/').is_some_and(|(provider, _)| excludes.contains(&provider)));
+    if includes.is_empty() && reincluded.is_empty() {
         return "Nowhere".into();
     }
-    if reach.iter().any(|r| r == ALL) {
+    if includes.contains(&ALL) && excludes.is_empty() {
         return "All accounts".into();
     }
-    reach
-        .iter()
-        .map(|r| match r.split_once('/') {
-            Some((_, name)) => name.to_owned(),
-            None => match r.as_str() {
-                "claude" => "All Claude Code".to_owned(),
-                "codex" => "All Codex".to_owned(),
-                other => other.to_owned(),
-            },
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    fn label(selector: &str) -> &str {
+        match selector {
+            ALL => "All accounts",
+            "claude" => "All Claude Code",
+            "codex" => "All Codex",
+            other => other,
+        }
+    }
+    if includes.is_empty() {
+        return reincluded.join(", ");
+    }
+    let mut text = includes.into_iter().map(label).collect::<Vec<_>>().join(", ");
+    if !excludes.is_empty() {
+        text.push_str(" except ");
+        text.push_str(&excludes.into_iter().map(label).collect::<Vec<_>>().join(", "));
+    }
+    if !reincluded.is_empty() {
+        text.push_str(", but ");
+        text.push_str(&reincluded.join(", "));
+    }
+    text
 }
 
-/// The accounts by CLI, Claude Code's first, each CLI's in the order listed.
-pub fn by_cli(accounts: &[AccountRef]) -> Vec<AccountRef> {
-    Provider::ALL.iter().flat_map(|p| accounts.iter().filter(move |a| a.provider == *p).cloned()).collect()
-}
-
-/// Where a sync of the library stands: shown in words beside its button.
+/// Where a layout pass of the library stands.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum SyncState {
     #[default]
@@ -540,7 +592,24 @@ impl Library {
     /// Asks for the overview at once.
     pub fn new(host: Arc<dyn Host>, cx: &mut Context<Self>) -> Library {
         let mut library = Library { host, overview: None, error: None, pending: 0, sync: SyncState::Idle, asked: 0, shown: 0 };
-        library.run(cmd::LIBRARY_OVERVIEW, json!({}), cx).detach();
+        let read = library.run(cmd::LIBRARY_OVERVIEW, json!({}), cx);
+        cx.spawn(async move |this, cx| {
+            if read.await {
+                let _ = this.update(cx, |l, cx| {
+                    if !l.busy()
+                        && l.overview.as_ref().is_some_and(|o| {
+                            o.source_problem.is_none()
+                                && o.removal_confirmation.is_none()
+                                && (o.pending_removals
+                                    || o.places.iter().any(|place| matches!(place.status.as_str(), "missing" | "behind")))
+                        })
+                    {
+                        l.sync_now(cx);
+                    }
+                });
+            }
+        })
+        .detach();
         library
     }
 
@@ -581,6 +650,9 @@ impl Library {
                         if let Some(o) = overview_of(t) {
                             l.overview = Some(o);
                         }
+                        if matches!(l.sync, SyncState::Failed(_)) {
+                            l.sync = SyncState::Idle;
+                        }
                         l.error = None;
                     }
                     Ok(_) => {}
@@ -598,11 +670,31 @@ impl Library {
     /// changed one backed up first; a file Luna did not write left alone.
     /// Says what it wrote, took out and left alone, and what it could not do.
     pub fn sync_now(&mut self, cx: &mut Context<Self>) {
+        self.lay_out(None, cx);
+    }
+
+    pub fn confirm_layout(&mut self, token: &str, cx: &mut Context<Self>) {
+        if self.overview.as_ref().and_then(|o| o.removal_confirmation.as_ref()).is_some_and(|p| p.token == token) {
+            self.lay_out(Some(token), cx);
+        }
+    }
+
+    fn lay_out(&mut self, confirmation: Option<&str>, cx: &mut Context<Self>) {
         self.sync = SyncState::Syncing;
-        let pass = self.run_answer::<Option<Overview>>(cmd::LIBRARY_SYNC, json!({}), Option::clone, cx);
+        let args = confirmation.map_or_else(|| json!({}), |token| json!({ "confirmation": token }));
+        let pass = self.run_answer::<Option<Overview>>(cmd::LIBRARY_SYNC, args, Option::clone, cx);
         cx.spawn(async move |this, cx| {
             let state = match pass.await {
-                Ok(Some(o)) => SyncState::Synced(SyncReport::of(&o)),
+                Ok(Some(o)) => {
+                    if let Some(problem) = &o.source_problem {
+                        SyncState::Failed(problem.clone())
+                    } else if o.removal_confirmation.is_some() {
+                        // The header shows the new confirmation, if any.
+                        SyncState::Idle
+                    } else {
+                        SyncState::Synced(SyncReport::of(&o))
+                    }
+                }
                 Ok(None) => SyncState::Failed("the core answered no overview".into()),
                 Err(e) => SyncState::Failed(e),
             };
@@ -674,7 +766,13 @@ impl Library {
     }
 
     /// The accounts an entry is meant for.
-    pub fn set_reach(&mut self, entry: &Entry, reach: Vec<String>, cx: &mut Context<Self>) -> Task<bool> {
+    pub fn set_reach(&mut self, entry: &Entry, mut reach: Vec<String>, cx: &mut Context<Self>) -> Task<bool> {
+        if let Entry::Instructions(n) = entry {
+            let into_accounts = self.overview.as_ref().is_some_and(|o| o.instructions.iter().any(|i| i.name == *n && !i.per_session));
+            if into_accounts {
+                reach.retain(|r| !r.starts_with('!'));
+            }
+        }
         let reach = tidy(reach);
         match entry {
             Entry::Skill(n) => self.run(cmd::LIBRARY_SET_ACCOUNTS, json!({ "skill": n, "accounts": reach }), cx),
@@ -683,18 +781,13 @@ impl Library {
         }
     }
 
-    /// The radio in an account's column: it gets these instructions (None:
-    /// none at all), taken from whichever named it before.
-    pub fn give(&mut self, instructions: Option<&str>, account: &AccountRef, cx: &mut Context<Self>) -> Task<bool> {
-        let Some(o) = &self.overview else { return Task::ready(false) };
-        let mut reach = match instructions {
-            Some(n) => o.instructions.iter().find(|i| i.name == n).map(|i| i.accounts.clone()).unwrap_or_default(),
-            None => o.no_instructions.clone(),
-        };
-        // Not tidied: the account named is what the core takes from the
-        // instructions that named it before, even where `all` covers it.
-        reach.push(account.key());
-        self.run(cmd::LIBRARY_SET_INSTRUCTIONS, json!({ "name": instructions, "accounts": reach }), cx)
+    fn set_account_file(&mut self, file: &placement::AccountFile, scope: &placement::Scope, set: bool, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        let Some(o) = &self.overview else { return };
+        let reach = placement::change_reach(file.reach(o), scope, set.then_some(true));
+        self.run(cmd::LIBRARY_SET_INSTRUCTIONS, json!({ "name": file.name(), "accounts": reach }), cx).detach();
     }
 
     pub fn set_audience(&mut self, entry: &Entry, audience: Audience, cx: &mut Context<Self>) -> Task<bool> {
@@ -711,26 +804,6 @@ impl Library {
     pub fn set_folder_skill(&mut self, path: &str, skill: &str, reach: Option<Vec<String>>, cx: &mut Context<Self>) -> Task<bool> {
         let reach = reach.map(tidy);
         self.run(cmd::LIBRARY_SET_FOLDER_SKILL, json!({ "path": path, "skill": skill, "accounts": reach }), cx)
-    }
-
-    /// What sessions on `account` in a folder get in place of its
-    /// instructions: as outside it (`None`), none (`Some(None)`) or others.
-    pub fn set_folder_instructions(
-        &mut self,
-        path: &str,
-        account: &AccountRef,
-        choice: Option<Option<String>>,
-        cx: &mut Context<Self>,
-    ) -> Task<bool> {
-        let (inherit, name) = match choice {
-            None => (true, None),
-            Some(name) => (false, name),
-        };
-        self.run(
-            cmd::LIBRARY_SET_FOLDER_INSTRUCTIONS,
-            json!({ "path": path, "account": account.key(), "inherit": inherit, "name": name }),
-            cx,
-        )
     }
 
     /// Back to Luna's own text: the override goes to the backups.
@@ -770,7 +843,25 @@ mod tests {
         assert_eq!(tidy(r(&["claude/work", "all", "codex"])), r(&["all"]));
         assert_eq!(tidy(r(&["claude/work", "claude", "codex/x", "codex/x"])), r(&["claude", "codex/x"]));
         assert_eq!(describe(&[]), "Nowhere");
-        assert_eq!(describe(&r(&["claude", "codex/home"])), "All Claude Code, home");
+        assert_eq!(describe(&r(&["claude", "codex/home"])), "All Claude Code, codex/home");
+    }
+
+    #[test]
+    fn reach_exclusions_survive_tidy_and_control_the_accounts_shown() {
+        let work = acc(Provider::Claude, "work");
+        let r = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let except_work = r(&["all", "!claude/work"]);
+        assert_eq!(tidy(r(&["all", "!claude/work", "!claude/work"])), except_work);
+        assert_eq!(describe(&except_work), "All accounts except claude/work");
+        assert_eq!(
+            describe(&r(&["!claude", "all", "!codex/home", "claude/work"])),
+            "All accounts except All Claude Code, codex/home, but claude/work"
+        );
+        assert_eq!(describe(&r(&["all", "!claude", "claude/work"])), "All accounts except All Claude Code, but claude/work");
+        assert_eq!(describe(&r(&["!claude", "!codex/home"])), "Nowhere");
+        assert_eq!(how(&except_work, &work), None);
+        assert_eq!(how(&r(&["all", "claude/work", "!claude/work"]), &work), None);
+        assert_eq!(how(&r(&["all", "!claude", "claude/work"]), &work).as_deref(), Some("named for it"));
     }
 
     #[test]
@@ -819,16 +910,5 @@ mod tests {
         assert!(!r.clean());
         assert!(r.said().starts_with("Synced, but not everything"), "{}", r.said());
         assert!(r.said().contains("Not done: /a/skills/x: its backup would not write."));
-    }
-
-    #[test]
-    fn a_folder_decides_for_an_account_by_its_closest_entry() {
-        let mut f = Folder::default();
-        let work = acc(Provider::Claude, "work");
-        assert_eq!(f.instructions_for(&work), None);
-        f.instructions.insert("all".into(), Some("main".into()));
-        assert_eq!(f.instructions_for(&work), Some(("all".into(), Some("main".into()))));
-        f.instructions.insert("claude/work".into(), None);
-        assert_eq!(f.instructions_for(&work), Some(("claude/work".into(), None)));
     }
 }

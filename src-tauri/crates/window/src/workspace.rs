@@ -242,8 +242,6 @@ pub struct Seams {
     /// A chat's Delete: the dialog that asks first, with "stop or keep its
     /// helpers", which then calls `Workspace::remove_chat`.
     pub delete_chat: Option<ChatSeam>,
-    /// The status bar's Settings button: the settings panels.
-    pub settings: Option<Seam>,
     /// The Background count's click: the helpers' popover.
     pub helpers: Option<Seam>,
 }
@@ -336,7 +334,7 @@ pub struct Workspace {
     lives: HashMap<String, Status>,
     notices: FileNotices,
     /// The background helpers as the core last listed them: what a pane's
-    /// chip says (`helper_chip`).
+    /// pills say (`helper_counts`).
     helpers: Vec<crate::dialogs::rows::Helper>,
     /// Lists of them heard as events: an answer to `background_helpers`
     /// asked before the last one is older than it, and is dropped.
@@ -890,7 +888,6 @@ impl Workspace {
         }
         self.helpers_heard += 1;
         self.set_helpers(rows, cx);
-        self.helpers_listed = true;
         self.settle_openings(cx);
     }
 
@@ -910,7 +907,8 @@ impl Workspace {
     }
 
     fn set_helpers(&mut self, rows: Vec<crate::dialogs::rows::Helper>, cx: &mut Context<Self>) {
-        if rows != self.helpers {
+        let first = !std::mem::replace(&mut self.helpers_listed, true);
+        if first || rows != self.helpers {
             self.helpers = rows;
             cx.notify();
         }
@@ -947,7 +945,6 @@ impl Workspace {
                     if this.helpers_heard == heard {
                         this.set_helpers(rows, cx);
                     }
-                    this.helpers_listed = true;
                     this.settle_openings(cx);
                     false
                 }
@@ -1079,7 +1076,6 @@ impl Workspace {
             return;
         }
         self.set_helpers(rows, cx);
-        self.helpers_listed = true;
         self.settle_openings(cx);
     }
 
@@ -1102,10 +1098,12 @@ impl Workspace {
         }
     }
 
-    /// What chat `id`'s pane says of the helpers under it, in a few
-    /// characters where it has no room (`compact`); None with none.
-    pub fn helper_chip(&self, id: &str, compact: bool) -> Option<String> {
-        crate::dialogs::rows::chip(&crate::dialogs::rows::helpers_under(&self.helpers, id), compact)
+    pub fn helper_counts(&self, chat: Option<&str>) -> crate::dialogs::rows::HelperCounts {
+        use crate::dialogs::rows::{HelperCounts, helpers_under};
+        match chat {
+            Some(id) => HelperCounts::of(&helpers_under(&self.helpers, id)),
+            None => HelperCounts::of(&self.helpers),
+        }
     }
 
     /// A start of `id`'s pane has answered, attached or started: an adopted
@@ -1400,13 +1398,23 @@ impl Workspace {
     /// the chats on it could not follow. One let through before the list
     /// froze still has them follow, and the list's last write waits for it
     /// (`settle`).
-    pub fn rename_account_on_host(&mut self, provider: Provider, from: &str, to: &str, cx: &mut Context<Self>) -> Answer {
+    pub fn rename_account_on_host(
+        &mut self,
+        provider: Provider,
+        from: &str,
+        to: &str,
+        identity: &crate::accounts::Identity,
+        cx: &mut Context<Self>,
+    ) -> Answer {
         if let Some(why) = self.list_wait().or_else(|| self.unfrozen().err()) {
             return Box::pin(async move { Err(why) });
         }
         self.admitted += 1;
         let (from, to) = (from.to_owned(), to.to_owned());
-        let answer = self.host.call(panels_cmd::RENAME_ACCOUNT, json!({ "provider": provider, "name": from, "to": to }));
+        let answer = self.host.call(
+            panels_cmd::RENAME_ACCOUNT,
+            json!({ "provider": provider, "name": from, "to": to, "path": identity.path, "id": identity.id }),
+        );
         let (tx, rx) = futures::channel::oneshot::channel();
         cx.spawn(async move |this, cx| {
             let got = answer.await;
@@ -1550,12 +1558,18 @@ impl Workspace {
                 }
             }
             None => {
+                let advanced = self.saver.saved < seq;
                 self.saver.saved = self.saver.saved.max(seq);
-                if self.saver.saved >= self.saver.failed && self.notices.save_error.take().is_some() {
+                let cleared = self.saver.saved >= self.saver.failed && self.notices.save_error.take().is_some();
+                if advanced || cleared {
                     cx.notify();
                 }
             }
         }
+    }
+
+    pub(crate) fn saved_sequence(&self) -> u64 {
+        self.saver.saved
     }
 
     /// The last state sent was written: nothing of the list waits.
@@ -1779,7 +1793,7 @@ impl Workspace {
         }
         self.quitting = false;
         self.notices.quit_error = Some(why);
-        crate::desktop::on_request(crate::desktop::Request::Show, cx);
+        crate::desktop::on_request(crate::desktop::Request::Show, &*self.host, cx);
         cx.notify();
     }
 
@@ -1860,13 +1874,14 @@ impl Workspace {
         self.changed(cx);
     }
 
-    /// The sidebar's edge dragged (sidebar.rs): its width at 100%, written
-    /// as the page's throttled storage wrote it, the last one once the drag
-    /// stops.
-    pub fn set_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
-        if !self.frozen && self.state.set_sidebar_width(width) {
-            self.changed(cx);
-        }
+    /// Current helpers under chats that are listed on this board.
+    pub fn sidebar_helper_count(&self, board: usize) -> usize {
+        self.helpers
+            .iter()
+            .filter(|h| h.tab().is_some())
+            .filter_map(|h| h.top.as_deref().or(h.parent.as_deref()))
+            .filter(|id| self.state.find(id).is_some_and(|chat| chat.board == board))
+            .count()
     }
 
     pub fn toggle_folder(&mut self, folder_id: &str, cx: &mut Context<Self>) {

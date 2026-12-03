@@ -1,17 +1,18 @@
-//! Buttons: a raised glossy face with its label; the gel for the main one
-//! or one that is on, the red gel for what destroys; joined into a row of
-//! segments for a choice of a few. Each lights under the pointer and sinks
-//! while held (glow.rs).
+//! Buttons: an Aqua lozenge with its label; the blue gel for the main one
+//! or one that is on, the red gel for what destroys, a flat one that only
+//! lights under the pointer; a choice of a few as segments in a well, the
+//! chosen one a gel that pops. Each lifts and glows under the pointer and
+//! sinks while held (glow.rs).
 
-use super::paint::{H, H_SMALL, Shape, Shine, disabled_text, glass, gloss, lifted, r, sunk};
-use crate::glow::glow;
+use super::paint::{Gel, H, H_SMALL, disabled_text, r, sunk};
+use crate::glow::{gel, wash};
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window, div,
 };
 use std::rc::Rc;
 
@@ -31,6 +32,8 @@ pub enum Kind {
     Gel,
     /// The red gel: what deletes or closes for good.
     Danger,
+    /// No face until the pointer is over it: a close box, a quiet action.
+    Flat,
 }
 
 /// A button: `Button::new(id, label)`, its look chosen by the calls after,
@@ -39,7 +42,6 @@ pub struct Button {
     id: String,
     label: AnyElement,
     kind: Kind,
-    pressed: bool,
     enabled: bool,
     small: bool,
     width: Option<Pixels>,
@@ -52,7 +54,6 @@ impl Button {
             id: id.into(),
             label: label.into_any_element(),
             kind: Kind::Plain,
-            pressed: false,
             enabled: true,
             small: false,
             width: None,
@@ -70,12 +71,17 @@ impl Button {
         self
     }
 
-    /// On, as a toggle: the gel, pressed in.
+    /// On, as a toggle: the gel.
     pub fn on(mut self, on: bool) -> Self {
         if on {
             self.kind = Kind::Gel;
-            self.pressed = true;
         }
+        self
+    }
+
+    /// No face until the pointer is over it.
+    pub fn flat(mut self) -> Self {
+        self.kind = Kind::Flat;
         self
     }
 
@@ -122,11 +128,18 @@ impl Button {
     /// The face alone, for a caller that puts it in an element of its own
     /// with its id and click (which its glow is keyed by).
     pub fn face(self, p: &Palette) -> Div {
-        let Button { label, kind, pressed, enabled, small, width, .. } = self;
+        let Button { label, kind, enabled, small, width, .. } = self;
         let h = u(if small { H_SMALL } else { H });
-        let (fill, fg) = face_colors(p, kind, enabled);
-        let shape = Shape::rounded(r());
-        let shine = if kind == Kind::Plain || !enabled { Shine::Soft } else { Shine::Strong };
+        let g = gel_of(p, kind);
+        let fg = match (enabled, kind) {
+            (false, _) => disabled_text(p),
+            (true, Kind::Flat) => p.text,
+            (true, _) => g.text,
+        };
+        let back = match kind {
+            Kind::Flat => wash(p.raise, r()).enabled(enabled),
+            _ => gel(g, r()).enabled(enabled).hover(),
+        };
         div()
             .relative()
             .flex()
@@ -136,41 +149,30 @@ impl Button {
             .h(h)
             .when_some(width, |d, w| d.w(w).px_0())
             .rounded(r())
-            .border_1()
-            .border_color(p.frame)
-            .bg(gloss(fill))
-            .shadow(if pressed {
-                sunk()
-            } else if enabled {
-                lifted()
-            } else {
-                Vec::new()
-            })
             .text_color(fg)
             .when(small, |d| d.text_size(u(11.)))
             .font_weight(FontWeight::BOLD)
             .whitespace_nowrap()
-            .child(glass(p, shine, shape))
-            .when(enabled, |d| d.child(glow(r())))
+            .child(back)
             .child(div().relative().flex().items_center().gap(u(4.)).child(label))
     }
 }
 
-/// A face's fill and text for its kind.
-fn face_colors(p: &Palette, kind: Kind, enabled: bool) -> (Hsla, Hsla) {
-    match (enabled, kind) {
-        (false, _) => (p.surface, disabled_text(p)),
-        (true, Kind::Plain) => (p.surface, p.text),
-        (true, Kind::Gel) => (p.sel_bg, p.sel_fg),
-        (true, Kind::Danger) => (p.error, p.sel_fg),
+/// A button's gel for its kind.
+fn gel_of(p: &Palette, kind: Kind) -> Gel {
+    match kind {
+        Kind::Plain | Kind::Flat => Gel::neutral(p),
+        Kind::Gel => Gel::primary(p),
+        Kind::Danger => Gel::danger(p),
     }
 }
 
-/// A row of a few choices joined into one control: square where they meet,
-/// rounded at the row's ends, the chosen one the gel pressed in.
+/// A row of a few choices in one well: flat while not chosen, the chosen
+/// one a gel that pops as it is chosen.
 pub struct Segmented {
     items: Vec<Segment>,
     enabled: bool,
+    keyboard: bool,
     /// The chosen segment takes its click too: choosing it again does
     /// something (a layout chosen again puts the board back in view).
     again: bool,
@@ -186,7 +188,7 @@ pub struct Segment {
 
 impl Segmented {
     pub fn new() -> Segmented {
-        Segmented { items: Vec::new(), enabled: true, again: false }
+        Segmented { items: Vec::new(), enabled: true, keyboard: false, again: false }
     }
 
     pub fn segment(mut self, s: Segment) -> Self {
@@ -199,6 +201,11 @@ impl Segmented {
         self
     }
 
+    pub fn keyboard(mut self) -> Self {
+        self.keyboard = true;
+        self
+    }
+
     pub fn again(mut self) -> Self {
         self.again = true;
         self
@@ -207,48 +214,49 @@ impl Segmented {
     /// The row, each segment's tooltip shown where `tips` (`tips_on`).
     pub fn render(self, p: &Palette, tips: bool) -> Div {
         use super::tip::Tipped;
-        let Segmented { items, enabled, again } = self;
-        let last = items.len().saturating_sub(1);
-        let h = u(H);
-        div().flex().flex_none().flex_wrap().children(items.into_iter().enumerate().map(|(i, s)| {
-            let (first, end) = (i == 0, i == last);
-            let (fill, fg) = face_colors(p, if s.on { Kind::Gel } else { Kind::Plain }, enabled);
-            let shine = if s.on && enabled { Shine::Strong } else { Shine::Soft };
-            let face = div()
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center()
-                .min_w(u(26.))
-                .px(u(8.))
-                .h(h)
-                .border_1()
-                .border_color(p.frame)
-                .when(!first, |d| d.border_l_0())
-                .when(first, |d| d.rounded_l(r()))
-                .when(end, |d| d.rounded_r(r()))
-                .bg(gloss(fill))
-                .when(s.on, |d| d.shadow(sunk()))
-                .text_color(fg)
-                .font_weight(FontWeight::BOLD)
-                .whitespace_nowrap()
-                .child(glass(p, shine, Shape::Rounded { radius: r(), left: first, right: end }))
-                .when(enabled, |d| d.child(glow(if first || end { r() } else { px(0.) })))
-                .child(div().relative().child(s.label));
-            let sel = s.id.clone();
-            let click = s.on_click;
-            div()
-                .id(id_of(&s.id))
-                .selector(move || sel.clone())
-                .child(face)
-                .when_some(s.tip.filter(|_| tips), |d, lines| d.tip(true, p, lines))
-                .when(enabled && (again || !s.on), |d| {
-                    d.on_click(move |_: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        click(window, cx)
+        let Segmented { items, enabled, again, keyboard } = self;
+        let h = u(H - 2.);
+        div().flex().flex_none().flex_wrap().gap(u(2.)).p(u(2.)).rounded(u(7.)).bg(p.well).shadow(sunk(p)).children(items.into_iter().map(
+            |s| {
+                let g = Gel::primary(p);
+                let fg = match (enabled, s.on) {
+                    (false, _) => disabled_text(p),
+                    (true, true) => g.text,
+                    (true, false) => p.text_dim,
+                };
+                let back =
+                    if s.on { gel(g, r()).pops(true).enabled(enabled).hover() } else { wash(p.raise, r()).pops(false).enabled(enabled) };
+                let face = div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .min_w(u(26.))
+                    .px(u(8.))
+                    .h(h)
+                    .rounded(r())
+                    .text_color(fg)
+                    .font_weight(FontWeight::BOLD)
+                    .whitespace_nowrap()
+                    .child(back)
+                    .child(div().relative().child(s.label));
+                let sel = s.id.clone();
+                let click = s.on_click;
+                div()
+                    .id(id_of(&s.id))
+                    .selector(move || sel.clone())
+                    .child(face)
+                    .when_some(s.tip.filter(|_| tips), |d, lines| d.tip(true, p, lines))
+                    .when(enabled && (again || !s.on), |d| {
+                        d.when(keyboard, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))).on_click(
+                            move |_: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                click(window, cx)
+                            },
+                        )
                     })
-                })
-        }))
+            },
+        ))
     }
 }
 
@@ -264,7 +272,7 @@ pub fn face(p: &Palette, label: impl IntoElement) -> Div {
     Button::new("", label).face(p)
 }
 
-/// A toggle's face: the gel pressed in when on.
+/// A toggle's face: the gel when on.
 pub fn toggle(p: &Palette, on: bool, label: impl IntoElement) -> Div {
     Button::new("", label).on(on).face(p)
 }
@@ -299,7 +307,8 @@ pub fn segmented_tipped(
     row.render(p, tips)
 }
 
-/// A frame's or a pane's close box: a small round button with ×.
+/// A frame's or a pane's close box: a small flat button with ×, which
+/// lights as a row does under the pointer.
 pub fn close_box(id: impl Into<String>, p: &Palette, f: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
-    Button::new(id, "×").small().w(u(H_SMALL + 4.)).on_click(f).render(p)
+    Button::new(id, "×").small().flat().w(u(H_SMALL + 4.)).on_click(f).render(p)
 }

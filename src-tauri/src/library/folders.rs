@@ -99,35 +99,14 @@ pub(super) fn folder_copy_for(lib: &LibrarySettings, f: &LibraryFolder, name: &s
     gives(f) && !account_copy_for(lib, name, a) && !lib.folders.iter().filter(outer).any(gives)
 }
 
-/// What the folders a session's work lies in say of a skill: the accounts
-/// whose sessions get it there, or nothing (None) — and then it goes by what
-/// the skill is meant for. The deepest of them that names it decides, so one
-/// inside another can take back what the outer one says.
+/// The deepest folder in the session's work that names a skill decides
+/// which accounts get it there.
 fn deciding<'a>(lies_in: impl IntoIterator<Item = &'a LibraryFolder>, name: &str) -> Option<&'a Reach> {
     lies_in
         .into_iter()
         .filter(|f| f.skills.contains_key(name))
         .max_by_key(|f| ident(Path::new(&f.path)).len())
         .and_then(|f| f.skills.get(name))
-}
-
-/// What the folders a session's work lies in say of its account's
-/// instructions: other instructions by name, none (`Some(None)`), or nothing
-/// (None) — and then it has its account's. The deepest folder with an entry
-/// that takes the account in decides, by its closest entry.
-fn folder_instructions<'a>(lies_in: impl IntoIterator<Item = &'a LibraryFolder>, a: &AccountInfo) -> Option<Option<&'a str>> {
-    lies_in
-        .into_iter()
-        .filter_map(|f| {
-            let (_, choice) = f
-                .instructions
-                .iter()
-                .filter_map(|(entry, choice)| Some((closeness(std::slice::from_ref(entry), a)?, choice)))
-                .max_by_key(|(c, _)| *c)?;
-            Some((ident(Path::new(&f.path)).len(), choice.as_deref()))
-        })
-        .max_by_key(|(depth, _)| *depth)
-        .map(|(_, choice)| choice)
 }
 
 /// Whether the sessions on an account whose work lies in these folders get
@@ -251,6 +230,8 @@ pub(super) fn prune_folder_dirs(dirs: &Dirs) {
 /// What a session Luna starts gets of the library's folders.
 #[derive(Default, Debug, PartialEq)]
 pub struct SessionSkills {
+    pub(crate) role_text: Option<&'static str>,
+    pub(crate) receipt: Vec<luna_window::dto::LibraryReceipt>,
     /// For its CLI: Codex a `-c` per folder's plugin and a capped one for the
     /// skills its folders keep from it; Claude Code nothing until the `--plugin-dir`
     /// of `plugins` is added once they are made (`give_plugins`).
@@ -270,30 +251,15 @@ pub struct SessionSkills {
     /// Codex chats: the skills to hide that did not fit the command line's room for
     /// them (`CODEX_HIDE_MAX`), by path: visible to the session after all.
     pub unhidden: Vec<String>,
-    /// Claude Code: the account's instructions file, where a folder the
-    /// session lies in gives it other instructions or none, or they are not
-    /// for its role — `claudeMdExcludes` in the same settings, once the
-    /// session's start has kept only what takes nothing of the project's own
-    /// (pty/start.rs `claude_account_excludes`). Codex has no way to leave its
-    /// account's `AGENTS.md` out of one session, so a folder says nothing to
-    /// it of instructions.
-    pub excluded: Vec<String>,
-    /// Claude Code: what `excluded` would have left out but could not, said
-    /// as what Luna applied.
-    pub excluded_kept: Vec<String>,
     /// Claude Code: the memory files of the other folders added to the
     /// session, which reading the library's instructions would have it read
     /// too (claude/launch.rs `memory_excludes`); set by the session's start,
-    /// beside `excluded` in `claudeMdExcludes`.
+    /// in `claudeMdExcludes`.
     pub memory_off: Vec<String>,
     /// Claude Code: the folders `memory_off` would have left out but could
     /// not, their patterns colliding with the session's own instruction paths
     /// (claude/launch.rs `keep_own_memory`), said as what Luna applied.
     pub memory_kept: Vec<String>,
-    /// Claude Code: the library's file of the instructions a folder gives in
-    /// place of the account's, which its caller gives the session among its
-    /// role layers (role.rs `role_layers`).
-    pub instructions: Option<PathBuf>,
     /// The library's instructions for some roles that this session's role
     /// takes and its account's reach does, by name and in name order, with
     /// their text: given to it alone, in its role layers (role.rs), never laid
@@ -312,7 +278,7 @@ pub struct SessionSkills {
 /// (`deciding`) hidden. Due at every start, resumes and each helper turn
 /// included: one started without them keeps the skills named in its
 /// conversation, and none of them answers. Its caller lays the library out
-/// first (`lay_out`), so the session reads its copies as the library has
+/// first (`lay_out_for`), so the session reads its copies as the library has
 /// them now — off any lock of the caller's, as a pass reads and writes every
 /// account's copies. `role`: whose session it is, for the entries meant for
 /// some roles alone (library/audience.rs).
@@ -325,15 +291,15 @@ pub fn session_args(provider: Provider, account_path: &str, folder: &str, role: 
     }
     let lib = crate::settings::get().library;
     if lib.folders.is_empty() && lib.audience.is_empty() {
-        return SessionSkills::default();
+        return SessionSkills { role_text: role_text_name(role), ..Default::default() };
     }
     let account = crate::accounts::list_accounts()
         .unwrap_or_default()
         .into_iter()
         .find(|a| a.provider == provider && crate::pty::same_dir(&a.path, account_path));
     match account {
-        Some(a) => folder_args(&Dirs::current(), &lib, &a, folder, role),
-        None => SessionSkills::default(),
+        Some(a) => folder_args(&Dirs::for_source(lib.source.as_deref()), &lib, &a, folder, role),
+        None => SessionSkills { role_text: role_text_name(role), ..Default::default() },
     }
 }
 
@@ -354,9 +320,69 @@ fn folders_of<'a>(lib: &'a LibrarySettings, folder: &str) -> Vec<(&'a LibraryFol
 }
 
 pub(super) fn folder_args(dirs: &Dirs, lib: &LibrarySettings, a: &AccountInfo, folder: &str, role: Role) -> SessionSkills {
+    use luna_window::dto::LibraryReceiptKind::*;
     let lies_in = folders_of(lib, folder);
+    let content = confirmed_source(dirs).and_then(|(root, id)| {
+        let out = folder_content(dirs, &root, lib, a, &lies_in, role);
+        check_source_identity(dirs, &id).ok()?;
+        Some(out)
+    });
+    let (hidden, by_audience, mut receipt) = hidden_here(lib, a, &lies_in, role, content.is_some());
+    if content.is_some() {
+        let wanted = |name: &str| gets_in(lib, lies_in.iter().map(|(f, _)| *f), name, a) && skill_audience(lib, name).takes(role);
+        let installed = |name: &str, skills: &Path| {
+            let file = skills.join(name).join(SKILL_FILE);
+            check_skill_name(name).is_ok() && no_link_between(Path::new(&a.path), &file).is_ok() && file.is_file()
+        };
+        let account_skills = Path::new(&a.path).join("skills");
+        let mut received: BTreeSet<_> = lib
+            .skills
+            .keys()
+            .filter(|name| wanted(name) && account_copy_for(lib, name, a) && installed(name, &account_skills))
+            .cloned()
+            .collect();
+        if a.provider == Provider::Codex {
+            for (folder, slug) in &lies_in {
+                let plugin = codex_plugin_dir(a, slug);
+                if plugin.join(".codex-plugin/plugin.json").is_file() {
+                    received.extend(
+                        folder
+                            .skills
+                            .keys()
+                            .filter(|name| wanted(name) && folder_copy_for(lib, folder, name, a) && installed(name, &plugin.join("skills")))
+                            .cloned(),
+                    );
+                }
+            }
+        }
+        receipt.extend(received.into_iter().map(|name| super::receipt(Skill, name, None)));
+    }
+    let mut out = apply_hiding(a.provider, role, content.unwrap_or_default(), hidden, by_audience);
+    if a.provider == Provider::Codex {
+        receipt.retain(|entry| {
+            entry.kind != HiddenSkill
+                || !out.unhidden.iter().any(|path| {
+                    Path::new(path).parent().and_then(Path::file_name).and_then(|name| name.to_str()) == Some(entry.name.as_str())
+                })
+        });
+    }
+    out.role_text = role_text_name(role);
+    out.receipt = receipt;
+    out
+}
+
+fn folder_content(
+    dirs: &Dirs,
+    root: &crate::held::Dir,
+    lib: &LibrarySettings,
+    a: &AccountInfo,
+    lies_in: &[(&LibraryFolder, String)],
+    role: Role,
+) -> SessionSkills {
+    let skills = root.read_child("skills").ok().flatten();
+    let instructions = root.read_child(INSTRUCTIONS_DIR).ok().flatten();
     let mut out = SessionSkills::default();
-    for (f, slug) in &lies_in {
+    for (f, slug) in lies_in {
         match a.provider {
             Provider::Claude => {
                 // Only what the session is to have, so there is nothing to
@@ -366,7 +392,7 @@ pub(super) fn folder_args(dirs: &Dirs, lib: &LibrarySettings, a: &AccountInfo, f
                     .keys()
                     .filter(|n| folder_copy_for(lib, f, n, a) && skill_audience(lib, n).takes(role))
                     .filter(|n| gets_in(lib, lies_in.iter().map(|(f, _)| *f), n, a))
-                    .filter_map(|n| Some((n.clone(), skill_files(dirs, n)?)))
+                    .filter_map(|n| Some((n.clone(), read_skill(skills.as_ref()?, &dirs.skills(), n).ok()?)))
                     .collect();
                 if !skills.is_empty() {
                     out.plugins.push(FolderPlugin { slug: slug.clone(), skills });
@@ -379,53 +405,26 @@ pub(super) fn folder_args(dirs: &Dirs, lib: &LibrarySettings, a: &AccountInfo, f
             }
         }
     }
-    // Codex reads its account's own file in every session and no folder's in
-    // its place. That file holds only every session's instructions, which
-    // fit every role: only a folder's choice can be unfit for this one.
-    if a.provider == Provider::Claude {
-        let folder_choice = folder_instructions(lies_in.iter().map(|(f, _)| *f), a);
-        let unfit = folder_choice.flatten().filter(|&n| !instructions_audience(lib, n).takes(role));
-        if let Some(n) = unfit {
-            out.audience.push(kept_note("instructions", n, instructions_audience(lib, n)));
-        }
-        let choice = if unfit.is_some() { Some(None) } else { folder_choice };
-        if let Some(choice) = choice {
-            let own = Path::new(&a.path).join(instructions_name(a.provider));
-            // Instructions the library no longer has are none.
-            let text = choice.and_then(|n| std::fs::read(dirs.instructions_file(n)).ok());
-            // What the account's file holds already stays, as the library
-            // lays it out there; anything else — none at all, or a copy of
-            // the account's changed there — leaves out whatever it holds,
-            // the library's or not.
-            let there = text.as_ref().is_some_and(|t| std::fs::read(&own).is_ok_and(|o| o == *t));
-            if !there {
-                out.excluded.push(own.to_string_lossy().replace('\\', "/"));
-                out.instructions = choice.filter(|_| text.as_ref().is_some_and(|t| !t.is_empty())).map(|n| dirs.instructions_file(n));
-            }
-        }
-    }
     // The library's instructions for some roles, this one among them, whose
     // reach takes the account: each given to this session alone, all of them
-    // in name order (audience.rs). Not one a folder gives in the account's
-    // place, which is given as that. Blank or gone is none.
-    let given = out.instructions.clone();
+    // in name order. Blank or missing files contribute no layer.
     for (name, reach) in &lib.instructions {
         let audience = instructions_audience(lib, name);
         if laid_into_accounts(lib, name) || !audience.takes(role) || !reaches(reach, a) {
             continue;
         }
-        let file = dirs.instructions_file(name);
-        if given.as_ref() == Some(&file) {
-            continue;
-        }
-        if let Some(text) = std::fs::read_to_string(&file).ok().filter(|t| !t.trim().is_empty()) {
+        let text = instructions.as_ref().and_then(|dir| read_file(dir, &format!("{name}.md")).ok()).and_then(|t| String::from_utf8(t).ok());
+        if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
             out.audience.push(given_note(name, audience));
             out.role_entries.push((name.clone(), text));
         }
     }
-    let (hidden, by_audience) = hidden_here(lib, a, &lies_in, role);
+    out
+}
+
+fn apply_hiding(provider: Provider, role: Role, mut out: SessionSkills, hidden: Vec<String>, by_audience: Vec<String>) -> SessionSkills {
     out.audience.extend(by_audience);
-    match a.provider {
+    match provider {
         Provider::Claude => out.hidden = hidden,
         // One `-c` for them all: a second on the key would take the first's
         // place. Codex adds its entries to the account's own `skills.config`
@@ -478,10 +477,18 @@ pub(super) fn folder_args(dirs: &Dirs, lib: &LibrarySettings, a: &AccountInfo, f
 /// (`folder_args`), so a copy kept from it is never made. A skill not meant
 /// for this session's role (`role`) is kept from it wherever it comes from,
 /// and said in the second list.
-fn hidden_here(lib: &LibrarySettings, a: &AccountInfo, lies_in: &[(&LibraryFolder, String)], role: Role) -> (Vec<String>, Vec<String>) {
-    let named: BTreeSet<&String> = lib.skills.keys().chain(lies_in.iter().flat_map(|(f, _)| f.skills.keys())).collect();
+fn hidden_here(
+    lib: &LibrarySettings,
+    a: &AccountInfo,
+    lies_in: &[(&LibraryFolder, String)],
+    role: Role,
+    source_ready: bool,
+) -> (Vec<String>, Vec<String>, Vec<luna_window::dto::LibraryReceipt>) {
+    let named: BTreeSet<&String> =
+        lib.skills.keys().chain(lib.audience.skills.keys()).chain(lies_in.iter().flat_map(|(f, _)| f.skills.keys())).collect();
     let mut out = BTreeSet::new();
     let mut by_audience = Vec::new();
+    let mut receipt = Vec::new();
     for name in named {
         let audience = skill_audience(lib, name);
         let not_for_it = !audience.takes(role);
@@ -491,13 +498,15 @@ fn hidden_here(lib: &LibrarySettings, a: &AccountInfo, lies_in: &[(&LibraryFolde
         let before = out.len();
         // A folder's copy left out of a Claude Code plugin counts as kept too.
         let mut withheld = false;
-        if account_copy_for(lib, name, a) {
+        let account_skills = Path::new(&a.path).join("skills");
+        let installed = || check_skill_name(name).is_ok() && account_skills.join(name).join(SKILL_FILE).is_file();
+        if if source_ready { account_copy_for(lib, name, a) } else { installed() } {
             out.insert(match a.provider {
                 Provider::Claude => name.clone(),
-                Provider::Codex => skill_path(&Path::new(&a.path).join("skills"), name),
+                Provider::Codex => skill_path(&account_skills, name),
             });
         }
-        for (_, slug) in lies_in.iter().filter(|(f, _)| folder_copy_for(lib, f, name, a)) {
+        for (_, slug) in lies_in.iter().filter(|(f, _)| source_ready && folder_copy_for(lib, f, name, a)) {
             match a.provider {
                 Provider::Claude => withheld = true,
                 Provider::Codex => {
@@ -508,8 +517,18 @@ fn hidden_here(lib: &LibrarySettings, a: &AccountInfo, lies_in: &[(&LibraryFolde
         if not_for_it && (out.len() > before || withheld) {
             by_audience.push(kept_note("skill", name, audience));
         }
+        if out.len() > before || withheld {
+            receipt.push(super::receipt(
+                luna_window::dto::LibraryReceiptKind::HiddenSkill,
+                name.clone(),
+                Some(
+                    if not_for_it { "The skill’s audience excludes this role." } else { "The folder’s scope excludes this account." }
+                        .into(),
+                ),
+            ));
+        }
     }
-    (out.into_iter().collect(), by_audience)
+    (out.into_iter().collect(), by_audience, receipt)
 }
 
 /// The path of the `SKILL.md` of the skill `name` in `skills`, which is how
@@ -982,7 +1001,9 @@ mod tests {
         f.run(&lib, &mut ledger, true);
         assert!(folder_args(&f.dirs, &lib, &f.accounts[2], &repo_s).hidden.is_empty());
         let elsewhere = f.base.join("elsewhere").to_string_lossy().into_owned();
-        assert_eq!(folder_args(&f.dirs, &lib, &f.accounts[0], &elsewhere), SessionSkills::default());
+        use luna_window::dto::LibraryReceiptKind;
+        let receipt = ["notes", "review"].into_iter().map(|name| receipt(LibraryReceiptKind::Skill, name.into(), None)).collect();
+        assert_eq!(folder_args(&f.dirs, &lib, &f.accounts[0], &elsewhere), SessionSkills { receipt, ..Default::default() });
     }
 
     #[test]
@@ -1053,72 +1074,6 @@ mod tests {
         assert_eq!(folder_args(&f.dirs, &lib, &f.accounts[1], &web_s).args, ["-c", "plugins.web@rm-luna.enabled=true"]);
     }
 
-    #[test]
-    fn a_folder_gives_its_claude_sessions_other_instructions_or_none() {
-        let f = Fixture::new("folder-instructions");
-        f.instructions("main", "# Main\n");
-        f.instructions("terse", "# Terse\n");
-        f.instructions("blank", "");
-        let (repo, mut folder) = repo_folder(&f, "repo", &[]);
-        // work: none; every other Claude Code account: terse; Codex: none,
-        // which it has no way to take.
-        folder.instructions =
-            BTreeMap::from([("claude/work".into(), None), ("claude".into(), Some("terse".into())), ("codex/home".into(), None)]);
-        let mut lib = LibrarySettings { instructions: first(all()), folders: vec![folder], ..Default::default() };
-        let repo_s = repo.join("src").to_string_lossy().into_owned();
-        let claude_md = |i: usize| format!("{}/CLAUDE.md", f.account(i).to_string_lossy().replace('\\', "/"));
-        let appended = |s: &SessionSkills| s.instructions.clone();
-
-        let work = folder_args(&f.dirs, &lib, &f.accounts[0], &repo_s);
-        assert_eq!(work.excluded, [claude_md(0)]);
-        assert_eq!(appended(&work), None);
-        let home = folder_args(&f.dirs, &lib, &f.accounts[2], &repo_s);
-        assert_eq!(home.excluded, [claude_md(2)]);
-        assert_eq!(appended(&home), Some(f.dirs.instructions_file("terse")));
-        let codex = folder_args(&f.dirs, &lib, &f.accounts[1], &repo_s);
-        assert!(codex.excluded.is_empty() && codex.args.is_empty());
-        let elsewhere = f.base.join("elsewhere").to_string_lossy().into_owned();
-        assert!(folder_args(&f.dirs, &lib, &f.accounts[0], &elsewhere).excluded.is_empty());
-
-        // What the account's file holds already: nothing to change — but a
-        // copy changed there is no longer what was picked. Blank: none. Gone
-        // from the library: none.
-        lib.folders[0].instructions =
-            BTreeMap::from([("claude/work".into(), Some("main".into())), ("claude/home".into(), Some("blank".into()))]);
-        f.run(&lib, &mut Ledger::default(), true);
-        assert_eq!(f.read(0, "CLAUDE.md"), "# Main\n");
-        assert_eq!(folder_args(&f.dirs, &lib, &f.accounts[0], &repo_s), SessionSkills { args: work.args.clone(), ..Default::default() });
-        std::fs::write(f.account(0).join("CLAUDE.md"), "# Main, changed here\n").unwrap();
-        let changed = folder_args(&f.dirs, &lib, &f.accounts[0], &repo_s);
-        assert_eq!((changed.excluded.clone(), appended(&changed)), (vec![claude_md(0)], Some(f.dirs.instructions_file("main"))));
-        let blank = folder_args(&f.dirs, &lib, &f.accounts[2], &repo_s);
-        assert_eq!((blank.excluded.len(), appended(&blank)), (1, None));
-        lib.folders[0].instructions = BTreeMap::from([("claude".into(), Some("gone".into()))]);
-        let gone = folder_args(&f.dirs, &lib, &f.accounts[2], &repo_s);
-        assert_eq!((gone.excluded.len(), appended(&gone)), (1, None));
-
-        // A folder inside it decides for the accounts it names; the outer one
-        // for the rest.
-        let inner = LibraryFolder {
-            path: repo.join("src").to_string_lossy().into_owned(),
-            instructions: BTreeMap::from([("claude/home".into(), Some("main".into()))]),
-            ..Default::default()
-        };
-        lib.folders[0].instructions = BTreeMap::from([("claude".into(), None)]);
-        lib.folders.push(inner);
-        std::fs::write(f.account(2).join("CLAUDE.md"), "# Main\n").unwrap();
-        assert!(folder_args(&f.dirs, &lib, &f.accounts[2], &repo_s).excluded.is_empty());
-        assert_eq!(folder_args(&f.dirs, &lib, &f.accounts[0], &repo_s).excluded, [claude_md(0)]);
-
-        // Renamed and deleted accounts take their entries along.
-        rename_account(&mut lib, "claude/home", Some("claude/personal"));
-        assert_eq!(lib.folders[1].instructions.keys().collect::<Vec<_>>(), ["claude/personal"]);
-        rename_account(&mut lib, "claude/personal", None);
-        assert!(lib.folders[1].instructions.is_empty());
-    }
-
-    /// A folder inside a repository holds in that folder of each of its
-    /// worktrees, wherever the worktree lies.
     #[test]
     fn a_folder_inside_a_repository_holds_in_its_worktrees_too() {
         let f = Fixture::new("folder-in-worktree");

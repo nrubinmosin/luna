@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Luna mockup · Accounts</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="kit.css">
+<style>
+.panel{height:900px}
+.h{margin:12px 4px 6px;color:var(--text2);display:flex;align-items:center;gap:8px;font-weight:700}.h:first-child{margin-top:0}
+.acc .top{display:flex;align-items:center;gap:8px;padding:6px 10px;flex-wrap:wrap}
+.acc .nm{font-weight:700}
+.uw{display:grid;grid-template-columns:130px 1fr 54px 190px;gap:10px;align-items:center;padding:3px 10px}
+.uw .meter{height:10px;border-radius:5px}.uw .meter i{min-width:10px;border-radius:5px}
+.uw .pc{text-align:right;font-weight:700}
+.dlg{width:880px;height:640px}
+.dlg .tb2{display:flex;align-items:center;gap:6px;padding:8px 12px 6px;flex-wrap:wrap}
+.edwell{flex:1;margin:0 10px;display:flex;min-height:0;border-radius:6px;overflow:hidden;background:var(--well);box-shadow:inset 0 2px 8px var(--sh2)}
+.stline{display:flex;align-items:center;gap:8px;padding:8px 14px 10px}
+.code .ln.bad::before{color:var(--err);font-weight:700}.code .bad u{text-decoration:underline wavy var(--err)}
+</style>
+</head>
+<body>
+<header class="mk"><a href="index.html">← Index</a><b>Accounts</b>
+  <span class="dim">Editor shows:</span>
+  <span class="seg" data-seg>
+    <button class="btn on" data-set="#dlg|data-st|valid">Valid</button><button class="btn" data-set="#dlg|data-st|error">Parse error</button><button class="btn" data-set="#dlg|data-st|conflict">Changed on disk</button><button class="btn" data-set="#dlg|data-st|dirty">Unsaved</button>
+  </span>
+  <span class="seg" data-seg><button class="btn on" data-set="#dlg|data-file|json">settings.json</button><button class="btn" data-set="#dlg|data-file|toml">config.toml</button></span>
+  <button class="btn" data-toggle="#scrim|hidden">Open / close editor</button>
+  <span class="grow"></span><button class="btn" data-themebtn>Theme</button></header>
+
+<div class="panel">
+  <div class="ptitle"><b>Accounts</b><span class="grow"></span><button class="btn sq flat" title="Close (Esc)">✕</button></div>
+  <div class="pmain" style="padding:10px 12px">
+
+    <div class="h">Add account</div>
+    <div class="card"><div class="row">
+      <div class="fx fxw"><span class="seg" data-seg><button class="btn on">Claude Code</button><button class="btn">Codex</button></span>
+        <input class="in" placeholder="Account name, e.g. work" style="width:240px"><span class="dim">Created under anthropic/&lt;name&gt;; you sign in next.</span></div>
+      <div class="ctl"><button class="btn on">Add account</button></div></div></div>
+
+    <div class="h"><span class="badge cc">Claude Code</span> 3 accounts</div>
+
+    <div class="card acc">
+      <div class="top"><span class="dot"></span><span class="badge cc">Claude Code</span><span class="nm">main</span><span class="dim">Max 20x · you@example.com</span><span class="grow"></span>
+        <button class="btn">Rename…</button><button class="btn">Refresh</button><button class="btn" data-edit="json">Edit settings</button><button class="btn danger">Delete…</button></div>
+      <div class="uw"><span>5 hours</span><span class="meter"><i style="width:62%"></i></span><span class="pc">62%</span><span class="dim">resets in 1h 48m</span></div>
+      <div class="uw"><span>Weekly</span><span class="meter"><i style="width:2%"></i></span><span class="pc">2%</span><span class="dim">resets in 4d 3h</span></div>
+      <div class="uw"><span>Weekly (Fable)</span><span class="meter"><i style="width:1%"></i></span><span class="pc">1%</span><span class="dim">resets in 4d 3h</span></div>
+      <div class="fade"></div>
+      <div class="row"><div><b>Agents may spawn sessions on this account</b><div class="d">Off keeps helpers and leads off it. Your own chats are not affected.</div></div><div class="ctl"><span class="cb on"></span></div></div>
+    </div>
+
+    <div class="card acc">
+      <div class="top"><span class="dot att"></span><span class="badge cc">Claude Code</span><span class="nm">work</span><span class="dim">Team · work@example.com</span><span class="badge att">Limit near</span><span class="grow"></span>
+        <button class="btn">Rename…</button><button class="btn">Refresh</button><button class="btn" data-edit="json">Edit settings</button><button class="btn danger">Delete…</button></div>
+      <div class="uw"><span>5 hours</span><span class="meter"><i class="att" style="width:78%"></i></span><span class="pc">78%</span><span class="dim">resets in 3h 12m</span></div>
+      <div class="uw"><span>Weekly</span><span class="meter"><i style="width:34%"></i></span><span class="pc">34%</span><span class="dim">resets in 2d 9h</span></div>
+      <div class="fade"></div>
+      <div class="row"><div><b>Agents may spawn sessions on this account</b><div class="d">Off keeps helpers and leads off it.</div></div><div class="ctl"><span class="cb"></span></div></div>
+    </div>
+
+    <div class="card acc">
+      <div class="top"><span class="dot err"></span><span class="badge cc">Claude Code</span><span class="nm">home</span><span class="dim">Not signed in</span><span class="grow"></span>
+        <button class="btn on">Sign in</button><button class="btn">Rename…</button><button class="btn" data-edit="json">Edit settings</button><button class="btn danger">Delete…</button></div>
+      <div class="row"><div><b>Agents may spawn sessions on this account</b><div class="d">Sign in first: an account that is not signed in cannot start sessions.</div></div><div class="ctl"><span class="cb dis"></span></div></div>
+    </div>
+
+    <div class="card"><h3>Claude Code · shared settings</h3>
+      <div class="row"><div><b>Copy settings from a parent account</b><div class="d">The other Claude Code accounts get an exact copy of the parent's settings.json: whatever was set on them alone is replaced. Logins stay each account's own.</div></div>
+        <div class="ctl"><span class="dim">Parent</span><span class="sel">main <span class="car">▾</span></span><button class="btn">Sync now</button></div></div>
+      <div class="row"><div><b>Copy on every start</b><div class="d">Luna copies again each time it starts. Last synced 09:14: 2 accounts updated.</div></div><div class="ctl"><span class="cb on"></span></div></div>
+    </div>
+
+    <div class="h"><span class="badge cx">Codex</span> 1 account</div>
+    <div class="card acc">
+      <div class="top"><span class="dot"></span><span class="badge cx">Codex</span><span class="nm">main</span><span class="dim">Pro · you@example.com</span><span class="grow"></span>
+        <button class="btn">Rename…</button><button class="btn">Refresh</button><button class="btn" data-edit="toml">Edit settings</button><button class="btn danger">Delete…</button></div>
+      <div class="uw"><span>5 hours</span><span class="meter"><i style="width:2%"></i></span><span class="pc">2%</span><span class="dim">resets in 4h 40m</span></div>
+      <div class="uw"><span>Weekly</span><span class="meter"><i style="width:5%"></i></span><span class="pc">5%</span><span class="dim">resets in 6d 4h</span></div>
+      <div class="fade"></div>
+      <div class="row"><div><b>Agents may spawn sessions on this account</b><div class="d">Off keeps helpers and leads off it.</div></div><div class="ctl"><span class="cb on"></span></div></div>
+    </div>
+    <div class="card"><h3>Codex · shared settings</h3>
+      <div class="note"><b>Only one Codex account:</b> there is nothing to copy between. Add a second Codex account and pick a parent here.</div>
+      <div class="row dis"><div><b>Copy settings from a parent account</b><div class="d">The other Codex accounts get an exact copy of the parent's config.toml. Logins and trusted folders stay each account's own.</div></div>
+        <div class="ctl"><span class="dim">Parent</span><span class="sel">main <span class="car">▾</span></span><button class="btn">Sync now</button></div></div>
+      <div class="row dis"><div><b>Copy on every start</b><div class="d">Nothing to copy yet.</div></div><div class="ctl"><span class="cb"></span></div></div>
+    </div>
+
+    <div class="h">Accounts folder</div>
+    <div class="card">
+      <div class="row"><div><b>E:\Programs\Luna\accounts</b><div class="d">Claude Code accounts live under anthropic/, Codex accounts under openai/. Only the location changes: move the account folders yourself. Running sessions keep their paths.</div></div>
+        <div class="ctl"><button class="btn">Change…</button><button class="btn">Default</button></div></div>
+    </div>
+  </div>
+
+  <!-- ===== settings editor dialog ===== -->
+  <div class="scrim" id="scrim">
+    <div class="dlg" id="dlg" data-st="valid" data-file="json">
+      <div class="dh"><b>Edit settings</b><span class="badge cc" data-show="json">Claude Code</span><span class="badge cx" data-show="toml">Codex</span>
+        <b data-show="json">work</b><b data-show="toml">main</b>
+        <span class="dim" data-show="json">…\anthropic\work\settings.json</span><span class="dim" data-show="toml">…\openai\main\config.toml</span>
+        <span class="grow"></span><span class="badge info" data-show="dirty">Unsaved</span><button class="btn sq flat" data-toggle="#scrim|hidden" title="Close">✕</button></div>
+      <div style="padding:8px 10px 0" data-show="conflict"><div class="alert att"><span>Changed on disk since you opened it (by another program). Save is off until you choose.</span><span class="grow"></span><button class="btn">Reload</button><button class="btn danger">Overwrite</button></div></div>
+      <div class="tb2"><button class="btn">Check</button><button class="btn">Format</button><button class="btn on" data-nosave>Save <span style="font-weight:400">Ctrl+S</span></button><button class="btn">Reload</button><span class="grow"></span><span class="dim">Takes effect for sessions started after the save.</span></div>
+      <div class="edwell">
+      <div class="code" data-show="json">
+<div class="ln"><span>{</span></div>
+<div class="ln"><span>  <span class="k">"model"</span>: <span class="s">"opus"</span>,</span></div>
+<div class="ln"><span>  <span class="k">"permissions"</span>: {</span></div>
+<div class="ln"><span>    <span class="k">"defaultMode"</span>: <span class="s">"auto"</span>,</span></div>
+<div class="ln"><span>    <span class="k">"allow"</span>: [<span class="s">"Bash(git status)"</span>, <span class="s">"Bash(git diff:*)"</span>]</span></div>
+<div class="ln"><span>  },</span></div>
+<div class="ln"><span>  <span class="k">"env"</span>: {</span></div>
+<div class="ln"><span>    <span class="k">"BASH_DEFAULT_TIMEOUT_MS"</span>: <span class="s">"120000"</span></span></div>
+<div class="ln" data-errline><span>  <u><span class="k">"includeCoAuthoredBy"</span>: <span class="kw">false</span></u></span></div>
+<div class="ln"><span>  },</span></div>
+<div class="ln"><span>  <span class="k">"cleanupPeriodDays"</span>: <span class="n">30</span></span></div>
+<div class="ln"><span>}</span></div>
+      </div>
+      <div class="code" data-show="toml">
+<div class="ln"><span><span class="c"># Codex config for this account</span></span></div>
+<div class="ln"><span><span class="k">model</span> = <span class="s">"gpt-5.5"</span></span></div>
+<div class="ln"><span><span class="k">approval_policy</span> = <span class="s">"on-request"</span></span></div>
+<div class="ln"><span><span class="k">sandbox_mode</span> = <span class="s">"workspace-write"</span></span></div>
+<div class="ln"><span> </span></div>
+<div class="ln"><span><span class="f">[sandbox_workspace_write]</span></span></div>
+<div class="ln"><span><span class="k">network_access</span> = <span class="kw">false</span></span></div>
+<div class="ln"><span> </span></div>
+<div class="ln" data-errline><span><span class="f">[windows]</span></span></div>
+<div class="ln"><span><span class="k">sandbox</span> = <span class="s">"unelevated"</span></span></div>
+      </div>
+      </div>
+      <div class="stline">
+        <span data-show="valid"><span class="dot"></span> Valid · 12 lines · saved 09:41</span>
+        <span data-show="error"><span class="dot err"></span> <b style="color:var(--err)">Parse error at line 9:</b> expected <b>,</b> or <b>}</b> after the value (missing comma before line 10?)</span>
+        <span data-show="conflict"><span class="dot att"></span> Your text is kept. The file on disk is newer than the one you opened.</span>
+        <span data-show="dirty"><span class="dot info"></span> Valid · unsaved changes (kept if Luna restarts)</span>
+        <span class="grow"></span><span class="dim">Ln 9, Col 3 · UTF-8 · LF</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="notes"><h2>Notes</h2>
+<ul>
+<li><b>Everything about an account is here:</b> add, sign in, rename, refresh, delete, usage, permission for agents, its settings file, the shared-settings copy and the accounts folder. Nothing links out; the old "Skills &amp; instructions" button is gone (Library is in the Menu).</li>
+<li><b>Grouped by provider:</b> each provider's accounts, then that provider's Shared settings. Shared settings is always there and now an ordinary kit card (radius 10, soft shadow, fade line between rows, drawn checkbox). With one account (Codex here) it shows the note and dims the controls, so it stays findable.</li>
+<li><b>Usage:</b> one bar per window with % and reset time; a 2% bar is a capsule inside its rounded inset track. Green below 70%, yellow 70–89%, red from 90%.</li>
+<li><b>Editor</b> is a dialog over the panel (buttons at the top show each state). Check parses without saving; Format rewrites to canonical form; Save is Ctrl+S; Reload re-reads. A conflict keeps your text and turns Save off until Reload or Overwrite. Unsaved text survives a restart, as in the Library today.</li>
+<li><b>Separation techniques used:</b> account cards = tonal step + soft shadow; usage lines vs the "agents may spawn" row = <i>fade line</i>; panel title bar = soft shadow below, no rule; editor = <i>inset well</i> with a tinted line-number gutter (tone, not a rule); dialog = blur scrim + large soft shadow; conflict = <i>alert</i> fill, no outline; status line = spacing only.</li>
+<li><b>Open questions:</b> (1) Does Format keep comments in TOML (needs a comment-preserving formatter)? (2) Saving a file that does not parse: I assumed Luna asks first. (3) Delete… keeps its confirmation naming the folder and login.</li>
+</ul></div>
+
+<script src="kit.js"></script>
+<script>
+(function(){
+var dlg=document.getElementById('dlg');
+function sync(){var st=dlg.getAttribute('data-st'),f=dlg.getAttribute('data-file');
+ [].forEach.call(dlg.querySelectorAll('[data-show]'),function(e){var v=e.getAttribute('data-show');e.hidden=!(v===st||v===f)});
+ [].forEach.call(dlg.querySelectorAll('[data-errline]'),function(e){e.classList.toggle('bad',st==='error')});
+ dlg.querySelector('[data-nosave]').disabled=(st==='conflict')}
+document.addEventListener('click',function(e){var x=e.target.closest('[data-edit]');
+ if(x){document.getElementById('scrim').hidden=false;dlg.setAttribute('data-file',x.getAttribute('data-edit'))}
+ if(e.target.closest('[data-set]')){document.getElementById('scrim').hidden=false}
+ setTimeout(sync,0)});
+sync();})();
+</script>
+</body>
+</html>

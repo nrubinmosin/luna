@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Luna mockup · Properties</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="kit.css">
+<style>
+.panel{height:780px}
+.sidenav .it{display:block;border:0;font:inherit;font-weight:700}
+.sidenav .hd{padding:4px 10px 6px;color:var(--dim);font-weight:700}
+.pmain{padding:4px 8px 4px 6px}
+.sec{padding:6px 6px 8px;margin-bottom:12px}
+.sec>h2{margin:2px 0 4px;padding:6px 10px 2px;display:flex;align-items:center;gap:8px;font-size:14px}
+.sec .grp{padding:8px 10px 2px;color:var(--dim);font-weight:700;display:flex;align-items:center;gap:8px}
+.sec .grp.first{padding-top:2px}
+.spacer{height:380px;flex:none}
+/* label / value rows: values are plain selectable text, ids and paths carry a copy icon */
+.pr{display:grid;grid-template-columns:176px minmax(0,1fr) auto;gap:12px;align-items:start;padding:5px 10px;position:relative;border-radius:6px;transition:background-color .12s}
+.pr+.pr::before,.ap+.ap::before{content:"";position:absolute;left:10px;right:10px;top:0;height:1px;background:linear-gradient(90deg,transparent,var(--fade) 20%,var(--fade) 80%,transparent)}
+.pr:hover,.ap:hover{background:var(--raise)}
+.pr:hover::before,.pr:hover+.pr::before,.ap:hover::before,.ap:hover+.ap::before{opacity:0}
+.pr .k{color:var(--dim)}
+.pr .v{min-width:0;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text;cursor:text}
+.pr .a{display:flex;align-items:center;gap:4px}
+.pr .v .dim{font-weight:400}
+.cpy{width:20px;height:20px;border-radius:5px;display:grid;place-items:center;color:var(--dim);cursor:pointer;flex:none;transition:background-color .1s,color .1s}
+.cpy:hover{background:var(--raise2);color:var(--text)}.cpy.done{color:var(--mok)}
+.ap{display:grid;grid-template-columns:200px minmax(0,1fr) minmax(0,1.15fr);gap:12px;padding:4px 10px;position:relative;border-radius:6px}
+.ap .k{font-weight:700;overflow-wrap:anywhere}.ap .v,.ap .w{min-width:0;overflow-wrap:anywhere;user-select:text;cursor:text}.ap .w{color:var(--dim)}
+.aph{display:grid;grid-template-columns:200px minmax(0,1fr) minmax(0,1.15fr);gap:12px;padding:2px 10px;color:var(--dim);font-weight:700}
+details{margin:2px 0}
+details>summary{cursor:pointer;list-style:none;color:var(--accent);font-weight:700;padding:3px 10px;border-radius:6px;display:flex;align-items:center;gap:6px}
+details>summary::-webkit-details-marker{display:none}
+details>summary::before{content:"▸";display:inline-block;width:10px}
+details[open]>summary::before{content:"▾"}
+details>summary:hover{background:var(--raise)}
+details .well{margin:2px 10px 4px;padding:8px 10px;user-select:text;cursor:text;overflow-wrap:anywhere;white-space:pre-wrap;position:relative}
+details .well .cpy{position:absolute;right:6px;top:6px}
+details ul{margin:2px 10px 4px;padding:8px 10px 8px 28px;background:var(--well);border-radius:6px;box-shadow:inset 0 2px 6px var(--sh2),0 0 0 1px var(--wr)}
+.rd2{color:var(--dim);font-style:italic}
+a.btn{text-decoration:none}
+.mono{font-variant-ligatures:none}
+.ctxrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.lay{display:grid;grid-template-columns:22px 150px minmax(0,1fr) auto;gap:10px;align-items:center;padding:5px 10px;position:relative;border-radius:6px}
+.lay+.lay::before{content:"";position:absolute;left:10px;right:10px;top:0;height:1px;background:linear-gradient(90deg,transparent,var(--fade) 20%,var(--fade) 80%,transparent)}
+.lay:hover{background:var(--raise)}
+.lay .no{width:18px;height:18px;border-radius:50%;display:grid;place-items:center;background:var(--well);box-shadow:inset 0 1px 3px var(--sh2),0 0 0 1px var(--wr);font-weight:700;color:var(--text2);font-size:11px}
+.lay .k{font-weight:700}
+.sk{display:flex;flex-wrap:wrap;gap:4px 6px;padding:2px 0}
+</style>
+</head>
+<body>
+<header class="mk"><a href="index.html">← Index</a><b>Properties · a session's panel</b>
+  <span class="dim">Session:</span>
+  <span class="seg" data-seg><button class="btn on" data-demo="chat">Claude chat in a worktree</button><button class="btn" data-demo="helper">Codex helper, one MCP failed</button></span>
+  <span class="dim">Luna tools:</span>
+  <span class="seg" data-seg><button class="btn on" data-lt="connected">connected</button><button class="btn" data-lt="unseen">configured, not seen</button><button class="btn" data-lt="off">off</button></span>
+  <span class="dim">Branch:</span>
+  <span class="seg" data-seg><button class="btn on" data-br="named">named</button><button class="btn" data-br="detached">detached</button></span>
+  <span class="grow"></span><button class="btn" data-themebtn>Theme</button></header>
+<p class="cap" style="margin-top:10px;padding:0 14px">Opened from a chat pane's "…" menu (<b>Properties…</b>) or from the chat list: right-click a row, or its "…" (both drawn in <a href="shell.html">shell.html</a>). It opens over the board like Settings and Library. Values are plain text you can select; ids and paths have a copy icon.</p>
+
+<div class="panel">
+  <div class="ptitle"><b>Properties</b><span class="dim" id="ptitle"></span><span class="grow"></span><button class="btn sq flat" title="Close (Esc)">✕</button></div>
+  <div class="pbody">
+    <nav class="sidenav" id="nav">
+      <div class="hd">Jump to</div>
+      <button class="it on" data-go="#identity">Identity</button>
+      <button class="it" data-go="#launch">Launch</button>
+      <button class="it" data-go="#state">State</button>
+      <button class="it" data-go="#mcp">MCP</button>
+      <button class="it" data-go="#library">Library</button>
+    </nav>
+    <div class="pmain" id="main"></div>
+  </div>
+</div>
+
+<div class="notes"><h2>Notes</h2>
+<ul>
+<li><b>Entry points.</b> The pane's "…" menu gets <b>Properties…</b> (it is always in the menu, never shed with the pills). In the chat list, right-click a row or use the "…" that shows on hover and on the selected row; both menus have the same item first. Same panel either way, about the session you picked.</li>
+<li><b>Same style as Settings.</b> A panel over the board, a left list that follows the scroll (selection bar on the section in view), one soft card per section, label / value rows separated by fade lines, hover = a plain tonal step. Values are selectable text (they wrap, nothing is cut); a copy icon sits on every id, path, branch and command line and turns into a green check for a second after use.</li>
+<li><b>Identity.</b> Title, Luna id, the CLI's conversation id, provider (colored dot) and account, model and effort. When the launch values differ from the last answered turn both are shown with a "changed" badge; when they are equal, one line says so. Role is chat / lead / helper; a helper links to its parent, a chat or lead lists its children as links (three shown, "2 more" opens the rest). "Constraints from above" is a collapsed list.</li>
+<li><b>Launch.</b> Folder (path, copy, open), repository, branch or "detached at &lt;sha&gt;" (switch above), a "worktree of &lt;repo&gt;" badge when the folder is a linked worktree, CLI version and the permission or sandbox mode. The command line is collapsed, redacted (tokens, config paths and prompts become [redacted…]) and the copy button copies the redacted text. "What Luna applied" lists key, value and why in four groups: flags &amp; environment, hooks &amp; MCP, library, workarounds. The items are sample data; the real list comes from what the launch actually passed.</li>
+<li><b>State.</b> Status pill, started, last turn, turns, PID (only while live), context use as the status bar's meter (green &lt; 70%, yellow 70–89%, red ≥ 90%), and the transcript path with "Open in viewer" (viewer.html).</li>
+<li><b>MCP.</b> One line for Luna tools: connected · last call 12:41 / configured, not seen yet / off (switch above). A helper then lists its other servers: name, status pill (connected / failed / needs auth), tool count, and the reason under a failed one. A chat shows one line instead: "Chats show their servers with /mcp in the chat", with a copy button for <code>/mcp</code>.</li>
+<li><b>Library.</b> What the session received, in the order it reaches the CLI: account file, role text, role additions, constraints; then the skills received and the skills hidden with the reason. Every name links to the Library. The numbers match library.html's preview for the same account and folder.</li>
+<li><b>Demo states</b> (top bar): a Claude chat in a linked worktree of luna, and a Codex helper in a plain folder with one failed MCP server (plus one that needs sign-in). Both work in the dark and light themes.</li>
+<li><b>Separation techniques used:</b> panel over the board = drop shadow + radius 14; title bar = soft shadow under it; left list = darker inset region with the selection bar; sections = cards (tonal step + soft shadow); rows = fade lines, tonal hover; collapsed blocks = an inset well; status = pills (kit colors); scrolling = the kit's Aqua scrollbar.</li>
+<li><b>Open questions:</b> (1) Should the panel refresh live while the session runs (PID, turns, context), or only when reopened? (2) For a lead or helper, should "Constraints from above" show the text of each constraint or only its title? (3) Should the "What Luna applied" list also show items that were requested but did not take effect, marked as such?</li>
+</ul></div>
+
+<script src="kit.js"></script>
+<script>
+(function(){
+'use strict';
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const CP='<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.2"/><path d="M8 4V2.2C8 1.6 7.6 1.2 7 1.2H2.7C2.1 1.2 1.7 1.6 1.7 2.2V6.5C1.7 7.1 2.1 7.5 2.7 7.5H4"/></svg>';
+const OK='<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.5l2.4 2.4 4.6-5.2"/></svg>';
+const cpy=t=>'<button class="cpy" data-copy="'+esc(t)+'" title="Copy">'+CP+'</button>';
+const R=(k,v,a)=>'<div class="pr"><span class="k">'+k+'</span><span class="v">'+v+'</span><span class="a">'+(a||'')+'</span></div>';
+const lib=t=>'<a href="library.html">'+esc(t)+'</a>';
+const red=s=>esc(s).replace(/\[redacted[^\]]*\]/g,m=>'<span class="rd2">'+m+'</span>');
+
+const D={
+chat:{
+ title:'Mockups for UI polish',id:'#7f3a9c',conv:'b8d1f2e4-6a3c-47e9-9d05-2c7e1a9f3b60',prov:'Claude Code',pc:'',dot:'#fe8019',acct:'team-claude',apc:'cc',
+ mLaunch:'Opus 5.5 · medium',mLast:'Opus 5.5 · high',role:'chat',parent:null,
+ kids:[['Fix tray overlay','#c04e11','WORKING'],['CI red on slice/ui','#1d93ab','WAITING'],['Check docs links','#5e0a27','WORKING']],kidsMore:2,cons:[],
+ folder:'E:\\Projects\\Personal\\luna\\.claude\\worktrees\\sparkling-popping-fox',repo:'luna',branch:'worktree-sparkling-popping-fox',sha:'6f694282',wt:true,
+ cli:'Claude Code 2.1.281',permK:'Permission mode',perm:'default · asks before edits and commands',
+ cmd:'claude --session-id b8d1f2e4-6a3c-47e9-9d05-2c7e1a9f3b60 --model opus --permission-mode default --settings [redacted: …\\luna-settings.json] --mcp-config [redacted: …\\mcp-7f3a9c.json] --append-system-prompt-file [redacted: …\\chat-addons-7f3a9c.md]',
+ applied:[
+  ['Flags & environment',[
+   ['--session-id','b8d1f2e4-6a3c-47e9-9d05-2c7e1a9f3b60','Luna names the conversation so it can resume it after a restart'],
+   ['--permission-mode','default','Taken from the new-chat dialog'],
+   ['env CLAUDE_CONFIG_DIR','…\\accounts\\anthropic\\team-claude','The account\'s own folder; nothing is written to the user profile'],
+   ['env LUNA_SESSION','#7f3a9c','Lets Luna\'s hooks find their session']]],
+  ['Hooks & MCP',[
+   ['hook Stop','luna-hook stop','Tells Luna a turn ended (status pill, notifications)'],
+   ['hook PermissionRequest','luna-hook ask','So the pane shows WAITING while a question is open'],
+   ['MCP luna','http://127.0.0.1:[redacted port]/mcp','Luna tools: helpers, answers; token in the config file, not shown']]],
+  ['Library',[
+   ['instructions','CLAUDE.md ← work','Account file for claude/work (set on claude/work)'],
+   ['additions','chats-only','Added at the start of chat sessions (All accounts)'],
+   ['skills','2 laid out, 3 hidden','What the library gives this account in folder luna']]],
+  ['Workarounds',[
+   ['trust dialog','pre-accepted for the worktree path','Claude Code asks on every new worktree; the answer is written into the launch settings'],
+   ['--exclude-dynamic-system-prompt-sections','on','Keeps the prompt cache stable between turns']]]],
+ status:'WORKING',sc:'info',started:'Today 09:14',last:'Today 12:41 · this turn has run 2m 14s',turns:38,pid:4120,ctx:37,ctxT:'370k of 1M tokens',
+ transcript:'E:\\Programs\\Luna\\accounts\\anthropic\\team-claude\\projects\\E--Projects-Personal-luna\\b8d1f2e4-6a3c-47e9-9d05-2c7e1a9f3b60.jsonl',
+ servers:null,
+ layers:[['Account file','CLAUDE.md ← work','set on claude/work, replaces main (All accounts)'],['Role text','none','chats have no role text'],['Role additions','chats-only','All accounts · chats'],['Constraints','none','started by you']],
+ got:[['commit-message','All accounts'],['ui-check','All Claude Code']],
+ hid:[['release','kept out by folder luna'],['live-test','kept out by folder luna (set for All Codex only)'],['windows-ssh','kept out by folder Personal · outer folder of luna']]},
+helper:{
+ title:'Check CI logs for slice/ui',id:'#1d93ab',conv:'019a3f7e-2b41-7c90-8d1e-6f0a4b9c2d35',prov:'Codex',dot:'#a89984',acct:'team-codex',apc:'cx',
+ mLaunch:'gpt-5.5 · high',mLast:'gpt-5.5 · high',role:'helper',parent:['Release 0.25.1 notes','#c04e11'],kids:[],kidsMore:0,
+ cons:['Do not push, post or send anything outward.','Report as DONE, BLOCKED or FAILED on the first line.','Change nothing in the repository; write only under D:\\scratch\\ci-notes.','Stop background work nothing needs any more.'],
+ folder:'D:\\scratch',repo:null,branch:null,sha:null,wt:false,
+ cli:'Codex 0.171.0',permK:'Sandbox',perm:'workspace-write · approvals: never (a helper cannot ask)',
+ cmd:'codex exec --json -m gpt-5.5 -c model_reasoning_effort="high" -c sandbox_mode="workspace-write" -c approval_policy="never" -C D:\\scratch -c mcp_servers.luna.url=[redacted] -c mcp_servers.luna.bearer_token_env_var=[redacted] [prompt: 1,204 characters, redacted]',
+ applied:[
+  ['Flags & environment',[
+   ['-m','gpt-5.5','Model the parent chose for this helper'],
+   ['-c sandbox_mode','workspace-write','Helpers write only inside their folder'],
+   ['-c approval_policy','never','A helper has nobody to ask; the parent answers for it'],
+   ['env CODEX_HOME','…\\accounts\\openai\\team-codex','The account\'s own folder']]],
+  ['Hooks & MCP',[
+   ['hook notify','luna-hook notify','Tells Luna when a turn ends'],
+   ['MCP luna','http://127.0.0.1:[redacted port]/mcp','Luna tools: report to the parent, ask it a question']]],
+  ['Library',[
+   ['instructions','AGENTS.md ← main','Account file for codex/main (from All accounts)'],
+   ['role text','role-helper (yours)','Your override of Luna\'s text for helpers'],
+   ['additions','lead-rules','Added to leads and helpers (All accounts)'],
+   ['skills','1 laid out, 4 hidden','What the library gives this account outside any folder']]],
+  ['Workarounds',[
+   ['project trust','D:\\scratch trusted for this launch only','Codex loads .codex/ config only from trusted folders; nothing is written to the account']]]],
+ status:'WORKING',sc:'info',started:'Today 12:19',last:'Today 12:41 · this turn has run 41s',turns:6,pid:9288,ctx:12,ctxT:'31k of 258k tokens',
+ transcript:'E:\\Programs\\Luna\\accounts\\openai\\team-codex\\sessions\\2026\\12\\02\\rollout-019a3f7e-2b41-7c90-8d1e-6f0a4b9c2d35.jsonl',
+ servers:[['github','connected','ok',24,''],['sentry','failed','err',0,'Failed to start: spawn npx ENOENT (npx is not on the PATH of this account\'s environment)'],['linear','needs auth','att',0,'Sign in from the CLI: codex mcp login linear']],
+ layers:[['Account file','AGENTS.md ← main','from All accounts'],['Role text','role-helper','yours (override of Luna\'s own)'],['Role additions','lead-rules','All accounts · leads, helpers'],['Constraints','4 from the parent','listed under Identity']],
+ got:[['commit-message','All accounts']],
+ hid:[['live-test','not for helpers (written for chats, leads)'],['windows-ssh','not for helpers (written for chats)'],['ui-check','not placed for this account (Claude Code only)'],['release','not placed for this account (Claude Code only)']]}};
+let CUR='chat',LT='connected',BR='named';
+
+function ltLine(){
+ if(LT==='connected')return '<span class="dot"></span> <b>Luna tools: connected</b> · last call 12:41';
+ if(LT==='unseen')return '<span class="dot att"></span> <b>Luna tools: configured, not seen yet</b> <span class="dim">· the CLI has not called them since it started</span>';
+ return '<span class="dot off"></span> <b>Luna tools: off</b> <span class="dim">· this session was started without them</span>'}
+function meterCls(p){return p>=90?' err':(p>=70?' att':'')}
+function render(){
+ const d=D[CUR];$('ptitle').textContent=d.title+' · '+d.role;
+ let h='';
+ /* identity */
+ const modelRow=d.mLaunch!==d.mLast
+  ?'<div><span class="dim">at launch</span> '+esc(d.mLaunch)+'</div><div><span class="dim">last answered</span> '+esc(d.mLast)+' <span class="badge att">changed</span></div>'
+  :esc(d.mLaunch)+' <span class="dim">· the same at launch and at the last answer</span>';
+ const par=d.parent?'<a href="shell.html">'+esc(d.parent[0])+'</a> <span class="dim">'+esc(d.parent[1])+' · lead / chat that started it</span>':'<span class="dim">none · started by you</span>';
+ const kids=d.kids.length?d.kids.map(k=>'<div><a href="shell.html">'+esc(k[0])+'</a> <span class="dim">'+esc(k[1])+' · '+k[2].toLowerCase()+'</span></div>').join('')+(d.kidsMore?'<div><a href="shell.html">'+d.kidsMore+' more…</a></div>':''):'<span class="dim">none</span>';
+ h+='<section class="card sec" id="identity"><h2>Identity</h2>'
+  +R('Title','<b>'+esc(d.title)+'</b>')
+  +R('Luna id','<span class="mono">'+esc(d.id)+'</span>',cpy(d.id))
+  +R('Conversation id','<span class="mono">'+esc(d.conv)+'</span> <span class="dim">· the id '+(d.prov==='Codex'?'Codex':'Claude Code')+' uses for resume</span>',cpy(d.conv))
+  +R('Provider','<span class="dot" style="background:'+d.dot+';margin-right:6px"></span>'+esc(d.prov))
+  +R('Account','<span class="pill '+d.apc+'"><span class="t">'+esc(d.acct)+'</span></span>')
+  +R('Model · effort',modelRow)
+  +R('Role','<span class="badge'+(d.role==='chat'?'':' info')+'">'+d.role+'</span>')
+  +R('Parent',par)+R('Children',kids)
+  +'<div class="fade"></div><details><summary>Constraints from above ('+d.cons.length+')</summary>'+(d.cons.length?'<ul>'+d.cons.map(c=>'<li>'+esc(c)+'</li>').join('')+'</ul>':'<div class="pad dim" style="padding-top:2px">None: nothing above this session limits it.</div>')+'</details></section>';
+ /* launch */
+ let repoRows='';
+ if(d.repo){repoRows=R('Repository',esc(d.repo)+(d.wt?' <span class="badge info">worktree of '+esc(d.repo)+'</span>':''))
+  +R('Branch',BR==='named'?'<span class="mono">'+esc(d.branch)+'</span>':'<span class="mono">detached at '+esc(d.sha)+'</span>',cpy(BR==='named'?d.branch:d.sha))}
+ else repoRows=R('Repository','<span class="dim">none · a plain folder, not a git repository</span>');
+ const ap=d.applied.map((g,i)=>'<div class="grp'+(i?'':' first')+'">'+g[0]+'</div>'+(i?'':'<div class="aph"><span>Key</span><span>Value</span><span>Why</span></div>')+g[1].map(r=>'<div class="ap"><span class="k mono">'+esc(r[0])+'</span><span class="v">'+red(r[1])+'</span><span class="w">'+esc(r[2])+'</span></div>').join('')).join('');
+ h+='<section class="card sec" id="launch"><h2>Launch</h2>'
+  +R('Folder','<span class="mono">'+esc(d.folder)+'</span>','<button class="btn sm">Open</button>'+cpy(d.folder))
+  +repoRows
+  +R('CLI version',esc(d.cli))+R(d.permK,esc(d.perm))
+  +'<div class="fade"></div><details><summary>Command line (redacted)</summary><div class="well">'+red(d.cmd)+cpy(d.cmd.replace(/\n/g,' '))+'</div><div class="pad dim" style="padding:0 10px 2px">Tokens, config paths and the prompt are replaced; the copy button copies this redacted text.</div></details>'
+  +'<div class="fade"></div><div class="grp first" style="padding-top:6px;color:var(--text2)">What Luna applied <span class="dim" style="font-weight:400">· key, value, why</span></div>'+ap+'</section>';
+ /* state */
+ h+='<section class="card sec" id="state"><h2>State</h2>'
+  +R('Status','<span class="pill '+d.sc+'"><span class="dot '+d.sc+' pulse"></span>'+d.status+'</span>')
+  +R('Started',esc(d.started))+R('Last turn',esc(d.last))+R('Turns',d.turns)
+  +R('PID',d.pid+' <span class="dim">· while live</span>',cpy(String(d.pid)))
+  +R('Context use','<span class="fx"><span class="meter" style="width:180px"><i class="'+meterCls(d.ctx).trim()+'" style="width:'+d.ctx+'%"></i></span><b>'+d.ctx+'%</b><span class="dim">'+esc(d.ctxT)+'</span></span>')
+  +R('Transcript','<span class="mono">'+esc(d.transcript)+'</span>','<a class="btn sm" href="viewer.html">Open in viewer</a>'+cpy(d.transcript))+'</section>';
+ /* mcp */
+ let mc='<div class="pr"><span class="k">Luna tools</span><span class="v">'+ltLine()+'</span><span class="a"></span></div>';
+ if(d.servers){mc+='<div class="fade"></div><div class="grp first" style="padding-top:4px">Other servers <span class="dim" style="font-weight:400">· '+d.servers.length+'</span></div>'
+  +d.servers.map(s=>'<div class="pr"><span class="k mono" style="color:var(--text);font-weight:700">'+esc(s[0])+'</span><span class="v"><span class="pill '+s[2]+'">'+s[1]+'</span> <span class="dim">'+s[3]+' tool'+(s[3]===1?'':'s')+'</span>'+(s[4]?'<div class="'+(s[2]==='err'?'':'dim')+'" style="'+(s[2]==='err'?'color:var(--merr);':'')+'margin-top:2px">'+esc(s[4])+'</div>':'')+'</span><span class="a"></span></div>').join('')}
+ else mc+='<div class="pr"><span class="k">Other servers</span><span class="v">Chats show their servers with <code>/mcp</code> in the chat.</span><span class="a"><button class="btn sm" data-copy="/mcp">Copy /mcp</button></span></div>';
+ h+='<section class="card sec" id="mcp"><h2>MCP</h2>'+mc+'</section>';
+ /* library */
+ h+='<section class="card sec" id="library"><h2>Library <span class="dim" style="font-weight:400;font-size:12px">what this session received · opens the Library</span></h2><div class="grp first">Instruction layers, in the order they reach the CLI</div>'
+  +d.layers.map((l,i)=>'<div class="lay"><span class="no">'+(i+1)+'</span><span class="k">'+l[0]+'</span><span class="v">'+(l[1]==='none'?'<span class="dim">none</span>':lib(l[1]))+' <span class="dim">· '+esc(l[2])+'</span></span><span></span></div>').join('')
+  +'<div class="fade"></div><div class="grp">Skills received <span class="dim" style="font-weight:400">· '+d.got.length+'</span></div><div class="pr"><span class="k"></span><span class="v"><div class="sk">'+d.got.map(s=>'<span>'+lib(s[0])+' <span class="dim">('+esc(s[1])+')</span></span>').join('<span class="dim">·</span>')+'</div></span><span class="a"></span></div>'
+  +'<div class="grp">Skills hidden <span class="dim" style="font-weight:400">· '+d.hid.length+'</span></div>'+d.hid.map(s=>R(lib(s[0]),'<span class="dim">'+esc(s[1])+'</span>')).join('')+'</section>';
+ h+='<div class="spacer"></div>';
+ $('main').innerHTML=h;spy()}
+
+/* ---------- scroll-spy navigation (as in Settings) ---------- */
+const main=$('main'),nav=$('nav'),items=[].slice.call(nav.querySelectorAll('[data-go]'));let lock=0,lockT;
+const reduce=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
+const top=el=>el.getBoundingClientRect().top-main.getBoundingClientRect().top;
+const mark=id=>items.forEach(b=>b.classList.toggle('on',b.getAttribute('data-go')==='#'+id));
+function spy(){if(lock)return;let cur=items[0].getAttribute('data-go').slice(1);
+ items.forEach(b=>{const id=b.getAttribute('data-go').slice(1),el=$(id);if(el&&top(el)<=24)cur=id});
+ if(main.scrollTop+main.clientHeight>=main.scrollHeight-2)cur=items[items.length-1].getAttribute('data-go').slice(1);mark(cur)}
+main.addEventListener('scroll',spy);
+items.forEach(b=>b.addEventListener('click',()=>{const id=b.getAttribute('data-go').slice(1),el=$(id);mark(id);lock=1;clearTimeout(lockT);lockT=setTimeout(()=>{lock=0;spy()},reduce?60:700);
+ main.scrollTo({top:main.scrollTop+top(el)-2,behavior:reduce?'auto':'smooth'})}));
+
+/* ---------- copy, demo switches ---------- */
+document.addEventListener('click',e=>{let x;
+ if((x=e.target.closest('[data-copy]'))){const t=x.getAttribute('data-copy');try{navigator.clipboard&&navigator.clipboard.writeText(t)}catch(_){}
+  if(x.classList.contains('cpy')){const old=x.innerHTML;x.classList.add('done');x.innerHTML=OK;x.title='Copied';setTimeout(()=>{x.classList.remove('done');x.innerHTML=old;x.title='Copy'},1000)}
+  else{const old=x.textContent;x.textContent='Copied';setTimeout(()=>{x.textContent=old},1000)}return}
+ if((x=e.target.closest('[data-demo]'))){CUR=x.getAttribute('data-demo');main.scrollTop=0;render();return}
+ if((x=e.target.closest('[data-lt]'))){LT=x.getAttribute('data-lt');render();return}
+ if((x=e.target.closest('[data-br]'))){BR=x.getAttribute('data-br');render()}});
+render();
+})();
+</script>
+</body>
+</html>

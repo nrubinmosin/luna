@@ -10,10 +10,8 @@
 //!   the panes follow it, their PTYs are told their size at most every
 //!   `HELD_GAP` (term/io.rs), and the state is written once, as it is let
 //!   go. Another board or layout under a drag ends it, keeping nothing.
-//! - A pane's title bar: the chat's status, a draft, its name, model and
-//!   effort, account, launch folder, context and the session id to copy; its
-//!   menu renames, copies the id, moves the chat to another pane or swaps it
-//!   with one; `_` takes it off the board.
+//! - A pane's title bar: the chat's state, name, helpers and metadata pills.
+//!   Its menu holds the details that do not fit, the session ID and chat actions.
 //! - The peek: a chat not on the board comes up over it, with To board, Put
 //!   in pane N and Close; a pane of the board held up says Back. It opens
 //!   with the keyboard on its frame, where Esc closes it (root.rs); a click
@@ -26,50 +24,31 @@
 //!   core only the shown ones start again: the warm ones are let go, as the
 //!   page's were. A chat whose account is not known yet says why it waits.
 
-use crate::kit::{Line, MenuItem, Tipped, badge, bar as bar_ground, face, lifted, menu, status_chip, tips_on};
+pub(crate) mod header;
+
+use crate::kit::{R_CARD, card_shadow, face, tips_on};
 use crate::models::{Models, NewEpoch};
 use crate::rename::Renaming;
 use crate::scale::u;
 use crate::selector::Selector;
-use crate::state::{Chat, Peek, SPLIT_MAX, SPLIT_MIN, Split, Splits, WindowState, folder_leaf};
+use crate::state::{Peek, SPLIT_MAX, SPLIT_MIN, Split, Splits, WindowState};
 use crate::term::TermPane;
 use crate::theme::Palette;
-use crate::workspace::{Live, Workspace, provider_label};
+use crate::workspace::Workspace;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, SharedString, Size, StatefulInteractiveElement, Styled, Window, canvas, deferred, div, px, relative,
+    Render, ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled, Window, canvas, div, px, relative,
 };
-use gpui_component::input::Input;
+use header::{FolderKey, Lookup};
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// How many terminals stay alive with no pane showing them.
 const WARM: usize = 3;
-
-/// The width a pane's title bar needs to show ID and Take off the board as
-/// buttons: its status, a stretch of the name and the menu's button take the
-/// rest. Narrower, they are the menu's alone, so every control stays in reach
-/// whatever the window or the sidebar leaves the panes.
-const ROOMY_BAR: f32 = 240.;
-
-/// The width from which the bar has room for Delete (×) too, beside ID and
-/// Take off the board; narrower, Delete is the menu's alone. A pane of two
-/// side by side in a 900 px window, sidebar pinned, is about 293 px wide:
-/// its ID and _ fit, the × would not.
-const DELETE_BAR: f32 = 310.;
-
-/// A line of a pane's menu as laid out at 100% (kit `menu`), for whether
-/// the menu fits below its bar.
-const MENU_ROW: f32 = crate::kit::H + 2.;
-/// What a menu takes beside its lines: its padding and border, and the
-/// rule before Delete.
-const MENU_FRAME: f32 = 2. * 4. + 2. + 7.;
-
-/// The least a pane's menu keeps from the window's edges.
-const MENU_MARGIN: f32 = 4.;
 
 /// The window's width from which the peek's strip has room for its hint.
 const HINT_FROM: f32 = 900.;
@@ -102,64 +81,6 @@ fn held_to(share: f32, span: Pixels, least: f32) -> f32 {
     share.clamp(floor, 1. - floor)
 }
 
-/// The widest a pane's folder is drawn at 100%, cut short past it.
-pub(crate) const FOLDER_MAX: f32 = 180.;
-
-/// How readily the folder gives way beside the other details' 1: hardly.
-const FOLDER_SHRINK: f32 = 0.1;
-
-struct BarDetail {
-    label: String,
-    tip: Option<(&'static str, Vec<SharedString>)>,
-}
-
-/// Each detail after the first carries its own dot, which shrinks and is
-/// cut short with it.
-fn bar_details(chat: &Chat, folder: Option<&str>, live: &Live) -> Vec<BarDetail> {
-    let launch_folder = chat.worktree_path.as_deref().filter(|p| !p.is_empty()).or(folder).filter(|p| !p.is_empty());
-    // The folder first, beside the name: of the details it is the one that
-    // tells chats of the same account and model apart.
-    let parts = [
-        launch_folder.map(|path| (folder_leaf(path).to_owned(), Some(("folder", vec![path.into()])))),
-        Some((chat.model_effort(), None)),
-        Some((format!("{}: {}", provider_label(chat.provider), chat.account), None)),
-        live.context.map(|c| {
-            (format!("ctx {:.0}%", (c * 100.).clamp(0., 100.)), Some(("ctx", ctx_tip(live.context_auto_compact, live.to_compact))))
-        }),
-    ];
-    parts
-        .into_iter()
-        .flatten()
-        .filter(|(label, _)| !label.is_empty())
-        .enumerate()
-        .map(|(i, (label, tip))| BarDetail { label: if i == 0 { label } else { format!("· {label}") }, tip })
-        .collect()
-}
-
-/// Which side of its bar (where it was last laid out, in a window that
-/// high) a menu `want` tall opens on, above or not, and the most it may take
-/// there: below where it fits or where there is no more room above, else
-/// above. Before the bar has been laid out, below, as tall as it is.
-fn menu_side(laid: Option<(Bounds<Pixels>, Pixels)>, want: Pixels) -> (bool, Pixels) {
-    let Some((bar, window)) = laid else { return (false, want) };
-    let below = window - bar.bottom() - u(MENU_MARGIN);
-    let above = bar.top() - u(MENU_MARGIN);
-    if want <= below || below >= above { (false, below.max(px(0.))) } else { (true, above.max(px(0.))) }
-}
-
-/// About how wide pane `i` is: the window less the sidebar and the board's
-/// padding, and with two columns less the divider, by its column's share, at
-/// 100% (scale.rs `width`).
-fn pane_width(state: &WindowState, splits: Splits, i: usize, window: &Window) -> f32 {
-    let sidebar = if state.sidebar.pinned { state.sidebar.width } else { crate::sidebar::STRIP };
-    let inner = crate::scale::width(window) - 2. - sidebar - 8.;
-    if state.layout() == 1 {
-        return inner;
-    }
-    let left = i == 0 || (state.layout() == 4 && i == 2);
-    (inner - DIVIDER) * if left { splits.col } else { 1. - splits.col }
-}
-
 /// A divider held down: the board, layout and divider it was pressed on,
 /// where the pointer was then and the share drawn then, and the share it
 /// gives now. Not gpui's drag, which starts only in the bubble phase of the
@@ -175,16 +96,6 @@ pub(crate) struct Held {
     from_share: f32,
     share: f32,
     moved: bool,
-}
-
-/// How a pane's (or the peek's) title bar looks: lit when its chat is the
-/// active one, with room (`ROOMY_BAR`) for its details, ID and Take off the
-/// board, and with room (`DELETE_BAR`) for Delete too.
-#[derive(Clone, Copy)]
-struct BarLook {
-    active: bool,
-    roomy: bool,
-    delete: bool,
 }
 
 /// Where a pane's menu is open.
@@ -203,6 +114,9 @@ pub struct Board {
     recent: Vec<String>,
     shown_last: HashSet<String>,
     pub(crate) menu: Option<MenuAt>,
+    menu_return: Option<FocusHandle>,
+    menu_first: FocusHandle,
+    menu_scroll: ScrollHandle,
     pub(crate) renaming: Option<Renaming>,
     pub(crate) renders: usize,
     /// The peek's frame, where the keyboard is while the peek is up and its
@@ -217,6 +131,7 @@ pub struct Board {
     inner: Rc<Cell<Option<Size<Pixels>>>>,
     /// Whether this draw offers tooltips (kit `tips_on`).
     tips: bool,
+    repositories: HashMap<FolderKey, Lookup>,
     /// Where the bar whose menu is open was last laid out, in the window,
     /// and the window's height then: the menu opens above it where it does
     /// not fit below and there is more room above.
@@ -256,12 +171,16 @@ impl Board {
             recent: Vec::new(),
             shown_last: HashSet::new(),
             menu: None,
+            menu_return: None,
+            menu_first: cx.focus_handle().tab_stop(true),
+            menu_scroll: ScrollHandle::new(),
             renaming: None,
             renders: 0,
             peek_seen: None,
             held: None,
             inner: Rc::default(),
             tips: true,
+            repositories: HashMap::new(),
             menu_bar: Rc::default(),
         }
     }
@@ -342,6 +261,9 @@ impl Board {
     /// keyboard back where it belongs. False when there was neither.
     pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.menu.take().is_some() {
+            if let Some(opener) = self.menu_return.take() {
+                window.focus(&opener, cx);
+            }
             cx.notify();
             return true;
         }
@@ -404,273 +326,14 @@ impl Board {
     /// The delete dialog's question for chat `id`, the one gate a Delete
     /// goes through: nothing goes before it is answered.
     fn ask_delete(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace().read(cx).state.peeked_chat() == Some(id) {
+            window.focus(&self.peek_focus, cx);
+        }
         let seam = self.workspace().read(cx).seams.delete_chat.clone();
         match seam {
             Some(seam) => seam(id.to_owned(), window, cx),
             None => log::warn!("delete chat: the delete dialog is not in this build"),
         }
-    }
-
-    /// A pane's (or the peek's) title bar for chat `id`.
-    fn title_bar(&self, p: &Palette, state: &WindowState, at: MenuAt, id: &str, look: BarLook, cx: &mut Context<Self>) -> AnyElement {
-        let BarLook { active, roomy, delete } = look;
-        let ws = self.workspace().read(cx);
-        let Some(chat) = state.find(id) else { return div().into_any_element() };
-        let live: Live = ws.live(id);
-        let status = ws.shown_status(chat, cx);
-        // The active pane's bar is the gel; the others are plain bars.
-        let (bg, fg) = if active { (p.sel_bg, p.sel_fg) } else { (p.surface, p.text_dim) };
-        let key = match at {
-            MenuAt::Pane(i) => format!("pane-{}", i + 1),
-            MenuAt::Peek => "peek".into(),
-        };
-        let renaming = self.renaming.as_ref().filter(|r| r.chat == id);
-        let name_min = u(if roomy { 40. } else { 24. });
-        let name: AnyElement = match renaming {
-            Some(r) => div()
-                .debug_selector(|| format!("{key}-rename"))
-                .flex_1()
-                .min_w(name_min)
-                .child(Input::new(&r.input).h(u(18.)))
-                .into_any_element(),
-            None => div()
-                .debug_selector(|| format!("{key}-name"))
-                .flex_1()
-                .min_w(name_min)
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .font_weight(FontWeight::BOLD)
-                .child(SharedString::from(chat.name.clone()))
-                .into_any_element(),
-        };
-        // The inline editor gets the room normally shared by the details.
-        let details = (roomy && renaming.is_none()).then(|| {
-            div().flex().flex_shrink(1.).min_w_0().overflow_hidden().items_center().gap(u(4.)).children(
-                bar_details(chat, state.folder_of(id).map(|f| f.path.as_str()), &live).into_iter().map(|BarDetail { label, tip }| {
-                    let detail = div().flex_shrink(1.).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label);
-                    match tip {
-                        Some((suffix, lines)) => detail
-                            // The folder gives way last, and a long one no
-                            // further than its cap.
-                            .when(suffix == "folder", |d| d.flex_shrink(FOLDER_SHRINK).max_w(u(FOLDER_MAX)))
-                            .id(SharedString::from(format!("{key}-{suffix}")))
-                            .debug_selector(|| format!("{key}-{suffix}"))
-                            .tip(self.tips, p, lines)
-                            .into_any_element(),
-                        None => detail.into_any_element(),
-                    }
-                }),
-            )
-        });
-        let chat_id = id.to_owned();
-        let menu_open = self.menu == Some(at);
-        let mut bar = div()
-            .id(SharedString::from(format!("{key}-bar")))
-            .relative()
-            .flex()
-            .flex_none()
-            .min_w_0()
-            .items_center()
-            .gap(u(4.))
-            .px(u(4.))
-            .h(u(24.))
-            .rounded_t(u(5.))
-            .bg(bar_ground(bg))
-            .text_color(fg)
-            .border_b_1()
-            .border_color(p.frame)
-            .child(status_chip(p, status))
-            .children(live.draft_tag().map(|t| badge(p, Some(p.attention), t)))
-            .children(ws.helper_chip(id, !roomy).map(|t| {
-                // Its helpers, as 0.19's pill had them; a click lists them.
-                let chat = chat_id.clone();
-                div()
-                    .id(SharedString::from(format!("{key}-helpers")))
-                    .selector({
-                        let key = key.clone();
-                        move || format!("{key}-helpers")
-                    })
-                    // In words it gives way, cut short, before the name
-                    // does, but stays a click wide; "3 !1" keeps its size.
-                    .when(roomy, |d| d.flex_shrink(1.).min_w(u(32.)).overflow_hidden())
-                    .when(!roomy, |d| d.flex_none())
-                    // The list hangs under it.
-                    .relative()
-                    .child(crate::dialogs::opener(crate::dialogs::BOARD, crate::dialogs::pane_opener(&key, &chat)))
-                    .on_click({
-                        let opener = crate::dialogs::pane_opener(&key, &chat);
-                        move |_, window, cx| crate::dialogs::open_helpers_from(Some(&chat), &opener, window, cx)
-                    })
-                    .child(badge(p, Some(p.info), t).whitespace_nowrap().overflow_hidden().text_ellipsis())
-            }))
-            .child(name)
-            .children(details);
-        // A bar with no room leaves what the chat's details say out, and ID,
-        // Take off the board and Delete to the menu, which has all three;
-        // Delete goes first (`DELETE_BAR`).
-        if chat.session_id.is_some() && roomy {
-            let copy = chat_id.clone();
-            bar = bar.child(
-                div()
-                    .id(SharedString::from(format!("{key}-copy-id")))
-                    .selector({
-                        let key = key.clone();
-                        move || format!("{key}-copy-id")
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.copy_id(&copy, cx)))
-                    .child(face(p, "ID")),
-            );
-        }
-        bar = bar.child(
-            div()
-                .id(SharedString::from(format!("{key}-menu")))
-                .selector({
-                    let key = key.clone();
-                    move || format!("{key}-menu")
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.menu = if this.menu == Some(at) { None } else { Some(at) };
-                    cx.notify();
-                }))
-                .child(face(p, "…")),
-        );
-        if let (MenuAt::Pane(i), true) = (at, roomy) {
-            bar = bar.child(
-                div()
-                    .id(SharedString::from(format!("{key}-unseat")))
-                    .selector({
-                        let key = key.clone();
-                        move || format!("{key}-unseat")
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.workspace().clone().update(cx, |w, cx| w.unseat(i, cx));
-                    }))
-                    .child(face(p, "–")),
-            );
-        }
-        if let (MenuAt::Pane(_), true) = (at, delete) {
-            let delete = chat_id.clone();
-            bar = bar.child(
-                div()
-                    .id(SharedString::from(format!("{key}-delete")))
-                    .selector({
-                        let key = key.clone();
-                        move || format!("{key}-delete")
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| this.ask_delete(&delete, window, cx)))
-                    .child(face(p, "×")),
-            );
-        }
-        if menu_open {
-            // Notes where this bar is, for the menu to open on the side with
-            // room (drawn again where that moved).
-            let (laid, board) = (self.menu_bar.clone(), cx.entity().downgrade());
-            bar = bar.child(
-                canvas(
-                    move |bounds, window, cx| {
-                        let now = Some((bounds, window.viewport_size().height));
-                        if laid.replace(now) != now {
-                            cx.defer(move |cx| {
-                                let _ = board.update(cx, |_, cx| cx.notify());
-                            });
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            );
-            bar = bar.child(deferred(self.menu_el(p, state, at, &chat_id, cx)).with_priority(1));
-        }
-        bar.into_any_element()
-    }
-
-    /// The menu under a title bar's `...`, or over the bar where it does not
-    /// fit below and there is more room above (a bottom pane's on a low
-    /// window); no taller than that room, its rows scrolling.
-    fn menu_el(&self, p: &Palette, state: &WindowState, at: MenuAt, id: &str, cx: &mut Context<Self>) -> AnyElement {
-        let layout = state.layout();
-        let mut items: Vec<(String, String, Box<dyn Fn(&mut Board, &mut Window, &mut Context<Board>)>)> = Vec::new();
-        let (rename_id, copy_id) = (id.to_owned(), id.to_owned());
-        items.push(("rename".into(), "Rename".into(), Box::new(move |b, window, cx| b.start_rename(&rename_id, window, cx))));
-        if state.find(id).is_some_and(|c| c.session_id.is_some()) {
-            items.push(("copy-id".into(), "Copy session id".into(), Box::new(move |b, _, cx| b.copy_id(&copy_id, cx))));
-        }
-        match at {
-            MenuAt::Pane(i) => {
-                for n in (0..layout).filter(|n| *n != i) {
-                    let chat = id.to_owned();
-                    items.push((
-                        format!("move-{}", n + 1),
-                        format!("Move to pane {}", n + 1),
-                        Box::new(move |b, _, cx| b.workspace().clone().update(cx, |w, cx| w.put(n, &chat, cx))),
-                    ));
-                }
-                for n in (0..layout).filter(|n| *n != i) {
-                    items.push((
-                        format!("swap-{}", n + 1),
-                        format!("Swap with pane {}", n + 1),
-                        Box::new(move |b, _, cx| b.workspace().clone().update(cx, |w, cx| w.swap(i, n, cx))),
-                    ));
-                }
-                items.push((
-                    "unseat".into(),
-                    "Take off the board".into(),
-                    Box::new(move |b, _, cx| b.workspace().clone().update(cx, |w, cx| w.unseat(i, cx))),
-                ));
-            }
-            MenuAt::Peek => {
-                for n in 0..layout {
-                    let chat = id.to_owned();
-                    items.push((
-                        format!("put-{}", n + 1),
-                        format!("Put in pane {}", n + 1),
-                        Box::new(move |b, _, cx| b.workspace().clone().update(cx, |w, cx| w.put(n, &chat, cx))),
-                    ));
-                }
-            }
-        }
-        // Last, as the bar's × is: the question first, as from the × or the
-        // sidebar's row.
-        let delete_id = id.to_owned();
-        items.push(("delete".into(), "Delete".into(), Box::new(move |b, window, cx| b.ask_delete(&delete_id, window, cx))));
-        let count = items.len();
-        let board = cx.entity().downgrade();
-        let mut lines: Vec<Line> = items
-            .into_iter()
-            .map(|(key, label, run)| {
-                let board = board.clone();
-                let run: Rc<dyn Fn(&mut Board, &mut Window, &mut Context<Board>)> = Rc::from(run);
-                Line::Item(MenuItem::new(
-                    format!("menu-{key}"),
-                    label,
-                    Rc::new(move |window, cx| {
-                        let run = run.clone();
-                        let _ = board.update(cx, |this, cx| {
-                            this.menu = None;
-                            run(this, window, cx);
-                            cx.notify();
-                        });
-                    }),
-                ))
-            })
-            .collect();
-        // Delete stands apart, under a rule.
-        lines.insert(count - 1, Line::Rule);
-        let want = u(MENU_ROW) * count as f32 + u(MENU_FRAME);
-        let (above, room) = menu_side(self.menu_bar.get(), want);
-        menu("pane-menu", p, u(160.), lines)
-            .absolute()
-            .when(above, |d| d.bottom(u(25.)))
-            .when(!above, |d| d.top(u(25.)))
-            .right(u(0.))
-            .max_h(room)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.menu = None;
-                cx.notify();
-            }))
-            .into_any_element()
     }
 
     /// A terminal's place: the terminal, or why there is none yet.
@@ -679,7 +342,17 @@ impl Board {
             // Not a cached view of its own: one reused from an earlier frame
             // under a board laid out anew lost its place on the keyboard's
             // path. The board is cached; the terminal redraws with it.
-            Ok(term) => div().flex_1().min_h_0().child(term).into_any_element(),
+            Ok(term) => div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .p(u(2.))
+                .rounded(u(6.))
+                .bg(p.well)
+                .shadow(crate::kit::sunk_deep(p))
+                .child(term)
+                .into_any_element(),
             Err(why) => div().flex_1().min_h_0().p(u(8.)).bg(p.well).text_color(p.text).child(why).into_any_element(),
         }
     }
@@ -879,12 +552,10 @@ impl Board {
             // A card: rounded, lifted off the board, its terminal ending a
             // little above its lower edge so the rounded corners show (gpui
             // clips to rectangles only, and the terminal fills its own).
-            .rounded(u(6.))
-            .pb(u(4.))
-            .border_1()
-            .border_color(p.frame)
+            .rounded(u(R_CARD))
+            .p(u(4.))
             .bg(p.surface)
-            .shadow(lifted())
+            .shadow(card_shadow(p))
             .capture_any_mouse_down(move |_, _, cx| ws.update(cx, |w, cx| w.set_active_pane(i, cx)));
         let Some(id) = state.seat(i).map(str::to_owned) else {
             // The hint wraps within its pane: a narrow pane would otherwise
@@ -905,16 +576,8 @@ impl Board {
                 )
                 .into_any_element();
         };
-        let width = pane_width(state, splits, i, window);
-        let (roomy, delete) = (width >= ROOMY_BAR, width >= DELETE_BAR);
-        let bar = self.title_bar(
-            p,
-            state,
-            MenuAt::Pane(i),
-            &id,
-            BarLook { active: state.active_pane == i && state.peek.is_none(), roomy, delete },
-            cx,
-        );
+        let width = self.pane_width(state, splits, Some(i), window) - 8.;
+        let bar = self.title_bar(p, state, MenuAt::Pane(i), &id, header::BarLook { width, peek: false }, cx);
         let body = if state.peek == Some(Peek::Pane(i)) {
             div()
                 .flex_1()
@@ -998,8 +661,6 @@ impl Board {
                     .h(u(26.))
                     .bg(p.info)
                     .text_color(p.on_status)
-                    .border_b_1()
-                    .border_color(p.frame)
                     .child(lead("Peek: this chat is not on the board.".to_owned()))
                     .children(hint.map(|hint| div().flex_1().min_w_0().child(hint)))
                     .child(to_board)
@@ -1014,13 +675,12 @@ impl Board {
                 .h(u(26.))
                 .bg(p.info)
                 .text_color(p.on_status)
-                .border_b_1()
-                .border_color(p.frame)
                 .child(lead(format!("Pane {} held up over the board.", i + 1)))
                 .children(hint.map(|hint| div().flex_1().min_w_0().child(hint)))
                 .child(close.child(face(p, "Back"))),
         };
-        let bar = self.title_bar(p, state, at, &id, BarLook { active: true, roomy: true, delete: true }, cx);
+        let width = self.pane_width(state, state.current().splits(), None, window);
+        let bar = self.title_bar(p, state, at, &id, header::BarLook { width, peek: true }, cx);
         let body = self.body(p, &id, window, cx);
         let typed_to = id.clone();
         div()
@@ -1058,16 +718,6 @@ impl Board {
     }
 }
 
-/// The ctx meter's denominator and, when known, the remaining tokens.
-pub(crate) fn ctx_tip(auto_compact: bool, to_compact: Option<u64>) -> Vec<SharedString> {
-    let basis = if auto_compact { "Share of auto-compaction limit" } else { "Share of model window" };
-    let mut lines = vec![basis.into()];
-    if let Some(tokens) = to_compact {
-        lines.push(format!("~{}k tokens to auto-compaction (estimated)", tokens / 1000).into());
-    }
-    lines
-}
-
 impl Render for Board {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
@@ -1084,6 +734,7 @@ impl Render for Board {
             window.defer(cx, move |window, cx| window.focus(&home, cx));
         }
         self.drop_stale_hold(state.board, state.layout());
+        self.look_up_repositories(&state, cx);
         let splits = self.splits(&state);
         // Let go, the PTYs are told the size their panes settled at.
         for term in self.terms.values() {
@@ -1112,48 +763,5 @@ impl Render for Board {
         };
         let peek = state.peek.clone().map(|peek| self.peek(&p, &state, peek, window, cx));
         div().id("board").relative().size_full().flex().p(u(4.)).bg(p.board).child(grid).children(peek).child(self.follow(cx))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{BarDetail, bar_details, menu_side};
-    use crate::{demo, workspace::Live};
-    use gpui::{Bounds, point, px, size};
-
-    /// Below its bar where it fits or there is no more room above; else
-    /// above. Either way no taller than the room on its side.
-    #[test]
-    fn a_menu_opens_on_the_side_with_room() {
-        let bar = |y: f32, h: f32| Some((Bounds::new(point(px(0.), px(y)), size(px(300.), px(24.))), px(h)));
-        assert_eq!(menu_side(bar(30., 600.), px(200.)), (false, px(542.)));
-        assert_eq!(menu_side(bar(330., 600.), px(300.)), (true, px(326.)));
-        assert_eq!(menu_side(bar(200., 400.), px(300.)), (true, px(196.)), "scrolls above");
-        assert_eq!(menu_side(bar(100., 400.), px(300.)), (false, px(272.)), "scrolls below");
-        assert_eq!(menu_side(None, px(300.)), (false, px(300.)));
-    }
-
-    #[test]
-    fn a_bars_details_are_set_apart_and_those_it_lacks_leave_no_dot() {
-        let state = demo::term_state();
-        let mut chat = state.find(demo::DEMO_CHAT).unwrap().clone();
-        let live = Live { context: Some(0.09), ..Live::default() };
-        let labels = |details: Vec<BarDetail>| details.into_iter().map(|d| d.label).collect::<Vec<_>>();
-        assert_eq!(labels(bar_details(&chat, Some("/work/luna"), &live)), ["luna", "· Opus · high", "· Claude Code: work", "· ctx 9%"]);
-        chat.model = None;
-        chat.effort.clear();
-        assert_eq!(labels(bar_details(&chat, None, &live)), ["Claude Code: work", "· ctx 9%"]);
-        assert_eq!(labels(bar_details(&chat, Some(""), &Live::default())), ["Claude Code: work"]);
-    }
-
-    #[test]
-    fn a_bars_folder_prefers_the_worktree_and_tips_its_full_path() {
-        let state = demo::term_state();
-        let mut chat = state.find(demo::DEMO_CHAT).unwrap().clone();
-        let path = r"C:\work\luna\.claude\worktrees\wt-130\";
-        chat.worktree_path = Some(path.into());
-        let details = bar_details(&chat, Some(r"C:\work\luna"), &Live::default());
-        assert_eq!(details[0].label, "wt-130");
-        assert_eq!(details[0].tip, Some(("folder", vec![path.into()])));
     }
 }

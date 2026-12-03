@@ -555,8 +555,14 @@ fn meet(found: &Found, elevated: bool) -> Met {
             Met::Done(Attached::Elevated { core: Some(core), why })
         }
         Verdict::Replace => {
-            let how = if elevated || core.refused.is_some() { "run as administrator" } else { "of another build" };
-            crate::log::warn("core", &format!("the running core is {how} (build {}, core {}); replacing it", core.build, core.fingerprint));
+            let administrator = elevated || core.refused.is_some();
+            let how = if administrator { "run as administrator" } else { "of another build" };
+            let message = format!("the running core is {how} (build {}, core {}); replacing it", core.build, core.fingerprint);
+            if administrator {
+                crate::log::warn("core", &message);
+            } else {
+                crate::log::info("core", &message);
+            }
             // Refused, it is held for an update this window is not
             // (coreproc.rs `requests`): left alone, as another build's with
             // sessions is, rather than a second core started beside it.
@@ -908,7 +914,7 @@ fn core_command(exe: &std::path::Path) -> std::process::Command {
 }
 
 /// Out of any job the window was started in, so closing that job does not
-/// take the core; a job that forbids breaking away refuses the first try.
+/// take the core. A job that forbids breaking away refuses the first try.
 #[cfg(windows)]
 fn spawn_detached(mut cmd: std::process::Command) -> io::Result<()> {
     use std::os::windows::process::CommandExt;

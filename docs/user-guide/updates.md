@@ -142,7 +142,7 @@ nothing depends on a global install.
 
 - Each CLI is kept at its newest release. Luna asks the CLI's own release
   channel as its window starts and every six hours while the window runs (or
-  when you click **Check** in Settings → CLIs); a newer version installs into `<data>/claude-cli/versions/<ver>/` or
+  when you click **Check** for that CLI in Settings → Updates); a newer version installs into `<data>/claude-cli/versions/<ver>/` or
   `<data>/codex-cli/versions/<ver>/` beside the old one. A download is checked
   whole before it counts, so one cut short (Luna closed, the PC off) is simply
   fetched again on the next check.
@@ -183,7 +183,7 @@ nothing depends on a global install.
   the CLI ended on (for a chat, the last line it printed); the next session
   is watched in its place. If the version gone back to fails its first
   sessions too, Luna stays on it: the failures were then not the version's.
-- **Roll back to** (and the version) in Settings → CLIs does the same on your word: it
+- **Roll back to** (and the version) in Settings → Updates does the same on your word: it
   goes back to the version before (shown beside the button) and does not take
   the version it left again while that is the newest release; the next
   different release installs as usual. It checks what the automatic rollback
@@ -220,9 +220,8 @@ nothing depends on a global install.
 
 ## Where to see versions
 
-Luna's own version and the core's live in Settings → Updates (the status bar's
-**Settings**): Luna's with the clock time it was last checked and **Check**, the
-core's with since when it runs and **Restart**; the CLIs' in Settings → CLIs, with their
-installed versions and the ones Luna turned away, with why. The status bar speaks up only while there is news: an
+Open **Menu → Settings → Updates** for Luna's version and last check, the
+core's start time and restart action, and each CLI's installed versions.
+The CLI rows show the versions Luna turned away and the reason. The status bar speaks up only while there is news: an
 update on offer, a download running, a failure worth a retry, or a new CLI version whose
 first sessions failed with nothing to go back to.

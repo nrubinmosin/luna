@@ -67,6 +67,7 @@ pub struct Place {
 #[derive(Default)]
 pub(super) struct Pass {
     pub(super) places: Vec<Place>,
+    pub(super) pending_removals: bool,
     /// What this pass did, for a Sync to say: the copies it wrote the
     /// library's into, those it took out, and those it could not take out
     /// (`dest: why`). Empty on a look.
@@ -94,6 +95,7 @@ pub(super) fn pass(
     accounts: &[AccountInfo],
     folders: &[LibraryFolder],
     units: &[Unit],
+    instructions: &Result<Instructions, String>,
     ledger: &mut Ledger,
     act: bool,
 ) -> Pass {
@@ -107,6 +109,7 @@ pub(super) fn pass(
     // Each copy wanted by `ident`, with its path as spelled now: two
     // spellings of one file are one copy.
     let mut wanted: BTreeMap<String, String> = BTreeMap::new();
+    let mut frozen = BTreeSet::new();
     for u in units {
         let key = u.dest.to_string_lossy().into_owned();
         let id = ident(&u.dest);
@@ -122,21 +125,22 @@ pub(super) fn pass(
             status,
             problem,
         };
-        // Noted under another spelling of the same path (an account renamed
-        // in case only, on Windows): the same copy, noted as spelled now.
+        let source = match &u.source {
+            Ok(s) => s,
+            Err(e) => {
+                frozen.insert(id);
+                out.places.push(place(Status::Failed, Some(e.clone())));
+                continue;
+            }
+        };
+        // A healthy copy can adopt its current spelling. A frozen copy and
+        // all of its ledger records stay as they were.
         if !ledger.written.contains_key(&key) {
             let alias = ledger.written.keys().find(|k| ident(Path::new(k)) == id).cloned();
             if let Some(h) = alias.and_then(|a| ledger.written.remove(&a)) {
                 ledger.written.insert(key.clone(), h);
             }
         }
-        let source = match &u.source {
-            Ok(s) => s,
-            Err(e) => {
-                out.places.push(place(Status::Failed, Some(e.clone())));
-                continue;
-            }
-        };
         let want = hashes(source);
         let read = read_at(&u.dest, u.file);
         let noted = ledger.written.get(&key).cloned();
@@ -145,7 +149,7 @@ pub(super) fn pass(
         // (audience.rs `edited_chats_copy`), a file Luna did not lay from
         // here on, never written over.
         if let (Ok(Some(all)), Some(w)) = (&read, &noted) {
-            if edited_chats_copy(dirs, &u.dest, all, w) {
+            if edited_chats_copy(instructions, &u.dest, all, w) {
                 if act {
                     ledger.written.remove(&key);
                     ledger.disowned.insert(key.clone());
@@ -230,8 +234,12 @@ pub(super) fn pass(
             Err(e) => out.places.push(place(Status::Failed, Some(e))),
         }
     }
+    let mut gone = ledger.written.keys().filter(|k| {
+        let id = ident(Path::new(k));
+        !frozen.contains(&id) && wanted.get(&id) != Some(*k)
+    });
     if act {
-        let gone: Vec<String> = ledger.written.keys().filter(|k| wanted.get(&ident(Path::new(k))) != Some(*k)).cloned().collect();
+        let gone: Vec<_> = gone.cloned().collect();
         for key in gone {
             let h = ledger.written.remove(&key).unwrap_or_default();
             let dest = PathBuf::from(&key);
@@ -344,6 +352,11 @@ pub(super) fn pass(
                 }
             }
         }
+    } else {
+        out.pending_removals = gone.any(|key| {
+            let dest = Path::new(key);
+            !wanted.contains_key(&ident(dest)) && !in_library(dirs, dest) && top_of(dirs, accounts, folders, dest).is_some()
+        });
     }
     out
 }
@@ -483,21 +496,27 @@ pub(super) fn units(
     // will not list, every one named in the settings does, and fails.
     let have = |name: &str| instructions.as_ref().map_or(true, |found| found.contains_key(name));
     for a in accounts {
-        let Some(name) = chosen(lib, have, a) else { continue };
         // Blank is no instructions; a file that will not read (held open
         // mid-save, say) is a failure like a broken skill's, and takes none
         // of its copies out.
-        let source = match instructions.as_ref().map(|found| &found[name]) {
-            Ok(Ok(None)) => continue,
-            Ok(Ok(Some(text))) => Ok(Files::from([(String::new(), text.clone())])),
-            Ok(Err(e)) | Err(e) => Err(e.clone()),
+        let (name, source) = match chosen(lib, have, a) {
+            Ok(None) => continue,
+            Ok(Some(name)) => {
+                let source = match instructions.as_ref().map(|found| &found[name]) {
+                    Ok(Ok(None)) => continue,
+                    Ok(Ok(Some(text))) => Ok(Files::from([(String::new(), text.clone())])),
+                    Ok(Err(e)) | Err(e) => Err(e.clone()),
+                };
+                (Some(name.to_string()), source)
+            }
+            Err(problem) => (None, Err(problem)),
         };
         out.push(Unit {
             dest: Path::new(&a.path).join(instructions_name(a.provider)),
             top: PathBuf::from(&a.path),
             file: true,
             skill: None,
-            instructions: Some(name.to_string()),
+            instructions: name,
             target: account(a),
             source,
         });
@@ -1120,8 +1139,9 @@ mod tests {
         let before = ledger.written.clone();
         let two = &f.accounts[..2];
         let run_two = |ledger: &mut Ledger| {
-            let units = units(&f.dirs, &lib, two, &read_skills(&f.dirs), &read_instructions(&f.dirs));
-            pass(&f.dirs, two, &lib.folders, &units, ledger, true)
+            let instructions = read_instructions(&f.dirs, false);
+            let units = units(&f.dirs, &lib, two, &read_skills(&f.dirs, false), &instructions);
+            pass(&f.dirs, two, &lib.folders, &units, &instructions, ledger, true)
         };
         run_two(&mut ledger);
         assert_eq!(ledger.written, before, "its notes stay as they were");
@@ -1165,12 +1185,8 @@ mod tests {
         f.skill("review", "v1");
         let repo = f.base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        let folder = |skills: BTreeMap<String, Reach>| LibraryFolder {
-            path: repo.to_string_lossy().into_owned(),
-            skills,
-            slug: "repo".into(),
-            ..Default::default()
-        };
+        let folder =
+            |skills: BTreeMap<String, Reach>| LibraryFolder { path: repo.to_string_lossy().into_owned(), skills, slug: "repo".into() };
         let lib = LibrarySettings { folders: vec![folder(BTreeMap::from([("review".into(), all())]))], ..Default::default() };
         let mut ledger = Ledger::default();
         f.run(&lib, &mut ledger, true);
@@ -1493,7 +1509,9 @@ mod tests {
         assert!(p.places.iter().all(|x| x.status == Status::Failed), "{:?}", p.places);
         assert_eq!(f.read(0, "CLAUDE.md"), "Be brief.\n");
 
-        migrate_instructions(&f.dirs);
+        std::fs::create_dir(f.dirs.instructions()).unwrap();
+        let root = crate::held::Dir::open_followed(&f.dirs.root).unwrap();
+        migrate_instructions(&f.dirs, &root, true).unwrap();
         let p = f.run(&lib, &mut ledger, true);
         assert_eq!(Fixture::status(&p, &f.account(0).join("CLAUDE.md")), Status::Current);
         assert_eq!(Fixture::status(&p, &f.account(1).join("AGENTS.md")), Status::Current);

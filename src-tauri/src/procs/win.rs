@@ -226,6 +226,20 @@ impl Drop for KillJob {
     }
 }
 
+/// Resumes the primary thread of a freshly suspended child.
+pub(crate) fn resume_primary(child: &std::process::Child) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::ChildExt;
+
+    let thread = child.main_thread_handle();
+    // SAFETY: the borrowed primary thread handle stays open through the call.
+    match unsafe { ResumeThread(HANDLE(thread.as_raw_handle())) } {
+        1 => Ok(()),
+        u32::MAX => Err(std::io::Error::last_os_error()),
+        count => Err(std::io::Error::other(format!("The editor's primary thread had an unexpected suspend count ({count})."))),
+    }
+}
+
 /// Lets a process created suspended run, once it is in its job: nothing it
 /// starts can be born outside. Created so, it has the one thread.
 pub fn resume(pid: u32) -> bool {

@@ -45,6 +45,7 @@ mod persist;
 mod places;
 mod queue;
 mod rows;
+pub(crate) use rows::helper_properties;
 mod run;
 #[cfg(test)]
 mod testkit;
@@ -93,6 +94,11 @@ struct Entry {
     /// Where the CLI says it works: the worktree it went into, if it did.
     cwd: Option<String>,
     run: Option<Run>,
+    /// What the most recent process and its thread were actually launched with.
+    properties: Option<luna_window::dto::LaunchRecord>,
+    /// Provider-reported startup status for that launch.
+    mcp_servers: Option<Vec<luna_window::dto::Server>>,
+    effective_mode: Option<String>,
     /// The last turn's compaction inputs, kept here through idle.
     compaction: Option<crate::to_compact::Launch>,
     turns_ended: u32,

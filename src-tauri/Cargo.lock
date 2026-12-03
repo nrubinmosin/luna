@@ -2581,6 +2581,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-json",
  "tree-sitter-md",
+ "tree-sitter-toml-ng",
  "unicode-segmentation",
  "unicode-width",
  "uuid",
@@ -4170,8 +4171,10 @@ name = "luna"
 version = "0.25.0"
 dependencies = [
  "base64 0.23.1",
+ "block2 0.6.2",
  "dirs 7.0.0",
  "embed-resource",
+ "encoding_rs",
  "flate2",
  "futures",
  "getrandom 0.4.3",
@@ -4182,6 +4185,7 @@ dependencies = [
  "log",
  "luna-window",
  "minisign-verify",
+ "nix 0.32.0",
  "notify-rust",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -4198,10 +4202,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "shell-words",
  "static_vcruntime",
  "subtle",
  "tar",
  "tauri-winrt-notification",
+ "tempfile",
  "tokio",
  "toml_edit 0.25.19+spec-1.1.0",
  "tray-icon",
@@ -4216,6 +4222,7 @@ dependencies = [
  "alacritty_terminal",
  "chrono",
  "futures",
+ "gpui-base",
  "gpui-component",
  "gpui-pre",
  "gpui-pre-platform",
@@ -7863,6 +7870,16 @@ name = "tree-sitter-md"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed661bfe3c264961425f77cd89ad2998bf5d629e71ce8bab1e5d7e940d6246e"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-toml-ng"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9adc2c898ae49730e857d75be403da3f92bb81d8e37a2f918a08dd10de5ebb1"
 dependencies = [
  "cc",
  "tree-sitter-language",

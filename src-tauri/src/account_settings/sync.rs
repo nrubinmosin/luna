@@ -47,7 +47,7 @@ const CODEX_KEEP_UNDER: &[(&str, &str)] = &[("hooks", "state")];
 /// land among the parent's. The child's kept tables go under an implicit
 /// parent table, so the parent's own `[hooks]` is not defined twice; the
 /// result is parsed before it is written.
-fn codex_copy(parent: &str, child: &DocumentMut) -> Result<String, String> {
+pub(super) fn codex_copy(parent: &str, child: &DocumentMut) -> Result<String, String> {
     let mut doc: DocumentMut =
         parent.parse().map_err(|e| format!("the parent's config {}", crate::codex::config::toml_unparsed(parent, &e)))?;
     let mut kept = DocumentMut::new();

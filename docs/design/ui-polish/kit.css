@@ -1,0 +1,371 @@
+/* Luna UI kit: ONE design code for every mockup page.
+   Direction: Mac OS X Snow Leopard Aqua in Gruvbox HARD colors. Every pill, badge and gel button is an Aqua LOZENGE built from the recipe the
+   faithful CSS recreations share (sources listed on kit.html -> "Where the recipe comes from"); colors swapped to Gruvbox, highlights white alpha, shadows black alpha:
+     1 body      ~95% opaque vertical gradient: deep at the top edge (c1) -> base (c2) down to the 48% mark -> a small STEP to a deeper band (c2s) at 50%,
+                 held to 68% -> lighter toward the bottom (c3). The ground tints through only a hair (--a: 95%).
+     2 gloss     a white capsule over the TOP HALF, inset 4% from both sides and 1px from the top, round top corners, nearly flat lower edge;
+                 white alpha runs from --sp at the top to --sp x --gf at the bottom, so the lower edge stays visible (::before)
+     3 glow      a soft bright "caustic" pooling inside the bottom edge: inset white shadow + a radial white highlight (::after, --gl)
+     4 rim       1px darker shade of the body color, fully opaque, plus a thin dark line along the inner top edge
+     5 shadows   tight dark drop shadow (0 2px 3px) + a longer one tinted with the gel's own color (0 5px 9px, -3px spread); text: 1px soft shadow
+     pressed     scale .97, drop shadows collapse to a hairline, inset shadow inside, gloss fades
+   LISTS (Snow Leopard source list, no accent bars anywhere):
+     selected row / nav item / sidebar chat = a full-width selection bar: vertical gradient #458588 -> #076678, 1px lighter top line, soft inner shadow,
+                 bold light text, radius 5, inset 2px from the list edges; inactive window (.inactive or .ia) = the same bar in gray
+     menu item under the pointer = the same blue bar
+     hover on a row / card / nav item = a plain soft tonal step to bg2, nothing else
+   Provider colors: Claude Code = orange gel, Codex = neutral GRAY gel (blue/aqua belongs to Luna's selection and system colors).
+   TONE LADDER (alternating, so every level reads against the one below it):
+     dark : desk/ground #1d2021 -> region #282828 -> card #32302f -> control gel / well ; hover = bg2 #504945
+     light: desk #d5c4a1 (mock page only) -> window ground #f9f5d7 -> region #ebdbb2 -> card / pane / terminal #fbf1c7 -> control gel bg3-bg2 / well bg1 ; hover = bg2 #d5c4a1
+   Radius ladder: window 8 (OS) > region 14 > pane / card 10 > inner well / row / header / prompt block 6 > selection bar / control 5 > pill 999. Inner radius = outer - padding where a child hugs a corner.
+   Separation: no hard 1px layout lines. Spacing, tonal elevation, soft shadow, inset shadow, or a fade line (.fade). Controls (gels, wells) carry a thin soft rim of their own.
+   Motion: 60-200 ms; ease-out for movement, spring for pops; all off under prefers-reduced-motion. See kit.html. */
+*{box-sizing:border-box}
+:root,[data-theme=dark]{
+ --desk:#1d2021;--ground:#1d2021;--bar:#1d2021;--region:#282828;--panel:#282828;--card:#32302f;--raise:#504945;--raise2:#665c54;--menu:#3c3836;--well:#1d2021;--term:#1d2021;--pbox:#282828;
+ --tint:rgba(251,241,199,.05);
+ --text:#fbf1c7;--text2:#d5c4a1;--dim:#a89984;--faint:#665c54;
+ --sel:#076678;--selt:#fbf1c7;--accent:#83a598;
+ --sel1:#458588;--sel2:#076678;--ia1:#665c54;--ia2:#504945;--iat:#fbf1c7;--iats:rgba(0,0,0,.45);
+ --ok:#b8bb26;--att:#fabd2f;--info:#8ec07c;--err:#fb4934;--onfill:#1d2021;
+ --mok:#b8bb26;--matt:#fabd2f;--merr:#fb4934;
+ --cc:#d65d0e;--cx:#a89984;
+ --hi:rgba(251,241,199,.17);--lo:rgba(0,0,0,.38);
+ --sh1:rgba(0,0,0,.30);--sh2:rgba(0,0,0,.52);--fade:rgba(251,241,199,.17);
+ --wr:transparent;--menurim:transparent;
+ --cardsh:inset 0 1px 0 var(--hi),0 1px 2px var(--sh1),0 8px 18px -10px var(--sh2);
+ --n1:#665c54;--n2:#504945;--n3:#7c6f64;--nrim:#665c54;--nts:rgba(0,0,0,.6);--nsp:.34;--ngh:30%;--ngf:.1;
+ --ring:#83a598;--ringglow:rgba(131,165,152,.55);--hoverglow:rgba(131,165,152,.38);
+ --barg:linear-gradient(#32302f,#1d2021);
+ --glass:rgba(29,32,33,.74);--glassg:linear-gradient(rgba(251,241,199,.16),rgba(251,241,199,0) 55%);
+ --scrim:rgba(29,32,33,.62);
+ --c-kw:#fb4934;--c-str:#b8bb26;--c-num:#d3869b;--c-key:#83a598;--c-cm:#928374;--c-fn:#fabd2f;--errbg:rgba(251,73,52,.16)}
+[data-theme=light]{
+ --desk:#d5c4a1;--ground:#f9f5d7;--bar:#f9f5d7;--region:#ebdbb2;--panel:#ebdbb2;--card:#fbf1c7;--raise:#d5c4a1;--raise2:#bdae93;--menu:#fbf1c7;--well:#ebdbb2;--term:#fbf1c7;--pbox:#ebdbb2;
+ --tint:rgba(60,56,54,.07);
+ --text:#282828;--text2:#3c3836;--dim:#665c54;--faint:#a89984;--accent:#076678;
+ --ia1:#bdae93;--ia2:#a89984;--iat:#1d2021;--iats:rgba(255,255,255,.4);
+ --mok:#79740e;--matt:#b57614;--merr:#cc241d;
+ --hi:rgba(255,255,255,.85);--lo:rgba(60,56,54,.30);--sh1:rgba(60,56,54,.22);--sh2:rgba(60,56,54,.42);--fade:rgba(60,56,54,.28);
+ --wr:rgba(124,111,100,.55);--menurim:rgba(124,111,100,.4);
+ --cardsh:inset 0 1px 0 var(--hi),0 1px 3px var(--sh1),0 10px 20px -8px var(--sh2);
+ --n1:#a89984;--n2:#bdae93;--n3:#d5c4a1;--nrim:#7c6f64;--nts:rgba(255,255,255,.55);--nsp:.85;--ngh:50%;--ngf:.3;
+ --ring:#076678;--ringglow:rgba(7,102,120,.42);--hoverglow:rgba(7,102,120,.30);
+ --barg:linear-gradient(#fbf1c7,#ebdbb2);--scrim:rgba(60,56,54,.38);
+ --glass:rgba(249,245,215,.74);--glassg:linear-gradient(rgba(255,255,255,.7),rgba(255,255,255,0) 55%);
+ --c-kw:#9d0006;--c-str:#79740e;--c-num:#8f3f71;--c-key:#076678;--c-cm:#7c6f64;--c-fn:#b57614;--errbg:rgba(157,0,6,.12)}
+:root{--ease:cubic-bezier(.2,.7,.2,1);--spring:cubic-bezier(.34,1.56,.64,1)}
+html,body{margin:0}
+body{background:var(--desk);color:var(--text);font:12px/1.4 "JetBrains Mono","Cascadia Mono",Consolas,ui-monospace,monospace}
+h1,h2,h3,h4,button,input,select,textarea,pre,code,p{font:inherit;margin:0}
+button{border:0;color:inherit;background:none}
+b,strong,h1,h2,h3,h4{font-weight:700}
+a{color:var(--accent)}[hidden]{display:none!important}
+.grow{flex:1;min-width:0}.dim{color:var(--dim)}.t2{color:var(--text2)}.fx{display:flex;align-items:center;gap:6px}.fxw{flex-wrap:wrap}
+::selection{background:#076678;color:#fbf1c7}
+
+/* ---- keyframes ---- */
+@keyframes pop{0%{transform:scale(.86)}60%{transform:scale(1.08)}100%{transform:scale(1)}}
+@keyframes drop{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}
+@keyframes dlgin{from{opacity:0;transform:translateY(10px) scale(.97)}to{opacity:1;transform:none}}
+@keyframes fadein{from{opacity:0}to{opacity:1}}
+@keyframes fill{from{width:0}}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 2px rgba(0,0,0,.12),0 0 0 0 var(--pc)}55%{box-shadow:0 0 0 2px rgba(0,0,0,.12),0 0 0 5px transparent}}
+
+/* ---- fade line: the only "line" in the kit ---- */
+.fade,.sep{height:1px;margin:4px 8px;background:linear-gradient(90deg,transparent,var(--fade) 20%,var(--fade) 80%,transparent);border:0}
+
+/* ======== AQUA LOZENGE: shared by every gel button, pill, badge and the selected segment ======== */
+.btn,.pill,.badge,.seg .btn.on{
+ --c1:var(--n1);--c2:var(--n2);--c3:var(--n3);--c2s:color-mix(in srgb,var(--c2) 88%,#000);--rim:var(--nrim);--tc:var(--text);--ts:var(--nts);
+ --sp:var(--nsp);--gh:var(--ngh);--gf:var(--ngf);--gl:.45;--hr:4px;--a:95%;
+ --shc:color-mix(in srgb,var(--c2) 55%,transparent);
+ position:relative;isolation:isolate;color:var(--tc);text-shadow:0 1px 1px var(--ts);
+ background:linear-gradient(to bottom,
+  color-mix(in srgb,var(--c1) var(--a),transparent) 0%,
+  color-mix(in srgb,var(--c2) var(--a),transparent) 48%,
+  color-mix(in srgb,var(--c2s) var(--a),transparent) 50%,
+  color-mix(in srgb,var(--c2s) var(--a),transparent) 68%,
+  color-mix(in srgb,var(--c3) var(--a),transparent) 100%);
+ box-shadow:0 0 0 1px var(--rim),inset 0 1px 0 rgba(0,0,0,.16),inset 0 -6px 8px -4px rgba(255,255,255,var(--gl)),0 2px 3px rgba(0,0,0,.25),0 5px 9px -3px var(--shc)}
+.pill{--hr:999px}
+.btn::before,.pill::before,.badge::before,.seg .btn.on::before{
+ content:"";position:absolute;z-index:-1;left:4%;right:4%;top:1px;height:var(--gh);border-radius:var(--hr) var(--hr) 2px 2px;pointer-events:none;
+ background:linear-gradient(rgba(255,255,255,var(--sp)),rgba(255,255,255,calc(var(--sp)*var(--gf))));
+ transition:opacity .14s var(--ease)}
+.btn::after,.pill::after,.badge::after,.seg .btn.on::after{
+ content:"";position:absolute;z-index:-1;left:8%;right:8%;bottom:1px;height:30%;border-radius:999px;pointer-events:none;
+ background:radial-gradient(ellipse 75% 100% at 50% 125%,rgba(255,255,255,calc(var(--gl) + .35)) 0%,rgba(255,255,255,0) 72%);
+ transition:opacity .14s var(--ease)}
+/* the colors: Gruvbox bodies. Bright bodies carry dark text and a tall gloss; deep bodies carry light text and a short, faint gloss that ends above the text */
+.pill.ok,.badge,.badge.ok{--c1:#98971a;--c2:#b8bb26;--c2s:#98971a;--c3:color-mix(in srgb,#b8bb26 72%,#fff);--rim:#79740e;--tc:#1d2021;--ts:rgba(255,255,255,.45);--sp:.8;--gh:50%;--gf:.3}
+.pill.att,.badge.att{--c1:#d79921;--c2:#fabd2f;--c2s:#d79921;--c3:color-mix(in srgb,#fabd2f 72%,#fff);--rim:#b57614;--tc:#1d2021;--ts:rgba(255,255,255,.45);--sp:.8;--gh:50%;--gf:.3}
+.pill.info,.badge.info{--c1:#689d6a;--c2:#8ec07c;--c2s:#689d6a;--c3:color-mix(in srgb,#8ec07c 72%,#fff);--rim:#427b58;--tc:#1d2021;--ts:rgba(255,255,255,.45);--sp:.8;--gh:50%;--gf:.3}
+.pill.err,.badge.err{--c1:#9d0006;--c2:#cc241d;--c3:#fb4934;--rim:#9d0006;--tc:#fbf1c7;--ts:rgba(0,0,0,.6);--sp:.36;--gh:30%;--gf:.1}
+.pill.cc,.badge.cc{--c1:#d65d0e;--c2:#fe8019;--c2s:color-mix(in srgb,#fe8019 86%,#000);--c3:color-mix(in srgb,#fe8019 72%,#fff);--rim:#af3a03;--tc:#1d2021;--ts:rgba(255,255,255,.45);--sp:.8;--gh:50%;--gf:.3}
+/* Codex: neutral gray gel (fg4 top edge, fg3 body, fg4 step, fg2 bottom), dark text; blue is reserved for Luna's selection */
+.pill.cx,.badge.cx{--c1:#928374;--c2:#bdae93;--c2s:#a89984;--c3:#d5c4a1;--rim:#7c6f64;--tc:#1d2021;--ts:rgba(255,255,255,.5);--sp:.8;--gh:50%;--gf:.3}
+/* Luna's own primary / selected segment: blue gel (deep body, light text) */
+.btn.on,.seg .btn.on{--c1:#0b4b59;--c2:#076678;--c3:#83a598;--rim:#1d2021;--tc:#fbf1c7;--ts:rgba(0,0,0,.6);--sp:.36;--gh:30%;--gf:.1}
+.btn.danger{--c1:#9d0006;--c2:#cc241d;--c3:#fb4934;--rim:#1d2021;--tc:#fbf1c7;--ts:rgba(0,0,0,.6);--sp:.36;--gh:30%;--gf:.1}
+.pill.soft{font-weight:400;--tc:var(--text2)}
+.badge{--hr:4px}
+/* hover: lifts, the caustic brightens, the lozenge's own color glows under it */
+.btn:hover:not([disabled]),.btn.is-hover{transform:translateY(-1px);filter:brightness(1.07);
+ box-shadow:0 0 0 1px var(--rim),inset 0 1px 0 rgba(0,0,0,.16),inset 0 -6px 8px -4px rgba(255,255,255,.8),0 4px 9px rgba(0,0,0,.3),0 0 12px color-mix(in srgb,var(--c3) 75%,transparent)}
+.btn:active:not([disabled]),.btn.is-active{transform:translateY(1px) scale(.97);filter:brightness(.92);transition-duration:.06s;transition-timing-function:ease-in;
+ box-shadow:0 0 0 1px var(--rim),inset 0 2px 5px rgba(0,0,0,.45),0 0 1px rgba(0,0,0,.65)}
+.btn:active::before,.btn.is-active::before{opacity:.5}
+/* Aqua focus ring (Gruvbox blue) */
+.btn:focus-visible,.sel:focus-visible,.pill:focus-visible,.cb:focus-visible,.rd:focus-visible,.tog:focus-visible,.btn.is-focus,.cb.is-focus,.tog.is-focus,.sel.is-focus,.pill.is-focus{outline:0;
+ box-shadow:0 0 0 1px var(--rim,transparent),0 0 0 3px var(--ring),0 0 10px 4px var(--ringglow)}
+
+/* ---- button geometry ---- */
+.btn{appearance:none;font-weight:700;height:22px;padding:0 10px;border-radius:5px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;
+ transition:transform .14s var(--ease),box-shadow .14s var(--ease),filter .14s var(--ease)}
+.btn.sq{width:22px;padding:0;justify-content:center}.btn.sm{height:20px;padding:0 8px}
+.btn.flat{background:none;box-shadow:none;text-shadow:none}.btn.flat::before,.btn.flat::after{display:none}
+.btn.flat:hover:not([disabled]){background:var(--raise);filter:none;transform:none;box-shadow:none}
+.btn[disabled],.dis{opacity:.45;pointer-events:none}
+
+/* ---- pill / chip: capsule lozenge, swells on hover ---- */
+.pill{display:inline-flex;align-items:center;gap:5px;height:19px;padding:0 9px;border-radius:999px;font-weight:700;white-space:nowrap;flex:none;
+ transition:transform .16s var(--spring),box-shadow .16s var(--ease),filter .16s var(--ease)}
+.pill.click{cursor:pointer}
+.pill:hover,.pill.is-hover{transform:scale(1.06);filter:brightness(1.08);box-shadow:0 0 0 1px var(--rim),inset 0 1px 0 rgba(0,0,0,.16),inset 0 -6px 8px -4px rgba(255,255,255,.8),0 4px 9px rgba(0,0,0,.3),0 0 12px color-mix(in srgb,var(--c3) 75%,transparent)}
+.pill.click:active,.pill.is-active{transform:scale(.95);transition-duration:.06s;filter:brightness(.93)}
+.pill .dot{border:1px solid rgba(29,32,33,.8)}
+.pill .meter{width:38px;background:#1d2021;box-shadow:inset 0 1px 2px rgba(0,0,0,.6)}
+.pill .meter i{background-color:#b8bb26}.pill .meter i.att{background-color:#fabd2f}.pill .meter i.err{background-color:#fb4934}
+.pill .tm{font-weight:400}
+.pill.off{filter:saturate(.35)}
+.tag{display:inline-block;padding:0 6px;border-radius:999px;background:var(--tint);color:var(--text2);font-weight:400;white-space:nowrap;box-shadow:inset 0 1px 2px var(--sh1)}
+.badge{display:inline-block;height:16px;line-height:16px;padding:0 6px;border-radius:5px;font-weight:700;white-space:nowrap}
+.dot{--pc:rgba(184,187,38,.6);display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);flex:none;box-shadow:0 0 0 2px rgba(0,0,0,.12)}
+.dot.att{background:var(--att);--pc:rgba(250,189,47,.6)}.dot.info{background:var(--info);--pc:rgba(142,192,124,.6)}.dot.err{background:var(--err);--pc:rgba(251,73,52,.6)}
+.dot.off{background:none;box-shadow:inset 0 0 0 1.5px var(--dim)}
+.dot.pulse{animation:pulse 2s ease-in-out infinite}
+
+/* ---- window controls: ordinary desktop buttons on the right of the title bar, in the order minimize, maximize / restore, close ----
+   30 x 22, radius 6, a thin glyph in the text color; hover = a plain tonal step (bg2); close hovers in the red accent (#cc241d, light text 6.9:1) and presses darker */
+.wc{display:flex;align-items:center;gap:2px;padding:0 6px 0 4px}
+.wb{appearance:none;width:30px;height:22px;padding:0;border-radius:6px;display:grid;place-items:center;cursor:pointer;color:var(--text2);transition:background-color .1s,color .1s}
+.wb svg{width:10px;height:10px;fill:none;stroke:currentColor;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
+.wb:hover{background:var(--raise);color:var(--text)}.wb:active{background:var(--raise2)}
+.wb.x:hover{background:#cc241d;color:#fbf1c7}.wb.x:active{background:#9d0006;color:#fbf1c7}
+.wb:focus-visible{outline:0;box-shadow:0 0 0 2px var(--ring),0 0 8px 2px var(--ringglow)}
+
+/* ---- frosted glass bar (Aqua translucent title bar): semi-transparent ground, backdrop blur, glossy top line, soft shadow below ---- */
+.glass{background:var(--glassg),var(--glass);-webkit-backdrop-filter:blur(18px) saturate(1.5);backdrop-filter:blur(18px) saturate(1.5);
+ box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 8px 16px -6px var(--sh2)}
+
+/* ---- tooltips: fade up after a short delay ---- */
+.tt,.tip{position:absolute;z-index:80;background:var(--menu);color:var(--text);border-radius:8px;padding:7px 11px;box-shadow:0 0 0 1px var(--menurim),0 10px 24px var(--sh2),0 1px 3px var(--sh1);font-weight:400;white-space:nowrap;text-align:left;text-shadow:none;
+ opacity:0;visibility:hidden;pointer-events:none;transform:translateY(4px);transition:opacity .1s,transform .1s,visibility 0s .1s}
+.tt{bottom:calc(100% + 7px);right:0;min-width:300px}
+.tip{top:calc(100% + 6px);left:0;padding:5px 9px}
+.tt b{display:block;margin-bottom:3px}.tt .r{display:flex;gap:10px}.tt .r span:first-child{width:104px;color:var(--dim)}.tt .r span:nth-child(2){width:38px;text-align:right}.tt .shown{margin-top:4px;color:var(--dim)}
+.pill:hover>.tt,.pill.showtt>.tt,.pill:hover>.tip,.pill:focus-visible>.tt{opacity:1;visibility:visible;transform:none;transition:opacity .14s var(--ease) .22s,transform .16s var(--ease) .22s,visibility 0s .22s}
+.pill.showtt>.tt{transition-delay:0s}
+.pill.low>.tt{bottom:auto;top:calc(100% + 7px)}.pill.left>.tt{right:auto;left:0}
+
+/* ---- segmented: unselected is flat in a well, the selected segment is a lozenge that pops ---- */
+.seg{display:inline-flex;padding:2px;gap:2px;border-radius:7px;background:var(--well);box-shadow:inset 0 1px 3px var(--sh2),0 1px 0 var(--hi),0 0 0 1px var(--wr)}
+.seg .btn{height:20px;border-radius:5px}
+.seg .btn:not(.on){background:none;box-shadow:none;text-shadow:none;color:var(--text2)}
+.seg .btn:not(.on)::before,.seg .btn:not(.on)::after{display:none}
+.seg .btn:not(.on):hover:not([disabled]){background:var(--raise);filter:none;transform:none;box-shadow:none;color:var(--text)}
+.seg .btn:active:not([disabled]){transform:scale(.96)}
+.seg .btn.on{animation:pop .2s var(--ease)}
+.seg .btn.on:hover:not([disabled]){transform:none}
+
+/* ---- text field, dropdown ---- */
+.in,.sel{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:6px;background:var(--well);color:var(--text);box-shadow:inset 0 1px 3px var(--sh2),0 1px 0 var(--hi),0 0 0 1px var(--wr);transition:box-shadow .12s var(--ease)}
+input.in{outline:0;border:0}
+input.in:focus,input.in.is-focus,select.in:focus{box-shadow:inset 0 1px 3px var(--sh2),0 0 0 2px var(--ring),0 0 9px 3px var(--ringglow)}
+select.in{padding:0 4px;outline:0;border:0}
+.in:hover{box-shadow:inset 0 1px 3px var(--sh2),0 1px 0 var(--hi),0 0 0 1px var(--wr),0 0 8px var(--hoverglow)}
+.in::placeholder{color:var(--dim)}
+.sel{justify-content:space-between;gap:10px;min-width:140px;cursor:pointer;font-weight:700}.sel .car{color:var(--dim);transition:transform .18s var(--spring)}
+.sel:hover,.sel.is-hover{box-shadow:inset 0 1px 3px var(--sh2),0 1px 0 var(--hi),0 0 0 1px var(--wr),0 0 10px var(--hoverglow)}
+.dd.open>.sel .car,.dd.open>.btn .car{transform:rotate(180deg)}
+.dd{position:relative;display:inline-block}
+.dd>.menu{position:absolute;right:0;top:100%;margin-top:5px;min-width:200px;background:var(--menu);border-radius:8px;box-shadow:0 0 0 1px var(--menurim),0 12px 26px var(--sh2),0 1px 3px var(--sh1),inset 0 1px 0 var(--hi);z-index:60;padding:4px;
+ opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px) scale(.98);transform-origin:top right;transition:opacity .1s ease-in,transform .1s ease-in,visibility 0s .1s}
+.dd.left>.menu{right:auto;left:0;transform-origin:top left}
+.dd.open>.menu{opacity:1;visibility:visible;pointer-events:auto;transform:none;transition:opacity .14s var(--ease),transform .18s var(--spring),visibility 0s}
+.mi,.opt{display:flex;align-items:center;gap:8px;padding:3px 8px;border-radius:4px;cursor:pointer;white-space:nowrap;color:var(--text)}
+/* menu item under the pointer = the Snow Leopard selection bar */
+.mi:hover,.mi.hov{background:linear-gradient(to bottom,var(--sel1),var(--sel2));color:#fbf1c7;text-shadow:0 1px 0 rgba(0,0,0,.4);box-shadow:inset 0 1px 0 rgba(255,255,255,.38),inset 0 -1px 2px rgba(0,0,0,.28)}
+.mi .k{margin-left:auto;color:var(--dim)}.mi:hover .k,.mi.hov .k{color:#fbf1c7}
+.opt{padding:3px 6px;transition:background-color .09s}.opt:hover{background:var(--raise)}.opt.sub{padding-left:24px}.opt .x{margin-left:auto;color:var(--dim)}
+
+/* ---- checkbox, radio, toggle, stepper: drawn, never a font glyph. On-state = the same Aqua blue gel ---- */
+.cb,.rd{display:inline-block;width:14px;height:14px;background:var(--well);box-shadow:inset 0 1px 3px var(--sh2),0 1px 0 var(--hi),0 0 0 1px var(--wr);vertical-align:-3px;margin-right:6px;position:relative;flex:none;cursor:pointer;
+ transition:box-shadow .12s var(--ease),transform .12s var(--ease)}
+.cb{border-radius:4px}.rd{border-radius:50%}
+.cb:last-child,.rd:last-child{margin-right:0}
+.cb:hover,.rd:hover,.cb.is-hover{box-shadow:inset 0 1px 3px var(--sh2),0 1px 0 var(--hi),0 0 0 1px var(--wr),0 0 0 4px var(--hoverglow)}
+.cb:active,.rd:active,.cb.is-active{transform:scale(.88)}
+.cb.on,.rd.on,.tog.on{isolation:isolate;
+ background:linear-gradient(to bottom,#0b4b59 0%,#076678 48%,#065668 50%,#065668 68%,#83a598 100%);
+ box-shadow:0 0 0 1px #1d2021,inset 0 1px 0 rgba(0,0,0,.16),inset 0 -4px 5px -3px rgba(255,255,255,.6),0 2px 3px rgba(0,0,0,.25),0 4px 8px -4px #076678}
+.cb.on,.rd.on{animation:pop .2s var(--ease)}
+.cb.on::before,.rd.on::before,.tog.on::before{content:"";position:absolute;z-index:-1;left:8%;right:8%;top:1px;height:42%;border-radius:999px 999px 2px 2px;background:linear-gradient(rgba(255,255,255,.5),rgba(255,255,255,.14))}
+.cb::after{content:"";position:absolute;left:4px;top:1px;width:4px;height:8px;border:solid #fbf1c7;border-width:0 2px 2px 0;transform:rotate(45deg) scale(0);transition:transform .18s var(--spring)}
+.cb.on::after{transform:rotate(45deg) scale(1)}
+.rd::after{content:"";position:absolute;inset:4px;border-radius:50%;background:#fbf1c7;transform:scale(0);transition:transform .18s var(--spring)}
+.rd.on::after{transform:scale(1)}
+.tog{display:inline-block;width:32px;height:16px;border-radius:8px;background:var(--well);box-shadow:inset 0 1px 3px var(--sh2),0 1px 0 var(--hi),0 0 0 1px var(--wr);position:relative;cursor:pointer;vertical-align:middle;flex:none;transition:box-shadow .12s var(--ease)}
+.tog::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:linear-gradient(#fbf1c7,#a89984);box-shadow:0 1px 2px var(--sh2),inset 0 1px 0 rgba(255,255,255,.7);transition:left .16s var(--spring),width .1s}
+.tog:hover,.tog.is-hover{box-shadow:inset 0 1px 3px var(--sh2),0 1px 0 var(--hi),0 0 0 1px var(--wr),0 0 0 4px var(--hoverglow)}
+.tog.on:hover,.tog.on.is-hover{box-shadow:0 0 0 1px #1d2021,inset 0 -4px 5px -3px rgba(255,255,255,.7),0 0 0 4px var(--hoverglow)}
+.tog:active::after{width:16px}.tog.on:active::after{width:16px;left:14px}
+.tog.on::after{left:18px;background:linear-gradient(#fbf1c7,#d5c4a1)}
+.step{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:7px;background:var(--well);box-shadow:inset 0 1px 3px var(--sh2),0 1px 0 var(--hi),0 0 0 1px var(--wr)}
+.step .btn{width:20px;height:18px;padding:0;justify-content:center;border-radius:5px}
+.step .val{width:50px;text-align:center;background:none;border:0;outline:0;color:var(--text);font-weight:700;height:18px;box-shadow:none}
+
+/* ---- card / section, row, list row ---- */
+.card{background:var(--card);border-radius:10px;padding:4px;margin-bottom:10px;box-shadow:var(--cardsh)}
+.card>h3{padding:6px 10px 5px;color:var(--text2);display:flex;align-items:center;gap:8px}
+.card .pad{padding:6px 10px}
+/* hover (rows, list rows, nav items, table rows): a plain soft tonal step to bg2, nothing else */
+.row,.li{position:relative;border-radius:6px;transition:background-color .12s}
+.row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:20px;align-items:center;padding:8px 10px;min-height:42px}
+.row+.row::before,.li+.li::before{content:"";position:absolute;left:10px;right:10px;top:0;height:1px;background:linear-gradient(90deg,transparent,var(--fade) 20%,var(--fade) 80%,transparent)}
+.row:hover,.li:hover{background:var(--raise)}
+.row:hover::before,.row:hover+.row::before,.li:hover::before,.li:hover+.li::before{opacity:0}
+.row .d{color:var(--dim);margin-top:1px;transition:color .12s}.row:hover .d{color:var(--text2)}
+.row .ctl{display:flex;align-items:center;gap:6px;justify-content:flex-end}
+.li{display:flex;align-items:center;gap:8px;padding:5px 10px}.li .p{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.well{background:var(--well);border-radius:6px;box-shadow:inset 0 2px 6px var(--sh2),0 0 0 1px var(--wr)}
+
+/* ---- note (quiet), alert (loud) ---- */
+.note{background:var(--region);border-radius:6px;padding:6px 10px;color:var(--text2);margin:4px;box-shadow:inset 0 1px 3px var(--sh1)}
+.note b{color:var(--text)}
+.alert{display:flex;align-items:center;gap:10px;padding:6px 10px;border-radius:6px;margin-bottom:6px;font-weight:700;color:var(--onfill);background-color:var(--att);background-image:linear-gradient(rgba(255,255,255,.5),rgba(255,255,255,.06) 55%,rgba(0,0,0,.08));box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 2px 6px var(--sh1)}
+.alert:not([hidden]){animation:drop .18s var(--ease)}
+.alert.err{background-color:var(--err)}.alert.ok{background-color:var(--ok)}.alert.info{background-color:var(--info)}
+
+/* ---- meter: a clearly sunken track (bg2 in light, bg0_h in dark) with an inset shadow; the fill is a capsule with its own soft edge ---- */
+.meter{height:8px;border-radius:4px;background:var(--track,var(--well));box-shadow:inset 0 2px 3px var(--sh2),0 1px 0 var(--hi),0 0 0 1px var(--wr);overflow:hidden;position:relative}
+[data-theme=light] .meter{--track:#d5c4a1}
+.meter i{display:block;height:100%;min-width:8px;border-radius:4px;background:linear-gradient(rgba(255,255,255,.45),rgba(255,255,255,0) 60%),var(--mok);box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 0 2px 0 var(--sh2);animation:fill .5s var(--ease);transition:width .4s var(--ease)}
+.meter i.att{background-color:var(--matt)}.meter i.err{background-color:var(--merr)}
+.meter i:not(.att):not(.err){background-color:var(--mok)}
+
+/* ---- table: tonal zebra instead of rules, plain tonal hover row ---- */
+table.t{border-collapse:separate;border-spacing:0;width:100%}
+table.t td,table.t th{padding:5px 10px;text-align:left;vertical-align:top;transition:background-color .12s}
+table.t th{color:var(--dim);font-weight:700}
+table.t tr:nth-child(even) td{background:var(--tint)}
+table.t tr:hover td{background:var(--raise)}
+table.t tr:has(th):hover td{background:none}
+table.t tr td:first-child{border-radius:6px 0 0 6px}table.t tr td:last-child{border-radius:0 6px 6px 0}
+table.t .chips{display:flex;flex-wrap:wrap;gap:3px}
+
+/* ---- code / editor / terminal ---- */
+.code{flex:1;overflow:auto;counter-reset:ln;padding:6px 0;min-width:0;font-variant-ligatures:none}
+.code .ln{display:flex;white-space:pre-wrap;min-height:17px}
+.code .ln::before{counter-increment:ln;content:counter(ln);width:40px;flex:none;text-align:right;padding-right:10px;color:var(--dim);background:var(--tint);margin-right:10px;user-select:none}
+.code .ln.cur{background:var(--tint)}.code .ln.bad{background:var(--errbg)}.code .ln.hit{background:var(--errbg)}
+.k{color:var(--c-key)}.s{color:var(--c-str)}.n{color:var(--c-num)}.c{color:var(--c-cm)}.f{color:var(--c-fn)}.kw{color:var(--c-kw)}
+.mh{color:var(--c-fn);font-weight:700}.mb{color:var(--c-kw)}
+/* a terminal region whose cells share one background renders as ONE rounded shape: the CLI's prompt box (bg0 on bg0_h; bg1 on bg0 in light) */
+.pbox{margin-top:auto;padding:7px 11px;border-radius:6px;background:var(--pbox);color:var(--text)}
+.pbox .cur{display:inline-block;width:7px;height:13px;background:var(--text);vertical-align:text-bottom;animation:blink 1.1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.phint{padding:3px 11px 0;color:var(--dim)}
+.ed{background:var(--card);border-radius:10px;padding:4px;margin-bottom:10px;box-shadow:var(--cardsh)}
+.ed .etb{display:flex;align-items:center;gap:6px;padding:4px 6px 6px;flex-wrap:wrap}
+.ed .eb{display:flex;height:250px;min-height:0;background:var(--well);border-radius:6px;box-shadow:inset 0 2px 6px var(--sh2),0 0 0 1px var(--wr);overflow:hidden}
+.ed .stl{display:flex;align-items:center;gap:8px;padding:6px 8px 3px;color:var(--text2)}
+.prev{flex:1;overflow:auto;padding:8px 14px;background:var(--region);min-width:0;box-shadow:inset 8px 0 10px -8px var(--sh2)}
+.prev .h1{font-weight:700;color:var(--c-fn);margin:2px 0 6px}.prev .h2{font-weight:700;color:var(--text);margin:8px 0 4px}
+.prev ul{margin:2px 0 6px;padding-left:18px}.prev p{margin:2px 0 6px}.prev code{background:var(--card);padding:0 4px;border-radius:4px;color:var(--c-str)}
+.ed[data-view=src] .prev{display:none}.ed[data-view=prev] .src{display:none}.ed[data-view=prev] .prev{box-shadow:none}
+
+/* ---- Aqua scrollbar: every scrolling area in the mockups (Chromium / Safari: ::-webkit-scrollbar; Firefox: thin gray fallback below) ----
+   track  = a rounded, subtle inset well (dark alpha + inner shadow; a faint ring in light)
+   thumb  = a gel capsule in the lozenge recipe, neutral gray: edge-deep body, a step at 50%, a white gloss over the near half, a soft caustic at the far edge, a darker rim
+   state  = idle: thin (6px of a 14px lane, the rest is transparent border) · hover on the lane: wider (10px) · dragging (:active): the gel turns selection blue
+   no arrow buttons. Do not set scrollbar-width / scrollbar-color anywhere: Chromium 121+ then ignores these pseudo-elements. */
+html{--sbtrk:rgba(0,0,0,.30);--sbtsh:rgba(0,0,0,.55);--sbwr:transparent;
+ --sb1:#504945;--sb2:#665c54;--sb3:#928374;--sbrim:#32302f;--sbg1:.34;--sbg2:.10;--sbcl:.38;
+ --sbb1:#076678;--sbb2:#458588;--sbb3:#83a598;--sbbrim:#044a58}
+html[data-theme=light]{--sbtrk:rgba(60,56,54,.12);--sbtsh:rgba(60,56,54,.45);--sbwr:rgba(124,111,100,.45);
+ --sb1:#a89984;--sb2:#bdae93;--sb3:#d5c4a1;--sbrim:#7c6f64;--sbg1:.80;--sbg2:.28;--sbcl:.7;
+ --sbbrim:#076678}
+html{--sb2s:color-mix(in srgb,var(--sb2) 86%,#000);--sbb2s:color-mix(in srgb,var(--sbb2) 86%,#000)}
+/* the two gels as values, shared with the static replicas (.sbx) on kit.html. v = lane runs top-down (gradient across), h = lane runs sideways */
+html{
+ --gelv:linear-gradient(90deg,rgba(255,255,255,var(--sbg1)) 0,rgba(255,255,255,var(--sbg2)) 50%,transparent 50%),linear-gradient(90deg,var(--sb1) 0,var(--sb2) 48%,var(--sb2s) 50%,var(--sb3) 100%);
+ --gelh:linear-gradient(180deg,rgba(255,255,255,var(--sbg1)) 0,rgba(255,255,255,var(--sbg2)) 50%,transparent 50%),linear-gradient(180deg,var(--sb1) 0,var(--sb2) 48%,var(--sb2s) 50%,var(--sb3) 100%);
+ --gelvb:linear-gradient(90deg,rgba(255,255,255,.55) 0,rgba(255,255,255,.14) 50%,transparent 50%),linear-gradient(90deg,var(--sbb1) 0,var(--sbb2) 48%,var(--sbb2s) 50%,var(--sbb3) 100%);
+ --gelhb:linear-gradient(180deg,rgba(255,255,255,.55) 0,rgba(255,255,255,.14) 50%,transparent 50%),linear-gradient(180deg,var(--sbb1) 0,var(--sbb2) 48%,var(--sbb2s) 50%,var(--sbb3) 100%);
+ --gshv:inset 0 0 0 1px var(--sbrim),inset -2px 0 3px -2px rgba(255,255,255,var(--sbcl));
+ --gshh:inset 0 0 0 1px var(--sbrim),inset 0 -2px 3px -2px rgba(255,255,255,var(--sbcl));
+ --gshvb:inset 0 0 0 1px var(--sbbrim),inset -2px 0 3px -2px rgba(255,255,255,.6);
+ --gshhb:inset 0 0 0 1px var(--sbbrim),inset 0 -2px 3px -2px rgba(255,255,255,.6)}
+::-webkit-scrollbar{width:14px;height:14px;background:transparent}
+::-webkit-scrollbar-button{display:none;width:0;height:0}
+::-webkit-scrollbar-corner{background:transparent}
+::-webkit-scrollbar-track{background:var(--sbtrk);background-clip:padding-box;border:4px solid transparent;border-radius:99px;box-shadow:inset 0 1px 3px var(--sbtsh),inset 0 0 0 1px var(--sbwr)}
+::-webkit-scrollbar-track:hover{border-width:2px}
+::-webkit-scrollbar-thumb{min-width:30px;min-height:30px;border:4px solid transparent;border-radius:99px;background-clip:padding-box}
+::-webkit-scrollbar-thumb:hover{border-width:2px}
+::-webkit-scrollbar-thumb:vertical{background-image:var(--gelv);box-shadow:var(--gshv)}
+::-webkit-scrollbar-thumb:horizontal{background-image:var(--gelh);box-shadow:var(--gshh)}
+::-webkit-scrollbar-thumb:vertical:active{background-image:var(--gelvb);box-shadow:var(--gshvb)}
+::-webkit-scrollbar-thumb:horizontal:active{background-image:var(--gelhb);box-shadow:var(--gshhb)}
+@supports not selector(::-webkit-scrollbar){*{scrollbar-width:thin;scrollbar-color:#7c6f64 transparent}}
+/* static replicas for kit.html: the browser cannot be forced into hover or drag, so these draw the same lane from the same values */
+.sbx{display:inline-block;width:14px;height:96px;padding:4px;vertical-align:top}
+.sbx.hov{padding:2px}
+.sbx>u{display:block;position:relative;height:100%;text-decoration:none;border-radius:99px;background:var(--sbtrk);box-shadow:inset 0 1px 3px var(--sbtsh),inset 0 0 0 1px var(--sbwr)}
+.sbx>u>i{position:absolute;left:0;right:0;top:18%;height:46%;border-radius:99px;background-image:var(--gelv);box-shadow:var(--gshv)}
+.sbx.drag>u>i{background-image:var(--gelvb);box-shadow:var(--gshvb)}
+.sbx.h{width:96px;height:14px}.sbx.h>u>i{left:18%;right:auto;top:0;bottom:0;width:46%;height:auto;background-image:var(--gelh);box-shadow:var(--gshh)}
+.sbx.h.drag>u>i{background-image:var(--gelhb);box-shadow:var(--gshhb)}
+
+/* ---- page chrome (mockup scaffolding) ---- */
+.mk{display:flex;align-items:center;gap:10px;padding:8px 14px;background:var(--barg);box-shadow:inset 0 1px 0 var(--hi),0 5px 14px -8px var(--sh2);position:relative;z-index:5;flex-wrap:wrap}
+.notes{position:relative;margin:18px auto;max-width:1240px;border-radius:10px;background:var(--card);padding:10px 16px 10px 24px;box-shadow:var(--cardsh)}
+.notes::before{content:"";position:absolute;left:9px;top:10px;bottom:10px;width:4px;border-radius:2px;background:var(--att)}
+.notes h2{margin-bottom:4px}.notes ul{margin:4px 0;padding-left:18px}.notes li{margin:3px 0}
+.cap{max-width:1240px;margin:0 auto 10px;color:var(--text2)}.wrap{max-width:1240px;margin:0 auto;padding:0 8px}
+.panel{width:1100px;margin:16px auto;border-radius:14px;background:var(--panel);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 16px 40px var(--sh2),0 2px 6px var(--sh1),inset 0 1px 0 var(--hi);position:relative}
+.ptitle{height:34px;flex:none;display:flex;align-items:center;gap:8px;padding:0 8px 0 14px;background:var(--barg);box-shadow:inset 0 1px 0 var(--hi),0 4px 10px -6px var(--sh2);position:relative;z-index:3}
+.pbody{flex:1;display:flex;min-height:0;gap:8px;padding:8px}
+/* source list: the sidebar / side navigation. Selected = the Snow Leopard bar, inset 2px from the list edges */
+.sidenav{width:176px;flex:none;padding:6px 4px;border-radius:10px;background:var(--ground);box-shadow:inset 0 2px 8px var(--sh2),0 0 0 1px var(--wr);display:flex;flex-direction:column;gap:1px;overflow:auto}
+.sidenav .it,.nav .it,.nav .add,.sbrow{transition:background-color .1s,color .1s}
+.sidenav .it{display:block;width:calc(100% - 4px);margin:0 2px;padding:4px 10px;border-radius:5px;cursor:pointer;color:var(--text2);font-weight:700;text-align:left}
+.nav .it{margin:0 2px;border-radius:5px}
+.sidenav .it:hover:not(.on){background:var(--raise);color:var(--text)}
+.nav .it:hover:not(.on),.nav .add:hover,.sbrow:hover:not(.sel){background:var(--raise)}
+html .sidenav .it.on,html .nav .it.on,html .sbrow.sel{
+ background:linear-gradient(to bottom,var(--sel1) 0%,var(--sel2) 100%);color:#fbf1c7;font-weight:700;border-radius:5px;text-shadow:0 1px 0 rgba(0,0,0,.45);
+ box-shadow:inset 0 1px 0 rgba(255,255,255,.4),inset 0 -1px 2px rgba(0,0,0,.28),inset 0 2px 5px rgba(0,0,0,.1)}
+html .nav .it.on .s,html .sbrow.sel .acc{color:#fbf1c7}
+/* inactive window: the same bar in gray */
+html .inactive .sidenav .it.on,html .inactive .nav .it.on,html .inactive .sbrow.sel,html .sidenav .it.on.ia,html .nav .it.on.ia,html .sbrow.sel.ia{
+ background:linear-gradient(to bottom,var(--ia1) 0%,var(--ia2) 100%);color:var(--iat);text-shadow:0 1px 0 var(--iats);
+ box-shadow:inset 0 1px 0 rgba(255,255,255,.3),inset 0 -1px 2px rgba(0,0,0,.2)}
+html .inactive .nav .it.on .s,html .inactive .sbrow.sel .acc,html .nav .it.on.ia .s,html .sbrow.sel.ia .acc{color:var(--iat)}
+.pmain{flex:1;overflow:auto;padding:4px 6px;min-width:0}
+.pmain h2{margin:2px 0 8px}
+.scrim{position:absolute;inset:0;background:var(--scrim);backdrop-filter:blur(2px);display:flex;align-items:center;justify-content:center;z-index:50}
+.scrim:not([hidden]){animation:fadein .16s ease-out}
+.dlg{background:var(--panel);border-radius:14px;box-shadow:0 18px 44px var(--sh2),0 2px 6px var(--sh1),inset 0 1px 0 var(--hi);display:flex;flex-direction:column;overflow:hidden}
+.scrim:not([hidden])>.dlg{animation:dlgin .2s var(--spring)}
+.dlg .dh{display:flex;align-items:center;gap:8px;padding:8px 12px;background:var(--barg);box-shadow:inset 0 1px 0 var(--hi),0 4px 10px -6px var(--sh2);position:relative;z-index:2}
+.dlg .db{padding:10px;overflow:auto}.dlg .df{display:flex;gap:8px;padding:8px 12px;align-items:center}
+.kbd{display:inline-block;padding:0 5px;border-radius:4px;background:var(--raise);box-shadow:inset 0 -1px 0 var(--lo),0 1px 1px var(--sh1);font-weight:700;color:var(--text)}
+
+@media (prefers-reduced-motion:reduce){
+ *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;transition-delay:0s!important}
+ .btn:hover,.pill:hover{transform:none!important}
+}

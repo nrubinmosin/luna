@@ -676,7 +676,7 @@ pub mod acl {
 
     /// The SID of the owner of what `file` is open on, read through the
     /// handle (`READ_CONTROL`).
-    fn owner_sid_by_handle(file: &std::fs::File) -> io::Result<String> {
+    pub(crate) fn owner_sid_by_handle(file: &std::fs::File) -> io::Result<String> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Security::Authorization::GetSecurityInfo;
         let (mut owner, mut sd) = (PSID::default(), PSECURITY_DESCRIPTOR::default());
@@ -769,6 +769,131 @@ pub mod acl {
             out
         }
     }
+
+    pub(crate) fn file_dacl(file: &std::fs::File) -> io::Result<Option<String>> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Security::Authorization::GetSecurityInfo;
+        let path = crate::desktop::volume::final_path(file)?;
+        if !crate::desktop::volume::of(file, &path)?.persistent_acls() {
+            return Ok(None);
+        }
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: the live READ_CONTROL handle and output pointer. Only
+        // the descriptor is allocated. Free it after reading its text.
+        unsafe {
+            GetSecurityInfo(HANDLE(file.as_raw_handle()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, None, None, Some(&mut sd))
+                .ok()?;
+            let result = sd_text(sd);
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            result.map(Some)
+        }
+    }
+
+    /// Copies the DACL of a held file to its empty replacement before any
+    /// text is written. Both handles refer to plain files in the same folder.
+    pub(crate) fn copy_dacl(source: &std::fs::File, replacement: &std::fs::File) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Security::Authorization::{GetSecurityInfo, SetSecurityInfo};
+        use windows::Win32::Security::{GetSecurityDescriptorControl, SE_DACL_PROTECTED};
+
+        let path = crate::desktop::volume::final_path(source)?;
+        if !crate::desktop::volume::of(source, &path)?.persistent_acls() {
+            return Ok(());
+        }
+        let (mut dacl, mut sd) = (std::ptr::null_mut::<ACL>(), PSECURITY_DESCRIPTOR::default());
+        // SAFETY: the source has READ_CONTROL and the replacement WRITE_DAC.
+        // GetSecurityInfo's DACL points into the descriptor, which stays
+        // alive through the copy and is then freed once.
+        unsafe {
+            GetSecurityInfo(
+                HANDLE(source.as_raw_handle()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl),
+                None,
+                Some(&mut sd),
+            )
+            .ok()?;
+            let (mut control, mut revision) = (0, 0);
+            let result = GetSecurityDescriptorControl(sd, &mut control, &mut revision).and_then(|()| {
+                let inherit = if control & SE_DACL_PROTECTED.0 != 0 {
+                    PROTECTED_DACL_SECURITY_INFORMATION
+                } else {
+                    UNPROTECTED_DACL_SECURITY_INFORMATION
+                };
+                SetSecurityInfo(
+                    HANDLE(replacement.as_raw_handle()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | inherit,
+                    None,
+                    None,
+                    Some(dacl.cast_const()),
+                    None,
+                )
+                .ok()
+            });
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            result.map_err(io::Error::from)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn has_unix_acl(file: &std::fs::File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    for name in [c"system.posix_acl_access", c"system.posix_acl_default"] {
+        // SAFETY: a live descriptor and a NUL-terminated name. A null
+        // value and zero length request only the extended attribute size.
+        let size = unsafe { libc::fgetxattr(file.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0) };
+        if size >= 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)) {
+            return Err(error);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn has_unix_acl(file: &std::fs::File) -> io::Result<bool> {
+    use std::ffi::c_void;
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, id: libc::c_int, entry: *mut *mut c_void) -> libc::c_int;
+        fn acl_free(acl: *mut c_void) -> libc::c_int;
+    }
+    // Darwin sys/acl.h: ACL_TYPE_EXTENDED and ACL_FIRST_ENTRY.
+    // SAFETY: the descriptor is live. A returned ACL is owned here.
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), 0x100) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTSUP) => Ok(false),
+            _ => Err(error),
+        };
+    }
+    let mut entry = std::ptr::null_mut();
+    // SAFETY: the ACL is live through lookup and is freed once afterwards.
+    let result = unsafe { acl_get_entry(acl, 0, &mut entry) };
+    let error = io::Error::last_os_error();
+    unsafe { acl_free(acl) };
+    if result == 0 {
+        Ok(true)
+    } else if error.raw_os_error() == Some(libc::EINVAL) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn has_unix_acl(_: &std::fs::File) -> io::Result<bool> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "Cannot verify the settings file's ACL on this platform"))
 }
 
 /// Makes `dir` `0700` if it is not there, and checks that it is a folder

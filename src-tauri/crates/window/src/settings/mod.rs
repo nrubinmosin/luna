@@ -1,9 +1,7 @@
-//! The settings window: the page's Settings dialog, less what ADR-0030 cut
-//! (the CLIs' channels, pins, marks and known-good list, recommendations,
-//! the waiting marker, the worktree fetch, Codex hooks without asking, the
-//! leads' handoff). A list of pages on the left, the page on the right; each
-//! row reads its setting from the host as the page opens and writes it as it
-//! changes, answered with the setting as it then stands.
+//! Settings is a single scrolling page, with a list of sections that
+//! follows the scroll position. Each row reads its setting from the host
+//! as the panel opens and writes it as it changes, answered with the
+//! setting as it then stands.
 //!
 //! Long work (a CLI's check, an update's download) says where it is in
 //! words; nothing spins.
@@ -17,25 +15,23 @@ pub(crate) use view::{cli_line, roll_back_asked};
 use crate::panels::Provider;
 use serde::Deserialize;
 
-/// The pages, in the order the list has them.
+/// The sections in scroll order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     General,
     Chats,
     Agents,
-    Clis,
     Updates,
 }
 
 impl Page {
-    pub const ALL: [Page; 5] = [Page::General, Page::Chats, Page::Agents, Page::Clis, Page::Updates];
+    pub const ALL: [Page; 4] = [Page::General, Page::Chats, Page::Agents, Page::Updates];
 
     pub fn title(self) -> &'static str {
         match self {
             Page::General => "General",
             Page::Chats => "Chats",
-            Page::Agents => "Agents & trust",
-            Page::Clis => "CLIs",
+            Page::Agents => "Agents",
             Page::Updates => "Updates",
         }
     }
@@ -45,18 +41,9 @@ impl Page {
             Page::General => "general",
             Page::Chats => "chats",
             Page::Agents => "agents",
-            Page::Clis => "clis",
             Page::Updates => "updates",
         }
     }
-}
-
-/// Where the accounts live (`AccountsRootInfo`).
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct AccountsRoot {
-    pub path: String,
-    pub is_default: bool,
 }
 
 /// How helpers are held (`HelperSettingsDto`, less the leads' handoff).
@@ -71,11 +58,11 @@ pub struct HelperSettings {
 
 impl Default for HelperSettings {
     fn default() -> Self {
-        HelperSettings { max_helpers: 16, min: 1, max: 64, delegate_auto_compact_tokens: DELEGATE_COMPACT_DEFAULT }
+        HelperSettings { max_helpers: 16, min: 1, max: 64, delegate_auto_compact_tokens: 0 }
     }
 }
 
-pub const DELEGATE_COMPACT_DEFAULT: u32 = 400_000;
+pub(super) const DELEGATE_COMPACT_DEFAULT: u32 = 400_000;
 pub const DELEGATE_COMPACT_MIN: u32 = 100_000;
 pub const DELEGATE_COMPACT_MAX: u32 = 1_000_000;
 pub const DELEGATE_COMPACT_STEP: u32 = 50_000;

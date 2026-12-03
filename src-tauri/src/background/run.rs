@@ -25,6 +25,9 @@ pub(crate) fn start_on(
         cwd: None,
         run: None,
         compaction: None,
+        properties: None,
+        mcp_servers: None,
+        effective_mode: None,
         turns_ended: 0,
         queue: Vec::new(),
         in_flight: Vec::new(),
@@ -751,12 +754,12 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     // The helper's account counted as in use from here, as a chat's start
     // counts its own (`library::lay_out_for`).
     let (account_path, role) = lock().entries.get(id).map(|e| (e.spec.account_path.clone(), role_of(&e.spec))).ok_or("no such helper")?;
-    let reserved = crate::library::lay_out_for("before a helper's turn", &account_path)?;
+    let (reserved, account_instructions) = crate::library::lay_out_for("before a helper's turn", &account_path)?;
     // Its role's texts, also off the lock: an override is a file of the
     // person's, read from disk.
     let texts = crate::library::role_texts(role);
     let compact_tokens = crate::settings::delegate_auto_compact_tokens(crate::settings::get().delegate_auto_compact_tokens);
-    let (mut args, mut dir, envs, provider, on_stdin, line, account, mut open, effort, applied, folder, project_hook_grants) = {
+    let (mut args, mut dir, envs, provider, on_stdin, line, account, mut open, effort, mut applied, folder, project_hook_grants) = {
         let r = lock();
         if r.closed {
             return Err("Luna is stopping".into());
@@ -783,6 +786,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
             e.spec.project_hook_grants.clone(),
         )
     };
+    applied.extend(account_instructions);
     // The top chat hears of a change in the folder-skills failure, off the
     // helpers' lock (the registry's is never taken under it).
     let skills_off = applied.iter().find(|a| a.key == crate::applied::Item::LibrarySkillsOff.key()).map(|a| a.value.as_str());
@@ -798,6 +802,14 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
         if let (Some(cwd), Some(open)) = (hooks.grants.launch_cwd(), &mut open) {
             dir = cwd.to_owned();
             open.request["params"]["cwd"] = serde_json::json!(dir);
+            for item in &mut applied {
+                if item.key == crate::applied::Item::Cwd.key() {
+                    item.value = format!("cwd {dir}");
+                }
+                if item.key == crate::applied::Item::Folder.key() {
+                    item.value = format!("thread/start cwd {dir}");
+                }
+            }
         }
         crate::codex::hooks::append_trust(&mut args, &hooks.grants.launch_state());
         crate::agents::project_hook_skips(id, &hooks.skipped);
@@ -807,6 +819,8 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     }
     // Its version directory held until the process has exited (cli.rs `launch`).
     let (exe, on_version) = crate::cli::launch(provider, Some(id))?;
+    let properties_scrub = crate::applied::PropertyScrub::for_launch(provider, &account_path, &envs);
+    let properties = crate::applied::record_launch(provider, &args, &applied, id, &properties_scrub);
     let mut cmd = std::process::Command::new(exe);
     cmd.args(&args).current_dir(&dir);
     crate::pty::clean_env(&mut cmd);
@@ -1005,8 +1019,15 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
             Some(e) => {
                 let claude = provider == Provider::Claude;
                 let opening_line = line.clone();
-                let rpc = open.map(|open| Rpc::starting(open, on_stdin.clone(), effort, opening_line.clone()));
+                let rpc = open.map(|open| {
+                    let mut rpc = Rpc::starting(open, on_stdin.clone(), effort, opening_line.clone());
+                    rpc.properties_scrub = properties_scrub;
+                    rpc
+                });
                 e.run = Some(Run { feed: Some(feed), rpc, line: claude.then_some(line), ..Run::claimed(pid, started_ms) });
+                e.properties = Some(properties);
+                e.mcp_servers = None;
+                e.effective_mode = None;
                 e.compaction = Some(crate::to_compact::Launch {
                     provider,
                     account_path: account.clone(),

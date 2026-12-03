@@ -116,6 +116,18 @@ impl FakeHost {
 }
 
 impl Host for FakeHost {
+    fn read_text_file(self: Arc<Self>, path: String) -> Answer<crate::FileRead> {
+        let answer = self.call(cmd::READ_TEXT_FILE, json!({ "path": path }));
+        Box::pin(async move {
+            let contents = answer.await?;
+            let modified = contents
+                .get("modified")
+                .is_some()
+                .then(|| Box::new(move || self.call("test_file_modified", Value::Null)) as Box<dyn Fn() -> Answer + Send + Sync>);
+            Ok(crate::FileRead { contents, modified })
+        })
+    }
+
     fn call(&self, cmd: &str, args: Value) -> Answer {
         self.calls.lock().unwrap().push((cmd.to_owned(), args.clone()));
         if let Some(why) = self.failures.lock().unwrap().get(cmd).cloned() {
@@ -221,8 +233,28 @@ impl Scene {
     /// The host, and the inbox it feeds.
     pub fn host(&self) -> (Arc<FakeHost>, Mailbox, Inbox) {
         let host = FakeHost::new();
+        host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::panels::demo::answer_all(&host);
+        if self.name.starts_with("accounts-editor-") {
+            crate::panels::demo::account_editor(&host, self.name);
+        }
         crate::dialogs::demo::answer_all(&host);
+        crate::viewer::demo::answer(&host, self.name);
+        if matches!(self.name, "viewer-editor" | "viewer-binary-editor" | "settings-editor") {
+            host.answer(crate::panels::cmd::WINDOW_PREFS, json!({ "editor": "code --reuse-window" }));
+        }
+        if let Some((state, _)) = crate::state::WindowState::read(&self.kept["saved"]) {
+            host.respond(cmd::PANE_REPOSITORY, move |arg| {
+                let Some(id) = arg["id"].as_str() else { return Value::Null };
+                let Some(folder) = state.folder_of(id) else { return Value::Null };
+                let worktree = state.find(id).and_then(|chat| chat.worktree_path.as_deref());
+                json!({
+                    "name": crate::state::folder_leaf(&folder.path),
+                    "path": worktree.unwrap_or(&folder.path),
+                    "worktree": worktree.is_some(),
+                })
+            });
+        }
         if self.name == "dialog-new-chat" {
             host.answer(crate::dialogs::cmd::CLAUDE_DEFAULTS, crate::dialogs::demo::claude_luna_defaults());
         }
@@ -257,6 +289,9 @@ impl Scene {
         if !self.drive.is_empty() {
             // The panels' scenes list the panels' accounts.
             host.answer(cmd::LIST_ACCOUNTS, crate::panels::demo::accounts());
+        }
+        if matches!(self.name, "accounts" | "accounts-shared-single") {
+            crate::panels::demo::account_cards(&host);
         }
         host.answer(cmd::SESSIONS_META, looks());
         // The core's power rule, idle, as a core that is up says it.
@@ -555,6 +590,17 @@ pub fn scenes() -> Vec<Scene> {
         let mut peek_menu = chats("peek-menu", chats_state(2, true));
         peek_menu.click = Some("c-notes");
         peek_menu.menu = Some(crate::board::MenuAt::Peek);
+        let pane_header = |name, layout, pinned| {
+            let state = chats_state(layout, pinned);
+            let mut scene = chats(name, state);
+            let parent = "c-parser";
+            let mut helpers = crate::dialogs::demo::badge_helpers(parent);
+            helpers.as_array_mut().expect("the fixture is a list").extend(
+                (0..4).map(|i| json!({ "id": format!("pane-helper-{i}"), "parent": parent, "state": "working", "provider": "claude" })),
+            );
+            scene.answers.push((crate::dialogs::cmd::BACKGROUND_HELPERS, helpers));
+            scene
+        };
         let mut title_menu = chats("title-menu", chats_state(2, true));
         title_menu.window_act = Some(|w, _, cx| w.title_bar.update(cx, |t, cx| t.open_menu(cx)));
         // The kit's every part, for the shots alone (the fit test leaves it
@@ -568,6 +614,28 @@ pub fn scenes() -> Vec<Scene> {
             }
             #[cfg(not(feature = "shots"))]
             let _ = (w, cx);
+        });
+        let mut sidebar_state = chats_state(2, true);
+        sidebar_state.find_mut("c-parser").unwrap().name = "A long chat title that should show an ellipsis in the sidebar".into();
+        let mut sidebar_overlay = chats("sidebar-overlay", chats_state(2, false));
+        sidebar_overlay.window_act = Some(|w, _, cx| w.sidebar.update(cx, |s, cx| s.demo_expand(cx)));
+        let mut sidebar_menu = chats("sidebar-menu", sidebar_state.clone());
+        sidebar_menu.window_act = Some(|w, _, cx| {
+            w.sidebar.update(cx, |s, cx| s.open_menu("c-codex", gpui::point(crate::scale::u(172.), crate::scale::u(112.)), cx));
+        });
+        let mut bottom_state = chats_state(2, true);
+        let example = bottom_state.find("c-notes").unwrap().clone();
+        let folder = bottom_state.folders.last_mut().unwrap();
+        folder.open = true;
+        folder.chats.extend((1..=36).map(|n| crate::state::Chat {
+            id: format!("sidebar-chat-{n}"),
+            name: format!("Chat {n}"),
+            session_id: None,
+            ..example.clone()
+        }));
+        let mut bottom_menu = chats("sidebar-menu-bottom", bottom_state);
+        bottom_menu.window_act = Some(|w, window, cx| {
+            w.sidebar.update(cx, |s, cx| s.demo_bottom_menu("sidebar-chat-36", window, cx));
         });
         let mut renaming = chats("sidebar-rename", chats_state(2, true));
         renaming.window_act = Some(|w, window, cx| w.sidebar.update(cx, |s, cx| s.rename("c-notes", window, cx)));
@@ -608,11 +676,18 @@ pub fn scenes() -> Vec<Scene> {
             overflow,
             chats("chats-3", chats_state(3, true)),
             chats("chats-4", chats_state(4, true)),
+            chats("sidebar-pinned", sidebar_state),
             chats("sidebar-collapsed", chats_state(2, false)),
+            sidebar_overlay,
+            sidebar_menu,
+            bottom_menu,
             peek,
             menu,
             menu_bottom,
             peek_menu,
+            pane_header("pane-header-wide", 1, false),
+            pane_header("pane-header-medium", 1, true),
+            pane_header("pane-header-narrow", 2, true),
             title_menu,
             kit,
             renaming,
@@ -622,9 +697,46 @@ pub fn scenes() -> Vec<Scene> {
             aside,
         ]);
         out.extend(crate::status::demo::scenes(theme));
+        for (name, act) in crate::viewer::demo::scenes() {
+            let pinned = matches!(name, "viewer-narrow-board" | "viewer-stress-board");
+            let state = chats_state(if pinned { 1 } else { 2 }, pinned);
+            let mut scene = chats(name, state);
+            scene.window_act = Some(act);
+            out.push(scene);
+        }
         for (name, drive) in crate::panels::demo::scenes().into_iter().chain(crate::dialogs::demo::scenes()) {
             let mut scene = Scene { drive, ..one(name, up.clone(), vec![]) };
             match name {
+                n if n.starts_with("properties-") => scene.kept = kept(&chats_state(2, true)),
+                "library-except" | "library-preview-account" | "library-preview-where" | "library-create" => {
+                    let mut overview = crate::panels::demo::overview();
+                    overview["accounts"].as_array_mut().expect("demo accounts").push(json!({
+                        "provider": "codex", "name": "a-very-long-account-name-for-testing-narrow-placement-lists"
+                    }));
+                    overview["folders"].as_array_mut().expect("demo folders").push(json!({
+                        "path": "E:\\Projects\\A very long project folder for narrow placement menus", "found": true
+                    }));
+                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
+                }
+                "library-paused" | "library-replacement" => {
+                    let mut overview = crate::panels::demo::overview();
+                    let replacement = name == "library-replacement";
+                    let message = if replacement {
+                        "The library folder is a different folder than last time."
+                    } else {
+                        "The library has no readable skills to lay out. Confirm removal of copies no longer wanted."
+                    };
+                    overview["removalConfirmation"] = json!({ "token": "demo", "message": message, "replacement": replacement });
+                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
+                }
+                "library-source-missing" => {
+                    let overview = json!({
+                        "root": "D:\\Library",
+                        "found": false,
+                        "sourceProblem": "The library folder D:\\Library is not there. Layout is paused."
+                    });
+                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
+                }
                 // Chats on the account the question names.
                 "accounts-delete" => scene.kept = kept(&chats_state(2, true)),
                 // Four panes: a bottom one's badge.

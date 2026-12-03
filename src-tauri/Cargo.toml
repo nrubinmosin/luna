@@ -71,6 +71,7 @@ vt100 = "0.18"
 # A version as well as the path: cargo-deny refuses a requirement without one.
 luna-window = { version = "0.1.0", path = "crates/window" }
 futures = "0.3"
+encoding_rs = "0.8"
 log-facade = { package = "log", version = "0.4" }
 
 # The desktop services the window uses (src/desktop/): each the crate
@@ -157,6 +158,10 @@ tauri-winrt-notification = "0.8"
 # (src/keeper/). Already in the tree through most of the above.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Direct POSIX editor launch, using the existing nix version in the lockfile.
+nix = { version = "0.32", features = ["fs", "process", "signal", "term"] }
+# Quote splitting for the viewer's editor setting. Already linked through gpui.
+shell-words = "1"
 
 # Notifications off Windows (desktop/notify.rs).
 [target.'cfg(not(windows))'.dependencies]
@@ -165,13 +170,19 @@ notify-rust = "4.18"
 # The pasteboard on macOS (src/desktop/clipboard.rs): text, file URLs, and
 # whether an image is there. The versions muda and rfd link there.
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSOperation", "NSString", "NSURL", "block2"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
+    "NSAccessibility",
     "NSPasteboard",
     "NSPasteboardItem",
+    "NSWorkspace",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "3"
 
 # Checked by `cargo clippy --all-targets -- -D warnings` on both Linux and
 # Windows, the latter for the code only Windows compiles.

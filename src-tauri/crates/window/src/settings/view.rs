@@ -1,22 +1,26 @@
 //! The settings window's view, and what each of its rows asks of the host.
 
-use super::{AccountsRoot, COPY_ON_SELECT, CliState, CliStatus, CliVersions, HelperSettings, Page, RolledBack};
+use super::{COPY_ON_SELECT, CliState, CliStatus, CliVersions, HelperSettings, Page, RolledBack};
 use crate::desktop::{Pick, PickKind};
 use crate::dto::LinkState;
-use crate::kit::{self as ui, Confirm, OnClick, Tone};
+use crate::kit::{self as ui, Confirm, OnClick, Tipped, Tone};
 use crate::models::Models;
+use crate::motion;
 use crate::panels::{NewChatStart, PanelLayer, Prefs, Provider, ask, cmd};
 use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::status::Update;
 use crate::theme::Palette;
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, WeakEntity, Window, div,
+    App, AppContext, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, point, px,
 };
+use gpui_component::input::{Input, InputEvent, InputState};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 /// A question the window waits on.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,10 +33,13 @@ enum Ask {
 pub struct SettingsPanel {
     models: Models,
     layer: WeakEntity<PanelLayer>,
-    pub page: Page,
+    pub(crate) focus: FocusHandle,
+    scroll: ScrollHandle,
+    jump: Option<Jump>,
+    editor: Entity<InputState>,
+    editor_loaded: bool,
     /// Luna's version, as the host says it.
     pub version: Option<String>,
-    pub root: Option<AccountsRoot>,
     pub helpers: Option<HelperSettings>,
     pub trusted: Option<Vec<String>>,
     /// Claude Code's copy-on-select: `off`, `on` or `account`.
@@ -44,6 +51,23 @@ pub struct SettingsPanel {
     _subs: Vec<Subscription>,
 }
 
+struct Jump {
+    page: Page,
+    from: Pixels,
+    started: Instant,
+}
+
+const JUMP_TIME: Duration = Duration::from_millis(350);
+const COMPACT_BELOW: f32 = 900.;
+
+fn group(p: &Palette, title: &'static str) -> Div {
+    div().flex().items_center().gap(u(8.)).px(u(10.)).pt(u(8.)).text_color(p.settings_text()).font_weight(FontWeight::BOLD).child(title)
+}
+
+fn note(p: &Palette, text: &'static str) -> Div {
+    ui::note(p, text).mx(u(10.)).px(u(8.)).py(u(4.)).rounded(u(ui::R_WELL)).bg(p.well)
+}
+
 fn slot(p: Provider) -> usize {
     match p {
         Provider::Claude => 0,
@@ -52,7 +76,8 @@ fn slot(p: Provider) -> usize {
 }
 
 impl SettingsPanel {
-    pub fn new(models: Models, layer: WeakEntity<PanelLayer>, _window: &mut Window, cx: &mut Context<Self>) -> SettingsPanel {
+    pub fn new(models: Models, layer: WeakEntity<PanelLayer>, window: &mut Window, cx: &mut Context<Self>) -> SettingsPanel {
+        let editor = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. code --reuse-window"));
         let subs = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.observe(&models.core, |_, _, cx| cx.notify()),
@@ -61,13 +86,21 @@ impl SettingsPanel {
             cx.observe(&models.status, |_, _, cx| cx.notify()),
             // The window's scale is the window state's (scale.rs).
             cx.observe(&models.workspace, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&editor, window, |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } => this.save_editor(cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }),
         ];
         let mut panel = SettingsPanel {
             models,
             layer,
-            page: Page::General,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            jump: None,
+            editor,
+            editor_loaded: false,
             version: None,
-            root: None,
             helpers: None,
             trusted: None,
             copy_on_select: None,
@@ -124,7 +157,6 @@ impl SettingsPanel {
             v.models.workspace.update(cx, |w, cx| w.offer_prefs(p, cx))
         });
         self.call(Page::Updates, cmd::APP_VERSION, json!({}), cx, |v, version: String, _| v.version = Some(version));
-        self.call(Page::General, cmd::GET_ACCOUNTS_ROOT, json!({}), cx, |v, r: AccountsRoot, _| v.root = Some(r));
         self.call(Page::Agents, cmd::HELPER_SETTINGS, json!({}), cx, |v, h: HelperSettings, _| v.helpers = Some(h));
         self.call(Page::Agents, cmd::CODEX_TRUSTED_ROOTS, json!({}), cx, |v, r: Vec<String>, _| v.trusted = Some(r));
         self.call(Page::Chats, cmd::COPY_ON_SELECT, json!({}), cx, |v, c: String, _| v.copy_on_select = Some(c));
@@ -137,7 +169,7 @@ impl SettingsPanel {
     /// now, on `cli://canary`).
     pub(crate) fn refresh_cli(&mut self, p: Provider, cx: &mut Context<Self>) {
         let n = self.clis[slot(p)].status_read.ask();
-        self.call(Page::Clis, cmd::CLI_STATUS, json!({ "provider": p }), cx, move |v, s: Option<CliStatus>, _| {
+        self.call(Page::Updates, cmd::CLI_STATUS, json!({ "provider": p }), cx, move |v, s: Option<CliStatus>, _| {
             let c = &mut v.clis[slot(p)];
             if c.status_read.take(n) {
                 c.status = s;
@@ -150,7 +182,7 @@ impl SettingsPanel {
     /// back after a later one's is dropped (`Fresh`).
     fn read_versions(&mut self, p: Provider, cx: &mut Context<Self>) {
         let n = self.clis[slot(p)].versions_read.ask();
-        self.call(Page::Clis, cmd::CLI_VERSIONS, json!({ "provider": p }), cx, move |v, s: Option<CliVersions>, _| {
+        self.call(Page::Updates, cmd::CLI_VERSIONS, json!({ "provider": p }), cx, move |v, s: Option<CliVersions>, _| {
             let c = &mut v.clis[slot(p)];
             if c.versions_read.take(n) {
                 c.versions = s;
@@ -187,9 +219,54 @@ impl SettingsPanel {
         }
     }
 
-    pub fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.page = page;
+    /// The driver takes the same jump without waiting for animation frames.
+    pub(crate) fn jump_to(&mut self, page: Page, animate: bool, cx: &mut Context<Self>) {
+        let index = page as usize;
+        if animate && !motion::still(cx) && self.scroll.bounds_for_item(index).is_some() {
+            self.jump = Some(Jump { page, from: self.scroll.offset().y, started: Instant::now() });
+        } else {
+            self.jump = None;
+            self.scroll.scroll_to_top_of_item(index);
+        }
         cx.notify();
+    }
+
+    fn advance_jump(&mut self, window: &Window, cx: &App) {
+        let Some(jump) = &self.jump else { return };
+        let Some(bounds) = self.scroll.bounds_for_item(jump.page as usize) else {
+            self.jump = None;
+            return;
+        };
+        let end = (self.scroll.bounds().top() - bounds.top()).clamp(-self.scroll.max_offset().y, px(0.));
+        let t = jump.started.elapsed().as_secs_f32() / JUMP_TIME.as_secs_f32();
+        if t >= 1. || motion::still(cx) {
+            // Let the layout resolve the final position, even on a resize.
+            self.scroll.scroll_to_top_of_item(jump.page as usize);
+            self.jump = None;
+        } else {
+            let y = jump.from + (end - jump.from) * motion::EASE_OUT.at(t);
+            self.scroll.set_offset(point(px(0.), y));
+            window.request_animation_frame();
+        }
+    }
+
+    fn section_at(scroll: &ScrollHandle) -> Page {
+        let moved = -scroll.offset().y;
+        let limit = scroll.max_offset().y;
+        if limit > px(0.) && moved >= limit - px(2.) {
+            return Page::Updates;
+        }
+        let edge = scroll.bounds().top() + moved + u(24.);
+        Page::ALL
+            .into_iter()
+            .rev()
+            .find(|&page| scroll.bounds_for_item(page as usize).is_some_and(|b| b.top() <= edge))
+            .unwrap_or(Page::General)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_section(&self) -> Page {
+        Self::section_at(&self.scroll)
     }
 
     /// A preference changed: kept at once, sent to the host to keep. Made
@@ -206,18 +283,11 @@ impl SettingsPanel {
         cx.notify();
     }
 
-    /// The accounts' folder: a path, or back to the default (`""`).
-    pub fn set_root(&mut self, path: String, cx: &mut Context<Self>) {
-        self.call(Page::General, cmd::SET_ACCOUNTS_ROOT, json!({ "path": path }), cx, |v, r: AccountsRoot, cx| {
-            v.root = Some(r);
-            // The chats' accounts are the ones in the new folder.
-            v.models.workspace.update(cx, |w, cx| w.reload_accounts(cx));
-        });
-    }
-
-    /// Change...: the accounts' folder picked in the system's picker.
-    pub fn change_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pick_folder("The accounts folder", window, cx, |v, path, cx| v.set_root(path, cx));
+    fn save_editor(&mut self, cx: &mut Context<Self>) {
+        let value = self.editor.read(cx).value().trim().to_owned();
+        if self.editor_loaded && self.models.workspace.read(cx).prefs().editor != value {
+            self.set_prefs(|prefs| prefs.editor = value, cx);
+        }
     }
 
     pub fn set_max_helpers(&mut self, n: u32, cx: &mut Context<Self>) {
@@ -313,12 +383,20 @@ impl SettingsPanel {
         });
     }
 
-    fn pick_folder(&mut self, title: &str, window: &mut Window, cx: &mut Context<Self>, then: fn(&mut Self, String, &mut Context<Self>)) {
-        let pick = Pick { kind: PickKind::Folder, title: Some(title.to_owned()), start: None, filters: Vec::new() };
+    fn pick_trusted_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pick =
+            Pick { kind: PickKind::Folder, title: Some("A folder whose projects Codex trusts".into()), start: None, filters: Vec::new() };
         let picked = self.models.host.pick(pick, Some(window));
         cx.spawn_in(window, async move |this, cx| match picked.await {
             Ok(Some(path)) => {
-                let _ = this.update(cx, |v, cx| then(v, path.to_string_lossy().into_owned(), cx));
+                let path = path.to_string_lossy().into_owned();
+                let _ = this.update(cx, |v, cx| {
+                    let mut roots = v.trusted.clone().unwrap_or_default();
+                    if !roots.contains(&path) {
+                        roots.push(path);
+                        v.set_trusted(roots, cx);
+                    }
+                });
             }
             Ok(None) => {}
             Err(e) => log::warn!("folder picker: {e}"),
@@ -336,8 +414,20 @@ impl SettingsPanel {
 }
 
 impl Render for SettingsPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.advance_jump(window, cx);
+        if !self.editor_loaded
+            && let Some(prefs) = self.models.workspace.read(cx).settled_prefs()
+        {
+            let value = prefs.editor.clone();
+            self.editor_loaded = true;
+            self.editor.update(cx, |field, cx| field.set_value(value, window, cx));
+        }
         let p = self.models.shell.read(cx).palette();
+        let tips = ui::tips_on(window);
+        let width = scale::width(window);
+        let compact = width < COMPACT_BELOW;
+        let selected = self.jump.as_ref().map_or_else(|| Self::section_at(&self.scroll), |jump| jump.page);
         let close = self.act(cx, |v, _, cx| {
             if v.may_close(cx) {
                 v.close(cx);
@@ -347,42 +437,94 @@ impl Render for SettingsPanel {
             .flex()
             .flex_col()
             .flex_none()
-            .w(u(170.))
+            .w(u(if compact { 112. } else { 176. }))
             .py(u(4.))
-            .bg(p.well)
-            .rounded(u(ui::R_FRAME - 2.))
-            .border_1()
-            .border_color(p.frame)
+            .bg(p.ground)
+            .rounded(u(ui::R_CARD))
+            .shadow(ui::sunk_deep(&p))
+            .tab_group()
+            .child(div().px(u(12.)).py(u(4.)).text_color(p.settings_text()).font_weight(FontWeight::BOLD).child("Jump to"))
             .children(Page::ALL.map(|page| {
-                let chosen = page == self.page;
+                let chosen = page == selected;
                 let id = format!("settings-page-{}", page.key());
                 let selector = id.clone();
-                ui::list::label_row(&p, chosen, page.title()).id(SharedString::from(id)).selector(move || selector.clone()).on_click({
-                    let act = self.act(cx, move |v, _, cx| v.show_page(page, cx));
-                    move |_, window, cx| act(window, cx)
-                })
-            }))
-            .child(div().flex_1())
-            .child(ui::note(&p, format!("Luna {}", self.version.as_deref().unwrap_or("-"))).px(u(10.)));
-        let page = match self.page {
-            Page::General => self.general(&p, cx),
-            Page::Chats => self.chats(&p, cx),
-            Page::Agents => self.agents(&p, cx),
-            Page::Clis => self.cli_page(&p, cx),
-            Page::Updates => self.updates(&p, cx),
-        };
-        let error = self.error.as_ref().filter(|(page, _)| *page == self.page).map(|(_, e)| ui::alert(&p, Tone::Trouble, e.clone()));
-        let body = div().flex().flex_1().min_h_0().gap(u(10.)).p(u(8.)).child(nav).child(
-            div()
-                .id("settings-scroll")
-                .flex_1()
-                .min_w_0()
-                .overflow_y_scroll()
-                .child(div().font_weight(FontWeight::BOLD).text_size(u(14.)).child(self.page.title()))
+                ui::list::label_row(&p, chosen, page.title())
+                    .id(SharedString::from(id))
+                    .selector(move || selector.clone())
+                    .tab_index(page as isize)
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .focus_visible(move |s| s.border_color(p.info))
+                    .on_click(cx.listener(move |v, _, _, cx| v.jump_to(page, true, cx)))
+            }));
+        let cards = Page::ALL.map(|page| {
+            let content = match page {
+                Page::General => self.general(&p, tips, width, cx),
+                Page::Chats => self.chats(&p, tips, cx),
+                Page::Agents => self.agents(&p, tips, cx),
+                Page::Updates => self.updates(&p, tips, cx),
+            };
+            let error = self.error.as_ref().filter(|(on, _)| *on == page).map(|(_, e)| ui::alert(&p, Tone::Trouble, e.clone()));
+            ui::card(&p)
+                .debug_selector(move || format!("settings-section-{}", page.key()))
+                .child(div().px(u(10.)).pt(u(2.)).font_weight(FontWeight::BOLD).text_size(u(14.)).child(page.title()))
                 .children(error)
-                .child(page),
-        );
-        let frame = ui::frame(&p, "settings", "Settings", u(820.), close, body).h(u(600.)).relative();
+                .child(content)
+        });
+        let handle = self.scroll.clone();
+        let follow = self.jump.is_none();
+        let cancel_jump = |v: &mut Self, cx: &mut Context<Self>| {
+            if v.jump.take().is_some() {
+                cx.notify();
+            }
+        };
+        let column = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap(u(12.))
+            .px(u(4.))
+            .children(cards)
+            // Enough trailing room for Updates to align with the top even
+            // when its rows take less than the viewport.
+            .child(div().flex_none().h_full())
+            .on_children_prepainted(move |_, window, _| {
+                if follow && Self::section_at(&handle) != selected {
+                    window.request_animation_frame();
+                }
+            });
+        let scroll = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .tab_group()
+            .tab_index(1)
+            .tab_stop(false)
+            .on_scroll(cx.listener(move |v, _, _, cx| cancel_jump(v, cx)))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| cancel_jump(v, cx)))
+            .child(ui::scroll("settings-scroll", &p, column).tracked(&self.scroll));
+        let body = div().flex().flex_1().min_h_0().gap(u(6.)).p(u(8.)).child(nav).child(scroll);
+        let title = div()
+            .flex()
+            .gap(u(8.))
+            .items_center()
+            .child(div().flex_none().font_weight(FontWeight::BOLD).child("Settings"))
+            .child(div().min_w_0().truncate().text_color(p.text_dim).child("Luna's own behavior"));
+        let frame =
+            ui::frame_title(&p, "settings", title, u(1100.), close, body).h(u(650.)).relative().track_focus(&self.focus).on_key_down(
+                cx.listener(|v, e: &gpui::KeyDownEvent, window, cx| {
+                    let key = &e.keystroke;
+                    let m = &key.modifiers;
+                    if v.ask.is_none() && key.key == "tab" && !(m.control || m.alt || m.platform || m.function) {
+                        if m.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                }),
+            );
         match self.ask.clone() {
             Some(ask) => frame.child(self.question(ask, &p, cx).render(&p, "settings-ask")),
             None => frame,
@@ -391,10 +533,17 @@ impl Render for SettingsPanel {
 }
 
 impl SettingsPanel {
-    fn general(&self, p: &Palette, cx: &Context<Self>) -> Div {
-        let sound = self.models.workspace.read(cx).settled_prefs().map(|x| x.sound);
-        let gsync_ask = self.models.workspace.read(cx).settled_prefs().map(|x| x.gsync_ask);
-        let root = self.root.clone();
+    pub(crate) fn set_frosted_title_bar(&mut self, enabled: bool, cx: &mut Context<Self>) -> bool {
+        if !self.models.host.supports_frosted_title_bar() {
+            return false;
+        }
+        self.set_prefs(|prefs| prefs.frosted_title_bar = enabled, cx);
+        true
+    }
+
+    fn general(&self, p: &Palette, tips: bool, width: f32, cx: &Context<Self>) -> Div {
+        let prefs = self.models.workspace.read(cx).settled_prefs();
+        let supports_glass = self.models.host.supports_frosted_title_bar();
         let pct = self.models.workspace.read(cx).state.ui_scale;
         let steps = scale::STEPS
             .iter()
@@ -405,7 +554,9 @@ impl SettingsPanel {
             })
             .collect();
         let system = scale::system();
-        let mut about = "Everything in the window, the terminals included. Ctrl+= and Ctrl+- step it, Ctrl+0 goes back to 100%.".to_owned();
+        let key = crate::keys::primary_modifier();
+        let mut about =
+            format!("Everything in the window, the terminals included. {key}+= and {key}+- step it, {key}+0 goes back to 100%.");
         if (system - 1.).abs() > 0.01 {
             about.push_str(&format!(" The system's text size, {:.0}%, is on top of it.", system * 100.));
         }
@@ -415,114 +566,162 @@ impl SettingsPanel {
                 scale::current() * 100.
             ));
         }
+        let glass = prefs.is_some_and(|p| p.frosted_title_bar);
+        let glass_control = supports_glass.then(|| {
+            ui::switch(
+                "settings-frosted-title-bar",
+                p,
+                glass,
+                prefs.is_some(),
+                self.act(cx, move |v, _, cx| {
+                    v.set_frosted_title_bar(!glass, cx);
+                }),
+            )
+        });
+        let steps = ui::segmented("settings-ui-scale", p, steps, true);
+        let scale = if width < COMPACT_BELOW {
+            // All ten steps fit beneath the description on a small window.
+            div()
+                .flex()
+                .flex_col()
+                .child(ui::setting_row("settings-scale-row", p, tips, "Window scale", about, div()))
+                .child(div().px(u(10.)).child(steps.when(width < 720., |d| d.max_w(u(370.)))))
+                .into_any_element()
+        } else {
+            ui::setting_row("settings-scale-row", p, tips, "Window scale", about, steps).into_any_element()
+        };
         div()
             .flex()
             .flex_col()
-            .child(ui::section(p, "Display"))
-            // The steps under the name rather than beside it: ten of them
-            // leave a row's words no room.
-            .child(div().py(u(4.)).flex().flex_col().gap(u(4.)).children([
-                div().font_weight(FontWeight::BOLD).child("Window scale"),
-                ui::segmented("settings-ui-scale", p, steps, true),
-                ui::note(p, about),
-            ]))
-            .child(ui::section(p, "Notifications"))
-            .child(ui::check(
-                "settings-sound",
+            .child(group(p, "Window"))
+            .child(ui::setting_row(
+                "settings-editor-row",
                 p,
-                "Play a sound: desktop notifications play the system's notification sound",
-                sound.unwrap_or(true),
-                sound.is_some(),
-                self.act(cx, |v, _, cx| v.set_prefs(|x| x.sound = !x.sound, cx)),
-            ))
-            .child(ui::section(p, "NVIDIA G-SYNC"))
-            .child(ui::check(
-                "settings-gsync-ask",
-                p,
-                "Ask to turn G-SYNC off: where an NVIDIA profile of another program's holds Luna's exe name, Luna asks before turning it off there",
-                gsync_ask.unwrap_or(true),
-                gsync_ask.is_some(),
-                self.act(cx, |v, _, cx| v.set_prefs(|x| x.gsync_ask = !x.gsync_ask, cx)),
-            ))
-            .child(ui::section(p, "Accounts"))
-            .child(ui::row(
-                p,
-                "Accounts folder",
-                Some("Claude Code accounts live under anthropic/, Codex accounts under openai/. Only the location changes: move the account folders yourself. Running sessions keep their paths.".into()),
+                tips,
+                "Editor",
+                "Command used by Open in editor. Leave blank to hide the action.",
                 div()
                     .flex()
-                    .gap(u(4.))
-                    .child(ui::button(
-                        "settings-root-change",
+                    .items_center()
+                    .gap(u(6.))
+                    .child(
+                        ui::field(p, Input::new(&self.editor).appearance(false).disabled(!self.editor_loaded))
+                            .w(u(if width < 720. { 190. } else { 244. }))
+                            .relative()
+                            .selector(|| "settings-editor-input".into()),
+                    )
+                    .child(ui::primary(
+                        "settings-editor-save",
                         p,
-                        "Change...",
-                        root.is_some(),
-                        self.act(cx, |v, window, cx| v.change_root(window, cx)),
-                    ))
-                    .child(ui::button(
-                        "settings-root-default",
-                        p,
-                        "Default",
-                        root.as_ref().is_some_and(|r| !r.is_default),
-                        self.act(cx, |v, _, cx| v.set_root(String::new(), cx)),
+                        "Save",
+                        prefs.is_some_and(|p| p.editor != self.editor.read(cx).value().trim()),
+                        self.act(cx, |v, _, cx| v.save_editor(cx)),
                     )),
             ))
-            .child(ui::path_text(p, root.map(|r| r.path).unwrap_or_else(|| "…".into())))
+            .child(scale)
+            .child(
+                ui::setting_row(
+                    "settings-frosted-row",
+                    p,
+                    tips,
+                    "Frosted title bar",
+                    if supports_glass {
+                        "Let the blurred desktop show through the title bar."
+                    } else {
+                        "Available on Windows 11 version 22H2 or later."
+                    },
+                    div().children(glass_control),
+                )
+                .when(!supports_glass, |d| d.selector(|| "settings-frosted-title-bar-unavailable".into())),
+            )
+            .child(group(p, "Notifications"))
+            .child(ui::setting_row(
+                "settings-sound-row",
+                p,
+                tips,
+                "Play a sound",
+                "Desktop notifications play the system's notification sound.",
+                ui::switch(
+                    "settings-sound",
+                    p,
+                    prefs.is_none_or(|x| x.sound),
+                    prefs.is_some(),
+                    self.act(cx, |v, _, cx| v.set_prefs(|x| x.sound = !x.sound, cx)),
+                ),
+            ))
+            .when(cfg!(windows), |d| {
+                d.child(group(p, "Display").child(ui::badge(p, Some(p.info), "Windows only"))).child(ui::setting_row(
+                    "settings-gsync-row",
+                    p,
+                    tips,
+                    "Ask to turn G-SYNC off",
+                    "Where another program's NVIDIA profile holds Luna's exe name, Luna asks before turning G-SYNC off there.",
+                    ui::switch(
+                        "settings-gsync-ask",
+                        p,
+                        prefs.is_none_or(|x| x.gsync_ask),
+                        prefs.is_some(),
+                        self.act(cx, |v, _, cx| v.set_prefs(|x| x.gsync_ask = !x.gsync_ask, cx)),
+                    ),
+                ))
+            })
     }
 
-    fn chats(&self, p: &Palette, cx: &Context<Self>) -> Div {
+    fn chats(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
         let start = self.models.workspace.read(cx).settled_prefs().map(|x| x.new_chat);
         let on = start.is_some();
         let NewChatStart { worktree, tools } = start.unwrap_or_default();
-        let copy = self.copy_on_select.clone();
+        let copy = self.copy_on_select.as_deref();
         let copy_choices = COPY_ON_SELECT
             .iter()
             .map(|&(value, label)| {
-                let chosen = copy.as_deref() == Some(value);
-                (SharedString::from(label), chosen, self.act(cx, move |v, _, cx| v.set_copy_on_select(value, cx)))
+                (SharedString::from(label), copy == Some(value), self.act(cx, move |v, _, cx| v.set_copy_on_select(value, cx)))
             })
             .collect();
         div()
             .flex()
             .flex_col()
-            .gap(u(2.))
-            .child(ui::section(p, "New chats start with"))
-            .child(ui::check(
-                "settings-new-worktree",
+            .child(group(p, "New chats"))
+            .child(ui::setting_row(
+                "settings-new-worktree-row",
                 p,
-                "Git worktree: a new chat in a folder in git starts in a worktree of its own",
-                worktree,
-                on,
-                self.act(cx, |v, _, cx| v.set_prefs(|x| x.new_chat.worktree = !x.new_chat.worktree, cx)),
-            ))
-            .child(ui::check(
-                "settings-new-tools",
-                p,
-                "Luna tools: a new chat gets Luna's tools, such as starting helpers",
-                tools,
-                on,
-                self.act(cx, |v, _, cx| v.set_prefs(|x| x.new_chat.tools = !x.new_chat.tools, cx)),
-            ))
-            .child(ui::note(
-                p,
-                "How the boxes start in the new-chat dialog. Flipping one there is for that chat alone; a folder that should start otherwise keeps its own.",
-            ))
-            .child(ui::section(p, "Selection"))
-            .child(ui::row(
-                p,
-                "Copy on select",
-                Some(
-                    "Whether selecting text in a chat copies it at once, in Claude Code and Codex chats alike. Codex is told at each \
-                     start. Claude Code reads it only from the account's .claude.json, so Luna sets it there before each chat starts, \
-                     changing nothing else in the file. As the account has it: Luna leaves it to the account's own settings."
-                        .into(),
+                tips,
+                "New chats start in a git worktree",
+                "In a folder in git, a new chat starts in its own worktree. The new-chat dialog's box is for that chat alone.",
+                ui::switch(
+                    "settings-new-worktree",
+                    p,
+                    worktree,
+                    on,
+                    self.act(cx, |v, _, cx| v.set_prefs(|x| x.new_chat.worktree = !x.new_chat.worktree, cx)),
                 ),
-                div(),
             ))
-            .child(ui::segmented("settings-copy-on-select", p, copy_choices, copy.is_some()))
+            .child(ui::setting_row(
+                "settings-new-tools-row",
+                p,
+                tips,
+                "New chats get Luna tools",
+                "Tools such as starting helpers cost about 2,500 tokens per request.",
+                ui::switch(
+                    "settings-new-tools",
+                    p,
+                    tools,
+                    on,
+                    self.act(cx, |v, _, cx| v.set_prefs(|x| x.new_chat.tools = !x.new_chat.tools, cx)),
+                ),
+            ))
+            .child(group(p, "Selection"))
+            .child(ui::setting_row(
+                "settings-copy-on-select-row",
+                p,
+                tips,
+                "Copy on select",
+                "Choose whether terminal selection copies text. As the account has it leaves the CLI's own setting.",
+                ui::segmented("settings-copy-on-select", p, copy_choices, copy.is_some()),
+            ))
     }
 
-    fn agents(&self, p: &Palette, cx: &Context<Self>) -> Div {
+    fn agents(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
         use super::{DELEGATE_COMPACT_DEFAULT, DELEGATE_COMPACT_MAX, DELEGATE_COMPACT_MIN, DELEGATE_COMPACT_STEP};
 
         let h = self.helpers.clone();
@@ -530,57 +729,38 @@ impl SettingsPanel {
         let h = h.unwrap_or_default();
         let n = h.max_helpers;
         let (min, max) = (h.min, h.max);
-        let stepper = div()
-            .flex()
-            .items_center()
-            .gap(u(4.))
-            .child(ui::button(
-                "settings-helpers-less",
-                p,
-                "-",
-                ready && n > min,
-                self.act(cx, move |v, _, cx| v.set_max_helpers(n - 1, cx)),
-            ))
-            .child(div().w(u(28.)).flex().justify_center().font_weight(FontWeight::BOLD).child(n.to_string()))
-            .child(ui::button(
-                "settings-helpers-more",
-                p,
-                "+",
-                ready && n < max,
-                self.act(cx, move |v, _, cx| v.set_max_helpers(n + 1, cx)),
-            ));
+        let stepper = ui::stepper(
+            "settings-helpers",
+            p,
+            n.to_string(),
+            (ready && n > min).then(|| self.act(cx, move |v, _, cx| v.set_max_helpers(n - 1, cx))),
+            (ready && n < max).then(|| self.act(cx, move |v, _, cx| v.set_max_helpers(n + 1, cx))),
+        );
         let tokens = h.delegate_auto_compact_tokens;
+        let choices = [("CLI default", 0), ("Custom", if tokens == 0 { DELEGATE_COMPACT_DEFAULT } else { tokens })];
         let compaction = div()
             .flex()
             .items_center()
             .gap(u(4.))
-            .child(ui::button(
-                "settings-delegate-compact-toggle",
+            .child(ui::segmented(
+                "settings-delegate-compact",
                 p,
-                if tokens == 0 { "Enable" } else { "Turn off" },
+                choices
+                    .into_iter()
+                    .map(|(label, value)| {
+                        (label.into(), value == tokens, self.act(cx, move |v, _, cx| v.set_delegate_auto_compact_tokens(value, cx)))
+                    })
+                    .collect(),
                 ready,
-                self.act(cx, move |v, _, cx| {
-                    v.set_delegate_auto_compact_tokens(if tokens == 0 { DELEGATE_COMPACT_DEFAULT } else { 0 }, cx)
-                }),
             ))
-            .child(ui::button(
-                "settings-delegate-compact-less",
+            .child(ui::stepper(
+                "settings-delegate-compact-step",
                 p,
-                "-",
-                ready && tokens > DELEGATE_COMPACT_MIN,
-                self.act(cx, move |v, _, cx| v.set_delegate_auto_compact_tokens(tokens.saturating_sub(DELEGATE_COMPACT_STEP), cx)),
-            ))
-            .child(div().w(u(45.)).flex().justify_center().font_weight(FontWeight::BOLD).child(if tokens == 0 {
-                "Off".to_owned()
-            } else {
-                format!("{}k", tokens / 1_000)
-            }))
-            .child(ui::button(
-                "settings-delegate-compact-more",
-                p,
-                "+",
-                ready && tokens != 0 && tokens < DELEGATE_COMPACT_MAX,
-                self.act(cx, move |v, _, cx| v.set_delegate_auto_compact_tokens(tokens + DELEGATE_COMPACT_STEP, cx)),
+                format!("{}k", choices[1].1 / 1_000),
+                (ready && tokens > DELEGATE_COMPACT_MIN)
+                    .then(|| self.act(cx, move |v, _, cx| v.set_delegate_auto_compact_tokens(tokens - DELEGATE_COMPACT_STEP, cx))),
+                (ready && tokens != 0 && tokens < DELEGATE_COMPACT_MAX)
+                    .then(|| self.act(cx, move |v, _, cx| v.set_delegate_auto_compact_tokens(tokens + DELEGATE_COMPACT_STEP, cx))),
             ));
         let roots = self.trusted.clone();
         let mut list = div().flex().flex_col();
@@ -591,13 +771,26 @@ impl SettingsPanel {
                 for (i, root) in r.iter().enumerate() {
                     let rest: Vec<String> = r.iter().filter(|x| *x != root).cloned().collect();
                     list = list.child(
-                        div().flex().items_center().gap(u(6.)).py(u(1.)).child(ui::path_text(p, root.clone()).flex_1()).child(ui::button(
-                            &format!("settings-trusted-remove-{i}"),
-                            p,
-                            "Remove",
-                            true,
-                            self.act(cx, move |v, _, cx| v.set_trusted(rest.clone(), cx)),
-                        )),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(6.))
+                            .px(u(10.))
+                            .py(u(2.))
+                            .child(
+                                ui::path_text(p, root.clone()).flex_1().id(SharedString::from(format!("settings-trusted-path-{i}"))).tip(
+                                    tips,
+                                    p,
+                                    vec![root.clone().into()],
+                                ),
+                            )
+                            .child(ui::button(
+                                &format!("settings-trusted-remove-{i}"),
+                                p,
+                                "Remove",
+                                true,
+                                self.act(cx, move |v, _, cx| v.set_trusted(rest.clone(), cx)),
+                            )),
                     );
                 }
             }
@@ -606,57 +799,42 @@ impl SettingsPanel {
             .flex()
             .flex_col()
             .gap(u(2.))
-            .child(ui::section(p, "Helpers"))
-            .child(ui::row(
+            .child(group(p, "Helpers"))
+            .child(ui::setting_row(
+                "settings-helpers-row",
                 p,
+                tips,
                 "Helpers per chat",
-                Some(
-                    "The most sessions at work under one of your chats, its helpers' helpers included: a turn running or waiting on a \
-                     question. A helper between turns takes no place."
-                        .into(),
-                ),
+                "The most helpers at work under one chat, including their helpers. A turn running or waiting on a question takes a place.",
                 stepper,
             ))
-            .child(ui::row(
+            .child(ui::setting_row(
+                "settings-delegate-compact-row",
                 p,
+                tips,
                 "Delegates' auto-compaction",
-                Some("Set in tokens at each delegate CLI start. Off uses the CLI's own settings.".into()),
+                "By default, the CLI manages compaction. Custom sets a limit in thousands of tokens at each delegate's start.",
                 compaction,
             ))
-            .child(ui::section(p, "Trusted folders"))
-            .child(ui::note(p, "A Codex session in a project under any of these folders starts trusted: its own .codex/ config, hooks and rules load, with nothing written to the account."))
-            .child(list)
-            .child(div().pt(u(4.)).flex().child(ui::button(
-                "settings-trusted-add",
+            .child(group(p, "Trusted folders"))
+            .child(ui::setting_row(
+                "settings-trusted-row",
                 p,
-                "Add folder...",
-                roots.is_some(),
-                self.act(cx, |v, window, cx| {
-                    v.pick_folder("A folder whose projects Codex trusts", window, cx, |v, path, cx| {
-                        let mut roots = v.trusted.clone().unwrap_or_default();
-                        if !roots.contains(&path) {
-                            roots.push(path);
-                            v.set_trusted(roots, cx);
-                        }
-                    })
-                }),
-            )))
+                tips,
+                "Folders whose projects Codex trusts",
+                "Codex sessions under these folders start trusted, loading project config, hooks, and rules.",
+                ui::button(
+                    "settings-trusted-add",
+                    p,
+                    "Add folder...",
+                    roots.is_some(),
+                    self.act(cx, |v, window, cx| v.pick_trusted_folder(window, cx)),
+                ),
+            ))
+            .child(list)
     }
 
-    fn cli_page(&self, p: &Palette, cx: &Context<Self>) -> Div {
-        let mut page = div().flex().flex_col().gap(u(2.));
-        for provider in Provider::ALL {
-            page = page.child(self.cli_group(provider, p, cx));
-        }
-        page.child(ui::note(
-            p,
-            "Luna keeps its own copy of each CLI and installs each new release as it comes, checking every 6 hours. The first sessions \
-             on a new version are watched: when they fail soon after starting, Luna goes back to the version before by itself. Running \
-             sessions keep the version they started with.",
-        ))
-    }
-
-    fn cli_group(&self, provider: Provider, p: &Palette, cx: &Context<Self>) -> Div {
+    fn cli_group(&self, provider: Provider, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
         let state = &self.clis[slot(provider)];
         let status = state.status.clone();
         let versions = state.versions.clone().unwrap_or_default();
@@ -667,31 +845,49 @@ impl SettingsPanel {
             .or_else(|| status.as_ref().and_then(|s| s.version.clone()))
             .unwrap_or_else(|| "-".into());
         let key = provider.key();
-        let line = match &status {
-            Some(s) if s.phase == "error" => ui::alert(p, Tone::Trouble, s.line()),
-            Some(s) if s.passing() => ui::alert(p, Tone::Working, s.line()),
-            Some(s) => ui::note(p, s.line()),
-            None => ui::note(p, "No status yet."),
+        let line = status.as_ref().map_or_else(|| "No status yet.".into(), CliStatus::line);
+        let (label, desc, open) = versions.roll_back_offer();
+        let rollback = ui::button(
+            &format!("settings-cli-rollback-{key}"),
+            p,
+            if state.rolling { "Rolling back...".to_owned() } else { label },
+            open && !state.rolling,
+            self.act(cx, move |v, _, cx| v.ask_roll_back(provider, cx)),
+        )
+        .tip(tips, p, vec![desc.into()]);
+        let done = state.rolled.as_ref().map(|r| match r {
+            Ok(done) => ui::alert(p, Tone::Done, format!("Rolled back {}: {} \u{2192} {}.", provider.label(), done.from, done.to)),
+            Err(e) => ui::alert(p, Tone::Trouble, e.clone()),
+        });
+        let gel = match provider {
+            Provider::Claude => ui::Gel::claude(p),
+            Provider::Codex => ui::Gel::codex(p),
         };
         let mut group = div()
             .flex()
             .flex_col()
             .gap(u(3.))
-            .child(ui::section(p, provider.label()))
-            .child(ui::row(
+            .child(group(p, provider.label()).child(ui::capsule_gel(p, gel, gel.text, false, false, provider.label())))
+            .child(ui::setting_row(
+                &format!("settings-cli-version-{key}"),
                 p,
+                tips,
                 format!("Version {version}"),
-                None,
-                ui::button(
-                    &format!("settings-cli-check-{key}"),
-                    p,
-                    if passing { "Checking..." } else { "Check" },
-                    !passing,
-                    self.act(cx, move |v, _, cx| v.check_cli(provider, cx)),
-                ),
+                line,
+                div()
+                    .flex()
+                    .gap(u(4.))
+                    .items_center()
+                    .child(ui::button(
+                        &format!("settings-cli-check-{key}"),
+                        p,
+                        if passing { "Checking..." } else { "Check" },
+                        !passing,
+                        self.act(cx, move |v, _, cx| v.check_cli(provider, cx)),
+                    ))
+                    .child(rollback),
             ))
-            .child(line);
-        group = group.child(self.roll_back_row(provider, &versions, p, cx));
+            .children(done);
         if let Some(c) = versions.canary.as_ref().filter(|c| !c.failures.is_empty()) {
             group = group.child(ui::alert(
                 p,
@@ -706,7 +902,14 @@ impl SettingsPanel {
             ));
         }
         for row in versions.versions.iter().filter(|r| r.bad.as_deref().is_some_and(|b| b.starts_with("rolled back"))) {
-            group = group.child(ui::note(p, format!("Rolled back from {}: {}", row.version, row.bad.clone().unwrap_or_default())));
+            group = group.child(ui::setting_row(
+                &format!("settings-{key}-rolled-back-{}", row.dir),
+                p,
+                tips,
+                format!("Rolled back from {}", row.version),
+                row.bad.as_deref().unwrap_or_default(),
+                ui::badge(p, Some(p.error), "Turned away"),
+            ));
         }
         let installed: Vec<String> = versions
             .versions
@@ -726,102 +929,80 @@ impl SettingsPanel {
             })
             .collect();
         if !installed.is_empty() {
-            group = group.child(ui::note(p, format!("Installed: {}", installed.join("; "))));
+            group = group.child(ui::note(p, format!("Installed: {}", installed.join(", "))).px(u(10.)));
         }
         group.children(state.error.clone().map(|e| ui::alert(p, Tone::Trouble, e)))
     }
 
-    /// The Roll back row: the version it goes to, or why it does not, and
-    /// how the last one went.
-    fn roll_back_row(&self, provider: Provider, versions: &CliVersions, p: &Palette, cx: &Context<Self>) -> Div {
-        let state = &self.clis[slot(provider)];
-        let key = provider.key();
-        let (label, desc, open) = versions.roll_back_offer();
-        let button = ui::button(
-            &format!("settings-cli-rollback-{key}"),
-            p,
-            if state.rolling { "Rolling back...".to_owned() } else { label },
-            open && !state.rolling,
-            self.act(cx, move |v, _, cx| v.ask_roll_back(provider, cx)),
-        );
-        let done = state.rolled.as_ref().map(|r| match r {
-            Ok(done) => ui::alert(p, Tone::Done, format!("Rolled back {}: {} \u{2192} {}.", provider.label(), done.from, done.to)),
-            Err(e) => ui::alert(p, Tone::Trouble, e.clone()),
-        });
-        div().flex().flex_col().child(ui::row(p, "Roll back", Some(desc.into()), button)).children(done)
-    }
-
-    fn updates(&self, p: &Palette, cx: &Context<Self>) -> Div {
+    fn updates(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
         let vitals = self.models.status.read(cx);
-        let check =
-            |on: bool| ui::button("settings-update-check", p, "Check", on, self.act(cx, |v, _, cx| v.check_update(cx))).into_any_element();
-        let open = |label: &'static str| {
-            ui::primary("settings-update-install", p, label, true, self.act(cx, |v, _, cx| v.open_update(cx))).into_any_element()
-        };
-        let (status, button): (AnyElement, AnyElement) = match vitals.phase() {
-            _ if vitals.checking() => (ui::alert(p, Tone::Working, "Checking for an update...").into_any_element(), check(false)),
-            Update::Idle => match vitals.current_at() {
-                Some(at) => (
-                    ui::note(p, format!("This is the newest version (checked {}).", crate::panels::local_time(at as i64)))
-                        .into_any_element(),
-                    check(true),
+        let phase = vitals.phase();
+        let checking = vitals.checking();
+        let (status, can_install, update_label) = match phase {
+            _ if checking => ("Checking for an update...".into(), false, "Update..."),
+            Update::Idle => (
+                vitals.current_at().map_or_else(
+                    || "Not checked yet.".into(),
+                    |at| format!("This is the newest version (checked {}).", crate::panels::local_time(at as i64)),
                 ),
-                None => (ui::note(p, "Not checked yet.").into_any_element(), check(true)),
-            },
-            Update::Available(offer) => {
-                (ui::alert(p, Tone::Attention, format!("Version {} is out.", offer.version)).into_any_element(), open("Update..."))
-            }
+                false,
+                "Update...",
+            ),
+            Update::Available(offer) => (format!("Version {} is out.", offer.version), true, "Update..."),
             Update::Downloading { offer, got, total } => {
                 let pct = crate::status::percent(*got, *total).map(|p| format!(": {p}%")).unwrap_or_default();
-                (ui::alert(p, Tone::Working, format!("Downloading {}{pct}", offer.version)).into_any_element(), check(false))
+                (format!("Downloading {}{pct}", offer.version), false, "Update...")
             }
-            Update::Stopping(offer) => (
-                ui::alert(p, Tone::Working, format!("Stopping the sessions before installing {}...", offer.version)).into_any_element(),
-                check(false),
-            ),
-            Update::Installing(offer) => (
-                ui::alert(p, Tone::Working, format!("Starting the installer of {}: Luna closes and comes back on it.", offer.version))
-                    .into_any_element(),
-                check(false),
-            ),
-            Update::Unsaved { offer, .. } => (
-                ui::alert(p, Tone::Trouble, format!("{} waits: Luna could not write what it holds first.", offer.version))
-                    .into_any_element(),
-                open("Choose..."),
-            ),
-            Update::Failed { offer, why } => (
-                ui::alert(p, Tone::Trouble, format!("The update failed: {why}")).into_any_element(),
-                if offer.is_some() { open("Update...") } else { check(true) },
-            ),
+            Update::Stopping(offer) => (format!("Stopping the sessions before installing {}...", offer.version), false, "Update..."),
+            Update::Installing(offer) => {
+                (format!("Starting the installer of {}: Luna closes and comes back on it.", offer.version), false, "Update...")
+            }
+            Update::Unsaved { offer, .. } => {
+                (format!("{} waits: Luna could not write what it holds first.", offer.version), true, "Choose...")
+            }
+            Update::Failed { offer, why } => (format!("The update failed: {why}"), offer.is_some(), "Update..."),
         };
-        let core = self.models.core.read(cx).link().clone();
-        let (core_version, core_status) = match (&core.state, &core.core) {
-            (LinkState::Up, Some(c)) => (
-                format!("{} - {}", c.version, &c.fingerprint[..c.fingerprint.len().min(8)]),
-                format!("Running since {}, pid {}", crate::panels::local_time(c.started as i64), c.pid),
-            ),
-            (LinkState::Starting, _) => ("-".into(), "Starting...".into()),
-            (_, c) => (
-                c.as_ref().map(|c| c.version.clone()).unwrap_or_else(|| "-".into()),
-                format!("Not running{}", core.error.as_ref().map(|e| format!(": {e}")).unwrap_or_default()),
-            ),
+        let buttons = div()
+            .flex()
+            .gap(u(4.))
+            .items_center()
+            .child(ui::button("settings-update-check", p, "Check", !checking && !phase.busy(), self.act(cx, |v, _, cx| v.check_update(cx))))
+            .child(ui::primary("settings-update-install", p, update_label, can_install, self.act(cx, |v, _, cx| v.open_update(cx))));
+        let core = self.models.core.read(cx).link();
+        let core_status = match (&core.state, &core.core) {
+            (LinkState::Up, Some(c)) => {
+                let version = if self.version.as_deref() == Some(c.version.as_str()) {
+                    "Same version as Luna.".into()
+                } else {
+                    format!("Version {}.", c.version)
+                };
+                format!("Running since {}, pid {}. {version}", crate::panels::local_time(c.started as i64), c.pid)
+            }
+            (LinkState::Starting, _) => "Starting...".into(),
+            (_, _) => format!("Not running{}", core.error.as_ref().map(|e| format!(": {e}")).unwrap_or_default()),
         };
+        let held = vitals.core_held();
         let up = core.state == LinkState::Up;
         let starting = core.state == LinkState::Starting;
-        // Not while an update holds the core (`Vitals::core_held`).
-        let held = self.models.status.read(cx).core_held();
         div()
             .flex()
             .flex_col()
             .gap(u(3.))
-            .child(ui::section(p, "Luna"))
-            .child(ui::row(p, format!("Luna {}", self.version.as_deref().unwrap_or("-")), None, button))
-            .child(status)
-            .child(ui::section(p, "Core"))
-            .child(ui::row(
+            .child(group(p, "Luna"))
+            .child(ui::setting_row(
+                "settings-luna-update",
                 p,
-                format!("Core {core_version}"),
-                Some(core_status.into()),
+                tips,
+                format!("Version {}", self.version.as_deref().unwrap_or("-")),
+                status,
+                buttons,
+            ))
+            .child(ui::setting_row(
+                "settings-core-update",
+                p,
+                tips,
+                "Luna core",
+                core_status,
                 ui::button(
                     "settings-core-restart",
                     p,
@@ -830,7 +1011,9 @@ impl SettingsPanel {
                     self.act(cx, |v, _, cx| v.models.restart_core(cx)),
                 ),
             ))
-            .child(ui::note(p, "Restarting the core ends the sessions in it; the chats resume in the new one from their transcripts."))
+            .child(note(p, "Restarting the core ends its sessions. Chats resume from their transcripts."))
+            .children(Provider::ALL.map(|provider| self.cli_group(provider, p, tips, cx)))
+            .child(note(p, "Luna watches the first three sessions on a new CLI version. Two early failures trigger an automatic rollback. Rolling back uses the previous version and checks its files and minimum supported version. Running sessions keep the version they started with."))
     }
 
     fn question(&self, ask: Ask, _p: &Palette, cx: &Context<Self>) -> Confirm {

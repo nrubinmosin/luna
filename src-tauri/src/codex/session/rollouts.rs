@@ -26,10 +26,14 @@ pub fn parse_name(file_name: &str) -> Option<(DateTime, String)> {
 }
 
 pub(super) fn first_line(path: &Path) -> Option<Value> {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
+    const MAX_METADATA_BYTES: u64 = 1024 * 1024;
     let f = std::fs::File::open(path).ok()?;
     let mut line = String::new();
-    BufReader::new(f).read_line(&mut line).ok()?;
+    BufReader::new(f.take(MAX_METADATA_BYTES + 1)).read_line(&mut line).ok()?;
+    if line.len() as u64 > MAX_METADATA_BYTES {
+        return None;
+    }
     serde_json::from_str(&line).ok()
 }
 

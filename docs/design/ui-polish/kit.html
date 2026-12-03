@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Luna mockup · UI kit</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="kit.css">
+<style>
+.kw2{max-width:1100px;margin:16px auto;padding:0 10px}
+.sw{display:flex;gap:8px;flex-wrap:wrap;padding:6px 10px}
+.sw div{width:128px;height:54px;border-radius:6px;padding:5px 7px;box-shadow:0 1px 3px var(--sh2)}
+.demo{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 10px}
+.lab{width:130px;color:var(--dim);flex:none}
+.rr{display:flex;gap:10px;align-items:flex-end;padding:8px 10px;flex-wrap:wrap}
+.rr div{background:var(--raise);box-shadow:0 1px 3px var(--sh2);padding:6px 8px;color:var(--text)}
+.st{display:grid;grid-template-columns:130px repeat(4,1fr);gap:8px 10px;align-items:center;padding:6px 10px}
+.st .h{color:var(--dim);font-weight:700}
+/* a busy striped ground, so the (small) translucency of the gels can be seen */
+.stripe{background:repeating-linear-gradient(135deg,#fabd2f 0 9px,#458588 9px 18px,#b16286 18px 27px,#8ec07c 27px 36px);border-radius:8px;padding:10px 12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+/* anatomy: the five layers of one Aqua lozenge, built up one at a time (enlarged, over the stripes) */
+.anat{display:grid;grid-template-columns:repeat(5,1fr);gap:14px;padding:14px 12px 10px}
+.anat .cell{display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center}
+.anat .cell .d{color:var(--dim);font-weight:400;min-height:92px}
+.anat .cell .stripe{width:100%;justify-content:center;padding:12px 6px}
+.an{--c1:#d65d0e;--c2:#fe8019;--c2s:color-mix(in srgb,#fe8019 86%,#000);--c3:color-mix(in srgb,#fe8019 72%,#fff);--rim:#af3a03;--a:95%;position:relative;isolation:isolate;width:132px;height:38px;border-radius:999px;display:grid;place-items:center;font-weight:700;color:#1d2021;text-shadow:0 1px 1px rgba(255,255,255,.45);
+ background:linear-gradient(to bottom,color-mix(in srgb,var(--c1) var(--a),transparent) 0%,color-mix(in srgb,var(--c2) var(--a),transparent) 48%,color-mix(in srgb,var(--c2s) var(--a),transparent) 50%,color-mix(in srgb,var(--c2s) var(--a),transparent) 68%,color-mix(in srgb,var(--c3) var(--a),transparent) 100%)}
+.an.sp::before{content:"";position:absolute;z-index:-1;left:4%;right:4%;top:1px;height:50%;border-radius:999px 999px 2px 2px;background:linear-gradient(rgba(255,255,255,.8),rgba(255,255,255,.24))}
+.an.gl::after{content:"";position:absolute;z-index:-1;left:8%;right:8%;bottom:1px;height:30%;border-radius:999px;background:radial-gradient(ellipse 75% 100% at 50% 125%,rgba(255,255,255,.8) 0%,rgba(255,255,255,0) 72%)}
+.an.gl{box-shadow:inset 0 -6px 8px -4px rgba(255,255,255,.45)}
+.an.rm{box-shadow:0 0 0 1px var(--rim),inset 0 1px 0 rgba(0,0,0,.16),inset 0 -6px 8px -4px rgba(255,255,255,.45)}
+.an.sd{box-shadow:0 0 0 1px var(--rim),inset 0 1px 0 rgba(0,0,0,.16),inset 0 -6px 8px -4px rgba(255,255,255,.45),0 2px 3px rgba(0,0,0,.25),0 5px 9px -3px color-mix(in srgb,var(--c2) 55%,transparent)}
+.an.pr{transform:scale(.97);filter:brightness(.92);box-shadow:0 0 0 1px var(--rim),inset 0 2px 5px rgba(0,0,0,.45),0 0 1px rgba(0,0,0,.65)}
+.an.pr::before{opacity:.5}
+/* "before": the first opaque recipe, rebuilt for comparison (one flat band at 54%, taller gloss, no step) */
+.pill.old,.btn.old{--o3:var(--o1);--otc:#1d2021;color:var(--otc)!important;text-shadow:0 1px 0 rgba(255,255,255,.4)!important;
+ background:linear-gradient(to bottom,var(--o1) 0%,var(--o2) 54%,var(--o3) 100%)!important;
+ box-shadow:0 0 0 1px var(--orim),inset 0 -4px 6px -3px rgba(255,255,255,.4),0 2px 4px rgba(0,0,0,.4)!important}
+.pill.old::before,.btn.old::before{left:3%;right:3%;top:1px;height:46%;border-radius:999px;background:linear-gradient(rgba(255,255,255,.8),rgba(255,255,255,.22) 72%,rgba(255,255,255,0))}
+.pill.old::after,.btn.old::after{left:8%;right:8%;height:40%;background:radial-gradient(ellipse at 50% 115%,rgba(255,255,255,.55),transparent 72%)}
+.old.cc{--o1:#fe8019;--o2:#d65d0e;--orim:#af3a03}
+.old.cx{--o1:#bdae93;--o2:#a89984;--orim:#7c6f64}
+.old.ok{--o1:#b8bb26;--o2:#98971a;--orim:#79740e}
+.old.att{--o1:#fabd2f;--o2:#d79921;--orim:#b57614}
+.btn.old.on{--o1:#458588;--o2:#076678;--o3:#83a598;--orim:#1d2021;--otc:#fbf1c7}
+.ba{display:grid;grid-template-columns:90px 1fr;gap:6px 12px;align-items:center;padding:6px 10px}
+.ba .h{color:var(--dim);font-weight:700}
+.pal{display:grid;grid-template-columns:repeat(4,1fr);gap:10px 14px;padding:10px 12px}
+.pal .cell{display:flex;align-items:center;gap:10px}
+.pal .cell .d{color:var(--dim)}
+.pal .pill,.pal .btn{flex:none}
+.sw3{display:inline-block;width:34px;height:14px;border-radius:4px;vertical-align:middle;box-shadow:0 0 0 1px rgba(124,111,100,.5)}
+/* frozen "hover" for rows, same recipe as kit.css */
+.row.fz,.li.fz,.fzh{background:var(--raise)}
+.row.fz .d{color:var(--text2)}
+.cols2{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:4px}
+.wall{position:relative;border-radius:10px;overflow:hidden;padding:18px 18px 22px;
+ background:radial-gradient(60% 90% at 12% 18%,#d65d0e 0%,transparent 60%),radial-gradient(55% 80% at 82% 24%,#458588 0%,transparent 62%),radial-gradient(60% 90% at 55% 100%,#b8bb26 0%,transparent 60%),#3c3836}
+.wall .winbar{height:34px;border-radius:8px 8px 0 0;display:flex;align-items:center;gap:8px;padding:0 0 0 12px;position:relative;z-index:2}
+.wall .winbody{height:72px;background:var(--ground);border-radius:0 0 8px 8px;padding:10px 12px;color:var(--text2)}
+.term{background:var(--term);border-radius:6px;padding:8px 10px;min-height:150px;display:flex;flex-direction:column;gap:2px;box-shadow:inset 0 2px 6px var(--sh2)}
+.ct td:nth-child(n+3){white-space:nowrap}
+.src td:first-child{white-space:nowrap}
+</style>
+</head>
+<body>
+<header class="mk"><a href="index.html">← Index</a><b>UI kit · one design code</b><span class="dim">kit.css + kit.js; every page links them. Everything below is live: hover, press, focus (Tab), click. Try the theme button: the light theme has its own depth rules.</span><span class="grow"></span><button class="btn" data-themebtn>Theme</button></header>
+<div class="kw2">
+
+<div class="card"><h3>Direction and rules</h3>
+<div class="pad">
+<div><b>1. Look: Mac OS X Aqua in Gruvbox hard.</b> Every pill and gel button is an Aqua lozenge built from the recipe that existing faithful recreations share (anatomy and sources below): an almost opaque body (95%) that is deep at the top edge, steps to a deeper band at the half-way mark and lightens toward the bottom; a white gloss capsule over the top half with a crisp lower edge; a soft bright caustic pooling inside the bottom; a darker rim; a tight drop shadow plus one tinted with the gel's own color. Never flat. Selection and primary #076678 on #fbf1c7 (blue gel). Status fills ok #b8bb26, attention #fabd2f, info #8ec07c, error #fb4934. Providers: Claude Code orange gel #fe8019, Codex neutral gray gel #bdae93 / #a89984. Blue belongs to Luna itself, so no provider uses it.</div>
+<div style="margin-top:4px"><b>2. Tone ladder (alternating, so each level reads against the one below).</b> Dark: ground #1d2021 → region #282828 → card #32302f → controls. Light: mock-page desk #d5c4a1 → window ground #f9f5d7 (bg0_h) → region #ebdbb2 (bg1) → card, pane and terminal #fbf1c7 (bg0) → controls (neutral gel bg3 → bg2, wells bg1). Numbers below in "Contrast and depth".</div>
+<div style="margin-top:4px"><b>3. One font:</b> JetBrains Mono 12 px, labels bold, secondary text dim.</div>
+<div style="margin-top:4px"><b>4. No hard layout separators.</b> No 1 px full-contrast border or rule between areas. Separate with spacing, tonal elevation, soft drop shadow, inset shadow (wells), a frosted bar, or a fade line (<code>.fade</code>). Controls (gels, fields, tracks) carry their own thin rim, darker than their body.</div>
+<div style="margin-top:4px"><b>5. Rounded everywhere.</b> Window 8 (the OS) → region 14 → pane / card 10 → inner well, row, header, prompt block 6 → control 5 → pill 999. Inner radius = outer − padding where a child hugs its parent's corner.</div>
+<div style="margin-top:4px"><b>6. Alive, not busy.</b> Every interactive thing answers the pointer within 120–200 ms; nothing loops except the working-dot pulse and the cursor blink. All motion off under <code>prefers-reduced-motion</code>.</div>
+</div></div>
+
+<div class="card"><h3>Aqua anatomy <span class="dim" style="font-weight:400">five layers, added one at a time (the orange Claude Code pill, enlarged, over a striped ground so the 5% translucency can be seen)</span></h3>
+<div class="anat">
+ <div class="cell"><div class="stripe"><span class="an">Claude Code</span></div><b>1 · Body gradient</b><div class="d">Vertical, 95% opaque: #d65d0e at 0% (deep top edge) → #fe8019 at 48% → a step to #df7116 at 50%, held to 68% → light #fec58f at 100%.</div></div>
+ <div class="cell"><div class="stripe"><span class="an sp">Claude Code</span></div><b>2 · Gloss capsule</b><div class="d">White over the top half: inset 4% each side and 1px from the top, round top corners, nearly flat lower edge. Alpha 0.8 at the top → 0.24 at the bottom edge, so the edge stays visible.</div></div>
+ <div class="cell"><div class="stripe"><span class="an sp gl">Claude Code</span></div><b>3 · Caustic glow</b><div class="d">Soft bright light pooling inside the bottom: an inset white shadow (0 −6px 8px −4px, 45%) plus a radial white highlight, 30% of the height.</div></div>
+ <div class="cell"><div class="stripe"><span class="an sp gl rm">Claude Code</span></div><b>4 · Rim</b><div class="d">1px solid #af3a03, the darker shade of the body, fully opaque, plus a faint dark line along the inner top edge.</div></div>
+ <div class="cell"><div class="stripe"><span class="an sp gl rm sd">Claude Code</span></div><b>5 · Shadows and text</b><div class="d">Tight drop shadow (0 2px 3px, 25% black) + a longer one tinted with the body color (0 5px 9px −3px, 55%); text with a 1px soft shadow. Done.</div></div>
+</div>
+<div class="demo"><span class="lab">Pressed</span><div class="stripe"><span class="an sp gl rm sd pr">Claude Code</span></div><span class="dim">Scale .97, drop shadows collapse to a hairline (0 0 1px, 65%), an inset shadow appears inside, gloss fades to half, brightness .92. Hover does the opposite: lift 1px, caustic and glow brighter.</span></div>
+<div class="note"><b>Same recipe everywhere.</b> One set of custom properties drives it: <code>--c1 --c2 --c2s --c3</code> (top edge, body, step, bottom), <code>--a</code> body alpha (95%), <code>--rim</code>, <code>--tc</code> text, <code>--sp</code> gloss alpha, <code>--gh</code> gloss height, <code>--gf</code> gloss lower-edge factor, <code>--gl</code> glow. Buttons, pills, badges, the on-state of toggles, checkboxes and radios, and the selected segment / nav item all use it. Highlights are white alpha, shadows are black alpha or the gel's color; only the body is Gruvbox.</div></div>
+
+<div class="card"><h3>Before / after <span class="dim" style="font-weight:400">the same gels on a striped ground: the first opaque recipe vs the Aqua-faithful one (live, follows the theme)</span></h3>
+<div class="ba">
+ <span class="h">Before</span><div class="stripe"><span class="pill cc old">Claude Code</span><span class="pill cx old">Codex</span><span class="pill ok old">ok</span><span class="pill att old">waiting</span><button class="btn on old">Selected</button></div>
+ <span class="h">After</span><div class="stripe"><span class="pill cc">Claude Code</span><span class="pill cx">Codex</span><span class="pill ok">ok</span><span class="pill att">waiting</span><button class="btn on">Selected</button></div>
+ <span class="h">On a quiet ground</span><div class="stripe" style="background:var(--card)"><span class="pill cc">Claude Code</span><span class="pill cx">Codex</span><span class="pill ok">ok</span><span class="pill att">waiting</span><span class="pill info">working</span><span class="pill err">error</span><button class="btn">Neutral</button><button class="btn on">Selected</button><button class="btn danger">Delete…</button></div>
+</div>
+<div class="note">Before: one flat color band at 54%, a gloss that melted into the body, no step, no deep top edge. After: the body is deep at the top, steps at the half-way mark and lightens at the bottom like the real thing; the gloss is a distinct capsule with a visible lower edge; the caustic sits inside the bottom. A 5% translucency lets the ground hint through, mostly at the lower glow.</div></div>
+
+<div class="card"><h3>Where the recipe comes from <span class="dim" style="font-weight:400">read for values, not copied; Gruvbox colors substituted</span></h3>
+<table class="t src"><tr><th style="width:250px">Source</th><th>What I took from it</th></tr>
+<tr><td>bt.ht/aui <span class="dim">(read through a mirror of the same post: taunt-jekyll.netlify.app/2016/05/28/aqua-ui-buttons; bt.ht did not resolve from here)</span></td><td>Pill radius; a 1px border in the darker shade of the body; the gloss as a ::before inset 4% from the sides and 1px from the top, about half the height, white fading from 1 to 0; an inset white glow plus two soft outer shadows (3px/5px at 20%, 10px/13px at 10%); hover = stronger inner glow and shadow. Blue and graphite variants.</td></tr>
+<tr><td>girliemac.com, "CSS3 gradients: no-image Aqua button" (2009)</td><td>Vertical body gradient that is <i>dark at the top and light at the bottom</i> at 80–90% alpha; darker per-side border; a colored outer glow shadow (0 10px 16px at 50%); a glare layer inset a few px from the sides over roughly the top half, radius 8px, white 70% → 0; soft text shadow.</td></tr>
+<tr><td>gist.github.com/fredsted/7147450</td><td>The real Mac stop structure: a multi-stop vertical gradient with the visible band change around 30–60%; the pressed blue gradient (deep band at 39–70%, lighter toward the bottom); 1px darker border; hairline shadow that strengthens when pressed (20% → 65%).</td></tr>
+<tr><td>codeberg.org/benchristel/optimist-ui (styles.css)</td><td>The hard step at 50% / 51% (a darker band right below the middle), a pale top and an even paler bottom; a darker line along the top edge; a tiny drop shadow (0 1px 1px); pill radius as an option.</td></tr>
+<tr><td>thatdhruv.github.io/aqua2 <span class="dim">(the page returned 404; read the source aqua2.js in github.com/thatdhruv/aqua2)</span></td><td>The gloss as a background layer, strong at the top and gone by the middle; a 1px rim; a light soft shadow; pressed = scale .96 with a stronger gloss; the graphite variant is the same recipe in gray.</td></tr></table>
+<div class="note"><b>What is ours.</b> Gruvbox bodies (bright Gruvbox colors for the body, the faded shade for the top edge and the step), white / black alpha for gloss and shadows, 95% alpha, and the "caustic" glow, which none of the five has as its own layer: it combines bt.ht's inset white glow with a radial white highlight inside the bottom edge. The text is dark on the bright bodies and light on the deep ones.</div></div>
+
+<div class="card"><h3>Contrast and depth <span class="dim" style="font-weight:400">computed WCAG ratios (relative luminance); composite = the body color at 95% over the stated ground</span></h3>
+<div class="pad dim">Text sits across the middle step, so the table measures the darker of the two bands that carry it (below the step for dark text, the body for light text). Bodies are opaque enough that the result is the same in both themes for the colored gels; the ground is the darkest (dark text) or lightest (light text) one a gel sits on. Dark text: the gloss only lightens, so it can only help. Light text: the short, faint gloss (30% of the height, 36% alpha) ends above the text; the top 1–2 px of capital letters sit under its faint tail, about 4.0:1 there, and a soft text shadow covers it.</div>
+<table class="t ct"><tr><th style="width:170px">Gel</th><th>Theme</th><th>Text</th><th>Band</th><th>Over ground</th><th>Composite</th><th>Ratio</th></tr>
+<tr><td>ok</td><td>both</td><td>#1d2021</td><td>#98971a (step)</td><td>#1d2021</td><td><span class="sw3" style="background:#92911a"></span> #92911a</td><td><b>4.9</b></td></tr>
+<tr><td>attention</td><td>both</td><td>#1d2021</td><td>#d79921 (step)</td><td>#1d2021</td><td><span class="sw3" style="background:#ce9321"></span> #ce9321</td><td><b>6.1</b></td></tr>
+<tr><td>info / working</td><td>both</td><td>#1d2021</td><td>#689d6a (step)</td><td>#1d2021</td><td><span class="sw3" style="background:#649666"></span> #649666</td><td><b>4.8</b></td></tr>
+<tr><td>Codex gray</td><td>both</td><td>#1d2021</td><td>#a89984 (step)</td><td>#1d2021</td><td><span class="sw3" style="background:#a1937f"></span> #a1937f</td><td><b>5.5</b></td></tr>
+<tr><td>Claude Code orange</td><td>both</td><td>#1d2021</td><td>#df7116 (step)</td><td>#1d2021</td><td><span class="sw3" style="background:#d56d17"></span> #d56d17</td><td><b>4.7</b></td></tr>
+<tr><td>error · danger</td><td>both</td><td>#fbf1c7</td><td>#cc241d (body)</td><td>#f9f5d7</td><td><span class="sw3" style="background:#ce2f26"></span> #ce2f26</td><td><b>4.5</b></td></tr>
+<tr><td>Selected / primary blue</td><td>both</td><td>#fbf1c7</td><td>#076678 (body)</td><td>#f9f5d7</td><td><span class="sw3" style="background:#136d7d"></span> #136d7d</td><td><b>5.3</b></td></tr>
+<tr><td>Neutral</td><td>dark</td><td>#fbf1c7</td><td>#504945 (body)</td><td>#32302f</td><td><span class="sw3" style="background:#4f4844"></span> #4f4844</td><td><b>7.9</b></td></tr>
+<tr><td>Neutral</td><td>light</td><td>#282828</td><td>#bdae93 → #a99c83 (step)</td><td>#ebdbb2</td><td><span class="sw3" style="background:#a99c83"></span> #a99c83</td><td><b>5.5</b></td></tr></table>
+
+<div class="pad"><b>Depth: does every level step off the one below?</b> Ratio between the two luminances (higher = clearer edge). Edges under 1.5 are carried by a shadow or a rim as well.</div>
+<table class="t"><tr><th style="width:290px">Edge</th><th>Light theme</th><th>Dark theme</th></tr>
+<tr><td>Mock-page desk → card</td><td>#d5c4a1 → #fbf1c7: <b>1.5</b> + shadow</td><td>#1d2021 → #32302f: 1.4 + shadow</td></tr>
+<tr><td>Window ground → region</td><td>#f9f5d7 → #ebdbb2: <b>1.25</b> + inset shadow</td><td>#1d2021 → #282828: 1.2 + inset shadow</td></tr>
+<tr><td>Region → card / pane / terminal</td><td>#ebdbb2 → #fbf1c7: <b>1.21</b> + highlight line + soft shadow (card used to be 1.03 on the ground)</td><td>#282828 → #32302f: 1.2 + shadow</td></tr>
+<tr><td>Neutral gel body → card</td><td>#bdae93 → #fbf1c7: <b>1.9</b>; rim #7c6f64 vs card: 4.1</td><td>#504945 → #32302f: <b>1.5</b>; rim #665c54 vs card: 2.0</td></tr>
+<tr><td>Neutral gel body → region</td><td>#bdae93 → #ebdbb2: <b>1.6</b> + rim + shadow</td><td>#504945 → #282828: 1.7 + rim</td></tr>
+<tr><td>Field / toggle-off / checkbox well → card</td><td>#ebdbb2 → #fbf1c7: 1.21; with the inset shadow and the 55% #7c6f64 ring ≈ <b>2.0</b></td><td>#1d2021 → #32302f: 1.4 + inset shadow</td></tr>
+<tr><td>Meter track → card</td><td>#d5c4a1 → #fbf1c7: <b>1.51</b> + inset shadow</td><td>#1d2021 → #32302f: 1.4 + inset shadow</td></tr>
+<tr><td>Meter fill → track</td><td>#79740e / #b57614 / #cc241d on #d5c4a1: <b>2.8 / 2.2 / 3.2</b></td><td>#b8bb26 / #fabd2f / #fb4934 on #1d2021: 8+</td></tr>
+<tr><td>Row / list / nav hover → card</td><td>#d5c4a1 vs #fbf1c7: <b>1.5</b> (bg0 → bg2: three steps) (tonal step only)</td><td>#504945 vs #32302f: <b>1.5</b> (bg0_s → bg2: two steps), tonal step only</td></tr>
+<tr><td>Selection bar → list ground</td><td>#458588 → #076678 on #f9f5d7: <b>3.8 → 6.0</b>. Inactive #bdae93 → #a89984: <b>2.0 → 2.5</b></td><td>#458588 → #076678 on #1d2021: <b>3.9 → 2.5</b> (+ the lighter top line). Inactive #665c54 → #504945: <b>2.5 → 1.9</b></td></tr>
+<tr><td>Text on the selection bar</td><td>#fbf1c7 on #458588 (top edge) <b>3.7</b>, mid-line (where the text sits) ≈ <b>4.7</b>, on #076678 (bottom) <b>5.8</b>. Inactive: #1d2021 on #bdae93 / #a89984: <b>7.5 / 5.9</b></td><td>same blue bar, same numbers; inactive: #fbf1c7 on #665c54 / #504945: <b>5.7 / 7.7</b></td></tr></table>
+<div class="note">Edge case, as with the light-text gels: the top 1–2 px of a capital sits where the bar is lightest (3.7:1). Bold weight and the 1 px lighter top line are what carry it; if that is not enough, deepen --sel1 to #3a7a7e (4.3:1 at the top edge).</div></div>
+
+<div class="card"><h3>Hover on rows, cards and navigation <span class="dim" style="font-weight:400">one treatment everywhere: a plain tonal step, nothing else (left column live, right column frozen)</span></h3>
+<div class="cols2">
+ <div class="card" style="margin:0">
+  <div class="row"><div><b>Play a sound</b><div class="d">Hover me: the whole row steps two tones. No bar, no line, no glow.</div></div><div class="ctl"><span class="tog on"></span></div></div>
+  <div class="row"><div><b>Window scale</b><div class="d">The description darkens one step so it stays readable.</div></div><div class="ctl"><span class="seg" data-seg><button class="btn">90%</button><button class="btn on">100%</button></span></div></div>
+  <div class="li"><span class="p">E:\Projects\Personal</span><button class="btn">Remove</button></div>
+  <div class="li"><span class="p">D:\work\client-site</span><button class="btn">Remove</button></div>
+ </div>
+ <div class="card" style="margin:0">
+  <div class="row fz"><div><b>Play a sound</b><div class="d">Frozen hover state.</div></div><div class="ctl"><span class="tog on"></span></div></div>
+  <div class="row"><div><b>Window scale</b><div class="d">Rest.</div></div><div class="ctl"><span class="seg"><button class="btn">90%</button><button class="btn on">100%</button></span></div></div>
+  <div class="li fz"><span class="p">E:\Projects\Personal</span><button class="btn">Remove</button></div>
+  <div class="li"><span class="p">D:\work\client-site</span><button class="btn">Remove</button></div>
+ </div>
+</div></div>
+
+<div class="card"><h3>Source list: selection bar <span class="dim" style="font-weight:400">Snow Leopard style · sidebar chats, side navigation, library list, menus · replaces every accent-bar style</span></h3>
+<div class="cols2" style="grid-template-columns:repeat(4,1fr)">
+ <div><div class="dim" style="margin-bottom:4px">Selected, window active (live: click)</div>
+  <nav class="sidenav" id="live-sl" style="width:100%;height:150px"><button class="it on">General</button><button class="it">Chats</button><button class="it">Agents</button><button class="it">Updates</button></nav></div>
+ <div><div class="dim" style="margin-bottom:4px">Selected, window inactive (<code>.inactive</code> on a parent, or <code>.ia</code> on the row)</div>
+  <div class="inactive"><nav class="sidenav" style="width:100%;height:150px"><button class="it on">General</button><button class="it">Chats</button><button class="it">Agents</button><button class="it">Updates</button></nav></div></div>
+ <div><div class="dim" style="margin-bottom:4px">Hover (frozen on "Agents"): a plain tonal step</div>
+  <nav class="sidenav" style="width:100%;height:150px"><button class="it">General</button><button class="it">Chats</button><button class="it fzh">Agents</button><button class="it">Updates</button></nav></div>
+ <div><div class="dim" style="margin-bottom:4px">Menu: the item under the pointer is the same bar</div>
+  <div style="height:150px"><span class="dd open left"><button class="btn" data-dd>Menu <span class="car" style="display:inline-block">▾</span></button><span class="menu"><div class="mi">Accounts</div><div class="mi hov">Library <span class="k">hover</span></div><div class="mi">Settings</div></span></span></div></div>
+</div>
+<div class="note"><b>Recipe.</b> Vertical gradient #458588 → #076678 (--sel1 → --sel2), a 1 px lighter inset line along the top (white 38%), a soft inner shadow along the bottom, bold #fbf1c7 text with a 1 px dark text shadow, radius 5, inset 2 px from the list edges, full width. Inactive window: gray gradient (dark #665c54 → #504945, light #bdae93 → #a89984), text #fbf1c7 (dark) / #1d2021 (light). Hover on anything that is not selected: background → --raise, no bar, no line, no glow. Library rows, the sidebar's chat rows (<code>.sbrow.sel</code>) and the side navigation all use it.</div></div>
+
+<div class="card"><h3>Aqua scrollbar <span class="dim" style="font-weight:400">every scrolling area in every mockup · live below: scroll, hover the lane, drag the thumb</span></h3>
+<div class="cols2" style="grid-template-columns:1fr 1fr 1fr">
+ <div class="scr" style="height:150px;overflow:auto;border-radius:6px;background:var(--well);box-shadow:inset 0 2px 6px var(--sh2),0 0 0 1px var(--wr);padding:8px 10px">
+  <b>Vertical, live</b><br>Line 1 of a long list<br>Line 2 of a long list<br>Line 3 of a long list<br>Line 4 of a long list<br>Line 5 of a long list<br>Line 6 of a long list<br>Line 7 of a long list<br>Line 8 of a long list<br>Line 9 of a long list<br>Line 10 of a long list<br>Line 11 of a long list<br>Line 12 of a long list<br>Line 13 of a long list<br>Line 14 of a long list</div>
+ <div class="scr" style="height:150px;overflow:auto;border-radius:6px;background:var(--well);box-shadow:inset 0 2px 6px var(--sh2),0 0 0 1px var(--wr);padding:8px 10px"><div style="width:620px"><b>Both directions, live</b><br>A wide line: the horizontal lane sits at the bottom and meets the vertical one in a clear corner.<br>Line 2<br>Line 3<br>Line 4<br>Line 5<br>Line 6<br>Line 7<br>Line 8<br>Line 9<br>Line 10<br>Line 11<br>Line 12</div></div>
+ <div class="scr" style="height:150px;overflow:auto;border-radius:6px;background:var(--term);box-shadow:inset 0 2px 8px var(--sh2);padding:8px 10px;color:var(--text2)">$ cargo test<br>running 212 tests<br>test paths::data_dir ... ok<br>test hub::admit ... ok<br>test library::layout ... ok<br>test library::reach ... ok<br>test agents::spawn ... ok<br>test native::scroll ... ok<br>test native::tray ... ok<br>test secret::acl ... ok<br>test update::floor ... ok<br>test update::rollback ... ok<br>test result: ok. 212 passed</div>
+</div>
+<table class="t" style="margin-top:8px"><tr><th style="width:150px">State</th><th>Lane</th><th>What it looks like</th></tr>
+<tr><td>Idle</td><td><span class="sbx"><u><i></i></u></span> <span class="sbx h"><u><i></i></u></span></td><td>Thin: a 6 px well inside a 14 px lane, with a 6 px gray gel thumb. The well is a dark alpha wash with an inner shadow (light theme: also a faint ring).</td></tr>
+<tr><td>Pointer on the lane / thumb</td><td><span class="sbx hov"><u><i></i></u></span> <span class="sbx h hov"><u><i></i></u></span></td><td>Slightly wider: 10 px. The gel is the same; the extra width shows its gloss and rim.</td></tr>
+<tr><td>Dragging (:active)</td><td><span class="sbx hov drag"><u><i></i></u></span> <span class="sbx h hov drag"><u><i></i></u></span></td><td>The gel turns selection blue (#076678 edge → #458588 → #83a598 at the far edge), same gloss, blue-dark rim.</td></tr></table>
+<div class="note"><b>Recipe.</b> Thumb = the lozenge recipe turned on its side for a vertical lane (horizontal lane: turned back): deep edge → base at 48% → a small step to a deeper band at 50% → lighter at the far edge; a white gloss capsule over the near half (left half of a vertical thumb) with a sharp lower edge; a soft white caustic pooling inside the far edge; a darker rim; neutral gray (dark: #504945 → #665c54 → #928374, rim #32302f; light: #a89984 → #bdae93 → #d5c4a1, rim #7c6f64). Track = rounded inset well. No arrow buttons, no corner box. Thin ↔ wide is done with a transparent border on the track and thumb (4 px idle, 2 px hovered), so the lane is always 14 px and the layout never shifts.<br><b>Browsers.</b> Chromium and Safari draw it with <code>::-webkit-scrollbar</code>; Firefox cannot, and gets a thin gray scrollbar. Do not add <code>scrollbar-width</code> or <code>scrollbar-color</code> to a scrolling element: Chromium 121+ then ignores the pseudo-elements. The three frozen lanes (<code>.sbx</code>) are drawn from the same values because a browser cannot be forced into hover or drag; they are replicas, not the real thing. Not checked in a browser from here.</div></div>
+
+<div class="card"><h3>Meters on a sunken track</h3>
+<div class="demo"><span class="meter" style="width:160px"><i style="width:1%"></i></span><span>1%</span><span class="meter" style="width:160px"><i style="width:62%"></i></span><span>62%</span><span class="meter" style="width:160px"><i class="att" style="width:78%"></i></span><span>78%</span><span class="meter" style="width:160px"><i class="err" style="width:96%"></i></span><span>96%</span></div>
+<div class="note">The track is a well (light: bg2 #d5c4a1; dark: bg0_h) with an inset shadow and a soft rim; the fill is a capsule with a highlight line and its own soft edge. In the light theme the fills are the deeper shades (#79740e, #b57614, #cc241d) so both the full and the empty part read. Inside an account pill the track stays dark with the bright fills.</div></div>
+
+<div class="card"><h3>Lozenge palette <span class="dim" style="font-weight:400">pills (999 radius) and gel buttons (5 radius) from the same variables</span></h3>
+<div class="pal">
+ <div class="cell"><span class="pill cc">Claude Code</span><span class="d">provider, orange</span></div>
+ <div class="cell"><span class="pill cx">Codex</span><span class="d">provider, neutral gray</span></div>
+ <div class="cell"><span class="pill ok">ok</span><span class="d">ok #b8bb26</span></div>
+ <div class="cell"><span class="pill att">waiting</span><span class="d">attention #fabd2f</span></div>
+ <div class="cell"><span class="pill info">working</span><span class="d">info #8ec07c</span></div>
+ <div class="cell"><span class="pill err">error</span><span class="d">error #cc241d / #fb4934</span></div>
+ <div class="cell"><span class="pill">Opus 5.5</span><span class="d">neutral (model, effort, ctx)</span></div>
+ <div class="cell"><span class="pill soft">ctx 37%</span><span class="d">neutral, regular weight</span></div>
+ <div class="cell"><button class="btn">Button</button><span class="d">neutral gel</span></div>
+ <div class="cell"><button class="btn on">Selected</button><span class="d">selection / primary, blue gel</span></div>
+ <div class="cell"><button class="btn danger">Delete…</button><span class="d">danger, red gel</span></div>
+ <div class="cell"><span class="badge cx">CODEX</span><span class="d">badge, 5 radius</span></div>
+</div>
+<div class="note"><b>Why Codex is gray.</b> Blue / aqua is Luna's own color (selection, primary button, focus ring), so a blue Codex pill would read as "selected". OpenAI's black / white / neutral branding maps to Gruvbox gray: fg4 #928374 top edge, fg3 #bdae93 body, fg4 #a89984 step, fg2 #d5c4a1 bottom, rim #7c6f64, text #1d2021. The gloss, caustic and rim are identical to the orange pill, so the two sit side by side as equals.</div></div>
+
+<div class="card"><h3>Window controls <span class="dim" style="font-weight:400">.wc &gt; .wb (+ .x for close) · minimize, maximize / restore, close, on the right of the title bar</span></h3>
+<div class="demo">
+ <span class="wc"><button class="wb" title="Minimize"><svg viewBox="0 0 10 10"><path d="M1 5h8"/></svg></button><button class="wb" title="Maximize"><svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" rx="1"/></svg></button><button class="wb x" title="Close"><svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg></button></span>
+ <span class="dim">Live: hover, press, Tab; click maximize to see the restore glyph.</span>
+ <span class="lab" style="width:auto">Hover</span><span class="wc"><button class="wb" style="background:var(--raise);color:var(--text)"><svg viewBox="0 0 10 10"><path d="M1 5h8"/></svg></button><button class="wb x" style="background:#cc241d;color:#fbf1c7"><svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg></button></span>
+ <span class="lab" style="width:auto">Restore</span><span class="wc"><button class="wb"><svg viewBox="0 0 10 10"><path d="M3 1.5h5.5V7M1.5 3H7v5.5H1.5z"/></svg></button></span>
+</div>
+<div class="note">30 × 22 px, radius 6, thin glyphs (stroke 1.3) in the text color. Hover = a plain tonal step (bg2, text brightens); press = bg3. Close hovers in the red accent #cc241d with a #fbf1c7 glyph (6.9:1) and presses #9d0006. Order is minimize, maximize / restore, close, close outermost, as on Windows and Linux desktops. No gel, no gloss: window chrome stays quiet so the gel buttons in the content keep the attention.</div></div>
+
+<div class="card"><h3>Frosted glass bar <span class="dim" style="font-weight:400">.glass: translucent ground, backdrop blur, glossy top line, soft shadow below</span></h3>
+<div class="pad">
+ <div class="wall">
+  <div class="winbar glass"><b>Luna</b><span class="pill cc">team-claude</span><span class="pill cx">team-codex</span><span class="grow"></span><span class="wc"><button class="wb" title="Minimize"><svg viewBox="0 0 10 10"><path d="M1 5h8"/></svg></button><button class="wb" title="Maximize"><svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" rx="1"/></svg></button><button class="wb x" title="Close"><svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg></button></span></div>
+  <div class="winbody">Window content, opaque. The bar above is 74% of the ground color over a 18 px blur of the wallpaper (saturation 1.5), so the colors behind the window glow through.</div>
+ </div>
+ <div class="note" style="margin:8px 0 0">Only the title bar is glass. The window itself is transparent behind that bar; the body and the status bar stay opaque so text is never read over a busy background. <b>Open question for the gpui build:</b> backdrop blur needs OS support (Mica / Acrylic on Windows 11, vibrancy on macOS); without it, fall back to the same bar at 100% opacity.</div>
+</div></div>
+
+<div class="card"><h3>Terminal prompt block <span class="dim" style="font-weight:400">.pbox: the CLI's input area is one soft rounded block (dark: bg0 on bg0_h; light: bg1 on the bg0 terminal)</span></h3>
+<div class="pad">
+ <div class="term">
+  <div class="dim">● Reading src/theme.rs</div>
+  <div>I changed the radius ladder in three places. Want me to run the window tests?</div>
+  <div class="pbox">❯ run the window tests<span class="cur"></span></div>
+  <div class="phint">? for shortcuts · esc to interrupt</div>
+ </div>
+ <div class="note" style="margin:8px 0 0">The terminal view draws the run of same-background cells as ONE rounded rectangle (6 px, 7 × 11 px padding), full width, with the ❯ and a block cursor inside; no border, only the tonal step. In the light theme the terminal sits on warm bg0 #fbf1c7 like its pane (separated by the inset shadow and the gap), and the block is bg1 #ebdbb2.</div>
+</div></div>
+
+<div class="card"><h3>States, live and frozen <span class="dim" style="font-weight:400">rest · hover · pressed · focus (Aqua ring in Gruvbox blue) — the columns are frozen, the first column is live</span></h3>
+<div class="st"><span class="h"></span><span class="h">Live (try it)</span><span class="h">Rest</span><span class="h">Hover</span><span class="h">Pressed / focus</span>
+ <span class="lab">Button</span><span><button class="btn">Check</button></span><span><button class="btn">Check</button></span><span><button class="btn is-hover">Check</button></span><span><button class="btn is-active">Check</button> <button class="btn is-focus">Check</button></span>
+ <span class="lab">Primary</span><span><button class="btn on">Save</button></span><span><button class="btn on">Save</button></span><span><button class="btn on is-hover">Save</button></span><span><button class="btn on is-active">Save</button></span>
+ <span class="lab">Danger</span><span><button class="btn danger">Delete…</button></span><span><button class="btn danger">Delete…</button></span><span><button class="btn danger is-hover">Delete…</button></span><span><button class="btn danger is-active">Delete…</button></span>
+ <span class="lab">Pill (clickable)</span><span><span class="pill click" tabindex="0">luna</span></span><span><span class="pill click">luna</span></span><span><span class="pill click is-hover">luna</span></span><span><span class="pill click is-active">luna</span> <span class="pill click is-focus">luna</span></span>
+ <span class="lab">Provider pill</span><span><span class="pill cc click" tabindex="0">team-claude</span></span><span><span class="pill cc">team-claude</span></span><span><span class="pill cx is-hover">team-codex</span></span><span><span class="pill cx is-focus">team-codex</span></span>
+ <span class="lab">Checkbox</span><span><span class="cb" tabindex="0"></span><span class="cb on" tabindex="0"></span></span><span><span class="cb"></span><span class="cb on"></span></span><span><span class="cb is-hover"></span><span class="cb on is-hover"></span></span><span><span class="cb is-active"></span> <span class="cb on is-focus"></span></span>
+ <span class="lab">Toggle</span><span><span class="tog" tabindex="0"></span> <span class="tog on" tabindex="0"></span></span><span><span class="tog"></span> <span class="tog on"></span></span><span><span class="tog is-hover"></span> <span class="tog on is-hover"></span></span><span><span class="tog on is-focus"></span></span>
+ <span class="lab">Field</span><span><input class="in" value="work" style="width:110px"></span><span><input class="in" value="work" style="width:110px"></span><span><input class="in is-hover" value="hover" style="width:110px"></span><span><input class="in is-focus" value="focus" style="width:110px"></span>
+ <span class="lab">Dropdown field</span><span><span class="sel" tabindex="0" style="min-width:110px">main <span class="car">▾</span></span></span><span><span class="sel" style="min-width:110px">main <span class="car">▾</span></span></span><span><span class="sel is-hover" style="min-width:110px">main <span class="car">▾</span></span></span><span><span class="sel is-focus" style="min-width:110px">main <span class="car">▾</span></span></span>
+</div></div>
+
+<div class="card"><h3>Ground ladder (tonal elevation)</h3>
+<div class="sw">
+ <div style="background:var(--desk)"><b>desk</b><br><span class="dim">mock page only</span></div>
+ <div style="background:var(--ground)"><b>ground</b><br><span class="dim">window, bars</span></div>
+ <div style="background:var(--region)"><b>region</b><br><span class="dim">board, panels</span></div>
+ <div style="background:var(--card)"><b>card</b><br><span class="dim">panes, cards, terminal (light)</span></div>
+ <div style="background:var(--raise)"><b>raise</b><br><span class="dim">hover</span></div>
+ <div style="background:var(--well);box-shadow:inset 0 2px 6px var(--sh2)"><b>well</b><br><span class="dim">inset: fields</span></div>
+ <div style="background:var(--sel);color:var(--selt)"><b>selection</b><br>#076678</div>
+</div></div>
+
+<div class="card"><h3>Radius ladder</h3>
+<div class="rr"><div style="border-radius:14px">region 14</div><div style="border-radius:10px">pane / card 10</div><div style="border-radius:6px">well / row / header / prompt block 6</div><div style="border-radius:5px">control 5</div><div style="border-radius:999px">pill</div></div></div>
+
+<div class="card"><h3>Button <span class="dim" style="font-weight:400">.btn · .on · .danger · .flat · .sq · .sm · disabled</span></h3>
+<div class="demo"><button class="btn">Check</button><button class="btn on">Save <span class="kbd" style="color:var(--text)">Ctrl+S</span></button><button class="btn danger">Delete…</button><button class="btn flat">Flat</button><button class="btn sq">✕</button><button class="btn sm">Small</button><button class="btn" disabled>Disabled</button></div></div>
+
+<div class="card"><h3>Pill / chip <span class="dim" style="font-weight:400">.pill · .soft · .click · .cc .cx (provider) · .ok .att .info .err (status) · .badge · .tag</span></h3>
+<div class="demo">
+ <span class="pill click" tabindex="0"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 2.5h3.7l1.1 1.2H11V10H1z" fill="currentColor"/></svg>luna</span>
+ <span class="pill">Opus 5.5</span><span class="pill">medium</span><span class="pill soft">ctx 37%</span>
+ <span class="pill cc">team-claude</span><span class="pill cx">team-codex</span>
+ <span class="pill ok">ok</span><span class="pill att">attention</span><span class="pill info">info</span><span class="pill err">error</span>
+ <span class="badge">WORKING</span><span class="badge att">WAITING</span><span class="badge err">ERROR</span><span class="tag">chats</span>
+ <span class="pill info">5 working</span><span class="pill att">2 waiting for you</span>
+</div>
+<div class="demo"><span class="lab">Account pill</span>
+ <span class="pill cc" tabindex="0"><span class="dot"></span>backend<span class="meter"><i style="width:10%"></i></span>10%<span class="tm">7h</span></span>
+ <span class="pill cx" tabindex="0"><span class="dot"></span>team-codex<span class="meter"><i style="width:1%"></i></span>1%<span class="tm">54m</span></span>
+ <span class="pill cc" tabindex="0"><span class="dot err"></span>blocked<span class="meter"><i class="err" style="width:96%"></i></span>96%<span class="tm">1h</span></span>
+ <span class="pill cx off"><span class="dot off"></span>signed-out</span>
+ <span class="lab">Working dot</span><span class="dot info pulse"></span></div></div>
+
+<div class="card"><h3>Segmented <span class="dim" style="font-weight:400">.seg[data-seg] &gt; .btn(.on): the selected segment is a blue gel lozenge that pops (a segmented control is a button, not a list: the list selection bar is below)</span></h3>
+<div class="demo"><span class="seg" data-seg><button class="btn">80%</button><button class="btn on">100%</button><button class="btn">125%</button></span>
+ <span class="seg" data-seg><button class="btn on">Off</button><button class="btn">On</button><button class="btn">As the account has it</button></span></div></div>
+
+<div class="card"><h3>Dropdown <span class="dim" style="font-weight:400">.dd &gt; .menu &gt; .mi · .sep: fades and drops in (click Menu to toggle)</span></h3>
+<div class="demo" style="min-height:170px;align-items:flex-start">
+ <span class="dd open left"><button class="btn" data-dd>Menu <span class="car" style="display:inline-block">▾</span></button>
+  <span class="menu"><div class="mi">Accounts</div><div class="mi">Library</div><div class="mi hov">Settings <span class="k">hover</span></div><div class="sep"></div><div class="mi" style="color:var(--err)">Delete…</div></span></span>
+ <span class="dd left"><span class="sel" data-dd tabindex="0">claude/main <span class="car">▾</span></span>
+  <span class="menu"><div class="mi">claude/main</div><div class="mi">claude/work</div><div class="mi">codex/main</div></span></span>
+</div></div>
+
+<div class="card"><h3>Text field, checkbox, radio, toggle, stepper</h3>
+<div class="demo"><input class="in" placeholder="Account name, e.g. work" style="width:240px"><input class="in" value="E:\Programs\Luna\library" style="width:260px"></div>
+<div class="demo"><span><span class="cb" tabindex="0"></span>Off</span><span><span class="cb on" tabindex="0"></span>On</span><span class="dis"><span class="cb on"></span>Disabled</span>
+ <span><span class="rd"></span>Off</span><span><span class="rd on"></span>On</span>
+ <span class="tog" tabindex="0"></span><span class="tog on" tabindex="0"></span><span class="tog on dis"></span>
+ <span class="step"><button class="btn" data-step="-1">−</button><input class="val" value="16"><button class="btn" data-step="1">+</button></span></div></div>
+
+<div class="card"><h3>Card / section with rows, list row</h3>
+ <div class="row"><div><b>Play a sound</b><div class="d">Desktop notifications play the system's notification sound.</div></div><div class="ctl"><span class="tog on"></span></div></div>
+ <div class="row"><div><b>Window scale</b><div class="d">Everything in the window, the terminals included.</div></div><div class="ctl"><span class="seg" data-seg><button class="btn">90%</button><button class="btn on">100%</button><button class="btn">110%</button></span></div></div>
+ <div class="fade"></div>
+ <div class="li"><span class="p">E:\Projects\Personal</span><button class="btn">Remove</button></div>
+ <div class="li"><span class="p">D:\work\client-site</span><button class="btn">Remove</button></div></div>
+
+<div class="card"><h3>Note, alert, table, well</h3>
+ <div class="note"><b>Note.</b> Restarting the core ends the sessions in it; the chats resume from their transcripts.</div>
+ <div style="padding:4px"><button class="btn" data-toggle="#al|hidden">Toggle alert (drops in)</button><div class="alert att" id="al" style="margin-top:6px">Changed on disk since you opened it. <span class="grow"></span><button class="btn">Reload</button><button class="btn danger">Overwrite</button></div>
+ <div class="alert err">Parse error at line 9.</div><div class="alert ok">Saved.</div><div class="alert info">Synced 14 copies.</div></div>
+ <table class="t"><tr><th>Account</th><th>File</th><th>Status</th></tr><tr><td>claude/main</td><td>CLAUDE.md</td><td><span class="badge">OK</span></td></tr><tr><td>claude/work</td><td>CLAUDE.md</td><td><span class="badge att">NEEDS SYNC</span></td></tr><tr><td>codex/main</td><td>AGENTS.md</td><td><span class="badge err">ERROR</span></td></tr></table>
+ <div class="well" style="margin:6px;padding:8px 10px"><span class="k">"model"</span>: <span class="s">"opus"</span> <span class="c">// well: inset shadow, soft rim, no hard border</span></div></div>
+
+<div class="card"><h3>Dialog <span class="dim" style="font-weight:400">scrim fades, dialog rises with a small overshoot</span></h3>
+<div class="demo" style="position:relative;min-height:60px"><button class="btn" data-open="dl">Open dialog</button></div>
+<div class="scrim" id="dl" hidden style="position:fixed"><div class="dlg" style="width:420px"><div class="dh"><b>Remove "luna" from the list?</b><span class="grow"></span><button class="btn sq flat" data-close="dl">✕</button></div><div class="db">Nothing is deleted from the disk.</div><div class="df"><span class="grow"></span><button class="btn" data-close="dl">Cancel</button><button class="btn danger" data-close="dl">Remove</button></div></div></div></div>
+
+<div class="card"><h3>Motion <span class="dim" style="font-weight:400">to carry into the gpui code: property · duration · easing</span></h3>
+<div class="pad dim">Curves: <b class="t2">ease-out</b> = cubic-bezier(.2,.7,.2,1) for movement and fades; <b class="t2">spring</b> = cubic-bezier(.34,1.56,.64,1) (about 8% overshoot) for pops and swells; <b class="t2">ease-in</b> for presses and closes. Durations 60–200 ms, two loops (the working-dot pulse, the prompt cursor blink). With reduced motion on, every duration is 0 and nothing pulses.</div>
+<table class="t"><tr><th style="width:190px">Where</th><th>What changes</th><th style="width:110px">Duration</th><th style="width:130px">Easing</th></tr>
+<tr><td>Gel button, hover</td><td>translateY(−1px), drop shadow 2 → 9 px, glow 12 px in the lozenge's own bright color, caustic brighter (inset 45% → 80%), brightness 1.07</td><td>140 ms</td><td>ease-out</td></tr>
+<tr><td>Gel button, press</td><td>translateY(+1px) scale .97, shadows collapse to a hairline (0 0 1px, 65%), inset shadow inside, gloss .5, brightness .92</td><td>60 ms in, 140 ms out</td><td>ease-in, then ease-out</td></tr>
+<tr><td>Focus (any control, keyboard)</td><td>Aqua ring: 3 px #83a598 (#076678 in light) + 10 px soft glow; fields get it on :focus</td><td>120 ms</td><td>ease-out</td></tr>
+<tr><td>Pill, hover / press</td><td>scale 1.06 + glow in its color + brightness 1.08; clickable pill press: scale .95</td><td>160 ms / 60 ms</td><td>spring / ease-in</td></tr>
+<tr><td>Window button</td><td>hover: background → bg2 (close: red #cc241d, glyph #fbf1c7); press: one step deeper (close: #9d0006); no movement</td><td>100 ms</td><td>linear</td></tr>
+<tr><td>Segmented, select</td><td>selected lozenge pops: scale .86 → 1.08 → 1; unselected hover: tonal step + lift shadow</td><td>200 ms</td><td>ease-out (keyframes)</td></tr>
+<tr><td>Checkbox, radio</td><td>on: pop keyframe; check mark scales 0 → 1; hover ring 4 px; press scale .88</td><td>200 / 180 / 120 ms</td><td>ease-out / spring</td></tr>
+<tr><td>Toggle</td><td>knob slides 16 px; knob widens 12 → 16 px while pressed</td><td>160 ms</td><td>spring</td></tr>
+<tr><td>Dropdown menu</td><td>opens: opacity 0 → 1, translateY(−6 px) → 0, scale .98 → 1; closes faster; caret rotates 180°</td><td>140 / 180 ms open, 100 ms close</td><td>ease-out + spring; ease-in</td></tr>
+<tr><td>Menu item, hover</td><td>selection-blue fill, text nudges 2 px right</td><td>90 / 120 ms</td><td>linear / ease-out</td></tr>
+<tr><td>Row, list row, table row, nav item, hover</td><td>background → bg2 (two or more palette steps); nothing else (no accent bar, no glow, no shadow)</td><td>100 ms</td><td>linear</td></tr>
+<tr><td>Tooltip</td><td>opacity 0 → 1, translateY(4 px) → 0, after a 220 ms hover delay; leaves in 100 ms</td><td>140 ms</td><td>ease-out</td></tr>
+<tr><td>Dialog</td><td>scrim opacity 0 → 1; dialog translateY(10 px) scale .97 → 1</td><td>160 / 200 ms</td><td>ease-out / spring</td></tr>
+<tr><td>Alert</td><td>drops in: opacity 0 → 1, translateY(−6 px) → 0</td><td>180 ms</td><td>ease-out</td></tr>
+<tr><td>Meter</td><td>fill grows 0 → value on first paint; later changes animate the width</td><td>500 / 400 ms</td><td>ease-out</td></tr>
+<tr><td>Sidebar overlay</td><td>width 26 → 200 px over the board, shadow 0 → 30 px, content clipped (not reflowed); reverses on leave</td><td>150 ms</td><td>ease-out</td></tr>
+<tr><td>Side navigation item</td><td>hover as a row; the selection bar on the section in view; page scrolls smoothly to a section</td><td>100 / 140 ms; scroll ≈ 350 ms</td><td>ease-out; smooth scroll</td></tr>
+<tr><td>Working dot</td><td>soft ring pulses outward, status color, 55% of the loop</td><td>2 s, infinite</td><td>ease-in-out</td></tr>
+<tr><td>Prompt cursor</td><td>block cursor blinks</td><td>1.1 s, infinite</td><td>steps(1)</td></tr></table></div>
+
+<div class="card"><h3>Where separation comes from</h3>
+<table class="t"><tr><th style="width:230px">Place</th><th>Technique</th></tr>
+<tr><td>Title bar vs board</td><td>Frosted glass bar with a glossy top line and a soft shadow below; the board is an inset rounded region</td></tr>
+<tr><td>Pane vs pane</td><td>4 px gap on the board, soft shadow on each pane; pane = card tone (light: warm bg0 on the bg1 board)</td></tr>
+<tr><td>Pane title bar vs terminal</td><td>4 px gap; header is a gradient capsule, terminal is an inset well (light: same bg0 as the pane, separated by the inset shadow)</td></tr>
+<tr><td>Prompt block vs terminal</td><td>Tonal step (dark bg0 on bg0_h; light bg1 on bg0) and rounded corners; no border</td></tr>
+<tr><td>Cards, menus, dialogs</td><td>Tonal step + soft drop shadow (light: stronger 10 px / 20 px shadow and a white highlight line)</td></tr>
+<tr><td>Fields, tracks, editors, checkboxes</td><td>Inset shadow + a thin soft ring (visible in the light theme)</td></tr>
+<tr><td>Pills, gel buttons</td><td>Opaque rim in the darker shade of their own color (neutral light: #7c6f64) plus a tinted drop shadow</td></tr>
+<tr><td>Rows in a list or a card</td><td>Fade line (transparent ends) or zebra tint; hover = a plain tonal step</td></tr>
+<tr><td>Side navigation, sidebar, lists</td><td>Darker inset region; the selected row is the Snow Leopard selection bar (blue gradient, full width, inset 2 px, radius 5; gray when inactive); no accent bars anywhere</td></tr>
+<tr><td>Scrolling areas</td><td>Aqua scrollbar: rounded inset-well track, gray gel thumb (blue while dragged), no arrows, thin → wider on hover</td></tr>
+<tr><td>Bars under a panel title</td><td>Soft shadow below the bar (no rule)</td></tr></table></div>
+</div>
+<script src="kit.js"></script>
+<script>document.getElementById('live-sl').addEventListener('click',function(e){var b=e.target.closest('.it');if(!b)return;[].forEach.call(this.querySelectorAll('.it'),function(i){i.classList.toggle('on',i===b)})})</script>
+</body>
+</html>

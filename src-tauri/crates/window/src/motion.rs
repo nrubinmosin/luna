@@ -1,11 +1,50 @@
 //! Motion under ADR-0036: short animations an event starts and that end by
 //! themselves, so an idle window still draws nothing. gpui renders them at
-//! their end at once where `App::reduce_motion` is set (the shots set it);
+//! their end at once where `App::reduce_motion` is set (by the desktop
+//! host in the app, and by the screenshot harness);
 //! the tests, which take frames as they stand, get none at all.
 
 use crate::scale::u;
-use gpui::{Animation, AnimationExt, AnyElement, ElementId, IntoElement, Styled, ease_out_quint};
+use gpui::{Animation, AnimationExt, AnyElement, App, ElementId, IntoElement, Styled, ease_out_quint};
 use std::time::Duration;
+
+/// The kit's curves (the mockups' "Motion" table): CSS's cubic-bezier, from
+/// 0 to 1, as `y` of the `x` given.
+#[derive(Clone, Copy, Debug)]
+pub struct Curve(f32, f32, f32, f32);
+
+/// Movement and fades: cubic-bezier(.2, .7, .2, 1).
+pub const EASE_OUT: Curve = Curve(0.2, 0.7, 0.2, 1.);
+/// Pops and swells, about 8% of overshoot: cubic-bezier(.34, 1.56, .64, 1).
+pub const SPRING: Curve = Curve(0.34, 1.56, 0.64, 1.);
+/// Presses and closings.
+pub const EASE_IN: Curve = Curve(0.42, 0., 1., 1.);
+
+impl Curve {
+    /// The curve's value at time `t` (0 to 1), by Newton's method on `x(s)`.
+    pub fn at(self, t: f32) -> f32 {
+        let t = t.clamp(0., 1.);
+        let Curve(x1, y1, x2, y2) = self;
+        let bez = |a: f32, b: f32, s: f32| 3. * a * (1. - s).powi(2) * s + 3. * b * (1. - s) * s * s + s.powi(3);
+        let dbez = |a: f32, b: f32, s: f32| 3. * a * (1. - s).powi(2) + 6. * (b - a) * (1. - s) * s + 3. * (1. - b) * s * s;
+        let mut s = t;
+        for _ in 0..8 {
+            let err = bez(x1, x2, s) - t;
+            let d = dbez(x1, x2, s);
+            if err.abs() < 1e-4 || d.abs() < 1e-5 {
+                break;
+            }
+            s -= err / d;
+        }
+        bez(y1, y2, s.clamp(0., 1.))
+    }
+}
+
+/// Whether motion is off: the person asked for it so (`App::reduce_motion`),
+/// or the tests, which take frames as they stand.
+pub fn still(cx: &App) -> bool {
+    cfg!(test) || cx.reduce_motion()
+}
 
 /// How long a dialog, a sheet or a panel takes to come in.
 const COME_IN: Duration = Duration::from_millis(180);

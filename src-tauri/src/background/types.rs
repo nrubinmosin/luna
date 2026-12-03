@@ -177,7 +177,7 @@ pub(super) struct Observed {
     pub(super) event_ms: u64,
     /// Codex has said this turn runs on another model than it asked for.
     #[serde(skip)]
-    pub(super) rerouted: bool,
+    pub(super) rerouted: Option<Reroute>,
     /// Luna stopped turn N of it, and why (control.rs `stop_of`): kept past the
     /// next turn's start, which clears `Entry::error`. Not saved: a core
     /// started later tells a cut turn its own way (`cut_short`).
@@ -280,7 +280,7 @@ impl Observed {
     /// A turn's process is up.
     pub(super) fn begin_turn(&mut self) {
         self.generation += 1;
-        self.rerouted = false;
+        self.rerouted = None;
         self.acted = false;
     }
 
@@ -291,6 +291,12 @@ impl Observed {
             self.model = model;
         }
     }
+}
+
+#[derive(Clone)]
+pub(super) enum Reroute {
+    Pending(String),
+    Confirmed,
 }
 
 pub(super) struct Run {
@@ -567,10 +573,10 @@ mod tests {
         let generation = o.generation;
         o.begin_turn();
         o.model = Some("rerouted-to".into());
-        o.rerouted = true;
+        o.rerouted = Some(Reroute::Confirmed);
         o.apply_rollout(generation, Some("asked-for".into()));
         assert_eq!(o.model.as_deref(), Some("rerouted-to"));
-        assert!(o.rerouted, "its own lookup is its own to skip");
+        assert!(o.rerouted.is_some(), "its own lookup is its own to skip");
     }
 
     /// How full the context is, off a transcript and a rollout as Claude Code

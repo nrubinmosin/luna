@@ -19,6 +19,56 @@ pub mod updater;
 pub mod volume;
 pub mod window_state;
 
+/// Opens a directory chosen in the window using the platform file manager.
+#[cfg(not(windows))]
+pub(crate) fn open_directory(dir: &std::path::Path) -> Result<(), String> {
+    let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    std::process::Command::new(program).arg(dir).spawn().map(|_| ()).map_err(|e| format!("{program}: {e}"))
+}
+
+#[cfg(windows)]
+fn directory_request(dir: &windows::core::HSTRING) -> windows::Win32::UI::Shell::SHELLEXECUTEINFOW {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::{Shell::*, WindowsAndMessaging::SW_SHOW};
+    SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("explore"),
+        // A shell item path, supplied separately from any command line.
+        lpFile: PCWSTR(dir.as_ptr()),
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn open_directory(dir: &std::path::Path) -> Result<(), String> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    use windows::Win32::UI::Shell::ShellExecuteExW;
+
+    let dir = windows::core::HSTRING::from(dir.as_os_str());
+    let mut request = directory_request(&dir);
+    // SAFETY: init and uninit are paired on this worker thread. The request
+    // and its strings live through the call.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok().map_err(|why| format!("Explorer: {why}"))?;
+        let opened = ShellExecuteExW(&mut request);
+        CoUninitialize();
+        opened.map_err(|why| format!("Explorer: {why}"))
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn pane_folder_explorer_receives_the_comma_as_part_of_a_single_shell_item() {
+    let path = r"C:\work\notes,archive";
+    let dir = windows::core::HSTRING::from(path);
+    let request = directory_request(&dir);
+    assert!(request.lpParameters.is_null());
+    // SAFETY: the shell item points at the live, NUL-terminated HSTRING.
+    assert_eq!(unsafe { request.lpFile.to_string() }.unwrap(), path);
+}
+
 /// This build's names (identity.rs): the release's, or the test build's,
 /// which runs beside the Luna in use.
 fn identity() -> &'static crate::identity::Identity {

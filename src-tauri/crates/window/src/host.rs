@@ -19,7 +19,13 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 /// A command's answer, or why there is none.
-pub type Answer = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+pub type Answer<T = Value> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
+
+/// A viewer snapshot and a check tied to its admitted folder and file name.
+pub struct FileRead {
+    pub contents: Value,
+    pub modified: Option<Box<dyn Fn() -> Answer + Send + Sync>>,
+}
 
 /// What the window asks of the app: its commands, and the desktop's
 /// services (desktop.rs).
@@ -28,6 +34,11 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
     /// the answer is there, and the window waits for it on a task, never on
     /// its thread.
     fn call(&self, cmd: &str, args: Value) -> Answer;
+
+    fn read_text_file(self: Arc<Self>, path: String) -> Answer<FileRead> {
+        let answer = self.call(cmd::READ_TEXT_FILE, serde_json::json!({ "path": path }));
+        Box::pin(async move { Ok(FileRead { contents: answer.await?, modified: None }) })
+    }
 
     /// Keystrokes, resizes and the window's own settings: handed over on the
     /// window's thread in the order they come, never answered. An error says
@@ -73,6 +84,10 @@ pub mod cmd {
     /// The escapes that put back the terminal modes a session's CLI set:
     /// `{ id }`, answered with a string.
     pub const SESSION_MODES: &str = "session_modes";
+    /// Read-only session details by Luna ID, including a redacted launch record.
+    pub const SESSION_PROPERTIES: &str = "session_properties";
+    /// Open an existing local directory in the desktop file manager.
+    pub const OPEN_SESSION_FOLDER: &str = "open_session_folder";
     /// Input for a session: `{ id, data }`.
     pub const WRITE_SESSION: &str = "write_session";
     /// A session's PTY size: `{ id, cols, rows, pixelWidth, pixelHeight }`,
@@ -116,6 +131,16 @@ pub mod cmd {
     /// name }]`, as `event::PTY_REMOVING` lists them: asked as a core comes
     /// up, a window having heard none of the events before it.
     pub const WORKTREE_REMOVALS: &str = "worktree_removals";
+    /// `{ path }`, answered with `{ text, lineCount, modified, encodingNote }`.
+    pub const READ_TEXT_FILE: &str = "read_text_file";
+    pub const OPEN_TEXT_FILE_FOLDER: &str = "open_text_file_folder";
+    pub const OPEN_TEXT_FILE_EDITOR: &str = "open_text_file_editor";
+    /// `{ id }`: the saved chat's checked launch path, display name and
+    /// whether that path is in a linked worktree.
+    pub const PANE_REPOSITORY: &str = "pane_repository";
+    /// `{ id }`: open the saved chat's checked launch folder. Returns the
+    /// folder description and any error from opening it.
+    pub const OPEN_PANE_FOLDER: &str = "open_pane_folder";
 
     /// Called, each one the host must answer (a test in luna_lib holds its
     /// dispatch to this list).
@@ -127,12 +152,19 @@ pub mod cmd {
         ENSURE_CODEX_SESSION,
         KILL_SESSION,
         SESSION_MODES,
+        SESSION_PROPERTIES,
+        OPEN_SESSION_FOLDER,
         WINDOW_STATE,
         FLUSH_WINDOW_STATE,
         LIST_ACCOUNTS,
         SESSIONS_META,
         SAVED_TITLE,
         WORKTREE_REMOVALS,
+        READ_TEXT_FILE,
+        OPEN_TEXT_FILE_FOLDER,
+        OPEN_TEXT_FILE_EDITOR,
+        PANE_REPOSITORY,
+        OPEN_PANE_FOLDER,
     ];
     /// Sent, each one the host must take (held so by the same test).
     pub const SENT: &[&str] = &[SET_WINDOW_THEME, WRITE_SESSION, RESIZE_SESSION, SAVE_WINDOW_STATE];

@@ -58,26 +58,43 @@ fn models_of(provider: Provider, path: &str) -> Vec<Value> {
 /// wrote there — the screen is no measure, a spinner paints through a hung
 /// call — the model and how full its context is.
 fn chat_signs(pty: &crate::pty::PtyManager, id: &str, provider: Provider) -> crate::background::Signs {
+    chat_signs_at(pty, id, provider, transcript_path(pty, id).as_deref()).0
+}
+
+fn chat_signs_at(
+    pty: &crate::pty::PtyManager,
+    id: &str,
+    provider: Provider,
+    path: Option<&std::path::Path>,
+) -> (crate::background::Signs, Option<String>, Option<String>) {
     let turn_started_at = crate::activity::turn_started_ms(id).and_then(crate::background::iso);
-    let Some(path) = transcript_path(pty, id) else {
-        return crate::background::Signs { turn_started_at, ..Default::default() };
+    let Some(path) = path else {
+        return (crate::background::Signs { turn_started_at, ..Default::default() }, None, None);
     };
-    let last_activity_at = std::fs::metadata(&path)
+    let last_activity_at = std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .and_then(|d| crate::background::iso(d.as_millis() as u64));
-    let resolved_model = match provider {
-        Provider::Claude => crate::claude::session::last_model(&path),
+    let (resolved_model, answered_effort, rerouted_model) = match provider {
+        Provider::Claude => (crate::claude::session::last_model(path), None, None),
         // The rollout names the model a turn is to run on before asking it:
         // the one that answered is the last with tokens spent after it.
-        Provider::Codex => crate::codex::session::answered_model(&path),
+        Provider::Codex => {
+            let turn = crate::codex::session::turn_models(path);
+            let (model, effort) = turn.answered.map_or((None, None), |(model, effort)| (Some(model), effort));
+            (model, effort, turn.rerouted)
+        }
     };
     let folder = pty.probe(id).and_then(|p| p.working_dir());
     let launch = pty.compaction_launch(id, folder);
-    let context = crate::background::Context::read(&path, id, provider, launch.as_ref()).map(|(context, _)| context);
+    let context = crate::background::Context::read(path, id, provider, launch.as_ref()).map(|(context, _)| context);
     let left_running = crate::activity::left_running(id);
-    crate::background::Signs { turn_started_at, last_activity_at, resolved_model, context, left_running, ..Default::default() }
+    (
+        crate::background::Signs { turn_started_at, last_activity_at, resolved_model, context, left_running, ..Default::default() },
+        answered_effort,
+        rerouted_model,
+    )
 }
 
 /// What `luna_session_list` is asked: whose sessions, which of them, how many.
@@ -320,6 +337,182 @@ pub fn session_get(caller: &str, id: &str, all: bool, include: &[String]) -> Res
         }
     }
     Ok(out)
+}
+
+/// Read through the window's core command. The IPC caller supplies an ID, never a path
+/// or settings to interpret, and receives no tokens or unredacted command.
+pub(crate) fn session_properties(id: String) -> Result<Option<luna_window::dto::SessionProperties>, String> {
+    use crate::applied::{PropertyScrub, REDACTED};
+    use luna_window::dto::{custom_property_value, ContextUse, RelatedSession, SessionProperties};
+    if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+        return Err("invalid session ID".into());
+    }
+    let scrub = PropertyScrub::new(&[]);
+    let identifier = |value: &str| scrub.id(value).to_owned();
+    let (known, title, parent, mut children, child_count) = {
+        let r = reg().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(known) = r.known.get(&id).filter(|_| !is_dev(&id)).cloned() else { return Ok(None) };
+        let related = |id: &str| RelatedSession {
+            id: identifier(id),
+            title: r.names.get(id).map(|name| scrub.text(name, 1024).to_owned()).unwrap_or_else(|| identifier(id)),
+            status: None,
+        };
+        let parent = known.parent.as_deref().map(related);
+        let mut children = r.known.iter().filter(|(_, k)| k.parent.as_deref() == Some(&id)).map(|(id, _)| related(id)).collect::<Vec<_>>();
+        children.sort_unstable_by(|a, b| (&a.title, &a.id).cmp(&(&b.title, &b.id)));
+        let child_count = children.len();
+        children.truncate(128);
+        (known, r.names.get(&id).cloned(), parent, children, child_count)
+    };
+    for child in &mut children {
+        use crate::activity::Turn;
+        child.status = crate::activity::turn_state(&child.id).and_then(|state| match state.turn {
+            Turn::Busy => Some("working".into()),
+            Turn::Waiting => Some("waiting".into()),
+            _ => None,
+        });
+    }
+    let pty = crate::pty::manager();
+    let helper = crate::background::helper_properties(&id);
+    let role = helper.as_ref().map_or_else(
+        || {
+            if known.is_persons_chat() {
+                "chat"
+            } else if known.tools {
+                "lead"
+            } else {
+                "helper"
+            }
+        },
+        |h| h.role,
+    );
+    let probe = pty.probe(&id);
+    let transcript = if helper.is_some() { crate::background::transcript(&id) } else { transcript_path(pty, &id) };
+    let conversation = crate::background::session_id(&id)
+        .or_else(|| match known.provider {
+            Provider::Claude => probe.as_ref().and_then(|p| {
+                crate::claude::session::conversation_id(p.pid, p.resume.as_deref(), &p.cwd, p.spawned_at_ms, &p.account_path)
+            }),
+            Provider::Codex => {
+                transcript.as_ref().and_then(|p| crate::codex::session::parse_name(p.file_name()?.to_str()?)).map(|(_, id)| id)
+            }
+        })
+        .or_else(|| known.properties_launch.as_ref().and_then(|(_, launch)| launch.conversation.clone()))
+        .map(|id| identifier(&id));
+    let folder = crate::background::working_dir(&id)
+        .or_else(|| probe.as_ref().and_then(|probe| probe.working_dir()))
+        .or_else(|| probe.as_ref().map(|probe| probe.cwd.clone()))
+        .unwrap_or(known.folder);
+    let (status, _) = if known.provider == Provider::Codex && helper.is_none() {
+        super::ask::state_with_ask(&id, || crate::codex::session::cached_ask(&id, transcript.as_deref()?))
+    } else {
+        state_of(&id)
+    };
+    let turns = crate::activity::turn_state(&id).map(|state| state.turns_ended);
+    let (signs, answered_effort, rerouted_model) = if let Some(helper) = &helper {
+        let mut signs = crate::background::signs(&id).unwrap_or_default();
+        let mut effort = None;
+        if known.provider == Provider::Codex {
+            if let Some(model) = &helper.observed_model {
+                signs.resolved_model = Some(model.clone());
+            } else if let Some((model, turn_effort)) =
+                transcript.as_deref().and_then(|path| crate::codex::session::turn_models(path).answered)
+            {
+                signs.resolved_model = Some(model);
+                effort = turn_effort;
+            } else {
+                signs.resolved_model = None;
+            }
+        }
+        (signs, effort, helper.rerouted_model.clone())
+    } else {
+        chat_signs_at(pty, &id, known.provider, transcript.as_deref())
+    };
+    let id_value = |value: String| identifier(&value);
+    let text = |key| known.settings[key].as_str().filter(|value| !value.is_empty()).map(identifier);
+    let mode = || match known.provider {
+        Provider::Claude => text("permissionMode").map(|mode| match mode.as_str() {
+            "claude" => "Effective mode unavailable — Claude Code uses its own settings".into(),
+            _ => format!("At launch: {mode}"),
+        }),
+        Provider::Codex => {
+            let (approval, sandbox) = (text("approval"), text("sandbox"));
+            if approval.as_deref() == Some("codex") || sandbox.as_deref() == Some("codex") {
+                return Some("Effective mode unavailable — Codex uses its own settings".into());
+            }
+            if approval.is_some() || sandbox.is_some() {
+                Some(format!(
+                    "At launch: {} · {}",
+                    approval.unwrap_or_else(|| "approval unavailable".into()),
+                    sandbox.unwrap_or_else(|| "sandbox unavailable".into())
+                ))
+            } else {
+                None
+            }
+        }
+    };
+    let constraints = super::spawn::constraints_of(&known.settings)
+        .into_iter()
+        .take(128)
+        .map(|c| format!("{} · {}", identifier(&c.from), scrub.text(&c.text, 4096)))
+        .collect();
+    let launch = helper.as_ref().and_then(|h| h.launch.as_ref()).or_else(|| known.properties_launch.as_ref().map(|(_, r)| r.as_ref()));
+    let resolved = launch.and_then(|r| r.resolved_model.clone());
+    let launch_model = resolved.clone().or_else(|| launch.and_then(|r| r.model.clone())).or_else(|| {
+        let value = helper.as_ref().and_then(|h| h.model.as_deref()).or_else(|| known.settings["model"].as_str())?;
+        (!value.is_empty()).then(|| {
+            if known.provider == Provider::Claude && crate::claude::models::ALIASES.contains(&value) {
+                scrub.observed_model(value)
+            } else {
+                custom_property_value("model", value)
+            }
+        })
+    });
+    let launch_effort = launch.and_then(|r| r.effort.clone()).or_else(|| {
+        let value = helper.as_ref().map(|h| h.effort.as_str()).or_else(|| known.settings["effort"].as_str())?;
+        (!value.is_empty()).then(|| custom_property_value("effort", value))
+    });
+    let checkout = crate::checkout::properties(&folder).map(|mut checkout| {
+        checkout.repository = scrub.text(&checkout.repository, 4096).to_owned();
+        checkout.branch = checkout.branch.map(|branch| scrub.text(&branch, 1024).to_owned());
+        checkout
+    });
+    Ok(Some(SessionProperties {
+        title: title.map(|title| scrub.text(&title, 1024).to_owned()),
+        provider: Some(match known.provider {
+            Provider::Claude => luna_window::Provider::Claude,
+            Provider::Codex => luna_window::Provider::Codex,
+        }),
+        account: Some(id_value(known.account)),
+        conversation,
+        role: Some(role.into()),
+        parent,
+        children,
+        child_count,
+        constraints,
+        launch_model,
+        launch_model_comparable: resolved.is_some(),
+        launch_effort,
+        answered_model: signs.resolved_model.map(|value| scrub.observed_model(&value)),
+        answered_effort: answered_effort
+            .map(|value| scrub.observed_effort(&value).map_or_else(|| custom_property_value("effort", &value), str::to_owned)),
+        rerouted_model: rerouted_model.map(|value| scrub.observed_model(&value)),
+        checkout,
+        folder: Some(scrub.text(&folder, 4096).to_owned()),
+        permission: helper.as_ref().and_then(|h| h.mode.clone()).or_else(mode).map(|v| if v.len() <= 256 { v } else { REDACTED.into() }),
+        status: Some(status.into()),
+        started_ms: helper.as_ref().map(|h| h.started_ms).or_else(|| known.properties_launch.as_ref().map(|(started, _)| *started)),
+        turn_started_at: signs.turn_started_at,
+        last_activity: signs.last_activity_at,
+        turns,
+        pid: helper.as_ref().and_then(|h| h.pid).or_else(|| probe.as_ref().and_then(|p| p.pid)),
+        context: signs.context.map(|c| ContextUse { pct: c.pct, tokens: c.tokens, window: c.window, basis: c.basis.into() }),
+        transcript: transcript.map(|p| scrub.text(&p.to_string_lossy(), 4096).to_owned()),
+        tools: Some(known.tools),
+        tools_seen_ms: known.tools_seen_ms,
+        servers: helper.as_ref().and_then(|h| h.servers.clone()),
+        launch: helper.and_then(|h| h.launch).or_else(|| known.properties_launch.map(|(_, record)| (*record).clone())),
+    }))
 }
 
 /// One row of `luna_account_list`: an account agents may spawn on, and its

@@ -229,10 +229,9 @@ impl Render for OrphanLine {
             .py(u(3.))
             .bg(crate::kit::bar(p.attention))
             .text_color(p.on_status)
-            .border_t_1()
-            .border_color(p.frame)
             .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(text))
             .children(buttons);
+        let raise = p.raise;
         let rows = open.then(|| {
             let kill_one = v.kill_one_asked();
             v.orphans()
@@ -257,8 +256,8 @@ impl Render for OrphanLine {
                         .gap(u(8.))
                         .px(u(6.))
                         .py(u(3.))
-                        .border_t_1()
-                        .border_color(p.frame)
+                        .rounded(u(crate::kit::R_WELL))
+                        .hover(move |s| s.bg(raise))
                         .child(
                             div()
                                 .flex()
@@ -275,16 +274,11 @@ impl Render for OrphanLine {
         let mut all = div().id("orphan-line").selector(|| "orphan-line".into()).flex().flex_col().flex_none().child(line);
         if let Some(rows) = rows {
             // Many are rare; past a few the list scrolls rather than take the board.
-            all = all.child(
-                div()
-                    .id("orphan-rows")
-                    .selector(|| "orphan-rows".into())
-                    .max_h(u(160.))
-                    .overflow_y_scroll()
-                    .bg(p.surface)
-                    .text_color(p.text)
-                    .children(rows),
-            );
+            all = all.child(crate::kit::scroll(
+                "orphan-rows",
+                &p,
+                div().selector(|| "orphan-rows".into()).max_h(u(160.)).bg(p.surface).text_color(p.text).children(rows),
+            ));
         }
         all.into_any_element()
     }

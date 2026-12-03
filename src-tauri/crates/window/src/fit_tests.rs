@@ -75,12 +75,9 @@ const WHEEL: f32 = 40.;
 const WHEELS: usize = 400;
 
 /// What a scene must draw whatever it shows: the title bar's and the status
-/// bar's controls (`required`: on macOS the system's traffic lights take the
-/// window's own buttons' place).
+/// bar's controls.
+const CAPTION_BUTTONS: [&str; 3] = ["window-min", "window-max", "window-close"];
 const ALWAYS: &[&str] = &[
-    "window-min",
-    "window-max",
-    "window-close",
     "board-1",
     "board-2",
     "board-3",
@@ -96,10 +93,14 @@ const ALWAYS: &[&str] = &[
     "theme",
     "status-waiting",
     "status-background",
-    "status-accounts",
     "status-power",
-    "status-settings",
 ];
+
+/// AppKit draws its own caption buttons outside GPUI's selector tree.
+fn required_selectors(native_controls: bool) -> impl Iterator<Item = &'static str> {
+    let caption = if native_controls { &[][..] } else { &CAPTION_BUTTONS[..] };
+    ALWAYS.iter().chain(caption).copied()
+}
 
 /// What a scene that opens something (an act, a menu, a click or driver
 /// lines) must then draw, `shows`, or the check would measure the scene
@@ -130,36 +131,73 @@ const OPENS: &[Opens] = &[
     popup("peek", "peek-close", "peek"),
     popup("pane-menu", "menu-delete", "pane-menu"),
     popup("pane-menu-bottom", "menu-delete", "pane-menu"),
+    popup("properties-claude", "session-properties-close", "session-properties"),
+    popup("properties-codex", "session-properties-close", "session-properties"),
+    popup("properties-reroute", "session-properties-close", "session-properties"),
+    popup("properties-state", "props-open-transcript", "session-properties"),
+    popup("properties-command", "props-copy-command", "session-properties"),
+    popup("properties-library", "props-library-entry-0", "session-properties"),
     popup("peek-menu", "menu-delete", "pane-menu"),
-    popup("title-menu", "title-library", "title-menu-list"),
+    popup("title-menu", "title-settings", "title-menu-list"),
+    popup("sidebar-overlay", "new-chat", "sidebar-frame"),
+    popup("sidebar-menu", "sidebar-menu-delete", "sidebar-menu"),
+    popup("sidebar-menu-bottom", "sidebar-menu-delete", "sidebar-menu"),
     opens("sidebar-rename", "rename-input"),
     popup("status-update-panel", "update-install", "update-panel"),
     popup("status-update-unsaved", "update-retry", "update-panel"),
     popup("status-power-panel", "power-disarm", "power-panel"),
     narrow(popup("status-more", "status-update", "status-more-list")),
+    popup("status-accounts-overflow", "status-accounts-more", "status-accounts-list"),
+    popup("status-helper-waiting", "helper-stop-h-ask", "helpers"),
     opens("orphan-ask", "orphans-kill"),
     opens("orphan-list", "orphan-kill-1"),
     opens("orphan-ask-one", "orphan-kill-yes-1"),
     popup("library", "library-close", "library"),
     popup("library-skill", "lib-save", "library"),
     popup("library-instructions", "lib-save", "library"),
-    popup("library-reach", "lib-reach-0", "lib-reach-list"),
-    popup("library-folder", "lib-folder-ins-0", "library"),
-    popup("library-folder-menu", "lib-folder-ins-0-0", "lib-folder-ins-0-list"),
+    popup("library-where", "lib-where-0", "lib-where-list"),
+    popup("library-except", "lib-except-skill-review-0", "lib-except-skill-review-list"),
+    popup("library-preview-account", "lib-preview-account-0", "lib-preview-account-list"),
+    popup("library-preview-role", "lib-preview-role-0", "lib-preview-role-list"),
+    popup("library-preview-where", "lib-preview-where-0", "lib-preview-where-list"),
+    popup("library-create", "lib-create", "lib-create-sheet"),
+    popup("library-split", "lib-save", "library"),
+    popup("library-folder", "lib-folder-remove", "library"),
     popup("library-system", "lib-compare", "library"),
-    popup("library-sync", "lib-sync", "library"),
+    popup("library-overview", "lib-overview-sheet-close", "lib-overview-sheet"),
+    popup("library-problems", "lib-problem-list-close", "lib-problem-list"),
+    popup("library-paused", "lib-confirm-layout", "library"),
+    popup("library-replacement", "lib-confirm-layout", "library"),
+    popup("library-source-missing", "lib-change", "library"),
     popup("settings", "settings-close", "settings"),
+    popup("settings-editor", "settings-editor-input", "settings"),
     popup("settings-chats", "settings-close", "settings"),
     popup("settings-agents", "settings-close", "settings"),
-    popup("settings-clis", "settings-close", "settings"),
     popup("settings-updates", "settings-close", "settings"),
     popup("settings-update-confirm", "update-install", "update-panel"),
-    popup("accounts", "accounts-add", "accounts"),
+    popup("accounts", "accounts-create", "accounts"),
     popup("accounts-add", "accounts-create", "accounts"),
     popup("accounts-parent", "accounts-parent-claude-0", "accounts-parent-claude-list"),
     popup("accounts-rename", "accounts-rename-ok-0", "accounts"),
+    popup("accounts-shared-single", "accounts-parent-codex", "accounts"),
     popup("accounts-delete", "accounts-ask-yes", "accounts-ask"),
     popup("accounts-signin", "login-close", "login"),
+    popup("accounts-editor-json", "config-check", "account-editor"),
+    popup("accounts-editor-toml", "config-check", "account-editor"),
+    popup("accounts-editor-invalid", "config-question-yes", "config-question"),
+    popup("accounts-editor-conflict", "config-overwrite", "account-editor"),
+    popup("accounts-editor-draft", "config-save", "account-editor"),
+    popup("accounts-editor-recovery", "config-copy-draft", "account-editor"),
+    popup("accounts-editor-kept-draft", "config-kept-discard", "config-kept"),
+    popup("viewer-markdown", "viewer-mode-1", "viewer"),
+    popup("viewer-editor", "viewer-open-editor", "viewer"),
+    popup("viewer-markdown-source", "viewer-mode-1", "viewer"),
+    popup("viewer-narrow-board", "viewer-mode-1", "viewer"),
+    popup("viewer-changed", "viewer-reload", "viewer"),
+    popup("viewer-source", "viewer-folder", "viewer"),
+    popup("viewer-binary", "viewer-close", "viewer"),
+    popup("viewer-binary-editor", "viewer-error-editor", "viewer"),
+    popup("viewer-missing", "viewer-close", "viewer"),
     popup("dialog-new-chat", "newchat-create", "newchat"),
     popup("dialog-new-chat-codex", "newchat-create", "newchat"),
     popup("dialog-new-chat-accounts", "newchat-account-0", "newchat-account-list"),
@@ -175,9 +213,9 @@ const OPENS: &[Opens] = &[
     popup("dialog-helpers-idle", "helper-h-done", "helpers"),
     popup("dialog-helpers-watch", "helpers-watch-status", "helpers-watch"),
     popup("dialog-helpers-many", "helper-h-many-13", "helpers"),
-    popup("dialog-helpers-badge", "helper-stop-h-job", "helpers"),
+    popup("dialog-helpers-badge", "helper-stop-h-top", "helpers"),
     popup("dialog-helpers-badge-task", "helper-task-h-ask", "helpers"),
-    popup("dialog-helpers-badge-bottom", "helper-stop-h-job", "helpers"),
+    popup("dialog-helpers-badge-bottom", "helper-stop-h-top", "helpers"),
     popup("dialog-helpers-status", "helper-h-review", "helpers"),
     popup("dialog-crash", "crash-reason", "crash"),
 ];
@@ -221,13 +259,9 @@ impl Reach {
 /// The drop-downs whose face scrolls with what is round it, as `(scene,
 /// face, an item of its list)`: wheeled until the face is cut off by its
 /// view, the list must be gone rather than hang over what is not there.
-/// Each must be scrolled away at one size at least, or the check would pass
-/// on nothing: the library's folder page fits at every size, so the face of
-/// `library-folder-menu` never moves and it is not here.
 const SCROLL_AWAY: &[(&str, &str, &str)] = &[
     ("dialog-new-chat-accounts", "newchat-account", "newchat-account-0"),
     ("dialog-new-chat-models", "newchat-model", "newchat-model-0"),
-    ("library-reach", "lib-reach", "lib-reach-0"),
     ("accounts-parent", "accounts-parent-claude", "accounts-parent-claude-0"),
 ];
 
@@ -242,7 +276,7 @@ enum Kind {
     Squeezed,
     /// Something drawn over its middle takes the click.
     Covered,
-    /// One of `ALWAYS` not drawn.
+    /// A required control not drawn.
     NotDrawn,
     /// Gone once something was scrolled to bring it into view.
     Vanished,
@@ -277,64 +311,9 @@ struct Known {
 }
 
 const KNOWN: &[Known] = &[
-    // The account rows under the question (or the sign-in window) the scene
-    // opens, which takes every wheel while it is up, as it does a person's:
-    // the same rows scroll into view in `accounts` at these sizes.
-    Known {
-        scenes: Scenes::Only(&["accounts-delete", "accounts-signin"]),
-        size: "683x400@1.5",
-        selectors: &[
-            "accounts-agents-1",
-            "accounts-agents-2",
-            "accounts-delete-1",
-            "accounts-delete-2",
-            "accounts-refresh-1",
-            "accounts-refresh-2",
-            "accounts-rename-1",
-            "accounts-rename-2",
-            "accounts-signin-2",
-        ],
-        kind: Kind::Off,
-        why: "rows under the question or the sign-in window",
-    },
-    Known {
-        scenes: Scenes::Only(&["accounts-delete", "accounts-signin"]),
-        size: "853x480@1.5",
-        selectors: &["accounts-agents-2", "accounts-delete-2", "accounts-refresh-2", "accounts-rename-2", "accounts-signin-2"],
-        kind: Kind::Off,
-        why: "rows under the question or the sign-in window",
-    },
     // A drop-down's list hangs where its face was laid out, drawn over the
     // rest (deferred), and closes only on a click outside it: wheeled out of
     // view, the face leaves its list behind.
-    Known {
-        scenes: Scenes::Only(&["accounts-parent"]),
-        size: "853x480@1.5",
-        selectors: &["accounts-parent-claude-0"],
-        kind: Kind::StaysOpen,
-        why: "the parent's list stays with its face scrolled away",
-    },
-    Known {
-        scenes: Scenes::Only(&["accounts-parent"]),
-        size: "683x400@1.5",
-        selectors: &["accounts-parent-claude-0"],
-        kind: Kind::StaysOpen,
-        why: "the parent's list stays with its face scrolled away",
-    },
-    Known {
-        scenes: Scenes::Only(&["library-reach"]),
-        size: "853x480@1.5",
-        selectors: &["lib-reach-0"],
-        kind: Kind::StaysOpen,
-        why: "the reach list stays with its face scrolled away",
-    },
-    Known {
-        scenes: Scenes::Only(&["library-reach"]),
-        size: "683x400@1.5",
-        selectors: &["lib-reach-0"],
-        kind: Kind::StaysOpen,
-        why: "the reach list stays with its face scrolled away",
-    },
     Known {
         scenes: Scenes::Only(&["dialog-new-chat-accounts"]),
         size: "683x400@1.5",
@@ -360,12 +339,7 @@ const KNOWN: &[Known] = &[
     },
 ];
 
-/// Whether `selector`, one of `ALWAYS`, must be drawn on this platform.
-fn required(selector: &str) -> bool {
-    !(cfg!(target_os = "macos") && selector.starts_with("window-"))
-}
-
-/// Whether `selector`, one of `ALWAYS`, is a row of the title bar's Menu in
+/// Whether the required `selector` is a row of the title bar's Menu in
 /// the scene `scene` at `width`, drawn only where the Menu is open: on a
 /// narrow window Clear board and Auto-tile leave the bar for it (title_bar.rs
 /// `NARROW_BELOW`).
@@ -520,13 +494,13 @@ struct Finding {
 }
 
 /// Every selector out of reach in the window of `cx` at `size`, the scene
-/// named `scene`: `candidates` each, and `ALWAYS` not drawn; covered, those
+/// named `scene`: `candidates` each, and required controls not drawn; covered, those
 /// `reach` checks.
 fn out_of_reach(cx: &mut VisualTestContext, scene: &str, candidates: &[&'static str], size: Size<Pixels>, reach: Reach) -> Vec<Finding> {
     let mut out = Vec::new();
     for &selector in candidates {
         let Some(mut b) = cx.debug_bounds(selector) else {
-            if ALWAYS.contains(&selector) && required(selector) && !in_menu(selector, scene, size.width) {
+            if required_selectors(crate::kit::native_controls()).any(|s| s == selector) && !in_menu(selector, scene, size.width) {
                 out.push(Finding { selector, kind: Kind::NotDrawn, why: "not drawn".into() });
             }
             continue;
@@ -552,12 +526,12 @@ fn out_of_reach(cx: &mut VisualTestContext, scene: &str, candidates: &[&'static 
     out
 }
 
-/// The selectors the probes have noted, and `ALWAYS`, in order, each kept
+/// The selectors the probes have noted, and the required controls, in order, each kept
 /// for the life of the program (`debug_bounds` takes its key so) and once.
 fn candidates() -> Vec<&'static str> {
     static KEPT: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
     let mut kept = KEPT.lock().unwrap();
-    let mut all: Vec<&'static str> = ALWAYS.to_vec();
+    let mut all: Vec<&'static str> = required_selectors(crate::kit::native_controls()).collect();
     for s in clips::noted() {
         let s = match kept.get(s.as_str()) {
             Some(&k) => k,
@@ -642,6 +616,23 @@ fn scroll_away(cx: &mut VisualTestContext, face: &'static str, item: &'static st
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn library_split_has_usable_content_at_the_smallest_size(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene = demo::scenes()
+        .into_iter()
+        .find(|scene| scene.name == "library-split" && scene.theme == ThemePref::Light)
+        .expect("Library Split scene");
+    let (_, vcx) = open(cx, &scene, *SIZES.last().unwrap());
+    let panel = vcx.debug_bounds("library").unwrap();
+    for id in ["lib-source-content", "lib-preview-content"] {
+        let content = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} was not drawn"));
+        assert!(content.size.height >= px(64.) && content.size.width >= px(125.), "{id}: {}", rect(content));
+        assert!(panel.contains(&content.origin) && panel.contains(&content.bottom_right()), "{id} is outside Library: {}", rect(content));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppContext) {
     // A sign-in terminal's parser has a thread of its own.
     cx.executor().allow_parking();
@@ -684,7 +675,7 @@ fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppCon
             }
             // The frame is measured above, as it opened.
             let frame = opened.and_then(|o| o.frame);
-            let candidates: Vec<_> = candidates().into_iter().filter(|s| Some(*s) != frame).collect();
+            let candidates: Vec<_> = candidates().into_iter().filter(|s| Some(*s) != frame && !behind_account_popup(frame, s)).collect();
             found.extend(out_of_reach(vcx, scene.name, &candidates, wsize, Reach::of(opened)));
             if let Some(o) = opened
                 && !found.iter().any(|f| f.selector == o.shows && f.kind == Kind::NotOpen)
@@ -734,8 +725,7 @@ fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppCon
             Scenes::Only(names) => names.to_vec(),
         };
         for &scene in &names {
-            // On macOS the window's own buttons are not drawn to be out of reach.
-            for &selector in k.selectors.iter().filter(|s| required(s)) {
+            for &selector in k.selectors {
                 if !known_seen.contains(&(i, scene, selector)) {
                     problems.push(format!("{scene} at {}: {selector} is no longer {:?} ({}); take it off KNOWN", k.size, k.kind, k.why));
                 }
@@ -748,6 +738,45 @@ fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppCon
         }
     }
     assert!(problems.is_empty(), "{} out of reach:\n{}", problems.len(), problems.join("\n"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn accounts_rename_controls_fit_on_a_near_limit_card(cx: &mut TestAppContext) {
+    let scene = demo::scenes().into_iter().find(|s| s.name == "accounts-rename" && s.theme == ThemePref::Light).unwrap();
+    let at = (683., 400., 1.);
+    let (_view, cx) = open(cx, &scene, at);
+    let selectors = ["accounts-rename-ok-0", "accounts-rename-cancel-0"];
+    for selector in selectors {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector} is missing from the rename row");
+    }
+    let opened = OPENS.iter().find(|o| o.scene == scene.name);
+    let findings = out_of_reach(cx, scene.name, &selectors, size(px(at.0), px(at.1)), Reach::of(opened));
+    assert!(findings.is_empty(), "{}", findings.iter().map(|f| f.why.as_str()).collect::<Vec<_>>().join("\n"));
+}
+
+/// The Accounts scene checks the whole scrollable panel. Each child popup
+/// checks the controls it brings forward. Scrolling the panel under a modal
+/// is intentionally blocked, and scrolling away from a menu dismisses it.
+fn behind_account_popup(frame: Option<&str>, selector: &str) -> bool {
+    match frame {
+        Some("accounts-ask") => selector == "accounts" || (selector.starts_with("accounts-") && !selector.starts_with("accounts-ask-")),
+        Some("login" | "account-editor" | "config-question" | "config-kept") => {
+            selector == "accounts"
+                || selector.starts_with("accounts-")
+                || (frame == Some("config-question") && selector.starts_with("config-") && !selector.starts_with("config-question-"))
+        }
+        Some("accounts-parent-claude-list") => selector.starts_with("accounts-") && !selector.starts_with("accounts-parent-claude"),
+        _ => false,
+    }
+}
+
+#[test]
+fn caption_buttons_are_required_when_gpui_draws_them() {
+    for selector in CAPTION_BUTTONS {
+        assert!(required_selectors(false).any(|s| s == selector), "{selector}");
+        assert!(!required_selectors(true).any(|s| s == selector), "{selector}");
+    }
 }
 
 /// A frame with a Send button in it, for the check's own test: the frame on

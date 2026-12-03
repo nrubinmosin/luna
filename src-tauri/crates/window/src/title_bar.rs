@@ -20,8 +20,9 @@
 //! lights stay, in a title bar made transparent over this one, and take the
 //! buttons' place.
 
+use crate::desktop::{self, Keeper};
 use crate::dto::ThemePref;
-use crate::kit::{self, Button, Line, MenuItem, Segment, Segmented, bar as bar_ground, face, menu, tips_on, toggle};
+use crate::kit::{self, Button, Control, Line, MenuItem, Segment, Segmented, face, head, menu, tips_on, toggle};
 use crate::models::{Models, Shell};
 use crate::panels::{self, Panel};
 use crate::scale::{self, u};
@@ -30,8 +31,8 @@ use crate::state::{BOARDS, board_label};
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Bounds, Context, Element, ElementId, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Image, ImageFormat, InspectorElementId,
-    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Position, Render,
+    App, Bounds, Context, Element, ElementId, Entity, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Image, ImageFormat,
+    InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Position, Render,
     StatefulInteractiveElement, Style, Styled, Window, WindowControlArea, canvas, deferred, div, img,
 };
 use std::cell::{Cell, RefCell};
@@ -66,7 +67,6 @@ pub const COMPACT_BELOW: f32 = 980.;
 pub const NARROW_BELOW: f32 = 800.;
 
 /// Room left for macOS's traffic lights, at the bar's left.
-#[cfg(target_os = "macos")]
 const TRAFFIC_LIGHTS: Pixels = gpui::px(72.);
 
 pub struct TitleBar {
@@ -77,6 +77,7 @@ pub struct TitleBar {
     menu: bool,
     /// Where its drag area and window buttons were last laid out.
     pub(crate) controls: Controls,
+    pub(crate) keeper: Option<Entity<Keeper>>,
 }
 
 /// The bar's window control areas as last laid out (window coordinates),
@@ -87,11 +88,28 @@ pub struct TitleBar {
 #[derive(Clone, Default)]
 pub(crate) struct Controls {
     laid: Rc<RefCell<Vec<(WindowControlArea, Bounds<Pixels>)>>>,
+    bottom: Rc<Cell<Pixels>>,
+    applied_height: Rc<Cell<u32>>,
     /// Frames `ControlAreas` has painted, for the tests.
     pub(crate) painted: Rc<Cell<usize>>,
 }
 
 impl Controls {
+    /// Marks the end of the main window's paint, before overlays are drawn.
+    #[cfg(windows)]
+    pub(crate) fn frosted_marker(&self) -> impl IntoElement + use<> {
+        let height = self.applied_height.clone();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                if height.get() > 0 {
+                    gpui_windows::mark_frosted_title_bar(window, height.get());
+                }
+            },
+        )
+        .absolute()
+    }
+
     /// What is laid out now, for the tests.
     #[cfg(test)]
     pub(crate) fn laid(&self) -> Vec<(WindowControlArea, Bounds<Pixels>)> {
@@ -110,7 +128,11 @@ impl Controls {
 /// layout or paint of its own, drawn uncached right after the bar, whose
 /// hitboxes (normal ones, so the bar's own buttons under them still see the
 /// mouse) are the window's control areas.
-pub(crate) struct ControlAreas(pub(crate) Controls);
+pub(crate) struct ControlAreas {
+    pub(crate) controls: Controls,
+    pub(crate) host: Arc<dyn crate::host::Host>,
+    pub(crate) frosted: bool,
+}
 
 impl IntoElement for ControlAreas {
     type Element = Self;
@@ -151,7 +173,7 @@ impl Element for ControlAreas {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let laid = self.0.laid.borrow();
+        let laid = self.controls.laid.borrow();
         laid.iter().map(|&(area, bounds)| (area, window.insert_hitbox(bounds, HitboxBehavior::Normal))).collect()
     }
 
@@ -168,7 +190,11 @@ impl Element for ControlAreas {
         for (area, hitbox) in hitboxes.drain(..) {
             window.insert_window_control_hitbox(area, hitbox);
         }
-        self.0.painted.set(self.0.painted.get() + 1);
+        self.controls.painted.set(self.controls.painted.get() + 1);
+        let height = if self.frosted { (f32::from(self.controls.bottom.get()) * window.scale_factor()).floor() as u32 } else { 0 };
+        if self.controls.applied_height.replace(height) != height {
+            self.host.set_frosted_title_bar(window, height);
+        }
     }
 }
 
@@ -178,14 +204,19 @@ impl TitleBar {
         // Only what the bar shows: a chat's status changing redraws none of it.
         let mut shown = None;
         cx.observe(&models.workspace, move |_, ws, cx| {
-            let s = &ws.read(cx).state;
-            let now = (s.board, s.layout(), s.auto_tile);
+            let ws = ws.read(cx);
+            let s = &ws.state;
+            let now = (s.board, s.layout(), s.auto_tile, ws.prefs().frosted_title_bar);
             if shown.replace(now) != Some(now) {
                 cx.notify();
             }
         })
         .detach();
-        TitleBar { models, renders: 0, menu: false, controls: Controls::default() }
+        TitleBar { models, renders: 0, menu: false, controls: Controls::default(), keeper: None }
+    }
+
+    pub(crate) fn close(&self, window: &mut Window, cx: &mut App) -> bool {
+        desktop::on_close(&self.models.host, self.keeper.as_ref(), window, cx)
     }
 }
 
@@ -212,18 +243,13 @@ impl Render for TitleBar {
         let narrow = scale::width(window) < NARROW_BELOW;
         let tips = tips_on(window);
 
-        let bar = div()
-            .size_full()
-            .flex()
-            .items_center()
-            .gap(u(4.))
-            .px(u(4.))
-            .bg(bar_ground(p.title_bg))
-            .text_color(p.title_fg)
-            .border_b_1()
-            .border_color(p.frame);
-        #[cfg(target_os = "macos")]
-        let bar = bar.pl(TRAFFIC_LIGHTS);
+        let bar =
+            div().size_full().flex().items_center().gap(u(4.)).px(u(4.)).bg(head(&p)).text_color(p.title_fg).shadow(kit::under_bar(&p));
+        let bar = bar.when(self.models.workspace.read(cx).prefs().frosted_title_bar, |bar| {
+            let bottom = self.controls.bottom.clone();
+            bar.relative().child(canvas(move |bounds, _, _| bottom.set(bounds.bottom()), |_, _, _, _| {}).absolute().inset_0())
+        });
+        let bar = bar.when(kit::native_controls(), |bar| bar.pl(TRAFFIC_LIGHTS));
 
         let name = div()
             .flex()
@@ -308,6 +334,7 @@ impl Render for TitleBar {
 
         let panels = self.panels_menu(&p, narrow.then_some(auto_tile), cx);
 
+        let maximized = window.is_maximized();
         bar.child(name)
             .children((!compact).then(|| div().flex_none().child("Board")))
             .child(boards)
@@ -319,13 +346,12 @@ impl Render for TitleBar {
             .child(drag)
             .child(panels)
             .child(theme)
-            .children(window_buttons(&p, &self.controls))
+            .children(window_buttons(&p, &self.controls, maximized, cx))
     }
 }
 
 impl TitleBar {
-    /// The Menu: Library and Accounts. Settings is the status bar's, where
-    /// the page keeps it. On a narrow window (`auto_tile` is then the
+    /// The Menu opens Accounts, Library and Settings. On a narrow window (`auto_tile` is then the
     /// setting's state) Clear board and Auto-tile are its rows too.
     fn panels_menu(&self, p: &Palette, auto_tile: Option<bool>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         // Each line closes the menu, then does its part.
@@ -345,8 +371,9 @@ impl TitleBar {
             ))
         };
         let mut lines = vec![
-            line("title-library", "Library", Rc::new(|window, cx| panels::open(Panel::Library, window, cx))),
             line("title-accounts", "Accounts", Rc::new(|window, cx| panels::open(Panel::Accounts, window, cx))),
+            line("title-library", "Library", Rc::new(|window, cx| panels::open(Panel::Library, window, cx))),
+            line("title-settings", "Settings", Rc::new(|window, cx| panels::open(Panel::Settings, window, cx))),
         ];
         if let Some(on) = auto_tile {
             lines.push(Line::Rule);
@@ -355,12 +382,13 @@ impl TitleBar {
             let ws = self.models.workspace.clone();
             lines.push(line("auto-tile", auto_label(on, false), Rc::new(move |_, cx| ws.update(cx, |w, cx| w.set_auto_tile(!on, cx)))));
         }
-        let list = menu("title-menu-list", p, u(150.), lines).absolute().top(u(kit::H + 4.)).right(u(0.)).on_mouse_down_out(cx.listener(
+        let list = menu("title-menu-list", p, u(176.), lines).absolute().top(u(kit::H + 4.)).right(u(0.)).on_mouse_down_out(cx.listener(
             |this, _, _, cx| {
                 this.menu = false;
                 cx.notify();
             },
         ));
+        let label_color = if self.menu { kit::Gel::primary(p).text } else { kit::Gel::neutral(p).text };
         div()
             .id("title-menu")
             .selector(|| "title-menu".into())
@@ -370,7 +398,11 @@ impl TitleBar {
                 this.menu = !this.menu;
                 cx.notify();
             }))
-            .child(Button::new("", "Menu").on(self.menu).face(p))
+            .child(
+                Button::new("", div().flex().items_center().gap(u(2.)).child("Menu").child(kit::caret(self.menu, label_color, true)))
+                    .on(self.menu)
+                    .face(p),
+            )
             .children(self.menu.then(|| deferred(list).with_priority(1)))
     }
 }
@@ -410,41 +442,37 @@ fn layout_glyph(n: usize) -> String {
 
 /// A layout button's tooltip: what its digit means, and its key.
 fn layout_name(n: usize) -> String {
-    format!("{n} pane{} (Ctrl+Shift+{n})", if n == 1 { "" } else { "s" })
+    format!("{n} pane{} ({})", if n == 1 { "" } else { "s" }, crate::keys::layout_shortcut(n))
 }
 
-/// Minimize, maximize and close, except on macOS, whose own buttons stay.
-fn window_buttons(p: &Palette, controls: &Controls) -> Vec<gpui::AnyElement> {
-    if cfg!(target_os = "macos") {
+/// The custom buttons are hit-test areas on Windows. Linux handles the
+/// clicks here, using the same close handler as the system's close.
+fn window_buttons(p: &Palette, controls: &Controls, maximized: bool, cx: &Context<TitleBar>) -> Vec<gpui::AnyElement> {
+    if kit::native_controls() {
         return Vec::new();
     }
-    let part = |id: &'static str, area: WindowControlArea, label: &'static str| {
-        let face = Button::new("", label);
-        let face = if matches!(area, WindowControlArea::Close) { face.danger() } else { face }.face(p);
-        div()
-            .id(id)
+    let part = |id: &'static str, area: WindowControlArea, which: Control| {
+        kit::control(id, p, which, maximized)
             .selector(move || id.into())
-            .flex_none()
-            .relative()
-            .on_click(move |_, window, _| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 // Windows does these itself, from the hit-test.
                 if !cfg!(windows) {
                     match area {
                         WindowControlArea::Min => window.minimize_window(),
                         WindowControlArea::Max => window.zoom_window(),
-                        WindowControlArea::Close => window.remove_window(),
+                        WindowControlArea::Close => {
+                            this.close(window, cx);
+                        }
                         WindowControlArea::Drag => {}
                     }
                 }
-            })
-            .child(face.w(u(28.)).px_0())
+            }))
             .child(controls.record(area))
             .into_any_element()
     };
     vec![
-        div().w(u(8.)).into_any_element(),
-        part("window-min", WindowControlArea::Min, "–"),
-        part("window-max", WindowControlArea::Max, "□"),
-        part("window-close", WindowControlArea::Close, "×"),
+        part("window-min", WindowControlArea::Min, Control::Minimize),
+        part("window-max", WindowControlArea::Max, Control::Maximize),
+        part("window-close", WindowControlArea::Close, Control::Close),
     ]
 }

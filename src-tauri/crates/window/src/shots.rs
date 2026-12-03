@@ -109,7 +109,12 @@ pub fn run(out: PathBuf, only: String, size: Option<(f32, f32)>, scale: Option<u
                 // scene lays out as it does at 100% and the scale is not held
                 // to the room of the default size (scale.rs `fitted`).
                 let at = scale.map_or(1., |pct| f32::from(pct) / 100.).max(1.);
-                let shot = match open(scene, size.unwrap_or((SIZE.0 * at, SIZE.1 * at)), cx) {
+                let width = match scene.name {
+                    "pane-header-medium" => 894.,
+                    "pane-header-narrow" => 1018.,
+                    _ => SIZE.0,
+                };
+                let shot = match open(scene, size.unwrap_or((width * at, SIZE.1 * at)), cx) {
                     Ok(opened) => {
                         let window = opened.window;
                         // The scene before closes only now: closing the last

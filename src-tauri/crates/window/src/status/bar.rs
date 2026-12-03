@@ -1,21 +1,20 @@
 //! The status bar, the full width of the window at its foot: what the chats
 //! are doing, every account at a glance with its usage meters, the update,
-//! the CLIs' downloads, the power rule, and the way into Settings.
+//! the CLIs' downloads, and the power rule.
 //!
 //! Static: it redraws when what it shows changed, nothing else; the one
 //! number that counts down (the power rule's) is the model's one-second
-//! clock, which runs only while a countdown does. The accounts give up detail
-//! a step at a time as the window narrows (usage.rs `Fit`); the other fields
+//! clock, which runs only while a countdown does. The accounts move into a
+//! popover one pill at a time as the window narrows; the other fields
 //! never shrink. A panel (the power rule, the update's confirmation) opens
 //! upward from the bar, over the board, and closes on Esc or a click away.
 
 use super::dto::CliStatus;
+use super::pills::{self, CELL, Reading};
 use super::power::{self, Kind};
 use super::updates::{self, Tone, Update};
-use super::usage::{self, CELL, Fit, METER_W, Usage};
 use super::vitals::{self, Arm, Popover, Vitals};
-use crate::glow::glow;
-use crate::kit::{self, Button, badge, bar, cast, face, toggle};
+use crate::kit::{self, Button, Tipped, cast, face, head, scroll, toggle};
 use crate::models::Models;
 use crate::scale::{self, u};
 use crate::selector::Selector;
@@ -40,7 +39,13 @@ pub struct StatusBar {
     /// Times rendered, for the tests that hold renders to what changed.
     pub(crate) renders: usize,
     /// The list of what a narrow window leaves out of the bar is open.
-    more: bool,
+    more: Option<More>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum More {
+    Activity,
+    Accounts,
 }
 
 impl StatusBar {
@@ -48,12 +53,12 @@ impl StatusBar {
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
         let vitals = models.status.clone();
         cx.observe(&vitals, |_, _, cx| cx.notify()).detach();
-        StatusBar { models, vitals, renders: 0, more: false }
+        StatusBar { models, vitals, renders: 0, more: None }
     }
 
     /// Closes the panel: Esc, or a click away. True when one was open.
     pub fn close_panel(&mut self, cx: &mut Context<Self>) -> bool {
-        if std::mem::take(&mut self.more) {
+        if self.more.take().is_some() {
             cx.notify();
             return true;
         }
@@ -64,7 +69,13 @@ impl StatusBar {
     /// (the shots').
     #[cfg(any(test, feature = "shots"))]
     pub(crate) fn open_more(&mut self, cx: &mut Context<Self>) {
-        self.more = true;
+        self.more = Some(More::Activity);
+        cx.notify();
+    }
+
+    #[cfg(any(test, feature = "shots"))]
+    pub(crate) fn open_more_accounts(&mut self, cx: &mut Context<Self>) {
+        self.more = Some(More::Accounts);
         cx.notify();
     }
 }
@@ -74,34 +85,11 @@ impl StatusBar {
 /// fill with its text, under the glass.
 fn field(p: &Palette, raised: bool, fill: Option<(Hsla, Hsla)>, content: impl IntoElement) -> Div {
     match (fill, raised) {
-        (Some(_), _) => {
-            let c = kit::capsule(p, fill, true, content);
-            if raised { c.child(glow(u(kit::H / 2.))) } else { c }
-        }
+        (Some(_), true) => kit::capsule_raised(p, fill, true, content),
+        (Some(_), false) => kit::capsule(p, fill, true, content),
         (None, true) => Button::new("", content).face(p),
         (None, false) => kit::well(p, content),
     }
-}
-
-/// A small glossy dot: a status.
-fn dot(p: &Palette, fill: Hsla) -> Div {
-    kit::dot(p, fill, 9.)
-}
-
-/// How full a window is, as a fill: green, then yellow, then red.
-fn limit_fill(p: &Palette, used: f64) -> Hsla {
-    if used >= 0.85 {
-        p.error
-    } else if used >= 0.6 {
-        p.attention
-    } else {
-        p.ok
-    }
-}
-
-/// A window's meter: a sunken track, filled in proportion.
-fn meter(p: &Palette, used: f64) -> Div {
-    div().flex_none().flex().w(u(METER_W)).child(kit::meter(p, Some(used as f32), limit_fill(p, used)))
 }
 
 fn provider_tag(provider: crate::term::paste::Provider) -> &'static str {
@@ -128,69 +116,11 @@ fn cli_text(cli: &CliStatus, compact: bool) -> Option<String> {
 
 /// The least the accounts' field is left before the CLIs' chips say less.
 const ACCOUNTS_MIN: f32 = 160.;
+const POWER_LABEL_MAX: f32 = 240.;
 
-/// The three counts' words, in full and for a narrow window (title_bar.rs
-/// `NARROW_BELOW`), where the bar says them in fewer and gathers the update's
-/// and the CLIs' chips under a "…" button, so that its other controls stay
-/// in reach on the small screens the window is run on and the accounts keep a
-/// field to show in.
-fn count_words(narrow: bool) -> [&'static str; 3] {
-    if narrow { ["work", "wait", "bg"] } else { ["working", "waiting", "background"] }
-}
-
-/// One account as the bar shows it: a dot, its provider, its name, and its
-/// windows as far as `fit` leaves room for.
-fn glance(p: &Palette, a: &Usage, fit: Fit, now_ms: u64) -> Div {
-    let loading = a.sync == usage::Standing::Loading && !a.have_usage;
-    let dot_fill = if loading {
-        p.well
-    } else if a.signed_out() || a.worst() >= 0.85 {
-        p.error
-    } else if a.have_usage {
-        p.ok
-    } else {
-        p.well
-    };
-    let row = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(u(4.))
-        .child(dot(p, dot_fill))
-        .child(badge(p, None, provider_tag(a.provider)))
-        .child(div().font_weight(FontWeight::BOLD).text_color(p.text).child(SharedString::from(a.name.clone())));
-    // Signed-in is only known once an answer is in: until then the account
-    // is loading, not signed out, and an ask that failed says nothing of it.
-    if loading {
-        return row.child(div().text_color(p.text_dim).child("…"));
-    }
-    if a.signed_out() {
-        return row.child(div().text_color(p.text).font_weight(FontWeight::BOLD).child("signed out"));
-    }
-    let windows = usage::shown(a, fit);
-    if windows.is_empty() {
-        return row.child(div().text_color(p.text_dim).child("—"));
-    }
-    let mut row = row;
-    for w in windows {
-        let mut one = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(u(4.))
-            .pl(u(4.))
-            .child(div().text_color(p.text_dim).child(SharedString::from(w.short.clone())));
-        if fit < Fit::NoMeter {
-            one = one.child(meter(p, w.used));
-        }
-        let pct = div().text_color(p.text).child(usage::percent(w));
-        one = one.child(if w.used >= 0.85 { pct.font_weight(FontWeight::BOLD) } else { pct });
-        if fit == Fit::Full && w.reset_at.is_some() {
-            one = one.child(div().text_color(p.text_dim).child(usage::fmt_reset(w.reset_at.as_deref(), now_ms)));
-        }
-        row = row.child(one);
-    }
-    row
+/// The chat counts shorten at narrow widths. Helper pills keep their labels.
+fn count_words(narrow: bool) -> [&'static str; 2] {
+    if narrow { ["work", "wait"] } else { ["working", "waiting"] }
 }
 
 /// About how wide a chip with `text` is, in pixels.
@@ -214,21 +144,32 @@ impl Render for StatusBar {
         let width = scale::width(window);
         let narrow = width < NARROW_BELOW;
         let words = count_words(narrow);
+        let tips = kit::tips_on(window);
+        let pad = if narrow { 6. } else { 10. };
+        let gap = if narrow { 5. } else { 8. };
 
-        // The three counts: filled while there is something, a plain reading
-        // while there is not.
-        // A count is always a capsule: its status's color, gray at nought.
-        let loud = |n: usize, fill: Hsla| Some(if n > 0 { (fill, p.on_status) } else { (p.surface, p.text_dim) });
-        let working = field(&p, false, loud(counts.working, p.ok), format!("{} {}", counts.working, words[0]));
+        // The chat counts keep their shortcut to the next waiting chat.
+        let count = |n: usize, fill: Hsla, label: String| {
+            div().flex().flex_none().items_center().gap(u(5.)).child(kit::dot(&p, if n > 0 { fill } else { p.text_dim }, 7.)).child(label)
+        };
+        let work_label = format!("{} {}", counts.working, words[0]);
+        let wait_label = format!("{} {}", counts.waiting, words[1]);
+        let idle_label = format!("{} idle", counts.idle);
+        let working = count(counts.working, p.info, work_label.clone());
         let waiting = {
             let ws = ws.clone();
             div()
                 .id("status-waiting")
                 .selector(|| "status-waiting".into())
                 .flex_none()
+                .cursor_pointer()
                 .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.next_waiting(cx)))
-                .child(field(&p, true, loud(counts.waiting, p.attention), format!("{} {}", counts.waiting, words[1])))
+                .child(count(counts.waiting, p.attention, wait_label.clone()))
         };
+        let idle = count(counts.idle, p.ok, idle_label.clone());
+        let helpers = v.helpers();
+        let (helper_work_label, helper_wait_label) = helpers.labels(false);
+        let (helper_working, helper_waiting) = kit::helper_pills(&p, helper_work_label.clone(), helper_wait_label.clone(), true);
         let background = {
             let seam = seams.helpers.clone();
             div()
@@ -242,11 +183,36 @@ impl Render for StatusBar {
                     Some(seam) => seam(window, cx),
                     None => log::warn!("background helpers: their popover is not in this build yet"),
                 })
-                .child(field(&p, true, loud(counts.background, p.info), format!("{} {}", counts.background, words[2])))
+                .tip(tips, &p, vec![format!("{} background helpers working", helpers.working).into()])
+                .child(helper_working)
         };
+        const WAITING_HELPERS: &str = "status-helpers-waiting";
+        let waiting_helpers = helper_waiting.map(|pill| {
+            div()
+                .id(WAITING_HELPERS)
+                .selector(|| WAITING_HELPERS.into())
+                .flex_none()
+                .relative()
+                .child(crate::dialogs::opener(crate::dialogs::STATUS, WAITING_HELPERS))
+                .on_click(|_, window, cx| crate::dialogs::open_waiting_helpers_from(None, WAITING_HELPERS, window, cx))
+                .tip(tips, &p, vec![format!("{} helpers waiting for you", helpers.waiting).into()])
+                .child(pill)
+        });
+        let counts_w = [&work_label, &wait_label, &idle_label, &helper_work_label]
+            .into_iter()
+            .chain(helper_wait_label.iter())
+            .map(|s| chip_w(s))
+            .sum::<f32>();
+        let count_slots = 4 + usize::from(waiting_helpers.is_some());
 
         // The update, the CLIs' downloads, the power rule, in the order of
         // how rarely they speak.
+        let chip = v.power_chip();
+        let full_power_width = chip_w(&chip.text).min(POWER_LABEL_MAX + 18.);
+        let failed = v.cancel_failed().is_some() && matches!(chip.kind, Kind::Countdown | Kind::Armed);
+        let power_action = chip.kind == Kind::Countdown || failed;
+        let power_action_w = if power_action { 60. } else { 0. };
+        let overflow_w = if v.accounts().is_empty() { 0. } else { pills::overflow_width(v.accounts().len()) };
         let mut chips: Vec<AnyElement> = Vec::new();
         let mut reserve = 0.;
         if let Some((tone, text)) = updates::chip(v.phase()) {
@@ -272,12 +238,11 @@ impl Render for StatusBar {
         // CLIs' chips say less: the bar's controls stay in reach at the
         // window's minimum width with every chip up.
         let compact = {
-            let counts_w: f32 =
-                [counts.working, counts.waiting, counts.background].iter().zip(words).map(|(n, word)| chip_w(&format!("{n} {word}"))).sum();
-            let others = updates::chip(v.phase()).map_or(0., |(_, t)| chip_w(&t)) + chip_w(&v.power_chip().text) + 60.;
+            let others = reserve + full_power_width + power_action_w;
             let clis: f32 = v.clis().iter().filter_map(|c| cli_text(c, false)).map(|t| chip_w(&t)).sum();
             // A narrow bar has them under its "…" button, in words.
-            !narrow && width - 4. - counts_w - others - clis - chip_w("Settings") - 4. * 12. - 28. < ACCOUNTS_MIN
+            let gaps = gap * (count_slots + 5) as f32;
+            !narrow && width - 2. * pad - counts_w - others - clis - gaps < ACCOUNTS_MIN
         };
         for cli in v.clis() {
             let Some(provider) = cli.provider else { continue };
@@ -316,17 +281,24 @@ impl Render for StatusBar {
         }
 
         // What a narrow window leaves out of the bar: the list under "…".
-        let hidden = if narrow { std::mem::take(&mut chips) } else { Vec::new() };
+        let base = 2. * pad + counts_w + power_action_w;
+        let hide_activity = narrow || base + reserve + full_power_width + overflow_w + gap * (count_slots + chips.len() + 2) as f32 > width;
+        let hidden = if hide_activity { std::mem::take(&mut chips) } else { Vec::new() };
         if !hidden.is_empty() {
             reserve = chip_w("…");
         }
-        let chip = v.power_chip();
+        let activity_slots = chips.len() + usize::from(!hidden.is_empty());
+        let fixed = base + reserve + gap * (count_slots + activity_slots + 2) as f32;
+        // Keep the full helper labels and the account overflow control in
+        // reach. A long power reading can use less space and show its full
+        // text on hover.
+        let power_label_max = (width - fixed - overflow_w - 18.).clamp(32., POWER_LABEL_MAX);
+        let power_width = chip_w(&chip.text).min(power_label_max + 18.);
         let power_fill = match chip.kind {
             Kind::Countdown | Kind::Armed => Some((p.attention, p.on_status)),
             Kind::Awake => Some((p.ok, p.on_status)),
             Kind::Idle | Kind::Unknown => None,
         };
-        reserve += chip_w(&chip.text);
         let mut power_chip = div().flex().flex_none().items_center().gap(u(3.)).child({
             let vitals = vitals.clone();
             div()
@@ -334,13 +306,12 @@ impl Render for StatusBar {
                 .selector(|| "status-power".into())
                 .flex_none()
                 .on_click(move |_, _, cx| vitals.update(cx, |v, cx| v.open_popover(Popover::Power, cx)))
-                .child(field(&p, true, power_fill, chip.text.clone()))
+                .tip(tips && chip_w(&chip.text) > power_width, &p, vec![chip.text.clone().into()])
+                .child(field(&p, true, power_fill, div().max_w(u(power_label_max)).truncate().child(chip.text.clone())))
         });
         // Cancel while it counts down; Retry, armed or counting, after a
         // Cancel that did not reach the core.
-        let failed = v.cancel_failed().is_some() && matches!(chip.kind, Kind::Countdown | Kind::Armed);
-        if chip.kind == Kind::Countdown || failed {
-            reserve += 60.;
+        if power_action {
             let vitals = vitals.clone();
             let (id, label) = if failed { ("status-power-retry", "Retry") } else { ("status-power-cancel", "Cancel") };
             power_chip = power_chip.child(
@@ -353,55 +324,36 @@ impl Render for StatusBar {
             );
         }
         if !hidden.is_empty() {
-            chips.push(self.more_menu(&p, hidden, cx));
+            let list = || div().flex().flex_col().items_start().gap(u(4.)).children(hidden);
+            chips.push(self.more_menu(&p, More::Activity, "…".into(), list, cx));
         }
         chips.push(power_chip.into_any_element());
 
-        let settings = {
-            let seam = seams.settings.clone();
-            div()
-                .id("status-settings")
-                .selector(|| "status-settings".into())
-                .flex_none()
-                .on_click(move |_, window, cx| match &seam {
-                    Some(seam) => seam(window, cx),
-                    None => log::warn!("settings: the panels are not in this build yet"),
-                })
-                .child(face(&p, "Settings"))
-        };
-
-        // The accounts take what the rest leaves.
-        let fixed = [counts.working, counts.waiting, counts.background]
-            .iter()
-            .zip(words)
-            .map(|(n, word)| chip_w(&format!("{n} {word}")))
-            .sum::<f32>()
-            + reserve
-            + chip_w("Settings")
-            + 4. * (chips.len() as f32 + 6.);
-        // The accounts' own field has its bevel and padding, and the estimate errs short.
-        let room = (width - 4. - fixed - 28.).max(0.);
-        let accounts_el = if !v.accounts_loaded() {
-            div()
-        } else if v.accounts().is_empty() {
-            div().text_color(p.text_dim).child("No accounts yet - click to add one")
-        } else {
-            let fit = usage::fit_in(v.accounts(), room, now);
-            div().flex().items_center().gap(u(12.)).overflow_hidden().children(v.accounts().iter().map(|a| glance(&p, a, fit, now)))
-        };
-        // A click on them is the way into the Accounts window, as the page's
-        // was: sign in, limits, agents, settings.
-        let accounts = div()
-            .id("status-accounts")
-            .selector(|| "status-accounts".into())
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .on_click(|_, window, cx| crate::panels::open(crate::panels::Panel::Accounts, window, cx))
-            .child(field(&p, true, None, accounts_el).w_full());
-
         // A panel stands on the bar and no taller than the window above it.
         let max_h = window.viewport_size().height - height() - u(8.);
+        // Pack whole account pills into what the other controls leave.
+        let room = (width - fixed - power_width).max(0.);
+        let readings: Vec<_> = v.accounts().iter().map(|a| Reading::new(a, v.agents_blocked(a), now)).collect();
+        let widths: Vec<_> = readings.iter().map(Reading::width).collect();
+        let visible = pills::visible(&widths, room);
+        let (shown, overflow) = readings.split_at(visible);
+        let account_more = (!overflow.is_empty()).then(|| {
+            let body = || {
+                let width = overflow.iter().map(Reading::width).fold(0., f32::max);
+                let list = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .p(u(3.))
+                    .gap(u(pills::GAP))
+                    .children(overflow.iter().enumerate().map(|(i, a)| a.pill(&p, now, tips, visible + i)));
+                div().flex().flex_col().w(u(width + 24.)).max_h(max_h - u(16.)).child(scroll("status-accounts-scroll", &p, list))
+            };
+            self.more_menu(&p, More::Accounts, pills::overflow_label(overflow.len()), body, cx)
+        });
+
         let panel = match v.popover() {
             Some(Popover::Power) => Some(self.power_panel(&p, v, max_h, cx)),
             Some(Popover::Update) => Some(self.update_panel(&p, v, max_h, cx)),
@@ -413,18 +365,26 @@ impl Render for StatusBar {
             .size_full()
             .flex()
             .items_center()
-            .gap(u(4.))
-            .px(u(2.))
-            .bg(bar(p.surface))
+            .gap(u(gap))
+            .px(u(pad))
+            .bg(head(&p))
             .text_color(p.text)
-            .border_t_1()
-            .border_color(p.frame)
             .child(working)
             .child(waiting)
+            .child(idle)
             .child(background)
-            .child(accounts)
+            .children(waiting_helpers)
+            .child(div().flex_1().min_w_0())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(pills::GAP))
+                    .children(shown.iter().enumerate().map(|(i, a)| a.pill(&p, now, tips, i)))
+                    .children(account_more),
+            )
             .children(chips)
-            .child(settings)
             .children(panel.map(|panel| deferred(panel).with_priority(1)))
     }
 }
@@ -451,14 +411,12 @@ fn panel_frame(
         .max_h(max_h)
         .flex()
         .flex_col()
-        .bg(p.surface)
+        .bg(p.board)
         .text_color(p.text)
         // Not clipped: a frame that cut its body would hide what scrolls
         // into its last pixels; its bar is rounded to match instead.
         .rounded(u(kit::R_FRAME))
-        .border_1()
-        .border_color(p.frame)
-        .shadow(cast())
+        .shadow(cast(p))
         .occlude()
         .child(
             div()
@@ -469,59 +427,72 @@ fn panel_frame(
                 .pl(u(10.))
                 .pr(u(5.))
                 .h(u(26.))
-                .bg(bar(p.title_bg))
-                .rounded_t(u(kit::R_FRAME - 1.))
+                .bg(head(p))
+                .rounded_t(u(kit::R_FRAME))
                 .text_color(p.title_fg)
-                .border_b_1()
-                .border_color(p.frame)
+                .shadow(kit::under_bar(p))
                 .font_weight(FontWeight::BOLD)
                 .child(div().flex_1().child(SharedString::from(title.to_owned())))
                 .child(kit::close_box(format!("{id}-close"), p, close)),
         )
-        .child(div().id(SharedString::from(format!("{id}-body"))).flex_1().min_h_0().overflow_y_scroll().child(body.p(u(8.)).gap(u(6.))))
+        .child(scroll(SharedString::from(format!("{id}-body")), p, div().flex_1().min_h_0().child(body.p(u(8.)).gap(u(6.)))))
 }
 
 impl StatusBar {
-    /// The "…" button of a narrow bar and, open, the list of `hidden`, the
-    /// chips the window has no room for.
-    fn more_menu(&self, p: &Palette, hidden: Vec<AnyElement>, cx: &Context<Self>) -> AnyElement {
+    /// The overflow button and its list of items that the bar could not fit.
+    fn more_menu(&self, p: &Palette, which: More, label: String, body: impl FnOnce() -> Div, cx: &Context<Self>) -> AnyElement {
+        let (button, frame) = match which {
+            More::Activity => ("status-more", "status-more-list"),
+            More::Accounts => ("status-accounts-more", "status-accounts-list"),
+        };
+        let open = self.more == Some(which);
+        let face = match which {
+            More::Activity => Button::new("", label).on(open).face(p),
+            More::Accounts if open => {
+                let gel = kit::Gel::primary(p);
+                kit::capsule_gel(p, gel, gel.text, true, true, label)
+            }
+            More::Accounts => kit::capsule_raised(p, None, true, label),
+        };
         let toggle = div()
-            .id("status-more")
-            .selector(|| "status-more".into())
+            .id(button)
+            .selector(move || button.into())
             .flex_none()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.more = !this.more;
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.more = (this.more != Some(which)).then_some(which);
                 cx.notify();
             }))
-            .child(Button::new("", "…").on(self.more).face(p));
-        // The chips' own clicks come first; whichever it is, the list is done.
+            .child(face);
         let list = div()
-            .id("status-more-list")
-            .selector(|| "status-more-list".into())
+            .id(frame)
+            .selector(move || frame.into())
             .absolute()
             .bottom(u(kit::H + 4.))
             .right(u(0.))
             .flex()
             .flex_col()
             .items_start()
-            .gap(u(4.))
             .p(u(6.))
-            .bg(p.surface)
-            .rounded(u(kit::R_FRAME - 1.))
-            .border_1()
-            .border_color(p.frame)
-            .shadow(cast())
+            .bg(p.board)
+            .rounded(u(kit::R_FRAME))
+            .shadow(cast(p))
             .occlude()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.more = false;
-                cx.notify();
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                if this.more == Some(which) {
+                    this.more = None;
+                    cx.notify();
+                }
             }))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.more = false;
-                cx.notify();
-            }))
-            .children(hidden);
-        div().relative().flex_none().child(toggle).children(self.more.then(|| deferred(list).with_priority(1))).into_any_element()
+            // Activity rows carry actions. Account rows are readings.
+            .when_clickable(which == More::Activity, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| {
+                    this.more = None;
+                    cx.notify();
+                }))
+            })
+            .children(open.then(body));
+        div().relative().flex_none().child(toggle).children(open.then(|| deferred(list).with_priority(1))).into_any_element()
     }
 
     fn act(
@@ -705,33 +676,31 @@ impl StatusBar {
                 // (`Confirmation::stops`), none where they keep running.
                 let stops = power::stopping(v.power(), &seen.stops(), |id| v.chat_name(id, cx));
                 if !stops.is_empty() {
-                    body = body.child(
-                        div()
-                            .id("update-sessions")
-                            .selector(|| "update-sessions".into())
-                            .flex()
-                            .flex_col()
-                            .max_h(u(140.))
-                            .overflow_y_scroll()
-                            .pl(u(8.))
-                            .children(stops.into_iter().map(|(busy, line)| {
+                    body = body.child(scroll(
+                        "update-sessions",
+                        p,
+                        div().selector(|| "update-sessions".into()).flex().flex_col().max_h(u(140.)).pl(u(8.)).children(
+                            stops.into_iter().map(|(busy, line)| {
                                 let row = div().child(SharedString::from(line));
                                 if busy { row.font_weight(FontWeight::BOLD).text_color(p.text) } else { row.text_color(p.text_dim) }
-                            })),
-                    );
+                            }),
+                        ),
+                    ));
                 }
                 if let Some(notes) = offer.notes.as_ref().filter(|n| !n.trim().is_empty()) {
-                    body = body.child(
+                    body = body.child(scroll(
+                        "update-notes",
+                        p,
                         div()
-                            .id("update-notes")
                             .selector(|| "update-notes".into())
                             .max_h(u(140.))
-                            .overflow_y_scroll()
-                            .p(u(4.))
+                            .p(u(6.))
+                            .rounded(u(kit::R_WELL))
                             .bg(p.well)
+                            .shadow(kit::sunk_deep(p))
                             .text_color(p.text)
                             .child(SharedString::from(notes.trim().to_owned())),
-                    );
+                    ));
                 }
                 // A panel that cannot say which sessions run offers no
                 // install: its click would go on a word it did not give.

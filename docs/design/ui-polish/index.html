@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Luna UI polish · mockups</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="kit.css">
+<style>
+.page{max-width:900px;margin:30px auto;padding:0 14px}
+.cardlink{display:block;text-decoration:none;color:var(--text);padding:12px 14px;border-radius:10px;background:var(--card);margin-bottom:10px;box-shadow:inset 0 1px 0 var(--hi),0 1px 2px var(--sh1),0 8px 18px -10px var(--sh2)}
+.cardlink:hover{background:var(--raise)}
+.cardlink b{color:var(--accent)}
+.cardlink .d{color:var(--dim);margin-top:2px}
+</style>
+</head>
+<body>
+<header class="mk"><b>Luna UI polish · mockups</b><span class="dim">Gruvbox hard · static · every page has the dark / light toggle</span><span class="grow"></span><button class="btn" data-themebtn>Theme</button></header>
+<div class="page">
+<p class="t2" style="margin-bottom:14px">Every page links <code>kit.css</code> and <code>kit.js</code> from this folder: one design code (buttons, pills, segmented, dropdown, field, checkbox, toggle, stepper, card, list row, note, alert). Keep the files together.</p>
+<a class="cardlink" href="kit.html"><b>kit.html</b> · the UI kit<div class="d">The one set of controls, tokens, radius ladder and the rule against hard separators. Everything else uses these.</div></a>
+<a class="cardlink" href="shell.html"><b>shell.html</b> · the whole window<div class="d">Title bar with one Menu, sidebar strip / pin / hover overlay, chat pane title bar with pills, status bar with account pills.</div></a>
+<a class="cardlink" href="settings.html"><b>settings.html</b> · Settings<div class="d">General, Chats, Agents, Updates; cards with one row layout.</div></a>
+<a class="cardlink" href="accounts.html"><b>accounts.html</b> · Accounts<div class="d">Everything about accounts, settings-file editor with its states, shared settings, accounts folder.</div></a>
+<a class="cardlink" href="library.html"><b>library.html</b> · Library<div class="d">Placement of instructions and skills by account and folder, files, system texts, with a why-preview.</div></a>
+<a class="cardlink" href="properties.html"><b>properties.html</b> · Session properties<div class="d">Identity, launch (what Luna applied), state, MCP and library for one session; opened from a pane's "…" menu or a chat-list row. Two demo states: a Claude chat in a worktree, a Codex helper with a failed MCP server.</div></a>
+<a class="cardlink" href="viewer.html"><b>viewer.html</b> · File viewer<div class="d">Ctrl+click a path in a terminal; Markdown rendered, text with line numbers, binary / missing states.</div></a>
+</div>
+<script src="kit.js"></script>
+</body>
+</html>

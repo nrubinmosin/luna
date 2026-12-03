@@ -59,13 +59,18 @@ fn not_toml(path: &Path, text: &str, e: &toml_edit::TomlError) -> String {
 /// `not_toml` without the path, for a text whose file the caller names:
 /// "does not parse as TOML (line L, column C)", nothing of the text.
 pub(crate) fn toml_unparsed(text: &str, e: &toml_edit::TomlError) -> String {
-    let Some(at) = e.span().map(|s| s.start.min(text.len())) else {
+    let Some((line, column)) = toml_error_position(text, e) else {
         return "does not parse as TOML".into();
     };
-    let before = text.get(..at).unwrap_or(text);
+    format!("does not parse as TOML (line {line}, column {column})")
+}
+
+pub(crate) fn toml_error_position(text: &str, e: &toml_edit::TomlError) -> Option<(usize, usize)> {
+    let at = e.span()?.start.min(text.len());
+    let before = &text[..text.floor_char_boundary(at)];
     let line = before.matches('\n').count() + 1;
     let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-    format!("does not parse as TOML (line {line}, column {column})")
+    Some((line, column))
 }
 
 #[cfg(test)]

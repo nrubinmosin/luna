@@ -158,6 +158,7 @@ impl HelpersView {
         layer: WeakEntity<DialogLayer>,
         chat: Option<String>,
         opener: Option<String>,
+        tab: Option<Tab>,
         cx: &mut Context<Self>,
     ) -> HelpersView {
         let host = models.host.clone();
@@ -199,7 +200,7 @@ impl HelpersView {
             whole: HashSet::new(),
             all: Vec::new(),
             loaded: false,
-            tab: None,
+            tab,
             error: None,
             watching: None,
             handing: None,
@@ -238,7 +239,11 @@ impl HelpersView {
         let helper = self.all.iter().find(|h| h.id == id).cloned();
         match (what, helper) {
             ("tab", _) => {
-                self.tab = Some(if id == "idle" { Tab::Idle } else { Tab::Working });
+                self.tab = Some(match id {
+                    "idle" => Tab::Idle,
+                    "waiting" => Tab::Waiting,
+                    _ => Tab::Working,
+                });
                 cx.notify();
             }
             ("task", _) => self.toggle_task(id, cx),
@@ -750,52 +755,52 @@ impl HelpersView {
         Names::new(ws.state.chats().map(|c| (c.id.as_str(), c.name.as_str())), &self.all)
     }
 
-    /// The list: its two tabs, and a card for each helper in the one chosen.
+    /// The list: its tabs, and a card for each helper in the one chosen.
     fn list_frame(&self, p: &Palette, cx: &Context<Self>) -> gpui::Stateful<Div> {
         let close = self.act(cx, |v, window, cx| {
             let _ = v.layer.update(cx, |l, cx| l.close(window, cx));
         });
         let helpers = self.shown();
         let tab = self.tab.unwrap_or_else(|| rows::default_tab(&helpers));
-        let (working, idle) = (rows::in_tab(&helpers, Tab::Working), rows::in_tab(&helpers, Tab::Idle));
         let tabs = ui::segmented(
             "helpers-tabs",
             p,
-            vec![
-                (
-                    SharedString::from(format!("Working {}", working.len())),
-                    tab == Tab::Working,
-                    self.act(cx, |v, _, cx| {
-                        v.tab = Some(Tab::Working);
-                        cx.notify();
-                    }),
-                ),
-                (
-                    SharedString::from(format!("Idle {}", idle.len())),
-                    tab == Tab::Idle,
-                    self.act(cx, |v, _, cx| {
-                        v.tab = Some(Tab::Idle);
-                        cx.notify();
-                    }),
-                ),
-            ],
+            [(Tab::Working, "Working"), (Tab::Waiting, "Waiting"), (Tab::Idle, "Idle")]
+                .into_iter()
+                .map(|(choice, label)| {
+                    (
+                        SharedString::from(format!("{label} {}", rows::in_tab(&helpers, choice).len())),
+                        tab == choice,
+                        self.act(cx, move |v, _, cx| {
+                            v.tab = Some(choice);
+                            cx.notify();
+                        }),
+                    )
+                })
+                .collect(),
             true,
         );
-        let shown = if tab == Tab::Working { working } else { idle };
+        let shown = rows::in_tab(&helpers, tab);
         let now = now_ms();
         let names = self.names(cx);
         // The list gives way to a short window and scrolls, so its last card
         // stays in reach.
-        let mut list = div().id("helpers-rows").flex().flex_col().gap(u(6.)).min_h_0().max_h(u(420.)).overflow_y_scroll();
+        let mut list = div().flex().flex_col().gap(u(6.)).min_h_0().max_h(u(420.));
         if !self.loaded {
             list = list.child(ui::note(p, "Asking the core for the helpers..."));
         } else if shown.is_empty() {
-            list = list.child(ui::note(p, if tab == Tab::Working { "None at work." } else { "None idle." }));
+            let note = match tab {
+                Tab::Working => "None at work.",
+                Tab::Waiting => "None waiting for you.",
+                Tab::Idle => "None idle.",
+            };
+            list = list.child(ui::note(p, note));
         }
         for h in shown {
             list = list.child(self.card(p, h, now, &names, cx));
         }
-        let mut body = div().flex().flex_col().flex_1().min_h_0().gap(u(6.)).p(u(8.)).child(tabs).child(list);
+        let mut body =
+            div().flex().flex_col().flex_1().min_h_0().gap(u(6.)).p(u(8.)).child(tabs).child(ui::scroll("helpers-rows", p, list));
         if let Some(e) = &self.error {
             body = body.child(ui::alert(p, Tone::Trouble, e.clone()));
         }
@@ -938,17 +943,7 @@ impl HelpersView {
         if w.passed_over {
             head.push_str(" · earlier parts and very long entries not read");
         }
-        let mut messages = div()
-            .id("helpers-watch-messages")
-            .flex()
-            .flex_col()
-            .gap(u(8.))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&w.scroll)
-            .bg(p.well)
-            .p(u(6.));
+        let mut messages = div().flex().flex_col().gap(u(8.)).flex_1().min_h_0().bg(p.well).p(u(6.));
         if w.messages.is_empty() && !w.loading {
             messages = messages.child(ui::note(p, "Nothing in its conversation yet."));
         }
@@ -982,7 +977,7 @@ impl HelpersView {
             .when_some(marks, |body, marks| {
                 body.child(div().id("helpers-watch-marks").selector(|| "helpers-watch-marks".into()).text_color(p.text_dim).child(marks))
             })
-            .child(messages);
+            .child(ui::scroll("helpers-watch-messages", p, messages).tracked(&w.scroll));
         ui::frame(p, "helpers-watch", format!("{} - read-only", w.name), u(760.), close, body).h(u(560.))
     }
 }

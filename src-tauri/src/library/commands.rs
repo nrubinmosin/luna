@@ -10,29 +10,68 @@ pub fn library_overview() -> Result<Overview, String> {
 }
 
 /// Lays the library out: everything that needs no asking.
-pub fn library_sync() -> Result<Overview, String> {
-    overview(true)
+pub fn library_sync(confirmation: Option<String>) -> Result<Overview, String> {
+    let _guard = lock()?;
+    overview_confirming(true, confirmation.as_deref().map(Confirmation::Token))
 }
 
 /// A pass as Sync makes one, for a caller that only needs it done. A file
 /// changed in the library by another program — a model improving a skill
 /// there — is seen by no window, and the accounts would keep the old copy
 /// until a click in it.
-pub fn lay_out(when: &str) {
+fn laid_out(when: &str) -> Option<Overview> {
     match overview(true) {
-        Err(e) => crate::log::warn("library", &format!("laying the library out {when}: {e}")),
+        Err(e) => {
+            crate::log::warn("library", &format!("laying the library out {when}: {e}"));
+            None
+        }
         // No window sees what a start's pass could not do (a backup that
         // would not write, so a changed copy not written over): the log says
         // each place once a run, as long as it stays so.
         Ok(o) => {
+            if let Some(problem) = &o.source_problem {
+                if failure_is_news(&o.root, problem) {
+                    crate::log::warn("library", &format!("laying the library out {when}: {problem}"));
+                }
+                return None;
+            }
+            if let Some(pending) = &o.removal_confirmation {
+                if failure_is_news(&o.root, &pending.message) {
+                    crate::log::warn("library", &format!("laying the library out {when}: {}", pending.message));
+                }
+                return None;
+            }
             for place in o.places.iter().filter(|p| p.status == Status::Failed) {
                 let problem = place.problem.as_deref().unwrap_or("no reason given");
                 if failure_is_news(&place.dest, problem) {
                     crate::log::warn("library", &format!("laying the library out {when}: {} not laid out: {problem}", place.dest));
                 }
             }
+            Some(o)
         }
     }
+}
+
+/// A current copy has been verified, adopted, or written by this pass. Its
+/// source is the entry selected by that pass, including identical copies.
+pub(super) fn account_instructions(overview: &Overview, account_path: &str) -> Option<crate::applied::Applied> {
+    use luna_window::dto::LibraryReceiptKind;
+    let account = ident(Path::new(account_path));
+    let place = overview.places.iter().find(|place| {
+        place.status == Status::Current
+            && place.instructions.is_some()
+            && Path::new(&place.dest).parent().is_some_and(|parent| ident(parent) == account)
+    })?;
+    let name = place.instructions.clone()?;
+    let overridden = match &place.target {
+        Target::Account { provider: Provider::Codex, name } => overview.overridden.contains(name),
+        _ => false,
+    };
+    Some(crate::applied::Item::LibraryAccount.with("Account instructions placed").with_receipt(vec![receipt(
+        LibraryReceiptKind::Account,
+        name,
+        overridden.then_some("Codex reads AGENTS.override.md instead.".into()),
+    )]))
 }
 
 /// Whether this place's failure, with this reason, is not what the log said
@@ -43,7 +82,7 @@ fn failure_is_news(dest: &str, problem: &str) -> bool {
     said.insert(dest.to_string(), problem.to_string()).as_deref() != Some(problem)
 }
 
-/// `lay_out` before a session starts on `account_path`, the account counted
+/// A layout pass before a session starts on `account_path`, the account counted
 /// as in use from before the pass waits for the lock until its process is
 /// counted itself: a rename of the account that would go first waits for
 /// the same lock and, finding it in use, refuses (accounts.rs). One that
@@ -52,19 +91,19 @@ fn failure_is_news(dest: &str, problem: &str) -> bool {
 /// gone, which the CLI would make anew as an account signed in to nothing.
 /// So is one whose folder went before the pass began: a start is never made
 /// on an account folder that is not there.
-pub fn lay_out_for(when: &str, account_path: &str) -> Result<crate::account_use::Running, String> {
+pub fn lay_out_for(when: &str, account_path: &str) -> Result<(crate::account_use::Running, Option<crate::applied::Applied>), String> {
     let reserved = crate::account_use::running_on(account_path);
     #[cfg(test)]
     let made_up = !Path::new(account_path).is_dir() && !STRICT.with(|s| s.get());
-    lay_out(when);
+    let instructions = laid_out(when).and_then(|overview| account_instructions(&overview, account_path));
     #[cfg(test)]
     if made_up {
-        return Ok(reserved);
+        return Ok((reserved, instructions));
     }
     if !Path::new(account_path).is_dir() {
         return Err(format!("{account_path} is not there any more: the account was renamed or deleted as this session started"));
     }
-    Ok(reserved)
+    Ok((reserved, instructions))
 }
 
 #[cfg(test)]
@@ -83,8 +122,12 @@ pub fn library_set_source(path: String) -> Result<Overview, String> {
     if !path.is_empty() && !Path::new(&path).is_absolute() {
         return Err("The library's folder must be an absolute path".into());
     }
-    crate::log::info("library", &format!("library folder: {}", if path.is_empty() { "<default>" } else { &path }));
-    change(|l| l.source = (!path.is_empty()).then_some(path))
+    let _guard = lock()?;
+    let configured = (!path.is_empty()).then_some(path);
+    let dirs = Dirs::for_source(configured.as_deref());
+    let source = select_source(&dirs, || crate::settings::update(|s| s.library.source = configured))?;
+    crate::log::info("library", &format!("library folder: {}", dirs.root.display()));
+    overview_confirming(true, Some(Confirmation::SourceChanged(&source)))
 }
 
 /// The accounts instructions go into (`name` None: the accounts that get
@@ -94,8 +137,9 @@ pub fn library_set_instructions(name: Option<String>, accounts: Vec<String>) -> 
     if let Some(n) = &name {
         check_name(n)?;
     }
-    check_reach(&accounts)?;
-    change(|l| give_instructions(l, name.as_deref(), accounts))
+    let _guard = lock()?;
+    crate::settings::update_checked(|s| set_instruction_reach(&mut s.library, name.as_deref(), accounts))?;
+    overview_locked(true)
 }
 
 /// The accounts a skill goes into; empty = none.
@@ -155,26 +199,6 @@ pub fn library_set_folder_skill(path: String, skill: String, accounts: Option<Ve
     })
 }
 
-/// What sessions on an account (a reach entry: as a rule `provider/name`) in
-/// a listed folder get in place of its instructions: `name`'s, or none at all
-/// (None); `inherit`, what holds outside the folder.
-pub fn library_set_folder_instructions(path: String, account: String, inherit: bool, name: Option<String>) -> Result<Overview, String> {
-    check_reach(std::slice::from_ref(&account))?;
-    if let Some(n) = &name {
-        check_name(n)?;
-    }
-    if crate::settings::get().library.folders.iter().all(|f| !crate::pty::same_dir(&f.path, &path)) {
-        return Err(format!("{path} is not one of the library's folders"));
-    }
-    change(|l| {
-        let Some(f) = l.folders.iter_mut().find(|f| crate::pty::same_dir(&f.path, &path)) else { return };
-        match inherit {
-            true => f.instructions.remove(&account),
-            false => f.instructions.insert(account, name),
-        };
-    })
-}
-
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryFile {
@@ -198,25 +222,6 @@ pub enum Entry {
     Skill(String),
     Instructions(String),
     System(String),
-}
-
-/// The library's file of `entry`, walked down from the library's root
-/// (system.rs `inside`): no link, junction or file in a folder's place on the
-/// way, and inside the library once resolved, so a `skills/` or a skill's
-/// folder planted as a link to an account's leads no read or write there.
-fn library_path(dirs: &Dirs, entry: &Entry) -> Result<PathBuf, String> {
-    match entry {
-        Entry::Skill(s) => {
-            check_skill_name(s)?;
-            in_library_dir(dirs, &dirs.skills().join(s).join(SKILL_FILE))
-        }
-        Entry::Instructions(i) => {
-            check_name(i)?;
-            in_library_dir(dirs, &dirs.instructions_file(i))
-        }
-        // Read and written by system.rs alone, which keeps to its own folder.
-        Entry::System(name) => Err(format!("{name} is a system skill")),
-    }
 }
 
 /// `path`, a path under the library's root, as `inside` walks it down.
@@ -358,7 +363,7 @@ pub fn library_write_checked(
 fn place(entry: &Entry, text: &str) -> Result<(Vec<String>, String), String> {
     match entry {
         Entry::Skill(s) => {
-            check_name(s)?;
+            check_skill_name(s)?;
             Ok((vec!["skills".into(), s.clone()], SKILL_FILE.into()))
         }
         Entry::Instructions(i) => {
@@ -400,6 +405,7 @@ fn save_held(
         return Ok(Err((format!("The library's folder is {now} now; this text was read from {root}. Nothing was saved."), None)));
     }
     let (folders, name) = place(entry, text)?;
+    let (bytes, ledger) = Ledger::read(dirs)?;
     let at = |e: std::io::Error| format!("{}: {e}", dirs.root.display());
     let elsewhere = || -> Result<Result<String, Conflict>, String> {
         Ok(Err((
@@ -415,8 +421,8 @@ fn save_held(
         Ok(_) => return elsewhere(),
         // None there when it was read, and none now: made here, as itself.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && root_id.is_empty() => {
-            if let Some(parent) = dirs.root.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            if !dirs.is_default || bytes.is_some() {
+                return Err(missing_folder(&dirs.root));
             }
             match std::fs::create_dir(&dirs.root) {
                 Ok(()) => Dir::open_itself(&dirs.root).map_err(at)?,
@@ -426,12 +432,15 @@ fn save_held(
         }
         Err(e) => return Err(at(e)),
     };
+    check_edit_source(dirs, &library, &ledger)?;
     let mut dir = library;
     let mut path = dirs.root.clone();
-    for folder in &folders {
+    for (depth, folder) in folders.iter().enumerate() {
         path.push(folder);
         let shown = path.display().to_string();
-        dir = dir.child_dir(folder, true).map_err(|e| format!("{shown}: {e}"))?.ok_or_else(|| format!("{shown} was not made"))?;
+        let required =
+            depth == 0 && ((folder == "skills" && ledger.has_skills()) || (folder == INSTRUCTIONS_DIR && ledger.has_instructions()));
+        dir = dir.child_dir(folder, !required).map_err(|e| format!("{shown}: {e}"))?.ok_or_else(|| missing_folder(&path))?;
     }
     path.push(&name);
     let system = matches!(entry, Entry::System(_));
@@ -485,7 +494,7 @@ fn save_held(
         return Ok(Err(changed(last)));
     }
     let replace = force || revision.is_some();
-    match dir.rename(&file, &tmp, &name, replace) {
+    match dir.rename(&dir, &file, &tmp, &name, replace) {
         Ok(()) => Ok(Ok(sha256_hex(text.as_bytes()))),
         Err(e) => {
             dir.remove_file(&file, &tmp);
@@ -513,12 +522,27 @@ pub fn library_write(entry: Entry, text: String) -> Result<Overview, String> {
     overview_locked(true)
 }
 
-/// An instructions file or a skill's SKILL.md written where `library_path`
-/// leads, over nothing but a plain file.
-fn write_entry(dirs: &Dirs, entry: &Entry, text: &str) -> Result<(), String> {
-    let path = library_path(dirs, entry)?;
-    plain_or_none(&path)?;
-    dirs.write(&path, text.as_bytes())
+/// An unchecked save still uses the same held directories as the editor.
+pub(super) fn write_entry(dirs: &Dirs, entry: &Entry, text: &str) -> Result<(), String> {
+    write_entry_from_disk(dirs, entry, text, true)
+}
+
+fn write_entry_from_disk(dirs: &Dirs, entry: &Entry, text: &str, replace: bool) -> Result<(), String> {
+    let file = read_bound(dirs, entry)?;
+    save_held(dirs, entry, text, &file.root, &file.root_id, None, replace)?.map(|_| ()).map_err(|(problem, _)| problem)
+}
+
+fn check_edit_source(dirs: &Dirs, root: &crate::held::Dir, ledger: &Ledger) -> Result<(), String> {
+    for (name, required) in [("skills", ledger.has_skills()), (INSTRUCTIONS_DIR, ledger.has_instructions())] {
+        if required {
+            let path = dirs.root.join(name);
+            let child = root.child_dir(name, false).map_err(|e| format!("{}: {e}", path.display()))?;
+            if child.is_none() {
+                return Err(missing_folder(&path));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Why this text would not do as the override of the system text
@@ -565,7 +589,7 @@ pub fn library_new_skill(name: String) -> Result<Overview, String> {
     let text = format!(
         "---\nname: {name}\ndescription: What this skill does and when to use it. The model reads only this line until it decides to.\n---\n\n# {name}\n\nThe steps, rules and examples to follow.\n"
     );
-    dirs.write(&dir.join(SKILL_FILE), text.as_bytes())?;
+    write_entry_from_disk(&dirs, &Entry::Skill(name), &text, false)?;
     overview_locked(false)
 }
 
@@ -760,7 +784,7 @@ pub fn library_new_instructions(name: String) -> Result<Overview, String> {
     if std::fs::symlink_metadata(&path).is_ok() {
         return Err(format!("The library already has instructions named {name}"));
     }
-    dirs.write(&path, b"")?;
+    write_entry_from_disk(&dirs, &Entry::Instructions(name.clone()), "", false)?;
     crate::settings::update(|s| forget_instructions(&mut s.library, &name))?;
     overview_locked(false)
 }
@@ -774,19 +798,13 @@ fn forget_instructions(lib: &mut LibrarySettings, name: &str) {
 
 /// Instructions `from` renamed `to` in the settings: their reach and
 /// audience move with them, or the next pass would take for every session's
-/// what is given per session; the folders that gave them give them under the
-/// new name.
+/// what is given per session.
 fn rename_instructions(lib: &mut LibrarySettings, from: &str, to: &str) {
     if let Some(reach) = lib.instructions.remove(from) {
         lib.instructions.insert(to.to_string(), reach);
     }
     if let Some(audience) = lib.audience.instructions.remove(from) {
         lib.audience.instructions.insert(to.to_string(), audience);
-    }
-    for choice in lib.folders.iter_mut().flat_map(|f| f.instructions.values_mut()) {
-        if choice.as_deref() == Some(from) {
-            *choice = Some(to.to_string());
-        }
     }
 }
 
@@ -829,13 +847,7 @@ pub fn library_delete_instructions(name: String) -> Result<Overview, String> {
         back_up(&dirs, &path, &files)?;
         std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    crate::settings::update(|s| {
-        forget_instructions(&mut s.library, &name);
-        // A folder that gave them goes by what holds outside it again.
-        for f in &mut s.library.folders {
-            f.instructions.retain(|_, choice| choice.as_deref() != Some(name.as_str()));
-        }
-    })?;
+    crate::settings::update(|s| forget_instructions(&mut s.library, &name))?;
     crate::log::info("library", &format!("instructions {name} taken out of the library"));
     overview_locked(true)
 }
@@ -843,23 +855,25 @@ pub fn library_delete_instructions(name: String) -> Result<Overview, String> {
 /// Opens the library's folder, or a skill's, in the file manager — for the
 /// files beside SKILL.md, which the editor does not cover.
 pub fn library_open(skill: Option<String>) -> Result<(), String> {
+    let _guard = lock()?;
     let dirs = Dirs::current();
+    let dir = directory_to_open(&dirs, skill)?;
+    crate::desktop::open_directory(&dir)
+}
+
+fn directory_to_open(dirs: &Dirs, skill: Option<String>) -> Result<PathBuf, String> {
+    if skill.is_none() && dirs.is_default && Ledger::read(dirs)?.0.is_none() && open_source(dirs, true)?.is_none() {
+        std::fs::create_dir(&dirs.root).map_err(|e| format!("{}: {e}", dirs.root.display()))?;
+    }
     let dir = match skill {
         Some(s) => {
             check_skill_name(&s)?;
             dirs.skills().join(s)
         }
-        None => dirs.root,
+        None => dirs.root.clone(),
     };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let program = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    std::process::Command::new(program).arg(&dir).spawn().map(|_| ()).map_err(|e| format!("{program}: {e}"))
+    list_source(&dir, true)?;
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -896,6 +910,15 @@ mod tests {
             assert_eq!(std::fs::read_to_string(elsewhere.join("taken").join(SKILL_FILE)).unwrap(), "theirs");
         }
         let _ = std::fs::remove_dir(f.dirs.skills().join("taken")).or_else(|_| std::fs::remove_file(f.dirs.skills().join("taken")));
+    }
+
+    #[test]
+    fn properties_can_read_the_exact_imported_skill_name() {
+        let f = Fixture::new("editor-imported-name");
+        f.skill("Code Review", "read the change");
+        let read = read_bound(&f.dirs, &Entry::Skill("Code Review".into())).unwrap();
+        assert!(read.exists && read.text.contains("read the change"));
+        assert!(read_bound(&f.dirs, &Entry::Skill("../Code Review".into())).is_err());
     }
 
     /// A save is bound to the file as it was read and to the library it was
@@ -959,7 +982,7 @@ mod tests {
             std::fs::write(lib.join("skills").join("review").join(SKILL_FILE), "v1").unwrap();
         }
         link_dir(&link, &one);
-        let dirs = Dirs { root: link.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: link.clone(), data: f.dirs.data.clone(), is_default: false };
         let entry = Entry::Skill("review".into());
         let read = read_bound(&dirs, &entry).unwrap();
         let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
@@ -982,7 +1005,7 @@ mod tests {
         }
         let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
         // Made again at the same path, with the same file in it.
-        let dirs = Dirs { root: one.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: one.clone(), data: f.dirs.data.clone(), is_default: false };
         let read = read_bound(&dirs, &entry).unwrap();
         std::fs::rename(&one, f.base.join("aside")).unwrap();
         std::fs::create_dir_all(one.join("skills").join("review")).unwrap();
@@ -991,7 +1014,7 @@ mod tests {
         assert!(refused.unwrap_err().0.contains("not the folder"));
         assert_eq!(std::fs::read_to_string(one.join("skills").join("review").join(SKILL_FILE)).unwrap(), "v1");
         // The folder read from, though, takes it.
-        let dirs = Dirs { root: f.base.join("aside"), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: f.base.join("aside"), data: f.dirs.data.clone(), is_default: false };
         let root = dirs.root.to_string_lossy().into_owned();
         save_held(&dirs, &entry, "mine", &root, &read.root_id, read.revision.as_deref(), false).unwrap().unwrap();
         assert_eq!(std::fs::read_to_string(dirs.skills().join("review").join(SKILL_FILE)).unwrap(), "mine");
@@ -1016,7 +1039,7 @@ mod tests {
             link_dir(&link, to);
         };
         link_dir(&link, &one);
-        let dirs = Dirs { root: link.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: link.clone(), data: f.dirs.data.clone(), is_default: false };
         let entry = Entry::Skill("review".into());
         let read = read_held(&dirs, &entry, || relink(&two)).unwrap();
         assert_eq!((read.text.as_str(), read.root_id.as_str()), ("from one", id_of(&one).as_str()));
@@ -1040,7 +1063,7 @@ mod tests {
     #[test]
     fn a_library_not_there_when_read_is_made_by_the_save_alone() {
         let f = Fixture::new("editor-made");
-        let dirs = Dirs { root: f.base.join("later"), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: f.dirs.data.join("library"), data: f.dirs.data.clone(), is_default: true };
         let entry = Entry::Instructions("main".into());
         let read = read_bound(&dirs, &entry).unwrap();
         assert!(read.root_id.is_empty() && !read.exists);
@@ -1049,6 +1072,37 @@ mod tests {
         std::fs::remove_dir(&dirs.root).unwrap();
         save_held(&dirs, &entry, "mine", &read.root, &read.root_id, None, false).unwrap().unwrap();
         assert_eq!(std::fs::read_to_string(dirs.instructions_file("main")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn save_new_and_open_do_not_recreate_a_missing_source() {
+        let f = Fixture::new("editor-missing-source");
+        let entry = Entry::Skill("new".into());
+        std::fs::create_dir_all(&f.dirs.data).unwrap();
+        f.skill("review", "Review it.");
+        let mut ledger = Ledger::default();
+        let lib = LibrarySettings { skills: skills(&["review"]), ..Default::default() };
+        f.run(&lib, &mut ledger, true);
+        ledger.save(&f.dirs).unwrap();
+
+        for folder in [&f.dirs.root, &f.dirs.skills()] {
+            let moved = f.base.join("original");
+            std::fs::rename(folder, &moved).unwrap();
+            let read = read_bound(&f.dirs, &entry).unwrap();
+            let problem = missing_folder(folder);
+            assert_eq!(save_held(&f.dirs, &entry, "x", &read.root, &read.root_id, None, true).unwrap_err(), problem);
+            assert_eq!(write_entry_from_disk(&f.dirs, &entry, "x", false).unwrap_err(), problem);
+            assert!(directory_to_open(&f.dirs, Some("review".into())).is_err());
+            if folder == &f.dirs.root {
+                assert_eq!(directory_to_open(&f.dirs, None).unwrap_err(), problem);
+            } else {
+                let default = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: true };
+                assert_eq!(directory_to_open(&default, None).unwrap(), f.dirs.root);
+            }
+            assert!(!folder.exists());
+            assert!(f.read(1, "skills/review/SKILL.md").contains("Review it."));
+            std::fs::rename(moved, folder).unwrap();
+        }
     }
 
     /// A rename moves the folder and the whole `name` of SKILL.md, folded
@@ -1130,7 +1184,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let c = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: false };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let entry = Entry::Instructions("main".into());
@@ -1138,7 +1192,7 @@ mod tests {
         });
         let (read, write) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("answered without waiting on a FIFO");
         assert!(read.is_some_and(|e| e.contains("not a plain entry")));
-        assert!(write.is_some_and(|e| e.contains("not a file")));
+        assert!(write.is_some_and(|e| e.contains("not a plain entry")));
     }
 
     /// A start's pass says a place it could not lay out once, and again
@@ -1243,7 +1297,7 @@ mod tests {
         let ledger = std::fs::read(dirs.ledger()).ok();
         let settings = std::fs::read(crate::paths::data_dir().join("settings.json")).ok();
 
-        let why = library_sync().err().expect("a sync is refused");
+        let why = library_sync(None).err().expect("a sync is refused");
         assert!(why.starts_with("Nothing laid out: no lock on"), "{why}");
         assert!(why.contains("lock files"), "says why it matters: {why}");
         assert!(library_set_accounts("review".into(), vec![ALL.into()]).is_err());
@@ -1254,7 +1308,7 @@ mod tests {
 
         assert!(library_overview().is_ok(), "the overview still reads");
         let when = format!("in the no-lock test {}", std::process::id());
-        lay_out(&when);
+        assert!(laid_out(&when).is_none());
         let log = std::fs::read_to_string(crate::log::path()).unwrap_or_default();
         assert!(log.contains(&format!("laying the library out {when}: Nothing laid out")), "said in the log");
 

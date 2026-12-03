@@ -45,19 +45,21 @@ impl Volume {
 /// the volume keeps it.
 #[cfg(windows)]
 pub fn final_path(file: &std::fs::File) -> std::io::Result<String> {
+    use windows::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, VOLUME_NAME_DOS};
+    path_with_flags(file, FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0)
+}
+
+#[cfg(windows)]
+fn path_with_flags(file: &std::fs::File, flags: u32) -> std::io::Result<String> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{
-        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_DOS,
-    };
+    use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, GETFINALPATHNAMEBYHANDLE_FLAGS};
     let handle = HANDLE(file.as_raw_handle());
     let mut buf = vec![0u16; 1024];
     loop {
         // SAFETY: a handle open for as long as `file`; the buffer is the
         // length passed with it.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(handle, &mut buf, GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0))
-        } as usize;
+        let n = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, GETFINALPATHNAMEBYHANDLE_FLAGS(flags)) } as usize;
         if n == 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -72,6 +74,57 @@ pub fn final_path(file: &std::fs::File) -> std::io::Result<String> {
     String::from_utf16(&buf).map_err(|_| std::io::Error::other("the path is not Unicode"))
 }
 
+#[cfg(windows)]
+pub(crate) fn direct_disk_target(name: &str) -> bool {
+    name.strip_prefix(r"\Device\HarddiskVolume").is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(windows)]
+pub(crate) fn local_drive(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, QueryDosDeviceW};
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else { return false };
+    if !path.has_root() {
+        return false;
+    }
+    // A drive alias can hide a share or a path through a junction. Inspect
+    // the DOS name mapping before asking for the drive type or opening it.
+    let drive = [u16::from(letter), u16::from(b':'), 0];
+    let mut target = [0; 1024];
+    // SAFETY: drive is NUL-terminated and target is writable.
+    let length = unsafe { QueryDosDeviceW(PCWSTR(drive.as_ptr()), Some(&mut target)) };
+    let name = target.split(|&ch| ch == 0).next().unwrap_or_default();
+    if length == 0 || !String::from_utf16(name).is_ok_and(|name| direct_disk_target(&name)) {
+        return false;
+    }
+    let root = [drive[0], drive[1], u16::from(b'\\'), 0];
+    // SAFETY: root is NUL-terminated.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == 3 }
+}
+
+#[cfg(windows)]
+pub(crate) fn local_handle(file: &std::fs::File) -> std::io::Result<bool> {
+    use windows::Win32::Storage::FileSystem::{FILE_NAME_OPENED, VOLUME_NAME_NT};
+    Ok(local_nt_path(&path_with_flags(file, FILE_NAME_OPENED.0 | VOLUME_NAME_NT.0)?))
+}
+
+#[cfg(windows)]
+pub(crate) fn local_opened_name(file: &std::fs::File) -> std::io::Result<String> {
+    use windows::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, VOLUME_NAME_NT};
+    let path = path_with_flags(file, FILE_NAME_NORMALIZED.0 | VOLUME_NAME_NT.0)?;
+    Ok(path.rsplit('\\').next().unwrap_or_default().into())
+}
+
+#[cfg(windows)]
+fn local_nt_path(path: &str) -> bool {
+    let prefix = r"\Device\";
+    path.strip_prefix(prefix)
+        .and_then(|rest| rest.split('\\').next())
+        .is_some_and(|volume| direct_disk_target(&path[..prefix.len() + volume.len()]))
+}
 /// The volume the file open on `file` is on; `path` is where it resolves
 /// (`final_path`), which tells a share.
 #[cfg(windows)]
@@ -163,5 +216,22 @@ mod tests {
         assert!(!is_remote(r"\\?\C:\Luna"));
         assert!(!is_remote(r"C:\Luna"));
         assert!(!is_remote(""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn account_editor_refuses_unc_and_mapped_share_targets() {
+        use std::path::Path;
+        for path in [r"\\server\share\accounts", r"\\?\UNC\server\share\accounts"] {
+            assert!(!local_drive(Path::new(path)));
+        }
+        // QueryDosDeviceW's drive mapping and the resolved NT path of a
+        // handle on a share both name a network redirector.
+        for target in [r"\Device\Mup\server\share", r"\Device\LanmanRedirector\server\share", r"\??\Z:\project"] {
+            assert!(!direct_disk_target(target));
+            assert!(!local_nt_path(target));
+        }
+        assert!(direct_disk_target(r"\Device\HarddiskVolume12"));
+        assert!(local_nt_path(r"\Device\HarddiskVolume12\accounts"));
     }
 }

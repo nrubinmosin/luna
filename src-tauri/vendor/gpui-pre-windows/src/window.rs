@@ -65,6 +65,8 @@ pub struct WindowsWindowState {
     pub direct_manipulation: DirectManipulationHandler,
 
     pub renderer: RefCell<DirectXRenderer>,
+    // luna patch: keep backdrop policy and subscriptions with their HWND.
+    pub(crate) frosted_title_bar: crate::frosted_title_bar::FrostedTitleBar,
     /// Set when the next `draw_window` call must be treated as a forced
     /// render. Used after a GPU device-lost recovery, where the next frame
     /// must both re-enable drawing (via `mark_drawable`) and bypass the GPUI
@@ -179,6 +181,8 @@ impl WindowsWindowState {
             hovered: Cell::new(hovered),
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
+            // luna patch: start with the opaque window and no subscriptions.
+            frosted_title_bar: Default::default(),
             force_render_pending: Cell::new(false),
             click_state,
             current_cursor: Cell::new(current_cursor),
@@ -1530,6 +1534,8 @@ unsafe extern "system" fn window_procedure(
     let inner = unsafe { &*ptr };
     let result = if let Some(inner) = inner.upgrade() {
         if msg == WM_NCDESTROY {
+            // luna patch: unsubscribe while the HWND is still valid.
+            inner.state.frosted_title_bar.stop_watching();
             inner.dialog_owner.close();
         }
         inner.handle_msg(hwnd, msg, wparam, lparam)

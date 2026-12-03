@@ -1,5 +1,32 @@
 # Chats
 
+## Session Properties
+
+Choose **Properties…** from the pane's **…** menu or the chat row's context
+menu. Open the row menu by right-clicking or using Shift+F10. The panel reads
+the session when you open it. Its Luna ID identifies the chat within Luna.
+Its conversation ID is the one Claude Code or Codex uses to resume.
+
+Select any field to copy its text. IDs and paths also have copy buttons.
+**Launch** includes the redacted command and **What Luna applied**, which
+explains each setting. In Claude Code chats, Luna sets
+`autoScrollEnabled=false` to preserve your scroll position when a message
+is submitted. Launch details from before the current core may be unavailable.
+Unrecognized launch models and effort levels show their length. A Codex
+reroute appears under **Current turn** while the last answered model stays
+visible.
+
+In **State**, choose **Open in viewer** to read the reported transcript
+in the board's read-only file viewer.
+
+**MCP** shows when Luna last received an authenticated request for the
+session. Open the panel again to refresh the reading. For a terminal chat,
+use `/mcp` in Claude Code or `/mcp verbose` in Codex to see other servers.
+
+**Library** records instructions and skills Luna verified at launch, including
+skills it hid and why. Use **Open** by an entry to select it in Library.
+Hand-edited account files have no Library entry.
+
 ![The new-chat dialog](../screenshots/new-chat.png)
 
 ## Creating a chat
@@ -216,10 +243,16 @@ there is no room to add a pane, the chat opens full size over the board.
 
 ## The pane title bar
 
-The title bar shows the chat's status, draft indicator, name, model, effort,
-account and context use. **ID** copies the full session id. Use **…** to rename
-or move the chat to another pane, and **_** to take it off the board. See
-[The window and panes](window.md#chats-and-boards) for board controls.
+The title bar shows the chat's status, name, helper counts, launch folder,
+model, effort, account and context use. Click the folder chip to open the
+launch folder in the file manager, or hover for its label and full path. The chip
+shows the repository name for a folder in Git. For a worktree it shows the
+main repository's name with ⎇.
+
+Open **…** for **Copy ID**, **Rename**, **Delete**, and the details and
+controls that do not fit. **Minimize** takes the chat off the board.
+**Close** asks before deleting the chat.
+See [The window and panes](window.md#chats-and-boards) for board controls.
 
 ## Status
 
@@ -241,7 +274,7 @@ Titles are the CLI's own. Claude Code names a session from its opening exchange
 (the title it puts on a terminal tab) and writes it to the transcript; a
 `/rename` wins over it. Codex threads use their name from
 `session_index.jsonl`. The opening prompt stands in until a title exists. Rename
-with **Rename** on the selected sidebar row or in the pane's **…** menu.
+with the pencil on a sidebar row, **Rename…** in its right-click menu, or **Rename** in the pane's **…** menu.
 Luna keeps the name you set.
 
 ## Going on with a chat on another account
@@ -283,4 +316,40 @@ What does not come along:
 
 [The terminal](window.md#the-terminal) covers selection, copy, paste and
 scrollback. Alt+Left and Alt+Right move a word where the CLI supports that
-movement. Files paste as quoted paths and links appear as plain text.
+movement. Files paste as quoted paths.
+Claude Code stays where you scrolled after you send a message or receive a Luna delivery.
+
+## Opening a file from a chat
+
+Hold **Ctrl** (**Cmd** on macOS) and point to a file path in the terminal.
+Luna underlines a recognized path, shows a hand cursor, and displays the
+resolved target in the pane. Long targets wrap. If the preview takes more
+lines than fit, scroll the wheel over the link while holding the key.
+Relative paths use the session's start folder, including a worktree known at launch,
+regardless of a later `cd`.
+Quotes can enclose a path with spaces. Luna recognizes
+`path:line:column` and terminal hyperlinks to local files.
+
+Click while holding the key to open the file in a read-only panel over the
+board. Text files show line numbers. If the link includes a line number,
+Luna scrolls to it and highlights it. Markdown opens rendered unless the
+link names a line, and you can switch between Rendered and Source.
+
+A link in rendered Markdown can open another local text file in the same
+panel. Relative links use the displayed file's folder. Luna shows a message
+for unsupported links and for files it can't read, including missing files,
+binary files, and files over 2 MiB.
+
+Source wraps long lines and lets you select and copy text. **Ctrl+F**
+(**Cmd+F** on macOS) opens Find when the viewer has keyboard focus and no
+panel or dialog is in front. Find switches rendered Markdown to Source.
+The terminal keeps the shortcut while it has keyboard focus.
+**Open folder** opens the file's parent in the file manager.
+When you've saved an [editor command](settings.md#sections), **Open in
+editor** opens the file there, including files the viewer can't preview.
+If the editor can't start or the file fails the local-file check, the
+viewer shows a message.
+If the file changes on disk, **Reload** refreshes the displayed snapshot.
+
+The terminal keeps the keyboard when the panel opens. Click inside the
+panel to focus it, or use Escape or the close button to dismiss it.

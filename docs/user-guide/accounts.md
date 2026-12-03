@@ -4,16 +4,18 @@
 
 An account is a folder under one root, by default `Documents/luna-accounts`,
 split by vendor: `anthropic/<name>` for Claude Code, `openai/<name>` for Codex.
-Everything about accounts is in the **Accounts** window, from the status bar
-(click the accounts) or the title bar's Menu, as a window over the main one.
-Each account shows its CLI, its plan or why it has none (signed out, limits
-unavailable), its folder, and a bar for each of its usage windows with how
-full it is and the clock time it resets. **Add account** asks which CLI and a
-name, and **Create** makes the folder and opens its sign-in. **Delete...** asks
-first, naming the folder it deletes and the chats still set to the account,
-which have nowhere to start; if the folder there is no longer that one when you
-say yes, nothing is deleted. **Skills & instructions** opens the library, and
-**Settings** moves the root anywhere.
+Open **Menu → Accounts** in the title bar to manage them.
+Accounts are grouped by CLI. Each card shows the account's plan or sign-in
+state and a bar for each usage window, with the percentage and local reset
+time. The bar turns yellow at 70% and red at 90%. Choose a CLI, enter a
+name, and select **Add account** to make its folder and open sign-in.
+**Delete...** asks first, naming the folder it deletes and the chats still
+set to that account. The confirmation applies to the folder Luna identified
+when it asked.
+
+**Accounts folder** shows where Luna looks for accounts. **Change...**
+chooses another location and **Default** returns to the default location.
+Move your account folders yourself. Running sessions keep their paths.
 
 A Claude Code session starts with `CLAUDE_CONFIG_DIR=<account folder>`, a Codex
 session with `CODEX_HOME=<account folder>`, so logins, settings and history are
@@ -35,14 +37,13 @@ Luna is passed at every start ([What Luna passes at every start](#what-luna-pass
   Codex leaves `auth.json` as it is when its own renewal is refused, so a
   Codex account shows signed out only once its tokens are gone or blank.
 - **Rename** on the account's row: the folder is renamed and every
-  chat on it, the agents' list, the settings parent and what Skills &
-  instructions knows of its copies follow. Not while a chat
+  chat on it, the agents' list, the settings parent and what Library
+  knows of its copies follow. Not while a chat
   or background helper on it is running. An account's name cannot end in a dot
   or a space.
 - **Agents' use:** every account is available to agents unless switched off:
-  untick "Agents may spawn sessions on this account", on the line of its row
-  that names the folder, and the box then reads "Agents may not use this
-  account: tick to allow". The switch is read as the window opens and
+  untick "Agents may spawn sessions on this account" on its card.
+  The switch is read as the window opens and
   on Refresh, and is refused while an update is being installed, like any other
   change to an account.
 
@@ -98,7 +99,7 @@ Luna writes the CLI's own trust bit for a folder before a session starts:
 `--worktree`, and Codex follows its trust screen with a Windows sandbox
 question. Codex can also be trusted for one run (`-c projects=…`), which writes
 nothing: background Codex helpers are trusted that way wherever they are sent,
-and so is any Codex session under a folder in Settings → Agents & trust →
+and so is any Codex session under a folder in Settings → Agents →
 Trusted folders. Codex matches trust by the exact path, so a parent folder in its
 config would not do.
 
@@ -152,19 +153,40 @@ pass: Claude Code's copy-on-select (below).
 Luna's earlier versions could write such settings into an account from a
 Recommendations window. What they wrote stays where it is: delete a key from the
 account's `settings.json`, `.claude.json` or `config.toml` yourself if you no
-longer want it. Account files open in any editor; Luna has none of its own.
+longer want it.
+
+## Edit an account's settings
+
+**Edit settings** opens Claude Code's `settings.json` or Codex's `config.toml` for
+the selected account. **Check** shows syntax errors with a line and column.
+**Format** keeps JSON keys and literals and preserves TOML comments. Format
+refuses TOML with dotted keys because their order could change. **Save**
+(Ctrl+S, or Cmd+S on macOS) asks for confirmation for invalid syntax.
+When the file changes on disk, **Reload** reads the latest file and
+**Overwrite** saves your text against the disk revision Luna reported.
+The status line shows the line endings Luna will write (LF or CRLF).
+When saving a file with mixed endings, Luna uses the more common ending
+in the opened file and uses LF on a tie. Luna keeps one unsaved settings
+draft privately, including after a restart. When another account's draft
+occupies the slot, **Review kept draft** opens a read-only copy. You can
+copy it and then choose **Discard draft** to keep your current edit.
+This works even if the draft's account was moved or deleted. If the file
+cannot be read, **Copy draft** recovers the draft text and saving requires
+a readable disk revision. Renaming or deleting that account or changing
+the accounts folder clears the draft.
+A child account shows a warning that the next
+settings sync can overwrite its edits. Codex sync leaves an invalid child
+config in place. Claude Code sync can replace an invalid child config.
+Close any Luna session using the account before saving. For a linked
+settings file, edit the file where the link points. The built-in editor
+requires a local accounts volume on Windows and macOS. On Linux it
+refuses known network and virtual filesystem types.
 
 ## Shared settings
 
-Pick a parent account per CLI and its settings file is copied onto the others:
-now, with **Sync now**, or every time Luna starts with **Copy from the parents
-every time Luna starts** ticked. The others get an
-exact copy: a key taken out of the parent goes from them too, and whatever was
-set on a child alone is replaced. Logins, Codex's trusted folders and the
-hooks you trusted in Codex ("Hooks need review", its `hooks.state`) stay each
-account's own: the hooks themselves are copied, never the parent's trust in
-them.
-
-Not in the Accounts window, as [ADR-0030](../adr/0030-scope-of-0-20.md) has it: the
-recommended settings and recommendations, the settings file editor (edit an
-account's files in an editor of your own) and what Luna applied.
+Each provider's **Shared settings** card follows its accounts. Choose a
+parent for either provider with at least two accounts. **Sync now** copies
+the parent's settings. **Copy on every start** applies to both providers
+with a parent set. Sync replaces each child's settings with the parent's.
+It preserves logins, Codex trusted projects, and each Codex account's hook
+grants. An invalid Codex child config is left in place.

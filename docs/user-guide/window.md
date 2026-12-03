@@ -3,14 +3,16 @@
 Luna's native window has a sidebar of chats, a board of terminal panes and a
 status bar. The title bar holds the board controls, Menu and the theme switch. Drag it
 to move the window or double-click it to maximize. The window uses Cascadia
-Mono and offers light, dark and system themes. Screen readers are unsupported.
+Mono and offers light, dark and system themes. On Windows and macOS Luna
+follows the system preference for reduced motion. Screen readers are unsupported.
 
 **Size.** The window follows the display's scaling (Windows' "Scale" for each
 monitor, including a move to a monitor with another), and on Windows its
 "Text size" (Settings, Accessibility) as well, as the 0.19 window did. On
 top of both, **Window scale** in Settings (80% to 250%, 100% to start)
 makes everything in the window bigger or smaller, the terminals included:
-Ctrl+= (or Ctrl++) and Ctrl+- step it, Ctrl+0 puts it back to 100%. The
+Ctrl+= (or Ctrl++) and Ctrl+- step it, Ctrl+0 puts it back to 100% (Cmd on
+macOS). The
 choice is kept with the chat list and applies at once; each terminal
 measures its cells again and the CLI is told its new size. A change to
 Windows' text size applies the next time the window is brought to the front.
@@ -156,45 +158,54 @@ no free pane grows the board by one pane, up to four, and taking a chat off
 the board shrinks it), and the theme. In a window narrower than 980 px the
 captions "Board" and "Panes" go and Auto-tile and the theme button say less
 (Auto-tile is pressed in while on), so every button stays in reach at the
-smallest size. **Menu** opens the library (Library) and the Accounts window;
-Settings is on the status bar. In a window narrower than 800 px, Clear board
+smallest size. **Menu** opens Accounts, Library, and Settings. In a window narrower than 800 px, Clear board
 and Auto-tile move into Menu too. A board's or a layout's button names itself (and the layout's
 key) when the pointer rests on it. You can click any board's button, including
 one whose sidebar is empty.
 
-**Sidebar.** The chats of the board on screen, by the folder they were
-started from; a folder's header folds it away or opens it, and its **+**
-button opens the new-chat dialog on that folder. A row shows the
-chat's status as a colored dot (green working, yellow waiting for you,
-aqua busy in the background, plain resting), a draft left in its composer,
-and its pane's number, or, with one pane, its number in the list (what
-Ctrl+digit reaches). The selected chat's row has **Rename** and **Delete**.
-Rest the pointer on a row (or a square of the strip) for the chat's full
-name and session id, on a folder's header for its path; the tooltip comes
-after half a second and holds still. Drag the sidebar's right edge to make
-it wider or narrower (220 to 480 px at 100%); the width is kept with the
-chat list. **<** collapses the sidebar to a strip of status squares, **>**
-pins it back; there is no slide-out on hover. **+ New chat** and **<** are
-at its foot.
+**Sidebar.** The current board's chats are grouped by their launch
+folders. Click a folder header to fold it or open it. Its **+** starts a
+new chat in that folder. The pin beside **+ New chat** keeps the list
+open. Unpin it for a narrow strip of status dots, with a marker on the
+selected chat. Hover over the strip to open the list across the board,
+then move away to close it. Green dots pulse while a chat is working.
+Yellow means waiting for you, aqua means busy in the background, and a
+plain dot means resting.
 
-**Panes.** Each pane's title bar shows the chat's status, a draft, its
-helpers (how many work, are idle and ask, as "2 working · 1 idle · !1 asks";
-a click lists them in a popover hung under the tag, a card for each,
-[Agents: Helpers](agents.md#helpers)), its name, its launch folder, model and effort,
-account, how much of its context is used and **ID** (copies the session id).
-The folder, right after the name, shows its last path component, using the
-worktree's name when known; of the details it is cut short last. Hover over
-it for the full path. A chat whose own turn is
-over while a helper still works on an answer for it is in the background. **...** opens its menu: Rename, Copy session id, Move to
-pane N, Swap with pane N, Take off the board and Delete; **_** takes the chat off the
-board, and **×** asks to delete it, in the same dialog as the sidebar's
-**Delete** (its helpers listed, nothing deleted until you confirm). Chats
-and panes are not dragged: they move only through these. A pane too narrow
-for them all leaves **×** out first, then **ID**, **_** and the details; its
-menu still has every action. A bottom pane's menu opens over its title bar
+A chat row shows its account, any draft in its composer, and its pane
+number. With one pane, the number is its place in the list (what
+**Ctrl+digit** reaches). On the selected row or the row under the pointer,
+the pencil and bin take the place of the account. Use them to rename a
+chat or open the delete confirmation. The right-click menu also offers
+**Copy ID**, with a short ID as a hint. It copies the full ID. Rest the
+pointer on a row or dot for the full chat name, account, and any draft
+badge, or on a folder header for its path.
+
+Press **F6** to focus the sidebar, then **Tab** to move through rows and
+their buttons. On a row, **Enter** opens the chat, **F2** renames it, and
+**Delete** opens the confirmation. **Shift+F10** or the **Menu** key opens
+the row menu. Use the arrow keys to choose an item and **Enter** to run it.
+Press **F6** again to return to the board.
+
+**Panes.** The title bar shows the status, draft indicator, name, helper
+counts, launch folder, model, effort, provider-colored account and context
+use. Click a helper count to open the Working or Waiting tab for that chat.
+Click the folder chip to open the launch folder, or hover for its label and
+full path. A Git folder's chip
+shows its repository name, with ⎇ for a worktree.
+
+The **…** menu always offers **Copy ID**, **Rename** and **Delete**. Use
+**Move to pane N** and **Swap with pane N** to arrange chats on the board.
+**Minimize** takes the chat off the board. As a pane narrows, the helper
+counts shorten and effort, context, Minimize and then model move into **…**.
+Folder and account names can shorten with an ellipsis. The menu offers
+**Open folder** when its chip is hidden. Header **Close** and menu
+**Delete** open the same confirmation as the sidebar's **Delete**.
+Press **Shift+F6** to focus the pane controls, **Tab** to move between them,
+and **Enter** or **Space** to use them. A bottom pane's menu opens over its title bar
 where there is no room for it below, and scrolls where the window is too
 low for all of it. The panes sit on the board, Gruvbox's warm tan in the
-light theme and a gray a step lighter than the terminals in the dark one,
+light theme and a near-black a step lighter than the terminals in the dark one,
 which shows in the gaps between them as their separator. The
 dividers between panes are: drag one to give the panes on either side more or
 less room (each keeps at least 15% of its row or column). Each layout of each
@@ -221,16 +232,16 @@ peek whatever has the keyboard. The peek's top line says which it is now.
 | Keys | Action |
 | --- | --- |
 | Ctrl+N / Ctrl+Shift+N | new chat / quick chat |
-| Ctrl+Shift+1..4 | layout |
+| Ctrl+Shift+1..4 (Cmd+Option+1..4 on macOS) | layout |
 | Ctrl+1..4 | the keyboard into that pane; with one pane, that chat of the list |
 | Alt+1..4 | hold the chat in that pane up over the board (the peek); the same key again puts it back |
 | Ctrl+Shift+W | the next chat waiting for you |
 | Ctrl+Tab | the next board with chats in its sidebar, wrapping from V to I. Chats in folded folders count. If no other board has chats, stay on the current board. Ctrl+Shift+Tab is Claude Code's. |
 | Esc | close a menu, a rename, or a peek whose terminal you have not clicked or typed in; otherwise it goes to the CLI |
 | Shift+Esc | close the peek |
-| Ctrl+= or Ctrl++ / Ctrl+- / Ctrl+0 | window scale a step up / a step down / back to 100% (Ctrl+0 by the key, as the digits) |
+| Ctrl+= or Ctrl++ / Ctrl+- / Ctrl+0 (Cmd on macOS) | window scale a step up / a step down / back to 100% |
 
-The digits are the keys of the digit row (or the keypad) whatever your
+On Windows the digits are the keys of the digit row (or the keypad) whatever your
 keyboard layout prints on them: on a French keyboard, Ctrl+1 is Ctrl with
 the `&` key. A key that means nothing at the moment (Ctrl+3 with two panes,
 Alt+2 with one pane or an empty second pane, Esc with nothing up) goes to
@@ -251,29 +262,33 @@ Clicking it opens the chat.
 
 The row along the foot of the native window says what Luna is doing and what
 needs you, and nothing in it moves: it changes only when something happens.
-In a window narrower than 800 px the counts say `work`, `wait` and `bg`, and
+In a window narrower than 800 px the chat counts say `work` and `wait`, and
 the update's and the CLIs' chips gather under a **...** button.
 
-- **Working, waiting, background**: how many chats are in each state. Each
-  fills in its color while it has any. The counts go by what the core says
+- **Working, waiting, and idle chats**: how many chats are in each state.
+  The dots are colored when the count is positive. The counts go by what the core says
   of each session, the same as the power popover: a session whose state is
   not known yet (a shell or other program that is no CLI, with no hooks)
   counts as working, as it keeps the PC awake. Click **waiting** to go to the next
-  chat that waits for you (Ctrl+Shift+W does the same). A chat counts as
-  background while its own turn is over and a helper of it still works on
-  its answer. **Background** opens the list of every chat's helpers, over
-  the count; a click outside it closes it.
-- **Accounts**: each account with a dot (red when signed out or when a window
-  is at 85% or more), `CC` for Claude Code or `CX` for Codex, its name and,
-  for every usage window it has (`5H` the five hours, `W` the week, another
-  letter for a model's own limit), a meter, the percent used and how long
-  until it resets. The meter is green below 60%, yellow to 85%, then red.
-  When the window is too narrow for all of it, the countdowns go first, then
-  the meters, then every window but the fullest. The numbers are asked for
-  about once a minute (less often after an error or a rate limit), one
-  account at a time, so the countdowns are up to a minute old; a Refresh or
-  a sign-in in the Accounts window shows here at once. Click the field to
-  open the Accounts window.
+  chat that waits for you (Ctrl+Shift+W does the same).
+- **Background helpers**: the aqua pill counts the helpers with a turn
+  running and opens the list for all chats. The yellow **waiting for you**
+  pill appears when a helper needs an answer or permission. Click it to
+  open the Waiting tab. The status bar keeps both labels at narrow widths
+  and moves account pills into **+N** as needed.
+- **Accounts**: each Claude Code account has an orange pill and each Codex
+  account has a gray pill. A red dot signals an account agents are blocked
+  from using. A hollow dot and muted pill signal a signed-out account.
+  The meter shows the most-used window, including when several windows
+  share a reset. It is green below 70%, yellow from 70% to 89%, and red
+  from 90%. The percentage rounds down. The reset time rounds down to days,
+  hours, or minutes. Hover for the full name, every reported usage window,
+  and each reset's remaining time and local clock time. Click **+N** to
+  see the accounts that did not fit. Luna refreshes the numbers about
+  once a minute when the providers are reachable, and takes a Refresh
+  or completed sign-in in the Accounts window right away. Open Accounts
+  from the title bar's menu. The bar's account area is empty when there
+  are zero accounts.
 - **A new Luna** (`update 0.20.1`): click for the release notes and what the
   update does to your sessions (the ones it stops, by name, those at work
   first), then **Download and install**, or **Later** to close the panel. The
@@ -314,7 +329,6 @@ the update's and the CLIs' chips gather under a **...** button.
   as none is known. While sessions hold the PC, the tray icon carries a dot
   and its tooltip says so as the chip does (`Luna — awake · 2`); the chip's
   panel names them.
-- **Settings** opens the settings.
 
 Above it, **N orphan sessions** appears only while a session runs that no chat
 reaches (a chat lost to a damaged list, say). **Show** lists them, each with

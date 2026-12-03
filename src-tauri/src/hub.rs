@@ -223,7 +223,7 @@ fn connection(stream: &TcpStream, unknown: Slot, hooks: &Slots, mcp: &Slots, hea
 /// only the calls that came with it.
 fn mcp_answer(caller: &str, token: &str, body: &str) -> (u16, Option<String>) {
     let _presenting = crate::agents::presenting(caller, token);
-    if crate::agents::caller_of(token).as_deref() != Some(caller) {
+    if !crate::agents::authenticated_mcp(caller, token) {
         return (401, Some(r#"{"error":"unknown or expired session token"}"#.into()));
     }
     match crate::mcp::handle(caller, body) {

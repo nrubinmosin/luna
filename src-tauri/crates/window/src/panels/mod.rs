@@ -12,6 +12,7 @@
 
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
+mod properties;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +23,7 @@ use crate::models::Models;
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::settings::SettingsPanel;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyView, App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding, ParentElement, Render, Styled,
     Window, actions, div,
@@ -30,7 +32,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// The commands the panels name, beside `cmd::ALL` and the desktop's (a test
@@ -49,7 +50,6 @@ pub mod cmd {
     pub const LIBRARY_SET_AUDIENCE: &str = "library_set_audience";
     pub const LIBRARY_SET_FOLDER: &str = "library_set_folder";
     pub const LIBRARY_SET_FOLDER_SKILL: &str = "library_set_folder_skill";
-    pub const LIBRARY_SET_FOLDER_INSTRUCTIONS: &str = "library_set_folder_instructions";
     pub const LIBRARY_READ: &str = "library_read";
     pub const LIBRARY_WRITE: &str = "library_write";
     /// `{ entry, text, root, rootId, revision, force }`: `Written`, a save bound to
@@ -107,6 +107,15 @@ pub mod cmd {
     /// `{ provider, name }`: `{ path, id }`, the folder the Delete... question
     /// names.
     pub const ACCOUNT_IDENTITY: &str = "account_identity";
+    pub const EDIT_ACCOUNT_IDENTITY: &str = "edit_account_identity";
+    pub const READ_ACCOUNT_CONFIG: &str = "read_account_config";
+    pub const CHECK_ACCOUNT_CONFIG: &str = "check_account_config";
+    pub const FORMAT_ACCOUNT_CONFIG: &str = "format_account_config";
+    pub const WRITE_ACCOUNT_CONFIG_CHECKED: &str = "write_account_config_checked";
+    pub const ACCOUNT_CONFIG_DRAFT: &str = "account_config_draft";
+    pub const REVIEW_ACCOUNT_CONFIG_DRAFT: &str = "review_account_config_draft";
+    pub const DISCARD_ACCOUNT_CONFIG_DRAFT: &str = "discard_account_config_draft";
+    pub const SET_ACCOUNT_CONFIG_DRAFT: &str = "set_account_config_draft";
     /// `{ provider, name, path, id }`: deleted only while it is still that
     /// folder.
     pub const DELETE_ACCOUNT_CHECKED: &str = "delete_account_checked";
@@ -130,7 +139,6 @@ pub mod cmd {
         LIBRARY_SET_AUDIENCE,
         LIBRARY_SET_FOLDER,
         LIBRARY_SET_FOLDER_SKILL,
-        LIBRARY_SET_FOLDER_INSTRUCTIONS,
         LIBRARY_READ,
         LIBRARY_WRITE,
         LIBRARY_WRITE_CHECKED,
@@ -165,6 +173,14 @@ pub mod cmd {
         RENAME_ACCOUNT,
         DELETE_ACCOUNT,
         ACCOUNT_IDENTITY,
+        EDIT_ACCOUNT_IDENTITY,
+        READ_ACCOUNT_CONFIG,
+        CHECK_ACCOUNT_CONFIG,
+        FORMAT_ACCOUNT_CONFIG,
+        WRITE_ACCOUNT_CONFIG_CHECKED,
+        ACCOUNT_CONFIG_DRAFT,
+        REVIEW_ACCOUNT_CONFIG_DRAFT,
+        DISCARD_ACCOUNT_CONFIG_DRAFT,
         DELETE_ACCOUNT_CHECKED,
         ACCOUNT_LIMITS,
         CODEX_LIMITS,
@@ -175,7 +191,7 @@ pub mod cmd {
         AGENT_BLOCKED_ACCOUNTS,
         SET_AGENT_ACCOUNT,
     ];
-    pub const SENT: &[&str] = &[SET_WINDOW_PREFS, SET_LIBRARY_DRAFT];
+    pub const SENT: &[&str] = &[SET_WINDOW_PREFS, SET_LIBRARY_DRAFT, SET_ACCOUNT_CONFIG_DRAFT];
 }
 
 /// The panels' events the inbox takes, beside `event::ALL`.
@@ -220,6 +236,8 @@ pub(crate) fn on_event(name: &str, payload: &Value, cx: &mut App) {
 pub struct Prefs {
     /// Desktop notifications play the system's sound.
     pub sound: bool,
+    pub frosted_title_bar: bool,
+    pub editor: String,
     pub new_chat: NewChatStart,
     /// Where NVIDIA's driver takes no profile of Luna's for its exe, as
     /// another profile holds its name, the window asks whether to turn
@@ -238,7 +256,7 @@ pub struct NewChatStart {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { sound: true, new_chat: NewChatStart::default(), gsync_ask: true }
+        Prefs { sound: true, frosted_title_bar: false, editor: String::new(), new_chat: NewChatStart::default(), gsync_ask: true }
     }
 }
 
@@ -333,6 +351,7 @@ pub enum Panel {
     Library,
     Settings,
     Accounts,
+    Properties,
 }
 
 impl Panel {
@@ -341,11 +360,12 @@ impl Panel {
             Panel::Library => "library",
             Panel::Settings => "settings",
             Panel::Accounts => "accounts",
+            Panel::Properties => "properties",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Panel> {
-        [Panel::Library, Panel::Settings, Panel::Accounts].into_iter().find(|p| p.name() == name)
+        [Panel::Library, Panel::Settings, Panel::Accounts, Panel::Properties].into_iter().find(|p| p.name() == name)
     }
 }
 
@@ -355,6 +375,7 @@ pub(crate) enum Open {
     Library(Entity<LibraryPanel>),
     Settings(Entity<SettingsPanel>),
     Accounts(Entity<AccountsPanel>),
+    Properties(Entity<properties::PropertiesPanel>),
 }
 
 impl Open {
@@ -363,6 +384,7 @@ impl Open {
             Open::Library(v) => v.clone().into(),
             Open::Settings(v) => v.clone().into(),
             Open::Accounts(v) => v.clone().into(),
+            Open::Properties(v) => v.clone().into(),
         }
     }
 
@@ -371,6 +393,7 @@ impl Open {
             Open::Library(_) => Panel::Library,
             Open::Settings(_) => Panel::Settings,
             Open::Accounts(_) => Panel::Accounts,
+            Open::Properties(_) => Panel::Properties,
         }
     }
 }
@@ -382,7 +405,7 @@ pub(crate) const CONTEXT: &str = "LunaPanel";
 
 /// Esc closes the panel up (a panel with a question open, or an editor with
 /// unsaved text, takes it first); Ctrl+S (Cmd+S on macOS) saves the text
-/// in the library's editor.
+/// in the library or account settings editor.
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Close, Some(CONTEXT)),
@@ -406,14 +429,8 @@ impl gpui::Global for Layer {}
 impl PanelLayer {
     pub fn new(models: Models, cx: &mut Context<Self>) -> PanelLayer {
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
-        let me = cx.weak_entity();
-        cx.set_global(Layer(me.clone()));
-        // The status bar's Settings button.
-        models.workspace.update(cx, |w, _| {
-            w.seams.settings = Some(Rc::new(move |window, cx| {
-                let _ = me.update(cx, |l, cx| l.open(Panel::Settings, window, cx));
-            }));
-        });
+        let layer = Layer(cx.weak_entity());
+        cx.set_global(layer);
         PanelLayer { models, open: None, focus: cx.focus_handle() }
     }
 
@@ -433,7 +450,25 @@ impl PanelLayer {
             Panel::Library => Open::Library(cx.new(|cx| LibraryPanel::new(models, layer, window, cx))),
             Panel::Settings => Open::Settings(cx.new(|cx| SettingsPanel::new(models, layer, window, cx))),
             Panel::Accounts => Open::Accounts(cx.new(|cx| AccountsPanel::new(models, layer, window, cx))),
+            Panel::Properties => {
+                if let Some(id) = models.workspace.read(cx).state.active.clone() {
+                    self.open_properties(&id, window, cx);
+                }
+                return;
+            }
         });
+        let focus = match &self.open {
+            Some(Open::Settings(v)) => v.read(cx).focus.clone(),
+            _ => self.focus.clone(),
+        };
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_properties(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let models = self.models.clone();
+        let layer = cx.weak_entity();
+        self.open = Some(Open::Properties(cx.new(|cx| properties::PropertiesPanel::new(id, models, layer, cx))));
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -464,7 +499,8 @@ impl PanelLayer {
         let go = match &self.open {
             Some(Open::Library(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
             Some(Open::Settings(v)) => v.update(cx, |v, cx| v.may_close(cx)),
-            Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.may_close(cx)),
+            Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
+            Some(Open::Properties(_)) => true,
             None => false,
         };
         if go {
@@ -481,6 +517,23 @@ pub fn open(panel: Panel, window: &mut Window, cx: &mut App) {
     }
 }
 
+pub(crate) fn open_properties(id: &str, window: &mut Window, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |l, cx| l.open_properties(id, window, cx));
+    }
+}
+
+pub(super) fn select_library_entry(sel: crate::library::Sel, window: &mut Window, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |layer, cx| {
+            layer.open(Panel::Library, window, cx);
+            if let Some(Open::Library(view)) = &layer.open {
+                view.update(cx, |view, cx| view.select(sel, window, cx));
+            }
+        });
+    }
+}
+
 impl Render for PanelLayer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(open) = &self.open else { return div().id("panels") };
@@ -490,6 +543,20 @@ impl Render for PanelLayer {
             .selector(|| "panels".into())
             .key_context(CONTEXT)
             .track_focus(&self.focus)
+            .when(matches!(open, Open::Library(_)), |d| {
+                d.tab_group().on_key_down(|e: &gpui::KeyDownEvent, window, cx| {
+                    let key = &e.keystroke;
+                    let m = &key.modifiers;
+                    if key.key == "tab" && !(m.control || m.alt || m.platform || m.function) {
+                        if m.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                })
+            })
             .on_action(cx.listener(|this, _: &Close, window, cx| this.ask_close(window, cx)))
             .absolute()
             .top(crate::title_bar::height())
@@ -502,7 +569,7 @@ impl Render for PanelLayer {
             .p(u(16.))
             // A dither would be the period's; a flat tint is what GPUI draws
             // without a texture, and it stays still.
-            .bg(p.frame.opacity(0.45))
+            .bg(crate::kit::scrim(&p))
             // Nothing under it takes a click or a hover while a panel is up.
             .occlude()
             .child(open.view())
@@ -527,7 +594,7 @@ pub(crate) fn describe(cx: &App) -> String {
 /// <name>`, `rename skill|instructions <from> <to>`, `save`, `reload`,
 /// `overwrite`, `restore` (the draft on offer), `source <folder>|default`
 /// (the library's folder), `sync`, `menu <id>` (the library's or the
-/// accounts' drop-down open), `compare <system text>`,
+/// accounts' drop-down open), `library-overview`, `library-problems`, `compare <system text>`,
 /// `page <key>`, `setting sound on|off`, `setting copy-on-select
 /// off|on|account`, `cli-check claude|codex`,
 /// `update-check`, `update-confirm`, `add-account claude|codex <name>`,
@@ -547,8 +614,17 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         }
         return true;
     }
+    if verb == "properties" && !rest.is_empty() {
+        layer.update(cx, |l, cx| l.open_properties(rest, window, cx));
+        return true;
+    }
     let open = layer.read(cx).open.clone();
     match (verb, &open) {
+        ("property-section", Some(Open::Properties(v))) => v.update(cx, |v, cx| v.jump(rest, cx)),
+        ("property-expand-command", Some(Open::Properties(v))) => {
+            v.update(cx, |v, cx| v.expand_command(cx));
+            true
+        }
         ("select", Some(Open::Library(v))) => {
             let (kind, name) = rest.split_once(' ').unwrap_or((rest, ""));
             let sel = match kind {
@@ -616,6 +692,22 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             library.update(cx, |l, cx| l.sync_now(cx));
             true
         }
+        ("library-overview" | "library-problems", Some(Open::Library(v))) => {
+            v.clone().update(cx, |v, cx| if verb == "library-overview" { v.show_map(cx) } else { v.show_layout_problems(cx) });
+            true
+        }
+        ("library-create", Some(Open::Library(v))) => {
+            v.clone().update(cx, |v, cx| v.demo_creation(rest, window, cx));
+            true
+        }
+        ("library-split", Some(Open::Library(v))) => {
+            v.clone().update(cx, |v, cx| v.demo_split(cx));
+            true
+        }
+        ("library-except", Some(Open::Library(v))) => {
+            v.clone().update(cx, LibraryPanel::demo_except);
+            true
+        }
         ("yes", Some(Open::Library(v))) => {
             v.clone().update(cx, |v, cx| v.answer_yes(window, cx));
             true
@@ -626,7 +718,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         }
         ("page", Some(Open::Settings(v))) => match crate::settings::Page::ALL.into_iter().find(|p| p.key() == rest) {
             Some(page) => {
-                v.clone().update(cx, |v, cx| v.show_page(page, cx));
+                v.clone().update(cx, |v, cx| v.jump_to(page, false, cx));
                 true
             }
             None => false,
@@ -642,6 +734,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 v.clone().update(cx, |v, cx| v.set_prefs(|p| p.gsync_ask = on, cx));
                 true
             }
+            Some(("frosted-title-bar", value @ ("on" | "off"))) => v.clone().update(cx, |v, cx| v.set_frosted_title_bar(value == "on", cx)),
             Some(("copy-on-select", value)) if crate::settings::COPY_ON_SELECT.iter().any(|(k, _)| *k == value) => {
                 v.clone().update(cx, |v, cx| v.set_copy_on_select(value, cx));
                 true
@@ -653,10 +746,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             true
         }
         ("menu", Some(Open::Accounts(v))) => {
-            v.clone().update(cx, |v, cx| {
-                v.menu = Some(rest.to_owned());
-                cx.notify();
-            });
+            v.clone().update(cx, |v, cx| v.open_parent_menu(rest, cx));
             true
         }
         ("compare", Some(Open::Library(v))) => {
@@ -675,7 +765,6 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             let (provider, name) = rest.split_once(' ').unwrap_or((rest, ""));
             let Some(provider) = Provider::ALL.into_iter().find(|p| p.key() == provider) else { return false };
             v.clone().update(cx, |v, cx| {
-                v.adding = true;
                 v.add_provider = provider;
                 v.add_field_value(name, window, cx);
                 v.create(window, cx);
@@ -692,6 +781,15 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         ("adding", Some(Open::Accounts(v))) => {
             v.clone().update(cx, |v, cx| v.open_add(window, cx));
             true
+        }
+        ("edit-account", Some(Open::Accounts(v))) => {
+            let Ok(i) = rest.parse::<usize>() else { return false };
+            v.clone().update(cx, |v, cx| v.edit_nth(i, window, cx));
+            true
+        }
+        ("config", Some(Open::Accounts(v))) => {
+            let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            v.clone().update(cx, |v, cx| v.editor_drive(action, text, window, cx))
         }
         ("rename", Some(Open::Accounts(v))) => match rest.parse::<usize>() {
             Ok(i) => {

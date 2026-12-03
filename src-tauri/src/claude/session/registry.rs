@@ -73,6 +73,19 @@ pub fn session_cwd(pid: Option<u32>, resume: Option<&str>, cwd: &str, spawned_at
     v["cwd"].as_str().map(str::to_owned)
 }
 
+/// The live conversation ID from the registry, without reading its transcript.
+pub(crate) fn conversation_id(
+    pid: Option<u32>,
+    resume: Option<&str>,
+    cwd: &str,
+    spawned_at_ms: u128,
+    account_path: &str,
+) -> Option<String> {
+    let dir = Path::new(account_path).join("sessions");
+    let v = registry_entry(&dir, pid, resume, cwd, spawned_at_ms)?;
+    v["sessionId"].as_str().map(str::to_owned)
+}
+
 /// Finds the CLI's registry entry for a pty session: by pid when that matches;
 /// else, for a resumed one, by the session it was told to resume; else by cwd +
 /// start time. Launcher shims give the pty a different pid than the CLI process

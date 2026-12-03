@@ -17,6 +17,7 @@
 //! - `dump`: the board's state into Luna's log, for the script to read, with
 //!   what has the keyboard (the peek's frame, a terminal, the window).
 //! - `close`: the window closes, as its close button would.
+//! - `frosted-title-bar`: whether the Windows backdrop is active, in the log.
 //! - `quit`: the app is asked to quit, as the host's `Request::Quit` asks
 //!   (workspace.rs `quit`), without the tray's stop of the core.
 //! - `notices`: the notices above the board, each key with its text, into
@@ -29,8 +30,7 @@
 //!   to read; `awake on` / `awake off`: the keep-awake switch; `arm 1800`:
 //!   the shutdown rule armed with that quiet time (the test build only ever
 //!   dry-runs it); `disarm`: the rule off, and a countdown with it; `waiting`:
-//!   the status bar's Waiting click; `background` and `settings`: its
-//!   Background and Settings buttons.
+//!   the status bar's waiting-chat count; `background`: its working helper pill.
 //! - `orphans show`, `orphans kill-all`, `orphans kill`, `orphans keep`: the
 //!   orphan line's button of that name pressed (status/orphan.rs `press`),
 //!   only once a frame has drawn it and while the line still would: Kill and
@@ -168,12 +168,12 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     _ => log::warn!("drive: {line}: not understood"),
                 });
             }
-            // The status bar's Background and Settings buttons, by their
-            // seams (workspace.rs `Seams`).
-            "background" | "settings" => {
+            #[cfg(windows)]
+            "frosted-title-bar" => log::warn!("drive: frosted-title-bar active={}", crate::desktop::frosted_title_bar_active(window)),
+            // The status bar's working helper pill.
+            "background" => {
                 let ws = view.read(cx).models().workspace.clone();
-                let seams = ws.read(cx).seams.clone();
-                match if verb == "background" { seams.helpers } else { seams.settings } {
+                match ws.read(cx).seams.helpers.clone() {
                     Some(seam) => seam(window, cx),
                     None => log::warn!("drive: {verb}: nothing is plugged in"),
                 }

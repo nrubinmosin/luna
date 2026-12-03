@@ -275,7 +275,7 @@ fn heartbeat(ping: Option<Ping>) {
             crate::log::warn("app", &format!("the event loop has not answered for {}s", quiet / 1000));
             hung_logged = true;
         } else if quiet < HUNG_MS && hung_logged {
-            crate::log::warn("app", "the event loop answers again");
+            crate::log::info("app", "the event loop answers again");
             hung_logged = false;
         }
         // One ping in flight at a time: a stuck loop must not pile them up.
@@ -315,7 +315,7 @@ pub fn exiting(reason: &str) -> Option<Noted> {
     if NOTED.compare_exchange(0, token, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return None;
     }
-    crate::log::warn("app", &format!("exiting: {reason}"));
+    crate::log::info("app", &format!("exiting: {reason}"));
     if let Some(run) = guard.as_mut() {
         run.exit = Some(reason.to_string());
         run.alive = now_ms();

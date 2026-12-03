@@ -1,14 +1,20 @@
 //! A window inside the window and what goes in one: the frame with its
 //! title bar and close box, a sheet asking a question over it, a section's
 //! heading, a setting's row, a card in a list, a note, a line in a status
-//! fill, a meter, a field to type in, a path that may not fit.
+//! fill, a meter, a field to type in, a path that may not fit. Nothing is
+//! ruled off: a tonal step, a soft shadow, an inset well or a fade line
+//! says where one thing ends.
 
 use super::button::{Button, OnClick, close_box, id_of};
-use super::paint::{H, R_FRAME, Shape, Shine, bar, cast, glass, gloss, r, sunk};
+use super::paint::{H, R_CARD, R_FRAME, R_WELL, card_shadow, cast, fade, head, hovered, scrim, sunk, sunk_deep, under_bar, vgrad};
+use super::tip::Tipped;
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::theme::Palette;
-use gpui::{Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful, Styled, div, relative};
+use gpui::{
+    BoxShadow, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful, Styled, div, hsla,
+    point, px, relative,
+};
 
 /// A window inside the window: a title bar with its title and a close box,
 /// over `body`, in a rounded frame casting a shadow. `width` fixed; as tall
@@ -21,20 +27,39 @@ pub fn frame(
     close: OnClick,
     body: impl IntoElement,
 ) -> Stateful<Div> {
+    frame_title(p, id, div().truncate().font_weight(FontWeight::BOLD).child(title.into()), width, close, body)
+}
+
+/// A framed panel with controls beside its title.
+pub fn frame_with_controls(
+    p: &Palette,
+    id: &str,
+    title: impl Into<SharedString>,
+    width: Pixels,
+    close: OnClick,
+    body: impl IntoElement,
+    controls: impl IntoElement,
+) -> Stateful<Div> {
+    let title = div().min_w_0().truncate().font_weight(FontWeight::BOLD).child(title.into());
+    let title = div().flex().min_w_0().items_center().gap(u(8.)).child(title).child(controls);
+    frame_title(p, id, title, width, close, body)
+}
+
+/// A frame whose title bar carries more than the title.
+pub fn frame_title(p: &Palette, id: &str, title: impl IntoElement, width: Pixels, close: OnClick, body: impl IntoElement) -> Stateful<Div> {
     let bar = div()
         .flex()
         .flex_none()
         .items_center()
         .gap(u(6.))
-        .h(u(26.))
-        .pl(u(10.))
-        .pr(u(5.))
-        .bg(bar(p.title_bg))
-        .rounded_t(u(R_FRAME - 1.))
+        .h(u(30.))
+        .pl(u(12.))
+        .pr(u(6.))
+        .bg(head(p))
+        .rounded_t(u(R_FRAME))
         .text_color(p.title_fg)
-        .border_b_1()
-        .border_color(p.frame)
-        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(title.into()))
+        .shadow(under_bar(p))
+        .child(div().flex_1().min_w_0().child(title))
         .child(close_box(format!("{id}-close"), p, move |window, cx| close(window, cx)));
     let selector = id.to_owned();
     div()
@@ -45,14 +70,12 @@ pub fn frame(
         .w(width)
         .max_w_full()
         .max_h_full()
-        .bg(p.surface)
+        .bg(p.board)
         .text_color(p.text)
         // Not clipped: a frame that cut its body would hide what scrolls
         // into its last pixels; its bar is rounded to match instead.
         .rounded(u(R_FRAME))
-        .border_1()
-        .border_color(p.frame)
-        .shadow(cast())
+        .shadow(cast(p))
         .child(bar)
         .child(body)
 }
@@ -88,42 +111,28 @@ impl Confirm {
             .items_start()
             .justify_center()
             .pt(u(24.))
-            .bg(p.frame.opacity(0.35))
+            .bg(scrim(p))
             .occlude()
             .child(crate::motion::come_in(SharedString::from(format!("{id}-sheet")), false, frame(p, id, title, u(440.), on_no, body)))
     }
 }
 
-/// A section's heading, ruled under.
+/// A section's heading, a fade line under it.
 pub fn section(p: &Palette, label: impl Into<SharedString>) -> Div {
     div()
         .flex()
-        .items_center()
-        .gap(u(8.))
+        .flex_col()
         .mt(u(12.))
         .mb(u(4.))
-        .pb(u(3.))
-        .border_b_1()
-        .border_color(p.lo.opacity(0.6))
-        .font_weight(FontWeight::BOLD)
-        .child(label.into())
+        .child(div().flex().items_center().gap(u(8.)).pb(u(3.)).px(u(10.)).font_weight(FontWeight::BOLD).child(label.into()))
+        .child(fade(p))
 }
 
-/// A card in a frame's list: one thing told in a few lines (a helper), on
-/// the plain face, rounded a little less than the frame round it and
-/// bordered. The caller gives it its id and lines.
+/// A card in a frame's list: one thing told in a few lines (a helper), a
+/// step lighter than the frame, rounded, lifted off it. The caller gives it
+/// its id and lines.
 pub fn card(p: &Palette) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .flex_col()
-        .gap(u(3.))
-        .p(u(7.))
-        .rounded(u(R_FRAME - 2.))
-        .border_1()
-        .border_color(p.frame)
-        .bg(p.surface)
-        .text_color(p.text)
+    div().flex().flex_none().flex_col().gap(u(3.)).p(u(8.)).rounded(u(R_CARD)).bg(p.surface).shadow(card_shadow(p)).text_color(p.text)
 }
 
 /// A line of explanation, in the dim text.
@@ -140,75 +149,121 @@ pub enum Tone {
     Done,
 }
 
-/// A line in a status fill, dark text on it, under the glass.
+/// A line in a status fill, dark text on it, a white gloss over its top.
 pub fn alert(p: &Palette, tone: Tone, text: impl Into<SharedString>) -> Div {
+    let text: SharedString = text.into();
+    alert_content(p, tone, text)
+}
+
+pub(crate) fn alert_content(p: &Palette, tone: Tone, content: impl IntoElement) -> Div {
     let fill = match tone {
         Tone::Trouble => p.error,
         Tone::Attention => p.attention,
         Tone::Working => p.info,
         Tone::Done => p.ok,
     };
+    let gloss =
+        div().absolute().top_0().left_0().size_full().rounded(u(R_WELL)).bg(vgrad(hsla(0., 0., 1., 0.5), 0., hsla(0., 0., 1., 0.06), 0.55));
+    let lift = BoxShadow {
+        color: hsla(0., 0., 0., if p.dark { 0.3 } else { 0.22 }),
+        offset: point(px(0.), u(2.)),
+        blur_radius: u(6.),
+        spread_radius: px(0.),
+        inset: false,
+    };
     div()
         .relative()
-        .px(u(8.))
-        .py(u(3.))
-        .rounded(r())
-        .bg(gloss(fill))
+        .px(u(10.))
+        .py(u(5.))
+        .rounded(u(R_WELL))
+        .bg(fill)
         .text_color(p.on_status)
-        .border_1()
-        .border_color(p.frame)
-        .child(glass(p, Shine::Strong, Shape::rounded(r())))
-        .child(div().relative().child(text.into()))
+        .font_weight(FontWeight::BOLD)
+        .shadow(vec![lift])
+        .child(gloss)
+        .child(div().relative().min_w_0().child(content))
 }
 
 /// A setting's row: its name and what it does on the left, its control on
-/// the right, and anything more under both.
+/// the right, and anything more under both. A tonal step under the pointer.
 pub fn row(p: &Palette, label: impl Into<SharedString>, desc: Option<SharedString>, control: impl IntoElement) -> Div {
+    row_parts(
+        p.raise,
+        div().font_weight(FontWeight::BOLD).child(label.into()),
+        desc.map(|d| div().text_color(p.text_dim).child(d)),
+        control,
+    )
+}
+
+/// A setting's description wraps beside its control. A label that runs
+/// out of room has its full text on hover.
+pub fn setting_row(
+    id: &str,
+    p: &Palette,
+    tips: bool,
+    label: impl Into<SharedString>,
+    desc: impl Into<SharedString>,
+    control: impl IntoElement,
+) -> Stateful<Div> {
+    let label = label.into();
+    row_parts(
+        p.settings_hover(),
+        div().truncate().font_weight(FontWeight::BOLD).child(label.clone()),
+        Some(div().text_color(p.settings_text()).child(desc.into())),
+        control,
+    )
+    .items_center()
+    .id(id_of(id))
+    .tip(tips, p, vec![label])
+}
+
+fn row_parts(hover: Hsla, label: Div, desc: Option<Div>, control: impl IntoElement) -> Div {
     div()
         .flex()
         .items_start()
         .gap(u(12.))
-        .py(u(4.))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .child(div().font_weight(FontWeight::BOLD).child(label.into()))
-                .children(desc.map(|d| div().text_color(p.text_dim).child(d))),
-        )
+        .px(u(10.))
+        .py(u(5.))
+        .rounded(u(R_WELL))
+        .hover(move |s| s.bg(hover))
+        .child(div().flex().flex_col().flex_1().min_w_0().child(label).children(desc))
         .child(div().flex_none().flex().items_center().gap(u(4.)).child(control))
 }
 
-/// A sunken track filled to `used` (0 to 1), in `fill`, glossy.
+/// The account pill's dark inset track in both themes.
+pub fn account_meter(p: &Palette, used: f32, fill: Hsla) -> Div {
+    meter(p, Some(used), fill).bg(p.on_status)
+}
+
+/// A sunken track filled to `used` (0 to 1), in `fill`.
 pub fn meter(p: &Palette, used: Option<f32>, fill: Hsla) -> Div {
-    let h = u(10.);
-    let track = div().relative().h(h).flex_1().rounded_full().overflow_hidden().border_1().border_color(p.frame).bg(p.well).shadow(sunk());
-    match used {
-        Some(f) => track.child(div().relative().h_full().w(relative(f.clamp(0., 1.))).rounded_full().bg(gloss(fill)).child(glass(
-            p,
-            Shine::Strong,
-            Shape::Capsule(h),
-        ))),
-        None => track,
-    }
+    let h = u(8.);
+    // The track is clearly sunken: bg0_h in the dark theme, bg2 in the light.
+    let track_bg = if p.dark { p.well } else { p.raise };
+    let track = div().relative().h(h).min_w(h).flex_1().rounded(h / 2.).overflow_hidden().bg(track_bg).shadow(sunk(p));
+    track.children(used.filter(|&f| f > 0.).map(|f| {
+        // GPUI clips children to a rectangle. A fill at least as wide as
+        // its height rounds to the same radius as the track's end.
+        let shine =
+            div().absolute().top_0().left_0().size_full().rounded(h / 2.).bg(vgrad(hsla(0., 0., 1., 0.45), 0., hsla(0., 0., 1., 0.), 0.6));
+        div().relative().h_full().w(relative(f.min(1.))).min_w(h).rounded(h / 2.).bg(fill).child(shine)
+    }))
 }
 
 /// A field to type in: a sunken, rounded well round `input`, which is
 /// drawn without its own frame (gpui-component's `appearance(false)`).
 pub fn field(p: &Palette, input: impl IntoElement) -> Div {
+    let hover = hovered(p);
     div()
         .flex()
         .items_center()
         .min_w_0()
-        .h(u(H + 2.))
-        .px(u(6.))
-        .rounded(r())
-        .border_1()
-        .border_color(p.frame)
+        .h(u(H))
+        .px(u(8.))
+        .rounded(u(R_WELL))
         .bg(p.well)
-        .shadow(sunk())
+        .shadow(sunk(p))
+        .hover(move |s| s.shadow(hover))
         .child(div().flex_1().min_w_0().child(input))
 }
 
@@ -221,12 +276,10 @@ pub fn well(p: &Palette, content: impl IntoElement) -> Div {
         .gap(u(5.))
         .min_w_0()
         .h(u(H))
-        .px(u(7.))
-        .rounded(r())
-        .border_1()
-        .border_color(p.frame)
-        .bg(p.surface)
-        .shadow(sunk())
+        .px(u(8.))
+        .rounded(u(R_WELL))
+        .bg(p.well)
+        .shadow(sunk(p))
         .text_color(p.text_dim)
         .whitespace_nowrap()
         .child(content)
@@ -234,7 +287,7 @@ pub fn well(p: &Palette, content: impl IntoElement) -> Div {
 
 /// A larger sunken area on the well: an editor, a list to scroll.
 pub fn inset(p: &Palette, content: impl IntoElement) -> Div {
-    div().size_full().rounded(r()).border_1().border_color(p.frame).bg(p.well).shadow(sunk()).overflow_hidden().child(content)
+    div().size_full().rounded(u(R_WELL)).bg(p.well).shadow(sunk_deep(p)).overflow_hidden().child(content)
 }
 
 /// A path that may not fit: its end kept in view, the whole of it on hover.
@@ -251,6 +304,52 @@ pub fn base_name(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Context, Render, TestAppContext, Window};
+
+    struct Meter {
+        width: f32,
+        used: f32,
+    }
+
+    impl Render for Meter {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::light();
+            div().w(u(self.width)).flex().child(meter(&p, Some(self.used), p.ok))
+        }
+    }
+
+    #[gpui::test]
+    fn a_meters_fill_and_shine_stay_inside_its_track(cx: &mut TestAppContext) {
+        check_meter_paint(cx, 1.);
+        check_meter_paint(cx, 2.);
+    }
+
+    fn check_meter_paint(cx: &mut TestAppContext, scale: f32) {
+        for width in [30., 160.] {
+            for used in [0., 0.01, 0.05, 0.5, 1.] {
+                let (_, cx) = cx.add_window_view(|_, _| Meter { width, used });
+                cx.simulate_scale_factor_change(scale);
+                cx.run_until_parked();
+                let quads = cx.update(|window, _| window.painted_quads());
+                let faces: Vec<_> = quads.iter().filter(|q| !q.background.is_transparent()).collect();
+                if used == 0. {
+                    assert_eq!(faces.len(), 1, "an empty meter paints only the track");
+                    continue;
+                }
+                let [track, fill, shine] = faces.as_slice() else {
+                    panic!("expected track, fill, and shine at width {width}, usage {used}, scale {scale}");
+                };
+                assert_eq!(track.bounds.size.width.0, width * scale);
+                assert_eq!(fill.bounds.left().0, track.bounds.left().0);
+                assert_eq!(fill.bounds.top().0, track.bounds.top().0);
+                assert_eq!(fill.bounds.size.height.0, 8. * scale);
+                assert_eq!(fill.bounds.size.width.0, ((width * used).max(8.) * scale).round());
+                assert_eq!(fill.corner_radii.top_left.0, track.corner_radii.top_left.0);
+                assert_eq!(shine.bounds, fill.bounds);
+                assert_eq!(shine.corner_radii.top_left.0, fill.corner_radii.top_left.0);
+            }
+        }
+    }
 
     #[test]
     fn a_folder_is_named_by_its_last_part() {

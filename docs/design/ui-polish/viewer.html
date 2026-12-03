@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Luna mockup · File viewer</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="kit.css">
+<style>
+/* terminal: output lines on top, the CLI's prompt block (kit .pbox) pinned to the bottom */
+.term{background:var(--term);border-radius:6px;box-shadow:inset 0 2px 8px var(--sh2);padding:10px 10px 6px;color:var(--text2);display:flex;flex-direction:column;min-height:0}
+.term .l{white-space:pre;flex:none;padding:0 2px}
+.term .g{color:var(--dim)}.term .ok{color:var(--ok)}
+.term .pbox{flex:none}
+.plink{color:var(--accent);text-decoration:none;cursor:pointer;position:relative;transition:color .12s}
+.plink:hover,.plink.hov{text-decoration:underline;text-underline-offset:2px;color:var(--text)}
+.plink:hover>.tip,.plink.hov>.tip{opacity:1;visibility:visible;transform:none;transition:opacity .14s var(--ease) .2s,transform .16s var(--ease) .2s,visibility 0s .2s}
+.plink .tip{top:auto;bottom:calc(100% + 6px)}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.s1 .term{min-height:190px}
+/* window */
+.win{width:1240px;height:720px;margin:14px auto 8px;border-radius:8px;background:var(--ground);display:flex;flex-direction:column;overflow:hidden;position:relative;box-shadow:0 16px 40px var(--sh2),0 2px 6px var(--sh1)}
+.tb{height:34px;flex:none;display:flex;align-items:center;gap:10px;padding:0 0 0 10px;background:var(--barg);box-shadow:inset 0 1px 0 var(--hi);position:relative;z-index:3}
+.body{flex:1;display:flex;gap:6px;padding:0 6px 6px;position:relative;min-height:0}
+.strip{width:26px;flex:none;border-radius:10px;background:var(--region);box-shadow:inset 0 1px 0 var(--hi),0 1px 2px var(--sh1);padding:30px 0 0;display:flex;flex-direction:column;align-items:center;gap:8px}
+.board{flex:1;border-radius:14px;background:var(--region);box-shadow:inset 0 2px 8px var(--sh2);padding:4px;display:flex;gap:4px;min-width:0}
+.pane{flex:1;border-radius:10px;background:var(--card);padding:4px;display:flex;flex-direction:column;gap:4px;box-shadow:0 1px 2px var(--sh1)}
+.ph{height:28px;border-radius:6px;background:var(--barg);box-shadow:inset 0 1px 0 var(--hi);display:flex;align-items:center;gap:6px;padding:0 6px}
+.pane .term{flex:1}
+.veil{position:absolute;inset:0 6px 6px 38px;border-radius:14px;background:var(--scrim);backdrop-filter:blur(1.5px);z-index:5}
+/* viewer panel over the board */
+.vw{position:absolute;inset:8px 14px 14px 52px;border-radius:14px;background:var(--panel);z-index:6;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 18px 44px var(--sh2),0 2px 6px var(--sh1),inset 0 1px 0 var(--hi)}
+.vh{display:flex;align-items:center;gap:8px;padding:8px 10px 8px 14px;background:var(--barg);box-shadow:inset 0 1px 0 var(--hi),0 4px 10px -6px var(--sh2);position:relative;z-index:2}
+.vh .fn{font-weight:700}.vh .fp{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.vbody{flex:1;min-height:0;margin:8px;border-radius:10px;overflow:hidden;display:flex;flex-direction:column;background:var(--term);box-shadow:inset 0 2px 8px var(--sh2)}
+.vscroll{flex:1;overflow:auto;min-height:0}
+.vfoot{display:flex;align-items:center;gap:10px;padding:5px 14px 8px;color:var(--text2)}
+.md{max-width:780px;margin:0 auto;padding:18px 24px 30px}
+.md .h1{font-weight:700;color:var(--c-fn);margin:0 0 8px}
+.md .h2{font-weight:700;color:var(--text);margin:16px 0 6px}
+.md .h3{font-weight:700;color:var(--text2);margin:12px 0 4px}
+.md p{margin:4px 0 8px}.md ul,.md ol{margin:4px 0 8px;padding-left:22px}.md li{margin:2px 0}
+.md code{background:var(--card);padding:0 5px;border-radius:4px;color:var(--c-str)}
+.md pre{background:var(--ground);border-radius:6px;padding:8px 12px;margin:6px 0 10px;box-shadow:inset 0 1px 4px var(--sh2);overflow:auto}
+.md pre code{background:none;padding:0}
+.md blockquote{margin:6px 0 10px;padding:6px 12px;border-radius:6px;background:var(--tint);color:var(--text2)}
+.md a{color:var(--accent);text-decoration:none}.md a:hover{text-decoration:underline}
+.md .ext::after{content:" ↗";color:var(--dim)}
+.md table{border-collapse:separate;border-spacing:0;margin:6px 0 10px;min-width:60%}
+.md th,.md td{padding:4px 12px;text-align:left}.md th{color:var(--dim);font-weight:700}.md tr:nth-child(even) td{background:var(--tint)}
+.md tr td:first-child{border-radius:6px 0 0 6px}.md tr td:last-child{border-radius:0 6px 6px 0}
+.md hr{height:1px;border:0;margin:14px 0;background:linear-gradient(90deg,transparent,var(--fade) 20%,var(--fade) 80%,transparent)}
+.center{display:grid;place-items:center;height:100%;padding:30px;text-align:center}
+.center .alert{display:inline-flex;margin:0 0 10px}
+</style>
+</head>
+<body>
+<header class="mk"><a href="index.html">← Index</a><b>File viewer</b>
+  <span class="dim">Viewer shows:</span>
+  <span class="seg" data-seg>
+    <button class="btn on" data-set="#win|data-v|mdr">Markdown, rendered</button><button class="btn" data-set="#win|data-v|mds">Markdown, source</button><button class="btn" data-set="#win|data-v|code">Text file at line 42</button><button class="btn" data-set="#win|data-v|bin">Binary</button><button class="btn" data-set="#win|data-v|nf">Not found</button>
+  </span>
+  <button class="btn" data-toggle="#chg|hidden">Changed-on-disk alert</button>
+  <span class="grow"></span><button class="btn" data-themebtn>Theme</button></header>
+
+<div class="wrap" style="margin-top:14px">
+<div class="card s1"><h3>Step 1 · a path in a chat's terminal</h3>
+ <div class="cols" style="padding:4px">
+  <div><div class="dim" style="margin:0 4px 4px">At rest</div>
+   <div class="term">
+<div class="l"><span class="ok">●</span> Updated the reach rules in <span style="color:var(--accent)">src-tauri/src/library/reach.rs:42</span></div>
+<div class="l g">  ⎿ Edit(src-tauri/src/library/reach.rs)  +12 −3</div>
+<div class="l"><span class="ok">●</span> Notes are in <span style="color:var(--accent)">docs/user-guide/library.md</span></div>
+<div class="l"><span class="ok">●</span> See <span style="color:var(--accent)">the README</span> <span class="g">(an OSC 8 link)</span></div>
+<div class="pbox">❯ <span class="cur"></span></div>
+<div class="phint">? for shortcuts</div>
+   </div></div>
+  <div><div class="dim" style="margin:0 4px 4px">Ctrl held, mouse over a path (try it: hover below)</div>
+   <div class="term" style="padding-top:34px">
+<div class="l"><span class="ok">●</span> Updated the reach rules in <a class="plink hov">src-tauri/src/library/reach.rs:42<span class="tip">Ctrl+click: open in Luna's viewer (line 42)</span></a></div>
+<div class="l g">  ⎿ Edit(src-tauri/src/library/reach.rs)  +12 −3</div>
+<div class="l"><span class="ok">●</span> Notes are in <a class="plink">docs/user-guide/library.md<span class="tip">Ctrl+click: open in Luna's viewer</span></a></div>
+<div class="l"><span class="ok">●</span> See <a class="plink">the README<span class="tip">Ctrl+click: README.md (link target)</span></a> <span class="g">(an OSC 8 link)</span></div>
+<div class="pbox">❯ <span class="cur"></span></div>
+<div class="phint">? for shortcuts</div>
+   </div></div>
+ </div>
+ <div class="note">A path or an OSC 8 <code>file:</code> link gets an underline and a hint only while Ctrl (Cmd on macOS) is held over it; a plain click still selects text, so nothing opens by accident. Relative paths resolve against the session's folder (the worktree's own, not the project's); <code>:line</code> and <code>:line:col</code> are understood. A path that is not a readable file does not light up. Other links (http, https) keep going to the browser.</div>
+</div>
+
+<div class="card"><h3>Step 2 · it opens over the board, read-only</h3><div class="note">The panel below is what Ctrl+click opens. Use the buttons at the top for each kind of file and state.</div></div>
+</div>
+
+<div class="win" id="win" data-v="mdr">
+  <div class="tb">
+    <svg width="18" height="18" viewBox="0 0 20 20"><path d="M15.5 12.8A7.4 7.4 0 1 1 8.2 2.6a5.9 5.9 0 0 0 7.3 10.2z" fill="#fabd2f"/></svg><b>Luna</b>
+    <span class="dim">Board II</span><span class="grow"></span><span class="btn">Menu ▾</span>
+    <span class="wc"><button class="wb" title="Minimize"><svg viewBox="0 0 10 10"><path d="M1 5h8"/></svg></button><button class="wb" title="Maximize"><svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" rx="1"/></svg></button><button class="wb x" title="Close"><svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg></button></span>
+  </div>
+  <div class="body">
+    <div class="strip"><span class="dot info pulse"></span><span class="dot att"></span><span class="dot"></span></div>
+    <div class="board">
+      <div class="pane"><div class="ph"><span class="badge info">WORKING</span><b>Mockups for UI polish</b><span class="grow"></span><span class="pill info click">5 working</span><span class="pill click">luna</span><span class="pill cc">team-claude</span></div><div class="term"><div class="l">●  Updated the reach rules in reach.rs:42</div><div class="pbox">❯ <span class="cur"></span></div><div class="phint">? for shortcuts</div></div></div>
+      <div class="pane"><div class="ph"><span class="badge att">WAITING</span><b>Release notes</b><span class="grow"></span><span class="pill cx">team-codex</span></div><div class="term"><div class="l g">…</div><div class="pbox">❯ <span class="cur"></span></div><div class="phint">? for shortcuts</div></div></div>
+    </div>
+    <div class="veil"></div>
+
+    <!-- ===== the viewer panel ===== -->
+    <section class="vw">
+      <div class="vh">
+        <svg width="14" height="14" viewBox="0 0 12 12"><path d="M2 1h5l3 3v7H2z" fill="currentColor" opacity=".8"/></svg>
+        <span class="fn" data-show="mdr mds">README.md</span><span class="fn" data-show="bin">logo.png</span>
+        <span class="fn" data-show="code">reach.rs</span><span class="fn" data-show="nf">old-notes.md</span>
+        <span class="fp" data-show="mdr mds">E:\Projects\Personal\luna\README.md</span>
+        <span class="fp" data-show="code">E:\Projects\Personal\luna\src-tauri\src\library\reach.rs</span>
+        <span class="fp" data-show="bin">E:\Projects\Personal\luna\docs\brand\logo.png</span>
+        <span class="fp" data-show="nf">E:\Projects\Personal\luna\docs\old-notes.md</span>
+        <span class="seg" data-show="mdr mds"><button class="btn" data-set="#win|data-v|mdr">Rendered</button><button class="btn" data-set="#win|data-v|mds">Source</button></span>
+        <button class="btn on">Open in editor</button><button class="btn">Open folder</button><button class="btn">Copy path</button><button class="btn sq flat" title="Close (Esc)">✕</button>
+      </div>
+      <div style="padding:8px 8px 0" id="chgwrap"><div class="alert att" id="chg" hidden><span>The file changed on disk.</span><span class="grow"></span><button class="btn">Reload</button></div></div>
+
+      <div class="vbody">
+        <div class="vscroll">
+
+          <!-- rendered markdown -->
+          <div class="md" data-show="mdr">
+            <div class="h1">Luna</div>
+            <p>Run Claude Code and Codex CLI sessions side by side in terminal panes. See the <a href="#">user guide</a> or <a class="ext" href="#">the releases page</a>.</p>
+            <blockquote>Luna keeps its own files in one folder: the exe's folder wherever that is writable.</blockquote>
+            <div class="h2">Install</div>
+            <ol><li>Download the installer from the release page.</li><li>Run it; Luna starts in the tray.</li><li>Add an account in <b>Menu → Accounts</b>.</li></ol>
+            <pre><code>pwsh ./scripts/test-build.ps1 -Run
+# a throwaway build beside its exe</code></pre>
+            <div class="h2">Layout</div>
+            <table><tr><th>Folder</th><th>What lives there</th><th>Notes</th></tr>
+              <tr><td><code>src-tauri/</code></td><td>The app and the window crate</td><td>Rust</td></tr>
+              <tr><td><code>docs/</code></td><td>User guide, architecture, ADRs</td><td>Markdown</td></tr>
+              <tr><td><code>scripts/</code></td><td>Build, gate, live tests</td><td>PowerShell 7.4+</td></tr></table>
+            <hr>
+            <div class="h3">Also</div>
+            <ul><li>Skills and instructions: <a href="#">docs/user-guide/library.md</a> (opens here)</li><li>License: see <code>LICENSE</code></li></ul>
+          </div>
+
+          <!-- markdown source -->
+          <div class="code" data-show="mds">
+<div class="ln"><span><span class="mh"># Luna</span></span></div>
+<div class="ln"><span> </span></div>
+<div class="ln"><span>Run Claude Code and Codex CLI sessions side by side in terminal panes. See the</span></div>
+<div class="ln"><span>[user guide](docs/user-guide/README.md) or [the releases page](https://github.com/…/releases).</span></div>
+<div class="ln"><span> </span></div>
+<div class="ln"><span><span class="mb">&gt;</span> Luna keeps its own files in one folder: the exe's folder wherever that is writable.</span></div>
+<div class="ln"><span> </span></div>
+<div class="ln"><span><span class="mh">## Install</span></span></div>
+<div class="ln"><span><span class="mb">1.</span> Download the installer from the release page.</span></div>
+<div class="ln"><span><span class="mb">2.</span> Run it; Luna starts in the tray.</span></div>
+<div class="ln"><span><span class="mb">3.</span> Add an account in **Menu → Accounts**.</span></div>
+          </div>
+
+          <!-- text file -->
+          <div class="code" data-show="code">
+<div class="ln"><span><span class="c">//! Which accounts a skill or an instructions file is meant for.</span></span></div>
+<div class="ln"><span> </span></div>
+<div class="ln"><span><span class="kw">use</span> super::*;</span></div>
+<div class="ln"><span> </span></div>
+<div class="ln"><span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">const</span> ALL: &amp;<span class="kw">str</span> = <span class="s">"all"</span>;</span></div>
+<div class="ln"><span> </span></div>
+<div class="ln"><span><span class="c">/// How closely a reach takes in this account: 2 by its name, 1 by its</span></span></div>
+<div class="ln"><span><span class="c">/// provider, 0 as one of all; None when it does not.</span></span></div>
+<div class="ln"><span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn</span> <span class="f">closeness</span>(reach: &amp;[<span class="f">String</span>], a: &amp;<span class="f">AccountInfo</span>) -&gt; <span class="f">Option</span>&lt;<span class="kw">u8</span>&gt; {</span></div>
+<div class="ln"><span>    <span class="kw">let</span> provider = a.provider.as_str();</span></div>
+<div class="ln"><span>    reach</span></div>
+<div class="ln"><span>        .iter()</span></div>
+<div class="ln"><span>        .filter_map(|r| <span class="kw">match</span> r {</span></div>
+<div class="ln hit"><span>            r <span class="kw">if</span> r.split_once(<span class="s">'/'</span>) == <span class="f">Some</span>((provider, a.name.as_str())) =&gt; <span class="f">Some</span>(<span class="n">2</span>),</span></div>
+<div class="ln"><span>            r <span class="kw">if</span> r == provider =&gt; <span class="f">Some</span>(<span class="n">1</span>),</span></div>
+<div class="ln"><span>            r <span class="kw">if</span> r == ALL =&gt; <span class="f">Some</span>(<span class="n">0</span>),</span></div>
+<div class="ln"><span>            _ =&gt; <span class="f">None</span>,</span></div>
+<div class="ln"><span>        })</span></div>
+<div class="ln"><span>        .max()</span></div>
+<div class="ln"><span>}</span></div>
+          </div>
+
+          <!-- binary -->
+          <div class="center" data-show="bin">
+            <div><div class="alert info">logo.png looks like an image, not text (48 KB)</div>
+              <div class="t2" style="margin:6px 0 10px">The viewer shows text and Markdown. Nothing was read past the first 8 KB.</div>
+              <button class="btn on">Open in editor</button> <button class="btn">Open folder</button></div></div>
+
+          <!-- not found -->
+          <div class="center" data-show="nf">
+            <div><div class="alert err">File not found</div>
+              <div class="t2" style="margin:6px 0 10px">E:\Projects\Personal\luna\docs\old-notes.md is gone or moved. The path in the terminal is still there to copy.</div>
+              <button class="btn">Copy path</button> <button class="btn">Open folder</button></div></div>
+        </div>
+        <div class="vfoot">
+          <span data-show="mdr mds"><span class="dot"></span> Markdown · 1.8 KB · UTF-8 · read-only</span>
+          <span data-show="code"><span class="dot"></span> Rust · 214 lines · 6.2 KB · UTF-8 · LF · read-only · jumped to line 14 of the excerpt (path said :42)</span>
+          <span data-show="bin"><span class="dot att"></span> Not shown</span>
+          <span data-show="nf"><span class="dot err"></span> Missing</span>
+          <span class="grow"></span><span class="dim">Esc closes · Ctrl+F finds · Ctrl+C copies the selection</span>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+<p class="cap">The terminal and the board stay alive behind the veil: the chat keeps working while you read.</p>
+
+<div class="notes"><h2>Notes</h2>
+<ul>
+<li><b>Decision: a panel over the board, not a pane.</b> Same pattern as Settings, Accounts and Library, so there is one idea to learn. A pane would take a slot, trigger Auto-tile's re-layout, need an ID, a header menu and a place in the sidebar for something that is not a session; it would also stay behind as clutter. The panel is read-only, transient (Esc or ✕), leaves the sidebar strip visible and dims the board without stopping the chats under it. It opens with the same fade-and-rise as any dialog (kit.html → Motion).</li>
+<li><b>Cost of that choice:</b> you cannot read the file and the chat's answer side by side. Open question: offer "Dock as a pane" in the header later for the cases where that matters?</li>
+<li><b>Opening:</b> Ctrl (Cmd on macOS) + click on a path or on an OSC 8 <code>file:</code> link. The underline and the hint show only while Ctrl is held, so ordinary clicks and text selection are unchanged. <code>path:line[:col]</code> opens at that line, highlighted (see the text-file view; the excerpt here is shortened, so the highlighted row is its own line 14). Relative paths resolve against the session's own folder. Unreadable paths do not light up.</li>
+<li><b>Content:</b> Markdown is rendered (headings, lists, code blocks, tables, quotes, links) with a Rendered / Source switch. Relative links to files open in the same viewer; http/https links go to the browser (↗ marks them). Everything else is monospace with line numbers. Binary and missing files get a plain message; large files show their first part and say so (not drawn).</li>
+<li><b>Header:</b> file name, full path (truncated in the middle), Open in editor (primary, the blue lozenge), Open folder, Copy path, Close. If the file changes on disk a yellow alert offers Reload.</li>
+<li><b>Terminal prompt block:</b> in the step-1 terminals and in the panes behind the veil, the CLI's input area is one soft rounded full-width block (bg0 on the terminal's bg0_h, radius 6, 7 × 11 px padding) with ❯ and a block cursor, the hint line below it. Tonal step only, no outline. The provider pills are the orange Claude Code gel and the neutral gray Codex gel (kit.html).</li>
+<li><b>Separation techniques used:</b> viewer panel = <i>large soft shadow</i> over a <i>blurred veil</i> (no outline); header vs content = <i>soft shadow below the header</i>; content = <i>inset well</i> (radius 10 inside the panel's 14 − 4); line-number gutter = <i>tonal tint</i>; status footer = spacing only; Markdown tables = <i>zebra tint</i>, horizontal rule = <i>fade line</i>, quote = <i>tinted block</i> (no left bar), code block = inset well; the hit line = tinted row; prompt block = <i>tonal step</i> + rounded corners.</li>
+<li><b>Open questions:</b> (1) A single viewer replaced by the next click, or a tab strip for several files? I assumed single. (2) Should Open in editor use the OS default or a setting (it would be a Settings row)? (3) Syntax colors in code files: drawn here with the editors' palette; fine, or plain monospace?</li>
+</ul></div>
+
+<script src="kit.js"></script>
+<script>
+(function(){
+var win=document.getElementById('win');
+function sync(){var v=win.getAttribute('data-v');
+ [].forEach.call(win.querySelectorAll('[data-show]'),function(e){e.hidden=e.getAttribute('data-show').split(' ').indexOf(v)<0});
+ [].forEach.call(document.querySelectorAll('[data-set^="#win|data-v|"]'),function(b){b.classList.toggle('on',b.getAttribute('data-set').split('|')[2]===v)})}
+document.addEventListener('click',function(){setTimeout(sync,0)});sync();
+})();
+</script>
+</body>
+</html>

@@ -210,15 +210,6 @@ pub(super) fn build_command(
             if own.is_some() {
                 (skills.memory_off, skills.memory_kept) = crate::pty::claude_memory_off(&luna_dirs, &s.account_path, &dir, own.as_deref());
             }
-            // The account's instructions left out only where that takes
-            // nothing of the project's own.
-            (skills.excluded, skills.excluded_kept) = crate::pty::claude_account_excludes(
-                std::mem::take(&mut skills.excluded),
-                &luna_dirs,
-                &s.account_path,
-                &dir,
-                own.as_deref(),
-            );
             let (settings, holds, _) = crate::pty::claude_settings_file(id, false, &skills, Some(helper), None)?;
             // The folders' skills as a plugin of this helper's own, made afresh
             // every turn (library/session_plugin.rs) once nothing that can
@@ -237,6 +228,7 @@ pub(super) fn build_command(
                 applied.extend(crate::library::layers_applied(texts, &skills, &constraints, &file));
             }
             applied.extend(crate::claude::launch::skills_applied(&skills.args));
+            applied.extend(crate::library::skills_receipt(&skills, skills_off.is_none()));
             applied.extend(skills_off.map(|why| Item::LibrarySkillsOff.with(why)));
             args.extend(skills.args);
             envs.push(("CLAUDE_CONFIG_DIR", s.account_path.clone()));
@@ -392,6 +384,7 @@ pub(super) fn build_command(
             let mut library = crate::library::session_args(Provider::Codex, &s.account_path, &dir, role);
             applied.extend(crate::codex::launch::library_applied(&library.args, library.hidden.len()));
             applied.extend(crate::library::audience_applied(&library));
+            applied.extend(crate::library::skills_receipt(&library, false));
             let library_args = std::mem::take(&mut library.args);
             args.extend(library_args.iter().cloned());
             if !library.hidden.is_empty() {
@@ -1154,6 +1147,47 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_library_cannot_supply_role_overrides_or_the_note_at_launch() {
+        let lib = crate::library::GoldenLibrary::new("bg-pending-role-source");
+        lib.with_bound_role_source(|root| {
+            let write = |prefix| {
+                for name in ["role-helper", "role-lead", "note"] {
+                    let dir = root.join("system").join(name);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("TEXT.md"), format!("{prefix} {name}.")).unwrap();
+                }
+            };
+            let check = |approved: bool| {
+                for provider in [Provider::Claude, Provider::Codex] {
+                    for (lead, name) in [(false, "role-helper"), (true, "role-lead")] {
+                        let id = format!("golden-pending-source-{}-{name}", provider.as_str());
+                        let (mut e, r) = library_entry(&id, &lib, provider);
+                        e.spec.tools = lead;
+                        e.spec.parent = Some("golden-pending-source-parent".into());
+                        let launched = turn(&e, &id, &r);
+                        let layer = launched.instructions.or(launched.role).unwrap();
+                        let prompt = stdin_text(&e, "Check the task.");
+                        if approved {
+                            assert!(layer.contains(&format!("Approved {name}.")), "{layer}");
+                            assert!(prompt.contains("Approved note."), "{prompt}");
+                        } else {
+                            assert!(layer.contains(golden::role_layers(role_of(&e.spec)).trim()), "{layer}");
+                            assert!(prompt.contains("The task is from an agent, not a person"), "{prompt}");
+                            assert!(!layer.contains("Unconfirmed") && !prompt.contains("Unconfirmed"));
+                        }
+                        crate::library::drop_plugins(&id);
+                    }
+                }
+            };
+            write("Approved");
+            check(true);
+            std::fs::rename(root, root.with_file_name("original-library")).unwrap();
+            write("Unconfirmed");
+            check(false);
+        });
+    }
+
+    #[test]
     fn golden_headless_claude_turn_streams_json_in_its_folder() {
         const ID: &str = "golden-bg-claude";
         let r = Redact::for_chat(ID);
@@ -1728,7 +1762,7 @@ mod tests {
     /// Its folder's skills are a plugin of the helper's own, made afresh for
     /// the turn, and gone with the helper.
     #[test]
-    fn golden_headless_claude_turn_in_a_library_folder_gets_its_skills_and_instructions() {
+    fn golden_headless_claude_turn_in_a_library_folder_gets_its_skills() {
         const ID: &str = "golden-bg-claude-library";
         let lib = crate::library::GoldenLibrary::new("bg-claude");
         let (mut e, r) = library_entry(ID, &lib, Provider::Claude);
@@ -1740,7 +1774,6 @@ mod tests {
         assert_eq!(t.dir, "<project>");
         let mut settings = golden::claude_helper_settings(golden::claude_settings_alone());
         settings["skillOverrides"] = json!({ "review": "off" });
-        settings["claudeMdExcludes"] = json!(["<acc>/CLAUDE.md"]);
         assert_eq!(t.settings, Some(settings), "no hooks: what the folder keeps from it alone, and no folder of skills to leave out");
         assert_eq!(t.value("library.skills"), Some("--plugin-dir <plugin-dir>"));
         let plugin = crate::paths::data_dir().join("session-skills").join(crate::paths::id_file_name(ID));
@@ -1798,7 +1831,6 @@ mod tests {
         assert_eq!(t.instructions.as_deref(), Some(golden::role_layers(crate::library::Role::Helper).as_str()), "its role alone");
         assert_eq!(t.value("library.audience"), Some("skill report (chats only)"));
         assert_eq!(t.value("library.hidden-skills"), Some("skillOverrides off: report"));
-        assert_eq!(t.value("library.account-instructions-off"), None);
     }
 
     #[test]

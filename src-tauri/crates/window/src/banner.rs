@@ -136,8 +136,6 @@ impl Render for Banner {
             .py(u(4.))
             .bg(crate::kit::bar(fill(&p, said.tone)))
             .text_color(p.on_status)
-            .border_b_1()
-            .border_color(p.frame)
             .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(SharedString::from(said.text)))
             .children(restart)
     }

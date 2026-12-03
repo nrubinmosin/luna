@@ -1,10 +1,12 @@
 //! The kit (ADR-0036): every part the window is drawn with, in one place.
-//! Gruvbox's colors (theme.rs) on Aqua's forms: glossy, rounded faces with
-//! glass on their upper half, the gel for what is chosen or main, the red
-//! gel for what destroys, sunken wells to type in, rounded windows inside
-//! the window casting a shadow, capsules and dots for a status, source
-//! lists and menus lit in the gel. Views compose these and draw no face of
-//! their own: a look changed here changes everywhere.
+//! Gruvbox's colors (theme.rs) on Snow Leopard's Aqua: gel lozenges with
+//! a gloss over their upper half and a caustic glow at the bottom, the blue
+//! gel for what is chosen or main, the red gel for what destroys, sunken
+//! wells to type in, rounded cards and regions lifted by tone and a soft
+//! shadow rather than a line, capsules and beads for a status, source lists
+//! with the Snow Leopard selection bar, menus lit in it, an Aqua scrollbar,
+//! and drawn checkboxes, radios, toggles and steppers. Views compose these
+//! and draw no face of their own: a look changed here changes everywhere.
 
 mod badge;
 mod button;
@@ -14,16 +16,29 @@ mod frame;
 pub mod gallery;
 pub mod list;
 mod menu;
-mod paint;
+pub(crate) mod paint;
+mod scroll;
 pub mod tip;
+mod window_controls;
 
-pub use badge::{badge, capsule, dot, status_chip, status_dot, status_fill};
+#[cfg_attr(not(feature = "shots"), allow(unused_imports))]
+pub use badge::{badge, capsule, capsule_gel, capsule_raised, dot, helper_pills, hollow_dot, status_chip, status_dot, status_fill};
 pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, primary, segmented, segmented_tipped, toggle};
-pub use choice::{check, radio};
-pub use frame::{Confirm, Tone, alert, base_name, card, field, frame, inset, meter, note, path_text, row, section, well};
-pub use menu::{DropItem, Dropdown, Line, MenuItem, menu};
-pub use paint::{H, R_FRAME, bar, cast, lifted, sunk};
+#[cfg_attr(not(feature = "shots"), allow(unused_imports))]
+pub use choice::{check, radio, stepper, switch};
+pub(crate) use frame::alert_content;
+pub use frame::{
+    Confirm, Tone, account_meter, alert, base_name, card, field, frame, frame_title, frame_with_controls, inset, meter, note, path_text,
+    row, section, setting_row, well,
+};
+pub use menu::{DropItem, Dropdown, Line, MenuItem, caret, menu};
+pub(crate) use menu::{key_target, menu_with_scroll, tab_controls};
+pub(crate) use paint::mix;
+#[cfg_attr(not(feature = "shots"), allow(unused_imports))]
+pub use paint::{Gel, H, R_CARD, R_FRAME, R_WELL, bar, card_shadow, cast, fade, head, scrim, selected_text, sunk, sunk_deep, under_bar};
+pub use scroll::scroll;
 pub use tip::{Tipped, tips_on};
+pub use window_controls::{Control, control, native_controls};
 
 // Not on Windows, whose tests are built in Docker and run elsewhere, away
 // from the sources; Linux runs them where it builds.
@@ -54,7 +69,9 @@ mod tests {
         let kit = src.join("kit").display().to_string();
         let strays: Vec<String> = files
             .iter()
-            .filter(|(path, _)| !path.starts_with(&kit))
+            // glow.rs is the kit's animated face: it paints the shadows and
+            // gradients the kit's tokens give it.
+            .filter(|(path, _)| !path.starts_with(&kit) && !path.ends_with("glow.rs"))
             .flat_map(|(path, text)| {
                 ["linear_gradient(", "BoxShadow {"].into_iter().filter(|raw| text.contains(raw)).map(move |raw| format!("{path}: {raw}"))
             })

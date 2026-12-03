@@ -28,6 +28,7 @@ const MCP_APPROVAL_PREFIX: &str = "mcp_tool_call_approval_";
 const INIT: &str = "init";
 const OPEN: &str = "open";
 const TURN: &str = "turn";
+const MCP_STATUS: &str = "properties-mcp";
 const STEER: &str = "steer:";
 const INTERRUPT: &str = "interrupt";
 
@@ -75,6 +76,8 @@ pub(super) struct Rpc {
     luna_supplied: bool,
     /// Whether its startup failure has already been noted for this turn.
     luna_startup_failed: bool,
+    properties_mcp_pending: bool,
+    pub(super) properties_scrub: crate::applied::PropertyScrub,
     /// `turn/start` as it is to go, held until the text it carries is saved as
     /// sent (`send_turn`).
     pending: Option<Value>,
@@ -116,6 +119,8 @@ impl Rpc {
             client_id,
             luna_supplied,
             luna_startup_failed: false,
+            properties_mcp_pending: false,
+            properties_scrub: Default::default(),
             pending: None,
             thread: None,
             approval: None,
@@ -469,7 +474,16 @@ fn answered(e: &mut Entry, rid: &str, v: &Value, received: Instant, heard: &mut 
                 rpc.luna_supplied = luna_supplied;
             }
             heard.config_validated = true;
-            if !send(e, line) {
+            if send(e, line) {
+                let receipt = rpc_of(e).map(|rpc| rpc.properties_scrub.settings(&applied));
+                if let (Some(record), Some(settings)) = (&mut e.properties, receipt) {
+                    record.applied.extend(settings);
+                    record.applied.truncate(128);
+                    record.library.extend(crate::applied::PropertyScrub::library(&applied));
+                    record.library.sort_by_key(|item| item.kind);
+                    record.library.truncate(128);
+                }
+            } else {
                 close(e, heard);
             }
         }
@@ -511,6 +525,10 @@ fn answered(e: &mut Entry, rid: &str, v: &Value, received: Instant, heard: &mut 
             if let Some(why) = settings_differ(&open["params"], r) {
                 return broke(e, why, heard);
             }
+            if let (Some(approval), Some(sandbox)) = (r["approvalPolicy"].as_str(), r["sandbox"]["type"].as_str()) {
+                let id = crate::applied::identifier;
+                e.effective_mode = Some(format!("Reported at thread open: {} · {}", id(approval), id(sandbox)));
+            }
             if let Some(rpc) = rpc_mut(e) {
                 rpc.thread = Some(thread.clone());
                 rpc.approval = r.get("approvalPolicy").filter(|policy| !policy.is_null()).cloned();
@@ -536,6 +554,23 @@ fn answered(e: &mut Entry, rid: &str, v: &Value, received: Instant, heard: &mut 
             // conversation, and the server has the turn's text, not to be
             // handed back.
             if let Some((thread, approval)) = opened {
+                if e.properties.is_some() && e.spec.connectors {
+                    // This optional read uses the existing thread connection.
+                    // A missing or failed reply must never hold up the turn.
+                    let sent = send(
+                        e,
+                        request(
+                            MCP_STATUS,
+                            "mcpServerStatus/list",
+                            json!({
+                                "threadId": thread, "detail": "toolsAndAuthOnly", "limit": 64,
+                            }),
+                        ),
+                    );
+                    if let Some(rpc) = rpc_mut(e) {
+                        rpc.properties_mcp_pending = sent;
+                    }
+                }
                 if e.session.as_ref() != Some(&thread) || e.observed.codex_approval.is_none() {
                     heard.approval_changed = e.observed.codex_approval != approval;
                     e.observed.codex_approval = approval;
@@ -547,6 +582,12 @@ fn answered(e: &mut Entry, rid: &str, v: &Value, received: Instant, heard: &mut 
             }
             heard.landed = stdin_took(e) || heard.landed;
             heard.turn_started = true;
+        }
+        MCP_STATUS => {
+            let pending = rpc_mut(e).is_some_and(|rpc| std::mem::take(&mut rpc.properties_mcp_pending));
+            if let (true, Some(data)) = (pending && ok, v["result"]["data"].as_array()) {
+                e.mcp_servers = Some(data.iter().filter_map(server_status).take(64).collect());
+            }
         }
         INTERRUPT if !ok => note(e, &format!("turn/interrupt refused: {}", one_line(v["error"]["message"].as_str().unwrap_or("")))),
         INTERRUPT => {}
@@ -614,12 +655,21 @@ fn notified(e: &mut Entry, method: &str, p: &Value, heard: &mut Heard) {
             }
         }
         "turn/started" => crate::activity::touch(),
-        // The model this turn runs on, not the one asked for: what the
-        // rollout says is not read for it (events.rs `turn_over`).
-        "model/rerouted" => {
+        "mcpServer/startupStatus/updated" => {
+            if let Some(server) = server_status(p) {
+                let servers = e.mcp_servers.get_or_insert_with(Vec::new);
+                if let Some(previous) = servers.iter_mut().find(|old| old.name == server.name) {
+                    let tool_count = previous.tool_count.filter(|_| previous.status == server.status);
+                    *previous = luna_window::dto::Server { tool_count, ..server };
+                } else if servers.len() < 64 {
+                    servers.push(server);
+                }
+            }
+        }
+        // Keep the reroute provisional until this turn produces a message.
+        "model/rerouted" if for_current_turn(e, p) => {
             if let Some(to) = p["toModel"].as_str() {
-                e.observed.model = Some(to.to_string());
-                e.observed.rerouted = true;
+                e.observed.rerouted = Some(Reroute::Pending(to.to_owned()));
                 note(e, &format!("model rerouted: {} -> {to}", p["fromModel"].as_str().unwrap_or("?")));
             }
         }
@@ -653,7 +703,16 @@ fn notified(e: &mut Entry, method: &str, p: &Value, heard: &mut Heard) {
                 rpc.spawn_items.remove(id);
             }
             match item["type"].as_str() {
-                Some("agentMessage") => note(e, &format!("said: {}", one_line(item["text"].as_str().unwrap_or("")))),
+                Some("agentMessage") => {
+                    let text = item["text"].as_str().unwrap_or("");
+                    if let Some(Reroute::Pending(model)) =
+                        e.observed.rerouted.as_ref().filter(|_| !text.trim().is_empty() && for_current_turn(e, p))
+                    {
+                        e.observed.model = Some(model.clone());
+                        e.observed.rerouted = Some(Reroute::Confirmed);
+                    }
+                    note(e, &format!("said: {}", one_line(text)));
+                }
                 Some("commandExecution") => {
                     let end = match (item["exitCode"].as_i64(), item["status"].as_str()) {
                         (Some(code), _) => code.to_string(),
@@ -736,6 +795,10 @@ fn notified(e: &mut Entry, method: &str, p: &Value, heard: &mut Heard) {
         }
         _ => {}
     }
+}
+
+fn for_current_turn(e: &Entry, params: &Value) -> bool {
+    rpc_of(e).and_then(|rpc| rpc.turn.as_deref()).is_none_or(|turn| params["turnId"].as_str() == Some(turn))
 }
 
 /// A turn's error as the record reads it (activity/record.rs `Outcome`): a

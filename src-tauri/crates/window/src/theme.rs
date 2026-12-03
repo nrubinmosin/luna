@@ -12,20 +12,97 @@ use std::time::Duration;
 
 /// The one text size of the window's chrome, at 100% (scale.rs `text`).
 pub const TEXT_SIZE: Pixels = px(12.);
+/// GPUI resolves this proportional family to the platform UI font and its fallbacks.
+pub(crate) const UI_FONT_FAMILY: &str = ".SystemUIFont";
 
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
-/// Gruvbox's aqua-blue (#458588) darkened until fg0 on it is 4.5:1, and fg0.
-const SEL_BG: u32 = 0x3d7679;
+/// Gruvbox's faded blue and its light fg0 (bg0 in the dark scheme): 5.8:1.
+const SEL_BG: u32 = 0x076678;
 const SEL_FG: u32 = 0xfbf1c7;
+
+/// Gruvbox's named colors (morhetz/gruvbox, hard contrast), the only ones
+/// anything of the kit's paints with; `ALL` is checked against the palette.
+/// A face's lighter and darker shades are derived from these in paint.rs.
+pub mod gb {
+    pub const DARK0_H: u32 = 0x1d2021;
+    pub const DARK0_S: u32 = 0x32302f;
+    pub const DARK1: u32 = 0x3c3836;
+    pub const DARK2: u32 = 0x504945;
+    pub const DARK3: u32 = 0x665c54;
+    pub const DARK4: u32 = 0x7c6f64;
+    pub const GRAY: u32 = 0x928374;
+    pub const LIGHT4: u32 = 0xa89984;
+    pub const LIGHT3: u32 = 0xbdae93;
+    pub const LIGHT2: u32 = 0xd5c4a1;
+    pub const LIGHT0: u32 = 0xfbf1c7;
+    pub const BRIGHT_RED: u32 = 0xfb4934;
+    pub const BRIGHT_GREEN: u32 = 0xb8bb26;
+    pub const BRIGHT_YELLOW: u32 = 0xfabd2f;
+    pub const BRIGHT_BLUE: u32 = 0x83a598;
+    pub const BRIGHT_AQUA: u32 = 0x8ec07c;
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
+    pub const BRIGHT_ORANGE: u32 = 0xfe8019;
+    pub const NEUTRAL_RED: u32 = 0xcc241d;
+    pub const NEUTRAL_GREEN: u32 = 0x98971a;
+    pub const NEUTRAL_YELLOW: u32 = 0xd79921;
+    pub const NEUTRAL_BLUE: u32 = 0x458588;
+    pub const NEUTRAL_AQUA: u32 = 0x689d6a;
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
+    pub const NEUTRAL_ORANGE: u32 = 0xd65d0e;
+    pub const FADED_RED: u32 = 0x9d0006;
+    pub const FADED_GREEN: u32 = 0x79740e;
+    pub const FADED_YELLOW: u32 = 0xb57614;
+    pub const FADED_BLUE: u32 = 0x076678;
+    pub const FADED_AQUA: u32 = 0x427b58;
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
+    pub const FADED_ORANGE: u32 = 0xaf3a03;
+
+    #[cfg(test)]
+    pub(crate) const ALL: [u32; 29] = [
+        DARK0_H,
+        DARK0_S,
+        DARK1,
+        DARK2,
+        DARK3,
+        DARK4,
+        GRAY,
+        LIGHT4,
+        LIGHT3,
+        LIGHT2,
+        LIGHT0,
+        BRIGHT_RED,
+        BRIGHT_GREEN,
+        BRIGHT_YELLOW,
+        BRIGHT_BLUE,
+        BRIGHT_AQUA,
+        BRIGHT_ORANGE,
+        NEUTRAL_RED,
+        NEUTRAL_GREEN,
+        NEUTRAL_YELLOW,
+        NEUTRAL_BLUE,
+        NEUTRAL_AQUA,
+        NEUTRAL_ORANGE,
+        FADED_RED,
+        FADED_GREEN,
+        FADED_YELLOW,
+        FADED_BLUE,
+        FADED_AQUA,
+        FADED_ORANGE,
+    ];
+}
 
 /// The colors every view paints with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub dark: bool,
-    /// Controls and bars.
+    /// The window is the active one: what is chosen is lit in the gel, and
+    /// in gray when it is not (a list's bar, as Snow Leopard's was).
+    pub active: bool,
+    /// What a card, a pane and a terminal are: the top of the tone ladder
+    /// (ground, region, card), a step off the region round it.
     pub surface: Hsla,
     pub text: Hsla,
     pub text_dim: Hsla,
@@ -37,11 +114,16 @@ pub struct Palette {
     pub title_bg: Hsla,
     pub title_fg: Hsla,
     /// What is chosen: the active pane's bar, the active chat's row, a
-    /// button that is on. Gruvbox's aqua-blue as a gel, in either theme.
+    /// button that is on. Gruvbox's faded blue as a gel, in either theme.
     pub sel_bg: Hsla,
     pub sel_fg: Hsla,
-    /// What the panes sit on.
+    /// The region the panes and cards sit on.
     pub board: Hsla,
+    /// The window's own ground, under its regions.
+    pub ground: Hsla,
+    /// A row, a list item or a menu line under the pointer: bg2, a plain
+    /// tonal step.
+    pub raise: Hsla,
     /// A sunken field: an input, a meter's track.
     pub well: Hsla,
     /// Text on a status fill, whatever the theme.
@@ -58,19 +140,22 @@ impl Palette {
     pub fn dark() -> Palette {
         Palette {
             dark: true,
+            active: true,
             surface: c(0x32302f),  // bg0_s
             text: c(0xfbf1c7),     // fg0, 11.6:1 on surface
             text_dim: c(0xd5c4a1), // fg2, 7.7:1 on surface
-            hi: c(0x665c54),
-            lo: c(0x141617),
-            frame: c(0x141617),
-            title_bg: c(0x504945), // bg2; fg0 on it is 7.8:1
+            hi: c(0x504945),       // bg2
+            lo: c(0x1d2021),       // bg0_h
+            frame: c(0x1d2021),    // bg0_h
+            title_bg: c(0x32302f), // bg0_s; fg0 on it is 11.6:1
             title_fg: c(0xfbf1c7),
             sel_bg: c(SEL_BG),
             sel_fg: c(SEL_FG),
-            // Well lighter than the panes and their terminals' bg0_h, so
+            // A step lighter than the panes and their terminals' bg0_h, so
             // each pane reads as a dark card on it, as in the mockup.
-            board: c(0x45403d),
+            board: c(0x282828), // bg0
+            ground: c(0x1d2021),
+            raise: c(0x504945), // bg2
             well: c(0x1d2021),
             on_status: c(0x1d2021),
             ok: c(0xb8bb26),
@@ -83,18 +168,23 @@ impl Palette {
     pub fn light() -> Palette {
         Palette {
             dark: false,
-            surface: c(0xebdbb2),  // bg1
-            text: c(0x1d2021),     // bg0_h, 12:1 on surface
-            text_dim: c(0x3c3836), // fg1, 8.5:1 on surface
-            hi: c(0xfbf1c7),
-            lo: c(0x7c6f64),
+            active: true,
+            surface: c(0xfbf1c7),  // bg0, warm: cards, panes and the terminal
+            text: c(0x1d2021),     // dark bg0_h, 14:1 on surface
+            text_dim: c(0x3c3836), // fg1, 10:1 on surface
+            hi: c(0xf9f5d7),       // bg0_h
+            lo: c(0x7c6f64),       // fg4
             frame: c(0x7c6f64),
-            title_bg: c(0xe2d3a8), // between bg0 and bg1; bg0_h on it is 11:1
+            title_bg: c(0xf2e5bc), // bg0_s
             title_fg: c(0x1d2021),
             sel_bg: c(SEL_BG),
             sel_fg: c(SEL_FG),
-            board: c(0xd5c4a1), // bg2
-            well: c(0xfbf1c7),
+            // A step darker than the panes and the terminals on it, a step
+            // off the ground (bg0_h) the window itself is.
+            board: c(0xebdbb2), // bg1
+            ground: c(0xf9f5d7),
+            raise: c(0xd5c4a1), // bg2
+            well: c(0xebdbb2),
             on_status: c(0x1d2021),
             ok: c(0xb8bb26),
             attention: c(0xfabd2f),
@@ -103,8 +193,26 @@ impl Palette {
         }
     }
 
+    /// Settings' descriptions and group labels use the mockup's muted text.
+    pub(crate) fn settings_text(&self) -> Hsla {
+        c(if self.dark { gb::LIGHT4 } else { gb::DARK3 })
+    }
+
+    pub(crate) fn settings_hover(&self) -> Hsla {
+        // A softer hover step keeps the muted text readable on the card.
+        crate::kit::paint::mix(self.surface, self.raise, if self.dark { 0.1 } else { 0.5 })
+    }
+
     pub fn of(dark: bool) -> Palette {
         if dark { Palette::dark() } else { Palette::light() }
+    }
+
+    pub(crate) fn markdown_link(&self) -> Hsla {
+        c(if self.dark { gb::BRIGHT_BLUE } else { gb::FADED_BLUE })
+    }
+
+    pub(crate) fn markdown_heading(&self) -> Hsla {
+        c(if self.dark { gb::BRIGHT_YELLOW } else { gb::FADED_ORANGE })
     }
 }
 
@@ -126,6 +234,9 @@ pub fn apply_to_components(p: &Palette, cx: &mut App) {
         t.shadow = false;
         t.focus_ring = false;
         t.cursor_blink = CursorBlink::steady();
+        let editor = &mut std::sync::Arc::make_mut(&mut t.highlight_theme).style;
+        editor.editor_gutter_background = Some(crate::kit::mix(p.well, p.text, 0.045));
+        editor.editor_active_line = Some(crate::kit::mix(p.well, p.sel_bg, 0.12));
         let m = &mut t.motion;
         for d in [&mut m.duration_instant, &mut m.duration_fast, &mut m.duration_normal, &mut m.duration_slow] {
             *d = Duration::ZERO;
@@ -167,9 +278,12 @@ pub fn apply_to_components(p: &Palette, cx: &mut App) {
         k.title_bar_border = p.frame;
         k.window_border = p.frame;
         k.overlay = p.frame.opacity(0.4);
-        k.scrollbar = p.well;
-        k.scrollbar_thumb = p.hi;
-        k.scrollbar_thumb_hover = p.hi;
+        // The scrollbars of its own widgets (the editor's, a field's): a
+        // well's track and a gray thumb, as kit/scroll.rs draws the
+        // window's.
+        k.scrollbar = p.well.opacity(0.5);
+        k.scrollbar_thumb = p.raise;
+        k.scrollbar_thumb_hover = p.raise;
         k.success = p.ok;
         k.success_foreground = p.on_status;
         k.warning = p.attention;
@@ -188,6 +302,20 @@ pub fn set_component_text(size: Pixels, cx: &mut App) {
         t.mono_font_size = size;
     });
 }
+
+/// Every color of Gruvbox's palette (morhetz/gruvbox). The window paints
+/// with these alone, but for opacity and gradients derived from them.
+#[cfg(test)]
+pub(crate) const GRUVBOX: [u32; 36] = [
+    // Dark bg0_h, bg0, bg0_s, bg1-bg4, gray, fg4-fg1; light's bg0-bg4 and
+    // fg0-fg4 are the same colors turned round, but for the two below.
+    0x1d2021, 0x282828, 0x32302f, 0x3c3836, 0x504945, 0x665c54, 0x7c6f64, 0x928374, 0xa89984, 0xbdae93, 0xd5c4a1, 0xebdbb2, //
+    0xfbf1c7, 0xf9f5d7, 0xf2e5bc, // dark fg0, light bg0_h and bg0_s
+    // Bright, neutral and faded: red, green, yellow, blue, purple, aqua, orange.
+    0xfb4934, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xfe8019, //
+    0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xd65d0e, //
+    0x9d0006, 0x79740e, 0xb57614, 0x076678, 0x8f3f71, 0x427b58, 0xaf3a03,
+];
 
 #[cfg(test)]
 mod tests {
@@ -217,6 +345,111 @@ mod tests {
             assert!(contrast(p.sel_fg, p.sel_bg) >= 4.5, "{p:?}");
             for fill in [p.ok, p.attention, p.info, p.error] {
                 assert!(contrast(p.on_status, fill) >= 4.5, "{fill:?} in {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_muted_text_meets_aa_on_cards_and_hovered_rows() {
+        for p in [Palette::dark(), Palette::light()] {
+            for fill in [p.surface, p.settings_hover(), p.ground] {
+                let ratio = contrast(p.settings_text(), fill);
+                assert!(ratio >= 4.5, "Settings text, dark={}: {ratio:.2}:1", p.dark);
+            }
+        }
+    }
+
+    #[test]
+    fn menu_text_meets_aa_on_both_themes() {
+        use crate::kit::paint::{menu_danger_text, menu_ground, menu_highlight, mix};
+
+        for p in [Palette::dark(), Palette::light()] {
+            let (top, bottom, text) = menu_highlight(&p);
+            for step in 0..=20 {
+                let ratio = contrast(text, mix(top, bottom, step as f32 / 20.));
+                assert!(ratio >= 4.5, "menu highlight at step {step}, dark={}: {ratio:.2}:1", p.dark);
+            }
+            let ratio = contrast(menu_danger_text(&p), menu_ground(&p));
+            assert!(ratio >= 4.5, "destructive menu text, dark={}: {ratio:.2}:1", p.dark);
+        }
+    }
+
+    fn hex(c: Hsla) -> u32 {
+        let c = c.to_rgb();
+        let ch = |v: f32| (v * 255.).round() as u32;
+        (ch(c.r) << 16) | (ch(c.g) << 8) | ch(c.b)
+    }
+
+    /// The kit's named colors are Gruvbox's.
+    #[test]
+    fn named_colors_are_gruvbox() {
+        for v in gb::ALL {
+            assert!(GRUVBOX.contains(&v), "{v:#08x} is not in Gruvbox's palette");
+        }
+    }
+
+    /// Every color of either palette, and every entry of both terminal
+    /// tables, is exactly one of Gruvbox's.
+    #[test]
+    fn every_color_is_gruvbox() {
+        let off = |what: &str, v: u32| assert!(GRUVBOX.contains(&v), "{what} {v:#08x} is not in Gruvbox's palette");
+        for p in [Palette::dark(), Palette::light()] {
+            let name = if p.dark { "dark" } else { "light" };
+            let Palette {
+                dark: _,
+                active: _,
+                surface,
+                text,
+                text_dim,
+                hi,
+                lo,
+                frame,
+                title_bg,
+                title_fg,
+                sel_bg,
+                sel_fg,
+                board,
+                ground,
+                raise,
+                well,
+                on_status,
+                ok,
+                attention,
+                info,
+                error,
+            } = p;
+            for (field, color) in [
+                ("surface", surface),
+                ("text", text),
+                ("text_dim", text_dim),
+                ("hi", hi),
+                ("lo", lo),
+                ("frame", frame),
+                ("title_bg", title_bg),
+                ("title_fg", title_fg),
+                ("sel_bg", sel_bg),
+                ("sel_fg", sel_fg),
+                ("board", board),
+                ("ground", ground),
+                ("raise", raise),
+                ("well", well),
+                ("on_status", on_status),
+                ("ok", ok),
+                ("attention", attention),
+                ("info", info),
+                ("error", error),
+            ] {
+                off(&format!("{name} {field}"), hex(color));
+            }
+        }
+        for (name, t) in [("dark", &crate::term::colors::DARK), ("light", &crate::term::colors::LIGHT)] {
+            for (i, v) in t.ansi.iter().enumerate() {
+                off(&format!("{name} ansi {i}"), *v);
+            }
+            for (field, v) in
+                [("fg", t.fg), ("bg", t.bg), ("cursor", t.cursor), ("selection_fg", t.selection_fg), ("selection_bg", t.selection_bg)]
+            {
+                off(&format!("{name} terminal {field}"), v);
             }
         }
     }

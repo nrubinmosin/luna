@@ -31,6 +31,7 @@
 use super::colors::TermPalette;
 use crate::host::OutputSink;
 use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Osc52, Term};
@@ -49,6 +50,12 @@ pub const PARSE_CHUNK: usize = 4096;
 /// alternate screen, which keeps none; this is for the stretches on the normal
 /// screen (Codex's history, a shell's output), and the core keeps 2 MB more.
 pub const SCROLLBACK: usize = 5000;
+
+pub(super) fn note_history(term: &Term<Listener>, truncated: &AtomicBool) {
+    if term.history_size() >= SCROLLBACK {
+        truncated.store(true, Ordering::Relaxed);
+    }
+}
 
 /// The most output, in bytes, held or queued for the parser at once: many
 /// times what a CLI writes in a second. Past it, output is dropped. The tests
@@ -173,6 +180,9 @@ enum Job {
 /// The pane's end of its parser.
 pub struct Parser {
     pub term: Shared,
+    /// Once the history reaches its cap, the oldest surviving row may be a
+    /// continuation even when the history is shorter after a resize.
+    pub history_truncated: Arc<AtomicBool>,
     jobs: Sender<Job>,
     sink: Arc<Sink>,
     budget: Arc<Budget>,
@@ -299,17 +309,26 @@ impl Parser {
         let budget = Arc::new(Budget::default());
         let listener = Listener { tx: tx.clone(), quiet: quiet.clone(), budget: budget.clone() };
         let term = new_term(listener, cols, rows);
+        let history_truncated = Arc::new(AtomicBool::new(false));
         let (jobs, work) = channel();
         let woken = Arc::new(AtomicBool::new(false));
         let state = SinkState { jobs: Some(jobs.clone()), held: None, end: None, round: 0, next: None };
         let sink = Arc::new(Sink { state: Mutex::new(state), budget: budget.clone(), tx: tx.clone() });
-        let thread = Thread { term: term.clone(), quiet, woken: woken.clone(), tx, on_parsed: OnParsed::default(), budget: budget.clone() };
+        let thread = Thread {
+            term: term.clone(),
+            history_truncated: history_truncated.clone(),
+            quiet,
+            woken: woken.clone(),
+            tx,
+            on_parsed: OnParsed::default(),
+            budget: budget.clone(),
+        };
         let on_parsed = thread.on_parsed.clone();
         let spawned = std::thread::Builder::new().name("luna-term-parser".into()).spawn(move || thread.run(work));
         if let Err(e) = spawned {
             log::error!("the terminal's parser did not start: {e}");
         }
-        (Parser { term, jobs, sink, budget, woken, on_parsed }, rx)
+        (Parser { term, history_truncated, jobs, sink, budget, woken, on_parsed }, rx)
     }
 
     /// The bench's probe, told of every parse from now on.
@@ -471,6 +490,7 @@ impl Drop for Parser {
 /// The parser thread's own.
 struct Thread {
     term: Shared,
+    history_truncated: Arc<AtomicBool>,
     quiet: Arc<AtomicBool>,
     woken: Arc<AtomicBool>,
     tx: UnboundedSender<UiMsg>,
@@ -557,6 +577,7 @@ impl Thread {
             if parser.sync_bytes_count() >= SYNC_MAX {
                 parser.stop_sync(&mut *t);
             }
+            note_history(&t, &self.history_truncated);
             drop(t);
             shown |= parser.sync_bytes_count() < before + piece.len();
             if let Some(f) = self.on_parsed.get() {
@@ -577,7 +598,11 @@ impl Thread {
             return;
         }
         self.quiet.store(quiet, Ordering::Release);
-        parser.stop_sync(&mut *self.term.lock());
+        {
+            let mut t = self.term.lock();
+            parser.stop_sync(&mut *t);
+            note_history(&t, &self.history_truncated);
+        }
         self.quiet.store(false, Ordering::Release);
     }
 

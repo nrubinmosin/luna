@@ -35,7 +35,9 @@ Seen {
     last_model: Some(
         "gpt-5-codex",
     ),
-    answered_model: None,
+    answered_model: Some(
+        "gpt-5-codex",
+    ),
     due_ms: None,
     scan_from_epoch: Scanned {
         completed: 1,

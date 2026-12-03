@@ -437,14 +437,123 @@ pub(crate) fn registered_repo_of_linked(worktree: &str) -> Option<String> {
     registered_repo_with_roots(worktree, &RootAliases::default())
 }
 
+/// The nearest Git checkout containing a launch folder. A linked checkout
+/// takes its display name from the registered main repository.
+pub(crate) fn pane_repository(folder: &Path) -> Option<(PathBuf, bool)> {
+    let (root, dir) = pane_checkout(folder)?;
+    if let Some((repo, _)) = pane_linked_repo(&root, &dir, None) {
+        return Some((repo, true));
+    }
+    Some((root, false))
+}
+
+/// Verify a CLI-reported directory against the saved folder's Git project.
+/// The result is a normalized path to the reported directory, including
+/// when it is below the root of the linked worktree.
+pub(crate) fn verified_pane_worktree(saved: &Path, reported: &Path) -> Option<(PathBuf, PathBuf)> {
+    let reported = pane_path(reported)?;
+    let (saved_root, saved_dir) = pane_checkout(saved)?;
+    let (project, repo) = pane_linked_repo(&saved_root, &saved_dir, None).unwrap_or((saved_root, saved_dir));
+    let (checkout, worktree) = pane_checkout(&reported)?;
+    pane_linked_repo(&checkout, &worktree, Some(&repo))?;
+    Some((reported, project))
+}
+
+fn pane_checkout(folder: &Path) -> Option<(PathBuf, crate::held::Dir)> {
+    let folder = pane_path(folder)?;
+    let dirs = pane_dirs(&folder)?;
+    folder
+        .ancestors()
+        .zip(dirs.into_iter().rev())
+        .find(|(_, dir)| dir.viewer_child(".git").is_ok() || dir.viewer_file(".git").is_ok_and(|f| f.is_some()))
+        .map(|(path, dir)| (path.to_owned(), dir))
+}
+
+fn pane_linked_repo(
+    worktree: &Path,
+    checkout: &crate::held::Dir,
+    expected: Option<&crate::held::Dir>,
+) -> Option<(PathBuf, crate::held::Dir)> {
+    let read = |dir: &crate::held::Dir, name| String::from_utf8(bounded_bytes(dir.viewer_file(name).ok()??, 64 * 1024).ok()?).ok();
+    let resolve = |base, path: &Path| {
+        if path.to_str()?.starts_with("//") {
+            None
+        } else {
+            registration_path(base, path)
+        }
+    };
+    let pointer = resolve(worktree, &gitdir_from_marker(&read(checkout, ".git")?)?)?;
+    let main_git = worktree_common_dir(&pointer)?;
+    let project = main_git.parent()?;
+    let repo = pane_dirs(project)?.pop()?;
+    // Compare the project before opening anything under its Git directory.
+    if expected.is_some_and(|expected| !repo.same_directory(expected)) {
+        return None;
+    }
+    let main = repo.viewer_child(".git").ok()?;
+    let admin = main.viewer_child("worktrees").ok()?.viewer_child(pointer.file_name()?.to_str()?).ok()?;
+    let common = resolve(&pointer, Path::new(read(&admin, "commondir")?.trim()))?;
+    if common.file_name()? != ".git" || !pane_dirs(&common)?.pop()?.same_directory(&main) {
+        return None;
+    }
+    let back = resolve(&pointer, Path::new(read(&admin, "gitdir")?.trim()))?;
+    // The backlink refers to the marker already read from this checkout.
+    if back.file_name()? != ".git" || !pane_dirs(back.parent()?)?.pop()?.same_directory(checkout) {
+        return None;
+    }
+    Some((project.to_owned(), repo))
+}
+
+fn pane_path(folder: &Path) -> Option<PathBuf> {
+    let text = folder.to_str()?;
+    if text.starts_with("//") {
+        return None;
+    }
+    let folder = registration_absolute(folder)?;
+    #[cfg(unix)]
+    if folder
+        .components()
+        .nth(1)
+        .and_then(|part| part.as_os_str().to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("net") || name.eq_ignore_ascii_case("Network"))
+    {
+        return None;
+    }
+    Some(folder)
+}
+
+/// Walk from the local root using held directories. A link, network volume
+/// or automount ends the walk before any later component is reached.
+fn pane_dirs(folder: &Path) -> Option<Vec<crate::held::Dir>> {
+    let folder = pane_path(folder)?;
+    let mut ancestors: Vec<_> = folder.ancestors().collect();
+    let root = ancestors.pop()?;
+    let mut dirs = vec![crate::held::Dir::viewer_root(root).ok()?];
+    for path in ancestors.into_iter().rev() {
+        dirs.push(dirs.last()?.viewer_child(path.file_name()?.to_str()?).ok()?);
+    }
+    Some(dirs)
+}
+
+pub(crate) fn plain_pane_directory(folder: &Path) -> bool {
+    pane_dirs(folder).is_some()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pane_folder_will_not_hold_procfs_as_a_registration_target() {
+    assert!(std::fs::metadata("/proc").unwrap().is_dir());
+    assert!(pane_dirs(Path::new("/proc")).is_none());
+}
+
 fn registered_repo_with_roots(worktree: &str, roots: &RootAliases) -> Option<String> {
     let worktree = registration_absolute(Path::new(worktree))?;
     let worktree = roots.translate(&worktree);
     check_registration_dirs(&worktree).ok()?;
-    registered_repo_from_worktree(&worktree, roots)
+    registered_worktree(&worktree, roots).map(|(repo, _)| repo)
 }
 
-fn registered_repo_from_worktree(worktree: &Path, roots: &RootAliases) -> Option<String> {
+fn registered_worktree(worktree: &Path, roots: &RootAliases) -> Option<(String, PathBuf)> {
     let text = read_registration_marker(&worktree.join(".git"))?;
     let pointer = registration_path(worktree, &gitdir_from_marker(&text)?)?;
     worktree_common_dir(&pointer)?;
@@ -466,7 +575,7 @@ fn registered_repo_from_worktree(worktree: &Path, roots: &RootAliases) -> Option
     if !same_plain_place(checkout, worktree) {
         return None;
     }
-    Some(main_git.parent()?.to_str()?.to_owned())
+    Some((main_git.parent()?.to_str()?.to_owned(), gitdir))
 }
 
 /// Only Settings supplies alias roots. Worktree markers and session paths can
@@ -609,6 +718,37 @@ fn check_registration_dirs(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Read HEAD in a plain Git directory or a verified linked checkout. Use the
+/// bounded marker reader and never consult project config or launch Git.
+pub(crate) fn properties(folder: &str) -> Option<luna_window::dto::Checkout> {
+    let folder = registration_absolute(Path::new(folder))?;
+    check_registration_dirs(&folder).ok()?;
+    for root in folder.ancestors() {
+        let marker = root.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&marker) else { continue };
+        if crate::boundary::is_link(&meta) {
+            return None;
+        }
+        let (repo, gitdir, linked) = if meta.is_dir() {
+            (root.to_owned(), marker, false)
+        } else {
+            let (repo, dir) = registered_worktree(root, &RootAliases::default())?;
+            (PathBuf::from(repo), dir, true)
+        };
+        let branch = read_registration_marker(&gitdir.join("HEAD")).and_then(|head| {
+            let head = head.trim_end();
+            if let Some(name) = head.strip_prefix("ref: refs/heads/").filter(|h| !h.is_empty() && h.len() <= 1024) {
+                (!name.chars().any(char::is_control)).then(|| name.to_owned())
+            } else {
+                (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .then(|| format!("Detached at {}", &head[..12]))
+            }
+        });
+        return Some(luna_window::dto::Checkout { repository: repo.to_str()?.to_owned(), linked, branch });
+    }
+    None
+}
+
 fn read_registration_marker(path: &Path) -> Option<String> {
     String::from_utf8(bounded_bytes(regular_file(path).ok()?, 64 * 1024).ok()?).ok()
 }
@@ -700,7 +840,7 @@ fn claude_root(path: &str, roots: &RootAliases, git: impl Fn() -> Option<Command
             }
             Err(_) => continue,
         }
-        let Some(repo) = registered_repo_from_worktree(&checked, roots) else { continue };
+        let Some((repo, _)) = registered_worktree(&checked, roots) else { continue };
         if !in_checkout(&checked, &Path::new(&repo).join(".git"), below[name..].trim_matches(['\\', '/']), git) {
             break;
         }
@@ -981,6 +1121,23 @@ pub(crate) fn link_dir(link: &Path, target: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn properties_reads_named_and_detached_head_and_refuses_unverified_worktrees() {
+        let Some((root, repo, worktree)) = codex_layout("properties") else { return };
+        let named = properties(&repo).unwrap();
+        assert!(!named.linked);
+        assert!(named.branch.is_some());
+        let linked = properties(&worktree).unwrap();
+        assert!(linked.linked);
+        assert_eq!(place(&linked.repository), place(&repo));
+        assert!(linked.branch.as_deref().is_some_and(|head| head.starts_with("Detached at ")));
+
+        let gitdir = gitdir_from_marker(&std::fs::read_to_string(Path::new(&worktree).join(".git")).unwrap()).unwrap();
+        std::fs::write(gitdir.join("gitdir"), "unrelated/.git\n").unwrap();
+        assert!(properties(&worktree).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn test_git() -> Option<&'static Path> {
         let exe = git_executable();
@@ -1366,6 +1523,10 @@ mod tests {
         assert!(ok(&repo, &["worktree", "add", "-q", "-b", "worktree-real", &s(&wt)]));
         assert_eq!(of(&wt), is_repo);
         std::fs::create_dir_all(wt.join("src")).unwrap();
+        assert_eq!(pane_repository(&repo.join(".claude")), Some((repo.clone(), false)));
+        let (pane_repo, linked) = pane_repository(&wt.join("src")).expect("the pane resolves the linked checkout");
+        assert!(linked);
+        assert!(same_place(&s(&pane_repo), &s(&repo)));
         assert_eq!(of(&wt.join("src")), is_repo);
         assert_eq!(of(&wt.join("src").join("not-yet")), is_repo);
 
@@ -1393,6 +1554,9 @@ mod tests {
         let codex = wt.join("test-build").join("account").join("worktrees").join("0a1b").join("own");
         std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
         assert!(ok(&own, &["worktree", "add", "-q", "--detach", &s(&codex)]));
+        let (pane_repo, linked) = pane_repository(&codex).expect("the pane resolves the Codex checkout");
+        assert!(linked);
+        assert!(same_place(&s(&pane_repo), &s(&own)));
         assert_eq!(of(&codex), Some(place(&s(&own))), "Codex's, in an account under a worktree");
 
         // A worktree made from inside a worktree is of the repository.

@@ -250,7 +250,7 @@ a rollback on two threads are run too, which shows only that the outcomes it
 happens on are sound.
 
 **Rollback by hand.** `cli_roll_back(provider, from)` (the new window's
-Settings → CLIs → Roll back; `from` is the version the person saw current)
+Settings → Updates → Roll back; `from` is the version the person saw current)
 calls the same `roll_back_by` the canary's rollback does: the same checks,
 the same hashing outside the lock, the same one write and sweep. `from` is
 the version it rolls back from, so a click on a screen a pass has since moved

@@ -12,9 +12,8 @@
 //! background, whose window is placed off screen on purpose.
 
 use crate::host::Host;
-use gpui::{
-    App, AppContext, Bounds, Context, DisplayId, Entity, Global, Pixels, Size, Task, WeakEntity, Window, WindowBounds, point, px, size,
-};
+pub use gpui::Window;
+use gpui::{App, AppContext, Bounds, Context, DisplayId, Entity, Global, Pixels, Size, Task, WeakEntity, WindowBounds, point, px, size};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,12 +33,30 @@ pub type LocalPending<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
 /// What the window asks of the desktop beside the host's commands. Every
 /// `Host` is one.
 pub trait Desktop: Send + Sync + 'static {
+    /// The desktop supports the optional frosted title bar.
+    fn supports_frosted_title_bar(&self) -> bool;
+
+    /// Set the title bar's bottom edge in physical pixels, or zero to turn it off.
+    fn set_frosted_title_bar(&self, window: &Window, height: u32);
+
     /// A tray is there to bring the window back from: closing the window
     /// hides it rather than quit.
     fn has_tray(&self) -> bool;
 
+    /// The desktop's motion preference, on the window thread.
+    fn reduce_motion(&self) -> bool {
+        false
+    }
+
+    /// Subscribe to changes for the lifetime of the main window. The host
+    /// sends `Request::RefreshMotion` without carrying platform data across.
+    fn watch_motion(&self, _parent: &dyn Parent) {}
+
     /// A desktop notification. A click on it brings the window up
     /// (`Request::Show`) and, for one about a chat, sends `event::OPEN_CHAT`.
+    /// On Windows it returns at once: showing it waits on COM, which
+    /// dispatches the window's messages meanwhile, so it is not done on the
+    /// window's thread, whose App an update may hold.
     fn notify(&self, notice: Notice) -> Result<(), String>;
 
     /// What a paste would put in a terminal.
@@ -163,6 +180,8 @@ pub enum Request {
     Hide,
     /// Quit the app: the window's process ends, the core runs on.
     Quit,
+    /// Read the desktop's motion preference again.
+    RefreshMotion,
 }
 
 /// The commands of the desktop's the window names, beside `cmd::ALL` and
@@ -330,7 +349,7 @@ pub(crate) fn on_event(name: &str, payload: &Value, cx: &mut App) {
 }
 
 /// One of the host's requests, on the window's thread.
-pub(crate) fn on_request(request: Request, cx: &mut App) {
+pub(crate) fn on_request(request: Request, host: &dyn Host, cx: &mut App) {
     match request {
         Request::Show => {
             set_hidden(false, cx);
@@ -347,6 +366,7 @@ pub(crate) fn on_request(request: Request, cx: &mut App) {
         }
         // Once the chat list is written (workspace.rs `quit`).
         Request::Quit => crate::workspace::quit(cx),
+        Request::RefreshMotion => cx.set_reduce_motion(host.reduce_motion()),
     }
 }
 
@@ -654,11 +674,41 @@ fn hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     }
 }
 
+pub fn supports_frosted_title_bar() -> bool {
+    #[cfg(windows)]
+    {
+        gpui_windows::supports_frosted_title_bar()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn set_frosted_title_bar(window: &Window, height: u32) {
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd(window) {
+        // SAFETY: this is the current GPUI window on its own thread.
+        unsafe { gpui_windows::set_frosted_title_bar(hwnd, height) };
+    }
+    #[cfg(not(windows))]
+    let _ = (window, height);
+}
+
+#[cfg(all(windows, luna_test))]
+pub(crate) fn frosted_title_bar_active(window: &Window) -> bool {
+    // SAFETY: this is the current GPUI window on its own thread.
+    hwnd(window).is_some_and(|hwnd| unsafe { gpui_windows::frosted_title_bar_active(hwnd) })
+}
+
 /// The fake host's desktop (demo.rs): what it was asked, and what it answers.
 #[cfg(any(test, feature = "shots"))]
 #[derive(Default)]
 pub struct FakeDesktop {
+    pub frosted: std::sync::atomic::AtomicBool,
+    pub title_heights: std::sync::Mutex<Vec<u32>>,
     pub tray: std::sync::atomic::AtomicBool,
+    pub reduce_motion: std::sync::atomic::AtomicBool,
     pub notices: std::sync::Mutex<Vec<Notice>>,
     pub clip: std::sync::Mutex<Clip>,
     /// While Some, a read waits here until the test answers it.
@@ -672,8 +722,20 @@ pub struct FakeDesktop {
 
 #[cfg(any(test, feature = "shots"))]
 impl Desktop for crate::demo::FakeHost {
+    fn supports_frosted_title_bar(&self) -> bool {
+        self.desktop.frosted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set_frosted_title_bar(&self, _window: &Window, height: u32) {
+        self.desktop.title_heights.lock().unwrap().push(height);
+    }
+
     fn has_tray(&self) -> bool {
         self.desktop.tray.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn reduce_motion(&self) -> bool {
+        self.desktop.reduce_motion.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn notify(&self, notice: Notice) -> Result<(), String> {
@@ -768,6 +830,17 @@ mod tests {
             assert_eq!(cx.global::<OpenChat>().0, None);
             assert_eq!(cx.global::<UpdateProgress>().0, Some((10, Some(40))));
         });
+    }
+
+    #[gpui::test]
+    fn a_motion_preference_change_reaches_gpui(cx: &mut TestAppContext) {
+        let (host, mailbox, _keeper, cx) = open(cx, false);
+        for reduced in [true, false] {
+            host.desktop.reduce_motion.store(reduced, Ordering::SeqCst);
+            assert!(mailbox.request(Request::RefreshMotion));
+            cx.run_until_parked();
+            cx.update(|_, cx| assert_eq!(cx.reduce_motion(), reduced));
+        }
     }
 
     #[gpui::test]

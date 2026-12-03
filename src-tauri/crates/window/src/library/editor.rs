@@ -209,7 +209,7 @@ impl EditorDoc {
 
     fn write(&mut self, force: bool, cx: &mut Context<Self>) {
         let Some(file) = &self.file else { return };
-        if !self.dirty(cx) || self.saving {
+        if !self.dirty(cx) || self.saving || self.library.read(cx).overview.as_ref().is_some_and(|o| o.source_problem.is_some()) {
             return;
         }
         let text = self.text(cx);

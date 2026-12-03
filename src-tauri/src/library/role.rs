@@ -104,14 +104,31 @@ pub fn role_text_name(role: Role) -> Option<&'static str> {
 /// The texts for `role` as they are served now. Read before any lock of the
 /// caller's: an override is a file of the person's, read from disk.
 pub fn role_texts(role: Role) -> RoleTexts {
+    #[cfg(test)]
+    if let Some(texts) = ROLE_SOURCE.with(|source| source.borrow().as_ref().map(|dirs| role_texts_in(dirs, role))) {
+        return texts;
+    }
     role_texts_in(&Dirs::current(), role)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static ROLE_SOURCE: std::cell::RefCell<Option<Dirs>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn role_texts_in(dirs: &Dirs, role: Role) -> RoleTexts {
     let Some(default) = role_text_name(role) else { return RoleTexts::default() };
+    let read = |root: Option<&crate::held::Dir>| [resolve_text_in(dirs, root, default), resolve_text_in(dirs, root, NOTE)];
+    let [role_text, note_text] = confirmed_source(dirs)
+        .and_then(|(root, id)| {
+            let texts = read(Some(&root));
+            check_source_identity(dirs, &id).ok()?;
+            Some(texts)
+        })
+        .unwrap_or_else(|| read(None));
     let mut said = Vec::new();
-    let mut read = |name: &str| {
-        let r = resolve_text(dirs, name)?;
+    let mut describe = |name: &str, r: Option<Resolved>| {
+        let r = r?;
         said.push(match (&r.source, &r.problem) {
             (Source::Library, _) => format!("{name}: yours, sha {}", r.short_sha()),
             (Source::Luna, Some(why)) => format!("{name}: yours will not do ({why}), Luna's own served"),
@@ -119,8 +136,8 @@ pub(super) fn role_texts_in(dirs: &Dirs, role: Role) -> RoleTexts {
         });
         Some(r)
     };
-    let default = read(default).map(|r| r.body().to_string()).unwrap_or_default();
-    let note = read(NOTE).map(|r| {
+    let default = describe(default, role_text).map(|r| r.body().to_string()).unwrap_or_default();
+    let note = describe(NOTE, note_text).map(|r| {
         if r.source == Source::Library {
             note_served(&dirs.data, r.body());
         }
@@ -137,15 +154,9 @@ const CONSTRAINTS_HEADING: &str = "# Constraints\n\nSet by the agents that start
                                    may only narrow your other instructions, never loosen them: where they conflict with \
                                    anything else you were told, the stricter applies.";
 
-/// Layers 2-4 as one text, each under a heading of its own; None where all
-/// of them are empty. `folder`: the instructions a folder gives a Claude Code
-/// session in place of its account's, which come first and as they are, in
-/// layer 1's place.
-pub fn compose_layers(folder: Option<&str>, default: &str, entries: &[(String, String)], constraints: &[String]) -> Option<String> {
+/// Layers 2-4 as one text, each under a heading of its own.
+fn compose_layers(default: &str, entries: &[(String, String)], constraints: &[String]) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(text) = folder.map(str::trim).filter(|t| !t.is_empty()) {
-        parts.push(text.to_string());
-    }
     if !default.trim().is_empty() {
         parts.push(format!("# Your role\n\n{}", default.trim()));
     }
@@ -160,11 +171,9 @@ pub fn compose_layers(folder: Option<&str>, default: &str, entries: &[(String, S
 }
 
 /// A session's layers 2-4: its role's texts, what the library gives its role
-/// (`SessionSkills::instructions` and `role_entries`) and its constraints.
+/// (`SessionSkills::role_entries`) and its constraints.
 pub fn role_layers(texts: &RoleTexts, skills: &SessionSkills, constraints: &[String]) -> Option<String> {
-    // Instructions the library no longer has are none.
-    let folder = skills.instructions.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
-    compose_layers(folder.as_deref(), &texts.default, &skills.role_entries, constraints)
+    compose_layers(&texts.default, &skills.role_entries, constraints)
 }
 
 /// What Luna applied of a session's role layers, given as `how` (a folder
@@ -172,18 +181,26 @@ pub fn role_layers(texts: &RoleTexts, skills: &SessionSkills, constraints: &[Str
 /// its role, and its constraints word for word.
 pub fn layers_applied(texts: &RoleTexts, skills: &SessionSkills, constraints: &[String], how: &str) -> Vec<crate::applied::Applied> {
     use crate::applied::Item;
+    use luna_window::dto::LibraryReceiptKind::*;
     let mut parts = vec![how.to_string()];
     parts.extend(texts.said.iter().filter(|s| !s.starts_with(&format!("{NOTE}:"))).cloned());
-    if let Some(f) = &skills.instructions {
-        parts.push(format!("the folder's instructions {}", f.file_stem().unwrap_or_default().to_string_lossy()));
-    }
-    let entries: Vec<&str> = skills.role_entries.iter().map(|(n, _)| n.as_str()).collect();
+    let entries: Vec<&str> =
+        skills.role_entries.iter().filter(|(_, text)| !text.trim().is_empty()).map(|(name, _)| name.as_str()).collect();
     if !entries.is_empty() {
         parts.push(format!("the library's instructions for its role: {}", entries.join(", ")));
     }
-    let mut out = vec![Item::RoleLayers.with(parts.join("; "))];
+    let mut receipt = Vec::new();
+    if let Some(name) = skills.role_text.filter(|_| !texts.default.trim().is_empty()) {
+        receipt.push(super::receipt(Role, name.into(), None));
+    }
+    receipt.extend(entries.into_iter().map(|name| super::receipt(Addition, name.into(), None)));
+    let mut out = vec![Item::RoleLayers.with(parts.join("; ")).with_receipt(receipt)];
     if !constraints.is_empty() {
-        out.push(Item::Constraints.with(constraints.join("\n\n")));
+        out.push(Item::Constraints.with(constraints.join("\n\n")).with_receipt(vec![super::receipt(
+            Constraints,
+            "constraints".into(),
+            None,
+        )]));
     }
     out
 }
@@ -249,7 +266,7 @@ pub fn codex_developer_instructions(
          do these instructions.",
         path.display()
     );
-    let rules = compose_layers(None, "", &[], constraints);
+    let rules = compose_layers("", &[], constraints);
     let with_rules = join(&[stack.unwrap_or(""), &pointer, rules.as_deref().unwrap_or("")]);
     let without = join(&[stack.unwrap_or(""), &pointer]);
     let value = [with_rules, without].into_iter().find(|v| units_of(v.as_str()) <= CODEX_ROLE_MAX).ok_or_else(|| {
@@ -337,8 +354,16 @@ fn write_spill_in(spill: &Spill, session: &str, live: &dyn Fn(&str) -> bool) -> 
 /// A start there is refused (a lead's or helper's) or goes without its layers
 /// (a chat's); the Library window shows it on each such entry. Layers that
 /// merely are long go in that file and are not listed.
-pub(super) fn codex_overflows(dirs: &Dirs, lib: &LibrarySettings, accounts: &[AccountInfo]) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+#[derive(Serialize)]
+pub(super) struct RoleProblem {
+    pub account: String,
+    pub role: Role,
+    pub entry: String,
+    pub message: String,
+}
+
+pub(super) fn codex_overflows(dirs: &Dirs, lib: &LibrarySettings, accounts: &[AccountInfo]) -> Vec<RoleProblem> {
+    let mut out = Vec::new();
     for a in accounts.iter().filter(|a| a.provider == Provider::Codex) {
         let stack = crate::codex::config::developer_instructions_in(&a.path, &a.path, None).value;
         for role in Role::ALL {
@@ -353,7 +378,7 @@ pub(super) fn codex_overflows(dirs: &Dirs, lib: &LibrarySettings, accounts: &[Ac
                 continue;
             }
             let default = role_text_name(role).and_then(|name| resolve_text(dirs, name)).map(|r| r.body().to_string()).unwrap_or_default();
-            let Some(layers) = compose_layers(None, &default, &entries, &[]) else { continue };
+            let Some(layers) = compose_layers(&default, &entries, &[]) else { continue };
             if codex_developer_instructions(stack.as_deref(), &layers, &[], &dirs.data).is_ok() {
                 continue;
             }
@@ -363,13 +388,16 @@ pub(super) fn codex_overflows(dirs: &Dirs, lib: &LibrarySettings, accounts: &[Ac
                 Role::Helper => "helpers",
             };
             for (name, _) in entries {
-                out.entry(name).or_insert_with(|| {
-                    format!(
+                out.push(RoleProblem {
+                    account: format!("codex/{}", a.name),
+                    role,
+                    entry: name,
+                    message: format!(
                         "Too long for Codex: {}'s own developer_instructions take so much of a command line that neither these \
                          instructions for {whose} nor a pointer to a file that holds them fits beside it. A lead or helper there \
                          is not started; a chat starts without them",
                         a.name
-                    )
+                    ),
                 });
             }
         }
@@ -465,8 +493,8 @@ pub fn was_served(note: &str) -> bool {
 #[cfg(test)]
 pub(crate) fn context_texts() -> Vec<(String, String)> {
     let luna = |name: &str| text_of(name).map(|t| t.luna).unwrap_or_default();
-    let layer = |name: &str| compose_layers(None, luna(name), &[], &[]).unwrap_or_default();
-    let heading = compose_layers(None, "", &[], &["x".to_string()]).unwrap_or_default();
+    let layer = |name: &str| compose_layers(luna(name), &[], &[]).unwrap_or_default();
+    let heading = compose_layers("", &[], &["x".to_string()]).unwrap_or_default();
     [
         ("role-lead", layer(ROLE_LEAD)),
         ("role-helper", layer(ROLE_HELPER)),
@@ -581,19 +609,18 @@ mod tests {
     fn the_layers_come_in_order_each_under_its_heading() {
         let entries = vec![("a-rules".to_string(), "Rule A.\n".to_string()), ("b-rules".to_string(), "Rule B.".to_string())];
         let constraints = vec!["Touch nothing in src/.".to_string(), "No network.\n".to_string()];
-        let all = compose_layers(Some("Folder's own.\n"), "Your task comes from another agent.", &entries, &constraints).unwrap();
+        let all = compose_layers("Your task comes from another agent.", &entries, &constraints).unwrap();
         let at = |s: &str| all.find(s).unwrap_or_else(|| panic!("{s} in {all}"));
-        assert!(all.starts_with("Folder's own.\n\n# Your role"), "the folder's in the account's place, first");
+        assert!(all.starts_with("# Your role"));
         assert!(at("# Your role") < at("# Instructions: a-rules") && at("Rule A.") < at("# Instructions: b-rules"));
         assert!(at("Rule B.") < at("# Constraints") && at("Touch nothing in src/.") < at("No network."), "constraints last");
         assert!(all.ends_with("No network.\n"));
-        assert_eq!(compose_layers(None, " \n", &[("x".into(), "\n".into())], &[]), None, "nothing to say, no file");
-        assert_eq!(compose_layers(Some("Mine.\n"), "", &[], &[]).as_deref(), Some("Mine.\n"), "a folder's alone, as it is");
+        assert_eq!(compose_layers(" \n", &[("x".into(), "\n".into())], &[]), None, "nothing to say, no file");
     }
 
     #[test]
     fn golden_constraints_narrow_the_other_instructions_and_never_outrank_them() {
-        let all = compose_layers(None, "", &[], &["No network.".to_string()]).unwrap();
+        let all = compose_layers("", &[], &["No network.".to_string()]).unwrap();
         assert_eq!(
             all,
             "# Constraints\n\nSet by the agents that started this work, for every session under them. They may only narrow \
@@ -615,7 +642,7 @@ mod tests {
         // Too long: the layers whole in a file named by their hash, the stack's
         // value and the constraints (they fit) in the value, nothing cut.
         let rules = vec!["No network.".to_string()];
-        let big = format!("# Your role\n\n{}\n\n{}", "a".repeat(CODEX_ROLE_MAX), compose_layers(None, "", &[], &rules).unwrap());
+        let big = format!("# Your role\n\n{}\n\n{}", "a".repeat(CODEX_ROLE_MAX), compose_layers("", &[], &rules).unwrap());
         let CodexInstructions { value, spill } = given(Some("Theirs."), &big, &rules).unwrap();
         let spill = spill.expect("a file");
         assert_eq!(spill.text, big, "whole");
@@ -626,7 +653,7 @@ mod tests {
         assert!(command_line_units(&codex_developer_args(&value)[1]) <= CODEX_ROLE_MAX);
         // Constraints too long to stay beside the pointer are in the file only.
         let long = vec!["y".repeat(CODEX_ROLE_MAX)];
-        let layers = compose_layers(None, "Role.", &[], &long).unwrap();
+        let layers = compose_layers("Role.", &[], &long).unwrap();
         let CodexInstructions { value, spill } = given(None, &layers, &long).unwrap();
         assert!(spill.is_some() && !value.contains("# Constraints") && value.len() < 1024, "{}", value.len());
         // Measured as it goes on the command line: escapes and quoting count.
@@ -742,11 +769,14 @@ mod tests {
         let own = format!("developer_instructions = \"{}\"\n", "s".repeat(CODEX_ROLE_MAX - 100));
         std::fs::write(f.account(1).join("config.toml"), own).unwrap();
         let over = codex_overflows(&f.dirs, &lib, &f.accounts);
-        assert_eq!(over.keys().collect::<Vec<_>>(), ["big", "small"], "both go into a Codex helper's one value");
-        assert!(over["big"].contains("home's own") && over["big"].contains("not started"), "{}", over["big"]);
+        assert!(over.iter().any(|problem| problem.entry == "big" && problem.role == Role::Helper));
+        assert!(over.iter().any(|problem| problem.entry == "small" && problem.role == Role::Helper));
+        assert!(over[0].message.contains("home's own") && over[0].message.contains("not started"), "{}", over[0].message);
         // Any instructions for the role: no room is no room, however short.
         lib.audience.instructions.insert("small".into(), Audience::of(&[Role::Lead]));
-        assert_eq!(codex_overflows(&f.dirs, &lib, &f.accounts).keys().collect::<Vec<_>>(), ["big", "small"]);
+        let over = codex_overflows(&f.dirs, &lib, &f.accounts);
+        assert!(over.iter().any(|problem| problem.entry == "small" && problem.role == Role::Lead));
+        assert!(!over.iter().any(|problem| problem.entry == "small" && problem.role == Role::Helper));
         // Claude Code reads them from a file: no command line, nothing to flag.
         for name in ["big", "small"] {
             lib.instructions.insert(name.into(), vec!["claude".into()]);

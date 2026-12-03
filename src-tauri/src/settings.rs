@@ -63,7 +63,9 @@ pub enum CopyOnSelect {
 }
 
 /// Which accounts something goes into: `all`, a provider's every account
-/// (`claude`, `codex`) or one account (`provider/name`) per entry.
+/// (`claude`, `codex`) or one account (`provider/name`) per entry. A
+/// skill or role-specific reach excludes a provider or account prefixed
+/// with `!` at that closeness.
 pub type Reach = Vec<String>;
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -87,6 +89,9 @@ pub struct LibrarySettings {
     /// not every session's (library/audience.rs).
     #[serde(skip_serializing_if = "Audiences::is_empty")]
     pub audience: Audiences,
+    /// Old folder choices to report when a settings save removes them.
+    #[serde(skip_serializing)]
+    pub(crate) removed_folder_instructions: Vec<String>,
 }
 
 /// The three kinds of session Luna starts, by who gave it its task: the
@@ -332,6 +337,7 @@ impl TryFrom<LibrarySettingsFile> for LibrarySettings {
         // A tick gave a skill to every account's sessions there, or — folders
         // only — to its own accounts' alone, which then had it nowhere else;
         // off kept it from all of them.
+        let mut removed_folder_instructions = Vec::new();
         let folders: Vec<LibraryFolder> = f
             .folders
             .into_iter()
@@ -352,7 +358,11 @@ impl TryFrom<LibrarySettingsFile> for LibrarySettings {
                         m
                     }
                 };
-                LibraryFolder { path: folder.path, skills, instructions: folder.instructions, slug: folder.slug }
+                for (account, choice) in folder.instructions {
+                    let choice = choice.as_deref().map_or_else(|| "no instructions".to_string(), |name| format!("instructions {name:?}"));
+                    removed_folder_instructions.push(format!("folder {:?}, {account}: {choice}", folder.path));
+                }
+                LibraryFolder { path: folder.path, skills, slug: folder.slug }
             })
             .collect();
         for name in &f.folders_only {
@@ -385,6 +395,7 @@ impl TryFrom<LibrarySettingsFile> for LibrarySettings {
             skills,
             folders,
             audience,
+            removed_folder_instructions,
         })
     }
 }
@@ -398,14 +409,6 @@ pub struct LibraryFolder {
     /// (library/folders.rs `deciding`); empty, no account's. A skill not named here
     /// goes by those.
     pub skills: std::collections::BTreeMap<String, Reach>,
-    /// The instructions its sessions get in place of their account's, by
-    /// the reach entry they are for (an account, as a rule): one of the
-    /// library's by name, or None for none at all. The closest entry decides
-    /// for an account, the deepest folder with one for it before that
-    /// (library/folders.rs `folder_instructions`); an account none takes in goes by
-    /// its own.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub instructions: std::collections::BTreeMap<String, Option<String>>,
     /// The name its skills wait under (library/folders.rs `folder_slugs`), given once
     /// and kept: one read off its place in the list would pass to another
     /// folder as an earlier one goes.
@@ -430,7 +433,7 @@ impl Default for Settings {
             agent_blocked_accounts: Vec::new(),
             provider_account_health: Default::default(),
             max_helpers: crate::agents::spawn::HELPERS_DEFAULT,
-            delegate_auto_compact_tokens: luna_window::DELEGATE_COMPACT_DEFAULT,
+            delegate_auto_compact_tokens: 0,
             settings_parents: SettingsParents::default(),
             settings_sync_on_start: false,
             codex_trusted_roots: Vec::new(),
@@ -466,11 +469,45 @@ fn stamp(path: &std::path::Path) -> Stamp {
 /// will not read or parse is an error: taken for the defaults, it would have
 /// the library take every copy out and the next write throw it all away.
 fn read(path: &std::path::Path) -> Result<Settings, String> {
-    match std::fs::read_to_string(path) {
+    read_noticing(path, legacy_notices(), write_legacy_notice)
+}
+
+type LegacyNotices = Mutex<std::collections::BTreeSet<String>>;
+
+fn legacy_notices() -> &'static LegacyNotices {
+    static NOTICES: OnceLock<LegacyNotices> = OnceLock::new();
+    NOTICES.get_or_init(LegacyNotices::default)
+}
+
+fn write_legacy_notice(note: &str) -> std::io::Result<()> {
+    crate::log::write_checked("INFO", "settings", note)
+}
+
+fn notice_legacy_choices(
+    settings: &Settings,
+    seen: &LegacyNotices,
+    mut log: impl FnMut(&str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    for choice in &settings.library.removed_folder_instructions {
+        if !seen.contains(choice) {
+            log(&format!("Ignoring legacy library folder instructions for {choice}"))?;
+            seen.insert(choice.clone());
+        }
+    }
+    Ok(())
+}
+
+fn read_noticing(path: &std::path::Path, seen: &LegacyNotices, log: impl FnMut(&str) -> std::io::Result<()>) -> Result<Settings, String> {
+    let settings = match std::fs::read_to_string(path) {
         Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+    }?;
+    // A read still works with a full disk. A save retries the notice before
+    // replacing the settings file and losing the old choices.
+    let _ = notice_legacy_choices(&settings, seen, log);
+    Ok(settings)
 }
 
 fn cache() -> &'static Mutex<(Settings, Stamp)> {
@@ -518,6 +555,13 @@ pub fn get_checked() -> Result<Settings, String> {
 /// from what is on disk at that moment rather than from memory: two
 /// processes each writing back their own stale copy would undo each other.
 pub fn update(f: impl FnOnce(&mut Settings)) -> Result<(), String> {
+    update_checked(|settings| {
+        f(settings);
+        Ok(())
+    })
+}
+
+pub(crate) fn update_checked(f: impl FnOnce(&mut Settings) -> Result<(), String>) -> Result<(), String> {
     let path = file();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -526,12 +570,24 @@ pub fn update(f: impl FnOnce(&mut Settings)) -> Result<(), String> {
     lock.lock().map_err(|e| format!("settings lock: {e}"))?;
 
     let mut s = read(&path)?;
-    f(&mut s);
-    let raw = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;
-    crate::secret::write_private(&path, raw.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    f(&mut s)?;
+    save(&path, &mut s, legacy_notices(), write_legacy_notice)?;
     if let Ok(mut c) = cache().lock() {
         *c = (s, stamp(&path));
     }
+    Ok(())
+}
+
+fn save(
+    path: &std::path::Path,
+    settings: &mut Settings,
+    seen: &LegacyNotices,
+    log: impl FnMut(&str) -> std::io::Result<()>,
+) -> Result<(), String> {
+    notice_legacy_choices(settings, seen, log).map_err(|e| format!("Could not log the old library folder instructions: {e}"))?;
+    let raw = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    crate::secret::write_private(path, raw.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    settings.library.removed_folder_instructions.clear();
     Ok(())
 }
 
@@ -557,6 +613,14 @@ pub fn get_accounts_root() -> Result<AccountsRootInfo, String> {
 /// list shows whatever folders the new one holds. Empty string = back to the
 /// default.
 pub fn set_accounts_root(path: String) -> Result<AccountsRootInfo, String> {
+    set_accounts_root_with(path, crate::accounts::default_accounts_root, |root| update(|s| s.accounts_root = root))
+}
+
+pub(crate) fn set_accounts_root_with(
+    path: String,
+    default_root: impl FnOnce() -> Result<PathBuf, String>,
+    save: impl FnOnce(Option<String>) -> Result<(), String>,
+) -> Result<AccountsRootInfo, String> {
     let trimmed = path.trim();
     let root = if trimmed.is_empty() {
         None
@@ -568,9 +632,14 @@ pub fn set_accounts_root(path: String) -> Result<AccountsRootInfo, String> {
         std::fs::create_dir_all(&p).map_err(|e| format!("cannot create {}: {e}", p.display()))?;
         Some(p.to_string_lossy().into_owned())
     };
+    let path = match &root {
+        Some(path) => path.clone(),
+        None => default_root()?.to_string_lossy().into_owned(),
+    };
+    let is_default = root.is_none();
     crate::log::info("settings", &format!("accounts root: {}", root.as_deref().unwrap_or("<default>")));
-    update(|s| s.accounts_root = root)?;
-    info()
+    save(root)?;
+    Ok(AccountsRootInfo { path, is_default })
 }
 
 #[cfg(test)]
@@ -626,16 +695,20 @@ mod tests {
             serde_json::from_str(r#"{"maxHelpers": 7, "leadHandoff": {"on": true, "threshold": 60}, "helperContextPct": 40}"#)
                 .expect("a 0.19 file reads");
         assert_eq!(old.max_helpers, 7, "the rest of it as written");
-        assert_eq!(old.delegate_auto_compact_tokens, 400_000, "older settings get the default");
+        assert_eq!(old.delegate_auto_compact_tokens, 0, "a file without the key uses the CLI default");
         let json = serde_json::to_value(&old).unwrap();
         assert!(json.get("helperContextPct").is_none());
         assert!(json.get("leadHandoff").is_none(), "nothing keeps it, so a write leaves it out");
     }
 
     #[test]
-    fn delegate_auto_compaction_keeps_off_and_bounds_token_values() {
-        let off: Settings = serde_json::from_value(serde_json::json!({ "delegateAutoCompactTokens": 0 })).unwrap();
-        assert_eq!(delegate_auto_compact_tokens(off.delegate_auto_compact_tokens), None);
+    fn delegate_auto_compaction_defaults_to_the_cli_and_keeps_saved_values() {
+        assert_eq!(delegate_auto_compact_tokens(Settings::default().delegate_auto_compact_tokens), None);
+        for tokens in [0, 400_000] {
+            let saved: Settings = serde_json::from_value(serde_json::json!({ "delegateAutoCompactTokens": tokens })).unwrap();
+            assert_eq!(saved.delegate_auto_compact_tokens, tokens);
+            assert_eq!(serde_json::to_value(saved).unwrap()["delegateAutoCompactTokens"], tokens);
+        }
         assert_eq!(delegate_auto_compact_tokens(1), Some(100_000));
         assert_eq!(delegate_auto_compact_tokens(449_999), Some(400_000));
         assert_eq!(delegate_auto_compact_tokens(u32::MAX), Some(1_000_000));
@@ -721,25 +794,26 @@ mod tests {
     /// rest of the file left to its defaults): no `deny_unknown_fields`
     /// anywhere, so a key it does not know is passed over.
     mod v017 {
-        #[derive(serde::Deserialize, Debug, PartialEq)]
+        #[derive(serde::Deserialize, serde::Serialize, Debug, PartialEq)]
         #[serde(rename_all = "camelCase")]
         pub enum Audience {
             Both,
             Chats,
             Helpers,
         }
-        #[derive(serde::Deserialize, Default)]
+        #[derive(serde::Deserialize, serde::Serialize, Default)]
         #[serde(rename_all = "camelCase", default)]
         pub struct Audiences {
             pub instructions: std::collections::BTreeMap<String, Audience>,
             pub skills: std::collections::BTreeMap<String, Audience>,
         }
-        #[derive(serde::Deserialize, Default)]
+        #[derive(serde::Deserialize, serde::Serialize, Default)]
         #[serde(rename_all = "camelCase", default)]
         pub struct Library {
             pub audience: Audiences,
+            pub instructions: std::collections::BTreeMap<String, Vec<String>>,
         }
-        #[derive(serde::Deserialize, Default)]
+        #[derive(serde::Deserialize, serde::Serialize, Default)]
         #[serde(rename_all = "camelCase", default)]
         pub struct Settings {
             pub library: Library,
@@ -767,6 +841,35 @@ mod tests {
         let back: Settings = serde_json::from_str(&text).unwrap();
         assert_eq!(back.library.audience.instructions, s.library.audience.instructions, "every set back, the new ones too");
         assert_eq!(back.library.audience.skills, s.library.audience.skills);
+    }
+
+    #[test]
+    fn a_0_17_round_trip_preserves_settings_with_an_inactive_account_exclusion() {
+        let mut s = Settings::default();
+        s.library.instructions.insert("leads".into(), vec!["all".into(), "!claude".into()]);
+        s.library.audience.instructions.insert("leads".into(), Audience::of(&[Role::Lead]));
+        let old: v017::Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert!(old.library.audience.instructions.is_empty());
+        let back: Settings = serde_json::from_value(serde_json::to_value(old).unwrap()).unwrap();
+        assert_eq!(back.library.instructions["leads"], ["all", "!claude"]);
+        assert!(back.library.audience.instructions.is_empty());
+        assert!(crate::library::account_instruction_reach(&back.library.instructions["leads"]).is_err());
+    }
+
+    #[test]
+    fn one_invalid_reach_can_be_repaired_while_another_stays_in_settings() {
+        let dir = std::env::temp_dir().join(format!("luna-settings-repair-reach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"library":{"instructions":{"work":["codex/home","!claude"],"backup":["codex/home","!codex"]}}}"#)
+            .unwrap();
+        let mut settings = read(&path).unwrap();
+        crate::library::set_instruction_reach(&mut settings.library, Some("work"), vec!["codex/home".into()]).unwrap();
+        save(&path, &mut settings, &LegacyNotices::default(), |_| Ok(())).unwrap();
+        let saved = read(&path).unwrap();
+        assert_eq!(saved.library.instructions["work"], ["codex/home"]);
+        assert_eq!(saved.library.instructions["backup"], ["codex/home", "!codex"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -804,7 +907,6 @@ mod tests {
         s.library.folders.push(LibraryFolder {
             path: "/w/app".into(),
             skills: [("review".to_string(), vec!["codex".to_string()]), ("deploy".to_string(), vec![])].into(),
-            instructions: [("claude/work".to_string(), None), ("claude".to_string(), Some("terse".to_string()))].into(),
             slug: "app".into(),
         });
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
@@ -812,8 +914,52 @@ mod tests {
         assert_eq!(back.library.no_instructions, s.library.no_instructions);
         assert_eq!(back.library.skills, s.library.skills);
         assert_eq!(back.library.folders[0].skills, s.library.folders[0].skills);
-        assert_eq!(back.library.folders[0].instructions, s.library.folders[0].instructions);
         assert_eq!(back.library.folders[0].slug, "app");
+    }
+
+    #[test]
+    fn legacy_folder_instructions_are_logged_once_at_load_before_a_save_can_drop_them() {
+        let dir = std::env::temp_dir().join(format!("luna-settings-folder-instructions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"library":{"instructions":{"main":["all"]},"folders":[
+                {"path":"/work","slug":"work","skills":{"review":["all"]},"instructions":{"claude/work":"main"}},
+                {"path":"/project","instructions":{"claude":null}}
+            ]}}"#,
+        )
+        .unwrap();
+        let seen = LegacyNotices::default();
+        let failed = |_: &str| Err(std::io::ErrorKind::PermissionDenied.into());
+        let mut s = read_noticing(&path, &seen, failed).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(save(&path, &mut s, &seen, failed).unwrap_err().contains("Could not log"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let mut logged = Vec::new();
+        for expected in [2, 2] {
+            let s = read_noticing(&path, &seen, |note| {
+                logged.push(note.to_string());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(s.library.instructions["main"], ["all"]);
+            assert_eq!(s.library.folders[0].skills["review"], ["all"]);
+            assert_eq!(s.library.folders.len(), 2);
+            assert_eq!(logged.len(), expected, "load logs both choices once before any save");
+        }
+        save(&path, &mut s, &seen, failed).unwrap();
+        assert_eq!(
+            logged,
+            [
+                "Ignoring legacy library folder instructions for folder \"/work\", claude/work: instructions \"main\"",
+                "Ignoring legacy library folder instructions for folder \"/project\", claude: no instructions",
+            ]
+        );
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(raw["library"]["folders"][0].get("instructions").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

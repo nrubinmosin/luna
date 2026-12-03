@@ -49,6 +49,10 @@ pub(crate) struct DirectXRenderer {
     width: u32,
     height: u32,
 
+    // luna patch: synchronize clip changes with the scene they are drawn for.
+    requested_frosted_height: u32,
+    frosted_allowed: bool,
+
     /// Whether we want to skip drwaing due to device lost events.
     ///
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
@@ -119,6 +123,16 @@ struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
     comp_visual: IDCompositionVisual,
+    // luna patch: two clips of the existing opaque swap chain.
+    frosted: Option<FrostedVisuals>,
+    committed_frosted_height: Option<u32>,
+    failed_frosted_height: Option<u32>,
+}
+
+struct FrostedVisuals {
+    root: IDCompositionVisual,
+    title_clip: IDCompositionRectangleClip,
+    body_clip: IDCompositionRectangleClip,
 }
 
 impl DirectXRendererDevices {
@@ -193,6 +207,9 @@ impl DirectXRenderer {
             font_info: Self::get_font_info(),
             width: 1,
             height: 1,
+            // luna patch: the opaque root is installed on creation.
+            requested_frosted_height: 0,
+            frosted_allowed: false,
             skip_draws: false,
         })
     }
@@ -242,14 +259,8 @@ impl DirectXRenderer {
     }
 
     #[inline]
-    fn present(&mut self) -> Result<()> {
-        let result = unsafe {
-            self.resources
-                .as_ref()
-                .expect("resources missing")
-                .swap_chain
-                .Present(0, DXGI_PRESENT(0))
-        };
+    fn present(swap_chain: &IDXGISwapChain1) -> Result<()> {
+        let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -338,7 +349,30 @@ impl DirectXRenderer {
             return Ok(());
         }
         self.render(scene, background_appearance)?;
-        self.present()
+        let swap_chain = &self.resources.as_ref().context("resources missing")?.swap_chain;
+        // luna patch: remove glass before presenting an overlay and add it only
+        // after the overlay has been replaced in the swap chain.
+        let Some(composition) = &mut self.direct_composition else {
+            return Self::present(swap_chain);
+        };
+        if composition.committed_frosted_height.is_none() {
+            composition.set_frosted_title_bar(swap_chain, 0)?;
+        }
+        let height = if self.frosted_allowed
+            && self.requested_frosted_height != 0
+            && title_band_is_clear(scene)
+        {
+            self.requested_frosted_height
+        } else {
+            0
+        };
+        if grows_frosted_band(composition.committed_frosted_height.unwrap_or(0), height) {
+            Self::present(swap_chain)?;
+            composition.update_frosted_height(swap_chain, height)
+        } else {
+            composition.update_frosted_height(swap_chain, height)?;
+            Self::present(swap_chain)
+        }
     }
 
     /// Clear the render target for `background_appearance` and encode every
@@ -1011,6 +1045,70 @@ impl DirectXRenderPipelines {
     }
 }
 
+// luna patch: a transparent quad marks the end of the main window paint.
+// Overlays that overlap the title band need a fully opaque frame.
+const FROSTED_MARKER: Hsla = Hsla { h: 0.173, s: 0.9, l: 0.42, a: 0.0 };
+
+pub fn mark_frosted_title_bar(window: &mut Window, height: u32) {
+    let height = px(height as f32 / window.scale_factor());
+    window.paint_quad(quad(
+        Bounds::new(Point::default(), size(window.viewport_size().width, height)),
+        px(0.0),
+        transparent_black(),
+        height,
+        FROSTED_MARKER,
+        BorderStyle::default(),
+    ));
+}
+
+fn title_band_is_clear(scene: &Scene) -> bool {
+    let Some(marker) = scene.quads.iter().rev().find(|quad| quad.border_color == FROSTED_MARKER)
+    else {
+        return false;
+    };
+    // Each list is sorted by draw order. Only visit primitives painted after
+    // the marker, and use their clipped bounds, not their layout bounds.
+    macro_rules! covers_band {
+        ($primitives:expr) => {
+            $primitives.iter().rev().take_while(|primitive| primitive.order > marker.order)
+                .any(|primitive| {
+                    !primitive.bounds
+                        .intersect(&primitive.content_mask.bounds)
+                        .intersect(&marker.bounds)
+                        .is_empty()
+                })
+        };
+    }
+    !(covers_band!(scene.quads)
+        || covers_band!(scene.shadows)
+        || covers_band!(scene.paths)
+        || covers_band!(scene.underlines)
+        || covers_band!(scene.monochrome_sprites)
+        || covers_band!(scene.subpixel_sprites)
+        || covers_band!(scene.polychrome_sprites)
+        || covers_band!(scene.surfaces))
+}
+
+impl DirectXRenderer {
+    pub(crate) fn request_frosted_height(&mut self, height: u32) {
+        self.requested_frosted_height = height;
+    }
+
+    pub(crate) fn allow_frosted_title_bar(&mut self, allowed: bool) {
+        self.frosted_allowed = allowed;
+    }
+
+    pub(crate) fn supports_frosted_title_bar(&self) -> bool {
+        self.direct_composition.is_some()
+    }
+
+    pub(crate) fn frosted_title_bar_active(&self) -> bool {
+        self.direct_composition.as_ref().is_some_and(|composition| {
+            composition.committed_frosted_height.is_some_and(|height| height > 0)
+        })
+    }
+}
+
 impl DirectComposition {
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
@@ -1021,6 +1119,10 @@ impl DirectComposition {
             comp_device,
             comp_target,
             comp_visual,
+            // luna patch: the initial composition root is fully opaque.
+            frosted: None,
+            committed_frosted_height: Some(0),
+            failed_frosted_height: None,
         })
     }
 
@@ -1031,6 +1133,129 @@ impl DirectComposition {
             self.comp_device.Commit()?;
         }
         Ok(())
+    }
+
+    fn update_frosted_height(&mut self, swap_chain: &IDXGISwapChain1, height: u32) -> Result<()> {
+        if let Err(error) = self.set_frosted_title_bar(swap_chain, height) {
+            if self.failed_frosted_height.replace(height) != Some(height) {
+                log::warn!("Updating the frosted title bar to {height}px: {error:#}");
+            }
+            // A failed commit can leave changes staged. Restore the opaque root.
+            self.set_frosted_title_bar(swap_chain, 0)?;
+        } else {
+            self.failed_frosted_height = None;
+        }
+        Ok(())
+    }
+
+    // luna patch: update both clip edges and the root as one DComp transaction.
+    fn set_frosted_title_bar(&mut self, swap_chain: &IDXGISwapChain1, height: u32) -> Result<()> {
+        let Self { comp_device, comp_target, comp_visual, frosted, committed_frosted_height, .. } = self;
+        commit_frosted_height(committed_frosted_height, height, || unsafe {
+            let root = if height == 0 {
+                &*comp_visual
+            } else {
+                if frosted.is_none() {
+                    let root = comp_device.CreateVisual()?;
+                    let title = comp_device.CreateVisual()?;
+                    let body = comp_device.CreateVisual()?;
+                    let title_clip = comp_device.CreateRectangleClip()?;
+                    let body_clip = comp_device.CreateRectangleClip()?;
+                    let tint = comp_device.CreateEffectGroup()?;
+                    tint.SetOpacity2(0.75)?;
+                    title.SetContent(swap_chain)?;
+                    title.SetClip(&title_clip)?;
+                    title.SetEffect(&tint)?;
+                    body.SetContent(swap_chain)?;
+                    body.SetClip(&body_clip)?;
+                    root.AddVisual(&body, false, None)?;
+                    root.AddVisual(&title, true, &body)?;
+                    *frosted = Some(FrostedVisuals { root, title_clip, body_clip });
+                }
+                let visuals = frosted.as_ref().unwrap();
+                visuals.title_clip.SetBottom2(height as f32)?;
+                visuals.body_clip.SetTop2(height as f32)?;
+                &visuals.root
+            };
+            comp_target.SetRoot(root)?;
+            comp_device.Commit()?;
+            Ok(())
+        })
+    }
+}
+
+fn grows_frosted_band(committed: u32, requested: u32) -> bool {
+    requested > committed
+}
+
+// luna patch: remember only committed heights. A failure requires an explicit
+// transaction even if the requested height matches the last successful one.
+fn commit_frosted_height(
+    committed: &mut Option<u32>,
+    height: u32,
+    apply: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if *committed != Some(height) {
+        *committed = None;
+        apply()?;
+        *committed = Some(height);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod frosted_tests {
+    use super::{FROSTED_MARKER, commit_frosted_height, grows_frosted_band, title_band_is_clear};
+    use gpui::{Bounds, ContentMask, Hsla, Quad, ScaledPixels, Scene, point, size};
+
+    #[test]
+    fn frosted_band_grows_only_after_present() {
+        assert!(grows_frosted_band(0, 40));
+        assert!(grows_frosted_band(40, 60));
+        assert!(!grows_frosted_band(60, 40));
+        assert!(!grows_frosted_band(40, 0));
+        assert!(!grows_frosted_band(40, 40));
+        assert!(!grows_frosted_band(0, 0));
+    }
+
+    #[test]
+    fn frosted_height_changes_only_on_successful_commit() {
+        let mut current = Some(0);
+        for height in [42, 30, 0] {
+            commit_frosted_height(&mut current, height, || Ok(())).unwrap();
+            assert_eq!(current, Some(height));
+            commit_frosted_height(&mut current, height, || panic!("duplicate commit")).unwrap();
+        }
+        assert!(commit_frosted_height(&mut current, 42, || anyhow::bail!("Commit failed")).is_err());
+        assert_eq!(current, None);
+        let mut restored = false;
+        commit_frosted_height(&mut current, 0, || { restored = true; Ok(()) }).unwrap();
+        assert!(restored);
+        assert_eq!(current, Some(0));
+    }
+
+    #[test]
+    fn frosted_band_is_opaque_when_a_later_primitive_covers_it() {
+        let band = Bounds::new(point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(100.0), ScaledPixels(40.0)));
+        let mut scene = Scene::default();
+        let quad = Quad {
+            order: 4,
+            bounds: band,
+            content_mask: ContentMask { bounds: band },
+            border_color: FROSTED_MARKER,
+            ..Default::default()
+        };
+        assert!(!title_band_is_clear(&scene));
+        scene.quads.push(Quad { order: 3, border_color: Hsla::default(), ..quad });
+        scene.quads.push(quad);
+        assert!(title_band_is_clear(&scene));
+        let mut overlay = Quad { order: 5, border_color: Hsla::default(), ..quad };
+        overlay.content_mask.bounds = Bounds::default();
+        scene.quads.push(overlay);
+        assert!(title_band_is_clear(&scene));
+        scene.quads.last_mut().unwrap().content_mask.bounds = band;
+        assert!(!title_band_is_clear(&scene));
     }
 }
 

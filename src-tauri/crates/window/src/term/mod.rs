@@ -41,6 +41,7 @@ mod io;
 #[cfg(test)]
 pub(crate) use io::HELD_GAP;
 mod keys;
+pub(crate) mod links;
 mod mouse;
 mod parser;
 pub mod paste;
@@ -84,6 +85,8 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
+#[cfg(feature = "shots")]
+use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
 actions!(terminal, [Copy, CopyOrInterrupt, Paste]);
@@ -291,6 +294,10 @@ pub struct TermPane {
     /// `button_index`, so overlapping presses release the right one.
     pressed: [bool; 3],
     last_cell: Option<(usize, usize)>,
+    link_start_folder: String,
+    link_cell: Option<(usize, usize)>,
+    link_preview_scroll: Option<(links::Link, usize)>,
+    pressed_link: Option<links::Link>,
     scroll_acc: f32,
     /// Files dragged in from outside the window, while they are over the
     /// pane (`drag_moved`).
@@ -325,6 +332,7 @@ impl TermPane {
         let (retry_tx, retry_rx) = futures::channel::mpsc::unbounded();
         cx.spawn(async move |this, cx| retry_sizes(this, retry_rx, cx).await).detach();
         let io = Rc::new(Io::new(models.host.clone(), spec.id.clone(), retry_tx));
+        let link_start_folder = Self::start_folder(&models, &spec, cx);
         let mut pane = TermPane {
             models,
             spec,
@@ -353,6 +361,10 @@ impl TermPane {
             selecting: false,
             pressed: [false; 3],
             last_cell: None,
+            link_start_folder,
+            link_cell: None,
+            link_preview_scroll: None,
+            pressed_link: None,
             scroll_acc: 0.0,
             dragging: None,
             shown: true,
@@ -459,6 +471,7 @@ impl TermPane {
         if let Ok(spec) = self.models.workspace.read(cx).spec_of(&self.spec.id) {
             self.spec = spec;
         }
+        self.link_start_folder = Self::start_folder(&self.models, &self.spec, cx);
         self.asked += 1;
         self.epoch = self.models.core.read(cx).epoch();
         self.cli_absent = self.cli_installed != Some(true);
@@ -1167,6 +1180,43 @@ impl TermPane {
         GridPoint::new(Line(row as i32 - offset), Column(col))
     }
 
+    fn start_folder(models: &Models, spec: &SessionSpec, cx: &App) -> String {
+        let ws = models.workspace.read(cx);
+        ws.state
+            .find(&spec.id)
+            .and_then(|chat| chat.worktree_path.as_deref())
+            .filter(|p| !p.is_empty())
+            .or_else(|| spec.args.get("folder").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    pub(crate) fn link_pointer_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let cell = links::modifier(window.modifiers()).then(|| self.geom.get().link_cell(window.mouse_position())).flatten();
+        if self.link_cell != cell {
+            self.link_cell = cell;
+            self.link_preview_scroll = None;
+            cx.notify();
+        }
+    }
+
+    fn file_at(&self, pos: Point<Pixels>, mods: gpui::Modifiers) -> Option<links::Link> {
+        if !links::modifier(mods) {
+            return None;
+        }
+        let (col, row) = self.geom.get().link_cell(pos)?;
+        self.file_in_grid(&self.parser.term.lock(), col, row)
+    }
+
+    fn file_in_grid(&self, term: &alacritty_terminal::term::Term<parser::Listener>, col: usize, row: usize) -> Option<links::Link> {
+        let truncated = self.parser.history_truncated.load(std::sync::atomic::Ordering::Relaxed);
+        links::at(term, col, row, &self.link_start_folder, truncated)
+    }
+
+    fn link_preview_offset(&self, link: &links::Link) -> usize {
+        self.link_preview_scroll.as_ref().filter(|(scrolled, _)| scrolled == link).map_or(0, |(_, offset)| *offset)
+    }
+
     fn report(&mut self, button: mouse::Button, action: mouse::Action, mods: Mods, col: usize, row: usize) {
         if let Some(text) = mouse::encode(self.mode(), button, action, mods, col, row) {
             self.io.write(&text);
@@ -1175,6 +1225,13 @@ impl TermPane {
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        if ev.button == MouseButton::Left
+            && let Some(link) = self.file_at(ev.position, ev.modifiers)
+        {
+            self.pressed_link = Some(link);
+            cx.stop_propagation();
+            return;
+        }
         let Some((col, row, side)) = self.cell_at(ev.position) else { return };
         let mods = mods_of(&ev.modifiers);
         // Shift bypasses the program's mouse mode, for selecting.
@@ -1198,7 +1255,8 @@ impl TermPane {
         }
     }
 
-    fn mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.link_pointer_changed(window, cx);
         let Some((col, row, side)) = self.cell_at(ev.position) else { return };
         let mode = self.mode();
         if mouse::reporting(mode) && !ev.modifiers.shift {
@@ -1223,7 +1281,16 @@ impl TermPane {
         }
     }
 
-    fn mouse_up(&mut self, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.button == MouseButton::Left
+            && let Some(pressed) = self.pressed_link.take()
+        {
+            if self.file_at(ev.position, ev.modifiers).as_ref() == Some(&pressed) {
+                self.models.viewer.update(cx, |viewer, cx| viewer.open(pressed.path, pressed.line, window, cx));
+            }
+            cx.stop_propagation();
+            return;
+        }
         if let Some((i, button)) = button_index(ev.button).filter(|&(i, _)| self.pressed[i]) {
             self.pressed[i] = false;
             // Released outside the grid: reported at the last cell reported,
@@ -1259,6 +1326,19 @@ impl TermPane {
         self.scroll_acc -= lines as f32;
         if lines == 0 {
             return;
+        }
+        if let Some((_, row)) = g.link_cell(ev.position)
+            && let Some(link) = self.file_at(ev.position, ev.modifiers)
+        {
+            let (cols, rows) = g.link_preview_size(row);
+            let max = link.preview_text().len().div_ceil(cols).saturating_sub(rows);
+            if max > 0 {
+                let offset = self.link_preview_offset(&link).saturating_add_signed(-(lines as isize)).min(max);
+                self.link_preview_scroll = Some((link, offset));
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
         }
         let mode = self.mode();
         let shift = ev.modifiers.shift;
@@ -1409,7 +1489,7 @@ impl Render for TermPane {
         self.renders += 1;
         #[cfg(feature = "shots")]
         if let Some(b) = &self.bench {
-            b.borrow_mut().render_start(std::time::Instant::now());
+            b.borrow_mut().render_start(Instant::now());
         }
         let shell = self.models.shell.read(cx).palette();
         let palette = self.palette(cx);
@@ -1478,6 +1558,15 @@ impl Render for TermPane {
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_hover(cx.listener(|this, over: &bool, window, cx| {
+                if *over {
+                    this.link_pointer_changed(window, cx);
+                } else if this.link_cell.take().is_some() {
+                    this.link_preview_scroll = None;
+                    cx.notify();
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, _, window, cx| this.link_pointer_changed(window, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))

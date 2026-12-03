@@ -17,14 +17,14 @@ use crate::models::Models;
 use crate::panels::PanelLayer;
 use crate::scale::{self, u};
 use crate::selector::Selector;
-use crate::sidebar::{STRIP, Sidebar};
+use crate::sidebar::Sidebar;
 use crate::status::{self, OrphanLine, StatusBar};
 use crate::title_bar::{self, TitleBar};
 use crate::workspace::StateNotice;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, Window, WindowAppearance, div,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window, WindowAppearance, div, px,
 };
 
 pub struct LunaWindow {
@@ -70,8 +70,11 @@ impl LunaWindow {
         scale::read_system();
         cx.observe_in(&models.workspace, window, |this, _, window, cx| this.rescale(window, cx)).detach();
         cx.observe_window_bounds(window, |this, window, cx| this.rescale(window, cx)).detach();
-        cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+        let shell = models.shell.clone();
+        cx.observe_window_activation(window, move |this, window, cx| {
+            let active = window.is_window_active();
+            shell.update(cx, |s, cx| s.set_active(active, cx));
+            if active {
                 scale::read_system();
                 this.rescale(window, cx);
             }
@@ -126,6 +129,16 @@ impl LunaWindow {
         &self.models
     }
 
+    #[cfg(any(test, feature = "shots"))]
+    pub(crate) fn demo_file(&self, path: String, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        self.models.viewer.update(cx, |viewer, cx| viewer.open(path, line, window, cx));
+    }
+
+    #[cfg(any(test, feature = "shots"))]
+    pub(crate) fn demo_viewer_changed(&self, cx: &mut Context<Self>) {
+        self.models.viewer.update(cx, |viewer, cx| viewer.demo_changed(cx));
+    }
+
     fn layout(&mut self, n: usize, cx: &mut Context<Self>) {
         self.models.workspace.update(cx, |w, cx| w.set_layout(n, cx));
     }
@@ -155,6 +168,9 @@ impl LunaWindow {
             self.panels.update(cx, |l, cx| l.ask_close(window, cx));
             return;
         }
+        if self.models.viewer.update(cx, |v, cx| v.close(window, cx)) {
+            return;
+        }
         let terminal = self.board.read(cx).terminal_has_keyboard(window, cx);
         if (force || !terminal) && self.models.workspace.update(cx, |w, cx| w.close_peek(cx)) {
             return;
@@ -163,12 +179,15 @@ impl LunaWindow {
     }
 
     /// Esc, before whatever has the keyboard takes it (a panel's or a
-    /// dialog's Close, the window's own): the title bar's Menu, which is
-    /// over all of them, closes first and alone.
-    fn menu_first(&mut self, cx: &mut Context<Self>) {
-        if self.title_bar.update(cx, |t, cx| t.close_menu(cx)) {
+    /// dialog's Close, the window's own): close an open menu first.
+    fn menu_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.title_bar.update(cx, |t, cx| t.close_menu(cx)) || self.sidebar.update(cx, |s, cx| s.close_menu(window, cx)) {
             cx.stop_propagation();
         }
+    }
+
+    fn overlay_open(&self, cx: &gpui::App) -> bool {
+        self.panels.read(cx).shown().is_some() || self.dialogs.read(cx).open.is_some()
     }
 
     fn seam(&mut self, quick: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -186,18 +205,71 @@ impl Render for LunaWindow {
         let p = self.models.shell.read(cx).palette();
         let ws = self.models.workspace.read(cx);
         let notices = ws.notices();
-        let side = if ws.state.sidebar.pinned { ws.state.sidebar.width } else { STRIP };
+        let side = self.sidebar.read(cx).reserved_width(ws.state.sidebar.pinned);
         // Laid out at these sizes rather than measured: a cached view needs
         // a definite size.
         let bar = StyleRefinement::default().w_full().h(title_bar::height()).flex_none();
         let sidebar = StyleRefinement::default().w(u(side)).h_full().flex_none();
         let board = StyleRefinement::default().h_full().flex_1().min_w_0();
         let status = StyleRefinement::default().w_full().h(status::height()).flex_none();
+        let controls = &self.title_bar.read(cx).controls;
+        let frosted = ws.prefs().frosted_title_bar && self.models.host.supports_frosted_title_bar();
         let notices: Vec<_> = notices.into_iter().map(|n| notice(&p, &self.models, n)).collect();
+        // GPUI paints a div's border after its children. Finish the frame
+        // together with the main content, then paint overlays above both.
+        let body = div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(p.ground)
+            .border_1()
+            .border_color(p.raise)
+            .child(self.title_bar.clone().cached(bar))
+            // Uncached: the bar's control areas, in every frame (title_bar.rs).
+            .child(title_bar::ControlAreas { controls: controls.clone(), host: self.models.host.clone(), frosted })
+            .child(self.banner.clone())
+            .children(notices)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    // Paint the sidebar above the board while keeping it on the left.
+                    .flex_row_reverse()
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .h_full()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.board.clone().cached(board))
+                            .child(self.models.viewer.clone()),
+                    )
+                    .child(self.sidebar.clone().cached(sidebar)),
+            )
+            .child(self.orphans.clone())
+            .child(self.status_bar.clone().cached(status));
+        let overlays =
+            div().absolute().top(px(1.)).left(px(1.)).right(px(1.)).bottom(px(1.)).child(self.panels.clone()).child(self.dialogs.clone());
+        #[cfg(feature = "shots")]
+        let overlays = overlays.when(self.gallery, |d| d.child(crate::kit::gallery::gallery(&p)));
         div()
             .id("luna-window")
             .key_context(CONTEXT)
             .track_focus(&self.models.home)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.models.home.is_focused(window) {
+                    crate::kit::tab_controls(event, window, cx);
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, _, window, cx| {
+                for pane in this.models.all_panes() {
+                    pane.update(cx, |pane, cx| pane.link_pointer_changed(window, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &keys::NewChat, window, cx| this.seam(false, window, cx)))
             .on_action(cx.listener(|this, _: &keys::QuickChat, window, cx| this.seam(true, window, cx)))
             .on_action(cx.listener(|this, _: &keys::Layout1, _, cx| this.layout(1, cx)))
@@ -217,46 +289,45 @@ impl Render for LunaWindow {
             .on_action(cx.listener(|this, _: &keys::ZoomReset, _, cx| this.zoom(None, cx)))
             .on_action(cx.listener(|this, _: &keys::NextWaiting, _, cx| this.models.workspace.update(cx, |w, cx| w.next_waiting(cx))))
             .on_action(cx.listener(|this, _: &keys::NextBoard, _, cx| this.models.workspace.update(cx, |w, cx| w.next_board(cx))))
-            .capture_action(cx.listener(|this, _: &keys::ClosePeek, _, cx| this.menu_first(cx)))
-            .capture_action(cx.listener(|this, _: &crate::panels::Close, _, cx| this.menu_first(cx)))
-            .capture_action(cx.listener(|this, _: &crate::dialogs::Close, _, cx| this.menu_first(cx)))
+            .on_action(cx.listener(|this, _: &keys::FocusPaneControls, window, cx| {
+                if this.panels.read(cx).shown().is_none() && this.dialogs.read(cx).shown().is_none() {
+                    window.focus_next(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &keys::FocusChatList, window, cx| {
+                if this.overlay_open(cx) {
+                    cx.propagate();
+                    return;
+                }
+                this.sidebar.update(cx, |s, cx| s.focus_list(window, cx));
+            }))
+            .capture_action(cx.listener(|this, _: &keys::ClosePeek, window, cx| this.menu_first(window, cx)))
+            .capture_action(cx.listener(|this, _: &crate::panels::Close, window, cx| this.menu_first(window, cx)))
+            .capture_action(cx.listener(|this, _: &crate::dialogs::Close, window, cx| this.menu_first(window, cx)))
+            .capture_action(cx.listener(|this, _: &gpui_component::input::Search, window, cx| {
+                if this.overlay_open(cx) && this.models.viewer.read(cx).has_focus(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &keys::ClosePeek, window, cx| this.escape(false, window, cx)))
             .on_action(cx.listener(|this, _: &keys::ForceClosePeek, window, cx| this.escape(true, window, cx)))
+            .on_action(cx.listener(|this, _: &keys::FindFile, window, cx| {
+                if this.overlay_open(cx) || !this.models.viewer.update(cx, |viewer, cx| viewer.find(window, cx)) {
+                    cx.propagate();
+                }
+            }))
             .size_full()
             .relative()
-            .flex()
-            .flex_col()
             .font_family(FAMILY)
             .text_size(scale::text())
-            .bg(p.surface)
             .text_color(p.text)
-            .border_1()
-            .border_color(p.frame)
-            .child(self.title_bar.clone().cached(bar))
-            // Uncached: the bar's control areas, in every frame (title_bar.rs).
-            .child(title_bar::ControlAreas(self.title_bar.read(cx).controls.clone()))
-            .child(self.banner.clone())
-            .children(notices)
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.sidebar.clone().cached(sidebar))
-                    .child(self.board.clone().cached(board)),
-            )
-            .child(self.orphans.clone())
-            .child(self.status_bar.clone().cached(status))
-            .child(self.panels.clone())
-            .child(self.dialogs.clone())
-            .map(|d| {
-                #[cfg(feature = "shots")]
-                if self.gallery {
-                    return d.child(crate::kit::gallery::gallery(&p));
-                }
-                d
+            .child(body)
+            .map(|root| {
+                #[cfg(windows)]
+                let root = root.children(frosted.then(|| controls.frosted_marker()));
+                root
             })
+            .child(overlays)
     }
 }
 
@@ -290,8 +361,6 @@ fn notice(p: &crate::theme::Palette, models: &Models, n: StateNotice) -> gpui::S
         .py(u(3.))
         .bg(crate::kit::bar(p.attention))
         .text_color(p.on_status)
-        .border_b_1()
-        .border_color(p.frame)
         .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(n.text))
         .children(n.retry.then(|| action("retry", "Retry")))
         .children(n.ok.then(|| action("ok", "OK")))

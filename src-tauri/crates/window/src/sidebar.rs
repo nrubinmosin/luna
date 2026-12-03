@@ -1,77 +1,249 @@
-//! The sidebar: the chats of the board on screen, by the folder they were
-//! launched from (src/features/chats/ChatList.tsx and its rows). Pinned, it
-//! holds its place beside the board; collapsed, it is a strip with the same
-//! chats as status squares. There is no hover overlay: it is one or the
-//! other until the person switches it.
-//!
-//! A row says its chat's status, a draft and where it shows: its pane's
-//! number on a board of more panes, its place in the list on a board of one,
-//! which is what Ctrl+digit counts. A click shows the chat (`show_chat`); the
-//! active row offers Rename and Delete, the latter through the delete
-//! dialog's seam (workspace.rs `Seams`). A row's tooltip is the chat's full
-//! name and its session id, a folder's its path; a folder's + opens the
-//! new-chat dialog on it. Pinned, its right edge is a grip: dragged, the
-//! width follows the pointer and is kept with the list (state.rs
-//! `set_sidebar_width`).
+//! The board's chats, by folder. The same pin holds the list beside the
+//! board or leaves a strip that opens over it under the pointer.
 
-use crate::kit::{Button, Tipped, badge, face, list, status_dot, tips_on};
+use crate::kit::paint::source_list_shadow;
+use crate::kit::{Button, Line, MenuItem, R_CARD, Tipped, badge, face, list, menu, selected_text, status_dot, status_fill, tips_on};
 use crate::models::Models;
+use crate::motion::{self, EASE_OUT};
 use crate::rename::Renaming;
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::state::{Chat, Folder, Status, board_label};
-use crate::theme::Palette;
+use crate::theme::{Palette, gb};
 use crate::workspace::{Live, Workspace};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Context, CursorStyle, DispatchPhase, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
+    Animation, AnimationExt, AnyElement, App, AppContext, Bounds, Context, Div, Entity, FocusHandle, FontWeight, HoverListenerMode,
+    InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, ParentElement, PathBuilder, Pixels, Point, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div, point, px, rgb,
 };
 use gpui_component::input::Input;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-/// The collapsed strip's width.
-pub const STRIP: f32 = 26.;
+const STRIP: f32 = 26.;
+const WIDTH: f32 = 232.;
+const INSET: f32 = 6.;
+const SLIDE: Duration = Duration::from_millis(150);
 
-/// Where the grip was pressed (the pointer's x, in pixels) and the width
-/// then, until the button is let go: a drag moves the edge by as much as
-/// the pointer has moved.
-type Grab = Rc<Cell<Option<(f32, f32)>>>;
+/// The space reserved beside the board even while the unpinned list is open.
+pub(crate) fn layout_width(pinned: bool) -> f32 {
+    (if pinned { WIDTH } else { STRIP }) + 2. * INSET
+}
 
-/// A chat's tooltip: its full name, which the row cuts short, and its
-/// session id, by which issue claims and logs name it, as 0.19's row had.
-pub(crate) fn chat_tip(chat: &Chat) -> Vec<SharedString> {
-    let mut lines = vec![SharedString::from(chat.name.clone())];
-    if let Some(id) = &chat.session_id {
-        let short = id.chars().take(8).collect::<String>().to_lowercase();
-        lines.push(format!("Session {short}  ({id})").into());
-    }
+fn chat_tip(chat: &Chat, live: &Live) -> Vec<SharedString> {
+    let title = if chat.account.is_empty() { chat.name.clone() } else { format!("{} · {}", chat.name, chat.account) };
+    let mut lines = vec![title.into()];
+    lines.extend(live.draft_tag().map(SharedString::from));
     lines
+}
+
+fn session_hint(chat: &Chat) -> Option<SharedString> {
+    chat.session_id.as_ref().map(|id| format!("#{}", id.chars().take(6).collect::<String>().to_ascii_lowercase()).into())
+}
+
+struct Slide {
+    from: f32,
+    open: bool,
+    start: Instant,
+}
+
+impl Slide {
+    fn fraction(&self, now: Instant) -> f32 {
+        let t = now.duration_since(self.start).as_secs_f32() / SLIDE.as_secs_f32();
+        let to = if self.open { 1. } else { 0. };
+        self.from + (to - self.from) * EASE_OUT.at(t)
+    }
+}
+
+struct RowMenu {
+    chat: String,
+    at: Point<Pixels>,
+    keyboard: Option<KeyboardMenu>,
+}
+
+struct KeyboardMenu {
+    restore: FocusHandle,
+    items: Vec<(RowAction, FocusHandle)>,
+}
+
+#[derive(Clone)]
+struct RowFocus {
+    row: FocusHandle,
+    rename: FocusHandle,
+    delete: FocusHandle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowAction {
+    Properties,
+    Rename,
+    CopyId,
+    Delete,
+}
+
+impl RowAction {
+    fn item(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Properties => ("properties", "Properties…"),
+            Self::Rename => ("rename", "Rename…"),
+            Self::CopyId => ("copy-id", "Copy ID"),
+            Self::Delete => ("delete", "Delete…"),
+        }
+    }
 }
 
 pub struct Sidebar {
     models: Models,
     pub(crate) renaming: Option<Renaming>,
     pub(crate) renders: usize,
-    grab: Grab,
-    /// Whether this draw offers tooltips (kit `tips_on`).
+    over: bool,
+    slide: Option<Slide>,
+    hovered_row: Option<String>,
+    menu: Option<RowMenu>,
     tips: bool,
+    focus: FocusHandle,
+    pin: FocusHandle,
+    rows: HashMap<String, RowFocus>,
+    tab_stops: bool,
+    scroll: ScrollHandle,
+    #[cfg(any(test, feature = "shots"))]
+    demo_open: bool,
+    #[cfg(all(feature = "shots", not(test)))]
+    demo_width: Option<f32>,
 }
 
 impl Sidebar {
     pub fn new(models: Models, cx: &mut Context<Self>) -> Sidebar {
         cx.observe(&models.workspace, |_, _, cx| cx.notify()).detach();
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
-        Sidebar { models, renaming: None, renders: 0, grab: Grab::default(), tips: true }
+        Sidebar {
+            models,
+            renaming: None,
+            renders: 0,
+            over: false,
+            slide: None,
+            hovered_row: None,
+            menu: None,
+            tips: true,
+            focus: cx.focus_handle(),
+            pin: cx.focus_handle(),
+            rows: HashMap::new(),
+            tab_stops: false,
+            scroll: ScrollHandle::new(),
+            #[cfg(any(test, feature = "shots"))]
+            demo_open: false,
+            #[cfg(all(feature = "shots", not(test)))]
+            demo_width: None,
+        }
     }
 
     fn workspace(&self) -> &Entity<Workspace> {
         &self.models.workspace
     }
 
-    /// Esc while a name is being edited: it is let go, the keyboard back
-    /// where it belongs. False when none was.
+    pub(crate) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.menu.take() else { return false };
+        if let Some(keys) = menu.keyboard
+            && keys.items.iter().any(|(_, focus)| focus.is_focused(window))
+        {
+            keys.restore.focus(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn open_menu(&mut self, chat: &str, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.menu = Some(RowMenu { chat: chat.to_owned(), at, keyboard: None });
+        cx.notify();
+    }
+
+    #[cfg(any(test, feature = "shots"))]
+    pub(crate) fn demo_expand(&mut self, cx: &mut Context<Self>) {
+        self.demo_open = true;
+        cx.notify();
+    }
+
+    #[cfg(all(feature = "shots", not(test)))]
+    pub(crate) fn demo_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.demo_width = Some(width);
+        cx.notify();
+    }
+
+    fn expanded_width(&self) -> f32 {
+        #[cfg(all(feature = "shots", not(test)))]
+        if let Some(width) = self.demo_width {
+            return width;
+        }
+        WIDTH
+    }
+
+    pub(crate) fn reserved_width(&self, pinned: bool) -> f32 {
+        if pinned { self.expanded_width() + 2. * INSET } else { layout_width(false) }
+    }
+
+    #[cfg(any(test, feature = "shots"))]
+    pub(crate) fn demo_bottom_menu(&mut self, chat: &str, window: &Window, cx: &mut Context<Self>) {
+        self.scroll.set_offset(point(px(0.), -self.scroll.max_offset().y));
+        self.open_menu(chat, point(u(172.), self.scroll.bounds().bottom() - u(11.)), cx);
+        // The fit test and shots both call this after the fixture's first layout.
+        debug_assert!(self.scroll.bounds().bottom() <= window.viewport_size().height);
+    }
+
+    pub(crate) fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu(window, cx);
+        if self.focus.contains_focused(window, cx) {
+            self.models.home.focus(window, cx);
+            self.workspace().update(cx, |ws, cx| {
+                ws.focus_home();
+                cx.notify();
+            });
+        } else {
+            self.pin.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_from_keyboard(&mut self, id: &str, at: Point<Pixels>, restore: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        let copy = self.workspace().read(cx).state.find(id).is_some_and(|chat| chat.session_id.is_some());
+        let items: Vec<_> = [RowAction::Properties, RowAction::Rename, RowAction::CopyId, RowAction::Delete]
+            .into_iter()
+            .filter(|action| *action != RowAction::CopyId || copy)
+            .map(|action| (action, cx.focus_handle()))
+            .collect();
+        items[0].1.focus(window, cx);
+        self.menu = Some(RowMenu { chat: id.to_owned(), at, keyboard: Some(KeyboardMenu { restore, items }) });
+        cx.notify();
+    }
+
+    fn navigate(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let mods = ev.keystroke.modifiers;
+        let tabs = key == "tab" && (mods == Modifiers::none() || mods == Modifiers { shift: true, ..Modifiers::none() });
+        let arrows = (key == "up" || key == "down") && mods == Modifiers::none();
+        if let Some(menu) = self.menu.as_ref().and_then(|menu| menu.keyboard.as_ref())
+            && (tabs || arrows)
+        {
+            let len = menu.items.len();
+            let i = menu.items.iter().position(|(_, focus)| focus.is_focused(window)).unwrap_or(0);
+            let next = if mods.shift || key == "up" { (i + len - 1) % len } else { (i + 1) % len };
+            menu.items[next].1.focus(window, cx);
+        } else if tabs {
+            if mods.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+        } else {
+            return;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    /// Esc while a name is being edited: let it go and give focus back.
     pub fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(r) = self.renaming.take() else { return false };
         r.give_back(window, cx);
@@ -86,10 +258,117 @@ impl Sidebar {
         cx.notify();
     }
 
-    fn row(&self, p: &Palette, chat: &Chat, number: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
+    fn act(&mut self, action: RowAction, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu(window, cx);
+        match action {
+            RowAction::Properties => crate::panels::open_properties(id, window, cx),
+            RowAction::Rename => self.rename(id, window, cx),
+            RowAction::CopyId => {
+                let Some(session) = self.workspace().read(cx).state.find(id).and_then(|c| c.session_id.clone()) else { return };
+                let written = self.models.host.write_clipboard_text(session);
+                cx.background_spawn(async move {
+                    if let Err(e) = written.await {
+                        log::warn!("copy the session id: {e}");
+                    }
+                })
+                .detach();
+            }
+            RowAction::Delete => {
+                let seam = self.workspace().read(cx).seams.delete_chat.clone();
+                match seam {
+                    Some(seam) => seam(id.to_owned(), window, cx),
+                    None => log::warn!("delete chat: the delete dialog is not in this build yet"),
+                }
+            }
+        }
+    }
+
+    fn menu(&self, p: &Palette, menu_at: &RowMenu, chat: &Chat, cx: &mut Context<Self>) -> AnyElement {
+        let item = |action: RowAction, enabled: bool| {
+            let (key, label) = action.item();
+            let id = chat.id.clone();
+            let sidebar = cx.entity().downgrade();
+            Line::Item(
+                MenuItem::new(
+                    format!("sidebar-menu-{key}"),
+                    label,
+                    Rc::new(move |window, cx| {
+                        let _ = sidebar.update(cx, |this, cx| this.act(action, &id, window, cx));
+                    }),
+                )
+                .enabled(enabled)
+                .hint(if action == RowAction::CopyId { session_hint(chat) } else { None })
+                .with_focus(
+                    menu_at
+                        .keyboard
+                        .as_ref()
+                        .and_then(|keys| keys.items.iter().find(|(key, _)| *key == action).map(|(_, focus)| focus.clone())),
+                )
+                .danger(matches!(action, RowAction::Delete)),
+            )
+        };
+        let lines = vec![
+            item(RowAction::Properties, true),
+            item(RowAction::Rename, true),
+            item(RowAction::CopyId, chat.session_id.is_some()),
+            Line::Rule,
+            item(RowAction::Delete, true),
+        ];
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .child(
+                deferred(anchored().position(menu_at.at).snap_to_window_with_margin(u(4.)).child(
+                    menu("sidebar-menu", p, u(176.), lines).on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                        this.close_menu(window, cx);
+                    })),
+                ))
+                .with_priority(1),
+            )
+            .into_any_element()
+    }
+
+    fn row_action(&self, p: &Palette, action: RowAction, chat: &str, selected: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (key, label) = action.item();
+        let (glyph, danger) = match action {
+            RowAction::Delete => (Glyph::Delete, true),
+            _ => (Glyph::Rename, false),
+        };
+        let id = chat.to_owned();
+        let selector = format!("row-{key}-{id}");
+        let controls = &self.rows[chat];
+        let focus = if danger { &controls.delete } else { &controls.rename };
+        let fg = if selected { selected_text(p) } else { p.text };
+        let hover = if selected { fg.opacity(0.2) } else { p.frame.opacity(0.22) };
+        let red = rgb(gb::NEUTRAL_RED);
+        div()
+            .id(SharedString::from(format!("row-{key}")))
+            .selector(move || selector.clone())
+            .track_focus(focus)
+            .focus_visible(|s| s.bg(hover).border_1().border_color(p.info))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(u(18.))
+            .rounded(u(5.))
+            .cursor_pointer()
+            .text_color(fg)
+            .hover(move |s| if danger { s.bg(red).text_color(rgb(gb::LIGHT0)) } else { s.bg(hover) })
+            .tip(self.tips, p, vec![label.into()])
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.act(action, &id, window, cx);
+            }))
+            .child(icon(glyph))
+            .into_any_element()
+    }
+
+    fn row(&self, p: &Palette, chat: &Chat, number: Option<usize>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let ws = self.workspace().read(cx);
         let state = &ws.state;
-        let live: Live = ws.live(&chat.id);
+        let live = ws.live(&chat.id);
         let status = ws.shown_status(chat, cx);
         let active = state.active.as_deref() == Some(chat.id.as_str());
         // A board of panes numbers them; a board of one, the list.
@@ -99,69 +378,145 @@ impl Sidebar {
             (number.filter(|n| *n <= 9), state.seat(0) == Some(chat.id.as_str()))
         };
         let id = chat.id.clone();
-        let name: AnyElement = match &self.renaming {
-            Some(r) if r.chat == chat.id => {
-                div().selector(|| "rename-input".into()).flex_1().min_w_0().child(Input::new(&r.input).h(u(18.))).into_any_element()
-            }
-            _ => div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .when(status == Status::Waiting, |d| d.font_weight(FontWeight::BOLD))
-                .child(SharedString::from(chat.name.clone()))
-                .into_any_element(),
+        let focus = &self.rows[&id].row;
+        let focused = window.last_input_was_keyboard() && focus.contains_focused(window, cx);
+        let editing = self.renaming.as_ref().filter(|r| r.chat == id);
+        let has_menu = self.menu.as_ref().is_some_and(|m| m.chat == id);
+        let actions = editing.is_none() && (active || focused || self.hovered_row.as_deref() == Some(&id) || has_menu);
+        let name = match editing {
+            Some(r) => div().selector(|| "rename-input".into()).flex_1().min_w_0().child(Input::new(&r.input).h(u(18.))),
+            None => div().flex_1().min_w_0().truncate().child(SharedString::from(chat.name.clone())),
+        };
+        let draft = live.draft_tag();
+        let lines = chat_tip(chat, &live);
+        let bounds = Rc::new(Cell::new(Bounds::default()));
+        let measure = {
+            let bounds = bounds.clone();
+            let scroll = self.scroll.clone();
+            canvas(
+                move |row, window, _| {
+                    bounds.set(row);
+                    if focused {
+                        let view = scroll.bounds();
+                        let delta =
+                            if row.top() < view.top() { view.top() - row.top() } else { (view.bottom() - row.bottom()).min(px(0.)) };
+                        if delta != px(0.) {
+                            let offset = scroll.offset();
+                            scroll.set_offset(point(offset.x, offset.y + delta));
+                            window.request_animation_frame();
+                        }
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
         };
         let ws_entity = self.workspace().clone();
-        // The active chat's row is the gel, as a source list's selection.
-        let mut row = list::row(p, active)
+        list::row(p, active)
+            .when(has_menu && !active, |d| d.bg(p.raise).rounded(u(5.)))
             .id(SharedString::from(format!("row-{id}")))
             .selector({
                 let id = id.clone();
                 move || format!("row-{id}")
             })
+            .track_focus(focus)
+            .focus_visible(|s| s.border_1().border_color(p.info).rounded(u(5.)))
             .gap(u(4.))
-            .pl(u(14.))
-            .pr(u(4.))
+            .px(u(7.))
+            .h(u(22.))
             .on_click({
                 let id = id.clone();
                 move |_, _, cx| ws_entity.update(cx, |w, cx| w.show_chat(&id, cx))
             })
-            .tip(self.tips, p, chat_tip(chat))
-            .child(status_dot(p, status))
-            .child(name)
-            .children(live.draft_tag().map(|t| badge(p, Some(p.attention), t)))
-            .children(shown_as.map(|n| badge(p, on_screen.then_some(p.info), n.to_string())));
-        if active && self.renaming.is_none() {
-            let rename_id = id.clone();
-            let delete_id = id.clone();
-            row = row
-                .child(
-                    div()
-                        .id("row-rename")
-                        .selector(|| "row-rename".into())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.rename(&rename_id, window, cx);
-                        }))
-                        .child(face(p, "Rename")),
-                )
-                .child(div().id("row-delete").selector(|| "row-delete".into()).child(face(p, "Delete")).on_click(cx.listener(
-                    move |this, _, window, cx| {
+            .on_key_down(cx.listener({
+                let id = id.clone();
+                let focus = focus.clone();
+                move |this, ev: &KeyDownEvent, window, cx| {
+                    if !focus.is_focused(window) {
+                        return;
+                    }
+                    let mods = ev.keystroke.modifiers;
+                    let key = ev.keystroke.key.as_str();
+                    if (key == "menu" && mods == Modifiers::none())
+                        || (key == "f10" && mods == (Modifiers { shift: true, ..Modifiers::none() }))
+                    {
+                        let row = bounds.get();
+                        this.open_from_keyboard(&id, point(row.center().x, row.bottom()), focus.clone(), window, cx);
+                        window.prevent_default();
                         cx.stop_propagation();
-                        let seam = this.workspace().read(cx).seams.delete_chat.clone();
-                        match seam {
-                            Some(seam) => seam(delete_id.clone(), window, cx),
-                            None => log::warn!("delete chat: the delete dialog is not in this build yet"),
-                        }
-                    },
-                )));
-        }
-        row.into_any_element()
+                        return;
+                    }
+                    let action = match key {
+                        "f2" if mods == Modifiers::none() => RowAction::Rename,
+                        "delete" if mods == Modifiers::none() => RowAction::Delete,
+                        _ => return,
+                    };
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.act(action, &id, window, cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener({
+                    let id = id.clone();
+                    move |this, e: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_menu(&id, e.position, cx);
+                    }
+                }),
+            )
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                if *over {
+                    this.hovered_row = Some(id.clone());
+                } else if this.hovered_row.as_deref() == Some(&id) {
+                    this.hovered_row = None;
+                } else {
+                    return;
+                }
+                cx.notify();
+            }))
+            .tip(self.tips, p, lines)
+            .child(measure)
+            .child(bead(p, status, cx))
+            .child(name)
+            .children(draft.map(|tag| badge(p, Some(p.attention), div().max_w(u(60.)).truncate().child(tag))))
+            .children(shown_as.map(|n| badge(p, on_screen.then_some(p.info), n.to_string())))
+            .when(actions, |row| {
+                row.child(self.row_action(p, RowAction::Rename, &chat.id, active, cx)).child(self.row_action(
+                    p,
+                    RowAction::Delete,
+                    &chat.id,
+                    active,
+                    cx,
+                ))
+            })
+            .when(!actions && editing.is_none() && !chat.account.is_empty(), |row| {
+                let id = chat.id.clone();
+                row.child(
+                    div()
+                        .debug_selector(move || format!("sidebar-account-{id}"))
+                        .min_w_0()
+                        .flex_shrink(1.)
+                        .truncate()
+                        .text_color(p.text_dim)
+                        .child(SharedString::from(chat.account.clone())),
+                )
+            })
+            .into_any_element()
     }
 
-    fn section(&self, p: &Palette, folder: &Folder, chats: &[&Chat], numbers: &[String], cx: &mut Context<Self>) -> AnyElement {
+    fn section(
+        &self,
+        p: &Palette,
+        folder: &Folder,
+        chats: &[Chat],
+        numbers: &[String],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let ws = self.workspace().clone();
         let folder_id = folder.id.clone();
         let new_here = {
@@ -187,277 +542,357 @@ impl Sidebar {
             .flex()
             .flex_none()
             .items_center()
-            .gap(u(4.))
-            .px(u(4.))
+            .gap(u(6.))
+            .mx(u(2.))
+            .px(u(7.))
             .h(u(22.))
-            // A source list's group heading: on the list's own ground, in
-            // the dim text, a disclosure triangle before it.
             .mt(u(4.))
             .text_color(p.text_dim)
-            .font_weight(FontWeight::BOLD)
             .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.toggle_folder(&folder_id, cx)))
             .tip(self.tips, p, vec![SharedString::from(folder.path.clone())])
             .child(div().w(u(10.)).flex_none().child(if folder.open { "▾" } else { "▸" }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(SharedString::from(folder.leaf().to_owned())),
-            )
-            .child(div().text_color(p.text_dim).child(format!("{}", chats.len())))
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(SharedString::from(folder.leaf().to_owned())))
+            .child(div().flex_none().child(chats.len().to_string()))
             .child(new_here);
         let rows: Vec<AnyElement> = if folder.open {
-            chats.iter().map(|c| self.row(p, c, numbers.iter().position(|n| *n == c.id).map(|i| i + 1), cx)).collect()
+            chats.iter().map(|c| self.row(p, c, numbers.iter().position(|n| *n == c.id).map(|i| i + 1), window, cx)).collect()
         } else {
             Vec::new()
         };
         div().flex().flex_col().flex_none().child(head).children(rows).into_any_element()
+    }
+
+    fn strip(&self, p: &Palette, folders: &[(Folder, Vec<Chat>)], cx: &App) -> impl IntoElement {
+        let ws = self.workspace().read(cx);
+        let active = ws.state.active.as_deref();
+        let mut rows = Vec::new();
+        for (i, (_, chats)) in folders.iter().enumerate() {
+            if i > 0 {
+                rows.push(div().flex_none().w(u(12.)).h(u(2.)).my(u(2.)).rounded(u(1.)).bg(p.text_dim.opacity(0.4)).into_any_element());
+            }
+            for chat in chats {
+                let id = chat.id.clone();
+                let ws_entity = self.workspace().clone();
+                rows.push(
+                    list::row(p, active == Some(id.as_str()))
+                        .id(SharedString::from(format!("strip-{id}")))
+                        .selector({
+                            let id = id.clone();
+                            move || format!("strip-{id}")
+                        })
+                        .w(u(20.))
+                        .h(u(20.))
+                        .mx_0()
+                        .px_0()
+                        .justify_center()
+                        .tip(self.tips, p, chat_tip(chat, &ws.live(&id)))
+                        .on_click(move |_, _, cx| ws_entity.update(cx, |w, cx| w.show_chat(&id, cx)))
+                        .child(bead(p, ws.shown_status(chat, cx), cx))
+                        .into_any_element(),
+                );
+            }
+        }
+        div().id("sidebar-strip").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().items_center().gap(u(3.)).children(rows)
+    }
+
+    fn progress(&mut self, pinned: bool, window: &Window, cx: &App) -> f32 {
+        let now = Instant::now();
+        if pinned {
+            self.slide = Some(Slide { from: 1., open: true, start: now });
+            return 1.;
+        }
+        let keyboard = window.last_input_was_keyboard() && self.focus.contains_focused(window, cx);
+        let open = (self.over && self.tips) || keyboard || self.renaming.is_some() || self.menu.is_some();
+        #[cfg(any(test, feature = "shots"))]
+        let open = open || self.demo_open;
+        if self.slide.as_ref().is_none_or(|s| s.open != open) {
+            let from = self.slide.as_ref().map_or(0., |s| s.fraction(now));
+            self.slide = Some(Slide { from, open, start: now });
+        }
+        let slide = self.slide.as_ref().expect("the strip has a slide");
+        let to = if open { 1. } else { 0. };
+        if motion::still(cx) || now.duration_since(slide.start) >= SLIDE || slide.from == to {
+            return to;
+        }
+        window.request_animation_frame();
+        slide.fraction(now)
+    }
+
+    fn update_tab_stops(&mut self, window: &Window, cx: &App) {
+        let enabled = self.focus.contains_focused(window, cx);
+        if self.tab_stops == enabled {
+            return;
+        }
+        // F6 enters the sidebar. Its tab stops stay out of the window's
+        // order while a panel, a dialog, or the board has the keyboard.
+        self.tab_stops = enabled;
+        self.pin = self.pin.clone().tab_stop(enabled);
+        for row in self.rows.values_mut() {
+            row.row = row.row.clone().tab_stop(enabled);
+            row.rename = row.rename.clone().tab_stop(enabled);
+            row.delete = row.delete.clone().tab_stop(enabled);
+        }
     }
 }
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
+        self.update_tab_stops(window, cx);
         self.tips = tips_on(window);
-        let tips = self.tips;
+        if !self.tips {
+            self.over = false;
+            self.hovered_row = None;
+        }
         let p = self.models.shell.read(cx).palette();
-        let ws = self.workspace().clone();
-        let state = &ws.read(cx).state;
+        let state = &self.workspace().read(cx).state;
         let board = state.board;
         let pinned = state.sidebar.pinned;
-        let width = state.sidebar.width;
         let numbers = state.numbered(board);
-        let new_chat = {
-            let ws = ws.clone();
-            move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
-                let seam = ws.read(cx).seams.new_chat.clone();
-                match seam {
-                    Some(seam) => seam(window, cx),
-                    None => log::warn!("new chat: the new-chat dialog is not in this build yet"),
-                }
+        let folders: Vec<(Folder, Vec<Chat>)> =
+            state.folders_of_board(board).into_iter().map(|(f, chats)| (f.clone(), chats.into_iter().cloned().collect())).collect();
+        self.rows.retain(|id, _| state.find(id).is_some_and(|chat| chat.board == board));
+        for chat in folders.iter().flat_map(|(_, chats)| chats) {
+            self.rows.entry(chat.id.clone()).or_insert_with(|| RowFocus {
+                row: cx.focus_handle().tab_stop(self.tab_stops),
+                rename: cx.focus_handle().tab_stop(self.tab_stops),
+                delete: cx.focus_handle().tab_stop(self.tab_stops),
+            });
+        }
+        if self.menu.as_ref().is_some_and(|m| !folders.iter().any(|(f, chats)| f.open && chats.iter().any(|c| c.id == m.chat))) {
+            self.menu = None;
+        }
+        let progress = self.progress(pinned, window, cx);
+        let width = STRIP + (self.expanded_width() - STRIP) * progress;
+        // The narrow rendering stays legible at the beginning and end of
+        // the slide, before there is room for the full list and its buttons.
+        let full = width >= 200.;
+        let pin_tip = if pinned { "Unpin the sidebar" } else { "Pin the sidebar open" };
+        let pin = Button::new("sidebar-pin", icon(Glyph::Pin))
+            .on(pinned)
+            .w(u(22.))
+            .on_click({
+                let ws = self.workspace().clone();
+                move |_, cx| ws.update(cx, |w, cx| w.toggle_sidebar(cx))
+            })
+            .render(&p)
+            .track_focus(&self.pin)
+            .focus_visible(|s| s.border_1().border_color(p.info).rounded(u(5.)))
+            .tip(self.tips, &p, vec![pin_tip.into()]);
+        let header = div().flex().flex_none().items_center().h(u(28.)).gap(u(4.)).pl(u(2.)).pr(u(2.)).child(pin).when(full, |d| {
+            d.pr(u(4.)).child(
+                div()
+                    .id("new-chat")
+                    .selector(|| "new-chat".into())
+                    .flex_1()
+                    .min_w_0()
+                    .tip(self.tips, &p, vec!["New chat".into()])
+                    .on_click({
+                        let ws = self.workspace().clone();
+                        move |_, window, cx| {
+                            let seam = ws.read(cx).seams.new_chat.clone();
+                            match seam {
+                                Some(seam) => seam(window, cx),
+                                None => log::warn!("new chat: the new-chat dialog is not in this build yet"),
+                            }
+                        }
+                    })
+                    .child(Button::new("", "+ New chat").face(&p)),
+            )
+        });
+        let body = if full {
+            let sections: Vec<_> = folders.iter().map(|(folder, chats)| self.section(&p, folder, chats, &numbers, window, cx)).collect();
+            let empty = sections
+                .is_empty()
+                .then(|| div().p(u(8.)).text_color(p.text_dim).child(format!("No chats on board {} yet.", board_label(board))));
+            let chats = folders.iter().map(|(_, chats)| chats.len()).sum::<usize>();
+            let helpers = self.workspace().read(cx).sidebar_helper_count(board);
+            let mut summary = format!("{chats} {}", if chats == 1 { "chat" } else { "chats" });
+            if helpers > 0 {
+                summary.push_str(&format!(" · {helpers} {}", if helpers == 1 { "helper" } else { "helpers" }));
             }
-        };
-        let pin = {
-            let ws = ws.clone();
-            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| ws.update(cx, |w, cx| w.toggle_sidebar(cx))
-        };
-
-        if !pinned {
-            let squares: Vec<AnyElement> = state
-                .folders_of_board(board)
-                .into_iter()
-                .flat_map(|(_, chats)| chats.into_iter().map(|c| (c.id.clone(), ws.read(cx).shown_status(c, cx), chat_tip(c))))
-                .map(|(id, status, lines)| {
-                    let ws = ws.clone();
-                    div()
-                        .id(SharedString::from(format!("strip-{id}")))
-                        .flex()
-                        .justify_center()
-                        .py(u(2.))
-                        .tip(tips, &p, lines)
-                        .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.show_chat(&id, cx)))
-                        .child(status_dot(&p, status))
-                        .into_any_element()
-                })
-                .collect();
-            return div()
-                .id("sidebar")
-                .w(u(STRIP))
-                .h_full()
+            div()
+                .flex_1()
+                .min_h_0()
                 .flex()
                 .flex_col()
-                .items_center()
-                .gap(u(4.))
-                .py(u(4.))
-                .bg(p.surface)
-                .border_r_1()
-                .border_color(p.frame)
                 .child(
-                    div()
-                        .id("sidebar-pin")
-                        .selector(|| "sidebar-pin".into())
-                        .tip(tips, &p, vec!["Pin the sidebar".into()])
-                        .on_click(pin)
-                        .child(face(&p, "›")),
+                    crate::kit::scroll("chat-list", &p, div().flex_1().min_h_0().flex().flex_col().children(sections).children(empty))
+                        .tracked(&self.scroll)
+                        .gutter_on_overflow(),
                 )
-                .child(
-                    div()
-                        .id("new-chat")
-                        .selector(|| "new-chat".into())
-                        .tip(tips, &p, vec!["New chat".into()])
-                        .on_click(new_chat)
-                        .child(face(&p, "+")),
-                )
-                .children(squares)
-                .into_any_element();
-        }
+                .when(chats > 0, |d| {
+                    d.child(div().flex_none().px(u(10.)).py(u(6.)).text_right().text_color(p.text_dim).truncate().child(summary))
+                })
+                .into_any_element()
+        } else {
+            div().w(u(STRIP)).flex_1().min_h_0().flex().flex_col().child(self.strip(&p, &folders, cx)).into_any_element()
+        };
 
-        let sections: Vec<AnyElement> = {
-            let folders: Vec<(Folder, Vec<Chat>)> =
-                state.folders_of_board(board).into_iter().map(|(f, chats)| (f.clone(), chats.into_iter().cloned().collect())).collect();
-            folders
-                .iter()
-                .map(|(f, chats)| {
-                    let refs: Vec<&Chat> = chats.iter().collect();
-                    self.section(&p, f, &refs, &numbers, cx)
-                })
-                .collect()
-        };
-        let empty = sections.is_empty().then(|| {
-            div().p(u(8.)).text_color(p.text_dim).child(format!("No chats on board {} yet: New chat starts one here.", board_label(board)))
-        });
-        // The grip takes the press from the row or header under it (`occlude`),
-        // and the drag follows every move and the release wherever the pointer
-        // is, through the window's own listeners: the first move and a release
-        // right after it count too, which gpui's drag would not see before the
-        // move that starts it.
-        let grip = {
-            let (grab, ws) = (self.grab.clone(), ws.clone());
-            div()
-                .id("sidebar-grip")
-                .selector(|| "sidebar-grip".into())
-                .absolute()
-                .top_0()
-                .right_0()
-                .w(u(4.))
-                .h_full()
-                .occlude()
-                .cursor_col_resize()
-                .on_mouse_down(MouseButton::Left, move |e, _, cx| {
-                    grab.set(Some((f32::from(e.position.x), ws.read(cx).state.sidebar.width)));
-                    cx.stop_propagation();
-                })
-        };
-        let follow = {
-            let (grab, ws) = (self.grab.clone(), ws.clone());
-            canvas(
-                |_, _, _| {},
-                move |_, _, window, _| {
-                    if grab.get().is_some() {
-                        window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
-                    }
-                    let to = |grab: &Grab, ws: &Entity<Workspace>, x: Pixels, cx: &mut App| {
-                        if let Some((from, width)) = grab.get() {
-                            let width = width + (f32::from(x) - from) / crate::scale::current();
-                            ws.update(cx, |w, cx| w.set_sidebar_width(width, cx));
-                        }
-                    };
-                    let (g, w) = (grab.clone(), ws.clone());
-                    window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
-                        if phase != DispatchPhase::Capture || g.get().is_none() {
-                            return;
-                        }
-                        // A release the window did not see (outside it) ends
-                        // the drag where it was.
-                        if e.pressed_button != Some(MouseButton::Left) {
-                            g.set(None);
-                            return;
-                        }
-                        to(&g, &w, e.position.x, cx);
-                        cx.stop_propagation();
-                    });
-                    let (g, w) = (grab.clone(), ws.clone());
-                    window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Capture && e.button == MouseButton::Left && g.get().is_some() {
-                            to(&g, &w, e.position.x, cx);
-                            g.set(None);
-                            cx.stop_propagation();
-                        }
-                    });
-                },
-            )
+        // This topmost nonblocking hitbox sees the scrollbar too. It leaves
+        // the controls below it to take clicks and wheel events.
+        let hover = div()
+            .id("sidebar-hover")
             .absolute()
-            .size_0()
-        };
-        div()
+            .inset_0()
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                this.over = *over;
+                if !over {
+                    this.hovered_row = None;
+                }
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|this, _, window, cx| {
+                if !this.over && tips_on(window) {
+                    this.over = true;
+                    cx.notify();
+                }
+            }));
+        let shadow = if pinned { 0. } else { progress };
+        let frame = div()
             .id("sidebar")
-            .relative()
+            .selector(|| "sidebar-frame".into())
+            .absolute()
+            .top(u(INSET))
+            .bottom(u(4.))
+            .left(u(INSET))
             .w(u(width))
-            .h_full()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .bg(p.surface)
-            .border_r_1()
-            .border_color(p.frame)
-            // A source list's heading: small, dim capitals on the list's
-            // own ground.
-            .child(
-                div()
-                    .flex_none()
-                    .px(u(10.))
-                    .pt(u(8.))
-                    .pb(u(2.))
-                    .bg(p.well)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(u(11.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(p.text_dim)
-                    .child(format!("CHATS · BOARD {}", board_label(board))),
-            )
-            .child(
-                div()
-                    .id("chat-list")
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .bg(p.well)
-                    .children(sections)
-                    .children(empty),
-            )
-            // What the list does, at its foot: New chat the gel, and the
-            // button that folds the sidebar to its strip.
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(u(6.))
-                    .p(u(8.))
-                    .bg(p.well)
-                    .child(
-                        div()
-                            .id("new-chat")
-                            .selector(|| "new-chat".into())
-                            .flex_1()
-                            .min_w_0()
-                            .on_click(new_chat)
-                            .child(Button::new("", "+ New chat").gel().face(&p)),
-                    )
-                    .child(
-                        div()
-                            .id("sidebar-pin")
-                            .selector(|| "sidebar-pin".into())
-                            .flex_none()
-                            .tip(tips, &p, vec!["Collapse the sidebar".into()])
-                            .on_click(pin)
-                            .child(face(&p, "‹")),
-                    ),
-            )
-            .child(grip)
-            .child(follow)
-            .into_any_element()
+            .occlude()
+            .bg(p.board)
+            .text_size(u(13.))
+            .rounded(u(R_CARD))
+            .shadow(source_list_shadow(&p, shadow))
+            .child(div().size_full().flex().flex_col().overflow_hidden().rounded(u(R_CARD)).child(header).child(body))
+            .child(hover);
+        let row_menu =
+            self.menu.as_ref().and_then(|m| self.workspace().read(cx).state.find(&m.chat).cloned().map(|chat| self.menu(&p, m, &chat, cx)));
+        div()
+            .relative()
+            .size_full()
+            .track_focus(&self.focus)
+            .tab_group()
+            .on_key_down(cx.listener(Self::navigate))
+            .child(frame)
+            .children(row_menu)
     }
 }
 
+fn bead(p: &Palette, status: Status, cx: &App) -> AnyElement {
+    let color = status_fill(p, status).0;
+    let bead = status_dot(p, status);
+    if status != Status::Working || motion::still(cx) {
+        return bead.into_any_element();
+    }
+    let ring = div().absolute().rounded_full().bg(color).with_animation(
+        "working-dot",
+        Animation::new(Duration::from_secs(2)).repeat(),
+        move |el, t| {
+            let spread = EASE_OUT.at((t / 0.55).min(1.));
+            el.inset(u(-5. * spread)).opacity(0.42 * (1. - spread))
+        },
+    );
+    div().relative().flex_none().size(u(8.)).child(ring).child(bead.relative()).into_any_element()
+}
+
+enum Glyph {
+    Pin,
+    Rename,
+    Delete,
+}
+
+fn icon(glyph: Glyph) -> Div {
+    let size = if matches!(glyph, Glyph::Pin) { 12. } else { 15. };
+    div().size(u(size)).child(
+        canvas(
+            |_, _, _| {},
+            move |b, _, window, _| {
+                let mut path = match glyph {
+                    Glyph::Pin => PathBuilder::fill(),
+                    _ => PathBuilder::stroke(u(1.2)),
+                };
+                let at = |(x, y)| point(b.center().x + u((x - 6.) * size / 12.), b.center().y + u((y - 6.) * size / 12.));
+                let mut trace = |points: &[(f32, f32)]| {
+                    if let Some((&first, rest)) = points.split_first() {
+                        path.move_to(at(first));
+                        for &next in rest {
+                            path.line_to(at(next));
+                        }
+                    }
+                };
+                match glyph {
+                    Glyph::Pin => {
+                        trace(&[
+                            (4., 1.),
+                            (8., 1.),
+                            (8., 2.2),
+                            (7., 3.3),
+                            (7., 5.5),
+                            (9., 7.),
+                            (9., 8.),
+                            (6.5, 8.),
+                            (6.5, 11.),
+                            (5.5, 11.),
+                            (5.5, 8.),
+                            (3., 8.),
+                            (3., 7.),
+                            (5., 5.5),
+                            (5., 3.3),
+                            (4., 2.2),
+                        ]);
+                        path.close();
+                    }
+                    Glyph::Rename => {
+                        trace(&[(2., 10.), (2.6, 7.6), (8.2, 2.), (10., 3.8), (4.4, 9.4)]);
+                        path.close();
+                        path.move_to(at((7., 3.2)));
+                        path.line_to(at((8.8, 5.)));
+                    }
+                    Glyph::Delete => {
+                        trace(&[(2., 3.5), (10., 3.5)]);
+                        trace(&[(4.7, 3.5), (4.7, 1.9), (7.3, 1.9), (7.3, 3.5)]);
+                        trace(&[(3.1, 3.5), (3.8, 10.1), (8.2, 10.1), (8.9, 3.5)]);
+                        trace(&[(5., 5.3), (5.3, 8.5)]);
+                        trace(&[(7., 5.3), (6.7, 8.5)]);
+                    }
+                }
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, window.text_style().color);
+                }
+            },
+        )
+        .size_full(),
+    )
+}
 #[cfg(test)]
 mod tests {
-    /// A chat's tooltip: its full name, then its session id short and whole;
-    /// a chat not started yet has its name only.
+    use gpui::SharedString;
     #[test]
-    fn a_chats_tooltip_is_its_name_and_its_session() {
+    fn reversing_a_sidebar_slide_starts_at_its_current_width() {
+        use super::{SLIDE, Slide};
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let opening = Slide { from: 0., open: true, start };
+        let turn = start + SLIDE / 2;
+        let fraction = opening.fraction(turn);
+        assert!(fraction > 0.5 && fraction < 1.);
+        let closing = Slide { from: fraction, open: false, start: turn };
+        assert_eq!(closing.fraction(turn), fraction);
+        assert_eq!(closing.fraction(turn + SLIDE), 0.);
+    }
+
+    #[test]
+    fn a_chats_tooltip_shows_its_name_account_and_draft() {
+        use crate::workspace::Live;
         let state = crate::demo::chats_state(1, true);
         let mut chat = state.find("c-parser").expect("the fixture's chat").clone();
-        let lines = |chat: &crate::state::Chat| super::chat_tip(chat).iter().map(|l| l.to_string()).collect::<Vec<_>>();
-        assert_eq!(lines(&chat), [chat.name.clone(), "Session 0d6f1c2e  (0d6f1c2e-0000-4000-8000-000000000001)".into()]);
+        let title = format!("{} · {}", chat.name, chat.account);
+        let live = Live { draft: true, ..Default::default() };
+        assert_eq!(super::chat_tip(&chat, &live), [SharedString::from(title.clone()), "draft".into()]);
+        assert_eq!(super::session_hint(&chat).as_deref(), Some("#0d6f1c"));
         chat.session_id = None;
-        assert_eq!(lines(&chat), [chat.name.clone()]);
+        assert_eq!(super::chat_tip(&chat, &Live::default()), [SharedString::from(title)]);
+        assert!(super::session_hint(&chat).is_none());
     }
 }

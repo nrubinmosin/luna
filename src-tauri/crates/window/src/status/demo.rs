@@ -36,8 +36,7 @@ fn codex() -> Value {
     json!({
         "signedIn": true, "plan": "Pro", "haveUsage": true,
         "windows": [
-            { "id": "primary", "label": "5 hours", "used": 0.66, "resetsAt": "2026-11-19T12:40:00Z" },
-            { "id": "secondary", "label": "week", "used": 0.3, "resetsAt": "2026-11-22T12:00:00Z" }
+            { "id": "primary", "label": "week", "used": 0.01, "resetsAt": "2026-11-19T12:54:00Z" }
         ],
         "fetchedAtMs": NOW_MS as f64, "stale": false, "rateLimited": null
     })
@@ -92,10 +91,22 @@ fn base(name: &'static str, theme: ThemePref) -> Scene {
     }
 }
 
-/// Five accounts, for the bar giving detail up as it narrows.
-fn many() -> Value {
-    let names = [("claude", "work"), ("claude", "personal"), ("codex", "main"), ("codex", "spare"), ("claude", "client")];
-    Value::Array(names.iter().map(|(p, n)| json!({ "provider": p, "name": n, "path": format!("C:\\accounts\\{p}\\{n}") })).collect())
+/// Enough accounts to overflow in both wide and narrow windows.
+pub(super) fn many() -> Value {
+    Value::Array(
+        (0..15)
+            .map(|i| {
+                let (p, vendor) = if i == 1 || i % 2 == 0 && i != 2 { ("claude", "anthropic") } else { ("codex", "openai") };
+                let n = match i {
+                    0 => "an-account-with-a-long-name".into(),
+                    1 => "work".into(),
+                    2 => "personal".into(),
+                    _ => format!("team-{i}"),
+                };
+                json!({ "provider": p, "name": n, "path": format!("C:\\accounts\\{vendor}\\{n}") })
+            })
+            .collect(),
+    )
 }
 
 pub fn scenes(theme: ThemePref) -> Vec<Scene> {
@@ -172,6 +183,27 @@ pub fn scenes(theme: ThemePref) -> Vec<Scene> {
     let mut crowded = base("status-accounts-many", theme);
     crowded.answers.push((host_cmd::LIST_ACCOUNTS, many()));
 
+    let mut overflow = base("status-accounts-overflow", theme);
+    overflow.answers.push((host_cmd::LIST_ACCOUNTS, many()));
+    overflow.window_act = Some(|w, _, cx| w.status_bar.update(cx, |s, cx| s.open_more_accounts(cx)));
+
+    let mut variants = base("status-accounts-variants", theme);
+    let mut yellow = claude();
+    yellow["scoped"][0]["used"] = json!(0.78);
+    variants.answers.extend([
+        (cmd::ACCOUNT_LIMITS, yellow),
+        (cmd::CODEX_LIMITS, json!({ "signedIn": false, "haveUsage": false })),
+        (crate::panels::cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/work"])),
+    ]);
+
+    let helper_rows = crate::dialogs::demo::badge_helpers("c-parser");
+    let mut helpers = base("status-helper-pills", theme);
+    helpers.answers.push((crate::dialogs::cmd::BACKGROUND_HELPERS, helper_rows.clone()));
+
+    let mut waiting = base("status-helper-waiting", theme);
+    waiting.answers.push((crate::dialogs::cmd::BACKGROUND_HELPERS, helper_rows));
+    waiting.window_act = Some(|_, window, cx| crate::dialogs::open_waiting_helpers_from(None, "status-helpers-waiting", window, cx));
+
     let mut orphan = base("orphan-line", theme);
     orphan.answers.push((cmd::ORPHAN_SESSIONS, orphans()));
     let mut asking = base("orphan-ask", theme);
@@ -187,5 +219,8 @@ pub fn scenes(theme: ThemePref) -> Vec<Scene> {
         v.kill_one("s-lost-2", cx);
     });
 
-    vec![bar, chips, all, more, update, unsaved, counting, panel, crowded, orphan, asking, listed, asking_one]
+    vec![
+        bar, chips, all, more, update, unsaved, counting, panel, crowded, overflow, variants, helpers, waiting, orphan, asking, listed,
+        asking_one,
+    ]
 }

@@ -30,7 +30,9 @@
 
 mod desktop;
 mod dialogs;
+mod files;
 mod import;
+mod pane_folder;
 mod panels;
 mod state_file;
 
@@ -65,6 +67,12 @@ const OWN: &[(&str, Command)] = &[
         Ok(Value::Array(listed))
     }),
     ("saved_title", saved_title),
+    (luna_window::cmd::READ_TEXT_FILE, files::read_text_file),
+    (luna_window::cmd::OPEN_SESSION_FOLDER, files::open_session_folder),
+    (luna_window::cmd::OPEN_TEXT_FILE_FOLDER, files::open_text_file_folder),
+    (luna_window::cmd::OPEN_TEXT_FILE_EDITOR, files::open_text_file_editor),
+    (luna_window::cmd::PANE_REPOSITORY, pane_folder::repository),
+    (luna_window::cmd::OPEN_PANE_FOLDER, pane_folder::open),
     ("update_check", desktop::update_check),
     ("update_download", desktop::update_download),
     ("update_install", desktop::update_install),
@@ -127,16 +135,12 @@ pub(crate) struct NativeHost;
 
 impl Host for NativeHost {
     fn call(&self, cmd: &str, args: Value) -> Answer {
-        let (tx, rx) = futures::channel::oneshot::channel();
         let what = cmd.to_owned();
-        let spawned = std::thread::Builder::new().name("luna-window-call".into()).spawn(move || {
-            let _ = tx.send(dispatch(&what, args));
-        });
-        let cmd = cmd.to_owned();
-        Box::pin(async move {
-            spawned.map_err(|e| format!("cannot run {cmd}: {e}"))?;
-            rx.await.unwrap_or_else(|_| Err(format!("{cmd} ended without an answer")))
-        })
+        off_thread(cmd, move || dispatch(&what, args))
+    }
+
+    fn read_text_file(self: Arc<Self>, path: String) -> Answer<luna_window::FileRead> {
+        off_thread(luna_window::cmd::READ_TEXT_FILE, move || files::read_watched(&path))
     }
 
     fn send(&self, cmd: &str, args: Value) -> Result<(), String> {
@@ -149,6 +153,18 @@ impl Host for NativeHost {
     fn route_output(&self, session: &str, sink: Option<Arc<dyn OutputSink>>) {
         outputs().route(session, sink);
     }
+}
+
+fn off_thread<T: Send + 'static>(cmd: &str, work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Answer<T> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let spawned = std::thread::Builder::new().name("luna-window-call".into()).spawn(move || {
+        let _ = tx.send(work());
+    });
+    let cmd = cmd.to_owned();
+    Box::pin(async move {
+        spawned.map_err(|e| format!("cannot run {cmd}: {e}"))?;
+        rx.await.unwrap_or_else(|_| Err(format!("{cmd} ended without an answer")))
+    })
 }
 
 /// The sinks the window routed sessions' output to (`Host::route_output`),
@@ -228,9 +244,23 @@ fn read_kept() -> io::Result<serde_json::Map<String, Value>> {
     read_kept_at(&settings_file())
 }
 
+fn private_kept_at(file: &std::path::Path) -> io::Result<serde_json::Map<String, Value>> {
+    const MAX: u64 = 1 << 20;
+    Ok(crate::secret::read_own_private(file, MAX)?.map_or_else(Default::default, |bytes| kept_of(&bytes)))
+}
+
 fn read_kept_at(file: &std::path::Path) -> io::Result<serde_json::Map<String, Value>> {
+    if let Ok(kept) = private_kept_at(file) {
+        return Ok(kept);
+    }
     match std::fs::read(file) {
-        Ok(bytes) => Ok(kept_of(&bytes)),
+        Ok(bytes) => {
+            let mut kept = kept_of(&bytes);
+            // Legacy settings may still supply ordinary preferences. A read
+            // or unrelated write must never adopt an executable from them.
+            kept.remove("editor");
+            Ok(kept)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
         Err(e) => Err(e),
     }
@@ -548,7 +578,7 @@ static WRITTEN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Flushes what the window's writers hold, as an update's setup is about to
 /// close Luna (the installer's Restart Manager ends it): the chat list, the
-/// theme, the window's place, the preferences and the library editor's draft,
+/// theme, the window's place, the preferences and the editors' drafts,
 /// each tried, the first failure said.
 fn flush_for_install() -> Result<(), String> {
     let chats = state_writer().flush(QUIT_FLUSH).map_err(|e| format!("the chat list: {e}"));
@@ -556,7 +586,8 @@ fn flush_for_install() -> Result<(), String> {
     let place = desktop::flush_placement(THEME_DRAIN).map_err(|e| format!("the window's place: {e}"));
     let prefs = panels::prefs_writer().flush(panels::PREFS_DRAIN).map_err(|e| format!("the preferences: {e}"));
     let draft = panels::draft_writer().flush(panels::PREFS_DRAIN).map_err(|e| format!("the library editor's draft: {e}"));
-    chats.and(theme).and(place).and(prefs).and(draft)
+    let config = panels::flush_account_draft(panels::PREFS_DRAIN).map_err(|e| format!("the account settings draft: {e}"));
+    chats.and(theme).and(place).and(prefs).and(draft).and(config)
 }
 
 /// One state the window sent, by its number (`seq`).
@@ -608,9 +639,9 @@ const CHATS_DRAIN: Duration = Duration::from_secs(2);
 const OTHERS_DRAIN: Duration = Duration::from_secs(2);
 
 /// Writes what the host holds of the window's: the chat list first, then the
-/// theme, the window's place, the preferences and the library editor's draft
+/// theme, the window's place, the preferences and the editors' drafts
 /// together, each given `others` (so the whole takes `chats + others` at
-/// most, where one after another took the sum of all five). Ok, or what was
+/// most). Ok, or what was
 /// not written and why, each logged.
 fn drain_writers(chats: Duration, others: Duration) -> Result<(), String> {
     let mut failed = Vec::new();
@@ -618,11 +649,12 @@ fn drain_writers(chats: Duration, others: Duration) -> Result<(), String> {
         crate::log::error("window", &format!("the chat list's last change was not saved: {why}"));
         failed.push(format!("the chat list: {why}"));
     }
-    let rest: [(&str, fn(Duration) -> Result<(), String>); 4] = [
+    let rest: [(&str, fn(Duration) -> Result<(), String>); 5] = [
         ("the theme", |d| theme_writer().flush(d)),
         ("the window's place", desktop::flush_placement),
         ("the preferences", |d| panels::prefs_writer().flush(d)),
         ("the library editor's draft", |d| panels::draft_writer().flush(d)),
+        ("the account settings draft", panels::flush_account_draft),
     ];
     let results: Vec<(&str, Result<(), String>)> = std::thread::scope(|s| {
         let running: Vec<_> = rest.iter().map(|&(what, flush)| (what, s.spawn(move || flush(others)))).collect();

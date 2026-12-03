@@ -49,13 +49,16 @@ macro_rules! own {
     };
 }
 
-use crate::library as lib;
+use crate::{account_settings as account, library as lib};
+
+mod config_draft;
+pub(super) use config_draft::flush as flush_account_draft;
 
 /// Every command of the panels' the window may call, by name.
 pub(super) const OWN: &[(&str, Command)] = &[
     // The library.
     ("library_overview", own!(res lib::library_overview)),
-    ("library_sync", own!(res lib::library_sync)),
+    ("library_sync", own!(res lib::library_sync, confirmation: Option<String>)),
     ("library_set_source", |a| {
         #[derive(Deserialize)]
         struct A {
@@ -69,10 +72,6 @@ pub(super) const OWN: &[(&str, Command)] = &[
     ("library_set_audience", own!(res lib::library_set_audience, entry: lib::Entry, audience: Audience)),
     ("library_set_folder", own!(res lib::library_set_folder, path: AbsPath, listed: bool)),
     ("library_set_folder_skill", own!(res lib::library_set_folder_skill, path: AbsPath, skill: String, accounts: Option<Vec<String>>)),
-    (
-        "library_set_folder_instructions",
-        own!(res lib::library_set_folder_instructions, path: AbsPath, account: String, inherit: bool, name: Option<String>),
-    ),
     ("library_read", own!(res lib::library_read, entry: lib::Entry)),
     ("library_write", own!(res lib::library_write, entry: lib::Entry, text: String)),
     (
@@ -109,7 +108,10 @@ pub(super) const OWN: &[(&str, Command)] = &[
             path: OrEmpty<AbsPath>,
         }
         let A { path } = args(a)?;
-        answer(crate::settings::set_accounts_root(path.into_string())?)
+        let _editing = account::editing()?;
+        let before = crate::accounts::accounts_root().ok();
+        let root = crate::settings::set_accounts_root(path.into_string());
+        answer(finish_accounts_root_change(before.as_deref(), root, config_draft::clear)?)
     }),
     ("helper_settings", own!(ok crate::agents::spawn::helper_settings)),
     ("set_max_helpers", own!(res crate::agents::spawn::set_max_helpers, n: u32)),
@@ -134,12 +136,29 @@ pub(super) const OWN: &[(&str, Command)] = &[
     ("cli_roll_back", own!(res crate::cli::cli_roll_back, provider: Provider, from: String)),
     // Accounts.
     ("create_account", own!(res crate::accounts::create_account, provider: Provider, name: String)),
-    ("delete_account", own!(res crate::accounts::delete_account, provider: Provider, name: String)),
+    ("delete_account", own!(res delete_account, provider: Provider, name: String)),
     ("account_identity", own!(res crate::accounts::account_identity, provider: Provider, name: String)),
+    ("edit_account_identity", own!(res account::edit_account_identity, provider: Provider, name: String)),
+    ("rename_account", own!(res rename_account, provider: Provider, name: String, to: String, path: AbsPath, id: String)),
+    ("read_account_config", own!(res account::read_account_config, provider: Provider, name: String, account_id: String)),
+    ("check_account_config", own!(res account::check_account_config, provider: Provider, name: String, account_id: String, text: String)),
+    ("format_account_config", own!(res account::format_account_config, provider: Provider, name: String, account_id: String, text: String)),
+    ("account_config_draft", config_draft::get),
+    ("review_account_config_draft", |_| config_draft::review()),
+    ("discard_account_config_draft", own!(res config_draft::discard, token: String)),
     (
-        "delete_account_checked",
-        own!(res crate::accounts::delete_account_checked, provider: Provider, name: String, path: AbsPath, id: String),
+        "write_account_config_checked",
+        own!(
+            res save_account_config,
+            provider: Provider,
+            name: String,
+            account_id: String,
+            text: String,
+            revision: Option<String>,
+            force: bool
+        ),
     ),
+    ("delete_account_checked", own!(res delete_account_checked, provider: Provider, name: String, path: AbsPath, id: String)),
     ("account_limits", |a| limits(a, crate::claude::limits::fetch_limits)),
     ("codex_limits", |a| limits(a, crate::codex::limits::fetch_limits)),
     ("settings_sync_state", own!(ok crate::account_settings::settings_sync_state)),
@@ -148,7 +167,65 @@ pub(super) const OWN: &[(&str, Command)] = &[
 ];
 
 /// Every command of the panels' the window may send, by name.
-pub(super) const OWN_SENT: &[(&str, Command)] = &[("set_window_prefs", set_window_prefs), ("set_library_draft", set_library_draft)];
+pub(super) const OWN_SENT: &[(&str, Command)] =
+    &[("set_window_prefs", set_window_prefs), ("set_library_draft", set_library_draft), ("set_account_config_draft", config_draft::set)];
+
+fn finish_accounts_root_change(
+    before: Option<&std::path::Path>,
+    root: Result<crate::settings::AccountsRootInfo, String>,
+    clear_draft: impl FnOnce(),
+) -> Result<crate::settings::AccountsRootInfo, String> {
+    let root = root?;
+    if before.is_none_or(|before| before.as_os_str() != std::ffi::OsStr::new(&root.path)) {
+        clear_draft();
+    }
+    Ok(root)
+}
+
+fn rename_account(provider: Provider, name: String, to: String, path: String, id: String) -> Result<Value, String> {
+    let renamed = crate::corelink::request(
+        "rename_account_checked".into(),
+        serde_json::json!({ "provider": provider, "name": name, "to": to, "path": path, "id": id }),
+    )?;
+    config_draft::forget_account(provider, &path, &id);
+    Ok(renamed)
+}
+
+fn delete_account_checked(provider: Provider, name: String, path: String, id: String) -> Result<(), String> {
+    crate::accounts::delete_account_checked(provider, name, path.clone(), id.clone())?;
+    config_draft::forget_account(provider, &path, &id);
+    Ok(())
+}
+
+fn delete_account(provider: Provider, name: String) -> Result<(), String> {
+    if let Some(identity) = crate::accounts::delete_account(provider, name)? {
+        config_draft::forget_account(provider, &identity.path, &identity.id);
+    }
+    Ok(())
+}
+
+fn save_account_config(
+    provider: Provider,
+    name: String,
+    account_id: String,
+    text: String,
+    revision: Option<String>,
+    force: bool,
+) -> Result<Value, String> {
+    use base64::Engine;
+    if text.len() as u64 > crate::boundary::SETTINGS_MAX {
+        return Err("The settings file is larger than 4 MiB".into());
+    }
+    // Base64 keeps a full-sized draft within the core frame even when its
+    // text would take several times as many bytes escaped in JSON.
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    crate::corelink::request(
+        "save_account_config".into(),
+        serde_json::json!({
+            "provider": provider, "name": name, "accountId": account_id, "encoded": encoded, "revision": revision, "force": force
+        }),
+    )
+}
 
 /// `{ accountPath, force }`: the account's limits, past the CLI's cache and a
 /// 429 cool-off when `force` (the refresh button).
@@ -171,6 +248,8 @@ fn limits<T: Serialize>(a: Value, fetch: fn(&str, bool) -> Result<T, String>) ->
 pub(crate) struct WindowPrefs {
     /// Desktop notifications play the system's sound.
     pub sound: bool,
+    pub frosted_title_bar: bool,
+    pub editor: String,
     /// How the new-chat dialog's boxes start in a folder with no start of
     /// its own.
     pub new_chat: NewChatStart,
@@ -191,7 +270,7 @@ pub(crate) struct NewChatStart {
 
 impl Default for WindowPrefs {
     fn default() -> Self {
-        WindowPrefs { sound: true, new_chat: NewChatStart::default(), gsync_ask: true }
+        WindowPrefs { sound: true, frosted_title_bar: false, editor: String::new(), new_chat: NewChatStart::default(), gsync_ask: true }
     }
 }
 
@@ -406,7 +485,48 @@ pub(super) fn draft_writer() -> &'static Arc<Writer<Option<Draft>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_default_accounts_root_reset_keeps_configuration_and_draft() {
+        let configured = "C:/configured-accounts".to_owned();
+        let mut stored_root = Some(configured.clone());
+        let mut draft = Some("unsaved settings");
+        let root = crate::settings::set_accounts_root_with(
+            String::new(),
+            || Err("Documents directory not found".into()),
+            |root| {
+                stored_root = root;
+                Ok(())
+            },
+        );
+        let result = finish_accounts_root_change(Some(std::path::Path::new(&configured)), root, || draft = None);
+        assert_eq!(result.err().as_deref(), Some("Documents directory not found"));
+        assert_eq!(stored_root, Some(configured));
+        assert_eq!(draft, Some("unsaved settings"));
+    }
     use serde_json::json;
+
+    #[test]
+    fn frosted_title_bar_defaults_off_and_round_trips() {
+        let legacy: WindowPrefs = serde_json::from_value(json!({ "sound": false })).unwrap();
+        assert!(!legacy.frosted_title_bar);
+        for enabled in [false, true] {
+            let prefs: WindowPrefs = serde_json::from_value(json!({ "frostedTitleBar": enabled })).unwrap();
+            assert_eq!(serde_json::to_value(prefs).unwrap()["frostedTitleBar"], json!(enabled));
+        }
+        assert!(serde_json::from_value::<WindowPrefs>(json!({ "frostedTitleBar": "on" })).is_err());
+    }
+
+    #[test]
+    fn editor_setting_defaults_empty_and_round_trips() {
+        let parse = |saved: &str| {
+            serde_json::from_value::<super::super::WindowSettings>(Value::Object(super::super::kept_of(saved.as_bytes()))).unwrap().prefs
+        };
+        assert!(parse(r#"{"version":2,"sound":false}"#).editor.is_empty());
+        let prefs = WindowPrefs { editor: r#"code --profile "My profile""#.into(), ..WindowPrefs::default() };
+        let saved = serde_json::to_string(&prefs).unwrap();
+        assert_eq!(parse(&saved), prefs);
+    }
 
     /// A path that fails boundary.rs's checks never reaches the command: not
     /// as a library folder, a library or accounts folder, a trusted folder,
@@ -417,7 +537,6 @@ mod tests {
         for (cmd, args) in [
             ("library_set_folder", json!({ "path": "relative/folder", "listed": true })),
             ("library_set_folder_skill", json!({ "path": "C:/a/../b", "skill": "x", "accounts": null })),
-            ("library_set_folder_instructions", json!({ "path": "/a/./b", "account": "claude/a", "inherit": true, "name": null })),
             ("library_set_source", json!({ "path": "not/absolute" })),
             ("set_accounts_root", json!({ "path": "not/absolute" })),
             ("set_codex_trusted_roots", json!({ "roots": ["/fine", "nope"] })),
@@ -448,7 +567,7 @@ mod tests {
     #[test]
     fn the_preferences_read_as_the_window_writes_them_and_default_as_the_page() {
         let p: WindowPrefs = serde_json::from_value(json!({ "sound": false, "newChat": { "tools": true } })).unwrap();
-        assert_eq!(p, WindowPrefs { sound: false, new_chat: NewChatStart { worktree: true, tools: true }, gsync_ask: true });
+        assert_eq!(p, WindowPrefs { sound: false, new_chat: NewChatStart { worktree: true, tools: true }, ..WindowPrefs::default() });
         assert_eq!(serde_json::from_value::<WindowPrefs>(json!({})).unwrap(), WindowPrefs::default());
         assert!(WindowPrefs::default().sound && !WindowPrefs::default().new_chat.tools);
         let back: luna_window::panels::Prefs = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
@@ -467,7 +586,11 @@ mod tests {
         assert_eq!(Value::Object(kept.clone()), json!({ "sound": false, "newChat": { "worktree": false, "tools": true } }));
         take_old(&mut kept, &old(json!({ "sound": true, "newChat": { "worktree": true, "tools": false } })));
         let p: WindowPrefs = serde_json::from_value(Value::Object(kept)).unwrap();
-        assert_eq!(p, WindowPrefs { sound: false, new_chat: NewChatStart { worktree: false, tools: true }, gsync_ask: true }, "taken once");
+        assert_eq!(
+            p,
+            WindowPrefs { sound: false, new_chat: NewChatStart { worktree: false, tools: true }, ..WindowPrefs::default() },
+            "taken once"
+        );
         // Chosen here, at the defaults too: Settings writes the sound and the
         // boxes together, and this build says so (`version`).
         let mine = br#"{ "version": 2, "theme": "light", "sound": true, "newChat": { "worktree": true, "tools": false } }"#;

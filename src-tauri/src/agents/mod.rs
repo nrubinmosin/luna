@@ -56,6 +56,7 @@ pub use held::held_count;
 pub(crate) fn caller_worktree_for_test(caller: &str) -> Option<String> {
     spawn::folder::caller_worktree(caller)
 }
+pub(crate) use list::session_properties;
 pub use list::{account_get, account_list, session_get, session_list, SessionQuery};
 pub use lost::undelivered_left;
 pub(crate) use notifier::places_pending;
@@ -70,11 +71,11 @@ pub(crate) use persist::{chats_frozen, stops_for_test};
 pub(crate) use persist::{of_retired_handoff, retired_opening, without_handed_off};
 pub(crate) use read::{observe_claude_switch, observe_transcript};
 pub use read::{read, report_get, Message};
-pub(crate) use registry::mint;
 #[cfg(test)]
 pub use registry::set_task_for_test;
 #[cfg(test)]
 pub use registry::DEV_CALLER;
+pub(crate) use registry::{authenticated_mcp, mint, record_chat_launch};
 pub use registry::{
     caller_of, chat_name, chat_names, has_tools, in_scope, is_known, is_persons_chat, label, own_or_self, parent_of, presented, presenting,
     register, register_dev_caller, resumes_on_restart, scope_all, session_exited, settings_of, task_of,

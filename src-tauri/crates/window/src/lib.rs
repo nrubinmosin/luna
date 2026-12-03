@@ -34,7 +34,7 @@ mod root;
 mod scale;
 mod selector;
 mod settings;
-pub use settings::{DELEGATE_COMPACT_DEFAULT, DELEGATE_COMPACT_MAX, DELEGATE_COMPACT_MIN, DELEGATE_COMPACT_STEP};
+pub use settings::{DELEGATE_COMPACT_MAX, DELEGATE_COMPACT_MIN, DELEGATE_COMPACT_STEP};
 #[cfg(feature = "shots")]
 mod shots;
 mod sidebar;
@@ -43,6 +43,7 @@ pub mod status;
 mod term;
 mod theme;
 mod title_bar;
+mod viewer;
 pub mod workspace;
 
 #[cfg(test)]
@@ -54,7 +55,7 @@ mod tests;
 
 pub use desktop::{Desktop, Request};
 pub use dto::ThemePref;
-pub use host::{Answer, Host, Inbox, Mailbox, OutputSink, cmd, event, mailbox};
+pub use host::{Answer, FileRead, Host, Inbox, Mailbox, OutputSink, cmd, event, mailbox};
 pub use import::{chat_list_size, import_lost, reads_old_prefs_again};
 #[cfg(feature = "shots")]
 pub use shots::{bench, run as shots};
@@ -107,6 +108,7 @@ pub fn run(host: Arc<dyn Host>, inbox: Inbox, options: Options) -> Result<(), St
     let failed = Rc::new(RefCell::new(None));
     let failure = failed.clone();
     gpui_platform::application().run(move |cx: &mut App| {
+        cx.set_reduce_motion(host.reduce_motion());
         let Options {
             title,
             theme,
@@ -277,7 +279,7 @@ fn open(
         titlebar: Some(TitlebarOptions {
             title: Some(title.to_owned().into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(9.), px(7.))),
+            traffic_light_position: kit::native_controls().then(|| point(px(9.), px(7.))),
         }),
         app_owns_titlebar_drag: true,
         focus: !background,
@@ -291,12 +293,15 @@ fn open(
     let models = models.clone();
     let mut root = None;
     let window = cx.open_window(options, |window: &mut Window, cx| {
-        // Its place is kept as it changes, except in the background; the
-        // close handler holds the keeper for as long as the window lives.
+        models.host.watch_motion(window);
+        // The title bar shares its placement keeper with the native close
+        // handler. A background window has no placement to keep.
         let keeper = (!background).then(|| desktop::Keeper::watch(models.host.clone(), window, cx));
-        let host = models.host.clone();
-        window.on_window_should_close(cx, move |window, cx| desktop::on_close(&host, keeper.as_ref(), window, cx));
         let view = cx.new(|cx| root::LunaWindow::new(models, window, cx));
+        let bar = view.read(cx).title_bar.clone();
+        bar.update(cx, |bar, _| bar.keeper = keeper);
+        let bar = bar.downgrade();
+        window.on_window_should_close(cx, move |window, cx| bar.update(cx, |bar, cx| bar.close(window, cx)).unwrap_or(true));
         root = Some(view.clone());
         cx.new(|cx| Root::new(view, window, cx))
     })?;

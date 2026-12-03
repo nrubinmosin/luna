@@ -21,6 +21,10 @@ pub fn accounts_root() -> Result<PathBuf, String> {
     if let Some(p) = crate::settings::get().accounts_root {
         return Ok(PathBuf::from(p));
     }
+    default_accounts_root()
+}
+
+pub(crate) fn default_accounts_root() -> Result<PathBuf, String> {
     default_root(crate::paths::is_test(), &crate::paths::data_dir(), dirs::document_dir())
 }
 
@@ -167,10 +171,16 @@ fn still_in(root: &Path, account_path: &str, id: &str) -> Result<(), String> {
 /// rename), and a running session would lose its config under it. The names
 /// Luna keeps elsewhere — agents' blocked list, the settings parent, and all
 /// the library knows of the account (`library::rename_account_held`) — follow.
-pub fn rename_account(provider: Provider, name: String, to: String) -> Result<AccountInfo, String> {
+pub fn rename_account(provider: Provider, name: String, to: String, path: String, id: String) -> Result<AccountInfo, String> {
+    let _editing = crate::account_settings::editing()?;
+    validate_name(&name)?;
     let to = to.trim().to_string();
-    let root = provider_root(provider)?;
-    let from = root.join(&name);
+    validate_name(&to)?;
+    let root = accounts_root()?;
+    let from = root.join(provider.accounts_dir()).join(&name);
+    if Path::new(&path) != from {
+        return Err("The accounts folder has changed. Nothing was renamed.".into());
+    }
     let in_use = || match crate::pty::manager().account_in_use(&from.to_string_lossy()) {
         true => Err("Chats are running on this account — stop them first".to_string()),
         false => Ok(()),
@@ -186,7 +196,7 @@ pub fn rename_account(provider: Provider, name: String, to: String) -> Result<Ac
         &to,
         // Asked again under the library's lock: a start that waited for it
         // counts its account from before (`library::lay_out_for`).
-        || in_use().and_then(|()| rename_in(&root, &name, &to)),
+        || in_use().and_then(|()| rename_in(&root, &from, &to, &id)),
         |library| {
             crate::settings::update(|s| {
                 for k in s.agent_blocked_accounts.iter_mut().filter(|k| **k == old_key) {
@@ -207,23 +217,13 @@ pub fn rename_account(provider: Provider, name: String, to: String) -> Result<Ac
     Ok(AccountInfo { provider, name: to, path: dest.to_string_lossy().into_owned() })
 }
 
-/// The folder part of a rename, under one provider's root.
-fn rename_in(root: &Path, name: &str, to: &str) -> Result<PathBuf, String> {
-    validate_name(name)?;
+/// The move is bound to the identity selected before the rename was entered.
+fn rename_in(root: &Path, from: &Path, to: &str, id: &str) -> Result<PathBuf, String> {
     validate_name(to)?;
-    let from = root.join(name);
-    let dest = root.join(to);
-    if !from.is_dir() {
-        return Err(format!("Account \"{name}\" is not there any more"));
-    }
-    // A change of case only is a rename too, and where the file system ignores
-    // case the "existing" folder is the same one; where it does not, it is
-    // another account, which a rename onto would replace if it were empty.
-    if dest.exists() && !crate::paths::same_dir(&from, &dest) {
-        return Err(format!("Account \"{to}\" already exists"));
-    }
-    fs::rename(&from, &dest).map_err(|e| format!("Could not rename the folder: {e}"))?;
-    Ok(dest)
+    let (parent, name) = held_parent(root, from)?;
+    let parent = parent.ok_or_else(|| format!("Account \"{name}\" is not there any more"))?;
+    parent.rename_child_dir(name, to, id).map_err(|e| format!("Could not rename the folder: {e}"))?;
+    Ok(from.with_file_name(to))
 }
 
 #[cfg(test)]
@@ -410,27 +410,56 @@ mod tests {
     fn a_rename_moves_the_folder_and_refuses_what_it_should() {
         let root = std::env::temp_dir().join(format!("luna-rename-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("work")).unwrap();
-        fs::create_dir_all(root.join("home")).unwrap();
-        fs::write(root.join("work").join("settings.json"), "{}").unwrap();
+        let provider = root.join(Provider::Claude.accounts_dir());
+        let work = provider.join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(provider.join("home")).unwrap();
+        fs::write(work.join("settings.json"), "{}").unwrap();
+        let id = identity_in(&root, &work).unwrap();
 
-        assert!(rename_in(&root, "work", "home").unwrap_err().contains("already exists"));
-        assert!(rename_in(&root, "work", "a/b").is_err());
-        assert!(rename_in(&root, "gone", "x").unwrap_err().contains("not there"));
+        assert!(rename_in(&root, &work, "home", &id).is_err());
+        assert!(rename_in(&root, &work, "a/b", &id).is_err());
+        assert!(rename_in(&root, &provider.join("gone"), "x", &id).is_err());
+        assert!(rename_in(&root, &work, "x", "different-id").unwrap_err().contains("changed"));
+        assert!(!provider.join("x").exists());
+        fs::rename(&work, provider.join("previous")).unwrap();
+        fs::create_dir(&work).unwrap();
+        assert!(rename_in(&root, &work, "x", &id).unwrap_err().contains("changed"));
+        fs::remove_dir(&work).unwrap();
+        fs::rename(provider.join("previous"), &work).unwrap();
 
-        let dest = rename_in(&root, "work", "office").unwrap();
+        let dest = rename_in(&root, &work, "office", &id).unwrap();
         assert!(dest.join("settings.json").is_file());
-        assert!(!root.join("work").exists());
+        assert!(!work.exists());
         // Only the case changes: still a rename.
-        rename_in(&root, "office", "Office").unwrap();
-        assert!(root.join("Office").join("settings.json").is_file());
+        rename_in(&root, &dest, "Office", &id).unwrap();
+        assert!(provider.join("Office").join("settings.json").is_file());
+        assert!(fs::read_dir(&provider).unwrap().any(|entry| entry.unwrap().file_name() == "Office"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn account_editor_checks_the_held_volume_of_a_root_junction() {
+        let base = std::env::temp_dir().join(format!("luna-editor-root-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("target");
+        let root = base.join("junction");
+        let account = Path::new(Provider::Claude.accounts_dir()).join("work");
+        fs::create_dir_all(target.join(&account)).unwrap();
+        link_dir(&root, &target);
+        assert_eq!(
+            held_local_account(&root, &root.join(&account)).unwrap().id().unwrap(),
+            held_local_account(&target, &target.join(&account)).unwrap().id().unwrap(),
+        );
+        fs::remove_dir(root).unwrap();
+        fs::remove_dir_all(base).unwrap();
     }
 }
 
 /// Off the main thread (`async`): it waits for the library's lock, which a
 /// pass of the core's may hold.
-pub fn delete_account(provider: Provider, name: String) -> Result<(), String> {
+pub fn delete_account(provider: Provider, name: String) -> Result<Option<AccountIdentity>, String> {
     delete_in(provider, &name, None)
 }
 
@@ -457,10 +486,37 @@ pub fn account_identity(provider: Provider, name: String) -> Result<AccountIdent
 /// The identity of the account folder `dir` under `root`, reached through
 /// handles from the root down as `remove_held` reaches it.
 fn identity_in(root: &Path, dir: &Path) -> Result<String, String> {
-    let (provider, name) = held_parent(root, dir)?;
+    held_account(root, dir)?.id().map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+fn held_account(root: &Path, dir: &Path) -> Result<crate::held::Dir, String> {
+    held_account_at(root, dir, crate::held::Dir::open_followed(root))
+}
+
+/// The editor alone requires a local root. The held walk starts at the same
+/// root handle on which the volume was checked.
+pub(crate) fn held_local_account(root: &Path, dir: &Path) -> Result<crate::held::Dir, String> {
+    let held = held_account_at(root, dir, crate::held::Dir::open_local_root(root))?;
+    #[cfg(windows)]
+    if dir.file_name().and_then(|name| name.to_str())
+        != Some(held.local_opened_name().map_err(|e| format!("{}: {e}", dir.display()))?.as_str())
+    {
+        return Err("Not an account folder of Luna's (another spelling of it)".into());
+    }
+    Ok(held)
+}
+
+fn held_account_at(root: &Path, dir: &Path, opened: std::io::Result<crate::held::Dir>) -> Result<crate::held::Dir, String> {
+    let (provider, name) = held_parent_at(root, dir, opened)?;
     let provider = provider.ok_or_else(|| format!("{} is not there", dir.display()))?;
-    let account = provider.child_dir(name, false).map_err(|e| format!("{}: {e}", dir.display()))?;
-    account.ok_or_else(|| format!("{} is not there", dir.display()))?.id().map_err(|e| format!("{}: {e}", dir.display()))
+    let account = provider
+        .child_dir(name, false)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .ok_or_else(|| format!("{} is not there", dir.display()))?;
+    if !provider.same_device(&account).map_err(|e| format!("{}: {e}", dir.display()))? {
+        return Err(format!("{} is another drive mounted in the accounts folder", dir.display()));
+    }
+    Ok(account)
 }
 
 /// Deletes the account only if its folder is still the one the question
@@ -469,10 +525,11 @@ fn identity_in(root: &Path, dir: &Path) -> Result<String, String> {
 /// removed by (`remove_held`), under the library's lock. A folder gone
 /// meanwhile is only cleaned up after, as `delete_account` does.
 pub fn delete_account_checked(provider: Provider, name: String, path: String, id: String) -> Result<(), String> {
-    delete_in(provider, &name, Some((&path, &id)))
+    delete_in(provider, &name, Some((&path, &id))).map(drop)
 }
 
-fn delete_in(provider: Provider, name: &str, named: Option<(&str, &str)>) -> Result<(), String> {
+fn delete_in(provider: Provider, name: &str, named: Option<(&str, &str)>) -> Result<Option<AccountIdentity>, String> {
+    let _editing = crate::account_settings::editing()?;
     validate_name(name)?;
     let root = accounts_root()?;
     let dir = root.join(provider.accounts_dir()).join(name);
@@ -506,7 +563,8 @@ fn delete_in(provider: Provider, name: &str, named: Option<(&str, &str)>) -> Res
                 }
             })
         },
-    )
+    )?;
+    Ok(removed_id.into_inner().map(|id| AccountIdentity { path: dir.to_string_lossy().into_owned(), id }))
 }
 
 /// `remove_account_dir`, where `now` (the accounts root as it is looked up
@@ -525,6 +583,14 @@ fn remove_under_root(now: PathBuf, root: &Path, dir: &Path, id: Option<&str>) ->
 /// reparse point there refused) and, on Unix, on the root's device. None
 /// where it is not there; with the account's name.
 fn held_parent<'a>(root: &Path, dir: &'a Path) -> Result<(Option<crate::held::Dir>, &'a str), String> {
+    held_parent_at(root, dir, crate::held::Dir::open_followed(root))
+}
+
+fn held_parent_at<'a>(
+    root: &Path,
+    dir: &'a Path,
+    opened: std::io::Result<crate::held::Dir>,
+) -> Result<(Option<crate::held::Dir>, &'a str), String> {
     let refuse = || format!("{} is not an account folder of Luna's", dir.display());
     let name = dir.file_name().and_then(|n| n.to_str()).ok_or_else(refuse)?;
     let provider = dir.parent().ok_or_else(refuse)?;
@@ -532,7 +598,7 @@ fn held_parent<'a>(root: &Path, dir: &'a Path) -> Result<(Option<crate::held::Di
         return Err(refuse());
     }
     let provider_name = provider.file_name().and_then(|n| n.to_str()).ok_or_else(refuse)?;
-    let root_dir = match crate::held::Dir::open_followed(root) {
+    let root_dir = match opened {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, name)),
         Err(e) => return Err(format!("{}: {e}", root.display())),

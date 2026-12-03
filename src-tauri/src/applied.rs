@@ -59,6 +59,8 @@ items! {
         "Variables a session that started Luna would pass down are removed: they would make the CLI take itself for that session's child.";
     SessionId = "session-id", Runtime,
         "Tells the session, and what it runs, which Luna chat it is (and a helper which chat started it).";
+    ConversationId = "conversation-id", Runtime,
+        "Gives a fresh Claude Code conversation an ID Luna can use to find its transcript after the process exits.";
     Resume = "resume", Runtime,
         "Continues this chat's own conversation.";
     Model = "model", UserAction,
@@ -75,6 +77,8 @@ items! {
         "The Git worktree box: the CLI works in a checkout of its own.";
     Fullscreen = "claude.fullscreen", Runtime,
         "Claude Code draws on the alternate screen with its own scrollback, as Luna's terminal wants, whatever the account's settings say: asked for at every start, nothing written into the account.";
+    ClaudeAutoScroll = "claude.auto-scroll", Runtime,
+        "Keep Claude Code's fullscreen transcript where you scrolled after a Luna delivery or your own submission.";
     TuiSettings = "codex.tui-settings", Runtime,
         "Codex's TUI is told, at every start and nothing written into the account, to raise no desktop notification (Luna says when a chat waits).";
     CopyOnSelect = "copy-on-select", UserAction,
@@ -94,7 +98,7 @@ items! {
     HelperIdentity = "helper.identity", Runtime,
         "A task from another agent carries a note after it: the session answers to that agent, not to a person. Its text is a system text, yours to change in the Library window.";
     RoleLayers = "role.layers", Runtime,
-        "What the session is told of its role, at the level of an instructions file. A lead or a helper: Luna's default for its role (a system text in the Library window), the library's instructions for its role, and its constraints, in that order. A chat: the library's instructions for its folder or for chats alone, nothing of Luna's. Claude Code reads them from a file of Luna's: a chat at the end of its system prompt, a helper as the CLAUDE.md of a folder of Luna's; Codex in developer_instructions, after its config's own value.";
+        "What the session is told of its role, at the level of an instructions file. A lead or a helper: Luna's default for its role (a system text in the Library window), the library's instructions for its role, and its constraints, in that order. A chat: the library's instructions for chats alone, nothing of Luna's. Claude Code reads them from a file of Luna's: a chat at the end of its system prompt, a helper as the CLAUDE.md of a folder of Luna's; Codex in developer_instructions, after its config's own value.";
     RoleLayersUnsure = "role.layers-unsure", Runtime,
         "What Luna gives Codex in developer_instructions may not be all the session gets: a config layer Luna could not read, or one that comes above the command line.";
     RoleLayersOff = "role.layers-off", UserAction,
@@ -145,14 +149,12 @@ items! {
         "Codex's command line has room for only so many skills to hide: the rest stay visible to this session, though the library keeps them from it.";
     LibraryHidden = "library.hidden-skills", UserAction,
         "The library keeps these skills from this session: a folder it works in, or whose sessions you set them for.";
-    LibraryAccountInstructions = "library.account-instructions-off", UserAction,
-        "The library gives this session other instructions than the account's own, or none: a folder it works in, or whose sessions you set them for.";
-    LibraryAccountInstructionsKept = "library.account-instructions-kept", Workaround,
-        "The account's instructions are read after all: the only pattern that leaves them out would also match this project's own instructions in Claude Code's matcher.";
+    LibraryAccount = "library.account-file", UserAction,
+        "The Library entry selected by the layout pass for this account's instructions file.";
     LibraryAudience = "library.audience", UserAction,
         "In the Library window you set these for some roles only: given to this session alone, or kept from it, by its role.";
     LibraryInstructions = "library.instructions", UserAction,
-        "The session's role layers from a file of Luna's: for a chat, the library's instructions for this folder or for chats, appended to its system prompt; for a helper, the same for its role with its role's text and its constraints, read as memory of a folder of Luna's.";
+        "The session's role layers from a file of Luna's. A chat's instructions are appended to its system prompt. A helper reads its role text, library instructions for its role, and constraints as memory from a folder of Luna's.";
     MemoryNarrowed = "library.memory-narrowed", Runtime,
         "Reading the library's instructions as memory would read the other folders added to the session too: their CLAUDE.md files are left out.";
     MemoryNotNarrowed = "library.memory-not-narrowed", Workaround,
@@ -163,6 +165,8 @@ items! {
 /// left out), and why.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Applied {
+    kind: Item,
+    library: Vec<luna_window::dto::LibraryReceipt>,
     pub key: &'static str,
     pub class: Class,
     pub value: String,
@@ -171,7 +175,14 @@ pub struct Applied {
 
 impl Item {
     pub fn with(self, value: impl Into<String>) -> Applied {
-        Applied { key: self.key(), class: self.class(), value: value.into(), why: self.why() }
+        Applied { kind: self, library: Vec::new(), key: self.key(), class: self.class(), value: value.into(), why: self.why() }
+    }
+}
+
+impl Applied {
+    pub(crate) fn with_receipt(mut self, receipt: Vec<luna_window::dto::LibraryReceipt>) -> Self {
+        self.library = receipt;
+        self
     }
 }
 
@@ -188,6 +199,9 @@ pub fn drop_0_19_ledger() {
         }
     }
 }
+
+mod properties;
+pub(crate) use properties::{identifier, record_launch, PropertyScrub, REDACTED};
 
 #[cfg(test)]
 mod tests {

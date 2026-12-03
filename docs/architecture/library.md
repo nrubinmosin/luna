@@ -32,14 +32,20 @@ User-facing behavior: [user guide](../user-guide/library.md).
 | `library/overview.rs` | what the window is shown |
 | `library/commands.rs` | the window's commands |
 | `library/system.rs` | the system texts (the roles' defaults and the note): each resolved, Luna's own or the override in `system/`; the override read, written, compared and sent to the backups; 0.21's overrides of `note-lead` and `note-helper` made `note`'s as a core starts (`merge_old_notes`) |
-| `src-tauri/crates/window/src/library/` | the Skills & instructions panel, reach and role controls, folder overrides, system texts and editor |
+| `src-tauri/crates/window/src/library/` | the Library panel, reach and role controls, folder overrides, system texts and editor |
 
 ## Reaches
 
 Each skill and instructions file has a **reach** in `settings.json`: `all`,
 `claude` / `codex` (a provider's every account), or `provider/name` (the key
-`agents/` uses too). Renames and deletions carry along; an account a reach stops
-taking in loses Luna's copy.
+`agents/` uses too). In a skill's or a role-specific file's reach, a leading
+`!` excludes a provider or named account.
+`closeness` evaluates the most specific match, with exclusions winning ties.
+For example, `["all", "!claude/home"]` applies to future accounts too, and
+`["all", "!claude", "claude/work"]` includes a specific Claude Code account
+alongside all Codex accounts. Named includes and exclusions both follow
+renames and are dropped on deletion. An account a reach stops taking in
+loses the copy Luna manages for that entry.
 
 An account's rename carries along, under the pass lock from before its folder
 moves to after the settings are written (`rename_account_held`): its reaches,
@@ -61,8 +67,16 @@ account is refused rather than made on the old path.
 
 An account has one instructions file, so the closest reach decides (`chosen`):
 named beats a provider beats `all`; `library.noInstructions` names accounts
-that get none. Setting a reach takes each entry from every other instructions
-(`give_instructions`), so two never tie. An account's own file where no
+that get none. These account-level reaches accept positive selectors.
+An invalid exclusion freezes destinations covered by the reach's positive
+selectors, or all account instructions if it has no positive scope. The
+overview reports the problem, and layout leaves their copies and ledger
+records in place until the reach is repaired. Edits validate the reach
+they change, preserving other reaches for separate repair.
+Setting a reach takes each selector from other account instructions
+(`give_instructions`). If settings contain competing files at the same
+closeness, the first by name wins and the no-instructions choice takes
+priority. An account's own file where no
 instructions go can be taken in as new instructions named after it. The old
 single `instructions.md` moves to `instructions/main.md` at the first pass; with
 both present neither is touched and every instructions unit is `failed` until
@@ -96,8 +110,8 @@ in `folder_args`, keeps from it what is not for its role and gives it what is:
   among entries laid into accounts. Made every session's, such an entry would
   join that competition with a reach it was never given against them:
   `library_set_audience` refuses it while another laid entry, or
-  `no_instructions`, names one of its reach's entries
-  (`every_session_refused`), naming the entry and the accounts. The person's
+  `no_instructions`, holds the accounts it would reach, or while it has
+  exclusions (`every_session_refused`). The person's
   chats' entries are no exception (`laid_into_accounts` is `is_every` alone),
   on either CLI.
 - **The chats' copies of before.** Up to 0.21 Luna kept laying the person's
@@ -126,20 +140,11 @@ in `folder_args`, keeps from it what is not for its role and gives it what is:
   back: a pass writes and takes out instructions files under running
   sessions as ever (it runs before every start, `lay_out_for`, and a CLI
   never writes the file back), so there is no `account_use` hold here.
-- **Claude Code:** the instructions a session would read from its account or
-  a folder — a folder's (`folder_instructions`), else the account's own — if
-  not for its role, are none: the account's `CLAUDE.md` goes in
-  `claudeMdExcludes`. A folder's instructions for its role go first in its role
-  layers, in the account's place. A skill not for its role is kept from it
+- **Claude Code:** a skill outside the role's audience is kept from it
   wherever it would come from: the account's copy hidden in `skillOverrides`
   (`hidden_here`), a folder's left out of the session's plugin (`folder_args`
   puts in it only what the session is to have, as `skillOverrides` does not
-  reach a plugin's skills). The account's file is left out by its path taken literally
-  (`glob_literal`), and only where that pattern cannot also match one of the
-  session's own instruction files in Claude Code's matcher
-  (`pty::claude_account_excludes`, through #30's `keep_own_memory`): one that
-  could is read after all and said as the Workaround
-  `library.account-instructions-kept`.
+  reach a plugin's skills).
 - **Codex:** skills as above, in `skills.config`, each by the path of its
   `SKILL.md`. Its account's
   `AGENTS.md` cannot be left out of one session (0.167.2: the app-server
@@ -150,7 +155,7 @@ in `folder_args`, keeps from it what is not for its role and gives it what is:
   chat in its `developer_instructions` and a Codex helper in its thread's.
 - What the audience decided goes in `SessionSkills::audience` and is applied
   as `library.audience` (a UserAction, ADR-0016) beside the mechanism's own
-  items (`library.hidden-skills`, `library.account-instructions-off`).
+  items (`library.hidden-skills`).
 - Nothing is written into an account per launch.
 
 ## Role layers
@@ -158,11 +163,10 @@ in `folder_args`, keeps from it what is not for its role and gives it what is:
 What a session is told of its role (ADR-0026, `library/role.rs`), after its
 account's file, in this order: Luna's default for its role (the system texts
 `role-lead`, `role-helper`; a chat has none, `role_text_name`), the library's
-entries for its role (`role_entries`; a Claude Code folder's instructions
-first, in the account's place), then its constraints (agents/spawn
-`Constraint`), each under a heading of its own (`compose_layers`). Nothing at
-all is none: a chat with no entries for chats and no folder instructions gets
-no file, no `--append-system-prompt-file` and no `-c developer_instructions`.
+entries for its role (`role_entries`), then its constraints (agents/spawn
+`Constraint`), each under a heading of its own (`compose_layers`). A chat
+with no entries for chats needs no role layer file,
+`--append-system-prompt-file`, or `-c developer_instructions`.
 
 - **Claude Code:** written at every start and every helper turn to
   `hooks/<id>/CLAUDE.md` (owner-only, `secret::write_private`,
@@ -318,17 +322,16 @@ it lies in.
   the rest stay visible in chats. The launch records them as
   `library.hidden-trimmed` (`SessionSkills::unhidden`). The pane shows the
   count from the PTY's attach response, including when reopening a running chat.
-  The window shows per cell what a folder's sessions would get with no reach of
-  their own (`inherited`).
+  Placement shows the closest folder that sets each skill's reach. Setting
+  a folder's own reach starts with the accounts that currently inherit it.
 - Settings from before reaches (`folders_only`, a folder's ticked `skills` and
   `off`) read as reaches: a tick is `all`, or the skill's reach for one that was
   folders only (and then none as a whole); off is none.
-- **Instructions per folder**, Claude Code only (`folder_instructions`): the
-  account's `CLAUDE.md` in `claudeMdExcludes`, the other file first in the
-  session's [role layers](#role-layers), written at every start to
-  `hooks/<id>/CLAUDE.md`, which a resume reads again. Codex reads its account's
-  `AGENTS.override.md` or `AGENTS.md` with no way to turn it off, so Codex
-  columns are disabled.
+- Listed folders contain only skill reaches. The settings reader accepts
+  legacy folder instructions for migration and logs each folder, selector,
+  and choice once per process. A save retries any failed log append and
+  keeps the settings file intact if it still cannot record the choice.
+  See [ADR-0037](../adr/0037-library-folders-are-for-skills.md).
 
 ## The pass
 
@@ -460,8 +463,8 @@ where they are, the person's own, never adopted, until nothing is there.
 into the library, is not read.
 
 Passes run before every session start (a chat, a resume, each helper turn;
-not a sign-in terminal), after every change in the window that touches copies
-and on Sync, one at a time under a lock file beside the
+not a sign-in terminal), after every change in the window that touches copies,
+and on opening Library with pending copy changes, one at a time under a lock file beside the
 ledger shared by window and core. Whatever writes takes it or is refused
 (`lock`, `Nothing laid out: no lock on ...`), a settings change before it writes
 the settings; only the overview reads without it (`lock_to_read`, said once a
@@ -474,7 +477,7 @@ start.
 The overview a pass answers says what it did (`Pass` in pass.rs): the copies
 it wrote, those it took out, and those it
 could not take out with why (`written`, `removed`, `notRemoved`; empty on a
-look), which the native window's Sync reports. Where `lay_out` runs in a
+look), which the Library header reports. Where `lay_out` runs in a
 start:
 
 - **A chat** (`pty/start.rs`): inside the launch closure, so under that chat's
@@ -485,8 +488,10 @@ start:
 - **A background helper's turn** (`background/run.rs`): before the background
   registry is locked for the command line, since every helper's events wait on
   that lock and a pass reads and writes every account's copies. The native host runs library calls on a `luna-window-call` thread, off the
-window's (`native.rs`). Opening the library window reads the overview (no
-writes), and the window takes the overview each of its commands returns.
+window's (`native.rs`). Opening Library reads the overview, then schedules a
+tokenless pass for missing or outdated copies or pending removals when no
+confirmation or source problem is present. The window takes the overview
+each command returns.
 
 ## Invariants
 
@@ -498,10 +503,50 @@ writes), and the window takes the overview each of its commands returns.
   Only the folder's name is (`check_skill_name`: not empty, no separator or
   character a Windows name cannot hold, no reserved Windows name, no leading or
   trailing dot). The description the window shows is read from the front
-  matter best effort (`skills::description`), never as a gate. So is
-  everything fed by a
-  `skills/` that will not list or an instructions file that will not read.
-- A library folder that is not there wants nothing and touches nothing.
+  matter best effort (`skills::description`), never as a gate. An
+  instructions file that will not read also leaves its copies in place.
+- The overview holds the root directory open. The inventories and their
+  files are read through that handle and its child handles. The pass rechecks
+  the configured path after reading, and a temporary retarget cannot switch
+  the tree that supplies the inventory.
+  If the root or either inventory cannot be listed, the pass leaves all
+  copies, manifests, and ledger records in place and reports a source
+  problem. A missing `skills/` or `instructions/` means an empty inventory
+  only if the ledger tracks no copies of that kind. The ledger records
+  destinations across all library sources. Saves and new entries use
+  held folders and cannot recreate a missing tracked subfolder. Legacy
+  instructions migration creates its subfolder relative to the held root
+  only if there are no tracked instructions copies, and propagates a
+  failed move as a source problem.
+- The ledger records the configured path and directory identity on selection
+  or first layout. Source selection opens and identifies the root before it
+  changes settings. Layout and session content wait when the configured
+  path or its identity disagrees with that binding. Launches read role and
+  note overrides through the confirmed root handle and use the bundled
+  texts while waiting. The account's installed skills still get session
+  hiding rules. **Confirm replacement** accepts the new
+  path and identity with a token tied to the old binding. Choosing the source
+  explicitly binds its opened directory even if an inventory fails. A
+  separate confirmation for removing all copies of a kind still applies.
+  A ledger without an identity accepts the root on its first layout.
+- When a kind has tracked copies in scope and no readable entry is
+  planned for layout, layout pauses until the user chooses **Confirm removal**.
+  Planned copies at new destinations count, including after a rename.
+  An entry that failed to read or a skill with no SKILL.md does not count. The
+  confirmation names the observed source path, its directory identity
+  and the set of old destinations. Each confirmed pass still checks the
+  source and the ledger again. An ordinary pass can remove entries
+  already moved one by one while other entries remain.
+- On first run, a missing default root with no ledger skips layout without
+  an error. Only then may Open or an entry write create that root. If
+  the ledger is manually deleted, existing account entries carry no
+  ownership marker, so Luna cannot distinguish them from foreign files
+  and applies the same first-run rule.
+- When the ledger cannot be read or parsed, layout pauses. An acting pass
+  tries to rename a bad plain ledger to `library-state.json.unreadable`,
+  retaining its permissions and any earlier quarantine. Layout stays
+  paused until a readable ledger is restored or the quarantine is moved
+  away by hand. A read-only overview leaves the file at its original path.
 - An account's rename or deletion holds the pass lock throughout: no pass sees
   the folder moved with the ledger still on the old path.
 - Paths compare as the file system does (`ident`: on Windows either slash, any
@@ -539,8 +584,8 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
   folder's place below the library's folder on the way to a skill's SKILL.md
   or an instructions file, and what is there inside the library once
   resolved; the file is opened as itself without waiting on a FIFO
-  (`read_plain`, to 1 MB for the editor) and written over nothing but a plain
-  file (`plain_or_none`). The library's folder itself may be the person's
+  (`held::Dir::open_file`, to 1 MB for the editor) and written over nothing
+  but a plain file. The library's folder itself may be the person's
   link.
 - Unsaved editor text is kept as one private draft, `<data>/library-draft.json`,
   with its entry and the source's folder and revision (`native/panels.rs`);
@@ -612,6 +657,8 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 | Failure | Behavior |
 | --- | --- |
 | A file held open mid-save | that unit is `failed` for the pass; copies stay |
+| Library root missing or unreadable, or a required inventory cannot be listed | the whole layout pauses, all copies stay, and Library shows the source path and problem |
+| Library root changes identity while reading, every copy of a kind would be removed, or the ledger cannot be read | layout pauses. Library reports the problem or offers **Confirm removal** when all copies of a kind would go |
 | A copy of Luna's edited in place (by hand or a model) | backed up, then the library's written over it at the next acting pass, logged; the edit is in `library-backups/` for 30 days |
 | Account instructions edited in place, then no longer wanted there | kept as the person's, ownership note dropped, logged once |
 | A skill copy edited in place, then no longer wanted there | backed up, then taken out, logged |
@@ -621,6 +668,6 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 | `library-backups` is a link or junction | no backup written, so no changed copy written over or taken out; the sweep takes nothing |
 | Files added inside a skill's folder of Luna's | not part of the copy: never compared, backed up or removed |
 | Settings unreadable | no pass (`get_checked`) |
-| The lock file cannot be opened or locked (tried three times, 50 ms apart; a disk that cannot lock files) | every change, Sync all, a take-in and an adoption refused with `Nothing laid out: no lock on ...`, nothing written; a session or a helper's turn starts without its pass, said in the log; the overview still reads |
+| The lock file cannot be opened or locked (tried three times, 50 ms apart; a disk that cannot lock files) | changes and layout passes are refused with `Nothing laid out: no lock on ...`. A session or a helper's turn starts without its pass and Luna logs it. The overview still reads |
 | Sessions started outside Luna | see the account's copies only, not folder skills |
 | A Claude Code session's plugin will not write, or a link stands in its place | the session starts without its folder skills, said as `library.skills-off`; a link at `session-skills` or the session's folder is left alone, logged, never written or removed through; a leftover of a core that died or a refused launch is swept ten minutes after it was made, once its session is neither running nor a helper |

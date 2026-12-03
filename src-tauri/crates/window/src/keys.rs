@@ -7,7 +7,7 @@
 //! with nothing up over the board) goes on to the terminal as typed.
 //!
 //! - Ctrl+N: a new chat; Ctrl+Shift+N: a quick chat (the dialogs' seams).
-//! - Ctrl+Shift+1 to 4: the layout.
+//! - Ctrl+Shift+1 to 4 (Cmd+Option+1 to 4 on macOS): the layout.
 //! - Ctrl+1 to 4: the keyboard into that pane; with one pane, the chat of
 //!   that number in the list.
 //! - Alt+1 to 4: the chat seated in that pane up over the board (the
@@ -15,7 +15,7 @@
 //!   Neither CLI binds Alt+digit (Claude Code 2.1.325's keybindings, Codex's
 //!   TUI keymap); one that means nothing here (one pane, an empty one) goes
 //!   on to the terminal.
-//! - Ctrl+= (or Ctrl++) and Ctrl+-: the window's scale a step up or down;
+//! - Ctrl+= (or Ctrl++) and Ctrl+- (Cmd on macOS): the window's scale a step up or down;
 //!   Ctrl+0: back to 100% (scale.rs). The terminal sends nothing for them
 //!   (term/keys.rs), so they are the window's wherever the keyboard is; a
 //!   key the terminal would send something for goes on to it (root.rs).
@@ -24,6 +24,8 @@
 //!   window's, as it is Windows Terminal's.
 //! - Ctrl+Shift+W: the next chat waiting for the person.
 //! - Ctrl+Tab: the next board with chats. Ctrl+Shift+Tab is Claude Code's own.
+//! - Ctrl+F (Cmd+F on macOS): Find while the file viewer has focus and no
+//!   panel or dialog is in front. The terminal keeps the shortcut otherwise.
 //! - Esc: what is up over the board goes back, while the peek's frame has
 //!   the keyboard; once its terminal has it, Esc is the CLI's (root.rs).
 //!   Shift+Esc closes the peek whoever has the keyboard.
@@ -56,10 +58,44 @@
 use crate::models::Models;
 #[cfg(any(windows, test))]
 use gpui::Keystroke;
-use gpui::{App, KeyBinding, actions};
+use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, actions};
 
 /// The key context of the window's own bindings (root.rs).
 pub const CONTEXT: &str = "LunaWindow";
+
+const PRIMARY: (&str, &str) = if cfg!(target_os = "macos") { ("cmd", "Cmd") } else { ("ctrl", "Ctrl") };
+// macOS reserves Cmd+Shift+3 and Cmd+Shift+4 for screenshots.
+const LAYOUT_MODIFIER: (&str, &str) = if cfg!(target_os = "macos") { ("alt", "Option") } else { ("shift", "Shift") };
+
+pub(crate) fn primary_modifier() -> &'static str {
+    PRIMARY.1
+}
+
+fn shortcut(keys: &str) -> String {
+    format!("{}+{keys}", primary_modifier())
+}
+
+pub(crate) fn layout_shortcut(n: usize) -> String {
+    shortcut(&format!("{}+{n}", LAYOUT_MODIFIER.1))
+}
+
+fn layout_keys(n: usize) -> String {
+    format!("{}-{n}", LAYOUT_MODIFIER.0)
+}
+
+#[cfg(test)]
+pub(crate) fn layout_chord(n: usize) -> String {
+    primary_chord(&layout_keys(n))
+}
+
+pub(crate) fn primary_chord(keys: &str) -> String {
+    format!("{}-{keys}", PRIMARY.0)
+}
+
+fn primary_binding(keys: &str, action: impl Action, cx: &App) -> KeyBinding {
+    let context = KeyBindingContextPredicate::parse(CONTEXT).expect("window key context");
+    KeyBinding::load(&primary_chord(keys), Box::new(action), Some(context.into()), false, None, cx).expect("primary window shortcut")
+}
 
 actions!(
     luna,
@@ -80,8 +116,11 @@ actions!(
         Peek4,
         NextWaiting,
         NextBoard,
+        FocusChatList,
+        FocusPaneControls,
         ClosePeek,
         ForceClosePeek,
+        FindFile,
         ZoomIn,
         ZoomOut,
         ZoomReset
@@ -89,13 +128,22 @@ actions!(
 );
 
 pub fn bind(cx: &mut App) {
+    if cfg!(target_os = "linux") {
+        // GPUI's XKB backend consumes Shift for punctuation.
+        cx.bind_keys([
+            primary_binding("!", Layout1, cx),
+            primary_binding("@", Layout2, cx),
+            primary_binding("#", Layout3, cx),
+            primary_binding("$", Layout4, cx),
+        ]);
+    }
     cx.bind_keys([
         KeyBinding::new("ctrl-n", NewChat, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-n", QuickChat, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-1", Layout1, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-2", Layout2, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-3", Layout3, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-4", Layout4, Some(CONTEXT)),
+        primary_binding(&layout_keys(1), Layout1, cx),
+        primary_binding(&layout_keys(2), Layout2, cx),
+        primary_binding(&layout_keys(3), Layout3, cx),
+        primary_binding(&layout_keys(4), Layout4, cx),
         KeyBinding::new("ctrl-1", Pane1, Some(CONTEXT)),
         KeyBinding::new("ctrl-2", Pane2, Some(CONTEXT)),
         KeyBinding::new("ctrl-3", Pane3, Some(CONTEXT)),
@@ -106,15 +154,18 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("alt-4", Peek4, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-w", NextWaiting, Some(CONTEXT)),
         KeyBinding::new("ctrl-tab", NextBoard, Some(CONTEXT)),
+        KeyBinding::new("f6", FocusChatList, Some(CONTEXT)),
+        KeyBinding::new("shift-f6", FocusPaneControls, Some(CONTEXT)),
         KeyBinding::new("escape", ClosePeek, Some(CONTEXT)),
         KeyBinding::new("shift-escape", ForceClosePeek, Some(CONTEXT)),
+        primary_binding("f", FindFile, cx),
         // `+` is Shift+= on US keyboards, its own key on German ones, and
         // the keypad's; Windows names a key typed with Shift by its shifted
         // character (see above).
-        KeyBinding::new("ctrl-=", ZoomIn, Some(CONTEXT)),
-        KeyBinding::new("ctrl-+", ZoomIn, Some(CONTEXT)),
-        KeyBinding::new("ctrl--", ZoomOut, Some(CONTEXT)),
-        KeyBinding::new("ctrl-0", ZoomReset, Some(CONTEXT)),
+        primary_binding("=", ZoomIn, cx),
+        primary_binding("+", ZoomIn, cx),
+        primary_binding("-", ZoomOut, cx),
+        primary_binding("0", ZoomReset, cx),
     ]);
 }
 

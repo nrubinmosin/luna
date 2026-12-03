@@ -683,20 +683,8 @@ pub(super) fn system_place(name: &str, text: &str) -> Result<(Vec<String>, &'sta
 /// serves its own meanwhile and says why. More than Luna would ever serve is
 /// refused, and so is a link or a file in the way.
 pub(super) fn write_system(dirs: &Dirs, name: &str, text: &str) -> Result<PathBuf, String> {
-    let kind = text_of(name)?.kind;
-    if text.len() > kind.max_bytes() {
-        return Err(format!("{}, more than Luna serves: not saved", too_large(kind)));
-    }
-    let path = inside(&dirs.root, &[SYSTEM_DIR, name, TEXT_FILE])?;
-    if let Ok(m) = std::fs::symlink_metadata(&path) {
-        if !m.is_file() {
-            return Err(format!("{} is a folder — Luna leaves it alone", path.display()));
-        }
-    }
-    // Through a temp file and a rename (`Dirs::write`): a session's start
-    // reads the old text or the new, never part of either.
-    dirs.write(&path, text.as_bytes())?;
-    Ok(path)
+    write_entry(dirs, &Entry::System(name.into()), text)?;
+    Ok(dirs.root.join(SYSTEM_DIR).join(name).join(TEXT_FILE))
 }
 
 /// Back to Luna's own for `name`: the override's folder, as it is, moves into
@@ -732,6 +720,23 @@ pub(super) fn compare_system(dirs: &Dirs, name: &str) -> Result<SystemCompare, S
 /// What the system text `name` is served as now: the override when there is
 /// one that will do, else Luna's own. None for a name that is no system text.
 pub(super) fn resolve_text(dirs: &Dirs, name: &str) -> Option<Resolved> {
+    resolve_using(dirs, name, |text| read_override(dirs, text))
+}
+
+pub(super) fn resolve_text_in(dirs: &Dirs, root: Option<&crate::held::Dir>, name: &str) -> Option<Resolved> {
+    resolve_using(dirs, name, |t| {
+        let Some(root) = root else { return Ok(None) };
+        let path = dirs.system(t.name).join(TEXT_FILE);
+        let failed = |e| format!("{}: {e}", path.display());
+        let Some(system) = root.read_child(SYSTEM_DIR).map_err(failed)? else { return Ok(None) };
+        let Some(dir) = system.read_child(t.name).map_err(failed)? else { return Ok(None) };
+        let file = dir.open_file(TEXT_FILE).map_err(failed)?.ok_or_else(|| format!("There is no {TEXT_FILE}"))?;
+        let bytes = read_own_handle(&path, file, t.kind.max_bytes() as u64 + 1)?;
+        checked_text(t, bytes).map(Some)
+    })
+}
+
+fn resolve_using(dirs: &Dirs, name: &str, read: impl FnOnce(&SystemText) -> Result<Option<String>, String>) -> Option<Resolved> {
     let t = text_of(name).ok()?;
     let path = dirs.system(t.name).join(TEXT_FILE);
     let luna = |problem: Option<String>| Resolved {
@@ -743,7 +748,7 @@ pub(super) fn resolve_text(dirs: &Dirs, name: &str) -> Option<Resolved> {
         path: path.clone(),
         problem,
     };
-    Some(match read_override(dirs, t) {
+    Some(match read(t) {
         Ok(None) => luna(None),
         Ok(Some(text)) => Resolved {
             name: t.name,
@@ -769,12 +774,16 @@ fn read_override(dirs: &Dirs, t: &SystemText) -> Result<Option<String>, String> 
     let Some(dir) = override_dir(dirs, t.name)? else { return Ok(None) };
     let (file, max) = (TEXT_FILE, t.kind.max_bytes());
     let bytes = read_own_file(&dir, file, max as u64 + 1)?.ok_or_else(|| format!("There is no {file}"))?;
-    if bytes.len() > max {
+    checked_text(t, bytes).map(Some)
+}
+
+fn checked_text(t: &SystemText, bytes: Vec<u8>) -> Result<String, String> {
+    if bytes.len() > t.kind.max_bytes() {
         return Err(too_large(t.kind));
     }
-    let text = String::from_utf8(bytes).map_err(|_| format!("{file} is not UTF-8 text"))?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("{TEXT_FILE} is not UTF-8 text"))?;
     check_override(t.name, &text)?;
-    Ok(Some(text))
+    Ok(text)
 }
 
 /// The override's `file` in `dir` (`open_plain`), held to a plain file of
@@ -784,6 +793,10 @@ fn read_override(dirs: &Dirs, t: &SystemText) -> Result<Option<String>, String> 
 fn read_own_file(dir: &Path, file: &str, cap: u64) -> Result<Option<Vec<u8>>, String> {
     let path = dir.join(file);
     let Some(file) = open_plain(&path)? else { return Ok(None) };
+    read_own_handle(&path, file, cap).map(Some)
+}
+
+fn read_own_handle(path: &Path, file: std::fs::File, cap: u64) -> Result<Vec<u8>, String> {
     // The person's own file, in a folder of theirs that need not be private
     // (a library of their choosing keeps its folder's access): of their
     // making, of one name, not another user's or another file's second name.
@@ -792,7 +805,7 @@ fn read_own_file(dir: &Path, file: &str, cap: u64) -> Result<Option<Vec<u8>>, St
         Ok(Err(why)) => return Err(format!("{} is not a file of yours ({why}); the override is your own", path.display())),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     }
-    read_capped(&path, file, cap).map(Some)
+    read_capped(path, file, cap)
 }
 
 /// A file of the library's at `path`, opened as itself
@@ -830,20 +843,6 @@ pub(super) fn read_plain(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Strin
     match open_plain(path)? {
         Some(file) => read_capped(path, file, cap).map(Some),
         None => Ok(None),
-    }
-}
-
-/// Refuses anything at `path` but a plain file, before a write replaces it:
-/// a link (which the editor did not open), a folder, a FIFO. Nothing there
-/// passes.
-pub(super) fn plain_or_none(path: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-        Ok(m) if crate::boundary::is_link(&m) || !m.is_file() => {
-            Err(format!("{} is a link or not a file — Luna leaves it alone", path.display()))
-        }
-        Ok(_) => Ok(()),
     }
 }
 
@@ -991,7 +990,7 @@ mod tests {
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         };
         let resolved_now = |f: &Fixture| {
-            let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone() };
+            let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: false };
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || tx.send(resolved(&dirs)));
             rx.recv_timeout(std::time::Duration::from_secs(5)).expect("resolved without waiting on a FIFO")
@@ -1115,7 +1114,7 @@ mod tests {
             std::thread::spawn(move || tx.send(run()));
             rx.recv_timeout(std::time::Duration::from_secs(5)).expect("answered without waiting on a FIFO")
         };
-        let dirs = || Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone() };
+        let dirs = || Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: false };
         let path = write_override(&f, OURS);
         fifo(&path.with_file_name("pipe.md"));
         let d = dirs();
@@ -1505,7 +1504,7 @@ mod tests {
         let f = Fixture::new("system-root-link");
         let via = f.base.join("via");
         link_dir(&via, &f.dirs.root);
-        let dirs = Dirs { root: via.clone(), data: f.dirs.data.clone() };
+        let dirs = Dirs { root: via.clone(), data: f.dirs.data.clone(), is_default: false };
         write_system(&dirs, ROLE_LEAD, OURS).unwrap();
         assert_eq!(resolved(&dirs).source, Source::Library);
         assert!(reset_system(&dirs, ROLE_LEAD).unwrap().is_some());

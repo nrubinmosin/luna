@@ -50,9 +50,9 @@ can type into it and answer its model's questions with `scope: "all"`
   `DONE`, `BLOCKED`, `QUESTION`, `FAILED` or `PLAN`. Once they are all done and
   it has said nothing, Luna wakes the lead itself, once, and its parent hears
   what came of that, or that it seems stuck.
-- **Delegates' auto-compaction** in Settings → Agents & trust → Helpers
-  sets a value in tokens at each delegate CLI start, including resumes.
-  The default is 400,000. Off leaves compaction to the CLI's own settings.
+- **Delegates' auto-compaction** in Settings → Agents → Helpers starts on
+  **CLI default**, which leaves compaction to each CLI.
+  Custom sets the limit at each delegate CLI start, including resumes.
   Codex starts a process for each turn. Claude Code can take follow-up turns
   in the same process, so a change in Luna takes effect at its next CLI
   start. Claude Code compacts roughly 33,000 tokens below the selected
@@ -117,21 +117,22 @@ can type into it and answer its model's questions with `scope: "all"`
 - Every helper runs in the **background**: no row, no pane, no terminal. Each
   turn is one run of the CLI's headless mode (`claude -p`, `codex app-server`); the
   next resumes the conversation. It needs no open window. Its parent's pane
-  shows a tag in its title bar with how many work, how many are idle and how
-  many ask: `2 working · 1 idle · !1 asks`, or `3 !1` in a narrow pane. A
-  helper that asks counts as working: its turn waits on the answer. One that
-  has exited is not counted.
+  shows how many are working and, when there are questions or permission
+  requests, how many are waiting for you. In a narrow pane the two pills
+  shorten to forms such as `2` and `!1`.
 - A chat that a helper, or a helper's helper, still owes an answer reads
   **background** between turns ([Chats: Status](chats.md#status)), also while
-  that helper asks something: the tag counts it, and the list shows the
+  that helper asks something. The waiting pill counts it, and the list shows the
   question.
   Helpers another chat started never color it.
-- A click on that tag opens the chat's helpers, **Background helpers of this
-  chat (N)**, hanging just under the tag (over it where a low window leaves
-  more room above); the status bar's **background** count opens every chat's,
-  **Background helpers (N)**, standing over the count. A click anywhere
-  outside it closes it, as Esc does. It has two tabs, **Working** and **Idle**,
-  with their counts: Working first when any works, asking helpers at its head.
+- A click on either pill opens the corresponding Working or Waiting tab
+  under **Background helpers of this chat (N)**, hanging just under the pill
+  (over it where a low window leaves more room above). The aqua helper count in the status bar opens
+  **Background helpers (N)** for every chat. Click the yellow **waiting for
+  you** pill to open directly to **Waiting**, where the helpers that need
+  an answer or permission are listed. **Working** lists turns that are
+  running. **Idle** includes helpers between turns, helpers with jobs
+  left running, and gone helpers. Click outside the popover or press Esc to close it.
   Each helper is a card: a capsule with its state (**WORKING**, **WAITING**
   when it asks, **JOB RUNS** between turns with a job it started still
   running, **IDLE**) and how long its turn has run, its name, its model,
@@ -174,7 +175,7 @@ can type into it and answer its model's questions with `scope: "all"`
   view says the same above its conversation.
 - Each of your chats has a number of places for the sessions at work under
   it, its helpers' helpers included: 16 unless you change it in Settings →
-  Agents & trust → Helpers (1 to 64). Only a helper at work takes a place: a
+  Agents → Helpers (1 to 64). Only a helper at work takes a place: a
   turn running or waiting on a question, and a spawn under way. A helper
   between turns takes none, even with a background command it left running,
   so a chat may keep more helpers than it has places. `luna_session_get` with

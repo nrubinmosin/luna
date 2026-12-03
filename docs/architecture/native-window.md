@@ -96,7 +96,7 @@ state as corelink serializes it to the window's DTO (`dto.rs`), the output
 routing and the theme's writer.
 
 What the native window keeps between runs is in `<data>/window.json`
-(the theme, the notification sound and the new chat's boxes), written by the
+(the theme, title bar effect, notification sound, and new chat's boxes), written by the
 host; the core's `settings.json` is not the window's. It is the one place
 these are kept: Settings shows and writes them, and the notifications and
 the new-chat dialog read them (`Workspace::prefs`). One thread writes the
@@ -121,6 +121,35 @@ Quitting waits for the
 chat list's writer first (2 s at most), then for the theme's, the place's,
 the preferences' and the draft's together (2 s at most for all four).
 
+### Frosted title bar
+
+The window paints one opaque scene. On Windows 11 22H2 and later, opting in
+asks the vendored Windows backend for a Desktop Acrylic system backdrop.
+Two DirectComposition visuals share the opaque swap chain, clipped at the
+title bar's physical bottom edge as laid out by GPUI. The title visual has
+75% opacity. The body keeps alpha ignored, including when a Present hook
+changes the backbuffer. One scene and one present drive both visuals.
+
+The window keeps its custom controls and leaves the DWM frame unextended.
+The host sends the title bar's physical height only when it changes. The
+renderer commits both clip edges before presenting when the glass shrinks
+or turns off, and after presenting when the glass grows or turns on.
+A later scene primitive that covers the title band forces the opaque
+visual for that frame, so menus, tooltips, and dialog scrims stay opaque.
+A failed clip commit retries with the opaque visual.
+If the active clip is unknown, the renderer restores the opaque visual
+before it presents again.
+
+The window listens for changes to transparency effects, contrast, power,
+and remote session state while the setting is on. It caches the local
+session check until a WTS notification or device reset. Turning the setting
+off restores the system backdrop default. The renderer restores the
+opaque visual if the policy or composition setup denies glass. Device
+recovery rebuilds the visuals from the requested state. macOS keeps its opaque
+root. GPUI's blur there is window-wide and would require adapting the root's
+backing paint and handling Reduce Transparency to expose only the title bar.
+Linux keeps its opaque root across compositors.
+
 ## Desktop services
 
 The window reaches the desktop through its host too: `Host` has `Desktop`
@@ -131,7 +160,7 @@ and the fake host over `FakeDesktop`:
 | `Desktop` | Shape |
 | --- | --- |
 | `has_tray()` | whether closing hides the window |
-| `notify(Notice { title, body, chat_id, sound })` | a toast; a click sends `Request::Show` and `ui://open-chat` `{ chatId }` |
+| `notify(Notice { title, body, chat_id, sound })` | a toast; on Windows shown by one worker thread, in order (it waits on COM, which dispatches the window's messages while it waits, into an App update that holds the App); a click sends `Request::Show` and `ui://open-chat` `{ chatId }` |
 | `read_clipboard()` | `Pending<Clip>`: `Empty`, `Text`, `Files(paths)`, `Image` (an image is only noticed; the CLI reads it at its own paste key) |
 | `write_clipboard_text(text)` | `Pending<()>` |
 | `pick(Pick { kind: Folder or File, title, start, filters }, parent)` | `LocalPending<Option<PathBuf>>`, modal to `parent` (a gpui `Window`) |
@@ -259,9 +288,9 @@ on from it. Views observe the models they show:
 | `root.rs` `LunaWindow` | the frame, the font, the import's notice; the window's keys | `Shell`, `Workspace`, the window's appearance |
 | `title_bar.rs` | Luna's name, boards I-V, layouts 1-4, Clear board, Auto-tile, the Menu (Library, Accounts: panels below), the theme button, minimize, maximize, close | `Shell`; `Workspace`'s board, layout and auto-tile only |
 | `banner.rs` | the core banner | `CoreLink`, `Shell` |
-| `sidebar.rs` | the board's chats by folder (a folder's + opens the new-chat dialog on its path), its edge's grip, or the collapsed strip | `Workspace`, `Shell` |
-| `board.rs` | the panes in their layout, their title bars and menus, the peek | `Workspace`, `Shell` |
-| `status/bar.rs` `StatusBar` | counts, accounts with meters, the update, CLI and power chips, Settings, and the panels over them (below) | `Vitals`, `Shell` |
+| `sidebar.rs` | the board's chats by folder (a folder's + opens the new-chat dialog on its path), the pin, and its status strip and hover overlay | `Workspace`, `Shell` |
+| `board.rs`, `board/header.rs` | the panes in their layout, their title bars and menus, the peek | `Workspace`, `Shell` |
+| `status/bar.rs` `StatusBar` | chat and helper counts, account pills, the update, CLI and power chips, and their popovers | `Vitals`, `Shell` |
 | `status/orphan.rs` `OrphanLine` | the orphan line and its rows | `Vitals` (its count and asking, the rows while listed), `Shell` |
 | `term/` `TermPane` | one session's terminal (below) | `CoreLink`, `Shell`; its parser |
 | `panels/` `PanelLayer` | the library, settings or accounts window up, over a scrim | `Shell`; each panel what it shows |
@@ -285,10 +314,10 @@ a bare mouse move) the window presents on every vsync, changed or not
 turns G-SYNC off for its own exe in the driver's profiles
 ([desktop-services.md](desktop-services.md), "G-SYNC").
 
-Tooltips (a chat's row or square: its full name and session id; a folder's
+Tooltips (a chat's row or status dot: its full name, account, and draft; a folder's
 header: its path; the sidebar's and the title bar's buttons whose face is a
 glyph) are gpui's own `.tooltip`, holding gpui-component's `Tooltip` view
-made flat and in the palette (`widgets::tip`). A pointer moving over such an
+made flat and in the palette (`kit::tip`). A pointer moving over such an
 element arms one timer, 500 ms; gpui then draws the tooltip and notifies that
 view once, and once more as the pointer leaves. While it is up nothing is
 drawn again. gpui-component's managed tooltips (`Tooltip::apply`, its
@@ -301,21 +330,34 @@ the window (`WM_MOUSELEAVE`) brings no last move, and gpui takes a tooltip
 down only on a move off its element, so one left through the window's edge
 would stay; gpui does draw every view again as the window's hover changes,
 and while the pointer is outside the views offer no tooltip
-(`widgets::tips_on`), which takes it down.
+(`kit::tips_on`), which takes it down.
 
-The pinned sidebar's right edge is a grip (`sidebar-grip`), which occludes
-the row or header under it, so a press on it is its own. The press records
-the pointer's x and the width then, and every move with the button held and
-the release move the edge by as much as the pointer, at 100%:
-`Workspace::set_sidebar_width`, whole and held to 220-480
-(`state::SIDEBAR_MIN`, `SIDEBAR_MAX`). The moves and the release come
-through window-wide mouse listeners the sidebar paints, not gpui's drag,
-which would miss the move that starts it and a release right after. The
-header's title gives way at the narrowest, so its buttons stay clear of the
-grip. The width is the
-state's `sidebar.width`, kept in `chats.json` with the rest of the list (the
-0.19 import takes only the pin, not a width). Its writes go as any other
-change's, throttled to one per `GAP` and the last once the drag stops.
+The sidebar region is 232 px at 100% when pinned and 26 px when unpinned,
+with a 6 px inset to its left and a 6 px gap to the board.
+The root lays out the sidebar to the left of the board and paints it after
+the board, so the unpinned list can open across the board without changing
+the pane widths. The top-left pin stays in place. The frame expands or
+shrinks with its drop shadow in 150 ms, and the strip and list swap as soon
+as the frame can show the full controls. With reduced motion the frame is
+set straight to its destination and the working dots hold still. On
+Windows the hover check also reads the window's pointer state, so leaving
+across the window edge collapses the list without a final mouse move.
+Older saves still supply the pin. The sidebar width follows the current
+layout.
+
+The full list reserves the Aqua scrollbar gutter when it overflows. The
+title gives space to the account, and the tooltip shows both in full.
+Selected, hovered, and keyboard-focused rows show the Rename and Delete
+buttons. F6 moves focus between the sidebar and the board. Within the sidebar, Tab moves through rows and
+buttons. Enter opens the focused row, F2 renames it, and Delete asks for
+confirmation. Right-click opens the Aqua menu at the pointer. Shift+F10
+and the Menu key open it at the focused row. The menu paints above the
+status bar, and Copy ID shows a short hint and copies the full session ID.
+Rename and Delete act on the target row without showing it on the board.
+
+The live list keeps folder-specific **+** controls and the draft and pane
+number badges. The strip stays legible while the full controls are still
+wider than the frame during its slide.
 
 The title bar is the window's own (`appears_transparent`). On Windows its
 parts are hit-test areas, so the system moves the window from it, maximizes on
@@ -326,8 +368,11 @@ the bar records where its drag area and buttons were laid out
 to make them control areas in every frame; before, a frame drawn for a
 terminal alone left none, and a click on close only took the keyboard off
 the terminal. Elsewhere the drag area starts the move and a
-double-click zooms. On macOS the system's traffic lights take the buttons'
-place. Below 980 px (`title_bar::COMPACT_BELOW`) the bar is compact: the
+double-click zooms. `kit::native_controls()` selects macOS's AppKit traffic
+lights on the left. Windows and Linux draw minimize, maximize (restore
+while maximized) and close on the right. The Linux close button and the
+system close both go through Luna's desktop close handler. Below 980 px
+(`title_bar::COMPACT_BELOW`) the bar is compact: the
 captions "Board" and "Panes" go, Auto-tile shows its state by its face
 alone and the theme button names the choice alone ("System", "Light",
 "Dark"), so the whole bar (about 930 px full, 810 compact) keeps every button
@@ -340,19 +385,38 @@ minimum is not but the small screens it is run on are (down to 683x400, a
 1366x800 screen at 200%), and what does not fit gathers under a "..." or the
 Menu instead of leaving the window: the title bar's Clear board and
 Auto-tile become rows of its Menu's list (same selectors, drawn once it is
-open); the status bar says its counts as "work", "wait" and "bg", and puts
-the update's and the CLIs' chips in a list over a "..." button (`more_menu`;
-`status-more`), keeping the accounts a field and Settings in reach. A pane's
-title bar shows its ID and Take off the board buttons and its details
-(model, account, context) only where the pane is `ROOMY_BAR` wide, and its
-Delete (`×`) only where it is `DELETE_BAR` wide, which a pane of two at the
-900 px window is not (`pane_width` estimates the width from the window, the
-sidebar and the layout's columns); the pane's menu has all three actions at
-any width. Its Delete, like the `×` and the sidebar row's, only opens the
-delete dialog (`seams.delete_chat`), whose question comes before anything
-goes; let go of with the chat still listed, the dialog gives the keyboard
-back to what had it (a peek's frame, where Esc still closes the peek). The
-menu opens under its bar, or over it where it does not fit below and there
+open). The status bar shortens the working and waiting chat labels and puts the
+update and CLI chips in a list over a "..." button. Account pills that no
+longer fit go into "+N".
+
+The pane header uses the board's measured content width and current split
+share (`board/header.rs`). Helper labels shorten at 760 logical pixels.
+Effort and context move into **…** at 700, Minimize at 520, and model at
+420. Below the mockup's 380 px example, the status becomes a dot under 340,
+the draft indicator moves at 300, and folder and account move at 260 to
+keep the remaining controls reachable. The title and pills sit together
+in a gradient capsule above the inset terminal well. The inline rename
+editor borrows the space the metadata uses. The header keeps **Close**.
+**Copy ID**, **Rename**, and **Delete** live in the menu at every width.
+The board deliberately keeps its existing Move and Swap actions after a
+separator below the mockup's menu items. Close and Delete both open the
+confirmation through `seams.delete_chat`, the path used by the sidebar's
+Delete. On cancel, the dialog returns focus to the opener's pane or peek.
+The working and waiting pills open the corresponding tabs in the helpers
+popover. **Shift+F6** takes focus to the pane controls, **Tab** cycles through
+them, and **Enter** or **Space** activates a focused button or menu action.
+
+Folder labels use a window-owned `pane_repository` lookup cached for
+visible chats, with at most two lookups in flight across board switches.
+The host resolves the chat ID against its saved launch record. It uses
+a reported worktree registered to the saved folder's own repository,
+otherwise the saved folder itself. The tooltip shows the resolved label
+and launch path after resolution, with a pending label while the lookup runs.
+The chip and its overflow action call
+`open_pane_folder` with the chat ID, so the launch path can open even
+when the chip names the main repository. The open result refreshes the
+tooltip and announces a changed target. The menu opens under its bar,
+or over it where it does not fit below and there
 is more room above (`menu_side`, from where the bar was last laid out), no
 taller than that room, its rows scrolling. The peek's strip cuts its first
 words short with an ellipsis and has no hint under 900 px, so To board and
@@ -783,12 +847,12 @@ black text; a count with nothing in it is a plain sunken reading.
 
 | Surface | From the host | Does |
 | --- | --- | --- |
-| Counts | the chats' status in `Workspace` (`shown_status`: the core's lifecycle record of the session from the power state where it has one, given by `Vitals::recount` through `Workspace::set_lives`, else the chat's own; none while the core is not up), the same word a sidebar row and a pane's title show | Waiting calls `Workspace::next_waiting`, as Ctrl+Shift+W does; Background opens the helpers popover for every chat (`Seams::helpers`, plugged by `DialogLayer`) |
-| Accounts | `list_accounts` (the workspace's list), `account_limits` / `codex_limits` per account, and what the Accounts window reads (`Vitals::took_limits`) | the dot, provider tag, name and per window its key (5H, W, a model's initial), meter, percent and time to reset; a click opens the Accounts window (`panels::open`) |
+| Chat counts | `Workspace::shown_status`, using the core's session lifecycle where available | Dots count working, waiting, and resting chats. Waiting calls `Workspace::next_waiting`, as Ctrl+Shift+W does. |
+| Helper pills | `Workspace::helper_counts` over the core's helper list | The working pill opens the helpers popover for every chat. The waiting pill appears for pending questions and permissions and opens the Waiting tab. `kit::helper_pills` draws the two faces for the status bar and pane headers. |
+| Accounts | `list_accounts`, `account_limits` and `codex_limits`, and the Accounts window's refreshes (`Vitals::took_limits`). `agent_blocked_accounts` is read each round. The Accounts switch supplies its answer immediately and supersedes a pending poll. | Each provider gel holds the name, status dot and fullest reported limit. The bounded name uses an ellipsis. GPUI tooltips show every reported window as text lines. A width budget keeps whole pills in the bar and puts the remainder in a scrollable **+N** popover. |
 | Luna update | `update_check` once at start, `update://progress`, `update_download`, `update_install { generation, reason, anyway, core }`, `stop_all_sessions { core, confirmed }`, `update_called_off` | the chip and its confirmation, the bar's own panel, which the Settings' Update... opens too |
 | CLIs | `cli_status` at start and `cli://status` | a chip per provider while its update pass downloads (loud while it is the first) or has failed (a click runs `cli_update_now`) |
 | Power | `power_state` each time the core comes up, `power://state`, `set_keep_awake`, `arm_power_off`, `disarm_power_off`; `tray_awake` goes out | the chip, its panel, the countdown's Cancel (Retry after one that failed); "power: no core" while the core is out of reach |
-| Settings | none | a button that opens the settings panel (`Seams::settings`, plugged by `PanelLayer`) |
 | Orphans | `orphan_sessions { known }` every 30 s while the core is up (the timer runs only then) and the chat list has been read, on a change of the chat list and when the core comes up, one look at a time and given up after 20 s; none while the window is hidden to the tray, one as it is shown again; `kill_orphan { id, start }`, `orphan_live { id, start }`, and `attach` on an adopted pane's first ensure | "N orphan sessions" with Show and Kill all; Show lists each (title, folder, CLI, status, pid) with Adopt and Kill; a kill asks once before it kills, and kills only the sessions it asked about |
 
 The commands are in `status::cmd` and the events in `status::event`
@@ -799,6 +863,16 @@ holds `status::cmd::CALLED` to what native.rs answers. `account_limits`,
 own, so native/panels.rs lists them in `OWN` (the first two over each
 provider's `fetch_limits`, on the call's own thread, their path checked as an
 account's); the rest go to the core.
+
+The status bar puts whole accounts under **+N** as space runs out. The
+helper pills keep their full labels. A long power label can shrink with an
+ellipsis and its full text on hover. The mockup's error count has no
+workspace-wide chat status to read. A pane shows its own launch or exit
+error. The mockup's Background pill represents helpers, whose turns now
+appear under Working or Waiting. With zero accounts the bar shows no account
+control. Both themes use the dark inset meter track from the mockup.
+The GPUI tooltip lists all reported windows with a two-unit countdown and
+local weekday and time. The pill uses one unit.
 
 **Nothing ticks.** The bar redraws when what it shows changed (the model
 notifies only then), and the one clock is the power countdown's: while
@@ -1044,14 +1118,11 @@ the install again, except a refusal because another offer is up now
 list is written as memory has it, and a place held back is kept. The tests
 hold each of these paths, the download and the stop included.
 
-**Seams** (`Workspace::seams`, plugged by the slices that own the thing
-behind them): `settings` (the Settings button; `PanelLayer` opens the settings
-panel), `helpers` (the Background count; `DialogLayer` opens the helpers
-popover for every chat). Where a seam is not plugged, what calls for it is
-logged and does nothing. Luna's update has no seam: every install goes
+The working helper pill uses `Workspace::seams.helpers` to open the helpers
+popover for every chat through `DialogLayer`. Every install goes
 through the bar's update panel and `Vitals::install`, so each one freezes
 the list, stops the sessions for another core and has the write confirmed
-before the installer starts. The Settings' Updates page shows the bar's
+before the installer starts. The Settings Updates section shows the bar's
 `Update` as it stands, its Check is `Vitals::check`, and its Update... (or
 Choose... for an install refused as unsaved) closes the settings panel and
 opens the bar's panel (`Vitals::open_update`): one confirmation.
@@ -1094,6 +1165,71 @@ by two threads:
 So a burst costs a frame a wait of one chunk's parse at most, never the
 parsing, and an idle session wakes nothing: the cursor is steady and nothing
 else moves, so no timer runs and an idle pane draws no frame.
+
+**File links.** While Ctrl (Cmd on macOS) is held, prepaint looks for a file
+reference under the pointer in the same grid snapshot it draws. It accepts
+local `file:///` targets, including OSC 8 links, and displays the resolved
+path separately from the label. The strip spells non-ASCII and control characters with
+escapes. It wraps to the pane width and a modified wheel scroll reveals
+any additional lines. Plain references can span fully visible wrapped rows
+and include a line and column. Once the grid reaches its history limit,
+the oldest retained row is treated as potentially clipped even after a
+resize. The pane captures the launch folder or the worktree
+already known when it asks for the session. That folder anchors relative
+paths regardless of a later `cd`. Parent traversal is refused.
+
+Hover reads only the terminal grid. A modified click has to reach the same
+target on press and release. The terminal opens the window's single
+`viewer::Viewer` over the board, keeping its keyboard focus until the
+viewer is clicked. The sidebar, title bar and status bar remain outside
+the overlay. Escape and the close button dismiss it. Closing it restores
+the focus the viewer took, or the window's focus if the previous control
+has since left the board.
+
+The viewer's `read_text_file` call is local to the window process.
+It reads from the checked file handle, up to 2 MiB, and returns text, line
+count, byte size, UTC modification time and encoding. It strips a
+UTF-8 BOM, decodes UTF-16 LE or BE when marked with a BOM, and uses
+Windows-1252 for other bytes that fail UTF-8. Each new click replaces the
+outstanding request. A refusal goes into the panel's body. The
+[threat model](../security/threat-model.md#b2-window-process-to-core-process-the-cores-endpoint-endpoint-ipcrs-and-the-windows-own-commands-nativers)
+describes the path restrictions.
+
+Source uses GPUI's read-only editor with line numbers, soft wrap, selection,
+and Find with previous and next matches. Find switches rendered Markdown
+to Source. A line reference opens Source and marks the requested line, or
+the last line if the reference is past it. Markdown uses GPUI Base's text
+renderer with raw HTML and image loading disabled. A left click resolves
+a local link relative to the file's directory, normalizes parent segments
+within the filesystem root, and ignores a URL fragment. Other destinations
+receive an in-panel message. Hover shows the resolved path or refusal.
+
+While it shows a successful read, the viewer checks the admitted file name
+in the parent handle retained by that read every two seconds. A changed or
+unavailable file gets a Reload prompt while the viewer keeps its snapshot.
+Reload repeats the path admission on the explicit click. The Open
+folder button checks the named file's parent with the held directory walk
+before passing that parent pathname to the desktop file manager.
+When a command is saved in General's Editor field, the header shows Open
+in editor even when the file cannot be previewed. The binary-file body
+offers the same action next to Open folder, with Copy path as an extra
+action beyond the mockup. A click sends only the path to the host. The host
+reads the saved command and repeats the held walk through the regular file
+before handing its pathname to the editor as the final argument. Startup
+errors appear inline. See B2 in the [threat model](../security/threat-model.md).
+
+The viewer uses the kit scrim without backdrop blur and a leading ellipsis
+on the full path to keep its filename end visible. Source is plain
+monospace. GPUI supports styling its native Markdown grid, with no row
+striping hook. The full file is refused above the read cap.
+
+**Background blocks.** The background pass joins same-color runs in
+adjacent rows. Identical spans make one quad. Adjacent colors share a
+square seam, and rounding is confined to the outer outline where it meets
+the default background. The pass walks two rows of runs at a time and
+checks the grid rows just beyond the viewport for continuation. It keeps
+an edge square where no neighboring grid row is available. Selection,
+block cursor overlays, and the alternate screen use square fills.
 
 **Bounds.** Nothing the program writes makes the pane grow without limit
 (`parser.rs` `Budget`): output held or queued for the parser past 16 MiB, and
@@ -1276,10 +1412,11 @@ bold, dim, italic, underline (single, double, curly, with its own color),
 strikethrough, inverse, hidden, wide characters and combining marks. The
 cursor is steady: a block, beam or underline, hollow when the pane is not
 focused. Colors come from two palettes of the window's look (`colors.rs`),
-Gruvbox's hard contrast light and dark (ADR-0036), every colored entry at
-5:1 or better on its ground (a test holds it; a Gruvbox color that falls
-short is moved toward the pole just far enough); the selection is the
-window's own (light on Gruvbox's dark teal, light on its bg2).
+Gruvbox's hard contrast light and dark (ADR-0036), every entry exactly one
+of Gruvbox's and following its own terminal scheme (a test holds both),
+every colored entry at 3:1 or better on its ground (Gruvbox's neutral red
+is 3.0:1 on the dark one); the selection is the window's own (Gruvbox's
+bg0 on its bg2).
 The snapshot checks truecolor and xterm indexes 16–255 against the painted
 cell background after dim and reverse video. When reverse video swaps in
 a theme color as the foreground, the check can adjust that color too.
@@ -1323,29 +1460,122 @@ the editor's text is replaced or closed goes through that one question
 Back to Luna's..., Make it the override..., Add folder..., the library's
 folder changed or set back to Luna's own (which then leaves nothing picked
 and nothing in the editor), restoring a draft, and Esc. The editor takes no
-input until its file is read. The title bar's Menu lists Library and Accounts and opens
-one with `panels::open`, which the demo scenes and the test build's driver
-(below) call too. Settings opens from the status bar.
-They are in a menu, not buttons, for the bar's width: with the Menu it
-needed about 930 px (measured in the shots at 1000), a little over the
-smallest window's 900, which the status bar taking the theme button and
-Settings is to bring back under. The layer
-starts below the title bar, so the window's own buttons and the Menu stay
-in reach, and the Menu switches panels.
+input until its file is read. The title bar's Menu opens Accounts, Library,
+and Settings through `panels::open`. The demo scenes and the test driver use
+the same entry point. The layer starts below the title bar, keeping the
+Menu and the window controls reachable while a panel is open.
 
 Each panel has its own module. The host dispatch test in `native.rs`
 checks its commands (`panels::cmd`) alongside `cmd::ALL`.
 
 | Module | Shows | Commands |
 | --- | --- | --- |
-| `library/` | the library's folder and its sync; its instructions, skills, system texts and folders in a list; the one picked: whom it is meant for (`reach_items`), whose sessions it is for (chats, leads, helpers), what each account and folder gets, and its file in gpui-component's editor (Markdown highlighted by tree-sitter, a steady caret) | `library_*`, `set_library_draft` (sent) |
-| `settings/` | General (sound, the accounts folder), Chats (the new chat's boxes, copy on select for both CLIs), Agents & trust (helpers, trusted folders), CLIs (version, Check, Roll back, what the automatic rollback turned away; no other version is chosen here, ADR-0030), Updates (Luna's, as the status bar has it, Update... opening the bar's confirmation; the core's restart) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
-| `accounts/` | each account with its CLI, plan and limits; add, rename, delete, sign in, and the switch that keeps agents off it (below); the parent account whose settings the others copy | `list_accounts`, `create_account`, `rename_account` and `sync_settings_now` (the core's), `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync's, `agent_blocked_accounts` and `set_agent_account` (the row's switch for agents), `ensure_*_session` and `kill_session` for the login |
+| `library/` | scope-based Placement, a session preview, Files and System texts with gpui-component's Markdown editor | `library_*`, `set_library_draft` (sent) |
+| `settings/` | General (scale, frost, sound, G-SYNC prompts), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
+| `accounts/` | account cards grouped by provider with plan, usage, sign-in and account actions, followed by shared settings and the accounts folder, with an editor for each account's settings file | `list_accounts`, `create_account`, `rename_account`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, and the ADR-0038 editor commands |
+| `panels/properties.rs` | a session's Identity, Launch, State, MCP, and Library | `session_properties` (core), `open_session_folder` (window host) |
+
+Session Properties opens for the exact ID picked in the pane or chat row
+menu. Its Aqua sidebar follows the contents as they scroll. Values use
+wrapping, read-only GPUI inputs so they remain selectable. The window uses
+its saved chat for basic identity when no core reading is available. The
+core reads the session by ID, checks Git HEAD through bounded marker
+reads, and returns the launch record captured at spawn. The core retains
+only the redacted command. PTY chats can show launch intent for permission
+settings. Headless Claude Code reports its permission mode in its init
+event, and headless Codex reports approval and sandbox when opening the
+thread. The panel describes those reports at the time they were received.
+Provider, account, role, and MCP cues accompany selectable values. The
+model reading combines matching launch and answer details. The launch
+record captures the account catalog's alias resolution at spawn. If it
+has no resolved model, equality is unavailable. Unrecognized model and
+effort selections display their byte length. A provider reroute is shown
+separately until there is evidence that the new model answered.
+
+The panel refreshes on reopen. At launch Luna captures the entry verified
+by the pre-launch account layout pass, followed by role instructions,
+additions, and skills. The panel links each recorded Library entry to its
+editor using its validated kind and exact name, including spaces in
+skill names. Constraints open in Identity. Hand-edited account files have no
+Library entry. Codex reports a local instructions override when present.
+The transcript path can be copied or opened in the read-only viewer when it
+is available. The viewer applies its usual local path checks and display
+limit. MCP shows the last authenticated request for the current
+Luna token. Headless startup reports provide other
+servers' status when present. A Codex helper with connectors enabled also
+requests one page of tool counts and authentication states on its existing
+thread. The optional reading runs after the provider accepts the turn. The
+panel uses standard reasons derived from reported states because provider
+error strings can contain credentials. Copy icons on the redacted command
+and IDs provide a shortcut alongside text selection.
+
+Properties reads Codex model, effort, context and cwd from bounded rollout
+samples. It takes the thread ID from the filename and pending questions from
+the activity tracker's last completed read. An app-server model observation
+takes precedence. Effort is unavailable when Luna cannot associate a reading
+with that same answer.
+
+Settings lays out all four cards in one Aqua scroller. The selected item
+comes from the scroll handle's measured card positions. Wheel and scrollbar
+movement update it after layout. The buttons animate the offset over 350 ms
+and align to the section immediately with reduced motion. The extra space
+after Updates lets its header reach the top. Below 900 logical pixels at
+100% window scale, the navigation narrows and the ten scale choices move
+below their description.
+Descriptions wrap beside their controls, and labels that run out of room
+show their full text on hover. The muted text meets 4.5:1 on the cards and
+hovered rows in both themes.
+The updates preserve the existing install and rollback confirmations, and
+the core restart uses the same direct action as the core banner.
 
 The host answers them in native/panels.rs over the functions that do the
 work, each path argument read through boundary.rs's `AbsPath`,
 `AccountPath` or `OrEmpty` (stricter than the function where that takes a
-plain string). The window-local commands include the following.
+plain string).
+
+Library placement uses the backend's selectors directly. Account files
+accept positive selectors and resolve conflicts at the chosen scope through
+`library_set_instructions`. If settings were edited by hand and several
+choices tie, the backend chooses None first, then the first file by name.
+The panel reports the tie and lets the user choose a single file or None.
+The backend collapses redundant positive skill
+selectors and retains more specific selectors alongside exclusions. Folder
+reaches replace the outside reach. The window seeds a new folder reach from
+the accounts with effective inherited placement and edits it with positive
+ticks. Older folder reaches with exclusions still resolve until edited.
+The overview includes the nearest outer folders in layout order,
+so the preview names the folder that actually supplies the reach. It
+reports saved placement decisions alongside the matching host copy status
+and known source or role-specific problems. Codex role instructions carry
+a project-config qualification because launch resolves settings with the
+actual work folder and trust context.
+
+The window reads the library on open and runs a pass for missing or
+outdated copies and pending removals. The backend also runs layout for placement and file
+changes and before session start. An external edit appears at the next
+read or pass. The overview carries the current copy state, so the status
+shows that state without a last-layout timestamp. `library_sync` takes a
+confirmation token only through the
+displayed removal or replacement action. The backend validates the token
+against the current source identity and removal candidates.
+
+The native design uses the existing desktop folder picker for adding one
+folder at a time. Overview and Layout problems temporarily occupy the main
+Library area and preserve its placement and preview scroll positions.
+The preview scrolls within Placement and starts collapsed in short windows.
+The overview breaks wide matrices into groups of columns at narrow widths.
+Files can switch between source, a native Markdown preview, or both. Split
+keeps the panes side by side in short windows and limits the file details
+above them so both panes have room. Preview
+links are inert and images use a fixed bundled placeholder. System texts use
+the regular source editor with Luna's read-only text beside it, or below it
+at narrow widths, when comparison is enabled. When a role
+change moves a file between account and per-session instructions, the
+window displays configured placement before and after the move using the host's account
+selection and refusal rules. The backend keeps the whole reach on a
+successful role change.
+
+The window-local commands include the following.
 
 - `app_version`, Luna's version (the window crate has its own).
 - `window_prefs` and `set_window_prefs`, its own preferences (the
@@ -1435,9 +1665,8 @@ of its own (`rename_account_on_host`, `accounts_changed_by`), so the chats
 follow and the list is asked again even when the accounts window was closed
 before the answer came.
 
-**The agents' switch** (`accounts/view.rs`): each account's row has a box on
-the line that names its folder, which gives way to it (a row is kept short so
-that the third account's controls are in reach at 1024x576):
+**The agents' switch** (`accounts/view.rs`): each account card has a box
+below its usage windows:
 "Agents may spawn sessions on this account", over the core's own list of
 accounts kept from agents (`agent_blocked_accounts`, as `provider/name`, in the
 core's settings; the spawn code reads it, `agents/spawn/account.rs`). The list
@@ -1448,6 +1677,42 @@ is refused with the update freeze's reason before the core is asked
 (`Workspace::unfrozen`), as a rename is. Both commands are the panels' own in
 the host's dispatch (`native/panels.rs`); the account is named by provider and
 name, as the core's command takes it, so no path is read.
+
+**Accounts layout.** The panel scrolls through the add form, each
+provider's account cards and Shared settings, then the accounts folder.
+Folder changes use the host picker and refresh the panel and workspace
+account lists. The panel clears open rename, delete confirmation, and
+editor state when changing the root. Rename takes the selected folder's
+identity before accepting the new name. The host serializes root changes,
+rename, delete, and editor writes with the shared account-settings lock.
+The on-start sync choice applies to both providers. The
+backend provides a copy report for manual syncs in the current panel
+session. Reset labels show the local clock time. Codex sync preserves
+account-specific trust and skips a child whose TOML is invalid, so its
+card describes those backend rules.
+
+**Editing CLI settings** (`accounts/editor.rs`, ADR-0038). The editor
+obtains the account folder identity and checks its path against the
+selected card. The editor's held walk checks the root filesystem under
+the platform policy in threat-model B5. Read, Check, Format, and Save
+all carry that identity.
+The JSON and TOML editor uses GPUI's tinted gutter and diagnostic
+underline. The scrim uses a flat tint. The editor displays normalized
+text and writes the more common LF or CRLF ending from the opened file,
+with LF on a tie. Save compares the opened revision
+and shows the result from the backend. The backend returns a revision
+and save status in place of a timestamp.
+Overwrite compares the revision in the conflict response. Saving text
+that fails to parse requires a confirmation for that text and revision.
+The host keeps the latest unsaved edit and its original revision in
+`<data>/account-settings-draft.json`, with the same private writer and
+shutdown flush used for Library drafts. Automatic restoration matches the
+provider, folder path, and folder identity, with a read-only copy if the
+settings file cannot be read. If another account occupies the slot, an
+explicit review can show and copy that draft. Discard checks a digest of
+the reviewed draft before clearing it. A successful rename or deletion
+clears the matching draft. A successful root change clears the draft.
+Default resolves the Documents directory before writing the root setting.
 
 **Signing in** (`accounts/login.rs`): Sign in, offered on an account whose
 limits say signed out or could not be read, and opened by itself for the
@@ -1488,9 +1753,11 @@ The test build's driver (`drive.rs`, compiled in under `luna_test` alone):
 (`keys ctrl-s`, `text ...`) and the panels' own lines (`panel library`,
 `select skill review`, `new instructions <name>`, `rename skill <from>
 <to>`, `save`, `reload`, `overwrite`, `restore`, `source <folder>|default`,
-`sync`, `page clis`, `setting sound off`, `cli-check claude`, `add-account
+`sync`, `page updates`, `setting sound off`, `cli-check claude`, `add-account
 claude <name>`, `delete <n>`, `signin <n>` (the nth account's login
-terminal), `yes` for the library's and the accounts' questions;
+terminal), `edit-account <n>` (the nth account's settings editor),
+`config check|format|save|reload|overwrite|yes`, and `yes` for the
+library's and the accounts' questions;
 `panels::drive`), so a smoke run drives the background window
 with no global input. No line answers a question of Settings': Luna's update takes a
 person's click, and so does a CLI's rollback.
@@ -1585,10 +1852,10 @@ it closes, the keyboard goes back to the terminal it belongs in.
   Worktree removal is up to the CLI (ADR-0030). Passing a helper to another
   chat is cut.
 - **Helpers popover** (`helpers.rs`): `DialogLayer::open_helpers(chat, opener)` opens it,
-  for the status bar's Background count (all of them, through
+  for the status bar's working helper pill (all of them, through
   `Seams::helpers`) and a pane's helpers chip (that chat's, through
-  `dialogs::open_helpers_from`): a chat's helpers (its helpers' helpers with
-  them), or all of them with no chat. It hangs from the control that opened
+  `dialogs::open_helpers_from`). `dialogs::open_waiting_helpers_from`
+  selects Waiting when the yellow pill opens the popover. It hangs from the control that opened
   it: each opener carries `dialogs::opener(owner, name)` (a pane's chip
   named by its pane and chat, `pane_opener`), which marks it there as its
   view renders and notes its bounds as it is laid out; the view's render
@@ -1608,14 +1875,16 @@ it closes, the keyboard goes back to the terminal it belongs in.
   the control and moved up over it from the bottom edge. With no control noted (`dialogs::open_helpers`, the driver
   without an opener) it stands in the bottom right corner. A mouse-down
   outside its frame closes it (`on_mouse_down_out`); the layer's scrim keeps
-  that click from what is under it. The chip's counts (`rows::chip`) come from the
+  that click from what is under it. The pill counts (`rows::HelperCounts::of`) come from the
   core's rows as `Workspace` keeps them: asked of `background_helpers` as the
   core comes up, then every change the core sends (`agent://background`,
   `event::HELPERS`). A chat whose turn is over while helpers under it still
   owe it an answer reads `background`: the core's power state counts them per
   session (`SessionLife::helpers`, from the agents' registry,
-  `agents::helpers_owing`), and `SessionActivity::status` folds them in. Working and Idle tabs
-  (`kit::segmented`), the asking ones first; each helper is a `kit::card`
+  `agents::helpers_owing`), and `SessionActivity::status` folds them in.
+  The Working tab lists running turns, Waiting lists questions and
+  permissions, and Idle includes jobs left running and gone helpers.
+  Each helper is a `kit::card`
   built from the kit alone: a capsule in its state's status fill
   (`Helper::status`, as a chat's status is colored) with its turn's length
   (`turn_line`), its name, setup, what it does now (`now_line`: when it was
@@ -1683,51 +1952,95 @@ stands for the folder the picker would return.
 ## Theme and font
 
 Two palettes (`theme.rs`) from Gruvbox's hard contrast, dark and light
-(ADR-0036): warm grounds, Gruvbox's bright accents as status fills with its
-darkest ground as text on them. Every part is the kit's (`kit/`, below):
-buttons rounded and lit from above with glass on their upper half and a
-small shadow, a choice that is on (a board, a layout, the active pane's
-bar, the active chat's row) in Gruvbox's aqua-blue as a gel, status chips
-as capsules and dots, bars on a gradient, fields sunken and rounded. Body text is at 7:1 or better, text
-on a status fill and on the gel at 4.5:1 (a test holds them). The theme is system, light or dark, as on the page, and system
-follows the window's appearance. The import takes 0.19's `luna.theme`
-(the same three names) where `window.json` keeps no theme, and the window
-shows it at once (`ThemeTaken`, `Shell::take_imported`) unless the theme
-button was pressed meanwhile. gpui-component's theme is set to match
-(colors, the buttons' rounding, no shadow, no motion, a steady caret), for the
-widgets of it the window hosts later.
+(ADR-0036), on a tone ladder in which every level reads against the one
+below: dark, ground `#1d2021` → region `#282828` → card `#32302f`; light,
+window ground `#f9f5d7` → region `#ebdbb2` → card, pane and terminal
+`#fbf1c7` (a warm bg0, the terminal's background too). A row, a list item
+or a menu line under the pointer steps to bg2 (`Palette::raise`), nothing
+else. Gruvbox's bright accents are the status fills, with its darkest
+ground as text on them; every color is exactly Gruvbox's (a test holds it),
+shadows, glosses and fades being black or white (or a palette color) at an
+opacity. Every part is the kit's (`kit/`, below): Mac OS X Snow Leopard's
+Aqua. Body text is at 7:1 or better, text on a status fill and on the gel
+at 4.5:1 (a test holds them). The theme is system, light or dark, as on the
+page, and system follows the window's appearance. The import takes 0.19's
+`luna.theme` (the same three names) where `window.json` keeps no theme, and
+the window shows it at once (`ThemeTaken`, `Shell::take_imported`) unless
+the theme button was pressed meanwhile. gpui-component's theme is set to
+match (colors, the buttons' rounding, no shadow, no motion, a steady caret,
+its scrollbar's colors), for the widgets of it the window hosts: fields and
+the editor.
 
-Motion is the window's own (`motion.rs`, ADR-0036): a dialog fades in with
+Nothing is ruled off with a line. A level is told from the one below by its
+tone and a soft shadow (a card, a pane, a menu, a dialog), by an inset
+shadow and a thin soft ring (a well: a field, a track, a checkbox off, a
+list's ground), or by a fade line (`kit::fade`: a hairline whose ends fade
+out, between a section's heading and its rows). The radius ladder is the
+window 8 (the OS's) > region 14 (a dialog, a panel) > pane and card 10 >
+inner well, row, header 6 > selection bar and control 5 > capsule; a child
+that hugs its parent's corner takes the parent's radius less its padding.
+
+Motion is the window's own (`motion.rs`, ADR-0036). A dialog fades in with
 its scrim (`fade_in`), a panel's question comes down as a sheet and the
 status bar's panels rise into place (`come_in`), each once, in 180 ms, as
-it first appears. They are gpui's one-shot animations, which ask for frames
-only while they run, so an idle window still draws nothing; nothing loops.
-The shots set `reduce_motion` and catch each at its end; the tests get none.
-A button, segment, sidebar row or the status bar's raised fields carries a
-glow (`glow.rs`): an element laid over its face under the label, which
-brightens it under the pointer and darkens it while the left button is
-held, easing over 120 ms. It keeps where it stands in its element state,
-keyed by the control's id, asks for a frame only while a change eases and
-redraws its view only when the hover or the press changes, so it handles
-no click and lets every event through.
+it first appears (gpui's one-shot animations). The controls' answer to the
+pointer is `glow.rs`'s `Face`, an element that paints the control's face
+itself and eases it over the mockups' durations and curves (the "Motion"
+table: ease-out `cubic-bezier(.2,.7,.2,1)`, spring `(.34,1.56,.64,1)`,
+ease-in; `motion::Curve`): a gel lifts 1 px and its glow and caustic
+brighten (140 ms), sinks and loses its gloss while the left button is held
+(60 ms in, 140 out); a capsule swells (160 ms, spring); a chosen segment, a checkbox and a radio pop (200 ms) and a check
+mark springs in; a toggle's knob slides (160 ms) and widens while held; a
+drop-down's caret turns (180 ms); a list row steps to its hover fill
+(100 ms, linear). The face is the control's first
+child and the label draws over it. It keeps where it stands in its element
+state, keyed by the control's id, asks for a frame only while a change
+eases and redraws its view only when the hover or the press changes, so it
+handles no click and lets every event through, and an idle window still
+draws nothing; nothing loops. The shots set `reduce_motion` and catch each
+change at its end; the tests get none. (The working dot's pulse and the
+prompt's cursor blink of the mockup's table are not carried over: both
+would draw frames for as long as they last.)
 
 The kit (`kit/`) is the one place a face is painted. `paint.rs` holds the
-tokens: a control's height (20, 16 for a small one), its rounding (5, 7
-for a window inside the window), the gloss (a face lit from above), the
-glass (white over the upper half, following the face's outline, so a
-capsule's stays inside its round ends) and the shadows (lifted, cast,
-sunk). The components: `Button` (plain, the gel, the red gel for what
-destroys, on, disabled, small) and `Segmented`; `checkbox` and
-`radio`, the gel with a tick or a dot when on; `Dropdown`, a raised face
-with the choice and ▾ whose list is a `menu`; `menu`, a rounded window
-whose lines light in the gel under the pointer, with a tick, a heading and
-a rule; `list`, the source list of the sidebar, Settings' pages,
-the Library and the new-chat dialog's folders; `field` and `well`, sunken;
-`capsule`, `badge` and `dot`; `frame` with its close box and `Confirm`'s
-sheet; `alert`, `meter`, `section`, `note`, `row` and the tooltips (`tip`).
-Each interactive one carries the glow. A test (`kit::tests`) refuses a
-gradient or a shadow built outside the kit, and the `kit` shot shows every
-part at once in both themes (`kit/gallery.rs`, the shots' build only).
+tokens: the control's height (22; 16 for a small one), the radius ladder,
+the shadows (a card's, a well's, a dialog's, a menu's, under a bar) and the
+`Gel`: the Aqua lozenge's colors for each use (neutral, the blue gel for
+what is chosen or main, the red one, the status fills, Claude Code's
+orange, Codex's gray). `glow.rs` paints a gel as the recipe has it: a body
+at 95% that is deep at its top edge, steps to a deeper band at the half and
+lightens toward the bottom (the silhouette painted twice, under a mask of
+each half, which gpui's two-stop gradients need), a white gloss capsule over
+the upper half, a caustic pooled inside the bottom edge, a rim one shade
+darker and a tight drop shadow beside one tinted with the gel's own color.
+The components: `Button` (plain, the gel, the red gel, flat, on, disabled,
+small) and `Segmented` (flat segments in a well, the chosen one a gel that
+pops); `check`, `radio` and `switch`, drawn, never a font's glyph;
+`stepper`; `Dropdown`, a sunken field with the choice and a caret whose list
+is a `menu`; `menu`, a rounded window whose hover changes the selection
+background and text color together, with a tick, a heading and a fade
+line. The hover gradient and the theme-specific red for destructive text
+meet 4.5:1 contrast with their text and surface, respectively. `list` is the
+source list of the sidebar, Settings' pages, the Library and the new-chat
+dialog's folders, whose chosen row is Snow Leopard's selection bar (a blue
+gradient, a lighter line along its top, inset 2 px from the list's edges,
+gray while the window is not the active one: `Palette::active`); `field` and
+`well`, sunken; `capsule`, `badge` and `dot`; `frame` with its close box and
+`Confirm`'s sheet; `card`, `alert`, `meter`, `section`, `note`, `row`, the
+tooltips (`tip`) and the window's controls (`window_controls`:
+`native_controls()`, the seam that selects AppKit's traffic lights;
+`control`, one button, a clear glyph, a rounded tonal step under the
+pointer and the red accent on close). Layout tooltips and scale help use
+the primary modifier from `keys.rs`, shared with their bindings. `scroll` is the Aqua
+scrollbar of every scrolling area the window has: an inset well for a
+track, a gray gel thumb, thin while idle, wider while the pointer is over
+the lane and blue while dragged, in a gutter beside the content. The
+sidebar reserves that gutter while its scrollbar is visible. Long
+menus and drop-downs use the same scrollbar. The wheel scrolls as gpui's
+own does and a handle can be kept with `.tracked`.
+A test (`kit::tests`) refuses a gradient or a shadow built outside the kit,
+and the `kit` shot shows every part at once in both themes
+(`kit/gallery.rs`, the shots' build only).
 
 One font for the whole window, Cascadia Mono, carried in the exe
 (`font.rs`, `include_bytes!`) so macOS draws the same letters: the static
@@ -1801,8 +2114,7 @@ scenes include the new chat with its worktree box ticked
 menu account|model`), and a quick chat (`dialog-quick-chat`); the
 accounts' their add form (`accounts-add`, driver line `adding`), a name in
 edit (`accounts-rename`, `rename <n>`) and the parent's list open
-(`accounts-parent`, `menu <id>`); the library's a folder's instructions list
-open (`library-folder-menu`); the board's the peek's menu (`peek-menu`) and
+(`accounts-parent`, `menu <id>`); the board's the peek's menu (`peek-menu`) and
 a bottom pane's of four (`pane-menu-bottom`); the
 helpers' fourteen at work under one chat (`dialog-helpers-many`), and the
 popover hung from what opened it (driver line `dialog helpers <chat>|all
@@ -1852,7 +2164,7 @@ and the same with the "..." list open (`status-more`),
 the update's confirmation (`status-update-panel`) and its
 refusal as unsaved (`status-update-unsaved`), a countdown with its Cancel
 (`status-countdown`), the power panel (`status-power-panel`), five accounts
-giving detail up (`status-accounts-many`), and the orphan line, as it asks
+moving whole pills into overflow (`status-accounts-many`), and the orphan line, as it asks
 before it kills (`orphan-line`, `orphan-ask`), with its rows listed
 (`orphan-list`) and as a row asks before it kills (`orphan-ask-one`).
 
@@ -1861,7 +2173,7 @@ through the fake host: colors and attributes, box drawing and blocks, a
 selection, an IME composition, an exited session, and one waiting for the
 core. The board's scenes keep the synthetic 0.19 fixture's chats
 (`fixtures/storage-0.19.json`, imported as on a first start): each layout
-(`chats-1` to `chats-4`), the sidebar collapsed, the peek, a pane's menu
+(`chats-1` to `chats-4`), the sidebar pinned, as a strip, as a hover overlay and with its row menu, the peek, a pane's menu
 open, and the notice of an import that failed. The chat list's own notices:
 a file that could not be read (`notice-read`, with Retry), one that read
 only in part and was kept aside (`notice-kept`), and one put aside as no
@@ -1978,3 +2290,39 @@ its graph, and gpui-pre-platform's `font-kit` feature gives it CoreText
 (without it no glyph is drawn) and `runtime_shaders` compiles the Metal
 shaders at startup. Linux compiles and runs the tests, with no window system
 of its own: gpui's X11 and Wayland backends are not turned on.
+
+### Platform gaps
+
+What the window still assumes of Windows, left for the Fedora and macOS
+work:
+
+- Session Properties opens folders through the platform file manager. On
+  Windows the folder check is limited to direct, fixed local drives, like
+  the file viewer's path check. On macOS, the file manager can launch an
+  application bundle for a folder whose name ends in `.app`.
+
+- Windows uses system hit testing for caption buttons. macOS reserves room
+  for AppKit's traffic lights. Linux uses GPUI's minimize and zoom methods
+  and shares Luna's native close handler. The real Linux compositor paths
+  await a build with the X11 and Wayland backends.
+- Layout uses Cmd+Option+1–4 on macOS to avoid the system's screenshot
+  shortcuts, and Ctrl+Shift+1–4 on Windows and Linux. Scale uses Cmd on
+  macOS and Ctrl on Windows and Linux.
+  Windows resolves digits by their physical keys. The other platforms use
+  the names GPUI receives from the keyboard layout.
+- The desktop host reads Windows' client-area animation setting and
+  AppKit's Reduce Motion setting at startup and after their change
+  notifications. The Linux build uses GPUI's default while it has no
+  GTK/GNOME settings-change integration.
+- Accounts uses the existing host folder picker. Linux compositor and
+  folder-picker behavior await the Fedora window build.
+- The viewer uses the platform's native paths and plain local file checks.
+  Windows paths must use a fixed, unmapped drive. The existing drive
+  remapping residual is recorded in the threat model.
+- The folder chip shares the Library's file-manager launcher. It uses
+  Explorer on Windows, `open` on macOS, and `xdg-open` on Linux. Opening
+  folders in the native window on macOS and Linux awaits platform testing.
+- Library uses the desktop host's platform folder picker and file opener.
+  Its native placement and preview controls are shared across platforms.
+- Settings shows the NVIDIA G-SYNC prompt preference on Windows. The
+  Frosted title bar switch depends on the desktop host's capability check.

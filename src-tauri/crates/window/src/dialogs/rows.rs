@@ -76,7 +76,7 @@ impl Helper {
         self.state == "working" || self.state == "starting" || self.asks()
     }
 
-    /// The list's two tabs; None for one that is gone.
+    /// The groups used to count helpers in the pane's single chip.
     pub fn tab(&self) -> Option<Tab> {
         match self.state.as_str() {
             "starting" | "working" | "background" | "question" | "waiting" => Some(Tab::Working),
@@ -174,6 +174,7 @@ impl Helper {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Working,
+    Waiting,
     Idle,
 }
 
@@ -205,21 +206,56 @@ pub fn since(at: i64, now: i64) -> String {
     if rest > 0 { format!("{h}h {rest}m") } else { format!("{h}h") }
 }
 
-/// The helpers a tab lists. Working lists the asking ones first; Idle also
-/// lists the gone, which nothing counts but the list still offers to delete.
+/// The helpers a tab lists. Idle includes jobs left running and gone helpers.
 pub fn in_tab(helpers: &[Helper], tab: Tab) -> Vec<&Helper> {
-    match tab {
-        Tab::Working => {
-            let working = || helpers.iter().filter(|h| h.tab() == Some(Tab::Working));
-            working().filter(|h| h.asks()).chain(working().filter(|h| !h.asks())).collect()
-        }
-        Tab::Idle => helpers.iter().filter(|h| h.tab() != Some(Tab::Working)).collect(),
+    helpers.iter().filter(|h| helper_tab(h) == tab).collect()
+}
+
+fn helper_tab(helper: &Helper) -> Tab {
+    if helper.asks() {
+        Tab::Waiting
+    } else if helper.busy() {
+        Tab::Working
+    } else {
+        Tab::Idle
     }
 }
 
-/// The tab a list opens on: Working while anything works, else Idle.
+/// Helper turns in progress and helper turns paused for operator input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HelperCounts {
+    pub working: usize,
+    pub waiting: usize,
+}
+
+impl HelperCounts {
+    pub fn of(helpers: &[Helper]) -> Self {
+        Self {
+            working: helpers.iter().filter(|h| helper_tab(h) == Tab::Working).count(),
+            waiting: helpers.iter().filter(|h| helper_tab(h) == Tab::Waiting).count(),
+        }
+    }
+
+    pub fn labels(self, compact: bool) -> (String, Option<String>) {
+        let Self { working, waiting } = self;
+        if compact {
+            (working.to_string(), (waiting > 0).then(|| format!("!{waiting}")))
+        } else {
+            (format!("{working} working"), (waiting > 0).then(|| format!("{waiting} waiting for you")))
+        }
+    }
+}
+
+/// Start with running turns, then questions and permissions, then Idle.
 pub fn default_tab(helpers: &[Helper]) -> Tab {
-    if helpers.iter().any(|h| h.tab() == Some(Tab::Working)) { Tab::Working } else { Tab::Idle }
+    let counts = HelperCounts::of(helpers);
+    if counts.working > 0 {
+        Tab::Working
+    } else if counts.waiting > 0 {
+        Tab::Waiting
+    } else {
+        Tab::Idle
+    }
 }
 
 /// What a helper hangs from: its parent, or up through helpers (which have
@@ -236,32 +272,6 @@ fn root_in<'a>(h: &'a Helper, by_id: &HashMap<&'a str, &'a Helper>) -> Option<&'
         }
     }
     parent
-}
-
-/// What a chat's pane says of its helpers (`helpers`, every one under it),
-/// as 0.19's pill did: "2 working · 1 idle · !1 asks", only the parts there
-/// are, or in a pane with no room (`compact`) how many there are and how
-/// many ask, "3 !1"; None with no helper. One that asks counts as working
-/// too: its turn waits on the answer.
-pub fn chip(helpers: &[Helper], compact: bool) -> Option<String> {
-    let working = helpers.iter().filter(|h| h.tab() == Some(Tab::Working)).count();
-    let idle = helpers.iter().filter(|h| h.tab() == Some(Tab::Idle)).count();
-    let asks = helpers.iter().filter(|h| h.asks()).count();
-    if compact {
-        let ask = if asks > 0 { format!(" !{asks}") } else { String::new() };
-        return (working + idle > 0).then(|| format!("{}{ask}", working + idle));
-    }
-    let mut parts = Vec::new();
-    if working > 0 {
-        parts.push(format!("{working} working"));
-    }
-    if idle > 0 {
-        parts.push(format!("{idle} idle"));
-    }
-    if asks > 0 {
-        parts.push(format!("!{asks} asks"));
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// The sessions' names as the helpers' list shows them: a chat's row name,
@@ -376,24 +386,6 @@ mod tests {
     }
 
     #[test]
-    fn a_chats_chip_counts_its_helpers_by_what_they_do() {
-        assert_eq!(chip(&[], false), None);
-        let all = [
-            helper("h1", Some("chat-a"), "working"),
-            helper("h2", Some("chat-a"), "question"),
-            helper("h3", Some("chat-a"), "idle"),
-            helper("h4", Some("chat-a"), "background"),
-            helper("h5", Some("chat-a"), "exited"),
-        ];
-        assert_eq!(chip(&all, false).as_deref(), Some("3 working · 1 idle · !1 asks"));
-        assert_eq!(chip(&all, true).as_deref(), Some("4 !1"));
-        assert_eq!(chip(&all[2..3], false).as_deref(), Some("1 idle"));
-        assert_eq!(chip(&all[2..3], true).as_deref(), Some("1"));
-        assert_eq!(chip(&all[4..], false), None, "one that is gone is not counted");
-        assert_eq!(chip(&all[4..], true), None);
-    }
-
-    #[test]
     fn a_helpers_helper_hangs_from_the_chat_at_the_top() {
         let all = [
             helper("h1", Some("chat-a"), "idle"),
@@ -429,12 +421,21 @@ mod tests {
     }
 
     #[test]
-    fn the_tabs_list_the_asking_first_and_the_gone_with_the_idle() {
-        let all = [helper("a", None, "working"), helper("b", None, "question"), helper("c", None, "idle"), helper("d", None, "exited")];
+    fn the_tabs_partition_helpers_and_match_the_pill_counts() {
+        let all = [
+            helper("a", None, "working"),
+            helper("b", None, "question"),
+            helper("c", None, "idle"),
+            helper("d", None, "exited"),
+            helper("e", None, "background"),
+        ];
         let names = |t| in_tab(&all, t).into_iter().map(|h| h.id.clone()).collect::<Vec<_>>();
-        assert_eq!(names(Tab::Working), ["b", "a"]);
-        assert_eq!(names(Tab::Idle), ["c", "d"]);
+        assert_eq!(names(Tab::Working), ["a"]);
+        assert_eq!(names(Tab::Waiting), ["b"]);
+        assert_eq!(names(Tab::Idle), ["c", "d", "e"]);
+        assert_eq!(HelperCounts::of(&all), HelperCounts { working: 1, waiting: 1 });
         assert_eq!(default_tab(&all), Tab::Working);
+        assert_eq!(default_tab(&all[1..]), Tab::Waiting);
         assert_eq!(default_tab(&all[2..]), Tab::Idle);
         assert!(all[0].busy() && all[1].busy() && !all[2].busy());
     }

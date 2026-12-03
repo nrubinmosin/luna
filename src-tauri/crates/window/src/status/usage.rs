@@ -188,9 +188,13 @@ impl Usage {
         self.answered && !self.signed_in
     }
 
-    /// The fullest of its windows: what the dot goes red for.
-    pub fn worst(&self) -> f64 {
-        self.windows.iter().map(|w| w.used).fold(0., f64::max)
+    /// Keep the fullest window. This also keeps the higher percentage when
+    /// two windows share a reset, while retaining both readings for hover.
+    pub fn meter_window(&self) -> Option<&Window> {
+        if !self.signed_in || !self.have_usage {
+            return None;
+        }
+        self.windows.iter().rev().max_by(|a, b| a.used.total_cmp(&b.used))
     }
 
     /// An answer taken in (`None`: the ask failed). Identity always applies:
@@ -342,97 +346,43 @@ pub fn parse_instant(s: &str) -> Option<i64> {
     Some(((days * 24 + h) * 60 + mi - offset) * 60_000 + sec * 1000 + ms)
 }
 
-/// How long until `iso`, as the page's `fmtReset` says it: `now`, `42m`,
-/// `3h 5m`, `3h`, `4d`; a dash for none.
+/// The time to reset, rounded down in one unit. A dash for no known reset.
 pub fn fmt_reset(iso: Option<&str>, now_ms: u64) -> String {
     let Some(at) = iso.and_then(parse_instant) else { return "—".into() };
     let ms = at - now_ms as i64;
     if ms <= 0 {
         return "now".into();
     }
-    // Rounded to the minute, as the page rounds.
-    let m = (ms + 30_000) / 60_000;
-    if m < 60 {
-        return format!("{m}m");
+    let m = ms / 60_000;
+    match m {
+        0..60 => format!("{m}m"),
+        60..1440 => format!("{}h", m / 60),
+        _ => format!("{}d", m / 1440),
     }
-    let h = m / 60;
-    if h < 48 {
-        return if m % 60 != 0 { format!("{h}h {}m", m % 60) } else { format!("{h}h") };
-    }
-    format!("{}d", (h as f64 / 24.).round() as i64)
 }
 
-// -------------------------------------------------------------------- fit
-
-/// How much of each account the bar can afford, most first: everything; no
-/// countdowns; no meters (key and number); only the fullest window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Fit {
-    Full,
-    NoReset,
-    NoMeter,
-    Worst,
+/// The reset's two largest units and the time on the local clock.
+pub fn reset_detail(iso: &str, now_ms: u64) -> Option<String> {
+    let at = parse_instant(iso)?;
+    let clock = chrono::DateTime::from_timestamp_millis(at)?.with_timezone(&chrono::Local).format("%a %H:%M");
+    let ms = at - now_ms as i64;
+    if ms <= 0 {
+        return Some(format!("resets now ({clock})"));
+    }
+    let minutes = ms / 60_000;
+    let span = match minutes {
+        0..60 => format!("{minutes}m"),
+        60..1440 => format!("{}h {}m", minutes / 60, minutes % 60),
+        _ => format!("{}d {}h", minutes / 1440, minutes / 60 % 24),
+    };
+    Some(format!("resets in {span} ({clock})"))
 }
 
-impl Fit {
-    pub const ALL: [Fit; 4] = [Fit::Full, Fit::NoReset, Fit::NoMeter, Fit::Worst];
-}
-
-/// A character of the window's font (Cascadia Mono at 12 px: 0.586 em),
-/// rounded up so an estimate errs toward giving detail up.
-pub const CELL: f32 = 7.1;
-/// A window's meter, in pixels.
-pub const METER_W: f32 = 30.;
-/// An account's own furniture: dot, provider tag, and the gaps between them.
-const FURNITURE: f32 = 8. + 4. + 20. + 4.;
-
-/// The windows an account shows at `fit`.
-pub fn shown(a: &Usage, fit: Fit) -> Vec<&Window> {
-    if !a.signed_in || !a.have_usage {
-        return Vec::new();
-    }
-    if fit == Fit::Worst {
-        let worst = a.worst();
-        return a.windows.iter().filter(|w| w.used == worst).take(1).collect();
-    }
-    a.windows.iter().collect()
-}
-
-/// A window's percent as the bar writes it.
-pub fn percent(w: &Window) -> String {
-    format!("{}%", (w.used * 100.).round() as i64)
-}
-
-/// About how wide an account's glance is at `fit`, in pixels.
-pub fn width_of(a: &Usage, fit: Fit, now_ms: u64) -> f32 {
-    let mut w = FURNITURE + a.name.chars().count() as f32 * CELL;
-    let windows = shown(a, fit);
-    if windows.is_empty() {
-        // "signed out", "…" or a dash.
-        return w + 4. + 10. * CELL;
-    }
-    for win in windows {
-        w += 8. + (win.short.chars().count() as f32 + percent(win).chars().count() as f32) * CELL;
-        if fit < Fit::NoMeter {
-            w += 4. + METER_W;
-        }
-        if fit == Fit::Full {
-            w += 4. + fmt_reset(win.reset_at.as_deref(), now_ms).chars().count() as f32 * CELL;
-        }
-    }
-    w
-}
-
-/// The most detail every account fits in `room` pixels with, the gaps
-/// between them counted: the last step when none does.
-pub fn fit_in(accounts: &[Usage], room: f32, now_ms: u64) -> Fit {
-    for fit in Fit::ALL {
-        let total: f32 = accounts.iter().map(|a| width_of(a, fit, now_ms)).sum::<f32>() + 12. * accounts.len().saturating_sub(1) as f32;
-        if total <= room {
-            return fit;
-        }
-    }
-    Fit::Worst
+/// The integer percentage used by the bar's label, meter and color bands.
+pub fn percent(w: &Window) -> i64 {
+    // Multiplying a reported whole percentage back from a fraction can
+    // land one float below it, as with 29 / 100.
+    (w.used * 100.).next_up().floor() as i64
 }
 
 #[cfg(test)]
@@ -441,6 +391,12 @@ mod tests {
 
     fn at(iso: &str) -> u64 {
         parse_instant(iso).unwrap() as u64
+    }
+
+    #[test]
+    fn a_fractional_percentage_stays_below_the_next_whole_number() {
+        let value = |used| percent(&Window { label: "week".into(), short: "W".into(), used, reset_at: None });
+        assert_eq!((value(0.004), value(0.29), value(0.899), value(0.995), value(1.)), (0, 29, 89, 99, 100));
     }
 
     #[test]
@@ -462,16 +418,31 @@ mod tests {
     }
 
     #[test]
-    fn a_reset_reads_as_the_page_says_it() {
+    fn a_reset_rounds_down_in_one_unit() {
         let now = at("2026-08-17T12:00:00Z");
         let say = |iso: &str| fmt_reset(Some(iso), now);
         assert_eq!(say("2026-08-17T12:42:00Z"), "42m");
-        assert_eq!(say("2026-08-17T15:05:00Z"), "3h 5m");
+        assert_eq!(say("2026-08-17T12:59:59Z"), "59m");
+        assert_eq!(say("2026-08-17T15:05:00Z"), "3h");
         assert_eq!(say("2026-08-17T15:00:00Z"), "3h");
         assert_eq!(say("2026-08-21T12:00:00Z"), "4d");
+        assert_eq!(say("2026-08-18T11:59:59Z"), "23h");
+        assert_eq!(say("2026-08-18T12:00:00Z"), "1d");
+        assert_eq!(say("2026-08-19T11:59:59Z"), "1d");
         assert_eq!(say("2026-08-17T11:00:00Z"), "now");
         assert_eq!(fmt_reset(None, now), "—");
         assert_eq!(fmt_reset(Some("soon"), now), "—");
+    }
+
+    #[test]
+    fn reset_hover_shows_two_units_and_the_local_clock() {
+        let reset = "2026-08-18T17:20:00Z";
+        let clock = chrono::DateTime::from_timestamp_millis(at(reset) as i64).unwrap().with_timezone(&chrono::Local);
+        let clock = clock.format("%a %H:%M");
+        assert_eq!(reset_detail(reset, at("2026-08-18T09:26:00Z")), Some(format!("resets in 7h 54m ({clock})")));
+        assert_eq!(reset_detail(reset, at("2026-08-17T09:26:00Z")), Some(format!("resets in 1d 7h ({clock})")));
+        assert_eq!(reset_detail(reset, at(reset)), Some(format!("resets now ({clock})")));
+        assert_eq!(reset_detail("soon", at(reset)), None);
     }
 
     fn claude(h5: Option<f64>, have: bool) -> ClaudeLimits {
@@ -583,22 +554,33 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_gives_up_detail_a_step_at_a_time() {
-        let now = at("2026-08-17T12:00:00Z");
+    fn the_meter_uses_the_fullest_window_and_keeps_all_windows_for_hover() {
         let mut a = Usage::new(Provider::Claude, "work".into(), "p".into());
-        a.apply(Some(Round::claude(claude(Some(0.5), true))));
-        let mut b = a.clone();
-        b.name = "personal".into();
-        let both = [a.clone(), b];
-        let widths: Vec<f32> = Fit::ALL.iter().map(|f| width_of(&a, *f, now)).collect();
-        assert!(widths.windows(2).all(|w| w[0] > w[1]), "each step is narrower: {widths:?}");
-        assert_eq!(fit_in(&both, 4000., now), Fit::Full);
-        assert_eq!(fit_in(&both, 1., now), Fit::Worst);
-        // Wide enough for everything but the countdowns.
-        let room = both.iter().map(|x| width_of(x, Fit::NoReset, now)).sum::<f32>() + 12.;
-        assert_eq!(fit_in(&both, room, now), Fit::NoReset);
-        // The last step shows the fullest window alone.
-        assert_eq!(shown(&a, Fit::Worst).len(), 1);
-        assert_eq!(shown(&a, Fit::Worst)[0].short, "5H");
+        let mut round = claude(Some(0.3), true);
+        round.reset_week = Some("2026-08-21T12:00:00Z".into());
+        round.scoped[0].resets_at = round.reset_week.clone();
+        a.apply(Some(Round::claude(round)));
+        assert_eq!(a.meter_window().unwrap().label, "Fable · week");
+        assert_eq!(a.windows.len(), 3);
+        a.windows[0].used = 0.8;
+        assert_eq!(a.meter_window().unwrap().label, "5 hours");
+        a.signed_in = false;
+        assert!(a.meter_window().is_none());
+    }
+
+    #[test]
+    fn codex_uses_only_the_windows_the_provider_reported() {
+        let round = Round::read(
+            Provider::Codex,
+            serde_json::json!({
+                "signedIn": true, "haveUsage": true,
+                "windows": [{ "label": "week", "used": 0.78 }]
+            }),
+        )
+        .unwrap();
+        let mut a = Usage::new(Provider::Codex, "work".into(), "p".into());
+        a.apply(Some(round));
+        assert_eq!(a.windows.len(), 1);
+        assert_eq!(a.meter_window().unwrap().label, "week");
     }
 }

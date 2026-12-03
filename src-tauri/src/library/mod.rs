@@ -89,6 +89,22 @@ pub(crate) use reach::*;
 pub(crate) use role::*;
 pub(crate) use session_plugin::*;
 pub(crate) use skills::*;
+
+pub(crate) fn receipt(
+    kind: luna_window::dto::LibraryReceiptKind,
+    name: String,
+    reason: Option<String>,
+) -> luna_window::dto::LibraryReceipt {
+    use luna_window::dto::{LibraryReceipt, LibraryReceiptEntry, LibraryReceiptKind::*};
+    let entry = match kind {
+        Account | Addition if check_name(&name).is_ok() => Some(LibraryReceiptEntry::Instructions(name.clone())),
+        Role if text_of(&name).is_ok() => Some(LibraryReceiptEntry::System(name.clone())),
+        Skill | HiddenSkill if check_skill_name(&name).is_ok() => Some(LibraryReceiptEntry::Skill(name.clone())),
+        _ => None,
+    };
+    let name = if entry.is_some() || kind == Constraints { name } else { "[redacted]".into() };
+    LibraryReceipt { kind, name, reason, entry }
+}
 pub(crate) use system::*;
 #[cfg(test)]
 pub(crate) use testkit::GoldenLibrary;
@@ -222,15 +238,19 @@ fn instructions_name(provider: Provider) -> &'static str {
 /// The library's own folders and files, and Luna's notes beside it.
 struct Dirs {
     root: PathBuf,
+    is_default: bool,
     /// `library-state.json`, `library-backups/` live here.
     data: PathBuf,
 }
 
 impl Dirs {
     fn current() -> Dirs {
+        Self::for_source(crate::settings::get().library.source.as_deref())
+    }
+    fn for_source(source: Option<&str>) -> Dirs {
         let data = crate::paths::data_dir();
-        let root = crate::settings::get().library.source.map(PathBuf::from).unwrap_or_else(|| data.join("library"));
-        Dirs { root, data }
+        let root = source.map(PathBuf::from).unwrap_or_else(|| data.join("library"));
+        Dirs { root, data, is_default: source.is_none() }
     }
     fn instructions(&self) -> PathBuf {
         self.root.join(INSTRUCTIONS_DIR)
@@ -247,6 +267,9 @@ impl Dirs {
     fn ledger(&self) -> PathBuf {
         self.data.join("library-state.json")
     }
+    fn unreadable_ledger(&self) -> PathBuf {
+        self.data.join("library-state.json.unreadable")
+    }
     /// Where 0.19 kept the bytes of every copy it wrote, for the window's
     /// differences: read by nothing now, and taken out at the first save of
     /// a ledger 0.19 wrote (`Ledger::older`).
@@ -256,16 +279,25 @@ impl Dirs {
     fn backups(&self) -> PathBuf {
         self.data.join("library-backups")
     }
-    /// An edit of the library: private in the data dir's own `library/`
-    /// (`write_file`), as that folder has it in a source of the user's
-    /// choosing (`write_copy`), which is theirs, not Luna's to lock down.
+    /// A rewrite after a library rename. If the destination folder vanished
+    /// after the rename, the rewrite fails without making it again.
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
         if self.root.starts_with(&self.data) {
-            write_file(path, bytes)
+            crate::secret::write_private_as(path, bytes, TMP_SUFFIX).map_err(|e| format!("{}: {e}", path.display()))
         } else {
-            write_copy(path, bytes)
+            write_copy_in_place(path, bytes)
         }
     }
+}
+
+fn missing_folder(path: &Path) -> String {
+    format!("The library folder {} is not there. Nothing is laid out until it is.", path.display())
+}
+
+#[derive(Serialize, Deserialize)]
+struct SourceIdentity {
+    path: String,
+    id: String,
 }
 
 /// What Luna last wrote at each destination, file by file.
@@ -275,6 +307,8 @@ struct Ledger {
     /// none (0) before.
     #[serde(default, serialize_with = "this_format")]
     format: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<SourceIdentity>,
     written: BTreeMap<String, Hashes>,
     /// Places Luna is never to adopt, by destination: edited account
     /// instructions left by a pass and copies 0.19 left as no longer wanted
@@ -361,8 +395,64 @@ fn moved_under(place: &str, from: &Path, to: &Path) -> Option<String> {
 }
 
 impl Ledger {
+    #[cfg(test)]
     fn load(dirs: &Dirs) -> Ledger {
-        std::fs::read(dirs.ledger()).ok().and_then(|bytes| Ledger::parse(&bytes).ok()).unwrap_or_default()
+        Self::read(dirs).unwrap().1
+    }
+
+    fn read(dirs: &Dirs) -> Result<(Option<Vec<u8>>, Ledger), String> {
+        use std::io::ErrorKind::NotFound;
+        let path = dirs.ledger();
+        let failed = |e: &dyn std::fmt::Display| format!("The library ledger {} cannot be read ({e}). Layout is paused.", path.display());
+        let read = || -> std::io::Result<Vec<u8>> {
+            use std::io::Read;
+            let dir = crate::held::Dir::open_followed(&dirs.data)?;
+            let mut file = dir.open_file("library-state.json")?.ok_or(NotFound)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        match read() {
+            Ok(bytes) => {
+                let ledger = Self::parse(&bytes).map_err(|e| failed(&e))?;
+                Ok((Some(bytes), ledger))
+            }
+            Err(e) if e.kind() == NotFound => {
+                let aside = dirs.unreadable_ledger();
+                match std::fs::symlink_metadata(&aside) {
+                    Err(e) if e.kind() == NotFound => Ok((None, Self::default())),
+                    Err(e) => Err(failed(&e)),
+                    Ok(_) => Err(format!("The library ledger was set aside at {}. Restore it to resume layout.", aside.display())),
+                }
+            }
+            Err(e) => Err(failed(&e)),
+        }
+    }
+
+    fn for_layout(dirs: &Dirs, act: bool) -> Result<(Option<Vec<u8>>, Ledger), String> {
+        Self::read(dirs).map_err(|problem| {
+            let path = dirs.ledger();
+            if act && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !crate::boundary::is_link(&m)) {
+                let aside = dirs.unreadable_ledger();
+                match rename_no_replace(&path, &aside) {
+                    Ok(()) => {
+                        let said = format!("{problem} The ledger was set aside at {}. Restore it to resume layout.", aside.display());
+                        crate::log::warn("library", &said);
+                        return said;
+                    }
+                    Err(e) => return format!("{problem} It could not be set aside at {} ({e}).", aside.display()),
+                }
+            }
+            problem
+        })
+    }
+
+    fn has_skills(&self) -> bool {
+        self.written.values().any(|h| !is_file(h))
+    }
+
+    fn has_instructions(&self) -> bool {
+        self.written.values().any(is_file)
     }
     /// The ledger in `bytes`, as every reader takes it: one an earlier Luna
     /// wrote brought up to this one's (0.19's `kept` into `disowned`, its

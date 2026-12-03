@@ -44,7 +44,8 @@ fn spec(provider: Provider) -> SessionSpec {
         Provider::Claude => cmd::ENSURE_CLAUDE_SESSION,
         Provider::Codex => cmd::ENSURE_CODEX_SESSION,
     };
-    SessionSpec { id: "s1".into(), provider, start, args: json!({ "id": "s1" }) }
+    let folder = if cfg!(windows) { "C:/work" } else { "/work" };
+    SessionSpec { id: "s1".into(), provider, start, args: json!({ "id": "s1", "folder": folder }) }
 }
 
 fn link(state: LinkState, revision: u64) -> Value {
@@ -77,6 +78,113 @@ fn open_with(cx: &mut TestAppContext, provider: Provider, first: LinkState, atta
 
 fn open(cx: &mut TestAppContext) -> Pane<'_> {
     open_with(cx, Provider::Claude, LinkState::Up, demo::attached("", 1))
+}
+
+#[gpui::test]
+fn terminal_file_links_read_only_on_a_completed_modified_click(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    let file = if cfg!(windows) { "C:/work/notes.txt" } else { "/work/notes.txt" };
+    let path: PathBuf = std::path::Path::new(file).components().collect();
+    let url = if cfg!(windows) { "file:///C:/work/notes.txt" } else { "file:///work/notes.txt" };
+    p.host.defer(cmd::READ_TEXT_FILE);
+    let viewer = p.view.read_with(p.cx, |view, _| view.models.viewer.clone());
+    // Luna runs Claude Code's full-screen renderer on the alternate screen.
+    p.output(format!("\x1b[?1049h\x1b]8;;{url}\x07notes\x1b]8;;\x07\r\n").as_bytes());
+    let position = p.at(2., 0.);
+    let modifier = link_modifier();
+    p.cx.simulate_event(gpui::MouseMoveEvent { position, modifiers: Modifiers::none(), pressed_button: None });
+    assert!(p.host.calls_of(cmd::READ_TEXT_FILE).is_empty());
+    p.cx.simulate_event(gpui::ModifiersChangedEvent { modifiers: modifier, ..Default::default() });
+    assert!(p.host.calls_of(cmd::READ_TEXT_FILE).is_empty());
+    p.cx.run_until_parked();
+    assert!(p.host.calls_of(cmd::READ_TEXT_FILE).is_empty());
+    p.cx.simulate_mouse_down(position, MouseButton::Left, modifier);
+    assert!(viewer.read_with(p.cx, |viewer, _| viewer.opened().is_none()));
+    let away = p.at(8., 0.);
+    p.cx.simulate_mouse_up(away, MouseButton::Left, modifier);
+    assert!(viewer.read_with(p.cx, |viewer, _| viewer.opened().is_none()));
+    assert!(p.host.calls_of(cmd::READ_TEXT_FILE).is_empty());
+    p.cx.simulate_mouse_down(position, MouseButton::Left, modifier);
+    p.cx.simulate_mouse_up(position, MouseButton::Left, modifier);
+    assert_eq!(p.host.calls_of(cmd::READ_TEXT_FILE), vec![json!({"path": path})]);
+    assert!(p.host.resolve(cmd::READ_TEXT_FILE, Ok(json!({"text": "notes"}))));
+    p.cx.run_until_parked();
+    viewer.read_with(p.cx, |viewer, _| assert_eq!(viewer.opened(), Some((path.to_str().unwrap(), None, None))));
+    assert!(p.host.calls_of("open_file").is_empty());
+
+    let reads = p.host.calls_of(cmd::READ_TEXT_FILE).len();
+    p.output(format!("{file}:77\r\n").as_bytes());
+    let missing = p.at(3., 1.);
+    p.cx.simulate_event(gpui::MouseMoveEvent { position: missing, modifiers: modifier, pressed_button: None });
+    p.cx.run_until_parked();
+    assert_eq!(p.host.calls_of(cmd::READ_TEXT_FILE).len(), reads);
+    p.cx.simulate_mouse_down(missing, MouseButton::Left, modifier);
+    p.cx.simulate_mouse_up(missing, MouseButton::Left, modifier);
+    assert_eq!(p.host.calls_of(cmd::READ_TEXT_FILE).len(), reads + 1);
+    assert!(p.host.resolve(cmd::READ_TEXT_FILE, Err("file does not exist".into())));
+    p.cx.run_until_parked();
+    viewer.read_with(p.cx, |viewer, _| assert_eq!(viewer.opened(), Some((path.to_str().unwrap(), Some(77), Some("file does not exist")))));
+}
+
+fn link_modifier() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers { platform: true, ..Modifiers::none() }
+    } else {
+        Modifiers { control: true, ..Modifiers::none() }
+    }
+}
+
+#[gpui::test]
+fn terminal_file_links_resolve_relative_paths_against_the_start_folder(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    // The active pane has already captured its start folder.
+    let view = p.view.clone();
+    p.cx.update(|_, cx| view.update(cx, |pane, _| pane.spec.args["folder"] = json!("/elsewhere")));
+    p.output(b"reference.txt:25:7\r\n");
+    p.host.answer(cmd::READ_TEXT_FILE, json!({"text": "line"}));
+    let modifiers = link_modifier();
+    let position = p.at(3., 0.);
+    let spec = spec(Provider::Claude);
+    let root = std::path::Path::new(spec.args["folder"].as_str().unwrap());
+    let expected: PathBuf = root.join("reference.txt").components().collect();
+    let target = p.view.read_with(p.cx, |view, _| view.file_at(position, modifiers).unwrap());
+    assert_eq!(target.path, expected.to_str().unwrap());
+    assert_eq!(target.line, Some(25));
+    p.cx.simulate_mouse_down(position, MouseButton::Left, modifiers);
+    p.cx.simulate_mouse_up(position, MouseButton::Left, modifiers);
+    p.cx.run_until_parked();
+    assert_eq!(p.host.calls_of(cmd::READ_TEXT_FILE), vec![json!({ "path": expected })]);
+}
+
+#[gpui::test]
+fn terminal_file_links_wrap_and_scroll_the_full_target_in_a_narrow_pane(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.cx.simulate_resize(size(px(150.), px(130.)));
+    let base = if cfg!(windows) { "file:///C:/work" } else { "file:///work" };
+    let name = "long".repeat(35);
+    p.output(format!("\x1b]8;;{base}/{name}%E2%80%AE.txt\x07label\x1b]8;;\x07").as_bytes());
+    let position = p.at(2., 0.);
+    let modifiers = link_modifier();
+    p.cx.simulate_event(gpui::MouseMoveEvent { position, modifiers, pressed_button: None });
+    p.cx.run_until_parked();
+    let strip = crate::selector::clips::hitbox("terminal-link-target").expect("target preview painted").bounds;
+    let clip = crate::selector::clips::of("terminal-link-target").unwrap();
+    assert!(strip.left() >= clip.left() && strip.right() <= clip.right());
+    assert!(strip.top() >= clip.top() && strip.bottom() <= clip.bottom());
+    let (shown, shape) =
+        p.view.read_with(p.cx, |view, _| (view.file_at(position, modifiers).unwrap().preview_text(), view.geom().link_preview_size(0)));
+    assert!(shown.contains(&name) && shown.ends_with(r"\u{202e}.txt"));
+    let (cols, rows) = shape;
+    assert!(shown.len() > cols * rows);
+    let first = super::element::link_preview_lines(&shown, shape, 0).collect::<String>();
+    assert_eq!(first, shown[..cols * rows]);
+    p.cx.simulate_event(ScrollEvent { position, delta: ScrollDelta::Lines(point(0., -500.)), modifiers, ..Default::default() });
+    p.cx.run_until_parked();
+    let offset = p.view.read_with(p.cx, |view, _| view.link_preview_offset(&view.file_at(position, modifiers).unwrap()));
+    assert_eq!(offset, shown.len().div_ceil(cols) - rows);
+    let last = super::element::link_preview_lines(&shown, shape, offset).collect::<String>();
+    assert_eq!(last, shown[offset * cols..]);
+    assert!(p.host.calls_of(cmd::READ_TEXT_FILE).is_empty());
 }
 
 impl Pane<'_> {
@@ -517,7 +625,7 @@ fn a_new_session_shows_what_it_printed_while_starting(cx: &mut TestAppContext) {
     assert!(p.host.calls_of(cmd::ENSURE_CLAUDE_SESSION).is_empty());
     p.core(LinkState::Up);
     assert_eq!(p.phase(), Phase::Live(3));
-    assert_eq!(p.host.calls_of(cmd::ENSURE_CLAUDE_SESSION), vec![json!({ "id": "s1" })]);
+    assert_eq!(p.host.calls_of(cmd::ENSURE_CLAUDE_SESSION), vec![spec(Provider::Claude).args]);
     p.output(b"hello\x1b[c");
     assert!(p.shows("hello"));
     // A live query is answered (DA1).
@@ -972,7 +1080,7 @@ fn color_queries_are_answered_from_the_theme(cx: &mut TestAppContext) {
     let mut p = open(cx);
     p.output(b"\x1b]11;?\x07");
     let reply = p.take();
-    assert!(reply.contains("rgb:f9f9/f5f5/d7d7"), "the light ground: {reply:?}");
+    assert!(reply.contains("rgb:fbfb/f1f1/c7c7"), "the light ground: {reply:?}");
 }
 
 /// Replies to the program's queries go as replies, which the core does not

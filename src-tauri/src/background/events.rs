@@ -418,6 +418,8 @@ pub(super) fn on_claude_event(e: &mut Entry, v: &Value) -> bool {
     match (v["type"].as_str(), v["subtype"].as_str()) {
         (Some("system"), Some("init")) => {
             e.session = v["session_id"].as_str().map(str::to_owned).or(e.session.take());
+            e.effective_mode = v["permissionMode"].as_str().map(|mode| format!("Reported at init: {}", crate::applied::identifier(mode)));
+            e.mcp_servers = v["mcp_servers"].as_array().map(|servers| servers.iter().filter_map(server_status).take(64).collect());
             // Where its first turn started, or the worktree it went into: the init of a
             // turn the CLI takes up by itself (a background task's end) says where
             // its shell has since gone with `cd`, which is not where it works.
@@ -848,7 +850,7 @@ pub(super) fn turn_over_with(id: &str, code: Option<i32>, start: impl FnOnce(&st
         });
         let thread = e.session.clone().filter(|_| e.spec.provider == Provider::Codex).map(|t| (e.spec.account_path.clone(), t));
         e.observed.answered |= e.observed.acted;
-        (next, thread, e.observed.generation, std::mem::take(&mut e.observed.rerouted), e.observed.acted, retried, e.turns_ended)
+        (next, thread, e.observed.generation, e.observed.rerouted.take().is_some(), e.observed.acted, retried, e.turns_ended)
     };
     // A turn shorter than the reads between them was work all the same: a
     // power-off's quiet window starts over.
@@ -934,9 +936,17 @@ mod tests {
         hear(
             json!({ "method": "model/rerouted", "params": { "fromModel": "gpt-a", "toModel": "gpt-b", "reason": "highRiskCyberActivity", "threadId": "thread-reroute", "turnId": "t" } }),
         );
-        assert_eq!(model().as_deref(), Some("gpt-b"));
+        assert_eq!(model().as_deref(), Some("gpt-a"), "a reroute alone is provisional");
+        assert_eq!(helper_properties("reroute-1").unwrap().rerouted_model.as_deref(), Some("gpt-b"));
+        hear(json!({ "method": "item/completed", "params": { "item": { "id": "msg_1", "type": "agentMessage", "text": "The answer" } } }));
+        assert_eq!(model().as_deref(), Some("gpt-b"), "a reported answer promotes the reroute");
+        assert!(helper_properties("reroute-1").unwrap().rerouted_model.is_none());
         turn_over("reroute-1", Some(0));
         assert_eq!(model().as_deref(), Some("gpt-b"), "the rollout does not take it back");
+        hear(json!({ "method": "model/rerouted", "params": { "toModel": "gpt-c" } }));
+        turn_over("reroute-1", Some(1));
+        assert_eq!(model().as_deref(), Some("gpt-b"), "a failed reroute does not replace the answer");
+        lock().entries.get_mut("reroute-1").unwrap().error = None;
         turn_over("reroute-1", Some(0));
         assert_eq!(model().as_deref(), Some("gpt-a"), "the next turn asks again");
         assert!(lock().entries.get("reroute-1").unwrap().error.is_none(), "no failure");
