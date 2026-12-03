@@ -70,6 +70,7 @@ const OWN: &[(&str, Command)] = &[
     (luna_window::cmd::READ_TEXT_FILE, files::read_text_file),
     (luna_window::cmd::OPEN_SESSION_FOLDER, files::open_session_folder),
     (luna_window::cmd::OPEN_TEXT_FILE_FOLDER, files::open_text_file_folder),
+    (luna_window::cmd::OPEN_TEXT_FILE_EDITOR, files::open_text_file_editor),
     (luna_window::cmd::PANE_REPOSITORY, pane_folder::repository),
     (luna_window::cmd::OPEN_PANE_FOLDER, pane_folder::open),
     ("update_check", desktop::update_check),
@@ -243,9 +244,23 @@ fn read_kept() -> io::Result<serde_json::Map<String, Value>> {
     read_kept_at(&settings_file())
 }
 
+fn private_kept_at(file: &std::path::Path) -> io::Result<serde_json::Map<String, Value>> {
+    const MAX: u64 = 1 << 20;
+    Ok(crate::secret::read_own_private(file, MAX)?.map_or_else(Default::default, |bytes| kept_of(&bytes)))
+}
+
 fn read_kept_at(file: &std::path::Path) -> io::Result<serde_json::Map<String, Value>> {
+    if let Ok(kept) = private_kept_at(file) {
+        return Ok(kept);
+    }
     match std::fs::read(file) {
-        Ok(bytes) => Ok(kept_of(&bytes)),
+        Ok(bytes) => {
+            let mut kept = kept_of(&bytes);
+            // Legacy settings may still supply ordinary preferences. A read
+            // or unrelated write must never adopt an executable from them.
+            kept.remove("editor");
+            Ok(kept)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
         Err(e) => Err(e),
     }

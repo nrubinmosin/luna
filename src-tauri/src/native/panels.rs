@@ -249,6 +249,7 @@ pub(crate) struct WindowPrefs {
     /// Desktop notifications play the system's sound.
     pub sound: bool,
     pub frosted_title_bar: bool,
+    pub editor: String,
     /// How the new-chat dialog's boxes start in a folder with no start of
     /// its own.
     pub new_chat: NewChatStart,
@@ -269,7 +270,7 @@ pub(crate) struct NewChatStart {
 
 impl Default for WindowPrefs {
     fn default() -> Self {
-        WindowPrefs { sound: true, frosted_title_bar: false, new_chat: NewChatStart::default(), gsync_ask: true }
+        WindowPrefs { sound: true, frosted_title_bar: false, editor: String::new(), new_chat: NewChatStart::default(), gsync_ask: true }
     }
 }
 
@@ -514,6 +515,17 @@ mod tests {
             assert_eq!(serde_json::to_value(prefs).unwrap()["frostedTitleBar"], json!(enabled));
         }
         assert!(serde_json::from_value::<WindowPrefs>(json!({ "frostedTitleBar": "on" })).is_err());
+    }
+
+    #[test]
+    fn editor_setting_defaults_empty_and_round_trips() {
+        let parse = |saved: &str| {
+            serde_json::from_value::<super::super::WindowSettings>(Value::Object(super::super::kept_of(saved.as_bytes()))).unwrap().prefs
+        };
+        assert!(parse(r#"{"version":2,"sound":false}"#).editor.is_empty());
+        let prefs = WindowPrefs { editor: r#"code --profile "My profile""#.into(), ..WindowPrefs::default() };
+        let saved = serde_json::to_string(&prefs).unwrap();
+        assert_eq!(parse(&saved), prefs);
     }
 
     /// A path that fails boundary.rs's checks never reaches the command: not

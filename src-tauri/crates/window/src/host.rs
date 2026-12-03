@@ -134,6 +134,7 @@ pub mod cmd {
     /// `{ path }`, answered with `{ text, lineCount, modified, encodingNote }`.
     pub const READ_TEXT_FILE: &str = "read_text_file";
     pub const OPEN_TEXT_FILE_FOLDER: &str = "open_text_file_folder";
+    pub const OPEN_TEXT_FILE_EDITOR: &str = "open_text_file_editor";
     /// `{ id }`: the saved chat's checked launch path, display name and
     /// whether that path is in a linked worktree.
     pub const PANE_REPOSITORY: &str = "pane_repository";
@@ -161,6 +162,7 @@ pub mod cmd {
         WORKTREE_REMOVALS,
         READ_TEXT_FILE,
         OPEN_TEXT_FILE_FOLDER,
+        OPEN_TEXT_FILE_EDITOR,
         PANE_REPOSITORY,
         OPEN_PANE_FOLDER,
     ];

@@ -914,7 +914,7 @@ fn core_command(exe: &std::path::Path) -> std::process::Command {
 }
 
 /// Out of any job the window was started in, so closing that job does not
-/// take the core; a job that forbids breaking away refuses the first try.
+/// take the core. A job that forbids breaking away refuses the first try.
 #[cfg(windows)]
 fn spawn_detached(mut cmd: std::process::Command) -> io::Result<()> {
     use std::os::windows::process::CommandExt;

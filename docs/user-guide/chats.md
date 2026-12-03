@@ -334,6 +334,10 @@ Source wraps long lines and lets you select and copy text. **Ctrl+F**
 panel or dialog is in front. Find switches rendered Markdown to Source.
 The terminal keeps the shortcut while it has keyboard focus.
 **Open folder** opens the file's parent in the file manager.
+When you've saved an [editor command](settings.md#sections), **Open in
+editor** opens the file there, including files the viewer can't preview.
+If the editor can't start or the file fails the local-file check, the
+viewer shows a message.
 If the file changes on disk, **Reload** refreshes the displayed snapshot.
 
 The terminal keeps the keyboard when the panel opens. Click inside the

@@ -844,6 +844,19 @@ fn checking_frosted_title_bar_persists_true(cx: &mut TestAppContext) {
     assert_eq!(f.host.sends_of(cmd::SET_WINDOW_PREFS)[0]["prefs"]["frostedTitleBar"], true);
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn editor_settings_save_the_typed_command(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    f.settings();
+    press(&mut f, "settings-editor-input");
+    f.cx.simulate_input("code --reuse-window");
+    f.cx.run_until_parked();
+    assert!(f.host.sends_of(cmd::SET_WINDOW_PREFS).is_empty());
+    press(&mut f, "settings-editor-save");
+    assert_eq!(f.host.sends_of(cmd::SET_WINDOW_PREFS)[0]["prefs"]["editor"], "code --reuse-window");
+}
+
 #[gpui::test]
 fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
     let mut f = open(cx);
@@ -861,8 +874,8 @@ fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
     assert_eq!(
         f.host.sends_of(cmd::SET_WINDOW_PREFS),
         vec![
-            json!({ "prefs": { "sound": false, "newChat": { "worktree": true, "tools": false }, "gsyncAsk": true, "frostedTitleBar": false } }),
-            json!({ "prefs": { "sound": false, "newChat": { "worktree": true, "tools": true }, "gsyncAsk": true, "frostedTitleBar": false } }),
+            json!({ "prefs": { "sound": false, "newChat": { "worktree": true, "tools": false }, "gsyncAsk": true, "frostedTitleBar": false, "editor": "" } }),
+            json!({ "prefs": { "sound": false, "newChat": { "worktree": true, "tools": true }, "gsyncAsk": true, "frostedTitleBar": false, "editor": "" } }),
         ]
     );
 
@@ -1703,7 +1716,7 @@ fn settings_opened_during_the_import_writes_over_none_of_it(cx: &mut TestAppCont
     assert_eq!(
         f.host.sends_of(cmd::SET_WINDOW_PREFS),
         vec![
-            json!({ "prefs": { "sound": true, "newChat": { "worktree": false, "tools": true }, "gsyncAsk": true, "frostedTitleBar": false } })
+            json!({ "prefs": { "sound": true, "newChat": { "worktree": false, "tools": true }, "gsyncAsk": true, "frostedTitleBar": false, "editor": "" } })
         ]
     );
 }

@@ -303,6 +303,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("library-replacement", vec!["panel library"]),
         ("library-source-missing", vec!["panel library"]),
         ("settings", vec!["panel settings"]),
+        ("settings-editor", vec!["panel settings"]),
         ("settings-chats", vec!["panel settings", "page chats"]),
         ("settings-agents", vec!["panel settings", "page agents"]),
         ("settings-updates", vec!["panel settings", "page updates", "update-check"]),

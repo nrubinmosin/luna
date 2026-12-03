@@ -13,13 +13,25 @@ control on the right.
 
 | Section | Settings |
 | --- | --- |
-| General | Window scale (80% to 250%, on top of the display's scaling and Windows' text size), Frosted title bar (Windows 11), notification sound, and prompts to turn off G-SYNC (Windows with an NVIDIA driver). See [The window and panes](window.md). |
+| General | Editor for the file viewer, window scale (80% to 250%, on top of the display's scaling and Windows' text size), Frosted title bar (Windows 11), notification sound, and prompts to turn off G-SYNC (Windows with an NVIDIA driver). See [The window and panes](window.md). |
 | Chats | Git worktree (offered by the new-chat dialog only in a folder in git) and Luna tools, as the new-chat dialog starts them; copy on select, for Claude Code and Codex chats (Off, On, As the account has it) |
 | Agents | Helpers per chat, delegates' auto-compaction (CLI default or Custom), and Codex trusted folders. |
 | Updates | Luna's version and update status, the core's status and restart action, and each CLI's version, check, and rollback. See [Updates](updates.md). |
 
 - **New chats start with:** how the new-chat dialog's boxes start in a folder
   with no start of its own; a flip in the dialog is for that chat alone.
+- **Editor** sets the command for **Open in editor** in the file viewer.
+  Choose a graphical editor. Luna launches it without a console, so a
+  terminal editor has nowhere to draw. Enter a program name on PATH or the
+  full path to its executable, followed by any arguments. Put double quotes
+  around a program path or argument containing spaces, as in
+  `code --profile "My profile"`. Luna uses the PATH it started with. After
+  installing an editor, restart Luna or enter the full path. On Windows,
+  include the extension on a full path, for example `...\bin\code.cmd`.
+  Bare names on PATH also support `.cmd` and `.bat` launchers.
+  Press **Save** or Enter to apply the setting. Save a blank field to hide
+  the button, which is hidden by default. Luna adds the viewed file's path
+  as the final argument.
 - **Frosted title bar** is off by default. Windows 11 22H2 and later can blur
   the desktop through the title bar. The rest of the window stays opaque.
   Windows uses an opaque bar when contrast themes, Remote Desktop, or Battery
@@ -39,7 +51,7 @@ Gone: the cap on helpers' privilege and a helper's default mode,
 the waiting marker, Codex hooks without asking, the wait guard, the worktree fetch and delete defaults, auto-handoff for leads, the
 CLIs' channels, Use, marks, known-good list and Keep it. Long work says where
 it is in words (Checking..., Downloading 0.171.0: 50%), and a time is the clock
-time it happened. Auto-tile is on the title bar ([the window](window.md)). The title bar effect, sound, and the new chat's boxes are kept in
+time it happened. Auto-tile is on the title bar ([the window](window.md)). The editor command, title bar effect, sound, and the new chat's boxes are kept in
 `window.json` in Luna's data folder; the window scale is kept with the chat
 list (`window\chats.json`), and Ctrl+=, Ctrl+- and Ctrl+0 change it too
 (Cmd on macOS).

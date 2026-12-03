@@ -237,6 +237,7 @@ pub struct Prefs {
     /// Desktop notifications play the system's sound.
     pub sound: bool,
     pub frosted_title_bar: bool,
+    pub editor: String,
     pub new_chat: NewChatStart,
     /// Where NVIDIA's driver takes no profile of Luna's for its exe, as
     /// another profile holds its name, the window asks whether to turn
@@ -255,7 +256,7 @@ pub struct NewChatStart {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { sound: true, frosted_title_bar: false, new_chat: NewChatStart::default(), gsync_ask: true }
+        Prefs { sound: true, frosted_title_bar: false, editor: String::new(), new_chat: NewChatStart::default(), gsync_ask: true }
     }
 }
 

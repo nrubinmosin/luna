@@ -13,9 +13,10 @@ use crate::status::Update;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Context, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, point, px,
+    App, AppContext, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, point, px,
 };
+use gpui_component::input::{Input, InputEvent, InputState};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::rc::Rc;
@@ -35,6 +36,8 @@ pub struct SettingsPanel {
     pub(crate) focus: FocusHandle,
     scroll: ScrollHandle,
     jump: Option<Jump>,
+    editor: Entity<InputState>,
+    editor_loaded: bool,
     /// Luna's version, as the host says it.
     pub version: Option<String>,
     pub helpers: Option<HelperSettings>,
@@ -73,7 +76,8 @@ fn slot(p: Provider) -> usize {
 }
 
 impl SettingsPanel {
-    pub fn new(models: Models, layer: WeakEntity<PanelLayer>, _window: &mut Window, cx: &mut Context<Self>) -> SettingsPanel {
+    pub fn new(models: Models, layer: WeakEntity<PanelLayer>, window: &mut Window, cx: &mut Context<Self>) -> SettingsPanel {
+        let editor = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. code --reuse-window"));
         let subs = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.observe(&models.core, |_, _, cx| cx.notify()),
@@ -82,6 +86,11 @@ impl SettingsPanel {
             cx.observe(&models.status, |_, _, cx| cx.notify()),
             // The window's scale is the window state's (scale.rs).
             cx.observe(&models.workspace, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&editor, window, |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } => this.save_editor(cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }),
         ];
         let mut panel = SettingsPanel {
             models,
@@ -89,6 +98,8 @@ impl SettingsPanel {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             jump: None,
+            editor,
+            editor_loaded: false,
             version: None,
             helpers: None,
             trusted: None,
@@ -272,6 +283,13 @@ impl SettingsPanel {
         cx.notify();
     }
 
+    fn save_editor(&mut self, cx: &mut Context<Self>) {
+        let value = self.editor.read(cx).value().trim().to_owned();
+        if self.editor_loaded && self.models.workspace.read(cx).prefs().editor != value {
+            self.set_prefs(|prefs| prefs.editor = value, cx);
+        }
+    }
+
     pub fn set_max_helpers(&mut self, n: u32, cx: &mut Context<Self>) {
         self.call(Page::Agents, cmd::SET_MAX_HELPERS, json!({ "n": n }), cx, |v, h: HelperSettings, _| v.helpers = Some(h));
     }
@@ -398,6 +416,13 @@ impl SettingsPanel {
 impl Render for SettingsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.advance_jump(window, cx);
+        if !self.editor_loaded
+            && let Some(prefs) = self.models.workspace.read(cx).settled_prefs()
+        {
+            let value = prefs.editor.clone();
+            self.editor_loaded = true;
+            self.editor.update(cx, |field, cx| field.set_value(value, window, cx));
+        }
         let p = self.models.shell.read(cx).palette();
         let tips = ui::tips_on(window);
         let width = scale::width(window);
@@ -472,6 +497,9 @@ impl Render for SettingsPanel {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .tab_group()
+            .tab_index(1)
+            .tab_stop(false)
             .on_scroll(cx.listener(move |v, _, _, cx| cancel_jump(v, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| cancel_jump(v, cx)))
             .child(ui::scroll("settings-scroll", &p, column).tracked(&self.scroll));
@@ -487,7 +515,6 @@ impl Render for SettingsPanel {
                 cx.listener(|v, e: &gpui::KeyDownEvent, window, cx| {
                     let key = &e.keystroke;
                     let m = &key.modifiers;
-                    // This handler must yield to any future text input in Settings.
                     if v.ask.is_none() && key.key == "tab" && !(m.control || m.alt || m.platform || m.function) {
                         if m.shift {
                             window.focus_prev(cx);
@@ -567,6 +594,30 @@ impl SettingsPanel {
             .flex()
             .flex_col()
             .child(group(p, "Window"))
+            .child(ui::setting_row(
+                "settings-editor-row",
+                p,
+                tips,
+                "Editor",
+                "Command used by Open in editor. Leave blank to hide the action.",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(6.))
+                    .child(
+                        ui::field(p, Input::new(&self.editor).appearance(false).disabled(!self.editor_loaded))
+                            .w(u(if width < 720. { 190. } else { 244. }))
+                            .relative()
+                            .selector(|| "settings-editor-input".into()),
+                    )
+                    .child(ui::primary(
+                        "settings-editor-save",
+                        p,
+                        "Save",
+                        prefs.is_some_and(|p| p.editor != self.editor.read(cx).value().trim()),
+                        self.act(cx, |v, _, cx| v.save_editor(cx)),
+                    )),
+            ))
             .child(scale)
             .child(
                 ui::setting_row(

@@ -1210,13 +1210,18 @@ unavailable file gets a Reload prompt while the viewer keeps its snapshot.
 Reload repeats the path admission on the explicit click. The Open
 folder button checks the named file's parent with the held directory walk
 before passing that parent pathname to the desktop file manager.
+When a command is saved in General's Editor field, the header shows Open
+in editor even when the file cannot be previewed. The binary-file body
+offers the same action next to Open folder, with Copy path as an extra
+action beyond the mockup. A click sends only the path to the host. The host
+reads the saved command and repeats the held walk through the regular file
+before handing its pathname to the editor as the final argument. Startup
+errors appear inline. See B2 in the [threat model](../security/threat-model.md).
 
 The viewer uses the kit scrim without backdrop blur and a leading ellipsis
 on the full path to keep its filename end visible. Source is plain
 monospace. GPUI supports styling its native Markdown grid, with no row
-striping hook. The full file is refused above the read cap. Open in editor
-is held for the operator's decision. Launching a program on an
-agent-chosen file path requires a host command and a threat-model row.
+striping hook. The full file is refused above the read cap.
 
 **Background blocks.** The background pass joins same-color runs in
 adjacent rows. Identical spans make one quad. Adjacent colors share a

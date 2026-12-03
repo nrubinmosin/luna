@@ -199,7 +199,7 @@ impl Models {
         let status = cx.new(|cx| Vitals::new(host.clone(), workspace.clone(), core.clone(), panes.clone(), cx));
         let home = cx.focus_handle();
         let shell = cx.new(|_| Shell { pref: theme, system_dark, cycled: false, active: true });
-        let viewer = cx.new(|cx| crate::viewer::Viewer::new(host.clone(), shell.clone(), home.clone(), cx));
+        let viewer = cx.new(|cx| crate::viewer::Viewer::new(host.clone(), shell.clone(), workspace.clone(), home.clone(), cx));
         let to = shell.clone();
         cx.subscribe(&workspace, move |_, ThemeTaken(theme), cx| to.update(cx, |s, cx| s.take_imported(*theme, cx))).detach();
         Models { host, core, shell, workspace, status, viewer, home, panes }

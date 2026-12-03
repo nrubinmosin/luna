@@ -7,6 +7,7 @@ use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::term::links::markdown_target;
 use crate::theme::Palette;
+use crate::workspace::Workspace;
 use gpui::{
     AnyElement, AppContext, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, ImageSource, InteractiveElement, IntoElement,
     MouseButton, Overflow, ParentElement, Render, SharedString, StyleRefinement, Styled, Task, Window, div, rems,
@@ -84,6 +85,7 @@ struct FileView {
 pub(crate) struct Viewer {
     host: Arc<dyn Host>,
     shell: Entity<Shell>,
+    workspace: Entity<Workspace>,
     home: FocusHandle,
     focus: FocusHandle,
     return_focus: Option<FocusHandle>,
@@ -95,11 +97,19 @@ pub(crate) struct Viewer {
 }
 
 impl Viewer {
-    pub(crate) fn new(host: Arc<dyn Host>, shell: Entity<Shell>, home: FocusHandle, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        host: Arc<dyn Host>,
+        shell: Entity<Shell>,
+        workspace: Entity<Workspace>,
+        home: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&shell, |_, _, cx| cx.notify()).detach();
+        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
         Self {
             host,
             shell,
+            workspace,
             home,
             focus: cx.focus_handle(),
             return_focus: None,
@@ -265,14 +275,24 @@ impl Viewer {
     }
 
     fn open_folder(&mut self, cx: &mut Context<Self>) {
+        self.open_elsewhere(cmd::OPEN_TEXT_FILE_FOLDER, "Could not open the folder.", cx);
+    }
+
+    fn open_editor(&mut self, cx: &mut Context<Self>) {
+        if !self.workspace.read(cx).prefs().editor.trim().is_empty() {
+            self.open_elsewhere(cmd::OPEN_TEXT_FILE_EDITOR, "Could not open in editor.", cx);
+        }
+    }
+
+    fn open_elsewhere(&mut self, command: &str, failure: &'static str, cx: &mut Context<Self>) {
         let Some(view) = &self.view else { return };
         let path = view.path.clone();
-        let result = self.host.call(cmd::OPEN_TEXT_FILE_FOLDER, json!({ "path": path }));
+        let result = self.host.call(command, json!({ "path": path }));
         cx.spawn(async move |viewer, cx| {
             if let Err(error) = result.await {
                 let _ = viewer.update(cx, |viewer, cx| {
                     if let Some(view) = viewer.view.as_mut().filter(|v| v.path == path) {
-                        view.notice = Some(format!("Could not open the folder. {error}").into());
+                        view.notice = Some(format!("{failure} {error}").into());
                         cx.notify();
                     }
                 });
@@ -306,6 +326,7 @@ impl Render for Viewer {
         let Some(view) = &mut self.view else { return div() };
         let p = self.shell.read(cx).palette();
         let tips = kit::tips_on(window);
+        let show_editor = !self.workspace.read(cx).prefs().editor.trim().is_empty();
         let mut header = div()
             .flex()
             .flex_none()
@@ -324,11 +345,15 @@ impl Render for Viewer {
             div()
                 .flex()
                 .flex_1()
-                .min_w(u(130.))
+                .min_w(u(if show_editor { 98. } else { 130. }))
                 .items_center()
                 .gap(u(8.))
                 .child(label("viewer-name", display_path(name), tips, &p).max_w(u(175.)).font_weight(FontWeight::BOLD))
-                .child(kit::path_text(&p, path.clone()).flex_1().min_w(u(34.)).id("viewer-path").tip(tips, &p, vec![path])),
+                .child(kit::path_text(&p, path.clone()).flex_1().min_w(u(if show_editor { 20. } else { 34. })).id("viewer-path").tip(
+                    tips,
+                    &p,
+                    vec![path],
+                )),
         );
         if view.markdown && matches!(view.read, Some(Ok(_))) {
             let choices = [("Rendered", false), ("Source", true)]
@@ -343,6 +368,9 @@ impl Render for Viewer {
                 .collect();
             header = header.child(div().flex_none().child(kit::segmented("viewer-mode", &p, choices, true)));
         }
+        if show_editor {
+            header = header.child(editor_button("viewer-open-editor", &p, cx));
+        }
         header = header.child(folder_button("viewer-folder", &p, cx));
         header = header.child(copy_button("viewer-copy-path", &p, cx));
         let entity = cx.entity().downgrade();
@@ -354,7 +382,7 @@ impl Render for Viewer {
         );
         let (body, footer, color): (_, SharedString, _) = match &mut view.read {
             None => (center("Reading file…", kit::Tone::Working, &p), "Reading".into(), p.info),
-            Some(Err(error)) => read_error(error, &p, cx),
+            Some(Err(error)) => read_error(error, show_editor, &p, cx),
             Some(Ok(doc)) => {
                 let body = if view.source {
                     if let Some(start) = doc.jump.take() {
@@ -521,7 +549,17 @@ fn folder_button(id: &'static str, p: &Palette, cx: &Context<Viewer>) -> gpui::S
         .render(p)
 }
 
-fn read_error(error: &str, p: &Palette, cx: &Context<Viewer>) -> (AnyElement, SharedString, gpui::Hsla) {
+fn editor_button(id: &'static str, p: &Palette, cx: &Context<Viewer>) -> gpui::Stateful<Div> {
+    let entity = cx.entity().downgrade();
+    kit::Button::new(id, "Open in editor")
+        .gel()
+        .on_click(move |_, cx| {
+            let _ = entity.update(cx, Viewer::open_editor);
+        })
+        .render(p)
+}
+
+fn read_error(error: &str, show_editor: bool, p: &Palette, cx: &Context<Viewer>) -> (AnyElement, SharedString, gpui::Hsla) {
     let (heading, detail, footer, tone, color) = match error {
         "not a text file" => ("Not a text file", Some("The viewer shows text and Markdown."), "Not shown", kit::Tone::Working, p.info),
         "file does not exist" => {
@@ -539,11 +577,16 @@ fn read_error(error: &str, p: &Palette, cx: &Context<Viewer>) -> (AnyElement, Sh
         .p(u(14.))
         .child(kit::alert(p, tone, heading.to_owned()))
         .children(detail.map(|detail| div().text_center().child(detail)))
-        .child(div().flex().flex_wrap().justify_center().gap(u(6.)).child(copy_button("viewer-error-copy", p, cx)).child(folder_button(
-            "viewer-error-folder",
-            p,
-            cx,
-        )));
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .gap(u(6.))
+                .children((show_editor && error == "not a text file").then(|| editor_button("viewer-error-editor", p, cx)))
+                .child(copy_button("viewer-error-copy", p, cx))
+                .child(folder_button("viewer-error-folder", p, cx)),
+        );
     (body.into_any_element(), footer.into(), color)
 }
 

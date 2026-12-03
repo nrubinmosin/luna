@@ -313,6 +313,7 @@ fn settings_waits_for_the_import_of_0_19s_choices(cx: &mut TestAppContext) {
     let settled = w.models.workspace.read_with(w.cx, |w, _| w.settled_prefs().cloned()).unwrap();
     let mut expected = imported;
     expected["frostedTitleBar"] = json!(false);
+    expected["editor"] = json!("");
     assert_eq!(serde_json::to_value(settled).unwrap(), expected);
 }
 

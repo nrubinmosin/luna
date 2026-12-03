@@ -12,6 +12,79 @@ fn file(name: &str) -> String {
     Path::new(root).join(name).into_os_string().into_string().unwrap()
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn editor_button_only_shows_when_configured_and_dispatches_only_on_click(cx: &mut TestAppContext) {
+    let scene = crate::demo::scenes().into_iter().find(|s| s.name == "viewer-markdown").unwrap();
+    let (host, _, inbox) = scene.host();
+    host.fail(cmd::OPEN_TEXT_FILE_EDITOR, Some("Editor not found."));
+    let models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
+    let viewer = models.viewer.clone();
+    let workspace = models.workspace.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| LunaWindow::new(models, window, cx));
+    let path = file("README.md");
+    cx.update(|window, cx| viewer.update(cx, |v, cx| v.open(path.clone(), None, window, cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("viewer-open-editor").is_none());
+    cx.update(|_, cx| {
+        workspace.update(cx, |w, cx| {
+            w.take_prefs(crate::panels::Prefs { editor: "code".into(), ..w.prefs().clone() }, cx);
+        })
+    });
+    cx.run_until_parked();
+    let button = cx.debug_bounds("viewer-open-editor").unwrap();
+    assert!(host.calls_of(cmd::OPEN_TEXT_FILE_EDITOR).is_empty());
+    cx.simulate_click(button.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(host.calls_of(cmd::OPEN_TEXT_FILE_EDITOR), vec![json!({ "path": path })]);
+    viewer.read_with(cx, |v, _| {
+        assert_eq!(v.view.as_ref().unwrap().notice.as_deref(), Some("Could not open in editor. Editor not found."));
+    });
+    cx.update(|_, cx| {
+        workspace.update(cx, |w, cx| {
+            w.take_prefs(crate::panels::Prefs { editor: String::new(), ..w.prefs().clone() }, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("viewer-open-editor").is_none());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn editor_opens_binary_from_both_actions_and_reports_host_refusal(cx: &mut TestAppContext) {
+    let scene = crate::demo::scenes().into_iter().find(|s| s.name == "viewer-binary-editor").unwrap();
+    let (host, _, inbox) = scene.host();
+    host.answer(cmd::OPEN_TEXT_FILE_EDITOR, serde_json::Value::Null);
+    let models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
+    let viewer = models.viewer.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| LunaWindow::new(models, window, cx));
+    let path = file("logo.png");
+    cx.update(|window, cx| viewer.update(cx, |v, cx| v.open(path.clone(), None, window, cx)));
+    cx.run_until_parked();
+    assert!(host.calls_of(cmd::OPEN_TEXT_FILE_EDITOR).is_empty());
+    for action in ["viewer-open-editor", "viewer-error-editor"] {
+        let at = cx.debug_bounds(action).unwrap().center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    }
+    assert_eq!(host.calls_of(cmd::OPEN_TEXT_FILE_EDITOR), vec![json!({ "path": path }); 2]);
+    viewer.read_with(cx, |v, _| assert!(v.view.as_ref().unwrap().notice.is_none()));
+
+    host.fail(cmd::READ_TEXT_FILE, Some("file does not exist"));
+    host.fail(cmd::OPEN_TEXT_FILE_EDITOR, Some("file does not exist"));
+    let missing = file("missing.md");
+    cx.update(|window, cx| viewer.update(cx, |v, cx| v.open(missing.clone(), None, window, cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("viewer-error-editor").is_none());
+    let at = cx.debug_bounds("viewer-open-editor").unwrap().center();
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(host.calls_of(cmd::OPEN_TEXT_FILE_EDITOR).last(), Some(&json!({ "path": missing })));
+    viewer.read_with(cx, |v, _| {
+        assert_eq!(v.view.as_ref().unwrap().notice.as_deref(), Some("Could not open in editor. file does not exist"));
+    });
+}
+
 #[gpui::test]
 fn viewer_links_only_use_the_local_reader_and_show_rejections(cx: &mut TestAppContext) {
     let host = FakeHost::new();

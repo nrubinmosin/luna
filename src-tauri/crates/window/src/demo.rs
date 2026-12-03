@@ -240,6 +240,9 @@ impl Scene {
         }
         crate::dialogs::demo::answer_all(&host);
         crate::viewer::demo::answer(&host, self.name);
+        if matches!(self.name, "viewer-editor" | "viewer-binary-editor" | "settings-editor") {
+            host.answer(crate::panels::cmd::WINDOW_PREFS, json!({ "editor": "code --reuse-window" }));
+        }
         if let Some((state, _)) = crate::state::WindowState::read(&self.kept["saved"]) {
             host.respond(cmd::PANE_REPOSITORY, move |arg| {
                 let Some(id) = arg["id"].as_str() else { return Value::Null };

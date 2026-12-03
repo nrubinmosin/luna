@@ -44,6 +44,7 @@ fn path(relative: &str) -> String {
 pub(crate) fn scenes() -> Vec<(&'static str, WindowAct)> {
     vec![
         ("viewer-markdown", |w, window, cx| w.demo_file(path("README.md"), None, window, cx)),
+        ("viewer-editor", |w, window, cx| w.demo_file(path("README.md"), None, window, cx)),
         ("viewer-markdown-source", |w, window, cx| w.demo_file(path("README.md"), Some(12), window, cx)),
         ("viewer-narrow-board", |w, window, cx| w.demo_file(path("README.md"), None, window, cx)),
         // The production sidebar is 232 px. Reserve the wider fixture for screenshots.
@@ -59,6 +60,7 @@ pub(crate) fn scenes() -> Vec<(&'static str, WindowAct)> {
         }),
         ("viewer-source", |w, window, cx| w.demo_file(path("src-tauri/src/library/reach.rs"), Some(42), window, cx)),
         ("viewer-binary", |w, window, cx| w.demo_file(path("docs/brand/logo.png"), None, window, cx)),
+        ("viewer-binary-editor", |w, window, cx| w.demo_file(path("docs/brand/logo.png"), None, window, cx)),
         ("viewer-missing", |w, window, cx| w.demo_file(path("docs/old-notes.md"), None, window, cx)),
     ]
 }
@@ -66,14 +68,19 @@ pub(crate) fn scenes() -> Vec<(&'static str, WindowAct)> {
 pub(crate) fn answer(host: &FakeHost, scene: &str) {
     let text_file = |text: &str| json!({ "text": text, "size": text.len(), "encoding": "UTF-8", "lineCount": text.lines().count() });
     match scene {
-        "viewer-markdown" | "viewer-markdown-source" | "viewer-narrow-board" | "viewer-stress-board" | "viewer-changed" => {
+        "viewer-markdown"
+        | "viewer-editor"
+        | "viewer-markdown-source"
+        | "viewer-narrow-board"
+        | "viewer-stress-board"
+        | "viewer-changed" => {
             host.answer(cmd::READ_TEXT_FILE, text_file(MARKDOWN));
         }
         "viewer-source" => {
             let text = include_str!("../../../../src/library/reach.rs");
             host.answer(cmd::READ_TEXT_FILE, text_file(text));
         }
-        "viewer-binary" => host.fail(cmd::READ_TEXT_FILE, Some("not a text file")),
+        "viewer-binary" | "viewer-binary-editor" => host.fail(cmd::READ_TEXT_FILE, Some("not a text file")),
         "viewer-missing" => host.fail(cmd::READ_TEXT_FILE, Some("file does not exist")),
         _ => {}
     }

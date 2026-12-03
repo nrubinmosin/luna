@@ -1,5 +1,7 @@
 //! Local text files for the window's viewer. The terminal has no launcher.
 
+mod editor;
+
 use crate::boundary::{self, AbsPath};
 use crate::held::Dir;
 use serde::Deserialize;
@@ -28,8 +30,8 @@ pub(super) fn read_watched(raw: &str) -> Result<luna_window::FileRead, String> {
     let path = checked_path(raw, true)?;
     let name = path.file_name().and_then(|p| p.to_str()).ok_or("not a regular file")?.to_owned();
     let (dir, bytes, modified, encoding) = without_drive_dialogs(|| {
-        let (_, dir) = hold_parent(&path)?;
-        let (bytes, modified, encoding) = text_bytes(viewer_file(&dir, &name)?)?;
+        let (dir, file) = hold_file(&path, &name)?;
+        let (bytes, modified, encoding) = text_bytes(file)?;
         Ok::<_, String>((dir, bytes, modified, encoding))
     })?;
     let size = bytes.len();
@@ -82,6 +84,24 @@ pub(super) fn read_watched(raw: &str) -> Result<luna_window::FileRead, String> {
 pub(super) fn open_text_file_folder(args: Value) -> Result<Value, String> {
     open_folder(args, crate::desktop::open_directory)?;
     Ok(Value::Null)
+}
+
+pub(super) fn open_text_file_editor(args: Value) -> Result<Value, String> {
+    let raw = file_path(args)?;
+    // Settings writes off-thread. Use the saved command only once all
+    // edits already handed to the writer have been attempted.
+    super::panels::prefs_writer().flush(super::panels::PREFS_DRAIN)?;
+    open_editor(&raw, |path| editor::launch(&editor::saved_command(&super::settings_file())?, path))?;
+    Ok(Value::Null)
+}
+
+fn open_editor(raw: &str, launch: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let path = checked_path(raw, true)?;
+    let name = path.file_name().and_then(|p| p.to_str()).ok_or("not a regular file")?;
+    let _held = without_drive_dialogs(|| hold_file(&path, name))?;
+    // The editor resolves the pathname again; the held file cannot be
+    // passed instead because the command needs a pathname argument.
+    launch(&path)
 }
 
 fn open_folder(args: Value, launch: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
@@ -190,6 +210,12 @@ fn bad_file(error: std::io::Error) -> String {
 fn hold_parent(path: &Path) -> Result<(&Path, Dir), String> {
     let parent = path.parent().ok_or("not a regular file")?;
     Ok((parent, hold_directory(parent)?))
+}
+
+fn hold_file(path: &Path, name: &str) -> Result<(Dir, File), String> {
+    let (_, dir) = hold_parent(path)?;
+    let file = viewer_file(&dir, name)?;
+    Ok((dir, file))
 }
 
 fn hold_directory(path: &Path) -> Result<Dir, String> {
@@ -319,6 +345,14 @@ mod tests {
             std::fs::write(&file, b"one\0two").unwrap();
             assert!(!check(&file));
             assert_eq!(read(&file).unwrap_err(), "not a text file");
+            let mut launched = false;
+            open_editor(file.to_str().unwrap(), |admitted| {
+                assert_eq!(admitted, file);
+                launched = true;
+                Ok(())
+            })
+            .unwrap();
+            assert!(launched, "binary files still reach the editor launcher");
             File::create(&file).unwrap().set_len(3 << 20).unwrap();
             assert!(read(&file).unwrap_err().contains("3145728 bytes"));
             assert!(read(&root).is_err());
@@ -328,6 +362,9 @@ mod tests {
             assert!(!check(&root));
             std::fs::write(&file, b"plain text").unwrap();
             assert!(check(&file));
+            for path in [&root, &root.join("missing.md")] {
+                assert!(open_editor(path.to_str().unwrap(), |_| panic!("a non-file reached the editor")).is_err());
+            }
             assert!(open_session_folder(json!({"path": file})).is_err(), "a file cannot reach the folder opener");
             let link = root.join("linked");
             #[cfg(unix)]
@@ -348,6 +385,7 @@ mod tests {
             assert!(open_session_folder(json!({"path": link.join("child")})).is_err(), "an ancestor link cannot reach the folder opener");
             std::fs::remove_dir(&folder_under_link).unwrap();
             assert!(open_folder(json!({ "path": link.join("notes.txt") }), |_| panic!("a reparse path reached the launcher")).is_err());
+            assert!(open_editor(link.join("notes.txt").to_str().unwrap(), |_| panic!("a linked path reached the editor")).is_err());
             #[cfg(windows)]
             std::fs::remove_dir(&link).unwrap();
             #[cfg(unix)]
@@ -403,6 +441,7 @@ mod tests {
             assert!(open_session_folder(json!({ "path": path })).is_err(), "{path} reached the file manager");
             assert!(read(Path::new(path)).is_err(), "{path}");
             assert!(open_folder(json!({ "path": path }), |_| panic!("a device or network path reached the launcher")).is_err());
+            assert!(open_editor(path, |_| panic!("a device or network path reached the editor")).is_err());
         }
         #[cfg(unix)]
         {
@@ -410,6 +449,7 @@ mod tests {
             for path in ["/net/host/notes.txt", "/Network/host/notes.txt", "/network/host/notes.txt", "//server/share/notes.txt"] {
                 assert!(checked_path(path, true).is_err(), "{path} reached the filesystem");
                 assert!(open_session_folder(json!({ "path": path })).is_err(), "{path} reached the file manager");
+                assert!(open_editor(path, |_| panic!("a network path reached the editor")).is_err());
             }
         }
         assert!(super::super::dispatch("open_file", json!({})).unwrap_err().contains("no command"));
