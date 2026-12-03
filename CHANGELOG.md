@@ -8,6 +8,18 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-03
+
+Every screen is redrawn to one design: Settings on one page, accounts
+as usage pills, a chat list that folds away, compact pane headers, a
+Library organized by account, and a viewer for files an agent points at.
+The changes are listed under 0.26.0, which was never published.
+
+### Fixed
+
+- The release build compiles the Library's Overview and layout problems
+  buttons. 0.26.0's build stopped on them, so 0.26.0 was never published.
+
 ## [0.26.0] - 2026-12-03
 
 Every screen is redrawn to one design: Settings on one page, accounts
@@ -2478,7 +2490,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.26.0...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.26.1...HEAD
+[0.26.1]: https://github.com/nrubinmosin/luna/compare/v0.26.0...v0.26.1
 [0.26.0]: https://github.com/nrubinmosin/luna/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/nrubinmosin/luna/compare/v0.24.1...v0.25.0
 [0.24.1]: https://github.com/nrubinmosin/luna/compare/v0.24.0...v0.24.1
