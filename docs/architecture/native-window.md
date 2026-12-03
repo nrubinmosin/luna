@@ -385,9 +385,10 @@ minimum is not but the small screens it is run on are (down to 683x400, a
 1366x800 screen at 200%), and what does not fit gathers under a "..." or the
 Menu instead of leaving the window: the title bar's Clear board and
 Auto-tile become rows of its Menu's list (same selectors, drawn once it is
-open). The status bar shortens the working and waiting chat labels and puts the
-update and CLI chips in a list over a "..." button. Account pills that no
-longer fit go into "+N".
+open). The status bar shortens the working, waiting, and background chat
+labels, hides zero idle and background counts, and puts the update and CLI
+chips in a list over a "..." button.
+Account pills that no longer fit go into "+N".
 
 The pane header uses the board's measured content width and current split
 share (`board/header.rs`). Helper labels shorten at 760 logical pixels.
@@ -847,7 +848,7 @@ black text; a count with nothing in it is a plain sunken reading.
 
 | Surface | From the host | Does |
 | --- | --- | --- |
-| Chat counts | `Workspace::shown_status`, using the core's session lifecycle where available | Dots count working, waiting, and resting chats. Waiting calls `Workspace::next_waiting`, as Ctrl+Shift+W does. |
+| Chat counts | `Workspace::shown_status`, using the core's session lifecycle where available | Dots count working, waiting, idle, and background chats. Waiting calls `Workspace::next_waiting` when the count is positive, as Ctrl+Shift+W does. |
 | Helper pills | `Workspace::helper_counts` over the core's helper list | The working pill opens the helpers popover for every chat. The waiting pill appears for pending questions and permissions and opens the Waiting tab. `kit::helper_pills` draws the two faces for the status bar and pane headers. |
 | Accounts | `list_accounts`, `account_limits` and `codex_limits`, and the Accounts window's refreshes (`Vitals::took_limits`). `agent_blocked_accounts` is read each round. The Accounts switch supplies its answer immediately and supersedes a pending poll. | Each provider gel holds the name, status dot and fullest reported limit. The bounded name uses an ellipsis. GPUI tooltips show every reported window as text lines. A width budget keeps whole pills in the bar and puts the remainder in a scrollable **+N** popover. |
 | Luna update | `update_check` once at start, `update://progress`, `update_download`, `update_install { generation, reason, anyway, core }`, `stop_all_sessions { core, confirmed }`, `update_called_off` | the chip and its confirmation, the bar's own panel, which the Settings' Update... opens too |
@@ -868,9 +869,13 @@ The status bar puts whole accounts under **+N** as space runs out. The
 helper pills keep their full labels. A long power label can shrink with an
 ellipsis and its full text on hover. The mockup's error count has no
 workspace-wide chat status to read. A pane shows its own launch or exit
-error. The mockup's Background pill represents helpers, whose turns now
-appear under Working or Waiting. With zero accounts the bar shows no account
-control. Both themes use the dark inset meter track from the mockup.
+error. The mockup's Background pill is labeled **N helpers** in the window
+and counts helpers with a running turn. The bar adds a fourth chat count
+for background jobs that keep running after a chat's turn ends. With zero
+accounts the bar shows no account control. Both themes use the dark inset
+meter track from the mockup.
+Pane headers label their helper pill **N working** because they have no chat
+counts beside it.
 The GPUI tooltip lists all reported windows with a two-unit countdown and
 local weekday and time. The pill uses one unit.
 

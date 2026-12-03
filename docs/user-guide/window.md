@@ -262,16 +262,18 @@ Clicking it opens the chat.
 
 The row along the foot of the native window says what Luna is doing and what
 needs you, and nothing in it moves: it changes only when something happens.
-In a window narrower than 800 px the chat counts say `work` and `wait`, and
-the update's and the CLIs' chips gather under a **...** button.
+In a window narrower than 800 px the chat counts say `work`, `wait`, and `bg`.
+Idle and background counts appear there only when positive. The update's
+and the CLIs' chips gather under a **...** button.
 
-- **Working, waiting, and idle chats**: how many chats are in each state.
-  The dots are colored when the count is positive. The counts go by what the core says
-  of each session, the same as the power popover: a session whose state is
-  not known yet (a shell or other program that is no CLI, with no hooks)
-  counts as working, as it keeps the PC awake. Click **waiting** to go to the next
-  chat that waits for you (Ctrl+Shift+W does the same).
-- **Background helpers**: the aqua pill counts the helpers with a turn
+- **Working, waiting, idle, and background chats**: the dots are colored when
+  the count is positive. A chat counts as background when its turn has ended
+  and its CLI still has a background job running. The counts follow the core:
+  a session whose state is unknown (such as a shell with no hooks) counts as
+  working, as it keeps the PC awake. While the core is disconnected, the
+  visible counts show zero. When there are waiting chats, click **waiting**
+  or press Ctrl+Shift+W to go to the next one.
+- **Helpers**: the aqua **N helpers** pill counts the helpers with a turn
   running and opens the list for all chats. The yellow **waiting for you**
   pill appears when a helper needs an answer or permission. Click it to
   open the Waiting tab. The status bar keeps both labels at narrow widths

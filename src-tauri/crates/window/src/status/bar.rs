@@ -18,6 +18,7 @@ use crate::kit::{self, Button, Tipped, cast, face, head, scroll, toggle};
 use crate::models::Models;
 use crate::scale::{self, u};
 use crate::selector::Selector;
+use crate::state::Status;
 use crate::theme::Palette;
 use crate::title_bar::NARROW_BELOW;
 use gpui::{
@@ -117,10 +118,17 @@ fn cli_text(cli: &CliStatus, compact: bool) -> Option<String> {
 /// The least the accounts' field is left before the CLIs' chips say less.
 const ACCOUNTS_MIN: f32 = 160.;
 const POWER_LABEL_MAX: f32 = 240.;
+const COUNT_DOT: f32 = 7.;
+const COUNT_GAP: f32 = 5.;
 
 /// The chat counts shorten at narrow widths. Helper pills keep their labels.
-fn count_words(narrow: bool) -> [&'static str; 2] {
-    if narrow { ["work", "wait"] } else { ["working", "waiting"] }
+fn count_words(narrow: bool) -> [&'static str; 3] {
+    if narrow { ["work", "wait", "bg"] } else { ["working", "waiting", "background"] }
+}
+
+fn helper_work_label(working: usize) -> String {
+    let word = if working == 1 { "helper" } else { "helpers" };
+    format!("{working} {word}")
 }
 
 /// About how wide a chip with `text` is, in pixels.
@@ -143,34 +151,45 @@ impl Render for StatusBar {
         // At 100%, as every width the bar adds up is (scale.rs `width`).
         let width = scale::width(window);
         let narrow = width < NARROW_BELOW;
-        let words = count_words(narrow);
+        let [work, wait, background] = count_words(narrow);
         let tips = kit::tips_on(window);
         let pad = if narrow { 6. } else { 10. };
         let gap = if narrow { 5. } else { 8. };
 
-        // The chat counts keep their shortcut to the next waiting chat.
         let count = |n: usize, fill: Hsla, label: String| {
-            div().flex().flex_none().items_center().gap(u(5.)).child(kit::dot(&p, if n > 0 { fill } else { p.text_dim }, 7.)).child(label)
-        };
-        let work_label = format!("{} {}", counts.working, words[0]);
-        let wait_label = format!("{} {}", counts.waiting, words[1]);
-        let idle_label = format!("{} idle", counts.idle);
-        let working = count(counts.working, p.info, work_label.clone());
-        let waiting = {
-            let ws = ws.clone();
             div()
-                .id("status-waiting")
-                .selector(|| "status-waiting".into())
+                .flex()
                 .flex_none()
-                .cursor_pointer()
-                .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.next_waiting(cx)))
-                .child(count(counts.waiting, p.attention, wait_label.clone()))
+                .items_center()
+                .gap(u(COUNT_GAP))
+                .child(kit::dot(&p, if n > 0 { fill } else { p.text_dim }, COUNT_DOT))
+                .child(label)
         };
-        let idle = count(counts.idle, p.ok, idle_label.clone());
+        let work_label = format!("{} {work}", counts.working);
+        let wait_label = format!("{} {wait}", counts.waiting);
+        let idle_label = (!narrow || counts.idle > 0).then(|| format!("{} idle", counts.idle));
+        let background_label = (!narrow || counts.background > 0).then(|| format!("{} {background}", counts.background));
+        let working = count(counts.working, p.info, work_label.clone());
+        let waiting = div()
+            .id("status-waiting")
+            .selector(|| "status-waiting".into())
+            .flex_none()
+            .when_clickable(counts.waiting > 0, move |d| {
+                d.rounded(u(kit::R_WELL))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.raise))
+                    .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.next_waiting(cx)))
+            })
+            .child(count(counts.waiting, p.attention, wait_label.clone()));
+        let idle = idle_label.as_ref().map(|label| count(counts.idle, p.ok, label.clone()).selector(|| "status-idle".into()));
+        let background = background_label.as_ref().map(|label| {
+            count(counts.background, kit::status_fill(&p, Status::Background).0, label.clone()).selector(|| "status-chat-background".into())
+        });
         let helpers = v.helpers();
-        let (helper_work_label, helper_wait_label) = helpers.labels(false);
+        let helper_work_label = helper_work_label(helpers.working);
+        let (_, helper_wait_label) = helpers.labels(false);
         let (helper_working, helper_waiting) = kit::helper_pills(&p, helper_work_label.clone(), helper_wait_label.clone(), true);
-        let background = {
+        let working_helpers = {
             let seam = seams.helpers.clone();
             div()
                 .id("status-background")
@@ -183,7 +202,7 @@ impl Render for StatusBar {
                     Some(seam) => seam(window, cx),
                     None => log::warn!("background helpers: their popover is not in this build yet"),
                 })
-                .tip(tips, &p, vec![format!("{} background helpers working", helpers.working).into()])
+                .tip(tips, &p, vec![format!("{} helpers working", helpers.working).into()])
                 .child(helper_working)
         };
         const WAITING_HELPERS: &str = "status-helpers-waiting";
@@ -198,12 +217,17 @@ impl Render for StatusBar {
                 .tip(tips, &p, vec![format!("{} helpers waiting for you", helpers.waiting).into()])
                 .child(pill)
         });
-        let counts_w = [&work_label, &wait_label, &idle_label, &helper_work_label]
+        // The narrow bar can budget the dots and their gaps directly.
+        let chat_count_overhead = if narrow { COUNT_DOT + COUNT_GAP } else { 18. };
+        let counts_w = [&work_label, &wait_label]
             .into_iter()
-            .chain(helper_wait_label.iter())
-            .map(|s| chip_w(s))
-            .sum::<f32>();
-        let count_slots = 4 + usize::from(waiting_helpers.is_some());
+            .chain(idle_label.iter())
+            .chain(background_label.iter())
+            .map(|label| label.chars().count() as f32 * CELL + chat_count_overhead)
+            .sum::<f32>()
+            + chip_w(&helper_work_label)
+            + helper_wait_label.as_deref().map_or(0., chip_w);
+        let count_slots = 3 + usize::from(idle.is_some()) + usize::from(background.is_some()) + usize::from(waiting_helpers.is_some());
 
         // The update, the CLIs' downloads, the power rule, in the order of
         // how rarely they speak.
@@ -288,7 +312,10 @@ impl Render for StatusBar {
             reserve = chip_w("…");
         }
         let activity_slots = chips.len() + usize::from(!hidden.is_empty());
-        let fixed = base + reserve + gap * (count_slots + activity_slots + 2) as f32;
+        let gaps = (count_slots + activity_slots + 2) as f32;
+        // On a narrow bar, give the power label room before shortening it.
+        let gap = if narrow { gap.min(((width - base - reserve - overflow_w - full_power_width) / gaps).max(1.)) } else { gap };
+        let fixed = base + reserve + gap * gaps;
         // Keep the full helper labels and the account overflow control in
         // reach. A long power reading can use less space and show its full
         // text on hover.
@@ -371,8 +398,9 @@ impl Render for StatusBar {
             .text_color(p.text)
             .child(working)
             .child(waiting)
-            .child(idle)
-            .child(background)
+            .children(idle)
+            .children(background)
+            .child(working_helpers)
             .children(waiting_helpers)
             .child(div().flex_1().min_w_0())
             .child(
@@ -761,3 +789,15 @@ trait WhenClickable: Sized {
 }
 
 impl<T: Sized> WhenClickable for T {}
+
+#[cfg(test)]
+mod tests {
+    use super::helper_work_label;
+
+    #[test]
+    fn helper_pill_uses_singular_for_one() {
+        assert_eq!(helper_work_label(0), "0 helpers");
+        assert_eq!(helper_work_label(1), "1 helper");
+        assert_eq!(helper_work_label(2), "2 helpers");
+    }
+}

@@ -65,6 +65,7 @@ pub struct Counts {
     pub working: usize,
     pub waiting: usize,
     pub idle: usize,
+    pub background: usize,
 }
 
 /// What the update's confirmation tells the person of the sessions, and the
@@ -597,7 +598,9 @@ impl Vitals {
                 Status::Working => counts.working += 1,
                 Status::Waiting => counts.waiting += 1,
                 Status::Resting => counts.idle += 1,
-                Status::Background | Status::NoCore => {}
+                Status::Background => counts.background += 1,
+                // Without a core, the chat's current state is unknown.
+                Status::NoCore => {}
             }
         }
         let helpers = if self.core_up(cx) && ws.helpers_known() { ws.helper_counts(None) } else { HelperCounts::default() };
