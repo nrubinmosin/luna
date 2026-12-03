@@ -373,7 +373,7 @@ pub(crate) fn codex_git_envs(sandbox: &str) -> Vec<(&'static str, String)> {
 /// so once.
 pub(crate) fn codex_hook_curl() -> Option<String> {
     static ASKED: std::sync::Mutex<BTreeMap<std::path::PathBuf, CurlVerdict>> = std::sync::Mutex::new(BTreeMap::new());
-    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = Instant::now() + CURL_LOOK;
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     let found = pick_curl(curl_dirs(), deadline, |path, stamp| {
         curl_new_enough(&mut asked, path, stamp, deadline, |left| {
@@ -390,6 +390,13 @@ pub(crate) fn codex_hook_curl() -> Option<String> {
     }
     found
 }
+
+/// How long a launch looks for its curl, and how long one probe of a curl
+/// may run. Tests run many probes at once on a loaded CI runner, where a cold
+/// `curl --version` can outlast a launch's budget and a miss is kept for 30 s,
+/// so their own builds wait longer; a launch keeps its short budget.
+const CURL_LOOK: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 30 } else { 3 });
+const CURL_PROBE: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 20 } else { 1 });
 
 /// The folders a chat's curl is looked for in, in order.
 fn curl_dirs() -> Vec<std::path::PathBuf> {
@@ -498,7 +505,7 @@ fn curl_new_enough(
             Some(_) => {}
         }
     }
-    let left = deadline.saturating_duration_since(now).min(std::time::Duration::from_secs(1));
+    let left = deadline.saturating_duration_since(now).min(CURL_PROBE);
     if left.is_zero() {
         return false;
     }
@@ -1150,13 +1157,13 @@ mod tests {
         }
         let mut asked = BTreeMap::new();
         let expired = Instant::now();
-        let deadline = expired + Duration::from_secs(3);
+        let deadline = expired + CURL_PROBE + Duration::from_secs(2);
         let stamp = || CurlStamp::read(&path).unwrap();
         let before = stamp();
         let unexpected = |_| panic!("a probe ran outside its budget or during cooldown");
         assert!(!curl_new_enough(&mut asked, &path, stamp(), expired, unexpected));
         assert!(!curl_new_enough(&mut asked, &path, stamp(), deadline, |left| {
-            assert_eq!(left, Duration::from_secs(1));
+            assert_eq!(left, CURL_PROBE);
             false
         }));
         assert!(!curl_new_enough(&mut asked, &path, stamp(), deadline, unexpected));
