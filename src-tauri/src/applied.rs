@@ -77,8 +77,6 @@ items! {
         "The Git worktree box: the CLI works in a checkout of its own.";
     Fullscreen = "claude.fullscreen", Runtime,
         "Claude Code draws on the alternate screen with its own scrollback, as Luna's terminal wants, whatever the account's settings say: asked for at every start, nothing written into the account.";
-    ClaudeAutoScroll = "claude.auto-scroll", Runtime,
-        "Keep Claude Code's fullscreen transcript where you scrolled after a Luna delivery or your own submission.";
     TuiSettings = "codex.tui-settings", Runtime,
         "Codex's TUI is told, at every start and nothing written into the account, to raise no desktop notification (Luna says when a chat waits).";
     CopyOnSelect = "copy-on-select", UserAction,

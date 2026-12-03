@@ -337,10 +337,10 @@ pub(crate) fn claude_hooks_applied() -> Option<&'static str> {
     crate::pty::codex_hook_curl().map(|_| "hooks in --settings <settings-file>; their URL in LUNA_HOOK_URL, not shown")
 }
 
-/// Every Claude Code settings file turns auto-scroll off and denies the
-/// file tools access to Luna's `core/` folder.
+/// Every Claude Code settings file denies the file tools access to Luna's
+/// `core/` folder.
 pub(crate) fn claude_settings_alone() -> serde_json::Value {
-    serde_json::json!({ "autoScrollEnabled": false, "permissions": { "deny": ["Read(//<core-dir>/**)"] } })
+    serde_json::json!({ "permissions": { "deny": ["Read(//<core-dir>/**)"] } })
 }
 
 /// `claude_settings_alone` and, for a session that draws into a terminal (a

@@ -310,7 +310,6 @@ impl PropertyScrub {
                         .map(|v| self.clean(v))
                         .unwrap_or(REDACTED),
                     Item::ConversationId => item.value.strip_prefix("--session-id ").map(|v| self.id(v)).unwrap_or(REDACTED),
-                    Item::ClaudeAutoScroll => "autoScrollEnabled=false",
                     Item::ActivityHooks => "Enabled for this launch",
                     Item::LunaTools => "Luna server enabled",
                     Item::HelperMcpAlone => "Account connectors disabled",
@@ -379,15 +378,10 @@ mod tests {
             ("LUNA_MCP_TOKEN", "hub-token".into()),
             (crate::codex::hooks::HOOK_URL_ENV, "http://127.0.0.1/hook/chat/hook-secret".into()),
         ];
-        let applied = PropertyScrub::new(&env).settings(&[
-            Item::LunaTools.with("abc-key hub-token hook-secret"),
-            Item::Constraints.with("prompt text"),
-            Item::ClaudeAutoScroll.with("autoScrollEnabled=false in --settings"),
-        ]);
+        let applied = PropertyScrub::new(&env)
+            .settings(&[Item::LunaTools.with("abc-key hub-token hook-secret"), Item::Constraints.with("prompt text")]);
         assert_eq!(applied[0].value, "Luna server enabled");
         assert_eq!(applied[1].value, REDACTED);
-        assert!(applied[2].value.contains("autoScrollEnabled=false"));
-        assert!(applied[2].why.contains("where you scrolled"));
     }
 
     #[test]

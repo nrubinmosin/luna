@@ -106,7 +106,6 @@ pub fn answer_all(host: &FakeHost) {
                 ],
                 "applied": [
                     { "key": "permission-mode", "group": "runtime", "value": "default", "why": "Chosen in the new chat dialog." },
-                    { "key": "claude.auto-scroll", "group": "runtime", "value": "autoScrollEnabled=false", "why": "Keep the transcript where you scrolled after a submission." },
                     { "key": "luna-tools", "group": "mcp", "value": "Token in LUNA_MCP_TOKEN", "why": "Luna's MCP server was enabled for this chat." },
                     { "key": "role.layers", "group": "library", "value": "Account instructions and chat additions", "why": "The library gives this chat its instructions." }
                 ]

@@ -192,7 +192,6 @@ pub(crate) fn settings_applied(
         applied.push(Item::ActivityHooks.with(format!("hooks in --settings {path}; their URL in {env}, not shown")));
     }
     applied.push(Item::CoreReadDeny.with(format!("permissions.deny {} in --settings {path}", claude_read_deny(core, cfg!(windows)))));
-    applied.push(Item::ClaudeAutoScroll.with("autoScrollEnabled=false in --settings"));
     if let Some(notes) = notes {
         applied.push(Item::NotesDir.with(format!("permissions.allow {} in --settings {path}", read_rule(notes, cfg!(windows)))));
     }
@@ -428,7 +427,7 @@ pub(crate) fn status_hook(curl: &str) -> serde_json::Value {
 
 /// `claude_settings_file`'s settings: the session's hooks, run by `curl`, the
 /// skills and instructions it does not get (the account's, and the other
-/// memory `memory_excludes` names), auto-scroll off, `FULLSCREEN` for a session
+/// memory `memory_excludes` names), `FULLSCREEN` for a session
 /// that draws into a terminal (no `helper`, which has none), and `core`, Luna's `core/`,
 /// denied to its file tools: the core's own folder,
 /// no session's business, though nothing in it has let anyone in since the
@@ -441,7 +440,6 @@ pub(crate) fn claude_settings(
     helper: Option<HelperSettings>,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut settings = serde_json::Map::new();
-    settings.insert("autoScrollEnabled".into(), false.into());
     settings.insert("permissions".into(), serde_json::json!({ "deny": [claude_read_deny(core, cfg!(windows))] }));
     if helper.is_none() {
         settings.insert("tui".into(), FULLSCREEN.into());
