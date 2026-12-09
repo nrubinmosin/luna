@@ -7,6 +7,7 @@ use super::*;
 #[cfg(target_os = "linux")]
 pub(super) mod os {
     use super::Proc;
+    use std::io;
 
     pub fn pids() -> Option<Vec<i32>> {
         let dir = std::fs::read_dir("/proc").ok()?;
@@ -19,18 +20,30 @@ pub(super) mod os {
     }
 
     pub fn parse_stat(pid: i32, stat: &str) -> Option<Proc> {
+        parse_state(pid, stat).flatten()
+    }
+
+    /// An invalid stat is not evidence that the process is gone.
+    pub fn inspect_start(pid: i32) -> io::Result<Option<u64>> {
+        let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+        parse_state(pid, &String::from_utf8_lossy(&stat))
+            .map(|state| state.map(|proc| proc.started))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid process stat"))
+    }
+
+    fn parse_state(pid: i32, stat: &str) -> Option<Option<Proc>> {
         // The name is in parentheses and may hold anything, those included.
         let (name, rest) = stat.split_once('(')?.1.rsplit_once(')')?;
         let mut fields = rest.split_ascii_whitespace();
         if matches!(fields.next()?, "Z" | "X" | "x") {
-            return None;
+            return Some(None);
         }
         let parent = fields.next()?.parse().ok()?;
         let group = fields.next()?.parse().ok()?;
         let session = fields.next()?.parse().ok()?;
         // Field 22 of proc(5); those were 3 to 6.
         let started = fields.nth(15)?.parse().ok()?;
-        Some(Proc { pid, parent, group, session, started, name: name.to_string() })
+        Some(Some(Proc { pid, parent, group, session, started, name: name.to_string() }))
     }
 
     /// One the same user may read, which leaves out whatever changed user.
@@ -84,9 +97,7 @@ pub(super) mod os {
             let fd = libc::syscall(libc::SYS_pidfd_open, p.pid, 0);
             if fd < 0 {
                 // A kernel before 5.3: as close to the signal as it gets.
-                return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS)
-                    && same_member()
-                    && libc::kill(p.pid, which) == 0;
+                return io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) && same_member() && libc::kill(p.pid, which) == 0;
             }
             let sent = same_member() && libc::syscall(libc::SYS_pidfd_send_signal, fd, which, std::ptr::null::<libc::siginfo_t>(), 0) == 0;
             libc::close(fd as i32);

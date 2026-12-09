@@ -43,6 +43,37 @@ not compile at startup) has started nothing: `luna_window::run` returns why,
 and lib.rs `run` logs it and ends the launch; a core already running runs on
 with its sessions. On macOS gpui ends the process as it quits.
 
+### Linux guest relay
+
+`docker exec -i -u agent <container> <absolute exe> relay` runs the Linux
+executable without opening a window. The directory containing that executable
+is the guest data directory, with `luna.log` beside it. The relay reads private
+`core/core.json` there. It validates the endpoint name and matches a live
+process's boot ID and start ticks, then checks the socket's OS-reported
+server PID before forwarding any bytes. Missing or demonstrably stale
+discovery allows a start. Missing or unreadable identity for a live PID,
+or an invalid, unreachable, or mismatched endpoint, is an error, not a
+reason to replace the core. Concurrent starts use the
+same core singleton lock. The relay neither speaks protocol 1 nor retires
+a core.
+
+The new core inherits the guest identity and confinement. Its process group
+is separate, and all three standard streams go to the null device, so the
+core cannot hold the Docker exec pipes open. Relay stdout carries only the
+existing framed protocol, and errors go to stderr. The core applies its
+normal OS peer admission to the relay before reading the host's hello.
+Startup and the first response have finite deadlines, and the relay
+validates the first response header before writing it to stdout. The relay
+uses bounded buffers in both directions. On EOF it drains readable bytes
+from both sides, including queued output from a core that is still open.
+It waits for an already-started frame only within the drain deadline.
+Bytes that cannot drain or a frame that ends partway are reported as
+truncation on stderr and the relay exits unsuccessfully.
+If a destination closes before taking its pending bytes, the relay records
+that failure but still drains the other direction within the same deadline.
+Closing the relay does not ask the core to stop. Active sessions remain on
+the guest core and can be reattached using the usual session backlog.
+
 ## The crate and its host
 
 The window is a crate of its own, `luna-window` (`src-tauri/crates/window/`),

@@ -185,6 +185,39 @@ B1 is not reused.
 
 ### B2. Window process to core process (the core's endpoint, `endpoint/`, `ipc.rs`), and the window's own commands (`native.rs`)
 
+The Linux guest's `luna relay` is a stdio transport for an already authorized
+guest exec. It opens no listener and uses no discovery credential. Its
+guest-local socket is held to the same server PID check as the native window
+(`corelink::connect_verified`). Before connecting, the relay validates the
+endpoint name and matches the live process's kernel boot ID and start ticks
+against private, bounded discovery. Readable evidence of a reused PID
+counts as stale even if signaling that process would be refused. A missing
+or unreadable live identity or a wrong server PID sends no bytes and does
+not trigger a replacement. A stale record or no record allows
+a core start under the existing singleton lock. The server still checks the
+connecting process's OS facts before reading the hello. That process is the
+relay, not the host client. A process confined inside the guest does not
+become less confined by invoking the relay directly. An actor already able
+to launch an admitted guest exec with its own stdio can speak the core
+protocol through the relay, just as an admitted local peer can (R3). Host-side
+selection and handling of guest data are outside this entry point.
+
+The core's existing first-frame bound and admission deadline still apply.
+The relay adds bounded startup and first-response deadlines and fixed-size
+buffers in both directions. It refuses an invalid first response header
+without writing any of it. On EOF it drains readable bytes in both
+directions with a deadline and checks for unfinished frame boundaries,
+even when only one side closed. A failed write stops reads only in that
+direction and reports the error after draining the other direction within
+the same deadline. An unfinished drain or incomplete frame reports
+truncation on stderr and exits unsuccessfully. Tests cover invalid
+discovery and endpoint names, missing
+identity, PID reuse across UIDs, wrong server PID, invalid and partial
+hello headers, and drain success and truncation under backpressure. The
+Linux process test holds two contenders before startup, checks one core
+and EOF on both detached stdout pipes, and reattaches to the same live
+session.
+
 The pane header's `pane_repository` and `open_pane_folder` are window-owned
 calls (`native/pane_folder.rs`). A call supplies a chat ID. The host resolves
 the saved launch folder and any CLI-reported worktree from that chat's
@@ -285,6 +318,13 @@ handing over a helper clears the old time. The MCP authorization matrix
 continues to use the existing token, caller, and subtree checks.
 
 ### B4. Core to CLI child processes (`pty/`, `background/`)
+
+Guest core startup from `relay.rs` uses the running executable and fixed
+arguments, with no shell or privilege change. It strips inherited session
+variables, separates the core process group, and sends core stdin, stdout,
+and stderr to the null device. The relay does not hold a session job, transfer
+CLI credentials, or change either provider's launch rules. Losing the relay
+does not stop the core or its sessions.
 
 Provider account admission uses structured Claude Code evidence from the
 bound session's transcript or assistant stream. A hook alone cannot change

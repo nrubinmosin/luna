@@ -80,6 +80,8 @@ mod ties;
 // and the rest of the crate keeps its `crate::keeper::X` paths.
 pub use job::*;
 pub use process::*;
+#[cfg(target_os = "linux")]
+pub(crate) use system::os::{boot_id as kernel_boot_id, inspect_start};
 use system::*;
 #[cfg(test)]
 use testkit::*;

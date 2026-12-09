@@ -19,7 +19,7 @@ use std::path::PathBuf;
 /// loopback TCP and a token in `core.json` (corelink/v1.rs).
 pub const PROTO: u32 = 2;
 /// Room for a session's whole scrollback in one frame, and no more.
-const MAX_FRAME: usize = 8 << 20;
+pub(crate) const MAX_FRAME: usize = 8 << 20;
 
 /// Window → core, answered by a RES with the same id.
 pub const REQ: u8 = 1;
@@ -138,6 +138,14 @@ pub struct Discovery {
     /// often some other program's, and only this tells the two apart without
     /// a connect that has to time out.
     pub created_ms: u64,
+    /// The relay requires a boot-scoped Linux process start count for a live
+    /// endpoint. Older discovery is still readable by the native window.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ticks: Option<u64>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     pub proto: u32,
     /// The endpoint's name (endpoint.rs `fresh_name`).
     pub endpoint: String,
@@ -285,7 +293,16 @@ mod tests {
     /// and where it listens. A field added here is a decision, not a detail.
     #[test]
     fn discovery_carries_no_credential() {
-        let d = Discovery { pid: 42, created_ms: 7, proto: PROTO, endpoint: crate::endpoint::fresh_name() };
+        let d = Discovery {
+            pid: 42,
+            created_ms: 7,
+            #[cfg(target_os = "linux")]
+            start_ticks: None,
+            #[cfg(target_os = "linux")]
+            boot_id: None,
+            proto: PROTO,
+            endpoint: crate::endpoint::fresh_name(),
+        };
         let written: serde_json::Value = serde_json::to_value(&d).unwrap();
         let keys: Vec<&str> = written.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(keys, ["pid", "createdMs", "proto", "endpoint"]);

@@ -248,6 +248,10 @@ fn run() {
     let found = Discovery {
         pid: std::process::id(),
         created_ms: crate::procs::created_ms(std::process::id()).unwrap_or(0),
+        #[cfg(target_os = "linux")]
+        start_ticks: crate::procs::started_of(std::process::id()),
+        #[cfg(target_os = "linux")]
+        boot_id: crate::keeper::kernel_boot_id(),
         proto: ipc::PROTO,
         endpoint: endpoint.clone(),
     };

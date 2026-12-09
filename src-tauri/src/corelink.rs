@@ -596,12 +596,12 @@ fn discover() -> Option<Found> {
     Found::parse(&std::fs::read(ipc::discovery_file()).ok()?)
 }
 
-/// Connects to the core `found` names and says hello. The endpoint's server
+/// Connects to the core `found` names without saying hello. The endpoint's server
 /// must be the process the file names, or nothing is said: a name served by
 /// anyone else (one who took it while it was free) learns nothing, and the
 /// window opens it for identification only, so it can act as nobody.
-fn hello(found: &Discovery, role: &str) -> io::Result<(Stream, Welcome)> {
-    let mut stream = Stream::connect(&found.endpoint, CONNECT_WAIT)?;
+pub(crate) fn connect_verified(found: &Discovery, within: Duration) -> io::Result<Stream> {
+    let stream = Stream::connect(&found.endpoint, within)?;
     let server = stream.server_pid()?;
     if server != found.pid {
         return Err(io::Error::new(
@@ -609,6 +609,11 @@ fn hello(found: &Discovery, role: &str) -> io::Result<(Stream, Welcome)> {
             format!("the core's endpoint is served by pid {server}, not by the core's pid {}", found.pid),
         ));
     }
+    Ok(stream)
+}
+
+fn hello(found: &Discovery, role: &str) -> io::Result<(Stream, Welcome)> {
+    let mut stream = connect_verified(found, CONNECT_WAIT)?;
     stream.set_read_timeout(Some(HELLO_WAIT))?;
     let args = serde_json::to_value(Hello {
         proto: ipc::PROTO,
@@ -1753,7 +1758,16 @@ mod tests {
         // came and went before it was waited for is no client at all.
         std::thread::sleep(Duration::from_millis(300));
         // This process serves it; the file names another.
-        let found = Discovery { pid: std::process::id() + 1, created_ms: 0, proto: ipc::PROTO, endpoint: name };
+        let found = Discovery {
+            pid: std::process::id() + 1,
+            created_ms: 0,
+            #[cfg(target_os = "linux")]
+            start_ticks: None,
+            #[cfg(target_os = "linux")]
+            boot_id: None,
+            proto: ipc::PROTO,
+            endpoint: name,
+        };
         let err = hello(&found, "ui").err().expect("refused");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
         let got = heard.recv_timeout(Duration::from_secs(10)).expect("the server saw the connection");

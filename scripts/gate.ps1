@@ -156,7 +156,7 @@ cargo clippy --locked -p luna-window --features shots --all-targets -- -D warnin
         Run   = {
             Invoke-LinuxCargo 'cargo test' $build $images.linux @'
 cargo clean --locked -p luna -p luna-window
-cargo test --locked --workspace --lib --bins
+cargo test --locked --workspace --lib --bins --tests
 '@
         }
     }

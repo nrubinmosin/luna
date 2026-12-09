@@ -49,6 +49,7 @@ mod power;
 mod procs;
 mod provider;
 mod pty;
+mod relay;
 mod runtime;
 mod secret;
 mod settings;
@@ -82,7 +83,8 @@ pub(crate) fn background() -> bool {
 pub fn run() {
     // The exit watcher, the keeper and the core are this same exe; none may
     // become a second Luna window.
-    if lifecycle::watch_from_args()
+    if relay::from_args()
+        || lifecycle::watch_from_args()
         || procs::keeper_from_args()
         || coreproc::from_args()
         || coreproc::fingerprint_from_args()
