@@ -112,19 +112,20 @@ engine's socket for Docker inside it.
   `FROM env-luna`.
 - **Container.** It runs as `agent` (uid 1000) with group `0` for the engine
   socket. No capabilities, and no host bind mounts beyond the socket.
-- **Guarding the socket.** Sessions in an environment, and only they, get two
-  things from the core inside it:
-  - **An instruction layer**, through the per-chat instructions Luna already
-    gives each CLI. Without the operator's explicit yes, a session does not:
-    - bind-mount host paths;
-    - start privileged containers, or add capabilities or devices;
-    - use the host's network or PID namespace;
-    - change or remove containers, networks, volumes or images that its
-      environment did not create (Luna labels what it creates).
-  - **A pre-tool hook** that asks for confirmation before a shell command
-    matching those patterns.
+- **Guarding the socket.** Sessions in an environment, and only they, get a
+  pre-tool hook from the core inside it. It stops a shell command that would:
+  - bind-mount a host path;
+  - start a privileged container, or add capabilities or devices;
+  - use the host's network or PID namespace;
+  - change or remove a container, network, volume or image that the
+    environment did not create (Luna labels what it creates).
 
-  Native sessions get neither.
+  The hook asks for confirmation where the CLI's hooks can ask. Where they
+  can only block, its message tells the session to get the operator's
+  explicit yes and retry. Sessions are not told that they run in an
+  environment or what lies behind the socket: the hook enforces the rule, and
+  what a session does not know about the host, hostile content in its context
+  cannot use. Native sessions get no hook.
 - **Link.** The window runs `docker exec -i -u agent <name>-luna luna relay`.
   The relay connects to the core's endpoint under the existing peer admission
   ([ADR-0021](0021-core-endpoint-by-os-identity.md)), starting the core if none
@@ -145,9 +146,11 @@ engine's socket for Docker inside it.
   engine with its image cache.
 - **Accepted risk.** Through the socket, a session can still reach every
   folder in Docker Desktop's file sharing list, and every container on the
-  engine. Only the instruction layer and the hook stand in the way. They stop
-  a model's mistake, not a session steered by hostile content (prompt
-  injection). Containers can also reach services on the host's loopback.
+  engine. Only the hook stands in the way. It sees the commands a session
+  runs, not those a script it starts runs (a Makefile calling `docker run`).
+  It stops a model's mistake, not a session steered by hostile content
+  (prompt injection). Containers can also reach services on the host's
+  loopback.
   Rootless Podman remains the option if this risk becomes unacceptable.
 - **Owed in the window.** Work it now does on local files moves behind core
   commands, so it can act on a remote core:
