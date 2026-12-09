@@ -23,6 +23,9 @@ mod desktop;
 mod elevation;
 mod emit;
 mod endpoint;
+// Used by the Docker environment provisioner.
+#[allow(dead_code)]
+mod environments;
 // build.rs stamps the binary with it; compiled here for its tests.
 #[cfg(test)]
 mod fingerprint;
@@ -50,6 +53,7 @@ mod procs;
 mod provider;
 mod pty;
 mod relay;
+mod release_signature;
 mod runtime;
 mod secret;
 mod settings;

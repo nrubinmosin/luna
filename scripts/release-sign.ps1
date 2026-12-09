@@ -1,6 +1,6 @@
 #Requires -Version 7.4
-# Signs a release's installer for the updater and puts the signature into its
-# latest.json, apart from the build. The build runs every dependency's build
+# Signs a release's installer and Linux environment core, and puts the
+# installer signature into latest.json. The build runs every dependency's build
 # scripts and proc-macros, and any of them could read a key it was handed; so
 # the build signs nothing (build-windows.ps1), and the key only ever reaches
 # the system's OpenSSL 3 and the release scripts here: no dependency's code, no
@@ -30,7 +30,10 @@
 # src-tauri/updater.json, or, for the release that brings a new key in, the
 # old one installed copies hold, which -TrustedPubkey (or
 # LUNA_UPDATER_TRUSTED_PUBKEY) gives, as updater.json had it; `embedded`, or
-# nothing, means the embedded one. A key installed copies would refuse stops
+# nothing, means the embedded one. For a bridge, the Linux core instead uses
+# -LinuxCoreKey (or LUNA_CORE_SIGNING_PRIVATE_KEY), the key the bridge embeds.
+# Its password, if any, is LUNA_CORE_SIGNING_PRIVATE_KEY_PASSWORD.
+# A key installed copies would refuse stops
 # the release here, before anything is signed. -RequireTrustedPubkey, which
 # the workflow passes, refuses an empty value (Resolve-TrustedPubkey says why).
 # The OpenSSL is /usr/bin/openssl, or on Windows the one Git for Windows
@@ -39,6 +42,7 @@ param(
     [Parameter(Mandatory)][string]$Dir,
     [Parameter(Mandatory)][string]$Version,
     [string]$UpdaterKey = $env:LUNA_UPDATER_KEY,
+    [string]$LinuxCoreKey,
     [string]$TrustedPubkey = $env:LUNA_UPDATER_TRUSTED_PUBKEY,
     [switch]$RequireTrustedPubkey,
     [switch]$Throwaway
@@ -50,5 +54,5 @@ if ($Throwaway) {
     Invoke-ReleaseSign -Dir $Dir -Version $Version -Throwaway
 } else {
     $trusted = Resolve-TrustedPubkey $TrustedPubkey -Required:$RequireTrustedPubkey
-    Invoke-ReleaseSign -Dir $Dir -Version $Version -UpdaterKey $UpdaterKey -TrustedPubkey $trusted
+    Invoke-ReleaseSign -Dir $Dir -Version $Version -UpdaterKey $UpdaterKey -LinuxCoreKey $LinuxCoreKey -TrustedPubkey $trusted
 }

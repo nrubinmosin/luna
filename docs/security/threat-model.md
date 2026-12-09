@@ -521,6 +521,34 @@ update and again before starting Setup. A refusal at download leaves the
 workspace and its sessions alone. An update-mode Setup refusal tells the
 person to start Luna again if an earlier version already stopped sessions.
 
+The Linux environment executable crosses B6 independently of the Windows
+installer and does not change `latest.json` or installer admission. For
+local releases its fresh host-created output is a sibling of the Windows
+export, not a path inside it that build code can redirect. The output's
+whole path is checked for links before Docker mounts it. An anonymous target
+volume isolates compiled dependencies from previous releases and test builds.
+The Cargo registry still has the shared-cache residual described above.
+The local release writes Linux notices in a separate directory never mounted
+by the builders. It takes only the checked executable from the Linux build
+output into the bundle, with links refused even on `-SkipBuild`. Tests in
+`release-lib.test.ps1` leave links at both names and check that the host
+targets are unchanged.
+
+| STRIDE | Threat | Status |
+| --- | --- | --- |
+| S, T | Replay a different release, architecture or artifact purpose | The host constructs the GitHub release URL from its compiled version and the only supported target, Linux x86-64. The ELF header, public key, framed digest and exact trusted-comment fields must pass (`environments/artifact.rs`). The signed bytes are a fixed purpose domain followed by SHA-256 of the file, not raw executable bytes. Even 0.19's check with signed versions optional rejects a core signature on a raw file. Installer and image-purpose claims cannot authenticate a core, and `latest.json` is never consulted. Tests: `exact_release_only`, `rejects_installer_signature`, `rejects_wrong_target`, `refuses_wrong_key_bad_claims_and_truncated_bodies`, `a_linux_core_signature_is_not_an_installer_signature_even_in_0_19`. |
+| T, I, D | Replace or redirect the cache, race a second download, or make the host read an unbounded asset | Downloaded signature and body are bounded, with connect, read and total deadlines. A held directory rejects links at the data root and cache folder, and names are opened relative to its handle. A private regular file of one name holds signature and bytes, replaced as one record after verification. A failed transfer cannot replace a verified record. Both cache reads and the exact byte snapshot returned for copying are checked. Test-only staging accepts a plain, owned file immediately beneath the held staging folder, and the guest Welcome must match the host version and fingerprint, which includes test flavor. Tests: `rechecks_cached_bytes`, `failed_download_preserves_verified_copy`, `cannot_read_a_hard_link_as_cache` and `test_override_stays_in_its_staging_directory_and_guest_must_match`. A process of the same OS identity remains outside this guarantee (R3). |
+| T, E | Leak the updater key or create an unusable key rotation | The Linux loader check stays in the no-secret build. Only the protected sign job on GitHub checks and signs the bundle with system OpenSSL, without running any artifact. It deterministically signs and verifies both purposes. A bridge signs the installer with the old trusted key and the core with the newly embedded key. Tag dry runs still require the protected sign job, and local dry runs use their configured keys. Branch dry runs use only a throwaway key. The B6 build-code and R7 key-compromise residuals apply to the core too. |
+
+Luna reclaims stale Linux cache partials on acquire, even on a cache hit.
+It recognizes only the generated partial names and works through held
+handles. On Windows deletion cannot open a partial the writer still holds
+without delete sharing. On Unix both writing and cleanup use an exclusive
+file lock. The verified record is not a partial. The cache is also a known
+Luna-owned path for whole-install ACL repair. On Luna 0.19 the cryptographic
+check would accept the small framed digest itself, but the Windows installer
+parser rejects it as neither an EXE, MSI, nor ZIP.
+
 ### B7. Core to vendor CLI releases (managed CLI downloads)
 
 Luna downloads and runs its own copy of each CLI (`cli.rs`): Claude Code from

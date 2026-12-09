@@ -86,22 +86,20 @@ function Set-ReleaseVersion([string]$Version, [string]$Root = $RepoRoot) {
     foreach ($edit in $edits) { [IO.File]::WriteAllText($edit.Path, $edit.Text, $utf8) }
 }
 
-# What a run of the release workflow makes of the ref it runs on. A v* tag is
-# the release of that version: signed, and drafted on GitHub unless the run is
-# a dry run. Any other ref may only be a dry run, and builds unsigned: the
-# signing key is kept for v* tags (the `release` environment, docs/releasing.md).
+# A v* tag uses the protected release signing job, even in a dry run.
+# Only a non-dry run can attest or draft a release.
 function Get-ReleasePlan([string]$Ref, [string]$Version, [bool]$DryRun) {
     if ($Ref.StartsWith('refs/tags/')) {
         $tag = $Ref.Substring('refs/tags/'.Length)
         if ($tag -cne "v$Version") {
             throw "tag $tag does not name the version the version files hold, ${Version} (tag v$Version)"
         }
-        return [pscustomobject]@{ Tag = $tag; Signed = $true; Publish = -not $DryRun }
+        return [pscustomobject]@{ Tag = $tag; Tagged = $true; Signed = $true; Publish = -not $DryRun }
     }
     if (-not $DryRun) {
         throw "a release runs from its v* tag, not from $Ref; push the tag ./scripts/release.ps1 made, or run with dry-run"
     }
-    [pscustomobject]@{ Tag = "v$Version"; Signed = $false; Publish = $false }
+    [pscustomobject]@{ Tag = "v$Version"; Tagged = $false; Signed = $false; Publish = $false }
 }
 
 # The verdict on a commit's CI from its runs of ci.yml (the runs API's
@@ -482,10 +480,18 @@ function New-ReleaseNotes {
     }
     if ($Checksums) {
         $setup = $null
+        $names = @()
         foreach ($line in $Checksums -split "\r?\n") {
-            if ($line -match '^\S+\s+\*?(\S+-setup\.exe)$') { $setup = $Matches[1]; break }
+            if ($line -match '^\S+\s+\*?(\S+)$') {
+                $names += $Matches[1]
+                if ($Matches[1].EndsWith('-setup.exe')) { $setup = $Matches[1] }
+            }
         }
         if (-not $setup) { throw 'SHA256SUMS names no *-setup.exe; the verify commands in the notes need the installer' }
+        $linuxCore = Get-LinuxCoreName $Version
+        if ($linuxCore -cnotin $names -or "$linuxCore.sig" -cnotin $names) {
+            throw "SHA256SUMS must name $linuxCore and its signature"
+        }
         $slug = $repo -replace '^https://github\.com/', ''
         $fence = '```'
         $parts += @"
@@ -496,8 +502,14 @@ ${fence}sh
 gh attestation verify $setup --repo $slug \
   --signer-workflow $slug/.github/workflows/release.yml
 
-# The SBOM attested against the installer.
+# The Linux environment core, built by the same workflow.
+gh attestation verify $linuxCore --repo $slug \
+  --signer-workflow $slug/.github/workflows/release.yml
+
+# The target SBOMs attested against the corresponding executables.
 gh attestation verify $setup --repo $slug \
+  --predicate-type https://cyclonedx.org/bom
+gh attestation verify $linuxCore --repo $slug \
   --predicate-type https://cyclonedx.org/bom
 
 # Every asset against the checksums.
@@ -569,6 +581,49 @@ function Assert-NoLinkBelow([string]$Root, [string]$Path) {
         if (Test-Link $at) { throw "$Path is reached through a link ($at)" }
         $at = [IO.Path]::GetDirectoryName($at)
     }
+}
+
+# Check top down, including the volume root and the leaf. Do not query
+# descendants through a reparse point. Allow a not-yet-created tail only
+# when checking a destination before the host creates it.
+function Assert-PlainReleasePath([string]$Path, [switch]$AllowMissing) {
+    $at = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Path))
+    $chain = [Collections.Generic.Stack[string]]::new()
+    while ($at) {
+        $chain.Push($at)
+        $at = [IO.Path]::GetDirectoryName($at)
+    }
+    foreach ($entry in $chain) {
+        try { $item = Get-Item -LiteralPath $entry -Force -ErrorAction Stop } catch [Management.Automation.ItemNotFoundException] {
+            if ($AllowMissing) { return }
+            throw
+        }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Path is reached through a link ($entry)" }
+    }
+}
+
+function Get-LocalLinuxCoreStage([string]$Source) {
+    # This directory and the Windows export are siblings, never nested.
+    Join-Path (Split-Path -Parent $Source) 'release-linux-core'
+}
+
+function Get-LinuxCoreNoticesName([string]$Version) {
+    Assert-VersionFormat $Version
+    "luna-$Version-linux-x86_64-third-party-notices.txt"
+}
+
+function Add-LocalLinuxCoreNotices([string]$NoticesDir, [string]$Bundle, [string]$Version) {
+    $name = Get-LinuxCoreNoticesName $Version
+    $from = Join-Path $NoticesDir $name
+    $to = Join-Path $Bundle $name
+    Assert-PlainReleasePath $from -AllowMissing
+    if (-not (Test-Path -LiteralPath $from -PathType Leaf)) { throw "missing Linux core notices: $from; rebuild without -SkipBuild" }
+    Assert-PlainReleasePath $Bundle
+    if ((Get-Content -LiteralPath $from -TotalCount 1) -cne "Third-party notices for Luna $Version") {
+        throw "Linux core notices do not match v$Version"
+    }
+    # Never overwrite anything in the signed bundle, even a link.
+    [IO.File]::Copy($from, $to)
 }
 
 # The release build's artifacts for $Version: the installer and the core
@@ -844,7 +899,9 @@ function Invoke-OpenSsl {
     )
     $start = [Diagnostics.ProcessStartInfo]::new($OpenSsl)
     foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
-    foreach ($name in 'TAURI_SIGNING_PRIVATE_KEY', 'TAURI_SIGNING_PRIVATE_KEY_PASSWORD') { [void]$start.Environment.Remove($name) }
+    foreach ($name in 'TAURI_SIGNING_PRIVATE_KEY', 'TAURI_SIGNING_PRIVATE_KEY_PASSWORD', 'LUNA_CORE_SIGNING_PRIVATE_KEY', 'LUNA_CORE_SIGNING_PRIVATE_KEY_PASSWORD') {
+        [void]$start.Environment.Remove($name)
+    }
     foreach ($name in $Environment.Keys) { $start.Environment[$name] = $Environment[$name] }
     $start.UseShellExecute = $false
     $start.RedirectStandardInput = $true
@@ -1166,20 +1223,60 @@ function Assert-Rfc8032Signature([byte[]]$Seed, [byte[]]$Public, [byte[]]$Messag
 # environment of those runs alone. Each signature is held to RFC 8032
 # (Assert-Rfc8032Signature). Returns Signature, the .sig's text, and
 # Timestamp, the date in its trusted comment.
+function Get-LinuxCoreName([string]$Version) {
+    Assert-VersionFormat $Version
+    "rm-luna-$Version-linux-x86_64"
+}
+
+# Read only the header, never execute a build artifact in the signing job.
+function Assert-LinuxCoreFile([string]$Path) {
+    $item = Get-Item -LiteralPath $Path
+    if ($item.PSIsContainer -or (Test-Link $item.FullName) -or $item.Length -lt 64 -or $item.Length -gt 256MB) {
+        throw 'the Linux core must be a plain file of 64 bytes to 256 MiB'
+    }
+    $header = [byte[]]::new(20)
+    $stream = [IO.File]::OpenRead($item.FullName)
+    try { $stream.ReadExactly($header) } finally { $stream.Dispose() }
+    if ([Convert]::ToHexString([byte[]]$header[0..6]) -cne '7F454C46020101' -or
+        $header[16] -notin 2, 3 -or $header[17] -ne 0 -or $header[18] -ne 62 -or $header[19] -ne 0) {
+        throw 'the Linux core is not an x86-64 ELF executable'
+    }
+}
+
+# An installed updater expects a signature over the raw setup. The Linux
+# core is signed over a different message, so even 0.19 (which permits a
+# missing version claim) cannot take this as a signature over the file.
+function Write-LinuxCoreSigningFrame([string]$Path, [string]$Frame) {
+    $digest = [Convert]::FromHexString((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash)
+    $domain = [Text.Encoding]::ASCII.GetBytes("Luna environment-core v1`n")
+    [IO.File]::WriteAllBytes($Frame, [byte[]]($domain + $digest))
+}
+
 function New-UpdaterSignature {
     param(
         [Parameter(Mandatory)][string]$OpenSsl,
         [Parameter(Mandatory)]$Key,
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][string]$Version,
-        [Parameter(Mandatory)][string]$Fingerprint,
+        [string]$Fingerprint,
         [Parameter(Mandatory)][string]$Work,
+        [switch]$EnvironmentCore,
         [scriptblock]$Now = { [DateTimeOffset]::UtcNow }
     )
     Assert-VersionFormat $Version
-    Assert-CoreFingerprint $Fingerprint 'the core to sign for'
     $name = Split-Path -Leaf $Path
-    if ($name -cnotmatch '\A[A-Za-z0-9._+-]+\z') { throw "'$name' is not an installer name a trusted comment carries" }
+    if ($EnvironmentCore) {
+        if ($name -cne (Get-LinuxCoreName $Version)) { throw 'not the Linux core filename for this release' }
+        Assert-LinuxCoreFile $Path
+        $payload = Join-Path $Work 'core-frame.bin'
+        Write-LinuxCoreSigningFrame $Path $payload
+        $claims = "purpose:environment-core`tluna_version:$Version`ttarget:linux-x86_64`tfile:$name"
+    } else {
+        Assert-CoreFingerprint $Fingerprint 'the core to sign for'
+        if ($name -cnotmatch '\A[A-Za-z0-9._+-]+\z') { throw "'$name' is not an installer name a trusted comment carries" }
+        $payload = $Path
+        $claims = "file:$name`tversion:$Version`tcore_fingerprint:$Fingerprint"
+    }
     $transit = @{ LUNA_SIGNING_KEY_PASSWORD = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)) }
     $keyFile = Join-Path $Work 'signing-key.pem'
     $pkcs8 = [byte[]]($Ed25519Pkcs8Prefix + $Key.Seed)
@@ -1196,13 +1293,13 @@ function New-UpdaterSignature {
             Assert-Rfc8032Signature $Key.Seed $Key.Public $Message $made
             , $made
         }
-        $hash = Invoke-OpenSsl $OpenSsl 'hashing the installer' @('dgst', '-blake2b512', '-binary', $Path)
-        if ($hash.Length -ne 64) { throw 'hashing the installer failed (OpenSSL)' }
-        $signature = & $sign $hash 'installer.blake2b'
+        $hash = Invoke-OpenSsl $OpenSsl 'hashing the signing payload' @('dgst', '-blake2b512', '-binary', $payload)
+        if ($hash.Length -ne 64) { throw 'hashing the signing payload failed (OpenSSL)' }
+        $signature = & $sign $hash 'payload.blake2b'
         # Dated as it is signed, whatever came before took (the key opened,
         # the installer hashed).
         $timestamp = (& $Now).ToUnixTimeSeconds()
-        $comment = "timestamp:$timestamp`tfile:$name`tversion:$Version`tcore_fingerprint:$Fingerprint"
+        $comment = "timestamp:$timestamp`t$claims"
         $global = & $sign ([byte[]]($signature + [Text.Encoding]::ASCII.GetBytes($comment))) 'trusted-comment.bin'
     } finally {
         [Array]::Clear($pkcs8)
@@ -1311,12 +1408,19 @@ function Assert-UpdaterSignatureForm {
         [Parameter(Mandatory)][string]$Pubkey,
         [Parameter(Mandatory)][string]$File,
         [Parameter(Mandatory)][string]$Version,
-        [Parameter(Mandatory)][string]$Fingerprint,
+        [string]$Fingerprint,
+        [switch]$EnvironmentCore,
         [Nullable[long]]$Timestamp
     )
     Assert-VersionFormat $Version
-    Assert-CoreFingerprint $Fingerprint 'the expected core'
-    if ($File -cnotmatch '\A[A-Za-z0-9._+-]+\z') { throw "'$File' is not an installer name a trusted comment carries" }
+    if ($EnvironmentCore) {
+        if ($File -cne (Get-LinuxCoreName $Version)) { throw 'not the Linux core filename for this release' }
+        $claims = "purpose:environment-core`tluna_version:$Version`ttarget:linux-x86_64`tfile:$File"
+    } else {
+        Assert-CoreFingerprint $Fingerprint 'the expected core'
+        if ($File -cnotmatch '\A[A-Za-z0-9._+-]+\z') { throw "'$File' is not an installer name a trusted comment carries" }
+        $claims = "file:$File`tversion:$Version`tcore_fingerprint:$Fingerprint"
+    }
     $b64 = {
         param($line, $length)
         if ($line -cnotmatch '\A[A-Za-z0-9+/]+={0,2}\z') { return $null }
@@ -1338,7 +1442,7 @@ function Assert-UpdaterSignatureForm {
     $bin = & $b64 $lines[1] 74
     if (-not $bin -or $bin[0] -ne 0x45 -or $bin[1] -ne 0x44) { throw 'not a prehashed Ed25519 minisign signature' }
     if (-not (Test-SameBytes ([byte[]]$bin[2..9]) (Read-UpdaterPubkey $Pubkey).KeyId)) { throw 'signed under another key id than the updater''s' }
-    $comment = "trusted comment: timestamp:(?<at>[0-9]{1,10})`tfile:$([regex]::Escape($File))`tversion:$([regex]::Escape($Version))`tcore_fingerprint:$Fingerprint"
+    $comment = "trusted comment: timestamp:(?<at>[0-9]{1,10})`t$([regex]::Escape($claims))"
     $match = [regex]::Match($lines[2], "\A$comment\z", [Text.RegularExpressions.RegexOptions]::CultureInvariant)
     if (-not $match.Success) { throw "the trusted comment is not the one for $File, $Version and core $Fingerprint" }
     $at = [long]$match.Groups['at'].Value
@@ -1358,7 +1462,7 @@ function Assert-UpdaterSignatureForm {
 # hash changed must fail too, so a tool that passes everything passes
 # nothing. $OpenSsl: Get-OpenSsl's when not given. Work files go to a folder
 # of its own under $Root's target.
-function Assert-UpdaterSignatureVerifies([string]$Path, [string]$Signature, [string]$Pubkey, [string]$Root = $RepoRoot, [string]$OpenSsl) {
+function Assert-UpdaterSignatureVerifies([string]$Path, [string]$Signature, [string]$Pubkey, [string]$Root = $RepoRoot, [string]$OpenSsl, [switch]$EnvironmentCore) {
     if (-not $OpenSsl) { $OpenSsl = Get-OpenSsl }
     $lines = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($Signature)).TrimEnd("`n") -split "`n"
     $bin = [Convert]::FromBase64String($lines[1])
@@ -1372,7 +1476,13 @@ function Assert-UpdaterSignatureVerifies([string]$Path, [string]$Signature, [str
         $global = & $file 'global.bin' ([Convert]::FromBase64String($lines[3]))
         $signed = & $file 'signed.bin' ([byte[]]([byte[]]$bin[10..73] + $comment))
         $hash = Join-Path $work 'hash.bin'
-        [IO.File]::WriteAllBytes($hash, (Invoke-OpenSsl $OpenSsl "hashing $Path" @('dgst', '-blake2b512', '-binary', $Path)))
+        $payload = $Path
+        if ($EnvironmentCore) {
+            Assert-LinuxCoreFile $Path
+            $payload = Join-Path $work 'core-frame.bin'
+            Write-LinuxCoreSigningFrame $Path $payload
+        }
+        [IO.File]::WriteAllBytes($hash, (Invoke-OpenSsl $OpenSsl "hashing $Path" @('dgst', '-blake2b512', '-binary', $payload)))
         if ((Get-Item -LiteralPath $hash).Length -ne 64) { throw "OpenSSL could not hash $Path" }
         $verifies = {
             param($message, $signature)
@@ -1423,6 +1533,15 @@ function Assert-ReleaseSignature([string]$Dir, [string]$Version, [string]$Pubkey
     Assert-UpdaterSignatureForm $signature $Pubkey $setup.Name $Version $manifest.core_fingerprint
     Assert-UpdaterSignatureVerifies $setup.FullName $signature $Pubkey $Root
     Write-Host "$($setup.Name).sig verifies under the updater's key for $Version, core $($manifest.core_fingerprint) (OpenSSL)"
+    # Installed copies of the bridge release itself fetch its Linux core.
+    # They already pin the new key, never the old one used for its installer.
+    $core = Get-LinuxCoreName $Version
+    $corePath = Join-Path $Dir $core
+    $coreSignature = Get-Content -LiteralPath "$corePath.sig" -Raw
+    $embedded = Get-UpdaterPubkey $Root
+    Assert-UpdaterSignatureForm $coreSignature $embedded $core $Version -EnvironmentCore
+    Assert-UpdaterSignatureVerifies $corePath $coreSignature $embedded $Root -EnvironmentCore
+    Write-Host "$core.sig verifies under this release's embedded key for $Version (OpenSSL)"
 }
 
 # Each file of the folder $Dir, by name, with its SHA-256: what a bundle is
@@ -1463,6 +1582,7 @@ function Invoke-ReleaseSign {
         [Parameter(Mandatory)][string]$Dir,
         [Parameter(Mandatory)][string]$Version,
         [string]$UpdaterKey,
+        [string]$LinuxCoreKey,
         [string]$TrustedPubkey,
         # A key made for this run alone signs and is checked against: what a
         # dry run does to go through the signing without the release's key.
@@ -1480,6 +1600,12 @@ function Invoke-ReleaseSign {
     if (Test-Path -LiteralPath $sigPath) { throw "$($setup.Name) is signed already" }
     $manifestPath = Join-Path $Dir 'latest.json'
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "no latest.json in $Dir" }
+    $coreName = Get-LinuxCoreName $Version
+    $corePath = Join-Path $Dir $coreName
+    $coreSigPath = "$corePath.sig"
+    $before = Get-BundleState $Dir
+    if ($before.Count -ne 3 -or $coreName -cnotin @($before.Keys)) { throw "the unsigned bundle must hold only the installer, latest.json and $coreName" }
+    Assert-LinuxCoreFile $corePath
     # The core the build reported (release-bundle.ps1, from build.rs's file),
     # signed into the trusted comment: 0.20's updater takes it from there.
     # Set-UpdaterManifestSignature checks the rest of the manifest below.
@@ -1514,29 +1640,48 @@ function Invoke-ReleaseSign {
     }
     $trusted = Read-UpdaterPubkey $pubkey
 
-    $before = Get-BundleState $Dir
     $work = New-SigningWork $Root
     $key = $null
+    $nextKey = $null
     try {
         $key = Read-UpdaterSecretKey $openssl $keyText $password
         if (-not (Test-SameBytes $key.KeyId $trusted.KeyId) -or -not (Test-SameBytes $key.Public $trusted.Public)) {
             throw 'the updater key given is not the one the signature is checked against (updater.json''s public key, or the trusted one given for a rotation): installed copies would refuse what it signs'
         }
+        $coreKey = $key
+        $corePubkey = $pubkey
+        if (-not $Throwaway -and $pubkey -cne $embedded) {
+            $nextKeyText = if ($LinuxCoreKey) { [IO.File]::ReadAllText((Resolve-Path -LiteralPath $LinuxCoreKey).Path) } else { $env:LUNA_CORE_SIGNING_PRIVATE_KEY }
+            if (-not $nextKeyText) { throw 'a rotation bridge needs the key this release embeds to sign its Linux core' }
+            $nextKey = Read-UpdaterSecretKey $openssl $nextKeyText "$env:LUNA_CORE_SIGNING_PRIVATE_KEY_PASSWORD"
+            $nextTrusted = Read-UpdaterPubkey $embedded
+            if (-not (Test-SameBytes $nextKey.KeyId $nextTrusted.KeyId) -or -not (Test-SameBytes $nextKey.Public $nextTrusted.Public)) {
+                throw 'the Linux core key does not match the key this release embeds'
+            }
+            $coreKey = $nextKey
+            $corePubkey = $embedded
+        }
         $signed = New-UpdaterSignature -OpenSsl $openssl -Key $key -Path $setup.FullName -Version $Version -Fingerprint $fingerprint -Work $work -Now $Now
         $signature = $signed.Signature
         Assert-UpdaterSignatureForm $signature $pubkey $setup.Name $Version $fingerprint -Timestamp $signed.Timestamp
         Assert-UpdaterSignatureVerifies $setup.FullName $signature $pubkey $Root -OpenSsl $openssl
+        $signedCore = New-UpdaterSignature -OpenSsl $openssl -Key $coreKey -Path $corePath -Version $Version -Work $work -Now $Now -EnvironmentCore
+        Assert-UpdaterSignatureForm $signedCore.Signature $corePubkey $coreName $Version -Timestamp $signedCore.Timestamp -EnvironmentCore
+        Assert-UpdaterSignatureVerifies $corePath $signedCore.Signature $corePubkey $Root -OpenSsl $openssl -EnvironmentCore
         $after = Get-BundleState $Dir
         if ((($before.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" }) -join "`n") -cne (($after.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" }) -join "`n")) {
-            throw "$Dir changed while the installer was signed"
+            throw "$Dir changed while the release was signed"
         }
         $manifest = Set-UpdaterManifestSignature -Manifest (Get-Content -LiteralPath $manifestPath -Raw) -Signature $signature `
             -Version $Version -SetupName $setup.Name -Endpoint $endpoint
         [IO.File]::WriteAllText($sigPath, $signature, [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($coreSigPath, $signedCore.Signature, [Text.UTF8Encoding]::new($false))
         $manifest | Set-Content -LiteralPath $manifestPath -Encoding utf8
         Write-Host "signed $($setup.Name) for v$Version, core $fingerprint; OpenSSL verified it under the updater's key; latest.json carries it"
+        Write-Host "signed $coreName for v$Version and purpose environment-core; OpenSSL verified it"
     } finally {
         if ($key) { [Array]::Clear($key.Seed) }
+        if ($nextKey) { [Array]::Clear($nextKey.Seed) }
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

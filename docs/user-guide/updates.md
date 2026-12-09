@@ -29,9 +29,8 @@
   delivered), and Luna keeps its notices and messages waiting too. You can
   still type in a chat. If the install fails, everything can start again
   at once. If the PC restarts first, open the same Luna again. Releases
-  carry a Windows setup alone, so Linux and macOS builds are
-  offered no update; one given a package of its own would be told to install
-  it by hand. Only
+  offer only a Windows setup to the desktop updater. The separate Linux core
+  is for Docker environments, not a Linux desktop update. Only
   a session that would not stop in time has the updated Luna ask before it
   restarts the core. Updating from 0.19, the old
   version does the stopping, and it may ask once when a helper left something
@@ -57,6 +56,14 @@
   deletes the setups earlier updates left there, and their records, as it
   starts, once they are an hour old; anything else in that folder stays,
   a setup you saved there yourself included.
+
+### Docker environment cores
+
+Luna uses the Linux x86-64 core from its own release for a Docker environment.
+It verifies the signature before copying the executable into the guest and
+checks the version and build again when the guest connects. If Luna cannot
+verify that exact core, it does not substitute a different release or use
+an unsigned download. This does not change Windows updates.
 
 ## Uninstalling Luna on Windows
 

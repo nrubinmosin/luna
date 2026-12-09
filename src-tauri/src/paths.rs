@@ -100,6 +100,7 @@ const OWN_NAMES: &[&str] = &[
     "claude-models.json",
     "codex-cli",
     "core",
+    crate::environments::artifact::CACHE,
     // Kept by 0.19 and no longer written: still Luna's, so a data folder an
     // update leaves it in is Luna's alone as before.
     "handoffs",
@@ -717,6 +718,8 @@ mod tests {
             std::fs::write(install.join(f), "").unwrap();
         }
         assert!(matches!(scope(&install), Scope::Whole));
+        std::fs::create_dir(install.join(crate::environments::artifact::CACHE)).unwrap();
+        assert!(matches!(scope(&install), Scope::Whole), "the environment core cache belongs to the portable install");
         std::fs::write(install.join("notes.txt"), "").unwrap();
         match scope(&install) {
             Scope::Own(items, why) => {

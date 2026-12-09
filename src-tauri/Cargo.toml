@@ -181,7 +181,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSWorkspace",
 ] }
 
-[target.'cfg(windows)'.dev-dependencies]
+[dev-dependencies]
 tempfile = "3"
 
 # Checked by `cargo clippy --all-targets -- -D warnings` on both Linux and

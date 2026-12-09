@@ -233,7 +233,13 @@ impl Dir {
     }
 
     pub(crate) fn sweep_temps(&self, prefix: &str) -> io::Result<()> {
-        sys::sweep_temps(&self.file, prefix)
+        sys::sweep_temps(&self.file, |name| settings_temp(name, prefix), false)
+    }
+
+    /// Like the settings sweep, but Linux core writers hold an exclusive
+    /// file lock on Unix. On Windows the creating handle denies deletion.
+    pub(crate) fn sweep_locked_temps(&self, matches_name: impl Fn(&str) -> bool) -> io::Result<()> {
+        sys::sweep_temps(&self.file, matches_name, true)
     }
 
     /// Whether `other` lies on the same volume or device as this folder.
@@ -787,10 +793,10 @@ mod sys {
             .collect()
     }
 
-    pub fn sweep_temps(dir: &File, prefix: &str) -> io::Result<()> {
+    pub fn sweep_temps(dir: &File, matches_name: impl Fn(&str) -> bool, _locked: bool) -> io::Result<()> {
         for (wide, _) in list(dir)? {
             let Ok(name) = String::from_utf16(&wide) else { continue };
-            if !super::settings_temp(&name, prefix) {
+            if !matches_name(&name) {
                 continue;
             }
             let Ok(file) = create(
@@ -1130,14 +1136,14 @@ mod sys {
         }
     }
 
-    pub fn sweep_temps(dir: &File, prefix: &str) -> io::Result<()> {
+    pub fn sweep_temps(dir: &File, matches_name: impl Fn(&str) -> bool, locked: bool) -> io::Result<()> {
         for name in list(dir)? {
             let Ok(text) = name.to_str() else { continue };
-            if !super::settings_temp(text, prefix) {
+            if !matches_name(text) {
                 continue;
             }
             let Ok(file) = open_file(dir, text, super::FileAccess::Read) else { continue };
-            if plain_file(&file)? && super::stale_temp(&file)? {
+            if plain_file(&file)? && (!locked || (single_link(&file)? && file.try_lock().is_ok())) && super::stale_temp(&file)? {
                 remove_staged(dir, &file, text);
             }
         }
@@ -1323,7 +1329,7 @@ mod sys {
         none()
     }
 
-    pub fn sweep_temps(_: &File, _: &str) -> io::Result<()> {
+    pub fn sweep_temps(_: &File, _: impl Fn(&str) -> bool, _: bool) -> io::Result<()> {
         none()
     }
     pub fn id(_: &File) -> io::Result<String> {
