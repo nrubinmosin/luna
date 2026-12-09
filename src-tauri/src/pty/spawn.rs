@@ -450,13 +450,14 @@ pub(super) async fn spawn(
     // Luna's own copy of the CLI (see cli.rs), nothing else; its version
     // directory held, like the account, until the process has exited.
     let is_fixture = fixture.is_some();
-    let (mut cmd, on_version) = if let Some(cmd) = fixture {
-        (cmd, None)
+    let (mut cmd, on_version, prefix_len) = if let Some(cmd) = fixture {
+        (cmd, None, 0)
     } else {
-        let (exe, on_version) = crate::cli::launch(provider, Some(&id))?;
+        let (exe, on_version, prefix) = crate::cli::for_account(provider, &account_path, Some(&id))?;
         let mut cmd = CommandBuilder::new(exe);
+        cmd.args(prefix);
         cmd.args(&args);
-        (cmd, on_version)
+        (cmd, on_version, prefix.len())
     };
     // Claude Code at a version seen to say so is watched for its worktree's
     // removal on its way out (removal.rs).
@@ -478,7 +479,7 @@ pub(super) async fn spawn(
     // A throwaway account of the test build's may ask for a stand-in instead
     // of its CLI (stand_in.rs).
     #[cfg(luna_test)]
-    if let Some((program, stand_in_args)) = super::stand_in::read(&account_path) {
+    if let Some((program, stand_in_args)) = (prefix_len == 0).then(|| super::stand_in::read(&account_path)).flatten() {
         crate::log::info("pty", &format!("{id} runs the test stand-in {program} instead of its CLI"));
         cmd = CommandBuilder::new(program);
         cmd.args(&stand_in_args);
@@ -498,6 +499,10 @@ pub(super) async fn spawn(
     for (k, v) in &envs {
         cmd.env(k, v);
     }
+    #[cfg(luna_test)]
+    if prefix_len != 0 {
+        crate::fake_cli::verify::capture_token(&id, &envs);
+    }
     // The chat's mark, as a helper's turn has its own: off Windows its job is
     // what carries it too, so a shell that leaves the CLI's tree, group and
     // session is still the chat's (keeper/ `marked`). A delayed sweep of an
@@ -510,7 +515,7 @@ pub(super) async fn spawn(
     cmd.env(crate::keeper::MARK, crate::keeper::mark_of(&job_id));
     let launch_record = (!is_fixture && !account_sign_in).then(|| {
         let scrub = crate::applied::PropertyScrub::for_launch(provider, &account_path, &envs);
-        crate::applied::record_launch(provider, cmd.get_argv().iter().skip(1), &applied, &id, &scrub)
+        crate::applied::record_launch(provider, cmd.get_argv().iter().skip(1 + prefix_len), &applied, &id, &scrub)
     });
 
     // Codex 0.171 loads a new worktree's config after creating the checkout

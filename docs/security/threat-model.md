@@ -326,6 +326,40 @@ and stderr to the null device. The relay does not hold a session job, transfer
 CLI credentials, or change either provider's launch rules. Losing the relay
 does not stop the core or its sessions.
 
+The test flavor alone accepts `luna-test-fake-cli.json` under the executable's
+own accounts tree, provisioned explicitly by `luna-test-fake-root`. A
+different core data directory, any custom accounts root, or a linked
+ancestor cannot be used for fake selection. Parent and child derive the
+same root from the executable's location. The harness must create the
+account directory and record its filesystem identity outside the account
+tree. It refuses to adopt existing folders and refuses both providers'
+credential filenames without reading their content. The marker names a
+fixed provider and scenario, never an executable or arguments. The fake
+retains the normal launcher, elevation check, environment and arguments.
+Interactive launches, helpers and
+model probes use the same test-only selector. The child checks the account
+again before opening its transcript or registry (B5), and refuses linked
+account roots, provider folders, accounts and transcript directories. The
+marker and those checks are for disposable test data, not protection against
+a concurrent same-user replacement of the tree. On Unix the recorded
+identity is the device and inode, which a filesystem may reuse after a
+deletion: a recreated directory holding a copied marker and no credential
+file could then qualify. That is accepted, since such a directory holds no
+credentials. Release binaries contain neither the selector nor the fake
+entry point.
+
+The fake's status hook and MCP call use only the session's configured Luna
+loopback endpoints and existing session credentials (B3). It does not execute
+project hook commands, log credentials or grant any new MCP reach. The smoke
+checks the authenticated caller, rejects another live chat's token despite
+that token's visibility into the requested listing, and checks HTTP 401
+for an unknown token. It observes hook delivery after the hub authenticates
+the chat and checks refusal of a corrupted secret. The status hook's
+fail-open continuation is not evidence that the hub received it.
+An explicit offline request stops managed downloads even if the provision
+fails validation. Such a failure refuses launch visibly instead of trying an
+installed provider CLI. This behavior is test-flavor only (B7).
+
 Provider account admission uses structured Claude Code evidence from the
 bound session's transcript or assistant stream. A hook alone cannot change
 account admission. An OAuth hold is recorded only after matching the account

@@ -80,6 +80,47 @@ or messages to its own window handles. Never use global input (`SendInput`,
 `keybd_event`, `mouse_event`, `SendKeys`, cursor moves), `SetForegroundWindow`,
 or target any other window.
 
+### Fake provider smoke
+
+Run `./scripts/fake-cli-tests.ps1 -Platform Windows` on Windows for ConPTY, or
+`./scripts/fake-cli-tests.ps1 -Platform Linux` to run a non-root Linux process
+in the test container. Both stage a fresh data folder and fake accounts without
+credentials. Neither opens a window, calls a model, or runs a Docker workload
+from a fake session. The smoke checks the actual resize seen by the child, both
+composers, the hub's hook and MCP routes, transcript IDs and resume, and one
+background-helper turn per provider. The script also compares the test and
+non-test executables for the fake command and selection keys.
+On Windows the test executable uses the console subsystem so it can also
+act as a ConPTY client. `test-build.ps1 -Run` starts the window without a
+console. The release executable still uses the Windows subsystem.
+
+To select a fake in a test build, make an `accounts` directory beside the
+test executable and provision its data folder with a regular file named
+`luna-test-fake-root` containing the line `luna disposable fake accounts v1`
+ending in LF or CRLF. Run the test executable with
+`fake-cli-provision claude <new-account-name>` or
+`fake-cli-provision codex <new-account-name>` to create a fresh account.
+The command refuses existing accounts and records the new directory's
+identity outside the accounts tree. The smoke runners do this themselves.
+A copied `luna-test-fake-cli.json` marker never qualifies an account, and
+neither provider's credential file may be present.
+
+The fake runs the test executable itself with the original provider
+arguments, working directory and environment. Set `LUNA_FAKE_CLI=1` to
+disable managed CLI downloads and allow launches only on valid
+harness-provisioned accounts. If the data folder or its provision is invalid,
+launches fail with an explanation and downloads stay disabled. Keep the
+variable unset for the existing live suite and arbitrary soak stand-in.
+
+Type `size` to report the dimensions observed at the PTY, `mcp` to list the
+current session through the hub, `compose-fixture` to post a fixed prompt
+through Luna's configured status hook, or `exit` to close normally. The fakes
+model the recorded input and output shapes, not sign-in, model behavior,
+permission semantics, worktree creation, or Docker operations.
+The smoke checks the list's authenticated caller, rejects swapped live
+tokens, and observes accepted and rejected hook deliveries at the hub.
+Continuing in the fake after a status hook does not prove delivery.
+
 ## Fuzzing
 
 Luna reads both CLIs' transcripts, and a prompt-injected agent decides much of

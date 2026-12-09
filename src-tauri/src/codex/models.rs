@@ -116,9 +116,9 @@ fn from_cli(account_path: &str, bundled: bool) -> Vec<CodexModel> {
         return Vec::new();
     }
     // Held while it runs, so the sweep does not take its directory meanwhile.
-    let Ok((exe, _on_version)) = crate::cli::launch(Provider::Codex, None) else { return Vec::new() };
+    let Ok((exe, _on_version, prefix)) = crate::cli::for_account(Provider::Codex, account_path, None) else { return Vec::new() };
     let mut cmd = Command::new(exe);
-    cmd.args(["debug", "models"]);
+    cmd.args(prefix).args(["debug", "models"]);
     if bundled {
         cmd.arg("--bundled");
     }

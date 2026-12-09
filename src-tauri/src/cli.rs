@@ -337,7 +337,7 @@ pub fn binary(provider: Provider) -> Option<PathBuf> {
 /// at its first start, so only that first download is waited for. The live
 /// suite's test executables, which keep no managed copy, take the one its
 /// script names (`live_cli`).
-pub fn launch(provider: Provider, session: Option<&str>) -> Result<(PathBuf, Option<InUse>), String> {
+fn launch(provider: Provider, session: Option<&str>) -> Result<(PathBuf, Option<InUse>), String> {
     let src = source(provider);
     let root = root(provider);
     #[cfg(test)]
@@ -350,6 +350,21 @@ pub fn launch(provider: Provider, session: Option<&str>) -> Result<(PathBuf, Opt
         canary::session_started(provider, &root, &version, session);
     }
     Ok((path, Some(held)))
+}
+
+/// An executable and its fixed prefix, before any provider arguments.
+pub(crate) fn for_account(
+    provider: Provider,
+    _account: &str,
+    session: Option<&str>,
+) -> Result<(PathBuf, Option<InUse>, &'static [&'static str]), String> {
+    #[cfg(luna_test)]
+    if let Some(prefix) = crate::fake_cli::prefix(provider, _account)? {
+        let exe = std::env::current_exe().map_err(|e| format!("cannot locate the test executable: {e}"))?;
+        return Ok((exe, None, prefix));
+    }
+    let (exe, hold) = launch(provider, session)?;
+    Ok((exe, hold, &[]))
 }
 
 /// The CLI scripts/live-tests.ps1 resolved for the live suite, by its full
@@ -894,6 +909,14 @@ pub fn download_to(agent: &http::Agent, url: &str, part: &Path, progress: &mut d
 static AGAIN: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 fn update(provider: Provider) {
+    update_with(provider, pass);
+}
+
+fn update_with(provider: Provider, pass: impl Fn(Provider)) {
+    #[cfg(luna_test)]
+    if crate::fake_cli::offline_requested() {
+        return;
+    }
     let busy = &BUSY[provider.index()];
     let again = &AGAIN[provider.index()];
     again.store(true, Ordering::SeqCst);
@@ -912,6 +935,48 @@ fn update(provider: Provider) {
             break;
         }
     }
+}
+
+/// Seed an inert but otherwise launchable managed copy in the smoke run's
+/// fresh data directory. Never execute it. The regular chooser must refuse it.
+#[cfg(luna_test)]
+pub(crate) fn fake_smoke_seed_managed(provider: Provider) -> Result<(), String> {
+    let root = root(provider);
+    let version = floor(provider);
+    let bin_rel = source(provider).bin_rel;
+    let dir = root.join("versions").join(version);
+    let bin = dir.join(bin_rel);
+    fs::create_dir_all(bin.parent().ok_or("no fixture binary parent")?).map_err(|e| e.to_string())?;
+    let fixture = b"not an executable";
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&bin)
+        .and_then(|mut file| file.write_all(fixture))
+        .map_err(|e| e.to_string())?;
+    let record = Record {
+        version: version.into(),
+        verified: "fake smoke".into(),
+        files: vec![RecordFile {
+            path: bin_rel.into(),
+            size: fixture.len() as u64,
+            sha256: Some(format!("{:x}", Sha256::digest(fixture))),
+        }],
+    };
+    persist(&dir, &record)?;
+    state::change(&root, |state| {
+        state.current = Some(state::Slot { dir: version.into(), version: version.into(), recorded: true });
+    })?;
+    let (eligible, _) = launch(provider, None)?;
+    assert_eq!(eligible, bin);
+    Ok(())
+}
+
+#[cfg(luna_test)]
+pub(crate) fn fake_smoke_assert_no_update(provider: Provider) {
+    // Both startup refresh and explicit update use this same guarded entry.
+    // Inject the work below the guard so a regression cannot reach a vendor.
+    update_with(provider, |_| panic!("offline fake CLI allowed the managed update pass"));
 }
 
 fn pass(provider: Provider) {

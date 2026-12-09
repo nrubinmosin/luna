@@ -35,6 +35,24 @@ owed by the person's chats, outlive a core restart.
 | `agents/persist.rs`, `agents/held.rs` | chat ties, text held for the person's chats |
 | `agents/handover.rs` | a helper opened as a chat, handed over to the person |
 
+### Test-only provider selection
+
+Under `luna_test`, a typed marker in the test build's own accounts tree can
+select the test executable with a fixed provider prefix. Helpers check the
+marker before waiting for a managed install. The executable receives the
+same provider arguments, environment and working directory from the same
+launcher. Claude's fake takes stream-JSON input and gives a correlated control
+response or an init, assistant message and result. Codex's fake uses the same
+stdio app-server exchange as a real helper, including `config/read`, thread
+start or resume, and terminal turn completion. The same turn ID appears in
+the app-server exchange and the rollout. Its supported interrupt case
+keeps a turn pending for a fixed scripted prompt. The smoke stops that turn
+through Luna's real app-server driver and checks the corresponding abort.
+
+The fake does not implement tool-use negotiation, user questions, project
+config layering, or permission policy. The recorded real-provider fixtures
+and live checks remain the oracle for those behaviors.
+
 ## A turn
 
 - One process per turn: `claude -p --output-format stream-json --verbose`,

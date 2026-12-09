@@ -720,6 +720,8 @@ pub async fn ensure_claude_session(
     // Built only if no process is running (see `spawn`).
     let bound = account_id.clone();
     spawn(id.clone(), &on, bound.as_deref(), attach, move || {
+        #[cfg(luna_test)]
+        crate::fake_cli::prefix(Provider::Claude, &account_path)?;
         if let Some(account_id) = &account_id {
             crate::accounts::still_the_account(&account_path, account_id)?;
         }
@@ -911,6 +913,8 @@ pub async fn ensure_codex_session(
     // Built only if no process is running (see `spawn`).
     let bound = account_id.clone();
     spawn(id.clone(), &on, bound.as_deref(), attach, move || {
+        #[cfg(luna_test)]
+        crate::fake_cli::prefix(Provider::Codex, &account_path)?;
         if let Some(account_id) = &account_id {
             crate::accounts::still_the_account(&account_path, account_id)?;
         }

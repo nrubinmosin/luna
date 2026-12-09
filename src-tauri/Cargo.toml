@@ -130,6 +130,7 @@ windows = { version = "0.62", features = [
     # CoTaskMemFree, for the known folder Codex's system config is found in
     # (src/codex/config.rs `program_data`).
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",

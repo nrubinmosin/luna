@@ -641,7 +641,7 @@ pub(crate) fn from_cli(account_path: &str) -> Option<(Vec<ClaudeModel>, bool)> {
         return None;
     }
     // Held while it runs, so the sweep does not take its directory meanwhile.
-    let (exe, on_version) = crate::cli::launch(Provider::Claude, None).ok()?;
+    let (exe, on_version, prefix) = crate::cli::for_account(Provider::Claude, account_path, None).ok()?;
     let cwd = crate::paths::data_dir().join(ASK_CWD);
     if let Err(e) = crate::secret::private_dir(&cwd) {
         crate::log::warn("claude-models", &format!("not asking Claude Code for its models: {}: {e}", cwd.display()));
@@ -663,7 +663,8 @@ pub(crate) fn from_cli(account_path: &str) -> Option<(Vec<ClaudeModel>, bool)> {
         }
     };
     let mut cmd = Command::new(exe);
-    cmd.args(ASK_ARGS)
+    cmd.args(prefix)
+        .args(ASK_ARGS)
         .current_dir(&cwd)
         .env("CLAUDE_CONFIG_DIR", account_path)
         .stdin(Stdio::piped())

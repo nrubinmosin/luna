@@ -739,21 +739,30 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     // it, and goes off if it is stopped or the gate closes meanwhile; a
     // download that fails, or is still under way past `FIRST_INSTALL_WAIT`,
     // is said to whoever asked.
-    let provider = lock().entries.get(id).map(|e| e.spec.provider).ok_or("no such helper")?;
-    crate::cli::await_install(provider, FIRST_INSTALL_WAIT, &|| {
+    let (provider, account_path, role) =
+        lock().entries.get(id).map(|e| (e.spec.provider, e.spec.account_path.clone(), role_of(&e.spec))).ok_or("no such helper")?;
+    #[cfg(luna_test)]
+    let fake = crate::fake_cli::prefix(provider, &account_path)?.is_some();
+    #[cfg(not(luna_test))]
+    let fake = false;
+    let keep_waiting = || {
         crate::starts::open_or_refuse(id)?;
         match lock().entries.get(id) {
             None => Err("no such helper".into()),
             Some(e) if e.run.as_ref().is_some_and(|run| run.stopped) => Err(STOPPED.into()),
             Some(_) => Ok(()),
         }
-    })?;
+    };
+    if fake {
+        keep_waiting()?;
+    } else {
+        crate::cli::await_install(provider, FIRST_INSTALL_WAIT, &keep_waiting)?;
+    }
     // Before the registry is locked for the command line: a pass reads and
     // writes every account's copies, and every helper's events wait on that
     // lock (library/folders.rs `session_args`).
     // The helper's account counted as in use from here, as a chat's start
     // counts its own (`library::lay_out_for`).
-    let (account_path, role) = lock().entries.get(id).map(|e| (e.spec.account_path.clone(), role_of(&e.spec))).ok_or("no such helper")?;
     let (reserved, account_instructions) = crate::library::lay_out_for("before a helper's turn", &account_path)?;
     // Its role's texts, also off the lock: an override is a file of the
     // person's, read from disk.
@@ -818,11 +827,11 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
         }
     }
     // Its version directory held until the process has exited (cli.rs `launch`).
-    let (exe, on_version) = crate::cli::launch(provider, Some(id))?;
+    let (exe, on_version, prefix) = crate::cli::for_account(provider, &account, Some(id))?;
     let properties_scrub = crate::applied::PropertyScrub::for_launch(provider, &account_path, &envs);
     let properties = crate::applied::record_launch(provider, &args, &applied, id, &properties_scrub);
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(&args).current_dir(&dir);
+    cmd.args(prefix).args(&args).current_dir(&dir);
     crate::pty::clean_env(&mut cmd);
     for (k, v) in &envs {
         cmd.env(k, v);

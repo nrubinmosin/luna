@@ -90,7 +90,7 @@ pub(super) fn local_today() -> Date {
 /// settings (daylight saving turned off included) and ignores `TZ`, where
 /// jiff's system zone reads `TZ` first and maps the Windows zone to IANA
 /// rules; so there the OS is asked here too.
-pub(super) fn local_at(ms: i64) -> Option<DateTime> {
+pub(crate) fn local_at(ms: i64) -> Option<DateTime> {
     let t = jiff::Timestamp::from_millisecond(ms).ok()?;
     #[cfg(windows)]
     {

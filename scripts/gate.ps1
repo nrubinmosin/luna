@@ -67,6 +67,7 @@ $steps = @(
             }
             Invoke-Checked 'check-commit-msg tests' { & $shell (Join-Path $RepoRoot 'scripts/check-commit-msg.test.sh') }
             Invoke-Checked 'docker-msys tests' { & $shell (Join-Path $RepoRoot '.agents/hooks/docker-msys.test.sh') }
+            Invoke-Checked 'fake CLI exclusion tests' { & $shell (Join-Path $RepoRoot 'scripts/fake-cli-exclusion.test.sh') }
         }
     }
     @{
@@ -104,6 +105,13 @@ $steps = @(
         Group = 'scripts'
         Run   = {
             Invoke-Checked 'live-tests-lib tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/live-tests-lib.test.ps1') }
+        }
+    }
+    @{
+        Name  = 'fake CLI build isolation tests'
+        Group = 'scripts'
+        Run   = {
+            Invoke-Checked 'fake CLI build isolation tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/fake-cli-build.test.ps1') }
         }
     }
     @{

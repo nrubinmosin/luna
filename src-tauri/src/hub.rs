@@ -263,6 +263,8 @@ fn route(head: &Head) -> Result<Route, (u16, Option<String>)> {
     if !crate::secret::same(secret, &chat_secret(&l.key, chat_id)) {
         #[cfg(test)]
         HEARD.lock().unwrap_or_else(|e| e.into_inner()).push((chat_id.to_string(), "refused".into()));
+        #[cfg(luna_test)]
+        crate::fake_cli::verify::hook_receipt(chat_id, None);
         return Err((403, None));
     }
     Ok(Route::Hook(chat_id.to_string()))
@@ -272,6 +274,8 @@ fn route(head: &Head) -> Result<Route, (u16, Option<String>)> {
 /// it says, one Luna reads nothing in too: a hook client may take an answer
 /// other than 2xx for an error and say so where the model reads it.
 fn on_hook(chat_id: &str, body: &str) -> u16 {
+    #[cfg(luna_test)]
+    crate::fake_cli::verify::hook_receipt(chat_id, Some(body));
     #[cfg(test)]
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
         let event = [&v["hook_event_name"], &v["notification_type"]].iter().filter_map(|s| s.as_str()).collect::<Vec<_>>().join(" ");

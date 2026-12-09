@@ -43,8 +43,10 @@ pub(crate) use screen::{sane_title, session_modes, title_from_prompt, CliTitle, 
 #[cfg(test)]
 pub(crate) use spawn::observe_claude_exit;
 pub(crate) use spawn::{clean_env, finish_spec};
-// The golden starts expect what a start finds of curl.
-#[cfg(test)]
+// Golden starts and the fake execute what a start finds of curl.
+#[cfg(all(test, luna_test))]
+pub(crate) use screen::read_composer;
+#[cfg(any(test, luna_test))]
 pub(crate) use start::codex_hook_curl;
 #[cfg(test)]
 pub(crate) use start::codex_modes;

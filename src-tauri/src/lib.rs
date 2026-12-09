@@ -26,6 +26,8 @@ mod endpoint;
 // Used by the Docker environment provisioner.
 #[allow(dead_code)]
 mod environments;
+#[cfg(luna_test)]
+mod fake_cli;
 // build.rs stamps the binary with it; compiled here for its tests.
 #[cfg(test)]
 mod fingerprint;
@@ -85,6 +87,10 @@ pub(crate) fn background() -> bool {
 /// The exe: the window (native.rs), or, as its arguments say, the core, the
 /// exit watcher or the keeper.
 pub fn run() {
+    #[cfg(luna_test)]
+    if fake_cli::from_args() {
+        return;
+    }
     // The exit watcher, the keeper and the core are this same exe; none may
     // become a second Luna window.
     if relay::from_args()
