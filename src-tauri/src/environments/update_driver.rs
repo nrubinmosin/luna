@@ -318,7 +318,7 @@ fn verify_core_file(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
     Ok(())
 }
 
-fn stop_old(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
+pub(super) fn stop_old(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
     let (id, exe) = relay_target(entry)?;
     engine.existing(entry)?;
     let admitted = engine.call(&["exec", "-u", "agent", id, &exe, "relay-maintenance"], Input::None, Duration::from_secs(30));

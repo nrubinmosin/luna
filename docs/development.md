@@ -163,6 +163,13 @@ Test only on the test build, never on the Luna in use
   to its own window handles. No global input and no `SetForegroundWindow`.
 - Before stopping a core or the PC, check `luna_session_list` for work in progress.
 
+The Docker environment acceptance case builds matching test artifacts with
+those same pinned scripts. Run `./scripts/environment-tests.ps1 -Case EndToEnd -Build`
+on either Docker Desktop Linux backend. It stages a separate background
+window and writes its evidence under `test-build/`. See
+[Testing](testing.md#docker-environment-acceptance) for its scope and the
+separate operator-driven provider probe.
+
 ## Screenshots
 
 The screenshots are the native window's demo scenes, shot as below. Shooting

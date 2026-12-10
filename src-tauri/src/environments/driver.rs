@@ -303,6 +303,12 @@ impl Driver {
         let store = Store::open(&self.root)?;
         Engine::new(&self.docker)?.welcome(ready(&store, id)?)
     }
+
+    #[cfg(all(luna_test, windows))]
+    pub(super) fn test_stop_idle(&self, id: &EnvironmentId) -> Result<(), String> {
+        let store = Store::open(&self.root)?;
+        update::stop_old(&Engine::new(&self.docker)?, ready(&store, id)?)
+    }
 }
 
 fn interrupt(_point: &str) -> Result<(), String> {

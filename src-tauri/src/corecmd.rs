@@ -35,6 +35,8 @@ pub enum Lane {
 /// `info` and `shutdown` are not here, and only the link itself sends them.
 /// native.rs's tests hold the window's names to these.
 pub const COMMANDS: &[(&str, Lane)] = &[
+    #[cfg(all(luna_test, target_os = "linux"))]
+    ("environment_acceptance", Lane::Call),
     ("ensure_claude_session", Lane::Call),
     ("ensure_codex_session", Lane::Call),
     ("write_session", Lane::Send),
@@ -236,6 +238,8 @@ pub fn dispatch_as(cmd: &str, args: Value, asker: Option<crate::agents::Window>,
     // A command with no arguments may come with none at all.
     let args = if args.is_null() { Value::Object(Default::default()) } else { args };
     match cmd {
+        #[cfg(all(luna_test, target_os = "linux"))]
+        "environment_acceptance" => crate::environments::provision_test::observe(args),
         "ensure_claude_session" => call!(wait res args, pty::ensure_claude_session,
             id: String, folder: AbsPath, account_path: AccountPath, model: String, effort: String,
             permission_mode: String, worktree: bool, worktree_name: Option<String>, resume: Option<String>,

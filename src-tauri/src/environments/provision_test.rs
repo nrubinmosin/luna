@@ -1,5 +1,44 @@
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+pub(crate) use super::acceptance_test::observe;
+
+#[cfg(windows)]
+pub(crate) fn creation_fixture(port: u16, version: u32) -> Result<super::ImageDescriptor, String> {
+    use std::io::Read;
+    let root = crate::paths::data_dir();
+    let staging = crate::held::Dir::open_itself(&root.join("environment-test")).map_err(|e| e.to_string())?;
+    let read = |name| -> Result<Vec<u8>, String> {
+        let file = staging.open_file(name).map_err(|e| e.to_string())?.ok_or("missing signed image fixture")?;
+        let mut bytes = vec![];
+        file.take(4097).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() > 4096 {
+            return Err("signed image fixture exceeds its limit".into());
+        }
+        Ok(bytes)
+    };
+    let key = String::from_utf8(read("image-fixture-key.txt")?).map_err(|e| e.to_string())?;
+    super::image::fixture(&root, &read("image-fixture.json")?, key.trim(), version, port)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn ctl() -> Result<Option<(crate::endpoint::Stream, crate::ipc::Welcome)>, String> {
+    use std::io::Read;
+    let bytes = match std::fs::File::open(crate::ipc::discovery_file()) {
+        Ok(file) => {
+            let mut bytes = vec![];
+            file.take(8193).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            bytes
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let Some(crate::ipc::Found::Current(found)) = crate::ipc::Found::parse(&bytes) else {
+        return Err("unrecognized fixture core discovery".into());
+    };
+    crate::corelink::hello(&found, "ctl").map(Some).map_err(|e| e.to_string())
+}
+
 pub(crate) fn from_args() -> bool {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() != Some("--environment-provision-test") {
@@ -25,6 +64,11 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
     };
     match args.as_slice() {
         [op, seconds, mode, rest @ ..] if op == "fixture-process" => fixture_process(mode, seconds, rest),
+        [op] if op == "stop-native-idle" => stop_native_idle(),
+        [op, id] if op == "stop-idle" => {
+            Driver::new()?.test_stop_idle(&EnvironmentId::try_from(id.clone())?)?;
+            Ok(serde_json::json!({"stopped": true}))
+        }
         [op, digest, version] if op == "signed-update-fixture" => {
             let version = super::image_claims::parse_tag(version)?;
             if !super::digest(digest) {
@@ -39,25 +83,9 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
             Ok(serde_json::json!({ "envelope": envelope, "key": key }))
         }
         [op, name, version, port] if op == "create-signed" => {
-            use std::io::Read;
-            let root = crate::paths::data_dir();
-            let staging = crate::held::Dir::open_itself(&root.join("environment-test")).map_err(|e| e.to_string())?;
-            let read = |name| -> Result<Vec<u8>, String> {
-                let file = staging.open_file(name).map_err(|e| e.to_string())?.ok_or("missing signed image fixture")?;
-                let mut bytes = vec![];
-                file.take(4097).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-                if bytes.len() > 4096 {
-                    return Err("signed image fixture exceeds its limit".into());
-                }
-                Ok(bytes)
-            };
-            let key = String::from_utf8(read("image-fixture-key.txt")?).map_err(|e| e.to_string())?;
-            let image = super::image::fixture(
-                &root,
-                &read("image-fixture.json")?,
-                key.trim(),
-                version.parse().map_err(|_| "invalid fixture version")?,
+            let image = creation_fixture(
                 port.parse().map_err(|_| "invalid loopback registry port")?,
+                version.parse().map_err(|_| "invalid fixture version")?,
             )?;
             let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?;
             let record = Driver::new()?.create(EnvironmentName::try_from(name.clone())?, &image, &core)?;
@@ -93,6 +121,35 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
 }
 
 #[cfg(windows)]
+fn stop_native_idle() -> Result<serde_json::Value, String> {
+    use crate::ipc;
+    use std::time::{Duration, Instant};
+
+    crate::paths::set_data_dir(crate::paths::exe_dir().ok_or("native fixture executable has no directory")?);
+    let Some((mut stream, welcome)) = ctl()? else { return Ok(serde_json::json!({"stopped": true})) };
+    if welcome.guest.is_some() || welcome.fingerprint != env!("LUNA_CORE_FP") || welcome.sessions != 0 {
+        return Err(format!("cannot prove fixture core {} is idle and of this build", welcome.pid));
+    }
+    let describe = |e: std::io::Error| format!("fixture core {}: {e}", welcome.pid);
+    stream.set_read_timeout(Some(Duration::from_secs(8))).map_err(describe)?;
+    stream.set_write_timeout(Some(Duration::from_secs(8))).map_err(describe)?;
+    ipc::send(&mut stream, ipc::REQ, &ipc::Req { id: 2, cmd: "fixture_idle_shutdown".into(), args: serde_json::Value::Null })
+        .map_err(describe)?;
+    let reply: ipc::Res = ipc::recv(&mut stream, ipc::RES).map_err(describe)?;
+    if reply.id != 2 || reply.err.is_some() || reply.ok.is_none() {
+        return Err(format!("fixture core {} refused the idle stop: {}", welcome.pid, reply.err.as_deref().unwrap_or("unverified reply")));
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while crate::procs::alive(welcome.pid) {
+        if Instant::now() >= deadline {
+            return Err(format!("fixture core {} did not exit after idle admission", welcome.pid));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(serde_json::json!({"stopped": true}))
+}
+
+#[cfg(windows)]
 fn fixture_process(mode: &str, seconds: &str, args: &[String]) -> Result<serde_json::Value, String> {
     use super::process::{capture, Docker, Input};
     use std::{process::Command, time::Duration};
@@ -105,7 +162,7 @@ fn fixture_process(mode: &str, seconds: &str, args: &[String]) -> Result<serde_j
             let mut command = Command::new(&exe);
             if mode == "driver" {
                 command.arg("--environment-provision-test").arg(stage.join("report.json"));
-            } else if !matches!(args.first().map(String::as_str), Some("fake-cli-provision" | "--stop-core")) {
+            } else if !matches!(args.first().map(String::as_str), Some("fake-cli-provision")) {
                 return Err("unsupported window fixture tool".into());
             }
             command.args(args);
@@ -122,15 +179,20 @@ fn fixture_process(mode: &str, seconds: &str, args: &[String]) -> Result<serde_j
 #[cfg(target_os = "linux")]
 fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
     use crate::{accounts, core_volume, provider::Provider};
+    let data = crate::paths::exe_dir().ok_or("guest executable must have a directory")?;
+    core_volume::init(&data)?;
+    crate::paths::set_data_dir(data.clone());
+    let volume = core_volume::root().ok_or("not a Docker environment")?;
+    if let [op, request] = args.as_slice() {
+        if op == "guest-acceptance" {
+            return super::acceptance_test::request(ctl()?.ok_or("guest core is not running")?, request);
+        }
+    }
     let guard_image = match args.as_slice() {
         [op] if op == "guest-accounts" => None,
         [op, image] if op == "guest-guard" => Some(image),
         _ => return Err("expected guest-accounts or guest-guard".into()),
     };
-    let data = crate::paths::exe_dir().ok_or("guest executable must have a directory")?;
-    core_volume::init(&data)?;
-    crate::paths::set_data_dir(data.clone());
-    let volume = core_volume::root().ok_or("not a Docker environment")?;
     if let Some(image) = guard_image {
         return super::guard::provision_bind_check(image);
     }

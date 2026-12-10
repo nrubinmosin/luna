@@ -902,7 +902,7 @@ process operation.
 | T, D | A volume is swapped between lookup and allocation, or a crash leaves a partial tree or executable | mitigated: create a stopped holder with copy-up disabled, verify the volume through the holder, and start the socketless initializer by ID. Its verified mount stays pinned through management-container creation. The initializer adds only missing directories, and the executable installer hash-checks before a no-replace rename. Tests cover a replacement after lookup, a partial tree, and retries after recording the container ID, after seed removal, and after installing the executable. Residual: before pinning there is no Docker volume ID, so a replacement indistinguishable by name, labels, creation stamp and mount metadata is not detectable. |
 | I, E | Host account or Docker configuration leaks into the guest, or a CLI launch chooses someone else's Docker | mitigated: B4's guest identity is unprivileged, and the host CLI uses absolute argv, protected Program Files, a known working directory and no inherited environment or user Docker configuration. B5's accounts for both providers stay under the guest volume's own `luna/accounts`, without a configurable override or a host account mount |
 | D | A Docker CLI operation hangs or floods host pipes | mitigated: short operations bound both pipes and share a deadline. A canceled attach cannot start the container after inspection. The long-lived relay bounds its hello and stderr and is canceled on detach. The Windows job contains the local relay and its descendants before any can run, including descendants retaining pipes after the leader exits. |
-| T, D | Updating races a session start, misidentifies a rollback target, or discards the data volume | mitigated within Luna: guest admission and PID namespace verification precede the old container's exit. The host journals full IDs and phases before operating on the replacement and requires a verified stopped container at the check before removal. A rollback first verifies the unpublished candidate has only its expected probe processes before stopping it. Recovery is bound to the displayed journal, and a canonical name lookup can veto a rename but cannot confer a receipt. A missing receipt never authorizes adoption or cleanup. No volume is created or removed by update. The concurrent Docker-client residual above applies to every check followed by a destructive call. |
+| T, D | Updating races a session start, misidentifies a rollback target, or discards the data volume | mitigated within Luna: guest admission and PID namespace verification precede the old container's exit. With starts sealed, the core refuses active keeper ties and reaps only its own empty keeper by closing its pipe. The process scan still refuses unexpected processes, including unverified keepers. The host journals full IDs and phases before operating on the replacement and requires a verified stopped container at the check before removal. A rollback first verifies the unpublished candidate has only its expected probe processes before stopping it. Recovery is bound to the displayed journal, and a canonical name lookup can veto a rename but cannot confer a receipt. A missing receipt never authorizes adoption or cleanup. No volume is created or removed by update. The concurrent Docker-client residual above applies to every check followed by a destructive call. |
 | T, I, E | A guest with the socket behaves as an independent Docker client | accepted design limit: the socket authorizes more than the management container can do by itself, including access to other resources and Docker-shared host files. The engine is trusted. The driver cannot serialize external Docker clients or treat guest volume files as host authority. B2 filters guest-to-window events and binds guard approval answers to their originating relay. |
 
 On Windows with WSL 2, Docker Desktop has no File sharing list. A client
@@ -912,7 +912,22 @@ Windows shares are reachable. The guest's pre-tool guard asks for
 confirmation before an outside-work bind on either backend.
 That protection depends on the provider's CLI hook
 coverage. It does not cover direct socket use or Docker commands hidden
-inside scripts the guard does not see.
+inside scripts the guard does not see. Host services reachable through
+`host.docker.internal` are also outside this guard. A filtering Docker API
+proxy is planned in [#171](https://github.com/nrubinmosin/luna/issues/171).
+
+The [acceptance case](../testing.md#docker-environment-acceptance) uses one
+throwaway test window, signed test fixtures on a loopback registry, and a
+networkless Compose service. It matches run labels and immutable Docker
+create receipts again at cleanup. It stops its published guest only through
+sealed idle maintenance. A guest that cannot be proven idle is left running
+and reported. The staged native core also rechecks idleness with starts
+sealed and is left running and reported if the check cannot be verified.
+The case does not pass `--force` for workload or management removal. It
+retains named volumes because the engine supplies no ID-based conditional
+removal. A run-specific image tag without a recorded ID is reported and
+never removed by tag. These checks do not protect against a concurrent
+engine client or make guest-writable volume contents trustworthy.
 
 ### B9. Host image selector to the environment channel and registry
 
@@ -923,7 +938,7 @@ independent of B6's app-latest endpoint and precedes B8's engine checks.
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |
-| S, T, E | A registry, locator, or app signature substitutes image code | mitigated: bounded envelope, separate compiled Ed25519 key and signing domain, signature checked before claims, one exact repository/platform, schema and Luna floor. Pull and create by the signed platform manifest digest. Check the registry-qualified digest and OS/architecture on image inspect, and the engine's immutable image ID and requested reference before starting the container. A build without the image key only uses its compiled baseline, when provisioned. |
+| S, T, E | A registry, locator, or app signature substitutes image code | mitigated: bounded envelope, separate compiled Ed25519 key and signing domain, signature checked before claims, one exact repository/platform, schema and Luna floor. Pull and create by the signed platform manifest digest. Check the registry-qualified digest and OS/architecture on image inspect, and the engine's immutable image ID and requested reference before starting the container. Release builds with no authenticated baseline fail closed. The separate Linux core asset also binds purpose, exact app version, filename and target under B6. |
 | T, R | Build output or an unrelated attestation reaches the signing key | mitigated: package-write build and OIDC provenance jobs have no signing key. The protected tag-only sign job runs no build code. It checks out the reviewed source SHA, reads the registry manifest/config, and checks verified SLSA provenance against the exact subject, repository, workflow, tag and commit before it signs. Publish has contents write alone. |
 | T | The package mirror replays an older signed Debian index during the image build | mitigated: HTTPS, APT's Debian signature checks, and exact snapshot `InRelease` hashes verified for all suites before package installation. |
 | T, D | A stale publish, replay, interrupted update, or concurrent Luna process rolls back the image | mitigated: the publisher retains numbered releases independently of order. The pointer advances only to larger tags and compares the previous blob SHA. The whole baseline descriptor uses the same target-version claim checks as downloaded descriptors. Selecting it offline and accepting remote candidates both advance the private version and digest floor atomically under the same lock used at create time. Equal version with a different digest and invalid state fail closed. |

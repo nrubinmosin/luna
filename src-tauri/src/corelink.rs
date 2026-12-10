@@ -734,7 +734,7 @@ pub(crate) fn connect_verified(found: &Discovery, within: Duration) -> io::Resul
     Ok(stream)
 }
 
-fn hello(found: &Discovery, role: &str) -> io::Result<(Stream, Welcome)> {
+pub(crate) fn hello(found: &Discovery, role: &str) -> io::Result<(Stream, Welcome)> {
     let mut stream = connect_verified(found, CONNECT_WAIT)?;
     stream.set_read_timeout(Some(HELLO_WAIT))?;
     let args = serde_json::to_value(Hello {

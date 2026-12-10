@@ -169,7 +169,7 @@ fn spawn_helper(parent: &str, provider: Provider, prompt: &str) -> Result<String
     Ok(agents::spawn(parent, params)?.id)
 }
 
-fn helper_turn_finishes_once(parent: &str, provider: Provider) -> Result<()> {
+pub(crate) fn helper_turn_finishes_once(parent: &str, provider: Provider) -> Result<()> {
     helper_reply(parent, provider, "fake helper turn", ANSWER).map(|_| ())
 }
 

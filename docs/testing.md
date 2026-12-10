@@ -139,6 +139,87 @@ The scripts gate also runs a PowerShell native child as an argv recorder.
 It checks that a splat can deliver more arguments than it occupies in the
 shell text. No recorded command is sent to Docker.
 
+### Docker environment acceptance
+
+From an ordinary Windows x64 PowerShell 7.4+ terminal with Docker Desktop
+using Linux containers, run:
+
+```powershell
+./scripts/environment-tests.ps1 -Case EndToEnd -Build
+```
+
+The command works the same on Docker VMM and WSL 2. Run it again after
+switching backends for separate evidence. It does not change the backend or
+migrate resources between engines. Omit `-Build` to reuse a matching pair
+staged under `test-build/` and use `-LinuxCore` for an alternate staged
+Linux artifact. The script refuses mismatched fingerprints.
+
+It uses a unique background test window, signed test fixtures on a local
+loopback registry, and new guest-local fake accounts. No host account is
+cloned or signed in. The checks cover Settings creation and mounts, distinct
+guest PIDs and conversation IDs from Luna's readers, recognized composers,
+unique input and observed PTY sizes, actual authenticated hook and MCP
+receipts, and a denied shell fixture that must leave no sentinel. A real
+Compose service with a labeled container and a relative own-work bind copies
+a nonce from one file to another. The project creates no network, image or
+named volume. Loss of the selected relay and a separate switch to This PC
+exercise the repainted CLI screen, target isolation, unchanged guest identities
+and further input. Reattach wipes the replayed screen before asking the CLI
+to paint again, as on This PC. The case records what happened to the seeded
+history markers without requiring them to survive. Keeping scrollback on
+reattach is tracked in [#172](https://github.com/nrubinmosin/luna/issues/172).
+Both headless helpers finish once. Active work prevents an image update.
+After clean exits, update preserves the volume, both account
+sentinels, the repository and bind result, and allows a clean attachment.
+
+The bounded `test-build/provision-*/acceptance.json` records results as they
+are checked, with the daemon identity, Docker kernel/backend and fixture
+resource IDs. Cleanup only addresses that run's receipts, verifies the
+labels again, and leaves any named volumes in place. It does not prune.
+Inspect the cleanup record if a workload or core was left running. A run
+with the fakes proves Luna and the Docker integration, not real provider
+permissions or login. Signing uses fixtures only, not the production key
+or a GHCR publication.
+
+#### Operator probe with real providers
+
+After the fake case, an operator can run the separate procedure:
+
+```powershell
+./scripts/environment-tests.ps1 -Case ProviderProbe -Build
+```
+
+Run this case yourself. It opens a disposable visible Luna Test window for
+the sign-in and refusal prompts. In **Menu → Accounts**, add the two accounts
+with the names the script gives. Complete Claude Code's sign-in there. Let
+the Codex sign-in pane install its CLI, then close that pane when it offers
+browser login. The script prints a `docker exec` command that uses the
+disposable container's full ID, its managed Codex executable and the fresh
+guest `CODEX_HOME`. Run it in another terminal and complete `login
+--device-auth` yourself. That flow needs no guest browser callback on the
+Windows host. Do not copy tokens or use a real account folder, settings
+parent, or sync source. No source account is accessed, so there is no
+source credential fingerprint to compare. The guest accounts will use real
+quota.
+
+Start one chat per account in the work folder printed by the script with
+Luna tools enabled. Once both show a signed-in prompt, enter `ready` in the
+script. Follow its per-provider steps. Ask for the exact harmless shell
+fixture and refuse any confirmation. Then ask for `luna_session_list`.
+The script requires the authenticated pre-tool receipt for that literal
+command, absence of the execution sentinel, a successful authenticated MCP
+receipt tied to that chat, and the CLI version. The operator observes the
+login and CLI refusal. Do not substitute tool output that merely claims a
+call or let the model retry with a different command.
+
+End both chats and delete the two throwaway accounts using **Menu →
+Accounts** before confirming cleanup. The script checks that their guest
+directories are gone. The named volume is retained even on failure. If
+interrupted before deletion, treat the volume as holding live credentials
+and revoke those sessions before reusing or disposing of it. Do not share the raw
+logs, credential files, device codes, or tokens. The existing native
+[live suite](#3-live) is independent of this procedure.
+
 ## Fuzzing
 
 Luna reads both CLIs' transcripts, and a prompt-injected agent decides much of

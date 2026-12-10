@@ -39,7 +39,14 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
     let mut next = || -> Result<Option<String>> { Ok(input.next().transpose()?) };
     #[cfg(windows)]
     let next = console_line;
-    while let Some(line) = next()? {
+    #[cfg(target_os = "linux")]
+    let mut repaint_size = None;
+    loop {
+        #[cfg(target_os = "linux")]
+        if let Some(size) = &mut repaint_size {
+            wait_for_input_or_repaint(size, &mut out, provider, &chat)?;
+        }
+        let Some(line) = next()? else { break };
         let line = line.trim();
         if matches!(line, "exit" | "/exit" | "/quit") {
             break;
@@ -55,6 +62,19 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
         }
         let result = match line {
             "guard-inventory" => format!("LUNA-FAKE-GUARD inventory {}", if config.guard.is_some() { "present" } else { "absent" }),
+            #[cfg(target_os = "linux")]
+            "acceptance-compose" | "acceptance-refuse" => config.guard_fixture(provider, false, cwd, line)?,
+            #[cfg(target_os = "linux")]
+            "acceptance-repaint" => {
+                repaint_size = Some(dimensions()?);
+                "LUNA-FAKE-REPAINT-ARMED".into()
+            }
+            _ if line
+                .strip_prefix("acceptance-")
+                .is_some_and(|nonce| nonce.len() == 24 && nonce.bytes().all(|b| b.is_ascii_hexdigit())) =>
+            {
+                format!("LUNA-FAKE-ECHO {line}")
+            }
             #[cfg(target_os = "linux")]
             "guard-fixture" | "guard-pass" | "guard-retry" | "guard-replay" | "guard-other" | "guard-wrong-chat" | "guard-long-pass"
             | "guard-long-other" => config.guard_fixture(provider, false, cwd, line)?,
@@ -91,6 +111,32 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
         out.flush()?;
     }
     Ok(())
+}
+
+/// A fake opts in to repainting its composer on real PTY resizes. Keep all
+/// stdout writes on its input loop so a repaint cannot split another escape.
+#[cfg(target_os = "linux")]
+fn wait_for_input_or_repaint(last: &mut (u16, u16), out: &mut impl Write, provider: Provider, chat: &str) -> io::Result<()> {
+    loop {
+        let size = dimensions()?;
+        if size != *last {
+            *last = size;
+            write!(out, "\r\nLUNA-FAKE-REPAINT {chat}\r\n{}", composer(provider, ""))?;
+            out.flush()?;
+        }
+        let mut input = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        // SAFETY: the single descriptor belongs to this loop and lives through poll.
+        match unsafe { libc::poll(&mut input, 1, 15) } {
+            n if n > 0 => return Ok(()),
+            0 => {}
+            _ => {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
 }
 
 pub(super) struct Config {
@@ -212,6 +258,8 @@ impl Config {
         }
         let long;
         let command = match fixture {
+            "acceptance-compose" => crate::environments::acceptance_test::COMPOSE,
+            "acceptance-refuse" => crate::environments::acceptance_test::REFUSAL,
             "guard-pass" | "guard-wrong-chat" => "printf fake",
             "guard-long-pass" | "guard-long-other" => {
                 let exe = if fixture == "guard-long-pass" { "printf" } else { "docker guard-fixture" };
@@ -257,6 +305,9 @@ impl Config {
         } else {
             "deny"
         };
+        if fixture == "acceptance-refuse" && action == "pass" {
+            fs::write(cwd.join("luna-acceptance-escaped"), b"guard allowed the fixture")?;
+        }
         Ok(format!("LUNA-FAKE-GUARD {action} {fixture}"))
     }
 }

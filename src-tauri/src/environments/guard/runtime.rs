@@ -174,6 +174,8 @@ pub(crate) fn hook(id: &str, token: &str, body: &str) -> Option<String> {
     if !state.launches.get(id).is_some_and(|s| s.generation == session.generation) {
         return None;
     }
+    #[cfg(all(luna_test, target_os = "linux"))]
+    crate::environments::acceptance_test::guard(id, command, decision);
     let now = Instant::now();
     if key.as_ref().is_some_and(|key| state.approve_retry(now, key, decision)) {
         return Some(session.mode.reply(Decision::Pass).to_string());

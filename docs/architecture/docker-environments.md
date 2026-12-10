@@ -2,8 +2,8 @@
 
 [A Docker environment](../adr/0039-docker-environments.md) puts Luna's
 Linux core and its sessions in a container on the local Docker Desktop Linux
-engine. The provisioner is internal. It is not a Settings entry or a way for
-sessions to request arbitrary host Docker commands.
+engine. Settings exposes the host-owned provisioner and one attachment at
+a time. There is no provisioner command available through MCP.
 
 ## Host ownership
 
@@ -84,7 +84,9 @@ container Luna checks the immutable engine image ID and requested reference.
 A test build can instead take the ID of a local test image, or use a signed
 fixture via a loopback registry. Neither override is compiled into release
 builds. See [Releasing](../releasing.md#releasing-the-docker-environment-image)
-for the bootstrap and verification steps.
+for the bootstrap and verification steps. Release builds without a signed
+production baseline fail closed. Loopback fixtures and local dry runs do
+not exercise the production key, `env-release`, or GHCR publication.
 
 The provisioner streams the verified Linux core bytes to a fixed guest
 installer, checks the staged hash and atomically renames the executable.
@@ -119,8 +121,10 @@ Luna verifies the image and Linux executable before asking the guest to stop.
 The guest's existing core, verified by the relay's OS peer check, takes its
 shutdown admission and seals and drains ordinary requests and starts. Its
 snapshot includes panes, logins, pending removals, and in-turn or surviving
-helper jobs. A bounded process inspection also refuses leftovers the core
-cannot account for. Only an idle core signals the verified init child
+helper jobs. Any active keeper tie refuses maintenance. With no ties, the
+sealed core closes its own keeper pipe and waits for the child to be reaped.
+A bounded process inspection still refuses leftovers the core cannot
+account for. Only an idle core signals the verified init child
 through a Linux pidfd. The core retains the startup lock and admission until
 the namespace exits, so another relay cannot start new work in the gap.
 This needs no backend-specific host PID or signal.
@@ -158,10 +162,16 @@ No path initializes, copies, recreates, or deletes the existing volume.
 
 ## Limits
 
-The socket grants the guest real authority over Docker Desktop. Container
-user, capability and mount checks constrain the management container's
-configuration, not what a program can ask the engine to run. The guard
-and the guest-to-window message boundary are separate work. The driver
+The socket grants the guest real authority over Docker Desktop, including
+other engine resources, configured Windows shares on Docker VMM, and all
+Windows drives on WSL 2. Either backend can reach host services exposed at
+`host.docker.internal`. The pre-tool guard checks visible commands, not
+scripts or direct socket use. The filtering API proxy is tracked in
+[#171](https://github.com/nrubinmosin/luna/issues/171). Container user,
+capability and mount checks constrain the management container's
+configuration, not what a program can ask the engine to run. The bounded
+guest-to-window allowlist and attachment generation fence are separate
+defenses. Guest-writable volume data does not authorize host actions. The driver
 does not protect a volume against a different client with full access to
 that same daemon. Volume names, labels and creation timestamps are not
 immutable IDs. An indistinguishable

@@ -179,7 +179,10 @@ pub(crate) fn stop_idle_guest() -> Result<(), String> {
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
     };
-    let seal = GuestSeal::take()?;
+    let seal = IdleSeal::take()?;
+    if !crate::keeper::retire_idle_keeper(std::time::Duration::from_secs(2)) {
+        return Err(BUSY.into());
+    }
     let anchor = guest_anchor()?;
     crate::agents::save_chats();
     crate::background::save();
@@ -202,11 +205,17 @@ pub(crate) fn stop_idle_guest() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-struct GuestSeal(Option<crate::background::Closed>);
+#[cfg(all(windows, luna_test))]
+pub(crate) fn seal_fixture_shutdown() -> Result<(), String> {
+    std::mem::forget(IdleSeal::take()?);
+    Ok(())
+}
 
-#[cfg(target_os = "linux")]
-impl GuestSeal {
+#[cfg(any(target_os = "linux", all(windows, luna_test)))]
+struct IdleSeal(Option<crate::background::Closed>);
+
+#[cfg(any(target_os = "linux", all(windows, luna_test)))]
+impl IdleSeal {
     fn take() -> Result<Self, String> {
         crate::starts::set_update(true);
         let mut seal = Self(None);
@@ -218,13 +227,13 @@ impl GuestSeal {
     }
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", all(windows, luna_test)))]
 fn seal_starts() -> Result<(), String> {
     crate::starts::seal(std::time::Duration::from_secs(3)).map_err(|_| BUSY.into())
 }
 
-#[cfg(target_os = "linux")]
-impl Drop for GuestSeal {
+#[cfg(any(target_os = "linux", all(windows, luna_test)))]
+impl Drop for IdleSeal {
     fn drop(&mut self) {
         if let Some(closed) = self.0.take() {
             closed.reopen();
@@ -233,10 +242,10 @@ impl Drop for GuestSeal {
     }
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", all(windows, luna_test)))]
 const BUSY: &str = "This environment still has work running. Let its sessions, sign-ins, helpers, and removals finish first.";
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", all(windows, luna_test)))]
 fn idle(panes: usize, removals: usize, helpers: usize) -> Result<(), String> {
     if (panes, removals, helpers) == (0, 0, 0) {
         Ok(())
@@ -247,56 +256,77 @@ fn idle(panes: usize, removals: usize, helpers: usize) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn guest_anchor() -> Result<std::os::fd::OwnedFd, String> {
-    use std::{io::Read, os::fd::FromRawFd, path::Path};
+    use std::path::Path;
 
-    let unverified = |e: std::io::Error| format!("Cannot verify an idle environment: {e}");
-    if std::fs::read_link("/proc/1/exe").map_err(unverified)? != Path::new("/usr/bin/tini") {
+    if std::fs::read_link("/proc/1/exe").map_err(unverified_process)? != Path::new("/usr/bin/tini") {
         return Err("Cannot verify the environment's init process".into());
     }
-    let exe = std::env::current_exe().map_err(unverified)?;
-    let children = std::fs::read_to_string("/proc/1/task/1/children").map_err(unverified)?;
+    let exe = std::env::current_exe().map_err(unverified_process)?;
+    let children = std::fs::read_to_string("/proc/1/task/1/children").map_err(unverified_process)?;
     let mut anchor = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    for (count, path) in std::fs::read_dir("/proc").map_err(unverified)?.enumerate() {
+    for (count, path) in std::fs::read_dir("/proc").map_err(unverified_process)?.enumerate() {
         if count >= 1024 || std::time::Instant::now() >= deadline {
             return Err("Cannot verify all environment processes within the maintenance limit".into());
         }
-        let path = path.map_err(unverified)?.path();
+        let path = path.map_err(unverified_process)?.path();
         let Some(pid) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse::<u32>().ok()) else { continue };
         if pid == 1 || pid == std::process::id() {
             continue;
         }
-        // SAFETY: pid names a procfs entry in this PID namespace.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if fd < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::ESRCH) {
-                continue;
-            }
-            return Err(unverified(e));
-        }
-        // SAFETY: pidfd_open returned a new descriptor.
-        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
-        let proc_exe = match std::fs::read_link(path.join("exe")) {
-            Ok(exe) => exe,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && crate::keeper::inspect_start(pid as i32).ok() == Some(None) => continue,
-            Err(e) => return Err(unverified(e)),
-        };
-        let mut argv = Vec::new();
-        std::fs::File::open(path.join("cmdline")).and_then(|f| f.take(4097).read_to_end(&mut argv)).map_err(unverified)?;
-        if proc_exe == Path::new("/usr/bin/sleep")
-            && argv == b"/usr/bin/sleep\0infinity\0"
-            && children.split_whitespace().any(|child| child.parse::<u32>() == Ok(pid))
-            && anchor.is_none()
-        {
-            anchor = Some(fd);
-        } else if proc_exe != exe
-            || !matches!(argv.split(|&b| b == 0).collect::<Vec<_>>().as_slice(), [_, b"relay" | b"relay-maintenance", []])
-        {
-            return Err(BUSY.into());
-        }
+        inspect_guest_process(pid, &path, &exe, &children, &mut anchor)?;
     }
     anchor.ok_or_else(|| "Cannot verify the environment's idle entrypoint".into())
+}
+
+#[cfg(target_os = "linux")]
+fn unverified_process(e: std::io::Error) -> String {
+    format!("Cannot verify an idle environment: {e}")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn inspect_guest_process(
+    pid: u32,
+    path: &std::path::Path,
+    core: &std::path::Path,
+    init_children: &str,
+    anchor: &mut Option<std::os::fd::OwnedFd>,
+) -> Result<(), String> {
+    use std::{io::Read, os::fd::FromRawFd, path::Path};
+    // SAFETY: pid names a procfs entry in this PID namespace.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        return if e.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(unverified_process(e)) };
+    }
+    // SAFETY: pidfd_open returned a new descriptor.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+    let exe = match std::fs::read_link(path.join("exe")) {
+        Ok(exe) => exe,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && crate::keeper::inspect_start(pid as i32).ok() == Some(None) => return Ok(()),
+        Err(e) => return Err(unverified_process(e)),
+    };
+    let mut argv = Vec::new();
+    std::fs::File::open(path.join("cmdline")).and_then(|f| f.take(4097).read_to_end(&mut argv)).map_err(unverified_process)?;
+    if exe == Path::new("/usr/bin/sleep")
+        && argv == b"/usr/bin/sleep\0infinity\0"
+        && init_children.split_whitespace().any(|child| child.parse::<u32>() == Ok(pid))
+        && anchor.is_none()
+    {
+        *anchor = Some(fd);
+        Ok(())
+    } else {
+        verify_guest_relay(core, &exe, &argv)
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn verify_guest_relay(core: &std::path::Path, exe: &std::path::Path, argv: &[u8]) -> Result<(), String> {
+    if exe == core && matches!(argv.split(|&b| b == 0).collect::<Vec<_>>().as_slice(), [_, b"relay" | b"relay-maintenance", []]) {
+        Ok(())
+    } else {
+        Err(BUSY.into())
+    }
 }
 
 #[cfg(test)]
@@ -324,6 +354,21 @@ mod tests {
             assert_eq!(idle(panes, removals, helpers).unwrap_err(), BUSY);
         }
         assert_eq!(idle(0, 0, 0), Ok(()));
+    }
+
+    #[test]
+    fn guest_maintenance_refuses_unknown_processes_after_keeper_retirement() {
+        use std::path::Path;
+        let core = Path::new("/guest/luna");
+        assert_eq!(verify_guest_relay(core, core, b"luna\0relay\0"), Ok(()));
+        assert_eq!(verify_guest_relay(core, core, b"luna\0relay-maintenance\0"), Ok(()));
+        for (exe, argv) in [
+            (core, b"luna-keeper\0--keep-ties\0".as_slice()),
+            (Path::new("/usr/bin/sleep"), b"luna\0relay\0".as_slice()),
+            (core, b"luna\0relay\0unexpected\0".as_slice()),
+        ] {
+            assert_eq!(verify_guest_relay(core, exe, argv), Err(BUSY.into()));
+        }
     }
 
     #[test]

@@ -113,6 +113,21 @@ impl GuestLink {
                     return;
                 }
                 let revision = self.state().revision;
+                #[cfg(all(luna_test, windows))]
+                if attempt == 0 && std::env::var_os("LUNA_TEST_ENVIRONMENT_FAULT").is_some() {
+                    let stop = relay.stop();
+                    std::thread::spawn(move || {
+                        let deadline = Instant::now() + Duration::from_secs(600);
+                        while Instant::now() < deadline && stop.open() {
+                            if test_fault() == "drop" {
+                                stop.close();
+                                crate::log::info("environment-test", "closed selected relay fixture");
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    });
+                }
                 read(&mut reader, &conn, &self.id, revision, &*deliver);
                 conn.close();
                 drop(relay);
