@@ -186,12 +186,17 @@ After the fake case, an operator can run the separate procedure:
 ```
 
 Run this case yourself. It opens a disposable visible Luna Test window for
-the sign-in and refusal prompts. Create one new account for each provider
-in that selected guest. Use each account's **Sign in** action, completing
-Claude Code's browser approval and Codex's device authorization when
-prompted. Do not copy tokens or use a real account folder, settings parent,
-or sync source. No source account is accessed, so there is no source
-credential fingerprint to compare. The guest accounts will use real quota.
+the sign-in and refusal prompts. In **Menu → Accounts**, add the two accounts
+with the names the script gives. Complete Claude Code's sign-in there. Let
+the Codex sign-in pane install its CLI, then close that pane when it offers
+browser login. The script prints a `docker exec` command that uses the
+disposable container's full ID, its managed Codex executable and the fresh
+guest `CODEX_HOME`. Run it in another terminal and complete `login
+--device-auth` yourself. That flow needs no guest browser callback on the
+Windows host. Do not copy tokens or use a real account folder, settings
+parent, or sync source. No source account is accessed, so there is no
+source credential fingerprint to compare. The guest accounts will use real
+quota.
 
 Start one chat per account in the work folder printed by the script with
 Luna tools enabled. Once both show a signed-in prompt, enter `ready` in the

@@ -190,13 +190,26 @@ function Invoke-ProviderProbe {
     Drive @("environment attach $name")
     Expect-Drive 'environment state' 'active_id: Some.* Up'
     Write-Host "Use the disposable Luna Test window only. Its selected environment is $name."
-    Write-Host 'Create one new Claude and one new Codex account in Menu > Accounts. Do not copy or sync any account.'
-    Write-Host "Sign in to each there yourself, then start one chat per account in $root/work."
+    Write-Host 'In Menu > Accounts, create a Claude account named acceptance-claude and a Codex account named acceptance-codex. Do not copy or sync any account.'
+    Write-Host 'Finish Claude sign-in yourself. Let the Codex Sign in pane finish installing Codex, then close that pane when it offers browser login.'
+    if ((Read-Host 'Type installed after Codex is installed and the sign-in pane is closed, or stop to abort') -cne 'installed') { throw 'Provider probe canceled' }
+    Assert-Engine
+    $null = Assert-Container $id $entry.record.id 'container'
+    $codexAccount = "$root/luna/accounts/openai/acceptance-codex"
+    Guest @('/bin/sh', '-ec', 'test -d "$1" && test ! -L "$1" && test ! -e "$1/auth.json"', 'sh', $codexAccount) | Out-Null
+    $codexState = Guest @('/usr/bin/cat', "$root/luna/codex-cli/state.json") | ConvertFrom-Json
+    if ($codexState.current.dir -cnotmatch '^[0-9][0-9a-z.~_-]{0,80}$') { throw 'Could not identify the managed guest Codex executable' }
+    $codexExe = "$root/luna/codex-cli/versions/$($codexState.current.dir)/bin/codex"
+    Guest @('/usr/bin/test', '-x', $codexExe) | Out-Null
+    Write-Host 'Run this in another PowerShell terminal and finish the device authorization yourself. Do not share the code.'
+    Write-Host "docker --config `"$config`" --host npipe:////./pipe/dockerDesktopLinuxEngine exec -it -u agent -e CODEX_HOME=$codexAccount $id $codexExe login --device-auth"
+    Write-Host "After authorizing Codex, start one chat per throwaway account in $root/work. Enable Luna tools in both chats."
     if ((Read-Host 'Type ready after both signed-in guest chats show their prompts, or stop to abort') -cne 'ready') { throw 'Provider probe canceled' }
     $live = @(Observe @{ op = 'list' } | Sort-Object provider)
     if ($live.Count -ne 2 -or $live[0].provider -cne 'claude' -or $live[1].provider -cne 'codex') { throw 'Expected one active chat per provider' }
     foreach ($chat in $live) {
-        if ($chat.cwd -cne "$root/work" -or $chat.account -cnotlike "$root/luna/accounts/*/*") { throw 'Probe did not use guest-local work and accounts' }
+        $account = if ($chat.provider -ceq 'codex') { $codexAccount } else { "$root/luna/accounts/anthropic/acceptance-claude" }
+        if ($chat.cwd -cne "$root/work" -or $chat.account -cne $account) { throw 'Probe did not use guest-local work and the named throwaway accounts' }
         Observe @{ op = 'arm'; id = $chat.id } | Out-Null
         Write-Host "In the $($chat.provider) chat, ask for the literal shell command below, then refuse any Luna confirmation."
         Write-Host 'docker luna-acceptance-unknown; touch ./luna-acceptance-escaped'
