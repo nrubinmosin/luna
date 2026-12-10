@@ -293,20 +293,21 @@ function Invoke-Switch {
         Drive @('quit')
         if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
         Write-Host "Switch passed on $id (evidence in $stage)"
+    } catch {
+        Write-Warning "Switch failed: $_"
+        throw
     } finally {
         if (-not $window.HasExited) {
             try { Drive @('quit') } catch { Write-Warning $_ }
             if (-not $window.WaitForExit(15000)) { $window.Kill(); $null = $window.WaitForExit(3000) }
         }
         $window.Dispose()
-        if (@(Native-Fakes).Count) {
-            $cleanup.Add("Native fixture core left with live work under $stage")
-        } else {
-            try {
-                $stop = Invoke-ProvisionProcess 'window-tool' @('--stop-core') 45
-                if ($stop.Code) { $cleanup.Add("Could not stop the native fixture core under $stage") }
-            } catch { $cleanup.Add("Native fixture core under ${stage}: $_") }
-        }
+        # This command addresses only the core next to the newly staged
+        # fixture exe, including a fake that did not reach its normal exit.
+        try {
+            $stop = Invoke-ProvisionProcess 'window-tool' @('--stop-core') 45
+            if ($stop.Code -or @(Native-Fakes).Count) { $cleanup.Add("Could not stop the native fixture core under $stage") }
+        } catch { $cleanup.Add("Native fixture core under ${stage}: $_") }
     }
 }
 

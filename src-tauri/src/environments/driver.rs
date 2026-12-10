@@ -79,7 +79,7 @@ impl Driver {
     }
 
     pub(crate) fn registered() -> Result<Vec<EnvironmentRecord>, String> {
-        Ok(Store::open(&crate::paths::data_dir())?.entries.into_iter().map(|e| e.record).collect())
+        Ok(Store::snapshot(&crate::paths::data_dir())?.into_iter().map(|e| e.record).collect())
     }
 
     pub(crate) fn create(&self, name: EnvironmentName, image: &ImageDescriptor, core: &VerifiedCore) -> Result<EnvironmentRecord, String> {

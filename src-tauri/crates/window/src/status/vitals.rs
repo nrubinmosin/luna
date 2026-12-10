@@ -1046,6 +1046,9 @@ impl Vitals {
     /// The tray's awake dot and the hold in its tooltip: told when it
     /// changes, the plain icon the first time.
     fn tell_tray(&mut self) {
+        if !self.desktop_actions() {
+            return;
+        }
         let held = power::awake(&self.power);
         if self.tray_told.as_ref() == Some(&held) {
             return;
