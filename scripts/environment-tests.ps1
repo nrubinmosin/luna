@@ -169,13 +169,37 @@ try {
                 '--label', "$testLabel=$nonce", '--tag', $registryTag, $registryContext) 360
         }
         Assert-EnvImageDigest $registryImage
-        $registryContainer = Docker-Checked @('container', 'create', '--name', $registryName, '--publish', '127.0.0.1::5000',
+        # Desktop's published loopback port belongs to Windows on some
+        # backends. Push and pull originate in the Linux daemon, so have the
+        # registry listen only on that namespace's loopback. A minimal
+        # config also drops the image's default all-interfaces debug port.
+        $registryConfig = Join-Path $stage 'registry.yml'
+        Set-Content -LiteralPath $registryConfig -Value @'
+version: 0.1
+storage:
+  filesystem:
+    rootdirectory: /var/lib/registry
+http:
+  addr: 127.0.0.1:0
+'@
+        $registryContainer = Docker-Checked @('container', 'create', '--name', $registryName, '--network', 'host',
+            '--mount', "type=bind,source=$registryConfig,target=/etc/distribution/config.yml,readonly",
             '--tmpfs', '/var/lib/registry', '--label', "$testLabel=$nonce", $registryImage)
         if ($registryContainer -cnotmatch '^[0-9a-f]{64}$') { throw 'No registry container creation receipt' }
         Docker-Checked @('container', 'start', $registryContainer) | Out-Null
-        $address = Docker-Checked @('container', 'port', $registryContainer, '5000/tcp')
-        if ($address -cnotmatch '\A127\.0\.0\.1:([1-9][0-9]{0,4})\z') { throw 'Fixture registry is not exclusively bound to loopback' }
-        $port = $Matches[1]
+        $port = $null
+        $ready = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $logs = Docker-Checked @('container', 'logs', '--tail', '16', $registryContainer) 5 -AllowFailure
+            if ($logs.Code) { throw 'Could not read the loopback registry startup log' }
+            if ("$($logs.Out)`n$($logs.Err)" -cmatch 'listening on 127\.0\.0\.1:([1-9][0-9]{0,4})"') {
+                $port = $Matches[1]
+                break
+            }
+            Start-Sleep -Milliseconds 250
+        } while ($ready.Elapsed.TotalSeconds -lt 15)
+        if (!$port) { throw 'Fixture registry did not announce a daemon-loopback listener' }
+        $address = "127.0.0.1:$port"
         $metadata = Join-Path $stage 'image-build.json'
         $fixtureTag = "$address/env-luna:fixture-$nonce$suffix"
         Use-BuildLock {
