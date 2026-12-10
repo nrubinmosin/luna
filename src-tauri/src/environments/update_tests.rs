@@ -17,6 +17,7 @@ enum Fault {
     Create,
     Start,
     Welcome,
+    UnknownProcess,
     FinalRemove,
 }
 
@@ -137,7 +138,7 @@ impl Fixture {
                     let mut welcome = Welcome::of_this_process(0);
                     welcome.refused = None;
                     welcome.guest = Some(GuestIdentity::expected(old.record.id.clone().into()));
-                    if r.fault == Fault::Welcome {
+                    if matches!(r.fault, Fault::Welcome | Fault::UnknownProcess) {
                         welcome.fingerprint = "wrong build".into();
                     }
                     let mut bytes = vec![];
@@ -146,8 +147,14 @@ impl Fixture {
                     Ok(bytes)
                 }
                 ["exec", "-u", "agent", NEW, "/usr/bin/stat", "--format=%F", "--", _] => Ok(b"directory\n".to_vec()),
-                ["top", NEW, "-eo", "args"] => {
-                    Ok(b"COMMAND\n/usr/bin/tini -- /usr/local/bin/entrypoint.sh\n/usr/bin/sleep infinity\n".to_vec())
+                ["top", NEW, "-eo", "pid,args"] => {
+                    let mut top =
+                        b"PID     COMMAND\n1051    /usr/bin/tini -- /usr/local/bin/entrypoint.sh\n1077    /usr/bin/sleep infinity\n"
+                            .to_vec();
+                    if r.fault == Fault::UnknownProcess {
+                        top.extend_from_slice(b"1100    /usr/bin/unknown\n");
+                    }
+                    Ok(top)
                 }
                 ["container", "stop", "--time", "2", NEW] => {
                     r.new = Some(false);
@@ -280,4 +287,12 @@ fn failed_handshake_restores_old_container() {
     assert_eq!(f.actions(), ["stop old", "create new", "start new", "stop new", "rm new", "start old"]);
     assert_eq!(f.saved().record.container_id.as_deref(), Some(OLD));
     assert!(f.saved().update.is_none());
+}
+
+#[test]
+fn rollback_does_not_stop_a_candidate_running_unknown_work() {
+    let f = Fixture::new(Fault::UnknownProcess);
+    assert!(f.run().unwrap_err().contains("unverified process"));
+    assert_eq!(f.actions(), ["stop old", "create new", "start new"]);
+    assert_eq!(f.saved().update.unwrap().phase, Phase::Probing);
 }

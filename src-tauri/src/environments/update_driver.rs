@@ -273,10 +273,10 @@ fn stop_old(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
 
 fn probe_processes_only(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
     let (id, exe) = relay_target(entry)?;
-    let output = engine.run(&["top", id, "-eo", "args"])?;
+    let output = engine.run(&["top", id, "-eo", "pid,args"])?;
     let output = std::str::from_utf8(&output).map_err(|e| e.to_string())?;
     let mut lines = output.lines().map(str::trim);
-    if lines.next() != Some("COMMAND") {
+    if !lines.next().is_some_and(|header| header.split_ascii_whitespace().eq(["PID", "COMMAND"])) {
         return Err("Cannot inspect the unpublished replacement's processes".into());
     }
     let relay = format!("{exe} relay-check");
@@ -284,10 +284,14 @@ fn probe_processes_only(engine: &Engine<'_>, entry: &Entry) -> Result<(), String
         format!("{exe} --core --environment-probe --data-dir {}/luna --log {}/luna/luna.log", entry.record.root(), entry.record.root());
     let mut anchor = false;
     for line in lines {
-        match line {
+        let (_, command) = line
+            .split_once(char::is_whitespace)
+            .filter(|(pid, _)| pid.parse::<u32>().is_ok_and(|pid| pid != 0))
+            .ok_or("Cannot verify a process in the unpublished replacement")?;
+        match command.trim_start() {
             "/usr/bin/tini -- /usr/local/bin/entrypoint.sh" => {}
             "/usr/bin/sleep infinity" => anchor = true,
-            _ if line == relay || line == probe => {}
+            line if line == relay || line == probe => {}
             _ => return Err("The unpublished replacement has an unverified process. It was not stopped.".into()),
         }
     }
