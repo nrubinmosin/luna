@@ -204,7 +204,7 @@ pub fn same_path(a: &str, b: &str) -> bool {
 }
 
 /// `same_path` by the rule of Windows or of the other systems.
-fn same_path_on(a: &str, b: &str, windows: bool) -> bool {
+pub(crate) fn same_path_on(a: &str, b: &str, windows: bool) -> bool {
     let key = |p: &str| match windows {
         true => p.replace('\\', "/").trim_end_matches('/').to_lowercase(),
         false => p.trim_end_matches('/').to_owned(),
@@ -459,6 +459,8 @@ pub enum Placed {
 #[serde(rename_all = "camelCase")]
 pub struct WindowState {
     pub version: u32,
+    #[serde(skip)]
+    pub session_paths: crate::SessionPaths,
     pub folders: Vec<Folder>,
     /// The chat last worked in.
     #[serde(default)]
@@ -646,6 +648,7 @@ impl Default for WindowState {
     fn default() -> WindowState {
         WindowState {
             version: VERSION,
+            session_paths: crate::SessionPaths::ThisPc,
             folders: Vec::new(),
             active: None,
             board: 0,
@@ -870,11 +873,12 @@ impl WindowState {
 
     /// The folder row for `path`, by any spelling of it (`same_path`).
     pub fn folder_at(&self, path: &str) -> Option<&Folder> {
-        self.folders.iter().find(|f| same_path(&f.path, path))
+        self.folders.iter().find(|f| self.session_paths.same(&f.path, path))
     }
 
     pub fn folder_at_mut(&mut self, path: &str) -> Option<&mut Folder> {
-        self.folders.iter_mut().find(|f| same_path(&f.path, path))
+        let paths = self.session_paths;
+        self.folders.iter_mut().find(|f| paths.same(&f.path, path))
     }
 
     /// A chat into the folder it was launched from, made if new; `by_person`
@@ -1325,6 +1329,17 @@ impl WindowState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_folders_keep_linux_case_in_workspace_state() {
+        let mut state = WindowState { session_paths: crate::SessionPaths::GuestLinux(1), ..WindowState::default() };
+        state.add_chat("/work/Repo", chat("a", 0), true, || "f1".into());
+        state.add_chat("/work/repo", chat("b", 0), true, || "f2".into());
+        assert_eq!(state.folders.len(), 2);
+        assert_eq!(state.folder_at("/work/Repo/").unwrap().id, "f1");
+        assert_eq!(state.folder_at("/work/repo").unwrap().id, "f2");
+        assert!(state.folder_at("/work/REPO").is_none());
+    }
 
     pub fn chat(id: &str, board: usize) -> Chat {
         Chat {

@@ -190,3 +190,8 @@ the parent's settings. **Copy on every start** applies to both providers
 with a parent set. Sync replaces each child's settings with the parent's.
 It preserves logins, Codex trusted projects, and each Codex account's hook
 grants. An invalid Codex child config is left in place.
+
+Automatic copies run once when the session core starts, not when you
+reopen its window. Accounts, sign-in and settings files belong to that
+core. In a Docker environment they stay in the environment's own accounts
+folder. Luna keeps unsaved editor drafts separate for each target.

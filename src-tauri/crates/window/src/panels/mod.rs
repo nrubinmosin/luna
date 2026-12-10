@@ -51,7 +51,6 @@ pub mod cmd {
     pub const LIBRARY_SET_FOLDER: &str = "library_set_folder";
     pub const LIBRARY_SET_FOLDER_SKILL: &str = "library_set_folder_skill";
     pub const LIBRARY_READ: &str = "library_read";
-    pub const LIBRARY_WRITE: &str = "library_write";
     /// `{ entry, text, root, rootId, revision, force }`: `Written`, a save bound to
     /// the library and the file as they were read (library/editor.rs).
     pub const LIBRARY_WRITE_CHECKED: &str = "library_write_checked";
@@ -103,7 +102,6 @@ pub mod cmd {
     pub const LIST_ACCOUNTS: &str = crate::cmd::LIST_ACCOUNTS;
     pub const CREATE_ACCOUNT: &str = "create_account";
     pub const RENAME_ACCOUNT: &str = "rename_account";
-    pub const DELETE_ACCOUNT: &str = "delete_account";
     /// `{ provider, name }`: `{ path, id }`, the folder the Delete... question
     /// names.
     pub const ACCOUNT_IDENTITY: &str = "account_identity";
@@ -140,7 +138,6 @@ pub mod cmd {
         LIBRARY_SET_FOLDER,
         LIBRARY_SET_FOLDER_SKILL,
         LIBRARY_READ,
-        LIBRARY_WRITE,
         LIBRARY_WRITE_CHECKED,
         LIBRARY_DRAFT,
         LIBRARY_CHECK_SYSTEM,
@@ -171,7 +168,6 @@ pub mod cmd {
         CLI_ROLL_BACK,
         CREATE_ACCOUNT,
         RENAME_ACCOUNT,
-        DELETE_ACCOUNT,
         ACCOUNT_IDENTITY,
         EDIT_ACCOUNT_IDENTITY,
         READ_ACCOUNT_CONFIG,

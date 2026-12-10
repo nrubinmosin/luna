@@ -28,8 +28,8 @@ pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, p
 pub use choice::{check, radio, stepper, switch};
 pub(crate) use frame::alert_content;
 pub use frame::{
-    Confirm, Tone, account_meter, alert, base_name, card, field, frame, frame_title, frame_with_controls, inset, meter, note, path_text,
-    row, section, setting_row, well,
+    Confirm, Tone, account_meter, alert, card, field, frame, frame_title, frame_with_controls, inset, meter, note, path_text, row, section,
+    setting_row, well,
 };
 pub use menu::{DropItem, Dropdown, Line, MenuItem, caret, menu};
 pub(crate) use menu::{key_target, menu_with_scroll, tab_controls};

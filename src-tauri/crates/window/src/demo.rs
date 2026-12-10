@@ -15,6 +15,7 @@ type Responder = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 
 #[derive(Default)]
 pub struct FakeHost {
+    session_paths: Mutex<crate::SessionPaths>,
     answers: Mutex<HashMap<String, Value>>,
     failures: Mutex<HashMap<String, String>>,
     calls: Mutex<Vec<(String, Value)>>,
@@ -35,6 +36,10 @@ pub struct FakeHost {
 impl FakeHost {
     pub fn new() -> Arc<FakeHost> {
         Arc::new(FakeHost::default())
+    }
+
+    pub fn session_paths_as(&self, paths: crate::SessionPaths) {
+        *self.session_paths.lock().unwrap() = paths;
     }
 
     /// What `cmd` answers from now on; null when nothing was set.
@@ -116,6 +121,9 @@ impl FakeHost {
 }
 
 impl Host for FakeHost {
+    fn session_paths(&self) -> crate::SessionPaths {
+        *self.session_paths.lock().unwrap()
+    }
     fn read_text_file(self: Arc<Self>, path: String) -> Answer<crate::FileRead> {
         let answer = self.call(cmd::READ_TEXT_FILE, json!({ "path": path }));
         Box::pin(async move {
@@ -239,6 +247,15 @@ impl Scene {
             crate::panels::demo::account_editor(&host, self.name);
         }
         crate::dialogs::demo::answer_all(&host);
+        if self.name == "dialog-new-chat-guest-folder" {
+            host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+            host.answer(
+                cmd::FOLDER_CHILDREN,
+                json!({
+                    "path": "/work", "parent": "/", "entries": ["Project", "project"], "next": null
+                }),
+            );
+        }
         crate::viewer::demo::answer(&host, self.name);
         if matches!(self.name, "viewer-editor" | "viewer-binary-editor" | "settings-editor") {
             host.answer(crate::panels::cmd::WINDOW_PREFS, json!({ "editor": "code --reuse-window" }));

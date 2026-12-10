@@ -6,7 +6,7 @@
 //! Luna creates no worktree, the CLI makes its own from the flag the chat
 //! keeps.
 
-use super::choice::{ClaudeSettings, CodexSettings, Settings, claude_stock, codex_stock, model_label_of, same_path};
+use super::choice::{ClaudeSettings, CodexSettings, Settings, claude_stock, codex_stock, model_label_of};
 use super::cmd;
 use crate::dto::{CodexFolderTrust, ProjectTrust};
 use crate::host::Host;
@@ -245,9 +245,10 @@ impl Workspace {
     pub fn adopt_orphan(&mut self, o: &Orphan, cx: &mut Context<Self>) -> Option<Placed> {
         let provider = o.provider?;
         let account = self.orphan_account(o)?.name.clone();
-        let project = (provider == Provider::Claude).then(|| claude_worktree_folder(&o.cwd)).flatten();
+        let paths = self.state.session_paths;
+        let project = (provider == Provider::Claude).then(|| claude_worktree_folder(paths, &o.cwd)).flatten();
         let folder = project.clone().unwrap_or_else(|| o.cwd.clone());
-        let codex_worktree = provider == Provider::Codex && is_worktree(provider, &o.cwd);
+        let codex_worktree = provider == Provider::Codex && is_worktree(paths, provider, &o.cwd);
         let title = o.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
         let in_worktree = project.is_some() || codex_worktree;
         let modes = o.modes.clone();
@@ -357,7 +358,9 @@ impl Workspace {
         if self.frozen() {
             return false;
         }
-        let Some(at) = self.state.folders.iter().position(|f| same_path(&f.path, path) && f.chats.is_empty()) else { return false };
+        let Some(at) = self.state.folders.iter().position(|f| self.state.session_paths.same(&f.path, path) && f.chats.is_empty()) else {
+            return false;
+        };
         self.state.folders.remove(at);
         self.changed(cx);
         true
@@ -424,7 +427,12 @@ impl Workspace {
     /// The folders the dialog offers: those a person launched in, and
     /// `also`, where it was opened.
     pub fn offered_folders(&self, also: Option<&str>) -> Vec<String> {
-        self.state.folders.iter().filter(|f| f.picked || also.is_some_and(|a| same_path(a, &f.path))).map(|f| f.path.clone()).collect()
+        self.state
+            .folders
+            .iter()
+            .filter(|f| f.picked || also.is_some_and(|a| self.state.session_paths.same(a, &f.path)))
+            .map(|f| f.path.clone())
+            .collect()
     }
 }
 

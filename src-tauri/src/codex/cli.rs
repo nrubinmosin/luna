@@ -48,6 +48,13 @@ fn asset_name() -> String {
     format!("codex-package-{}.tar.gz", target())
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn linux_cli_install_targets_the_linux_package_and_its_binary() {
+    assert_eq!(asset_name(), "codex-package-x86_64-unknown-linux-musl.tar.gz");
+    assert_eq!(SOURCE.bin_rel, "bin/codex");
+}
+
 fn latest(agent: &Agent) -> Result<String, String> {
     let rel: serde_json::Value = agent
         .get(&format!("https://api.github.com/repos/{REPO}/releases/latest"))

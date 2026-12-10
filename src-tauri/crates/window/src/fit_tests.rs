@@ -199,6 +199,7 @@ const OPENS: &[Opens] = &[
     popup("viewer-binary-editor", "viewer-error-editor", "viewer"),
     popup("viewer-missing", "viewer-close", "viewer"),
     popup("dialog-new-chat", "newchat-create", "newchat"),
+    popup("dialog-new-chat-guest-folder", "guest-folder-use", "newchat"),
     popup("dialog-new-chat-codex", "newchat-create", "newchat"),
     popup("dialog-new-chat-accounts", "newchat-account-0", "newchat-account-list"),
     popup("dialog-new-chat-models", "newchat-model-0", "newchat-model-list"),

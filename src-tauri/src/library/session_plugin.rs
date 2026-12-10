@@ -37,7 +37,7 @@ pub struct FolderPlugin {
 /// (`read_skills`): a folder of its own, not a link, with a SKILL.md in it.
 #[cfg(test)]
 fn skill_files(dirs: &Dirs, name: &str) -> Option<Files> {
-    let root = crate::held::Dir::open_followed(&dirs.root).ok()?;
+    let root = dirs.open_root().ok()?;
     read_skill(&root.read_child("skills").ok()??, &dirs.skills(), name).ok()
 }
 

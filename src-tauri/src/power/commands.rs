@@ -19,6 +19,9 @@ pub fn set_keep_awake(on: bool) -> Result<PowerState, String> {
 }
 
 pub fn arm_power_off(action: String, quiet_s: u64, drain: Option<bool>) -> Result<PowerState, String> {
+    if crate::core_volume::root().is_some() {
+        return Err("Power actions are only available on This PC".into());
+    }
     let action = Action::parse(&action).ok_or_else(|| format!("unknown action {action}"))?;
     if let Some(why) = unsupported(action, cfg!(windows)) {
         return Err(why);

@@ -512,6 +512,10 @@ impl Vitals {
         self.power_known
     }
 
+    pub(super) fn desktop_actions(&self) -> bool {
+        !self.host.session_paths().is_guest()
+    }
+
     /// Why the last Cancel failed, while the rule is still armed.
     pub fn cancel_failed(&self) -> Option<&str> {
         self.cancel_failed.as_deref()
@@ -520,6 +524,9 @@ impl Vitals {
     /// The power chip as the bar draws it: the rule's own words, or that it
     /// is not known while the core is not reachable, and a failed Cancel.
     pub fn power_chip(&self) -> power::Chip {
+        if !self.desktop_actions() {
+            return power::Chip { kind: power::Kind::Unknown, text: "Power · This PC".into() };
+        }
         if !self.power_known {
             return power::Chip { kind: power::Kind::Unknown, text: "power: no core".into() };
         }
@@ -700,14 +707,16 @@ impl Vitals {
         }
         // Up, in a new core or the same one found again: its power rule is
         // asked for, and the orphans looked for now and every `ORPHANS_EVERY`.
-        let answer = self.host.call(cmd::POWER_STATE, json!({}));
-        cx.spawn(async move |this, cx| match answer.await {
-            Ok(v) => {
-                let _ = this.update(cx, |this, cx| this.take_power(v, Some(epoch), cx));
-            }
-            Err(e) => log::warn!("power_state: {e}"),
-        })
-        .detach();
+        if self.desktop_actions() {
+            let answer = self.host.call(cmd::POWER_STATE, json!({}));
+            cx.spawn(async move |this, cx| match answer.await {
+                Ok(v) => {
+                    let _ = this.update(cx, |this, cx| this.take_power(v, Some(epoch), cx));
+                }
+                Err(e) => log::warn!("power_state: {e}"),
+            })
+            .detach();
+        }
         self._scan = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(ORPHANS_EVERY).await;
@@ -1101,6 +1110,9 @@ impl Vitals {
     // --------------------------------------------------------------- popovers
 
     pub fn open_popover(&mut self, which: Popover, cx: &mut Context<Self>) {
+        if matches!(which, Popover::Power | Popover::Update) && !self.desktop_actions() {
+            return;
+        }
         // A rule not known is not set from here: the panel would show, and
         // arm, against a state that may be gone.
         if which == Popover::Power && !self.power_known {
@@ -1131,7 +1143,7 @@ impl Vitals {
     pub fn check(&mut self, manual: bool, cx: &mut Context<Self>) {
         // A second check on top of a download, or one with an install
         // pending a choice, would change the offer under it.
-        if self.checking || self.update.busy() || matches!(self.update, Update::Unsaved { .. }) {
+        if !self.desktop_actions() || self.checking || self.update.busy() || matches!(self.update, Update::Unsaved { .. }) {
             return;
         }
         self.checking = true;

@@ -161,7 +161,7 @@ pub(super) fn renamed(text: &str, from: &str, to: &str) -> Result<Option<String>
 /// the library, and its copies with it.
 #[cfg(test)]
 pub(super) fn read_skills(dirs: &Dirs, required: bool) -> Result<Skills, String> {
-    let root = Dir::open_followed(&dirs.root).map_err(|e| e.to_string())?;
+    let root = dirs.open_root().map_err(|e| e.to_string())?;
     read_skills_in(dirs, &root, required)
 }
 
@@ -259,7 +259,7 @@ pub struct InstructionsInfo {
 /// copies out.
 #[cfg(test)]
 pub(super) fn read_instructions(dirs: &Dirs, required: bool) -> Result<Instructions, String> {
-    let root = Dir::open_followed(&dirs.root).map_err(|e| e.to_string())?;
+    let root = dirs.open_root().map_err(|e| e.to_string())?;
     read_instructions_in(dirs, &root, required)
 }
 

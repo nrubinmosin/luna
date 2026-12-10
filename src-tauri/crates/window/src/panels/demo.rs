@@ -149,7 +149,6 @@ pub fn answer_all(host: &FakeHost) {
         cmd::LIBRARY_SET_AUDIENCE,
         cmd::LIBRARY_SET_FOLDER,
         cmd::LIBRARY_SET_FOLDER_SKILL,
-        cmd::LIBRARY_WRITE,
         cmd::LIBRARY_SYSTEM_RESET,
         cmd::LIBRARY_NEW_SKILL,
         cmd::LIBRARY_DELETE_SKILL,
@@ -254,7 +253,6 @@ pub fn answer_all(host: &FakeHost) {
         cmd::RENAME_ACCOUNT,
         json!({ "provider": "claude", "name": "office", "path": "C:\\Users\\me\\luna-accounts\\anthropic\\office" }),
     );
-    host.answer(cmd::DELETE_ACCOUNT, Value::Null);
     host.answer(cmd::ACCOUNT_IDENTITY, json!({ "path": "C:\\Users\\me\\luna-accounts\\anthropic\\work", "id": "f00d:01" }));
     host.answer(cmd::EDIT_ACCOUNT_IDENTITY, json!({ "path": accounts()[0]["path"], "id": "f00d:01" }));
     host.answer(cmd::DELETE_ACCOUNT_CHECKED, Value::Null);

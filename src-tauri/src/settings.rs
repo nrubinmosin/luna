@@ -601,7 +601,10 @@ pub struct AccountsRootInfo {
 
 fn info() -> Result<AccountsRootInfo, String> {
     let s = get();
-    Ok(AccountsRootInfo { path: crate::accounts::accounts_root()?.to_string_lossy().into_owned(), is_default: s.accounts_root.is_none() })
+    Ok(AccountsRootInfo {
+        path: crate::accounts::accounts_root()?.to_string_lossy().into_owned(),
+        is_default: crate::core_volume::root().is_some() || s.accounts_root.is_none(),
+    })
 }
 
 pub fn get_accounts_root() -> Result<AccountsRootInfo, String> {
@@ -613,6 +616,11 @@ pub fn get_accounts_root() -> Result<AccountsRootInfo, String> {
 /// list shows whatever folders the new one holds. Empty string = back to the
 /// default.
 pub fn set_accounts_root(path: String) -> Result<AccountsRootInfo, String> {
+    let volume = crate::core_volume::root();
+    crate::core_volume::reject_override(volume, path.trim(), &crate::paths::data_dir(), "accounts")?;
+    if volume.is_some() {
+        return info();
+    }
     set_accounts_root_with(path, crate::accounts::default_accounts_root, |root| update(|s| s.accounts_root = root))
 }
 

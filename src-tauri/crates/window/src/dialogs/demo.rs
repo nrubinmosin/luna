@@ -162,6 +162,7 @@ pub fn answer_all(host: &FakeHost) {
 pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
     vec![
         ("dialog-new-chat", vec!["dialog new-chat"]),
+        ("dialog-new-chat-guest-folder", vec!["dialog new-chat /work", "newchat browse"]),
         ("dialog-new-chat-codex", vec!["dialog new-chat", "newchat account 3"]),
         ("dialog-new-chat-accounts", vec!["dialog new-chat", "newchat menu account"]),
         ("dialog-new-chat-models", vec!["dialog new-chat", "newchat menu model"]),

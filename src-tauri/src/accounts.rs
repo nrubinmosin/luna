@@ -18,14 +18,34 @@ pub struct AccountInfo {
 
 /// The folder the user picked in settings, or the default (`default_root`).
 pub fn accounts_root() -> Result<PathBuf, String> {
-    if let Some(p) = crate::settings::get().accounts_root {
-        return Ok(PathBuf::from(p));
-    }
-    default_accounts_root()
+    accounts_root_for(crate::settings::get().accounts_root.as_deref(), crate::core_volume::root(), default_accounts_root)
 }
 
 pub(crate) fn default_accounts_root() -> Result<PathBuf, String> {
+    if let Some(volume) = crate::core_volume::root() {
+        return guest_accounts_root(volume);
+    }
     default_root(crate::paths::is_test(), &crate::paths::data_dir(), dirs::document_dir())
+}
+
+pub(crate) fn accounts_root_for(
+    configured: Option<&str>,
+    volume: Option<&Path>,
+    native_default: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    if let Some(volume) = volume {
+        return guest_accounts_root(volume);
+    }
+    configured.map_or_else(native_default, |p| Ok(PathBuf::from(p)))
+}
+
+fn guest_accounts_root(volume: &Path) -> Result<PathBuf, String> {
+    let path = volume.join("luna/accounts");
+    if fs::canonicalize(&path).is_ok_and(|real| real == path) && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+        Ok(path)
+    } else {
+        Err("The environment's accounts folder is missing or is not a plain folder in its volume".into())
+    }
 }
 
 /// `Documents/luna-accounts`, or for the test build `accounts` in its own data
@@ -68,13 +88,16 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
 /// the window's retries and leave every chat without an account to start on.
 pub fn list_accounts() -> Result<Vec<AccountInfo>, String> {
     let snapshot = crate::settings::get();
-    let root = match &snapshot.accounts_root {
-        Some(path) => PathBuf::from(path),
-        None => default_root(crate::paths::is_test(), &crate::paths::data_dir(), dirs::document_dir())?,
-    };
+    let volume = crate::core_volume::root();
+    let root = accounts_root_for(snapshot.accounts_root.as_deref(), volume, default_accounts_root)?;
     let root_id = (!snapshot.provider_account_health.is_empty()).then(|| folder_identity(&root.to_string_lossy())).flatten();
     let mut out = vec![];
     for provider in Provider::ALL {
+        #[cfg(target_os = "linux")]
+        if let Some(volume) = volume {
+            out.extend(guest_accounts(volume, provider)?);
+            continue;
+        }
         out.extend(list_in(&root.join(provider.accounts_dir()), provider)?);
     }
     // An unavailable root says nothing about accounts on it.
@@ -83,6 +106,76 @@ pub fn list_accounts() -> Result<Vec<AccountInfo>, String> {
     }
     out.sort_by(|a, b| a.provider.index().cmp(&b.provider.index()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn guest_accounts(volume: &Path, provider: Provider) -> Result<Vec<AccountInfo>, String> {
+    let Some(tree) = guest_provider(volume, provider)? else { return Ok(vec![]) };
+    Ok(tree.snapshot()?.into_iter().map(|a| a.info).collect())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct GuestAccount {
+    pub info: AccountInfo,
+    id: String,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct GuestProvider {
+    dir: crate::held::Dir,
+    path: PathBuf,
+    provider: Provider,
+}
+
+#[cfg(target_os = "linux")]
+fn guest_child(parent: &crate::held::Dir, name: &str) -> Result<Option<crate::held::Dir>, String> {
+    let child = parent.read_child(name).map_err(|e| format!("{name}: {e}"))?;
+    if let Some(dir) = &child {
+        if !parent.same_device(dir).map_err(|e| e.to_string())? {
+            return Err(format!("{name} is on another filesystem"));
+        }
+    }
+    Ok(child)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn guest_provider(volume: &Path, provider: Provider) -> Result<Option<GuestProvider>, String> {
+    use crate::held::Dir;
+    let root = Dir::open_itself(volume).map_err(|e| e.to_string())?;
+    let data = guest_child(&root, "luna")?.ok_or("The environment's data folder is missing")?;
+    let accounts = guest_child(&data, "accounts")?.ok_or("The environment's accounts folder is missing")?;
+    let provider_name = provider.accounts_dir();
+    let path = volume.join("luna/accounts").join(provider_name);
+    Ok(guest_child(&accounts, provider_name)?.map(|dir| GuestProvider { dir, path, provider }))
+}
+
+#[cfg(target_os = "linux")]
+impl GuestProvider {
+    /// Keep identities, not open handles, for accounts not being used yet.
+    pub(crate) fn snapshot(&self) -> Result<Vec<GuestAccount>, String> {
+        let names = self
+            .dir
+            .named_directories(|name| !name.ends_with(".lock") && validate_name(name).is_ok())
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let mut out = vec![];
+        for name in names {
+            if let Some(account) = guest_child(&self.dir, &name)? {
+                let info = AccountInfo { provider: self.provider, path: self.path.join(&name).to_string_lossy().into_owned(), name };
+                out.push(GuestAccount { info, id: account.id().map_err(|e| e.to_string())? });
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn reopen(&self, account: &GuestAccount) -> Result<crate::held::Dir, String> {
+        let name = &account.info.name;
+        if let Some(dir) = guest_child(&self.dir, name)? {
+            if dir.id().map_err(|e| e.to_string())? == account.id {
+                return Ok(dir);
+            }
+        }
+        Err(format!("The account \"{name}\" was moved or replaced; nothing was written"))
+    }
 }
 
 /// The account folders in `root`, none where it is not there.
@@ -229,6 +322,20 @@ fn rename_in(root: &Path, from: &Path, to: &str, id: &str) -> Result<PathBuf, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_account_listing_ignores_non_account_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let volume = std::env::temp_dir().join(format!("luna-guest-names-{}", crate::secret::random_hex(8)));
+        let tree = volume.join("luna/accounts/anthropic");
+        fs::create_dir_all(tree.join("work")).unwrap();
+        fs::create_dir(tree.join(std::ffi::OsStr::from_bytes(b"invalid-\xff"))).unwrap();
+        fs::create_dir(tree.join("work.lock")).unwrap();
+        fs::write(tree.join("ordinary-file"), []).unwrap();
+        assert_eq!(guest_accounts(&volume, Provider::Claude).unwrap().into_iter().map(|a| a.name).collect::<Vec<_>>(), ["work"]);
+        fs::remove_dir_all(volume).unwrap();
+    }
 
     /// A junction on Windows (no privilege needed), a symlink elsewhere.
     fn link_dir(link: &Path, target: &Path) {
@@ -457,17 +564,10 @@ mod tests {
     }
 }
 
-/// Off the main thread (`async`): it waits for the library's lock, which a
-/// pass of the core's may hold.
-pub fn delete_account(provider: Provider, name: String) -> Result<Option<AccountIdentity>, String> {
-    delete_in(provider, &name, None)
-}
-
 /// An account's folder as the native window's Delete... question names it:
 /// its path, held to `boundary::account_in`, and the folder's identity on
 /// its drive (`held::Dir::id`, reached as the deletion reaches it), to which
-/// the answer is bound (`delete_account_checked`). An addition beside
-/// `delete_account` for the native window (native/panels.rs).
+/// the answer is bound (`delete_account_checked`).
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountIdentity {
@@ -522,49 +622,32 @@ fn held_account_at(root: &Path, dir: &Path, opened: std::io::Result<crate::held:
 /// Deletes the account only if its folder is still the one the question
 /// named: the same path under the accounts root in use, and the same folder
 /// on its drive (`id`), held to it through the handle its contents are
-/// removed by (`remove_held`), under the library's lock. A folder gone
-/// meanwhile is only cleaned up after, as `delete_account` does.
+/// removed by (`remove_held`), under the library's lock. A folder already
+/// gone only has its Luna settings cleaned up.
 pub fn delete_account_checked(provider: Provider, name: String, path: String, id: String) -> Result<(), String> {
-    delete_in(provider, &name, Some((&path, &id))).map(drop)
-}
-
-fn delete_in(provider: Provider, name: &str, named: Option<(&str, &str)>) -> Result<Option<AccountIdentity>, String> {
     let _editing = crate::account_settings::editing()?;
-    validate_name(name)?;
+    validate_name(&name)?;
     let root = accounts_root()?;
-    let dir = root.join(provider.accounts_dir()).join(name);
-    if let Some((path, _)) = named {
-        if Path::new(path) != dir {
-            return Err(format!("The accounts folder is not where it was asked about ({path}); nothing was deleted."));
-        }
+    let dir = root.join(provider.accounts_dir()).join(&name);
+    if Path::new(&path) != dir {
+        return Err(format!("The accounts folder is not where it was asked about ({path}); nothing was deleted."));
     }
     // A folder gone already still has what Luna keeps of it cleaned up: a
     // deletion that failed after the folder went is finished by another.
-    let removed_id = std::cell::OnceCell::new();
     crate::library::delete_account_held(
         provider,
         &dir,
-        name,
+        &name,
         // The root sampled above, looked at again under the lock the deletion
         // goes under: Settings may have moved it meanwhile.
-        || {
-            let id = named.map(|(_, id)| id.to_owned()).or_else(|| identity_in(&root, &dir).ok());
-            remove_under_root(accounts_root()?, &root, &dir, id.as_deref())?;
-            if let Some(id) = id {
-                let _ = removed_id.set(id);
-            }
-            Ok(())
-        },
+        || remove_under_root(accounts_root()?, &root, &dir, Some(&id)),
         |library| {
             crate::settings::update(|s| {
                 library(&mut s.library);
-                if let Some(id) = removed_id.get() {
-                    s.provider_account_health.remove(id);
-                }
+                s.provider_account_health.remove(&id);
             })
         },
-    )?;
-    Ok(removed_id.into_inner().map(|id| AccountIdentity { path: dir.to_string_lossy().into_owned(), id }))
+    )
 }
 
 /// `remove_account_dir`, where `now` (the accounts root as it is looked up

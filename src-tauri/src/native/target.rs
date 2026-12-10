@@ -1,0 +1,100 @@
+//! Neither a core response nor a pathname can decide which desktop authority
+//! a window command has. The selected attachment is supplied by the host.
+
+use super::{corecmd, panels, Command, Lane};
+use serde_json::Value;
+use std::sync::Arc;
+
+type Request = dyn Fn(String, Value, Option<std::time::Duration>) -> Result<Value, String> + Send + Sync;
+type Transmit = dyn Fn(String, Value) -> Result<(), String> + Send + Sync;
+
+/// The attachment layer binds these to an inspected target and one generation.
+/// A guest attachment has no fallback to the ordinary local core link.
+#[derive(Clone)]
+pub(super) struct Guest {
+    pub id: Arc<str>,
+    pub generation: u64,
+    pub request: Arc<Request>,
+    pub send: Arc<Transmit>,
+    pub outputs: Arc<super::Outputs>,
+}
+
+fn owns_desktop(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "read_text_file"
+            | "open_text_file_editor"
+            | "open_text_file_folder"
+            | "open_session_folder"
+            | "open_pane_folder"
+            | "pane_repository"
+            | "library_open"
+            | "update_check"
+            | "update_download"
+            | "update_install"
+            | "stop_all_sessions"
+            | "update_called_off"
+            | "core_restart"
+            | "core_state"
+            | "power_state"
+            | "set_keep_awake"
+            | "arm_power_off"
+            | "disarm_power_off"
+            | "tray_awake"
+            | "window_state"
+            | "flush_window_state"
+            | "save_window_state"
+            | "gsync_turn_off"
+    )
+}
+
+pub(super) fn guard(cmd: &str) -> Result<(), String> {
+    if owns_desktop(cmd) {
+        Err("This action is only available on This PC".into())
+    } else {
+        Ok(())
+    }
+}
+
+impl Guest {
+    pub fn call(&self, cmd: &str, args: Value, window: impl FnOnce(&str, Value) -> Result<Value, String>) -> Result<Value, String> {
+        guard(cmd)?;
+        let drafts = panels::drafts_for(Some(&self.id));
+        if let Some(reply) = drafts.call(cmd, &args) {
+            return reply;
+        }
+        match corecmd::lane(cmd) {
+            Some(Lane::Call) => {
+                let timeout = match cmd {
+                    luna_window::cmd::SESSIONS_META => Some(luna_window::workspace::POLL_TIMEOUT),
+                    luna_window::status::cmd::ORPHAN_SESSIONS => Some(luna_window::status::SCAN_TIMEOUT),
+                    luna_window::cmd::FOLDER_CHILDREN => Some(std::time::Duration::from_secs(5)),
+                    _ => None,
+                };
+                let call = |args| (self.request)(cmd.to_owned(), args, timeout);
+                panels::adapt_core_call(&drafts, cmd, args, call)
+            }
+            Some(Lane::Send) => Err(format!("{cmd} is sent, not called")),
+            None if cmd == "write_account_config_checked" => {
+                panels::save_account_config_with(args, |args| (self.request)("save_account_config".into(), args, None))
+            }
+            None if matches!(cmd, "window_prefs" | "app_version" | "crash_report" | "restart_window") => window(cmd, args),
+            None => Err(format!("{cmd} is unavailable for an environment")),
+        }
+    }
+
+    pub fn send(&self, cmd: &str, args: Value, window: impl FnOnce(&str) -> Option<Command>) -> Result<(), String> {
+        guard(cmd)?;
+        let drafts = panels::drafts_for(Some(&self.id));
+        if let Some(reply) = drafts.send(cmd, &args) {
+            return reply.map(drop);
+        }
+        if matches!(cmd, "set_window_theme" | "set_window_prefs" | "quit_refused") {
+            return window(cmd).ok_or("Unknown window preference")?(args).map(drop);
+        }
+        if corecmd::lane(cmd) != Some(Lane::Send) {
+            return Err(format!("{cmd} is not sent to the core"));
+        }
+        (self.send)(cmd.to_owned(), args)
+    }
+}

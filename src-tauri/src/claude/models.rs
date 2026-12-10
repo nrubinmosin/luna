@@ -653,8 +653,7 @@ pub(crate) fn from_cli(account_path: &str) -> Option<(Vec<ClaudeModel>, bool)> {
     // the ask holds it until the CLI is gone, and a write waits out its few
     // seconds. Per account, and not `editing`: settings.json and other
     // accounts' files are not the CLI's to touch here and never wait. The
-    // core's account-in-use table is not the gate: this runs in the window,
-    // which does not see it.
+    // narrow rewrite lock, not the table of interactive sessions, is the gate.
     let rewriting = match crate::account_settings::rewriting_claude_config(account_path, ASK_WAIT) {
         Ok(held) => held,
         Err(e) => {
@@ -903,8 +902,7 @@ fn surprise(account_path: &str, source: &str, what: &str) {
     }
 }
 
-/// Async and off to a blocking thread: asking the CLI takes seconds, and a
-/// sync command would run it on the window's own thread. `ask: false` lists
+/// Async and off to a blocking thread: asking the CLI takes seconds. `ask: false` lists
 /// only what is known without running the CLI (`models_known`), for a start
 /// that cannot wait on it, a quick chat's.
 ///

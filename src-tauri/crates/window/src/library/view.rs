@@ -148,6 +148,7 @@ pub struct LibraryPanel {
     /// Text not saved when the window last went (`library_draft`), offered
     /// until it is restored or thrown away.
     pub offer: Option<Draft>,
+    browser: Option<(Entity<crate::guest_folders::Browser>, Subscription)>,
     _subs: Vec<Subscription>,
 }
 
@@ -173,12 +174,15 @@ impl LibraryPanel {
                 cx.notify();
             }),
         ];
+        let draft_target = models.host.session_paths();
         let kept = ask::<Option<Draft>>(&models.host, cmd::LIBRARY_DRAFT, json!({}));
         cx.spawn(async move |this, cx| {
             if let Ok(Some(draft)) = kept.await {
                 let _ = this.update(cx, |v, cx| {
-                    v.offer = Some(draft);
-                    cx.notify();
+                    if v.models.host.session_paths() == draft_target {
+                        v.offer = Some(draft);
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -210,6 +214,7 @@ impl LibraryPanel {
             ask: None,
             compare: None,
             offer: None,
+            browser: None,
             _subs: subs,
         }
     }
@@ -537,11 +542,19 @@ impl LibraryPanel {
     /// The system's folder picker, modal to the window; `then` of what was
     /// picked, guarded (`guard`).
     fn pick_folder(&mut self, title: &str, window: &mut Window, cx: &mut Context<Self>, then: fn(String) -> Next) {
+        let target = self.models.host.session_paths();
+        if target.is_guest() {
+            return;
+        }
         let pick = Pick { kind: PickKind::Folder, title: Some(title.to_owned()), start: None, filters: Vec::new() };
         let picked = self.models.host.pick(pick, Some(window));
         cx.spawn_in(window, async move |this, cx| match picked.await {
             Ok(Some(path)) => {
-                let _ = this.update_in(cx, |v, window, cx| v.guard(then(path.to_string_lossy().into_owned()), window, cx));
+                let _ = this.update_in(cx, |v, window, cx| {
+                    if v.models.host.session_paths() == target {
+                        v.guard(then(path.to_string_lossy().into_owned()), window, cx);
+                    }
+                });
             }
             Ok(None) => {}
             Err(e) => log::warn!("folder picker: {e}"),
@@ -693,6 +706,7 @@ impl Render for LibraryPanel {
                 .p(u(8.))
                 .gap(u(6.))
                 .child(self.header(o, error.as_deref(), &sync, busy, &p, cx))
+                .children(self.browser.as_ref().map(|(browser, _)| browser.clone()))
                 .when(!self.show_overview && !self.show_problems && self.creation.is_none(), |d| {
                     d.child(match self.tab {
                         Tab::Placement => self.placement(o, busy, window.viewport_size().height < u(520.), &p, cx),
@@ -871,21 +885,21 @@ impl LibraryPanel {
                         "lib-open",
                         p,
                         "Open",
-                        o.found || (o.is_default && o.source_problem.is_none()),
+                        !self.models.host.session_paths().is_guest() && (o.found || (o.is_default && o.source_problem.is_none())),
                         self.act(cx, |v, _, cx| v.library.update(cx, |l, cx| l.open_folder(None, cx))),
                     ))
                     .child(ui::button(
                         "lib-change",
                         p,
                         "Change...",
-                        !busy,
+                        !busy && !self.models.host.session_paths().is_guest(),
                         self.act(cx, |v, window, cx| v.pick_folder("The library's folder", window, cx, Next::Source)),
                     ))
                     .child(ui::button(
                         "lib-default",
                         p,
                         "Default",
-                        !busy && !o.is_default,
+                        !busy && !o.is_default && !self.models.host.session_paths().is_guest(),
                         self.act(cx, |v, window, cx| v.guard(Next::Source(String::new()), window, cx)),
                     ))
                     .child(status),
@@ -1121,7 +1135,9 @@ impl LibraryPanel {
                 .when(!busy && next.is_some(), |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise)))
             })))
             .when_some(setup.placement.as_ref(), |d, (scope, folder)| {
-                let location = folder.as_ref().map_or_else(|| scope.label(), |f| format!("{} · {}", ui::base_name(f), scope.label()));
+                let location = folder
+                    .as_ref()
+                    .map_or_else(|| scope.label(), |f| format!("{} · {}", self.models.host.session_paths().leaf(f), scope.label()));
                 d.child(ui::note(
                     p,
                     if slot_taken {
@@ -1421,6 +1437,18 @@ impl LibraryPanel {
 
     /// Add folder...: one picked in the system's picker, listed and picked.
     pub(crate) fn add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.models.host.session_paths().is_guest() {
+            if self.browser.take().is_none() {
+                let browser = cx.new(|cx| crate::guest_folders::Browser::new(self.models.clone(), "", window, cx));
+                let sub = cx.subscribe_in(&browser, window, |v, _, picked: &crate::guest_folders::Picked, window, cx| {
+                    v.browser = None;
+                    v.guard(Next::AddFolder(picked.0.clone()), window, cx);
+                });
+                self.browser = Some((browser, sub));
+            }
+            cx.notify();
+            return;
+        }
         self.pick_folder("Give skills to the sessions Luna starts in a folder", window, cx, Next::AddFolder);
     }
 
@@ -1433,7 +1461,7 @@ impl LibraryPanel {
                         "lib-open-skill",
                         p,
                         "Open folder",
-                        true,
+                        !self.models.host.session_paths().is_guest(),
                         self.act(cx, move |v, _, cx| v.library.update(cx, |l, cx| l.open_folder(Some(&name), cx))),
                     )
                     .into_any_element(),
@@ -1453,7 +1481,7 @@ impl LibraryPanel {
         let reach = if folders.is_empty() {
             describe(file.reach)
         } else {
-            let names = folders.iter().map(|f| ui::base_name(&f.path)).collect::<Vec<_>>().join(", ");
+            let names = folders.iter().map(|f| self.models.host.session_paths().leaf(&f.path)).collect::<Vec<_>>().join(", ");
             format!("Everywhere · {} · Folder settings in {names}", describe(file.reach))
         };
         let target = Next::Placement {

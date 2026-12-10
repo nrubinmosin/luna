@@ -12,7 +12,6 @@
 
 use super::choice::{
     CODEX_APPROVALS, CODEX_SANDBOXES, ClaudeSettings, CodexSettings, Settings, effort_from_setting, model_from_setting, perm_from_setting,
-    same_path,
 };
 use super::create::{self, Make};
 use super::rows::{self, Helper, Names, Tab};
@@ -600,7 +599,7 @@ async fn promote_admitted(models: &Models, id: &str, cx: &mut gpui::AsyncApp) ->
             .update(|cx| {
                 ws.read(cx)
                     .accounts()
-                    .and_then(|a| a.iter().find(|a| a.provider == provider && same_path(&a.path, &p.account_path)).cloned())
+                    .and_then(|a| a.iter().find(|a| a.provider == provider && host.session_paths().same(&a.path, &p.account_path)).cloned())
             })
             .ok_or_else(|| format!("no {} account at {}", p.provider, p.account_path))?;
         let defaults =

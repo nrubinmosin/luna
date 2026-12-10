@@ -563,6 +563,7 @@ mod win {
         let key = |k: &OsString| k.to_string_lossy().to_uppercase();
         let mut vars: std::collections::BTreeMap<String, (OsString, OsString)> = profile.into_iter().map(|kv| (key(&kv.0), kv)).collect();
         vars.extend(window.filter(|(k, _)| key(k).starts_with("LUNA_")).map(|kv| (key(&kv.0), kv)));
+        vars.remove(crate::core_volume::DRIVER_VOLUME);
         let mut block = Vec::new();
         for (k, v) in vars.into_values() {
             block.extend(k.encode_wide());
@@ -781,12 +782,18 @@ mod tests {
     fn the_core_gets_the_users_own_environment_and_lunas_variables_alone() {
         use std::ffi::OsString;
         let os = |s: &str| OsString::from(s);
-        let profile = vec![(os("Path"), os(r"C:\Windows")), (os("TEMP"), os(r"C:\Users\me\Temp")), (os("LUNA_DEV_FOLDER"), os("old"))];
+        let profile = vec![
+            (os("Path"), os(r"C:\Windows")),
+            (os("TEMP"), os(r"C:\Users\me\Temp")),
+            (os("LUNA_DEV_FOLDER"), os("old")),
+            (os("luna_environment_volume"), os("profile-marker")),
+        ];
         let window = vec![
             (os("PATH"), os(r"C:\admin-only")),
             (os("TEMP"), os(r"C:\Windows\Temp")),
             (os("LUNA_DEV_TOKEN"), os("t0k3n")),
             (os("LUNA_DEV_FOLDER"), os("new")),
+            (os("LUNA_ENVIRONMENT_VOLUME"), os("window-marker")),
         ];
         let block = win::core_environment(profile, window.into_iter());
         assert_eq!(block[block.len() - 2..], [0, 0], "double-NUL terminated");

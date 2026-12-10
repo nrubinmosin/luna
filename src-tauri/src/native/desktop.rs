@@ -360,11 +360,13 @@ impl luna_window::Desktop for NativeHost {
     }
 
     fn read_clipboard(&self) -> Pending<Clip> {
+        let text_only = self.guest.is_some();
+        let permitted = move |clip| if text_only && !matches!(clip, Clip::Text(_)) { Clip::Empty } else { clip };
         #[cfg(luna_test)]
         if let Some(file) = test_clipboard() {
-            return off_thread("read the test clipboard", move || test_clip::read(&file));
+            return off_thread("read the test clipboard", move || test_clip::read(&file).map(permitted));
         }
-        off_thread("read the clipboard", || clipboard::read().map(clip))
+        off_thread("read the clipboard", move || clipboard::read().map(clip).map(permitted))
     }
 
     fn write_clipboard_text(&self, text: String) -> Pending<()> {
@@ -376,6 +378,9 @@ impl luna_window::Desktop for NativeHost {
     }
 
     fn pick(&self, pick: Pick, parent: Option<&dyn Parent>) -> LocalPending<Option<PathBuf>> {
+        if self.guest.is_some() {
+            return Box::pin(async { Err("The system picker only selects folders and files on This PC".into()) });
+        }
         let ask = dialog::Ask {
             title: pick.title,
             start: pick.start,

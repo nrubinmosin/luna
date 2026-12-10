@@ -1048,7 +1048,10 @@ pub(crate) fn rollout_matches_project<'a>(worktree: &str, project: &str, project
 }
 
 fn aliases_in_settings<'a>(projects: impl Iterator<Item = &'a str>) -> RootAliases {
-    let accounts = crate::settings::get().accounts_root;
+    let accounts = match crate::core_volume::root() {
+        Some(volume) => Some(volume.join("luna/accounts").to_string_lossy().into_owned()),
+        None => crate::settings::get().accounts_root,
+    };
     RootAliases::new(projects.map(str::to_owned).chain(accounts))
 }
 

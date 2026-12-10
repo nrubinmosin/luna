@@ -598,7 +598,8 @@ impl AccountsPanel {
     }
 
     fn change_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_change_root(cx) {
+        let target = self.models.host.session_paths();
+        if target.is_guest() || !self.can_change_root(cx) {
             return;
         }
         let pick = Pick { kind: PickKind::Folder, title: Some("The accounts folder".into()), start: None, filters: Vec::new() };
@@ -606,6 +607,7 @@ impl AccountsPanel {
         cx.spawn_in(window, async move |this, cx| {
             let result = picked.await;
             let _ = this.update(cx, |v, cx| match result {
+                _ if target != v.models.host.session_paths() => {}
                 Ok(Some(path)) => v.set_root(path.to_string_lossy().into_owned(), cx),
                 Ok(None) => {}
                 Err(e) => {
@@ -1016,7 +1018,7 @@ impl AccountsPanel {
     }
 
     fn folder(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let ready = self.can_change_root(cx);
+        let ready = self.can_change_root(cx) && !self.models.host.session_paths().is_guest();
         let path = self.root.as_ref().map_or_else(
             || if self.root_error.is_some() { "Accounts folder unavailable" } else { "Reading the accounts folder..." },
             |r| r.path.as_str(),

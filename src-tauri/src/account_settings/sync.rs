@@ -14,6 +14,10 @@ fn parent_text(provider: Provider, parent: &str) -> Result<String, String> {
         Ok(None) => Err(format!("{} does not exist", path.display())),
         Err(e) => Err(format!("{}: {e}", path.display())),
     };
+    checked_parent(provider, &path.display().to_string(), read)
+}
+
+fn checked_parent(provider: Provider, path: &str, read: impl Fn() -> Result<String, String>) -> Result<String, String> {
     // An editor saving a file may empty it first, so a blank one is looked at
     // again. Still blank, that is what the parent says: a Codex config may
     // hold nothing, as one does once a fix has taken its only key, and the
@@ -26,7 +30,7 @@ fn parent_text(provider: Provider, parent: &str) -> Result<String, String> {
         std::thread::sleep(std::time::Duration::from_millis(100));
         text = read()?;
     }
-    check_config(provider, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+    check_config(provider, &text).map_err(|e| format!("{path}: {e}"))?;
     Ok(text)
 }
 
@@ -155,6 +159,10 @@ fn sync(provider: Provider) -> Result<SyncReport, String> {
         Provider::Codex => s.settings_parents.codex,
     }
     .ok_or("No parent account chosen")?;
+    #[cfg(target_os = "linux")]
+    if let Some(volume) = crate::core_volume::root() {
+        return sync_guest(volume, provider, &parent_name);
+    }
     let accounts: Vec<_> = crate::accounts::list_accounts()?.into_iter().filter(|a| a.provider == provider).collect();
     let parent = accounts.iter().find(|a| a.name == parent_name).ok_or_else(|| format!("The parent account \"{parent_name}\" is gone"))?;
     let mut report = SyncReport::default();
@@ -164,10 +172,15 @@ fn sync(provider: Provider) -> Result<SyncReport, String> {
             Err(e) => report.failed.push(format!("{}: {e}", a.name)),
         }
     }
+    report_sync(provider, &parent.name, &report);
+    Ok(report)
+}
+
+fn report_sync(provider: Provider, parent: &str, report: &SyncReport) {
     let msg = format!(
         "{} settings from \"{}\" copied to {} account(s){}",
         provider.as_str(),
-        parent.name,
+        parent,
         report.synced.len(),
         if report.failed.is_empty() { String::new() } else { format!("; failed: {}", report.failed.join(", ")) }
     );
@@ -176,6 +189,84 @@ fn sync(provider: Provider) -> Result<SyncReport, String> {
     } else {
         crate::log::warn("settings", &msg)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn sync_guest(volume: &Path, provider: Provider, parent_name: &str) -> Result<SyncReport, String> {
+    sync_guest_seeing(volume, provider, parent_name, |_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn sync_guest_seeing(
+    volume: &Path,
+    provider: Provider,
+    parent_name: &str,
+    mut before_copy: impl FnMut(&crate::accounts::AccountInfo),
+) -> Result<SyncReport, String> {
+    use crate::held::Dir;
+    use std::io::{Read, Write};
+
+    fn read(dir: &Dir, name: &str) -> Result<Option<String>, String> {
+        let Some(file) = dir.open_file(name).map_err(|e| e.to_string())? else { return Ok(None) };
+        if !Dir::single_link(&file).map_err(|e| e.to_string())? {
+            return Err(format!("{name} has more than one link"));
+        }
+        let mut bytes = Vec::new();
+        let max = crate::boundary::SETTINGS_MAX;
+        file.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > max {
+            return Err(format!("{name} is too large"));
+        }
+        String::from_utf8(bytes).map(Some).map_err(|_| format!("{name} is not UTF-8 text"))
+    }
+
+    let gone = || format!("The parent account \"{parent_name}\" is gone");
+    let tree = crate::accounts::guest_provider(volume, provider)?.ok_or_else(gone)?;
+    let accounts = tree.snapshot()?;
+    let parent = accounts.iter().find(|a| a.info.name == parent_name).ok_or_else(gone)?;
+    let source = tree.reopen(parent)?;
+    let name = match provider {
+        Provider::Claude => "settings.json",
+        Provider::Codex => "config.toml",
+    };
+    let mut report = SyncReport::default();
+    for account in accounts.iter().filter(|a| a.info.name != parent_name) {
+        let a = &account.info;
+        before_copy(a);
+        let copy = || -> Result<(), String> {
+            let _held = sync_gate(provider, &a.path)?;
+            let _editing = editing()?;
+            // Renames take the edit lock. Only trust the usage hold after
+            // reopening the exact account currently named by its path.
+            drop(tree.reopen(parent)?);
+            let child = tree.reopen(account)?;
+            let from = checked_parent(provider, name, || read(&source, name)?.ok_or_else(|| format!("{name} does not exist")))?;
+            let before = read(&child, name)?;
+            let text = match provider {
+                Provider::Claude => from,
+                Provider::Codex => {
+                    let old = before.as_deref().unwrap_or_default();
+                    let doc = old.parse().map_err(|e| crate::codex::config::toml_unparsed(old, &e))?;
+                    codex_copy(&from, &doc)?
+                }
+            };
+            if before.as_deref() == Some(&text) {
+                return Ok(());
+            }
+            let tmp = format!("{name}.{}.tmp", crate::secret::random_hex(16));
+            let mut file = child.create_new(&tmp, true).map_err(|e| e.to_string())?;
+            let result = file.write_all(text.as_bytes()).and_then(|()| child.rename(&child, &file, &tmp, name, true));
+            if result.is_err() {
+                child.remove_file(&file, &tmp);
+            }
+            result.map_err(|e| e.to_string())
+        };
+        match copy() {
+            Ok(()) => report.synced.push(a.name.clone()),
+            Err(e) => report.failed.push(format!("{}: {e}", a.name)),
+        }
+    }
+    report_sync(provider, parent_name, &report);
     Ok(report)
 }
 
@@ -197,6 +288,9 @@ pub fn settings_sync_state() -> SyncState {
 }
 
 pub fn set_settings_parent(provider: Provider, parent: Option<String>) -> Result<SyncState, String> {
+    if let Some(name) = &parent {
+        crate::accounts::validate_name(name)?;
+    }
     crate::settings::update(|s| match provider {
         Provider::Claude => s.settings_parents.claude = parent,
         Provider::Codex => s.settings_parents.codex = parent,
@@ -209,9 +303,8 @@ pub fn set_settings_sync_on_start(on: bool) -> Result<SyncState, String> {
     Ok(settings_sync_state())
 }
 
-/// Once per launch, off the startup path: a parent's settings onto the rest,
-/// for each provider that has a parent. Asked of the core, which alone knows
-/// which accounts are in use.
+/// Once per core, off the startup path: a parent's settings onto the rest,
+/// for each provider that has a parent. The core knows which accounts are in use.
 pub fn sync_on_start() {
     if !crate::settings::get().settings_sync_on_start {
         return;
@@ -220,7 +313,7 @@ pub fn sync_on_start() {
         let s = crate::settings::get();
         for (provider, parent) in [(Provider::Claude, &s.settings_parents.claude), (Provider::Codex, &s.settings_parents.codex)] {
             if parent.is_some() {
-                if let Err(e) = crate::corelink::request("sync_settings_now".into(), json!({ "provider": provider })) {
+                if let Err(e) = sync_settings_now(provider) {
                     crate::log::warn("settings", &format!("{} settings sync skipped: {e}", provider.as_str()));
                 }
             }
@@ -231,6 +324,125 @@ pub fn sync_on_start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_sync_refuses_an_account_renamed_during_enumeration() {
+        use std::fs;
+        let volume = dir("guest-sync-rename");
+        let tree = volume.join("luna/accounts/openai");
+        let old = tree.join("child");
+        let renamed = tree.join("renamed");
+        fs::create_dir_all(tree.join("parent")).unwrap();
+        fs::create_dir(&old).unwrap();
+        fs::write(tree.join("parent/config.toml"), "model = 'parent'\n").unwrap();
+        fs::write(old.join("config.toml"), "model = 'active'\n").unwrap();
+        let mut running = None;
+        let report = sync_guest_seeing(&volume, Provider::Codex, "parent", |a| {
+            assert_eq!(a.name, "child");
+            let _editing = editing().unwrap();
+            fs::rename(&old, &renamed).unwrap();
+            fs::create_dir(&old).unwrap();
+            fs::write(old.join("config.toml"), "model = 'replacement'\n").unwrap();
+            running = Some(crate::account_use::running_on(renamed.to_str().unwrap()));
+        })
+        .unwrap();
+        assert!(running.is_some() && crate::account_use::running(renamed.to_str().unwrap()));
+        assert!(report.synced.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].contains("moved or replaced"), "{:?}", report.failed);
+        assert_eq!(fs::read_to_string(renamed.join("config.toml")).unwrap(), "model = 'active'\n");
+        assert_eq!(fs::read_to_string(old.join("config.toml")).unwrap(), "model = 'replacement'\n");
+        fs::remove_dir_all(volume).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_sync_does_not_keep_destination_descriptors_between_copies() {
+        use std::fs;
+        let volume = dir("guest-sync-descriptors");
+        let tree = volume.join("luna/accounts/anthropic");
+        let parent = tree.join("parent");
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(parent.join("settings.json"), "{}").unwrap();
+        for i in 0..24 {
+            fs::create_dir(tree.join(format!("child-{i}"))).unwrap();
+        }
+        let report = sync_guest_seeing(&volume, Provider::Claude, "parent", |_| {
+            let open: Vec<_> = fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|entry| fs::read_link(entry.path()).ok())
+                .filter(|path| path.parent() == Some(tree.as_path()))
+                .collect();
+            assert_eq!(open.as_slice(), std::slice::from_ref(&parent), "only the source is held between destinations");
+        })
+        .unwrap();
+        assert_eq!(report.synced.len(), 24);
+        assert!(report.failed.is_empty());
+        assert_eq!(fs::read_to_string(tree.join("child-23/settings.json")).unwrap(), "{}");
+        fs::remove_dir_all(volume).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_sync_never_reads_or_writes_outside_either_provider_tree() {
+        use std::{fs, os::unix::fs::symlink};
+        for (provider, file, parent, child, sentinel) in [
+            (Provider::Claude, "settings.json", r#"{"model":"sonnet"}"#, "{}", r#"{"outside":true}"#),
+            (Provider::Codex, "config.toml", "model = 'o3'\n", "", "model = 'outside'\n"),
+        ] {
+            let volume = dir("guest-sync-volume");
+            let outside = dir("guest-sync-outside");
+            let accounts = volume.join("luna/accounts");
+            let tree = accounts.join(provider.accounts_dir());
+            fs::create_dir_all(&accounts).unwrap();
+            fs::create_dir_all(outside.join("parent")).unwrap();
+            fs::create_dir(outside.join("child")).unwrap();
+            let outside_source = outside.join("parent").join(file);
+            let outside_target = outside.join("child").join(file);
+            fs::write(&outside_source, sentinel).unwrap();
+            fs::write(&outside_target, sentinel).unwrap();
+            symlink(&outside, &tree).unwrap();
+            assert!(crate::accounts::guest_provider(&volume, provider).is_err());
+            assert!(sync_guest(&volume, provider, "parent").is_err());
+            fs::remove_file(&tree).unwrap();
+            fs::create_dir_all(tree.join("parent")).unwrap();
+            fs::create_dir(tree.join("child")).unwrap();
+            symlink(outside.join("child"), tree.join("linked-account")).unwrap();
+            let local_source = tree.join("parent").join(file);
+            let local_target = tree.join("child").join(file);
+            symlink(&outside_source, &local_source).unwrap();
+            fs::write(&local_target, child).unwrap();
+            let report = sync_guest(&volume, provider, "parent").unwrap();
+            assert!(report.synced.is_empty());
+            assert_eq!(report.failed.len(), 1);
+            assert_eq!(fs::read_to_string(&local_target).unwrap(), child);
+            // This PC still follows a parent's settings link to a plain file.
+            sync_one(provider, tree.join("parent").to_str().unwrap(), tree.join("child").to_str().unwrap()).unwrap();
+            assert_eq!(fs::read_to_string(&local_target).unwrap(), sentinel);
+            fs::write(&local_target, child).unwrap();
+            fs::remove_file(&local_source).unwrap();
+            fs::hard_link(&outside_source, &local_source).unwrap();
+            assert!(sync_guest(&volume, provider, "parent").unwrap().failed[0].contains("more than one link"));
+            assert_eq!(fs::read_to_string(&local_target).unwrap(), child);
+            fs::remove_file(&local_source).unwrap();
+            fs::write(&local_source, parent).unwrap();
+            fs::remove_file(&local_target).unwrap();
+            symlink(&outside_target, &local_target).unwrap();
+            let report = sync_guest(&volume, provider, "parent").unwrap();
+            assert!(report.synced.is_empty());
+            assert_eq!(report.failed.len(), 1);
+            assert!(fs::symlink_metadata(&local_target).unwrap().is_symlink());
+            assert_eq!(fs::read_to_string(&outside_source).unwrap(), sentinel);
+            assert_eq!(fs::read_to_string(&outside_target).unwrap(), sentinel);
+            fs::remove_file(&local_target).unwrap();
+            assert_eq!(sync_guest(&volume, provider, "parent").unwrap().synced, ["child"]);
+            assert_eq!(fs::read_to_string(&local_target).unwrap(), parent);
+            fs::remove_dir_all(volume).unwrap();
+            fs::remove_dir_all(outside).unwrap();
+        }
+    }
 
     #[test]
     fn syncing_an_account_makes_its_file_the_parents_and_copies_nothing_private() {

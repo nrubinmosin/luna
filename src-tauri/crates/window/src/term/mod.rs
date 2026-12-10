@@ -1118,10 +1118,14 @@ impl TermPane {
     /// clipboard itself: the page presses it with no text and no file on the
     /// clipboard.
     fn clip_text(&self, clip: Clip) -> Option<String> {
+        let target = self.models.host.session_paths();
         match clip {
             Clip::Text(text) => Some(self.paste_framed(&text)),
-            Clip::Files(paths) => paste::paths_text(&paths, Quoting::HERE).map(|t| self.paste_framed(&t)),
-            Clip::Image | Clip::Empty => Some(self.spec.provider.image_key().to_owned()),
+            Clip::Files(paths) if !target.is_guest() => {
+                paste::paths_text(&paths, Quoting::for_target(target)).map(|t| self.paste_framed(&t))
+            }
+            Clip::Image | Clip::Empty if !target.is_guest() => Some(self.spec.provider.image_key().to_owned()),
+            _ => None,
         }
     }
 
@@ -1132,7 +1136,10 @@ impl TermPane {
     /// Files dropped: their paths, quoted, as a paste, after any paste still
     /// reading the clipboard.
     fn paste_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
-        if let Some(text) = paste::paths_text(paths, Quoting::HERE) {
+        let target = self.models.host.session_paths();
+        if !target.is_guest()
+            && let Some(text) = paste::paths_text(paths, Quoting::for_target(target))
+        {
             let framed = self.paste_framed(&text);
             self.send_input(&framed, cx);
         }
@@ -1192,7 +1199,9 @@ impl TermPane {
     }
 
     pub(crate) fn link_pointer_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let cell = links::modifier(window.modifiers()).then(|| self.geom.get().link_cell(window.mouse_position())).flatten();
+        let cell = (!self.models.host.session_paths().is_guest() && links::modifier(window.modifiers()))
+            .then(|| self.geom.get().link_cell(window.mouse_position()))
+            .flatten();
         if self.link_cell != cell {
             self.link_cell = cell;
             self.link_preview_scroll = None;
@@ -1201,7 +1210,7 @@ impl TermPane {
     }
 
     fn file_at(&self, pos: Point<Pixels>, mods: gpui::Modifiers) -> Option<links::Link> {
-        if !links::modifier(mods) {
+        if self.models.host.session_paths().is_guest() || !links::modifier(mods) {
             return None;
         }
         let (col, row) = self.geom.get().link_cell(pos)?;

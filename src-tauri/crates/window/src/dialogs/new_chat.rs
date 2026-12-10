@@ -26,8 +26,8 @@ use crate::term::paste::Provider;
 use crate::theme::Palette;
 use crate::workspace::{Account, provider_label};
 use gpui::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, WeakEntity, Window, div,
+    AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -83,8 +83,8 @@ pub async fn defaults_of(host: &Arc<dyn Host>, account: &Account, folder: &str) 
 }
 
 /// A folder's last two parts, "parent / leaf".
-pub fn tail2(path: &str) -> (String, String) {
-    let parts: Vec<&str> = path.trim_end_matches(['/', '\\']).split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+fn tail2(paths: crate::SessionPaths, path: &str) -> (String, String) {
+    let parts: Vec<&str> = path.trim_end_matches(|c| paths.separator(c)).split(|c| paths.separator(c)).filter(|p| !p.is_empty()).collect();
     match parts.as_slice() {
         [] => (String::new(), path.to_owned()),
         [leaf] => (String::new(), (*leaf).to_owned()),
@@ -133,6 +133,7 @@ pub struct NewChat {
     /// Why no chat can be made yet: the chat list has not come
     /// (`Workspace::list_wait`).
     pub list_wait: Option<String>,
+    browser: Option<(Entity<crate::guest_folders::Browser>, Subscription)>,
     _subs: Vec<Subscription>,
 }
 
@@ -175,6 +176,7 @@ impl NewChat {
             menu: None,
             account_picked: false,
             list_wait: None,
+            browser: None,
             _subs: subs,
         };
         dialog.list_wait = dialog.models.workspace.read(cx).list_wait();
@@ -591,12 +593,29 @@ impl NewChat {
         cx.notify();
     }
 
-    fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.models.host.session_paths();
+        if target.is_guest() {
+            if self.browser.take().is_none() {
+                let browser = cx.new(|cx| crate::guest_folders::Browser::new(self.models.clone(), &self.folder, window, cx));
+                let sub = cx.subscribe(&browser, |v, _, picked: &crate::guest_folders::Picked, cx| {
+                    v.browser = None;
+                    v.picked(&picked.0, cx);
+                });
+                self.browser = Some((browser, sub));
+            }
+            cx.notify();
+            return;
+        }
         let pick = Pick { kind: PickKind::Folder, title: Some("Folder for the new chat".to_owned()), start: None, filters: Vec::new() };
         let picked = self.models.host.pick(pick, Some(window));
         cx.spawn_in(window, async move |this, cx| match picked.await {
             Ok(Some(path)) => {
-                let _ = this.update(cx, |v, cx| v.picked(&path.to_string_lossy(), cx));
+                let _ = this.update(cx, |v, cx| {
+                    if v.models.host.session_paths() == target {
+                        v.picked(&path.to_string_lossy(), cx);
+                    }
+                });
             }
             Ok(None) => {}
             Err(e) => log::warn!("folder picker: {e}"),
@@ -613,7 +632,7 @@ impl NewChat {
 
     fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
         let gone = self.models.workspace.update(cx, |w, cx| w.forget_folder(path, cx));
-        if gone && choice::same_path(&self.folder, path) {
+        if gone && self.models.host.session_paths().same(&self.folder, path) {
             self.folder.clear();
             self.refresh(cx);
         }
@@ -838,13 +857,14 @@ impl Render for NewChat {
 impl NewChat {
     fn folders(&self, p: &Palette, cx: &Context<Self>) -> Div {
         let offered = self.models.workspace.read(cx).offered_folders(self.also.as_deref());
+        let paths = self.models.host.session_paths();
         let mut list = div().flex().flex_col().max_h(u(132.)).bg(p.well).py(u(2.)).rounded(u(ui::R_WELL)).shadow(ui::sunk(p));
         if offered.is_empty() {
             list = list.child(div().px(u(6.)).py(u(4.)).text_color(p.text_dim).child("Nothing here yet: browse for a folder."));
         }
         for (i, path) in offered.into_iter().enumerate() {
-            let on = choice::same_path(&path, &self.folder);
-            let (parent, leaf) = tail2(&path);
+            let on = paths.same(&path, &self.folder);
+            let (parent, leaf) = tail2(paths, &path);
             let (pick, forget) = (path.clone(), path.clone());
             let id = format!("newchat-folder-{i}");
             let sel = id.clone();
@@ -886,11 +906,18 @@ impl NewChat {
                     .flex()
                     .items_center()
                     .gap(u(8.))
-                    .child(ui::button("newchat-browse", p, "Browse...", true, self.act(cx, |v, window, cx| v.pick_folder(window, cx))))
+                    .child(ui::button(
+                        "newchat-browse",
+                        p,
+                        if self.browser.is_some() { "Close browser" } else { "Browse..." },
+                        true,
+                        self.act(cx, Self::pick_folder),
+                    ))
                     .child(
                         ui::path_text(p, if self.folder.is_empty() { "no folder chosen".to_owned() } else { self.folder.clone() }).flex_1(),
                     ),
-            );
+            )
+            .children(self.browser.as_ref().map(|(browser, _)| browser.clone()));
         if let (Some(account), false, Some(false)) = (&self.account, self.folder.is_empty(), self.trusted())
             && (account.provider == Provider::Claude || self.trust_project().is_some())
         {
@@ -915,7 +942,7 @@ impl NewChat {
                 .border_color(p.attention)
                 .child(ui::check("newchat-trust", p, label, ticked, true, self.act(cx, |v, _, cx| v.tick_trust(cx))))
                 .child(ui::note(p, note));
-            if let Some(project) = self.trust_project().filter(|project| !choice::same_path(&project.key, &self.folder)) {
+            if let Some(project) = self.trust_project().filter(|project| !paths.same(&project.key, &self.folder)) {
                 trust = trust.child(ui::note(p, format!("Project folder: {}", project.key)));
             }
             if self.trust_needed() {
@@ -1345,8 +1372,10 @@ mod tests {
 
     #[test]
     fn a_folder_is_named_by_its_last_two_parts() {
-        assert_eq!(tail2("E:\\Projects\\luna\\"), ("Projects".into(), "luna".into()));
-        assert_eq!(tail2("/home/me/repo"), ("me".into(), "repo".into()));
-        assert_eq!(tail2("repo"), (String::new(), "repo".into()));
+        use crate::SessionPaths;
+        assert_eq!(tail2(SessionPaths::ThisPc, "E:\\Projects\\luna\\"), ("Projects".into(), "luna".into()));
+        assert_eq!(tail2(SessionPaths::ThisPc, "/home/me/repo"), ("me".into(), "repo".into()));
+        assert_eq!(tail2(SessionPaths::ThisPc, "repo"), (String::new(), "repo".into()));
+        assert_eq!(tail2(SessionPaths::GuestLinux(1), r"/work/Foo\Bar"), ("work".into(), r"Foo\Bar".into()));
     }
 }

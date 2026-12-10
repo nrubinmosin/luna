@@ -547,6 +547,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             let (what, arg) = rest.split_once(' ').map_or((rest, ""), |(a, b)| (a, b.trim()));
             v.update(cx, |v, cx| match what {
                 "folder" => v.picked(arg, cx),
+                "browse" => v.pick_folder(window, cx),
                 "account" => {
                     let account = arg.parse::<usize>().ok().and_then(|n| v.accounts(cx).get(n.wrapping_sub(1)).cloned());
                     if let Some(a) = account {

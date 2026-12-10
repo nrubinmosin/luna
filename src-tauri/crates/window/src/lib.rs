@@ -20,6 +20,7 @@ mod drive;
 pub mod dto;
 mod font;
 mod glow;
+mod guest_folders;
 mod host;
 mod import;
 mod keys;
@@ -55,7 +56,7 @@ mod tests;
 
 pub use desktop::{Desktop, Request};
 pub use dto::ThemePref;
-pub use host::{Answer, FileRead, Host, Inbox, Mailbox, OutputSink, cmd, event, mailbox};
+pub use host::{Answer, FileRead, Host, Inbox, Mailbox, OutputSink, SessionPaths, cmd, event, mailbox};
 pub use import::{chat_list_size, import_lost, reads_old_prefs_again};
 #[cfg(feature = "shots")]
 pub use shots::{bench, run as shots};

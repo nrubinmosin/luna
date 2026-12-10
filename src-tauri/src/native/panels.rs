@@ -1,17 +1,12 @@
-//! The commands of the window's library, settings and accounts panels
-//! (luna_window's `panels::cmd`): each a name to a function over the
-//! functions that do the work, its arguments read as the window sends them.
-//! Paths are held to boundary.rs's checks as they are read (`AbsPath`,
-//! `AccountPath`), tighter where the function takes a plain string: a
-//! command cannot be reached with a path that fails them.
+//! The panels' window-owned preferences and private drafts, and the adapters
+//! that preserve their account editor DTOs over the selected core's link.
 
 use super::{Command, Writer};
-use crate::boundary::{AbsPath, AccountPath, OrEmpty};
 use crate::provider::Provider;
-use crate::settings::Audience;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::{Arc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// A command's arguments, as the window sends them.
@@ -49,196 +44,93 @@ macro_rules! own {
     };
 }
 
-use crate::{account_settings as account, library as lib};
+use crate::library as lib;
 
 mod config_draft;
-pub(super) use config_draft::flush as flush_account_draft;
 
 /// Every command of the panels' the window may call, by name.
 pub(super) const OWN: &[(&str, Command)] = &[
-    // The library.
-    ("library_overview", own!(res lib::library_overview)),
-    ("library_sync", own!(res lib::library_sync, confirmation: Option<String>)),
-    ("library_set_source", |a| {
-        #[derive(Deserialize)]
-        struct A {
-            path: OrEmpty<AbsPath>,
-        }
-        let A { path } = args(a)?;
-        answer(lib::library_set_source(path.into_string())?)
-    }),
-    ("library_set_instructions", own!(res lib::library_set_instructions, name: Option<String>, accounts: Vec<String>)),
-    ("library_set_accounts", own!(res lib::library_set_accounts, skill: String, accounts: Vec<String>)),
-    ("library_set_audience", own!(res lib::library_set_audience, entry: lib::Entry, audience: Audience)),
-    ("library_set_folder", own!(res lib::library_set_folder, path: AbsPath, listed: bool)),
-    ("library_set_folder_skill", own!(res lib::library_set_folder_skill, path: AbsPath, skill: String, accounts: Option<Vec<String>>)),
-    ("library_read", own!(res lib::library_read, entry: lib::Entry)),
-    ("library_write", own!(res lib::library_write, entry: lib::Entry, text: String)),
-    (
-        "library_write_checked",
-        own!(
-            res lib::library_write_checked,
-            entry: lib::Entry,
-            text: String,
-            root: String,
-            root_id: String,
-            revision: Option<String>,
-            force: bool
-        ),
-    ),
-    ("library_draft", |_| answer(kept_draft())),
-    ("library_check_system", own!(ok lib::library_check_system, name: String, text: String)),
-    ("library_system_compare", own!(res lib::library_system_compare, name: String)),
-    ("library_system_reset", own!(res lib::library_system_reset, name: String)),
-    ("library_new_skill", own!(res lib::library_new_skill, name: String)),
-    ("library_rename_skill", own!(res lib::library_rename_skill, from: String, to: String)),
-    ("library_delete_skill", own!(res lib::library_delete_skill, name: String)),
-    ("library_new_instructions", own!(res lib::library_new_instructions, name: String)),
-    ("library_rename_instructions", own!(res lib::library_rename_instructions, from: String, to: String)),
-    ("library_delete_instructions", own!(res lib::library_delete_instructions, name: String)),
+    ("library_draft", |_| answer(drafts_for(None).kept_draft())),
     ("library_open", own!(res lib::library_open, skill: Option<String>)),
-    // Settings.
     ("window_prefs", |_| answer(read_prefs())),
     ("import_window_prefs", import_window_prefs),
     ("app_version", |_| answer(env!("CARGO_PKG_VERSION"))),
-    ("get_accounts_root", own!(res crate::settings::get_accounts_root)),
-    ("set_accounts_root", |a| {
-        #[derive(Deserialize)]
-        struct A {
-            path: OrEmpty<AbsPath>,
-        }
-        let A { path } = args(a)?;
-        let _editing = account::editing()?;
-        let before = crate::accounts::accounts_root().ok();
-        let root = crate::settings::set_accounts_root(path.into_string());
-        answer(finish_accounts_root_change(before.as_deref(), root, config_draft::clear)?)
-    }),
-    ("helper_settings", own!(ok crate::agents::spawn::helper_settings)),
-    ("set_max_helpers", own!(res crate::agents::spawn::set_max_helpers, n: u32)),
-    ("set_delegate_auto_compact_tokens", own!(res crate::agents::spawn::set_delegate_auto_compact_tokens, tokens: u32)),
-    // Which accounts agents may use: the switch on each row of the accounts panel.
-    ("agent_blocked_accounts", own!(ok crate::agents::spawn::account::agent_blocked_accounts)),
-    ("set_agent_account", own!(res crate::agents::spawn::account::set_agent_account, provider: Provider, name: String, allowed: bool)),
-    ("codex_trusted_roots", own!(ok crate::codex::trust::codex_trusted_roots)),
-    ("set_codex_trusted_roots", |a| {
-        #[derive(Deserialize)]
-        struct A {
-            roots: Vec<AbsPath>,
-        }
-        let A { roots } = args(a)?;
-        answer(crate::codex::trust::set_codex_trusted_roots(roots.into_iter().map(String::from).collect())?)
-    }),
-    ("copy_on_select", own!(ok crate::settings::copy_on_select)),
-    ("set_copy_on_select", own!(res crate::settings::set_copy_on_select, value: crate::settings::CopyOnSelect)),
-    ("cli_status", own!(ok crate::cli::cli_status, provider: Provider)),
-    ("cli_versions", own!(ok crate::cli::cli_versions, provider: Provider)),
-    ("cli_update_now", own!(ok crate::cli::cli_update_now, provider: Provider)),
-    ("cli_roll_back", own!(res crate::cli::cli_roll_back, provider: Provider, from: String)),
-    // Accounts.
-    ("create_account", own!(res crate::accounts::create_account, provider: Provider, name: String)),
-    ("delete_account", own!(res delete_account, provider: Provider, name: String)),
-    ("account_identity", own!(res crate::accounts::account_identity, provider: Provider, name: String)),
-    ("edit_account_identity", own!(res account::edit_account_identity, provider: Provider, name: String)),
-    ("rename_account", own!(res rename_account, provider: Provider, name: String, to: String, path: AbsPath, id: String)),
-    ("read_account_config", own!(res account::read_account_config, provider: Provider, name: String, account_id: String)),
-    ("check_account_config", own!(res account::check_account_config, provider: Provider, name: String, account_id: String, text: String)),
-    ("format_account_config", own!(res account::format_account_config, provider: Provider, name: String, account_id: String, text: String)),
-    ("account_config_draft", config_draft::get),
-    ("review_account_config_draft", |_| config_draft::review()),
-    ("discard_account_config_draft", own!(res config_draft::discard, token: String)),
-    (
-        "write_account_config_checked",
-        own!(
-            res save_account_config,
-            provider: Provider,
-            name: String,
-            account_id: String,
-            text: String,
-            revision: Option<String>,
-            force: bool
-        ),
-    ),
-    ("delete_account_checked", own!(res delete_account_checked, provider: Provider, name: String, path: AbsPath, id: String)),
-    ("account_limits", |a| limits(a, crate::claude::limits::fetch_limits)),
-    ("codex_limits", |a| limits(a, crate::codex::limits::fetch_limits)),
-    ("settings_sync_state", own!(ok crate::account_settings::settings_sync_state)),
-    ("set_settings_parent", own!(res crate::account_settings::set_settings_parent, provider: Provider, parent: Option<String>)),
-    ("set_settings_sync_on_start", own!(res crate::account_settings::set_settings_sync_on_start, on: bool)),
+    ("account_config_draft", |a| drafts_for(None).account.get(a)),
+    ("review_account_config_draft", |_| drafts_for(None).account.review()),
+    ("discard_account_config_draft", |a| drafts_for(None).discard_config(a)),
+    ("write_account_config_checked", |a| save_account_config_with(a, |args| crate::corelink::request("save_account_config".into(), args))),
 ];
 
 /// Every command of the panels' the window may send, by name.
-pub(super) const OWN_SENT: &[(&str, Command)] =
-    &[("set_window_prefs", set_window_prefs), ("set_library_draft", set_library_draft), ("set_account_config_draft", config_draft::set)];
+pub(super) const OWN_SENT: &[(&str, Command)] = &[
+    ("set_window_prefs", set_window_prefs),
+    ("set_library_draft", |a| drafts_for(None).set_library_draft(a)),
+    ("set_account_config_draft", |a| drafts_for(None).account.set(a)),
+];
 
-fn finish_accounts_root_change(
-    before: Option<&std::path::Path>,
-    root: Result<crate::settings::AccountsRootInfo, String>,
-    clear_draft: impl FnOnce(),
-) -> Result<crate::settings::AccountsRootInfo, String> {
-    let root = root?;
-    if before.is_none_or(|before| before.as_os_str() != std::ffi::OsStr::new(&root.path)) {
-        clear_draft();
-    }
-    Ok(root)
-}
-
-fn rename_account(provider: Provider, name: String, to: String, path: String, id: String) -> Result<Value, String> {
-    let renamed = crate::corelink::request(
-        "rename_account_checked".into(),
-        serde_json::json!({ "provider": provider, "name": name, "to": to, "path": path, "id": id }),
-    )?;
-    config_draft::forget_account(provider, &path, &id);
-    Ok(renamed)
-}
-
-fn delete_account_checked(provider: Provider, name: String, path: String, id: String) -> Result<(), String> {
-    crate::accounts::delete_account_checked(provider, name, path.clone(), id.clone())?;
-    config_draft::forget_account(provider, &path, &id);
-    Ok(())
-}
-
-fn delete_account(provider: Provider, name: String) -> Result<(), String> {
-    if let Some(identity) = crate::accounts::delete_account(provider, name)? {
-        config_draft::forget_account(provider, &identity.path, &identity.id);
-    }
-    Ok(())
-}
-
-fn save_account_config(
-    provider: Provider,
-    name: String,
-    account_id: String,
-    text: String,
-    revision: Option<String>,
-    force: bool,
+pub(super) fn adapt_core_call(
+    drafts: &Drafts,
+    cmd: &str,
+    args: Value,
+    call: impl FnOnce(Value) -> Result<Value, String>,
 ) -> Result<Value, String> {
-    use base64::Engine;
-    if text.len() as u64 > crate::boundary::SETTINGS_MAX {
+    if matches!(cmd, "set_accounts_root" | "rename_account" | "delete_account_checked") {
+        let reply = call(args.clone())?;
+        return drafts.account_draft_after(cmd, args, reply);
+    }
+    account_editor_call(cmd, args, call)
+}
+
+/// Keep the editor's page DTOs unchanged while bounding the core frame
+/// regardless of how much JSON would escape a settings file's text.
+fn account_editor_call(cmd: &str, mut args: Value, call: impl FnOnce(Value) -> Result<Value, String>) -> Result<Value, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    if matches!(cmd, "check_account_config" | "format_account_config") {
+        let text = args["text"].as_str().ok_or("bad arguments: missing settings text")?;
+        if text.len() as u64 > crate::boundary::SETTINGS_MAX {
+            return Err("The settings file is larger than 4 MiB".into());
+        }
+        args["text"] = STANDARD.encode(text).into();
+    }
+    let mut reply = call(args)?;
+    let text = match cmd {
+        "read_account_config" => reply.get_mut("text").ok_or("missing settings text")?,
+        "format_account_config" => &mut reply,
+        _ => return Ok(reply),
+    };
+    let encoded = text.as_str().ok_or("missing settings text")?;
+    if encoded.len() > (crate::boundary::SETTINGS_MAX as usize).div_ceil(3) * 4 {
         return Err("The settings file is larger than 4 MiB".into());
     }
-    // Base64 keeps a full-sized draft within the core frame even when its
-    // text would take several times as many bytes escaped in JSON.
-    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
-    crate::corelink::request(
-        "save_account_config".into(),
-        serde_json::json!({
-            "provider": provider, "name": name, "accountId": account_id, "encoded": encoded, "revision": revision, "force": force
-        }),
-    )
+    let bytes = STANDARD.decode(encoded).map_err(|_| "Invalid settings payload")?;
+    if bytes.len() as u64 > crate::boundary::SETTINGS_MAX {
+        return Err("The settings file is larger than 4 MiB".into());
+    }
+    *text = String::from_utf8(bytes).map_err(|_| "Settings payload is not UTF-8")?.into();
+    Ok(reply)
 }
 
-/// `{ accountPath, force }`: the account's limits, past the CLI's cache and a
-/// 429 cool-off when `force` (the refresh button).
-fn limits<T: Serialize>(a: Value, fetch: fn(&str, bool) -> Result<T, String>) -> Result<Value, String> {
+pub(super) fn save_account_config_with(a: Value, call: impl FnOnce(Value) -> Result<Value, String>) -> Result<Value, String> {
+    use base64::Engine;
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct A {
-        account_path: AccountPath,
-        #[serde(default)]
+        provider: Provider,
+        name: String,
+        account_id: String,
+        text: String,
+        revision: Option<String>,
         force: bool,
     }
-    let A { account_path, force } = args(a)?;
-    answer(fetch(&String::from(account_path), force)?)
+    let A { provider, name, account_id, text, revision, force } = args(a)?;
+    if text.len() as u64 > crate::boundary::SETTINGS_MAX {
+        return Err("The settings file is larger than 4 MiB".into());
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    call(serde_json::json!({
+        "provider": provider, "name": name, "accountId": account_id, "encoded": encoded,
+        "revision": revision, "force": force
+    }))
 }
 
 /// What the native window keeps of its own beside its theme, in
@@ -392,15 +284,11 @@ pub(crate) const DRAFT_FILE: &str = "library-draft.json";
 /// and what goes with it.
 const DRAFT_MAX: u64 = 8 * 1024 * 1024;
 
-fn draft_file() -> std::path::PathBuf {
-    crate::paths::data_dir().join(DRAFT_FILE)
-}
-
 /// The draft file at `path`, read only as a private plain file of Luna's
 /// (`secret::read_private`: opened as itself, a link or a file others may
 /// open refused) and no further than `DRAFT_MAX`; refused, it is said in the
 /// log and none is offered.
-fn read_draft(path: &std::path::Path) -> Option<Draft> {
+fn read_draft(path: &Path) -> Option<Draft> {
     match crate::secret::read_private(path, DRAFT_MAX) {
         Ok(Some(bytes)) => serde_json::from_slice(&bytes)
             .map_err(|e| crate::log::warn("window", &format!("the editor's draft {}: {e}", path.display())))
@@ -411,17 +299,6 @@ fn read_draft(path: &std::path::Path) -> Option<Draft> {
             None
         }
     }
-}
-
-/// The draft as last kept or forgotten, in the order the window sent them;
-/// read from the file the first time.
-fn draft_state() -> std::sync::MutexGuard<'static, Option<Option<Draft>>> {
-    static STATE: std::sync::Mutex<Option<Option<Draft>>> = std::sync::Mutex::new(None);
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn kept_draft() -> Option<Draft> {
-    draft_state().get_or_insert_with(|| read_draft(&draft_file())).clone()
 }
 
 /// What is kept after the window sends `draft` (kept, in place of any) or a
@@ -436,74 +313,160 @@ fn next_draft(kept: Option<Draft>, draft: Option<Draft>, forget: Option<&str>) -
     }
 }
 
-/// `{ draft }` or `{ draft: null, forget: id }`, sent on the window's
-/// thread: decided here in the order sent, then the latest written by the
-/// one writer, so a draft forgotten after a save is not brought back by an
-/// earlier keystroke's, nor one kept since taken by an older forget.
-fn set_library_draft(a: Value) -> Result<Value, String> {
-    #[derive(Deserialize)]
-    struct A {
-        draft: Option<Draft>,
-        #[serde(default)]
-        forget: Option<String>,
-    }
-    let A { draft, forget } = args(a)?;
-    if draft.is_none() && forget.is_none() {
-        let why = "a clear names no draft (`forget`); nothing was cleared";
-        crate::log::warn("window", &format!("the editor's draft: {why}"));
-        return Err(why.into());
-    }
-    let mut state = draft_state();
-    let kept = state.get_or_insert_with(|| read_draft(&draft_file()));
-    let next = next_draft(kept.clone(), draft, forget.as_deref());
-    if next != *kept {
-        *kept = next.clone();
-        draft_writer().put(next);
-    }
-    Ok(Value::Null)
-}
-
-fn write_draft(draft: &Option<Draft>) -> Result<(), String> {
-    let path = draft_file();
+fn write_draft(path: &Path, draft: &Option<Draft>) -> Result<(), String> {
     match draft {
         Some(d) => {
             let json = serde_json::to_vec(d).map_err(|e| e.to_string())?;
-            crate::secret::write_private(&path, &json).map_err(|e| format!("cannot keep the editor's draft: {e}"))
+            crate::secret::write_private(path, &json).map_err(|e| format!("cannot keep the editor's draft: {e}"))
         }
-        None => match std::fs::remove_file(&path) {
+        None => match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("cannot forget the editor's draft: {e}")),
             _ => Ok(()),
         },
     }
 }
 
-pub(super) fn draft_writer() -> &'static Arc<Writer<Option<Draft>>> {
-    static WRITER: OnceLock<Arc<Writer<Option<Draft>>>> = OnceLock::new();
-    WRITER.get_or_init(|| Writer::new("draft", write_draft))
+pub(super) struct Drafts {
+    library_path: PathBuf,
+    library_state: Mutex<Option<Option<Draft>>>,
+    library_writer: Arc<Writer<Option<Draft>>>,
+    account: config_draft::AccountDraft,
+}
+
+impl Drafts {
+    /// `{ draft }` or `{ draft: null, forget: id }`, sent on the window's
+    /// thread: decided here in the order sent, then the latest written by the
+    /// one writer, so a draft forgotten after a save is not brought back by an
+    /// earlier keystroke's, nor one kept since taken by an older forget.
+    fn set_library_draft(&self, a: Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        struct A {
+            draft: Option<Draft>,
+            #[serde(default)]
+            forget: Option<String>,
+        }
+        let A { draft, forget } = args(a)?;
+        if draft.is_none() && forget.is_none() {
+            let why = "a clear names no draft (`forget`); nothing was cleared";
+            crate::log::warn("window", &format!("the editor's draft: {why}"));
+            return Err(why.into());
+        }
+        let mut state = self.library_state.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = state.get_or_insert_with(|| read_draft(&self.library_path));
+        let next = next_draft(kept.clone(), draft, forget.as_deref());
+        if next != *kept {
+            *kept = next.clone();
+            self.library_writer.put(next);
+        }
+        Ok(Value::Null)
+    }
+
+    /// The account files were changed on the core. Retire only the draft of
+    /// the affected account (or of the old root).
+    fn account_draft_after(&self, cmd: &str, args: Value, mut reply: Value) -> Result<Value, String> {
+        if cmd == "set_accounts_root" {
+            if reply.as_object_mut().and_then(|root| root.remove("changed")) == Some(Value::Bool(true)) {
+                self.account.clear();
+            }
+            return Ok(reply);
+        }
+        let provider = serde_json::from_value(args["provider"].clone()).map_err(|e| format!("bad provider: {e}"))?;
+        if let (Some(path), Some(id)) = (args["path"].as_str(), args["id"].as_str()) {
+            self.account.forget_account(provider, path, id);
+        }
+        Ok(reply)
+    }
+
+    fn new(data: &Path, target: Option<&str>) -> Self {
+        use sha2::{Digest, Sha256};
+        let suffix = target.map(|id| format!("-{:x}", Sha256::digest(id)));
+        let file = |name: &str| match suffix.as_deref() {
+            Some(suffix) => data.join(format!("{}{suffix}.json", name.trim_end_matches(".json"))),
+            None => data.join(name),
+        };
+        let library_path = file(DRAFT_FILE);
+        let write_path = library_path.clone();
+        Self {
+            library_path,
+            library_state: Mutex::new(None),
+            library_writer: Writer::new("draft", move |draft| write_draft(&write_path, draft)),
+            account: config_draft::AccountDraft::new(file(config_draft::FILE)),
+        }
+    }
+
+    fn kept_draft(&self) -> Option<Draft> {
+        self.library_state.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| read_draft(&self.library_path)).clone()
+    }
+
+    fn discard_config(&self, a: Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        struct A {
+            token: String,
+        }
+        self.account.discard(args::<A>(a)?.token)?;
+        Ok(Value::Null)
+    }
+
+    pub(super) fn call(&self, cmd: &str, a: &Value) -> Option<Result<Value, String>> {
+        Some(match cmd {
+            "library_draft" => answer(self.kept_draft()),
+            "account_config_draft" => self.account.get(a.clone()),
+            "review_account_config_draft" => self.account.review(),
+            "discard_account_config_draft" => self.discard_config(a.clone()),
+            _ => return None,
+        })
+    }
+
+    pub(super) fn send(&self, cmd: &str, a: &Value) -> Option<Result<Value, String>> {
+        Some(match cmd {
+            "set_library_draft" => self.set_library_draft(a.clone()),
+            "set_account_config_draft" => self.account.set(a.clone()),
+            _ => return None,
+        })
+    }
+
+    fn flush(&self, timeout: Duration) -> Result<(), String> {
+        std::thread::scope(|s| {
+            let library = s.spawn(|| self.library_writer.flush(timeout));
+            self.account.flush(timeout).and(library.join().unwrap_or_else(|_| Err("draft flush panicked".into())))
+        })
+    }
+}
+
+type DraftsByTarget = std::collections::HashMap<Option<String>, Arc<Drafts>>;
+
+fn all_drafts() -> &'static Mutex<DraftsByTarget> {
+    static ALL: OnceLock<Mutex<DraftsByTarget>> = OnceLock::new();
+    ALL.get_or_init(Default::default)
+}
+
+pub(super) fn drafts_for(target: Option<&str>) -> Arc<Drafts> {
+    all_drafts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(target.map(str::to_owned))
+        .or_insert_with(|| Arc::new(Drafts::new(&crate::paths::data_dir(), target)))
+        .clone()
+}
+
+pub(super) fn flush_drafts(timeout: Duration) -> Result<(), String> {
+    let drafts: Vec<_> = all_drafts().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    std::thread::scope(|s| {
+        let flushes: Vec<_> = drafts.iter().map(|d| s.spawn(move || d.flush(timeout))).collect();
+        let errors: Vec<_> =
+            flushes.into_iter().filter_map(|f| f.join().unwrap_or_else(|_| Err("draft flush panicked".into())).err()).collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn failed_default_accounts_root_reset_keeps_configuration_and_draft() {
-        let configured = "C:/configured-accounts".to_owned();
-        let mut stored_root = Some(configured.clone());
-        let mut draft = Some("unsaved settings");
-        let root = crate::settings::set_accounts_root_with(
-            String::new(),
-            || Err("Documents directory not found".into()),
-            |root| {
-                stored_root = root;
-                Ok(())
-            },
-        );
-        let result = finish_accounts_root_change(Some(std::path::Path::new(&configured)), root, || draft = None);
-        assert_eq!(result.err().as_deref(), Some("Documents directory not found"));
-        assert_eq!(stored_root, Some(configured));
-        assert_eq!(draft, Some("unsaved settings"));
-    }
     use serde_json::json;
 
     #[test]
@@ -533,7 +496,6 @@ mod tests {
     /// or an account whose limits are asked.
     #[test]
     fn a_bad_path_is_refused_as_it_is_read() {
-        let find = |cmd: &str| OWN.iter().find(|(c, _)| *c == cmd).map(|(_, f)| *f).unwrap();
         for (cmd, args) in [
             ("library_set_folder", json!({ "path": "relative/folder", "listed": true })),
             ("library_set_folder_skill", json!({ "path": "C:/a/../b", "skill": "x", "accounts": null })),
@@ -543,11 +505,11 @@ mod tests {
             ("account_limits", json!({ "accountPath": "/not/an/account", "force": false })),
             ("codex_limits", json!({ "accountPath": "relative" })),
         ] {
-            let e = find(cmd)(args).unwrap_err();
+            let e = crate::corecmd::dispatch(cmd, args).unwrap_err();
             assert!(e.starts_with("bad arguments"), "{cmd}: {e}");
         }
         // Empty is the default, for the two that take one.
-        assert!(serde_json::from_value::<OrEmpty<AbsPath>>(json!("")).is_ok());
+        assert!(serde_json::from_value::<crate::boundary::OrEmpty<crate::boundary::AbsPath>>(json!("")).is_ok());
     }
 
     /// An account switched off for agents is named by a provider Luna has and
@@ -555,7 +517,7 @@ mod tests {
     /// settings are touched.
     #[test]
     fn an_agent_account_switch_takes_only_an_accounts_name() {
-        let set = OWN.iter().find(|(c, _)| *c == "set_agent_account").map(|(_, f)| *f).unwrap();
+        let set = |args| crate::corecmd::dispatch("set_agent_account", args);
         for name in ["", "..", "a/b", r"a\b", "a:b"] {
             let e = set(json!({ "provider": "claude", "name": name, "allowed": false })).unwrap_err();
             assert!(!e.starts_with("bad arguments"), "{name:?} reached the setter's own check: {e}");
@@ -662,12 +624,32 @@ mod tests {
         assert_eq!(next_draft(None, None, Some("old")), None);
     }
 
+    #[test]
+    fn account_and_library_drafts_are_private_to_each_target() {
+        let dir = std::env::temp_dir().join(format!("luna-scoped-drafts-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cmd = "set_account_config_draft";
+        for (target, text) in [(None, "pc"), (Some("env/a"), "one"), (Some("env/b"), "two")] {
+            let drafts = Drafts::new(&dir, target);
+            drafts.send(cmd, &json!({"draft": {"accountId": "same account", "text": text}})).unwrap().unwrap();
+            drafts.send("set_library_draft", &json!({"draft": Draft { text: text.into(), ..draft("same editor") }})).unwrap().unwrap();
+            drafts.flush(Duration::from_secs(2)).unwrap();
+        }
+        for (target, text) in [(Some("env/b"), "two"), (None, "pc"), (Some("env/a"), "one")] {
+            let drafts = Drafts::new(&dir, target);
+            assert!(adapt_core_call(&drafts, "set_accounts_root", json!({"path":""}), |_| Err("root unavailable".into())).is_err());
+            assert_eq!(drafts.call("account_config_draft", &json!({"accountId":"same account"})).unwrap().unwrap()["text"], text);
+            assert_eq!(drafts.call("library_draft", &Value::Null).unwrap().unwrap()["text"], text);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A clear that names no draft clears nothing, the one kept stays; the
     /// command refuses it where it is sent.
     #[test]
     fn a_clear_without_an_id_is_refused() {
         assert_eq!(next_draft(Some(draft("kept")), None, None), Some(draft("kept")));
-        let e = set_library_draft(json!({ "draft": null })).unwrap_err();
+        let e = drafts_for(None).set_library_draft(json!({ "draft": null })).unwrap_err();
         assert!(e.contains("names no draft"), "{e}");
     }
 

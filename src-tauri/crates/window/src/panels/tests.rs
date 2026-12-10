@@ -30,6 +30,25 @@ fn open(cx: &mut TestAppContext) -> Fixture<'_> {
     open_as(cx, |_| {})
 }
 
+#[gpui::test]
+fn a_deferred_library_draft_is_not_offered_on_another_target(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        host.defer(cmd::LIBRARY_DRAFT);
+    });
+    let library = f.library();
+    f.host.session_paths_as(crate::SessionPaths::GuestLinux(2));
+    let reply = |text| json!({"id":"same", "entry":{"skill":"review"}, "root":"/library", "rootId":"ab", "revision":null, "text":text});
+    assert!(f.host.resolve(cmd::LIBRARY_DRAFT, Ok(reply("draft one"))));
+    f.cx.run_until_parked();
+    assert!(library.read_with(f.cx, |v, _| v.offer.is_none()));
+    f.escape();
+    let library = f.library();
+    assert!(f.host.resolve(cmd::LIBRARY_DRAFT, Ok(reply("draft two"))));
+    f.cx.run_until_parked();
+    assert_eq!(library.read_with(f.cx, |v, _| v.offer.as_ref().unwrap().text.clone()), "draft two");
+}
+
 /// `open`, the host told `first` before the window starts.
 fn open_as(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost)) -> Fixture<'_> {
     // A sign-in terminal's parser has a thread of its own.
@@ -346,7 +365,7 @@ fn the_editor_loads_tracks_its_changes_checks_and_saves(cx: &mut TestAppContext)
     f.cx.dispatch_action(super::Save);
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::LIBRARY_WRITE_CHECKED).len(), 1);
-    assert!(f.calls(cmd::LIBRARY_WRITE).is_empty(), "never the unbound save");
+    assert!(f.calls("library_write").is_empty(), "never the unbound save");
 
     // A failed save keeps the text unsaved and says why.
     f.type_in_editor(&lib, "y");
@@ -541,7 +560,7 @@ fn unsaved_text_asks_before_it_goes(cx: &mut TestAppContext) {
     lib.update_in(f.cx, |v, window, cx| v.answer_yes(window, cx));
     f.cx.run_until_parked();
     assert!(f.open().is_none());
-    assert!(f.calls(cmd::LIBRARY_WRITE).is_empty());
+    assert!(f.calls("library_write").is_empty());
 }
 
 #[gpui::test]
@@ -1119,7 +1138,7 @@ fn accounts_list_with_their_limits_and_add_rename_delete_and_sync(cx: &mut TestA
         f.calls(cmd::DELETE_ACCOUNT_CHECKED),
         vec![json!({ "provider": "claude", "name": "home", "path": home.path, "id": "f00d:12" })]
     );
-    assert!(f.calls(cmd::DELETE_ACCOUNT).is_empty(), "never the unbound one");
+    assert!(f.calls("delete_account").is_empty(), "never the unbound one");
     // A folder that cannot be named: no question, the reason said.
     f.host.fail(cmd::ACCOUNT_IDENTITY, Some("not an account folder of Luna's (a link)"));
     a.update(f.cx, |v, cx| v.ask_delete(0, cx));

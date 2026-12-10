@@ -486,10 +486,11 @@ impl Workspace {
             this.set_hidden(hidden, cx);
         })
         .detach();
+        let state = WindowState { session_paths: host.session_paths(), ..WindowState::default() };
         Workspace {
             host,
             core,
-            state: WindowState::default(),
+            state,
             loaded: false,
             live: HashMap::new(),
             accounts: None,
@@ -682,6 +683,7 @@ impl Workspace {
         }
         // What was done before the state came (a board chosen) gives way to
         // it: nothing of it was kept.
+        state.session_paths = self.host.session_paths();
         self.state = state;
         // The host keeps the move's mark beside the list too, where 0.20.0,
         // which rewrites the list without it, does not reach.
@@ -1162,7 +1164,7 @@ impl Workspace {
     /// is, or the list has not come.
     pub fn orphan_account(&self, o: &crate::status::dto::Orphan) -> Option<&Account> {
         let provider = o.provider?;
-        self.accounts()?.iter().find(|a| a.provider == provider && crate::state::same_path(&a.path, &o.account_path))
+        self.accounts()?.iter().find(|a| a.provider == provider && self.state.session_paths.same(&a.path, &o.account_path))
     }
 
     /// The host's G-SYNC hint (`desktop::event::GPU_HINT`): a line among the
@@ -2171,7 +2173,7 @@ impl Workspace {
                 chat.account
             ));
         };
-        let mut spec = spec(chat, &folder, &account.path);
+        let mut spec = spec_for(self.state.session_paths, chat, &folder, &account.path);
         // An adopted orphan's first start attaches to the session it was
         // adopted for, or starts nothing: one gone since, or another under
         // its id, is not started in its place.
@@ -2485,13 +2487,14 @@ impl Workspace {
                     sound: self.prefs.sound,
                 });
             }
+            let paths = self.state.session_paths;
             let c = self.state.find_mut(id).expect("found");
             if next != c.status {
                 c.status = next;
                 changed = true;
             }
             // Where the CLI's own worktree is, to resume in.
-            if let Some(cwd) = meta.cwd.filter(|cwd| is_worktree(chat.provider, cwd) && c.worktree_path.as_ref() != Some(cwd)) {
+            if let Some(cwd) = meta.cwd.filter(|cwd| is_worktree(paths, chat.provider, cwd) && c.worktree_path.as_ref() != Some(cwd)) {
                 c.worktree_path = Some(cwd);
                 changed = true;
             }
@@ -2557,8 +2560,12 @@ pub fn provider_label(p: Provider) -> &'static str {
 
 /// `cwd` is a worktree the chat's CLI made: Claude Code's under
 /// `.claude/worktrees/`, Codex's `worktrees/<4 hex>/<name>`.
-pub(crate) fn is_worktree(provider: Provider, cwd: &str) -> bool {
-    let parts: Vec<String> = cwd.split(['/', '\\']).filter(|p| !p.is_empty()).map(str::to_lowercase).collect();
+pub(crate) fn is_worktree(paths: crate::SessionPaths, provider: Provider, cwd: &str) -> bool {
+    let parts: Vec<String> = cwd
+        .split(|c| paths.separator(c))
+        .filter(|p| !p.is_empty())
+        .map(|part| if paths.is_guest() { part.to_owned() } else { part.to_lowercase() })
+        .collect();
     match provider {
         Provider::Claude => {
             parts.windows(2).any(|w| w[0] == ".claude" && w[1] == "worktrees") && parts.last().is_some_and(|l| l != "worktrees")
@@ -2572,24 +2579,30 @@ pub(crate) fn is_worktree(provider: Provider, cwd: &str) -> bool {
 
 /// The name `claude --worktree <name>` knows `path` by, when it is a
 /// worktree Claude Code made right in `folder`.
-fn claude_worktree_name(folder: &str, path: Option<&str>) -> Option<String> {
-    let path = path?.trim_end_matches(['/', '\\']);
-    let (root, name) = path.rsplit_once(['/', '\\'])?;
-    let root = root.strip_suffix("worktrees")?.trim_end_matches(['/', '\\']);
-    let root = root.strip_suffix(".claude")?.trim_end_matches(['/', '\\']);
+fn claude_worktree_name(paths: crate::SessionPaths, folder: &str, path: Option<&str>) -> Option<String> {
+    let sep = |c| paths.separator(c);
+    let path = path?.trim_end_matches(sep);
+    let (root, name) = path.rsplit_once(sep)?;
     let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if paths.is_guest() {
+        let project = root.strip_suffix("/.claude/worktrees")?;
+        return (ok && paths.same(project, folder)).then(|| name.to_owned());
+    }
+    let root = root.strip_suffix("worktrees")?.trim_end_matches(sep);
+    let root = root.strip_suffix(".claude")?.trim_end_matches(sep);
     let norm = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_lowercase();
     (ok && norm(root) == norm(folder)).then(|| name.to_owned())
 }
 
 /// The folder a Claude Code worktree at `cwd` was made in
 /// (`<folder>/.claude/worktrees/<name>`): its chat's, which resumes it there.
-pub(crate) fn claude_worktree_folder(cwd: &str) -> Option<String> {
-    let path = cwd.trim_end_matches(['/', '\\']);
-    let (root, _) = path.rsplit_once(['/', '\\'])?;
-    let root = root.strip_suffix("worktrees")?.trim_end_matches(['/', '\\']);
-    let root = root.strip_suffix(".claude")?.trim_end_matches(['/', '\\']);
-    (!root.is_empty() && claude_worktree_name(root, Some(path)).is_some()).then(|| root.to_owned())
+pub(crate) fn claude_worktree_folder(paths: crate::SessionPaths, cwd: &str) -> Option<String> {
+    let sep = |c| paths.separator(c);
+    let path = cwd.trim_end_matches(sep);
+    let (root, _) = path.rsplit_once(sep)?;
+    let root = root.strip_suffix("worktrees")?.trim_end_matches(sep);
+    let root = root.strip_suffix(".claude")?.trim_end_matches(sep);
+    (!root.is_empty() && claude_worktree_name(paths, root, Some(path)).is_some()).then(|| root.to_owned())
 }
 
 /// Luna's label for a Claude Code permission mode as the CLI takes it
@@ -2619,12 +2632,16 @@ fn perm_cli(perm: Option<&str>) -> &'static str {
 /// The session spec of a chat in `folder` on the account at `account`: the
 /// page's `startSession`, without the handoff 0.20 cut.
 pub fn spec(chat: &Chat, folder: &str, account: &str) -> SessionSpec {
+    spec_for(crate::SessionPaths::ThisPc, chat, folder, account)
+}
+
+fn spec_for(paths: crate::SessionPaths, chat: &Chat, folder: &str, account: &str) -> SessionSpec {
     use crate::dto::PermissionFlags;
 
     let wt_path = chat.worktree_path.as_deref().filter(|p| !p.is_empty());
     let mut spec = match chat.provider {
         Provider::Claude => {
-            let name = if chat.worktree { claude_worktree_name(folder, wt_path) } else { None };
+            let name = if chat.worktree { claude_worktree_name(paths, folder, wt_path) } else { None };
             let model = chat.model.as_deref().unwrap_or("").to_lowercase().split(' ').next().unwrap_or("").to_owned();
             SessionSpec {
                 id: chat.id.clone(),
@@ -2686,18 +2703,21 @@ mod tests {
 
     #[test]
     fn worktrees_are_told_by_each_clis_own_layout() {
-        assert!(is_worktree(Provider::Claude, "C:\\repo\\.claude\\worktrees\\fix"));
-        assert!(is_worktree(Provider::Claude, "/repo/.Claude/worktrees/fix/"));
-        assert!(!is_worktree(Provider::Claude, "/repo/src"));
-        assert!(is_worktree(Provider::Codex, "C:\\acct\\worktrees\\1a2b\\repo"));
-        assert!(!is_worktree(Provider::Codex, "C:\\acct\\worktrees\\zzzz\\repo"));
-        assert_eq!(claude_worktree_name("C:\\repo", Some("C:/repo/.claude/worktrees/fix-1")).as_deref(), Some("fix-1"));
-        assert_eq!(claude_worktree_name("C:\\other", Some("C:/repo/.claude/worktrees/fix-1")), None);
-        assert_eq!(claude_worktree_folder("C:\\repo\\.claude\\worktrees\\fix-1\\").as_deref(), Some("C:\\repo"));
-        assert_eq!(claude_worktree_folder("/repo/.claude/worktrees/fix-1").as_deref(), Some("/repo"));
-        assert_eq!(claude_worktree_folder("C:\\repo\\src"), None);
-        assert_eq!(claude_worktree_folder("C:\\repo\\.claude\\worktrees"), None);
-        assert_eq!(claude_worktree_name("C:\\repo", Some("C:/repo/src")), None);
+        use crate::SessionPaths::{GuestLinux, ThisPc};
+        assert!(is_worktree(ThisPc, Provider::Claude, "C:\\repo\\.claude\\worktrees\\fix"));
+        assert!(is_worktree(ThisPc, Provider::Claude, "/repo/.Claude/worktrees/fix/"));
+        assert!(!is_worktree(ThisPc, Provider::Claude, "/repo/src"));
+        assert!(is_worktree(ThisPc, Provider::Codex, "C:\\acct\\worktrees\\1a2b\\repo"));
+        assert!(!is_worktree(ThisPc, Provider::Codex, "C:\\acct\\worktrees\\zzzz\\repo"));
+        assert_eq!(claude_worktree_name(ThisPc, "C:\\repo", Some("C:/repo/.claude/worktrees/fix-1")).as_deref(), Some("fix-1"));
+        assert_eq!(claude_worktree_name(ThisPc, "C:\\other", Some("C:/repo/.claude/worktrees/fix-1")), None);
+        assert_eq!(claude_worktree_folder(ThisPc, "C:\\repo\\.claude\\worktrees\\fix-1\\").as_deref(), Some("C:\\repo"));
+        assert_eq!(claude_worktree_folder(ThisPc, "/repo/.claude/worktrees/fix-1").as_deref(), Some("/repo"));
+        assert_eq!(claude_worktree_folder(ThisPc, "C:\\repo\\src"), None);
+        assert_eq!(claude_worktree_folder(ThisPc, "C:\\repo\\.claude\\worktrees"), None);
+        assert_eq!(claude_worktree_name(ThisPc, "C:\\repo", Some("C:/repo/src")), None);
+        assert_eq!(claude_worktree_name(GuestLinux(1), "/Repo", Some("/repo/.claude/worktrees/fix-1")), None);
+        assert!(!is_worktree(GuestLinux(1), Provider::Claude, r"/repo/.claude\worktrees\fix-1"));
     }
 
     #[test]

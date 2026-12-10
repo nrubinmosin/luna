@@ -214,17 +214,21 @@ impl ConfigEditor {
         self.busy = Some("Reading settings...");
         self.error = None;
         let (host, account, id) = (self.host.clone(), self.account.clone(), self.id.clone());
+        let target = host.session_paths();
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 let identity =
                     ask::<Identity>(&host, cmd::EDIT_ACCOUNT_IDENTITY, json!({ "provider": account.provider, "name": account.name }))
                         .await?;
+                if host.session_paths() != target {
+                    return Err("The session core has changed. Open the account again.".into());
+                }
                 if identity.path != account.path || id.is_some_and(|id| id != identity.id) {
                     return Err("The account folder has changed. Open the account again.".into());
                 }
                 let id = identity.id;
                 let file = ask::<File>(&host, cmd::READ_ACCOUNT_CONFIG, Self::args(&account, &id)).await;
-                let draft = if restore {
+                let draft = if restore && host.session_paths() == target {
                     ask::<Option<Draft>>(&host, cmd::ACCOUNT_CONFIG_DRAFT, json!({ "accountId": Self::draft_key(&account, &id) })).await
                 } else {
                     Ok(None)
@@ -234,6 +238,10 @@ impl ConfigEditor {
             .await;
             let _ = this.update_in(cx, |v, window, cx| {
                 v.busy = None;
+                if v.host.session_paths() != target {
+                    v.read_failed("The session core has changed. Open the account again.".into(), cx);
+                    return;
+                }
                 match result {
                     Ok((id, file, draft)) => {
                         v.id = Some(id);
@@ -694,7 +702,7 @@ impl Render for ConfigEditor {
         let tips = ui::tips_on(window);
         let ready = self.ready();
         let dirty = self.dirty(cx);
-        let path = std::path::Path::new(&self.account.path).join(self.file_name()).to_string_lossy().into_owned();
+        let path = self.host.session_paths().child(&self.account.path, self.file_name());
         let head = div()
             .flex()
             .items_center()

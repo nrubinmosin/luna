@@ -898,12 +898,26 @@ fn launch(how: &crate::elevation::Launch) -> Result<(), String> {
     started.map_err(|e| format!("cannot start {}: {e}", exe.display()))
 }
 
+/// Exercise the real native launcher from a test process without a window.
+#[cfg(all(luna_test, target_os = "linux"))]
+pub(crate) fn test_start_from_args() -> bool {
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--test-start-native-core")) {
+        return false;
+    }
+    if let Err(e) = launch(&crate::elevation::Launch::Directly) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+    true
+}
+
 /// The core's command line: where its data and log are, and the window's exe.
 /// Nothing that lets anyone in, as there is nothing of the kind to pass.
 fn core_command(exe: &std::path::Path) -> std::process::Command {
     let data = crate::paths::data_dir();
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg(crate::coreproc::FLAG)
+    cmd.env_remove(crate::core_volume::DRIVER_VOLUME)
+        .arg(crate::coreproc::FLAG)
         .arg("--data-dir")
         .arg(&data)
         .arg("--log")
@@ -1737,7 +1751,11 @@ mod tests {
         let flags: Vec<&str> = args.iter().map(String::as_str).filter(|a| a.starts_with("--")).collect();
         assert_eq!(flags, ["--core", "--data-dir", "--log", "--window-exe"]);
         assert_eq!(args.len(), 7, "{args:?}");
-        assert_eq!(cmd.get_envs().count(), 0, "no variable set for it");
+        assert_eq!(
+            cmd.get_envs().collect::<Vec<_>>(),
+            [(std::ffi::OsStr::new(crate::core_volume::DRIVER_VOLUME), None)],
+            "only the guest volume marker is removed"
+        );
     }
 
     /// The window speaks to the endpoint only if the core `core.json` names

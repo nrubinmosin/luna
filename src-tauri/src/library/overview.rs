@@ -141,7 +141,7 @@ pub(super) fn overview_confirming(act: bool, confirmation: Option<Confirmation<'
 
 pub(super) fn open_source(dirs: &Dirs, first_run: bool) -> Result<Option<Dir>, String> {
     use std::io::ErrorKind::NotFound;
-    match Dir::open_followed(&dirs.root) {
+    match dirs.open_root() {
         Ok(root) => Ok(Some(root)),
         Err(e) if e.kind() == NotFound => match std::fs::symlink_metadata(&dirs.root) {
             Err(e) if e.kind() == NotFound && first_run => Ok(None),
@@ -327,7 +327,7 @@ fn overview_for(
         .collect();
     Ok(Overview {
         root: dirs.root.to_string_lossy().into_owned(),
-        is_default: lib.source.is_none(),
+        is_default: dirs.is_default,
         found,
         source_problem,
         settings_problems,
@@ -389,7 +389,7 @@ pub(super) fn source_matches(dirs: &Dirs, id: &str, source: &SourceIdentity) -> 
 
 pub(super) fn confirmed_source(dirs: &Dirs) -> Option<(Dir, String)> {
     let (_, ledger) = Ledger::read(dirs).ok()?;
-    let root = Dir::open_followed(&dirs.root).ok()?;
+    let root = dirs.open_root().ok()?;
     let id = root.id().ok()?;
     if ledger.source.as_ref().is_some_and(|source| !source_matches(dirs, &id, source)) {
         return None;

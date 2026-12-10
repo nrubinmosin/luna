@@ -157,6 +157,10 @@ impl Board {
     }
 
     pub(super) fn look_up_repositories(&mut self, state: &WindowState, cx: &mut Context<Self>) {
+        if self.models.host.session_paths().is_guest() {
+            self.repositories.clear();
+            return;
+        }
         let folders = state.shown().into_iter().filter_map(|id| FolderKey::for_chat(state, &id)).collect::<Vec<_>>();
         let workspace = self.workspace().read(cx);
         let saved = workspace.saved_sequence();
@@ -190,6 +194,9 @@ impl Board {
     }
 
     fn open_launch_folder(&mut self, key: FolderKey, shown: Option<String>, cx: &mut Context<Self>) {
+        if self.models.host.session_paths().is_guest() {
+            return;
+        }
         let slot = self.repositories.entry(key.clone()).or_default();
         if slot.opening {
             return;
@@ -301,10 +308,17 @@ impl Board {
         };
 
         let folder = FolderKey::for_chat(state, id);
-        let folder_label = folder.as_ref().map(|key| match self.repositories.get(key).and_then(|lookup| lookup.answer.as_ref()) {
-            Some(Some(repo)) => (repo.name.as_str(), Some(repo.path.as_str()), repo.worktree),
-            Some(None) => ("Launch folder unavailable", None, false),
-            None => ("Resolving folder…", None, false),
+        let paths = self.models.host.session_paths();
+        let folder_label = folder.as_ref().map(|key| {
+            if paths.is_guest() {
+                let path = key.reported.as_deref().unwrap_or(&key.saved);
+                return (paths.leaf(path), Some(path), key.reported.is_some());
+            }
+            match self.repositories.get(key).and_then(|lookup| lookup.answer.as_ref()) {
+                Some(Some(repo)) => (repo.name.as_str(), Some(repo.path.as_str()), repo.worktree),
+                Some(None) => ("Launch folder unavailable", None, false),
+                None => ("Resolving folder…", None, false),
+            }
         });
         let context = live.context.map(|c| format!("{:.0}%", (c * 100.).clamp(0., 100.))).unwrap_or_default();
         let context_text = if context.is_empty() { String::new() } else { format!("ctx {context}") };
@@ -375,10 +389,12 @@ impl Board {
                     .max_w(u(FOLDER_MAX))
                     .id(SharedString::from(selector.clone()))
                     .selector(move || selector.clone())
-                    .cursor_pointer()
-                    .map(|control| key_target(control, p).tab_stop(tab_stops))
                     .child(tip)
-                    .on_click(cx.listener(move |b, _, _, cx| b.open_launch_folder(key.clone(), shown.clone(), cx)))
+                    .when(!paths.is_guest(), |d| {
+                        d.cursor_pointer()
+                            .map(|control| key_target(control, p).tab_stop(tab_stops))
+                            .on_click(cx.listener(move |b, _, _, cx| b.open_launch_folder(key.clone(), shown.clone(), cx)))
+                    })
             });
         let control = |suffix: &str| {
             let key = format!("{key}-{suffix}");
@@ -484,11 +500,17 @@ impl Board {
             }
             lines.push(Line::Item(MenuItem::information(format!("menu-{}", d.key), title).truncate(self.tips, tips)));
         }
-        if let Some(((label, path, worktree), key)) = folder_label.zip(folder).filter(|_| !look.shows("folder", renaming)) {
-            let row = format!("Open folder  {label}{}", if worktree { " ⎇" } else { "" });
-            let shown = path.map(str::to_owned);
+        if let Some(((label, path, worktree), key)) = folder_label.zip(folder.as_ref()).filter(|_| !look.shows("folder", renaming)) {
             let tips = std::iter::once(label).chain(path).map(Into::into).collect();
-            lines.push(self.action("folder", row, tips, cx, move |b, _, cx| b.open_launch_folder(key.clone(), shown.clone(), cx)));
+            let icon = if worktree { " ⎇" } else { "" };
+            if paths.is_guest() {
+                lines.push(Line::Item(MenuItem::information("menu-folder", format!("Folder  {label}{icon}")).truncate(self.tips, tips)));
+            } else {
+                let key = key.clone();
+                let shown = path.map(str::to_owned);
+                let row = format!("Open folder  {label}{icon}");
+                lines.push(self.action("folder", row, tips, cx, move |b, _, cx| b.open_launch_folder(key.clone(), shown.clone(), cx)));
+            }
         }
         if let Some(draft) = draft.filter(|_| !look.shows("draft", renaming)) {
             lines.push(Line::Item(MenuItem::information("menu-draft", draft.clone()).truncate(self.tips, vec![draft.into()])));

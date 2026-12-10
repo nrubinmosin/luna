@@ -27,9 +27,52 @@ pub struct FileRead {
     pub modified: Option<Box<dyn Fn() -> Answer + Send + Sync>>,
 }
 
+/// Path rules come from the selected attachment, not from the machine
+/// running GPUI. An asynchronous picker captures this before it asks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SessionPaths {
+    #[default]
+    ThisPc,
+    GuestLinux(u64),
+}
+
+impl SessionPaths {
+    pub fn is_guest(self) -> bool {
+        matches!(self, Self::GuestLinux(_))
+    }
+
+    pub fn windows(self) -> bool {
+        !self.is_guest() && cfg!(windows)
+    }
+
+    pub fn same(self, a: &str, b: &str) -> bool {
+        crate::state::same_path_on(a, b, self.windows())
+    }
+
+    pub fn separator(self, ch: char) -> bool {
+        ch == '/' || (!self.is_guest() && ch == '\\')
+    }
+
+    pub fn child(self, parent: &str, name: &str) -> String {
+        if self.is_guest() {
+            format!("{}/{name}", parent.trim_end_matches('/'))
+        } else {
+            std::path::Path::new(parent).join(name).to_string_lossy().into_owned()
+        }
+    }
+
+    pub fn leaf(self, path: &str) -> &str {
+        path.trim_end_matches(|c| self.separator(c)).rsplit(|c| self.separator(c)).next().filter(|s| !s.is_empty()).unwrap_or(path)
+    }
+}
+
 /// What the window asks of the app: its commands, and the desktop's
 /// services (desktop.rs).
 pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
+    fn session_paths(&self) -> SessionPaths {
+        SessionPaths::ThisPc
+    }
+
     /// A command answered off the window's thread: the future resolves when
     /// the answer is there, and the window waits for it on a task, never on
     /// its thread.
@@ -88,6 +131,8 @@ pub mod cmd {
     pub const SESSION_PROPERTIES: &str = "session_properties";
     /// Open an existing local directory in the desktop file manager.
     pub const OPEN_SESSION_FOLDER: &str = "open_session_folder";
+    /// One page of guest directory names. An empty path starts in guest work.
+    pub const FOLDER_CHILDREN: &str = "folder_children";
     /// Input for a session: `{ id, data }`.
     pub const WRITE_SESSION: &str = "write_session";
     /// A session's PTY size: `{ id, cols, rows, pixelWidth, pixelHeight }`,
@@ -154,6 +199,7 @@ pub mod cmd {
         SESSION_MODES,
         SESSION_PROPERTIES,
         OPEN_SESSION_FOLDER,
+        FOLDER_CHILDREN,
         WINDOW_STATE,
         FLUSH_WINDOW_STATE,
         LIST_ACCOUNTS,

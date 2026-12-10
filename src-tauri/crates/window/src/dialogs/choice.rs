@@ -454,7 +454,8 @@ pub enum Settings {
     Codex(CodexSettings),
 }
 
-pub use crate::state::same_path;
+#[cfg(test)]
+use crate::state::same_path;
 
 #[cfg(test)]
 mod tests {

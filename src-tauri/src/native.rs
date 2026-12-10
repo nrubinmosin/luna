@@ -2,7 +2,7 @@
 //! commands and feeds it its events. The window asks by name, with camelCase
 //! arguments, the names and arguments 0.19's WebView window used.
 //!
-//! - A command of the sessions' (`corecmd::COMMANDS`) goes to the core
+//! - Session and settings commands (`corecmd::COMMANDS`) go to the selected core
 //!   (corelink.rs `request`, `core_send`).
 //! - One of the window's own goes through `OWN` (called) or `OWN_SENT`, a
 //!   name to a function over the functions that do the work, its path
@@ -21,9 +21,8 @@
 //!   the first start, with no such file, 0.19's chat list is read from a
 //!   copy of the WebView's Local Storage (native/import.rs) and handed to
 //!   the window to import.
-//! - The library, settings and accounts panels' are native/panels.rs's, the
-//!   dialogs' (new chat, quick chat, delete chat, the helpers popover and the
-//!   crash screen) native/dialogs.rs's.
+//! - Window preferences and the editors' private drafts are in panels.rs.
+//!   The recovery dialog's desktop commands are in dialogs.rs.
 //!
 //! Each call runs on a thread of its own: the window waits for the answer on
 //! a task, never on its thread.
@@ -35,6 +34,7 @@ mod import;
 mod pane_folder;
 mod panels;
 mod state_file;
+mod target;
 
 use crate::corecmd::{self, Lane};
 use luna_window::{Answer, Host, Mailbox, OutputSink, ThemePref};
@@ -56,17 +56,6 @@ const OWN: &[(&str, Command)] = &[
     ("core_restart", core_restart),
     ("window_state", window_state),
     ("flush_window_state", flush_window_state),
-    ("list_accounts", |_| {
-        let listed: Vec<_> = crate::accounts::list_accounts()?
-            .into_iter()
-            .map(|a| {
-                let blocked = crate::account_blocks::for_account(a.provider, &a.path);
-                json!({ "provider": a.provider, "name": a.name, "path": a.path, "blocked": blocked })
-            })
-            .collect();
-        Ok(Value::Array(listed))
-    }),
-    ("saved_title", saved_title),
     (luna_window::cmd::READ_TEXT_FILE, files::read_text_file),
     (luna_window::cmd::OPEN_SESSION_FOLDER, files::open_session_folder),
     (luna_window::cmd::OPEN_TEXT_FILE_FOLDER, files::open_text_file_folder),
@@ -122,7 +111,9 @@ pub(crate) fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
             crate::corelink::update_called_off();
             crate::corelink::request(cmd.to_owned(), args)
         }
-        Some(Lane::Call) => crate::corelink::request(cmd.to_owned(), args),
+        Some(Lane::Call) => {
+            panels::adapt_core_call(&panels::drafts_for(None), cmd, args, |args| crate::corelink::request(cmd.to_owned(), args))
+        }
         Some(Lane::Send) => Err(format!("{cmd} is sent, not called")),
         None => match OWN.iter().chain(panels::OWN).chain(dialogs::OWN).find(|(c, _)| *c == cmd) {
             Some((_, f)) => f(args),
@@ -131,27 +122,53 @@ pub(crate) fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
     }
 }
 
-pub(crate) struct NativeHost;
+#[derive(Default)]
+pub(crate) struct NativeHost {
+    guest: Option<target::Guest>,
+}
 
 impl Host for NativeHost {
     fn call(&self, cmd: &str, args: Value) -> Answer {
         let what = cmd.to_owned();
-        off_thread(cmd, move || dispatch(&what, args))
+        let guest = self.guest.clone();
+        off_thread(cmd, move || match guest {
+            Some(guest) => guest.call(&what, args, dispatch),
+            None => dispatch(&what, args),
+        })
     }
 
     fn read_text_file(self: Arc<Self>, path: String) -> Answer<luna_window::FileRead> {
-        off_thread(luna_window::cmd::READ_TEXT_FILE, move || files::read_watched(&path))
+        let guest = self.guest.is_some();
+        off_thread(luna_window::cmd::READ_TEXT_FILE, move || {
+            if guest {
+                target::guard(luna_window::cmd::READ_TEXT_FILE)?;
+            }
+            files::read_watched(&path)
+        })
     }
 
     fn send(&self, cmd: &str, args: Value) -> Result<(), String> {
+        if let Some(guest) = &self.guest {
+            return guest.send(cmd, args, |cmd| OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd).map(|(_, f)| *f));
+        }
         match OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd) {
             Some((_, f)) => f(args).map(drop),
             None => crate::corelink::core_send(cmd.to_owned(), args),
         }
     }
 
+    fn session_paths(&self) -> luna_window::SessionPaths {
+        match &self.guest {
+            Some(guest) => luna_window::SessionPaths::GuestLinux(guest.generation),
+            None => luna_window::SessionPaths::ThisPc,
+        }
+    }
+
     fn route_output(&self, session: &str, sink: Option<Arc<dyn OutputSink>>) {
-        outputs().route(session, sink);
+        match &self.guest {
+            Some(guest) => guest.outputs.route(session, sink),
+            None => outputs().route(session, sink),
+        }
     }
 }
 
@@ -374,9 +391,11 @@ struct Writer<T> {
     what: &'static str,
     slot: Mutex<Slot<T>>,
     changed: Condvar,
-    write: fn(&T) -> Result<(), String>,
+    write: Box<WriteValue<T>>,
     told: Option<fn(&T, &Result<(), String>)>,
 }
+
+type WriteValue<T> = dyn Fn(&T) -> Result<(), String> + Send + Sync;
 
 struct Slot<T> {
     /// The latest value put and its number, while it waits to be written.
@@ -403,13 +422,17 @@ const RETRY_FIRST: Duration = Duration::from_millis(500);
 const RETRY_MAX: Duration = Duration::from_secs(10);
 
 impl<T: Send + 'static> Writer<T> {
-    fn new(what: &'static str, write: fn(&T) -> Result<(), String>) -> Arc<Writer<T>> {
+    fn new(what: &'static str, write: impl Fn(&T) -> Result<(), String> + Send + Sync + 'static) -> Arc<Writer<T>> {
         Self::new_told(what, write, None)
     }
 
-    fn new_told(what: &'static str, write: fn(&T) -> Result<(), String>, told: Option<fn(&T, &Result<(), String>)>) -> Arc<Writer<T>> {
+    fn new_told(
+        what: &'static str,
+        write: impl Fn(&T) -> Result<(), String> + Send + Sync + 'static,
+        told: Option<fn(&T, &Result<(), String>)>,
+    ) -> Arc<Writer<T>> {
         let slot = Slot { next: None, put: 0, done: 0, failed: None, attempts: 0, failed_of: 0, hurry: false, running: false };
-        Arc::new(Writer { what, slot: Mutex::new(slot), changed: Condvar::new(), write, told })
+        Arc::new(Writer { what, slot: Mutex::new(slot), changed: Condvar::new(), write: Box::new(write), told })
     }
 
     /// One attempt at `value`, told.
@@ -526,22 +549,6 @@ impl<T: Send + 'static> Writer<T> {
     }
 }
 
-/// `{ provider, accountPath, sessionId }`: the CLI's title for a session
-/// that is not running (pty/probe.rs `saved_title`). The account path is held
-/// to an account folder of Luna's as the arguments are read, before anything
-/// under it is.
-fn saved_title(args: Value) -> Result<Value, String> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        provider: crate::provider::Provider,
-        account_path: crate::boundary::OrEmpty<crate::boundary::AccountPath>,
-        session_id: String,
-    }
-    let Args { provider, account_path, session_id } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
-    serde_json::to_value(crate::pty::saved_title(provider, account_path, &session_id)).map_err(|e| e.to_string())
-}
-
 /// `{ saved, kept, aside, readError, old, oldError }` (luna_window's
 /// `cmd::WINDOW_STATE`): the chat list kept, or, where there is none (or
 /// one whose import failed and was left empty), what 0.19's window kept
@@ -585,9 +592,8 @@ fn flush_for_install() -> Result<(), String> {
     let theme = theme_writer().flush(THEME_DRAIN).map_err(|e| format!("the theme: {e}"));
     let place = desktop::flush_placement(THEME_DRAIN).map_err(|e| format!("the window's place: {e}"));
     let prefs = panels::prefs_writer().flush(panels::PREFS_DRAIN).map_err(|e| format!("the preferences: {e}"));
-    let draft = panels::draft_writer().flush(panels::PREFS_DRAIN).map_err(|e| format!("the library editor's draft: {e}"));
-    let config = panels::flush_account_draft(panels::PREFS_DRAIN).map_err(|e| format!("the account settings draft: {e}"));
-    chats.and(theme).and(place).and(prefs).and(draft).and(config)
+    let drafts = panels::flush_drafts(panels::PREFS_DRAIN).map_err(|e| format!("the editor drafts: {e}"));
+    chats.and(theme).and(place).and(prefs).and(drafts)
 }
 
 /// One state the window sent, by its number (`seq`).
@@ -649,12 +655,11 @@ fn drain_writers(chats: Duration, others: Duration) -> Result<(), String> {
         crate::log::error("window", &format!("the chat list's last change was not saved: {why}"));
         failed.push(format!("the chat list: {why}"));
     }
-    let rest: [(&str, fn(Duration) -> Result<(), String>); 5] = [
+    let rest: [(&str, fn(Duration) -> Result<(), String>); 4] = [
         ("the theme", |d| theme_writer().flush(d)),
         ("the window's place", desktop::flush_placement),
         ("the preferences", |d| panels::prefs_writer().flush(d)),
-        ("the library editor's draft", |d| panels::draft_writer().flush(d)),
-        ("the account settings draft", panels::flush_account_draft),
+        ("the editor drafts", panels::flush_drafts),
     ];
     let results: Vec<(&str, Result<(), String>)> = std::thread::scope(|s| {
         let running: Vec<_> = rest.iter().map(|&(what, flush)| (what, s.spawn(move || flush(others)))).collect();
@@ -803,7 +808,7 @@ pub(crate) fn run() -> Result<(), String> {
     };
     // `mailbox` lives as long as the window: dropping the last one would end
     // the window's inbox.
-    let ran = luna_window::run(Arc::new(NativeHost), inbox, options);
+    let ran = luna_window::run(Arc::new(NativeHost::default()), inbox, options);
     drop(mailbox);
     ran
 }
@@ -846,16 +851,58 @@ fn start(mailbox: Mailbox) {
     // The sessions, the hooks' listener, the agents and power all run in the
     // core (coreproc.rs); the window finds or starts it.
     crate::corelink::start();
-    // Installs the CLIs on a fresh machine and keeps them current after.
-    crate::cli::refresh_periodically();
-    // A parent account's settings onto the others, when that is asked for.
-    crate::account_settings::sync_on_start();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn guest_paths_never_reach_local_openers() {
+        let guest = target::Guest {
+            id: "guest".into(),
+            generation: 1,
+            request: Arc::new(|_, _, _| panic!("the desktop action reached the guest relay")),
+            send: Arc::new(|_, _| panic!("the desktop action reached the guest relay")),
+            outputs: Arc::new(Outputs::default()),
+        };
+        for command in [
+            "read_text_file",
+            "open_text_file_editor",
+            "open_text_file_folder",
+            "open_session_folder",
+            "open_pane_folder",
+            "pane_repository",
+            "library_open",
+            "update_install",
+            "arm_power_off",
+            "set_keep_awake",
+            "window_state",
+        ] {
+            assert!(guest
+                .call(command, json!({"path": r"C:\Windows\notepad.exe"}), |_, _| panic!("the guest reached the desktop"))
+                .is_err());
+        }
+        assert!(guest.send("tray_awake", Value::Null, |_| panic!("guest reached the tray")).is_err());
+        let host = Arc::new(NativeHost { guest: Some(guest) });
+        assert!(futures::executor::block_on(host.read_text_file("/etc/passwd".into())).is_err());
+    }
+
+    #[test]
+    fn a_stale_sync_offer_cannot_change_the_host_from_a_guest() {
+        let guest = target::Guest {
+            id: "guest".into(),
+            generation: 2,
+            request: Arc::new(|_, _, _| panic!("the stale offer reached the relay")),
+            send: Arc::new(|_, _| panic!("the stale offer reached the relay")),
+            outputs: Arc::new(Outputs::default()),
+        };
+        assert_eq!(
+            guest.call("gsync_turn_off", json!({"profile":"Luna"}), |_, _| panic!("guest reached the host")),
+            Err("This action is only available on This PC".into())
+        );
+    }
 
     #[test]
     fn only_the_teardown_resize_and_move_errors_go_unlogged_once_quitting() {

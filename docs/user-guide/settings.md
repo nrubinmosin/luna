@@ -9,6 +9,11 @@ rollback question first, then close Settings.
 Each setting is a row: its name and a line on what it does on the left, its
 control on the right.
 
+The core that runs your chats also owns their CLI installs, trusted folders
+and helper settings. The title bar, sound and editor preference stay with
+the desktop. App installation and power actions are available only on
+**This PC**.
+
 ## Sections
 
 | Section | Settings |

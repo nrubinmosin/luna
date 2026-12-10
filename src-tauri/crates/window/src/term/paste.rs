@@ -47,6 +47,10 @@ pub enum Quoting {
 
 impl Quoting {
     pub const HERE: Quoting = if cfg!(windows) { Quoting::Windows } else { Quoting::Posix };
+
+    pub fn for_target(paths: crate::SessionPaths) -> Self {
+        if paths.is_guest() { Self::Posix } else { Self::HERE }
+    }
 }
 
 /// One path as typed, or None when it cannot be typed whole.
@@ -95,6 +99,13 @@ mod tests {
         let both = [p("/a b"), p("/c\rd"), p("/e")];
         assert_eq!(paths_text(&both, Quoting::Posix).as_deref(), Some("'/a b' /e"));
         assert_eq!(paths_text(&[p("/c\rd")], Quoting::Posix), None);
+    }
+
+    #[test]
+    fn linux_guest_paths_use_posix_quoting() {
+        let target = crate::SessionPaths::GuestLinux(1);
+        let name = Path::new("/work/it's $HOME");
+        assert_eq!(quote(name, Quoting::for_target(target)).as_deref(), Some(r"'/work/it'\''s $HOME'"));
     }
 
     #[test]

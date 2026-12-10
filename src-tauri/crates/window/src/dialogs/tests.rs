@@ -111,6 +111,28 @@ fn chat_ids(state: &WindowState) -> Vec<String> {
     state.chats().map(|c| c.id.clone()).collect()
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_deferred_picker_result_cannot_cross_to_another_target(cx: &mut TestAppContext) {
+    use crate::{SessionPaths, cmd::FOLDER_CHILDREN};
+    let mut d = open_as(cx, |host| {
+        host.session_paths_as(SessionPaths::GuestLinux(1));
+        host.defer(FOLDER_CHILDREN);
+    });
+    d.drive("dialog", "new-chat /first");
+    d.drive("newchat", "browse");
+    assert_eq!(d.calls(FOLDER_CHILDREN), vec![json!({"path": "/first", "cursor": null})]);
+    d.host.session_paths_as(SessionPaths::GuestLinux(2));
+    assert!(d.host.resolve(FOLDER_CHILDREN, Ok(json!({"path":"/first", "parent":null, "entries":["secret"],"next":null}))));
+    d.settle();
+    assert!(!d.drawn("guest-folder-current"));
+    d.drive("newchat", "browse");
+    d.drive("newchat", "browse");
+    assert!(d.host.resolve(FOLDER_CHILDREN, Ok(json!({"path":"/second", "parent":null, "entries":["repo"],"next":null}))));
+    d.settle();
+    assert!(d.drawn("guest-folder-current"));
+}
+
 #[gpui::test]
 fn ctrl_n_opens_the_dialog_on_what_the_accounts_settings_say(cx: &mut TestAppContext) {
     let mut d = open(cx);

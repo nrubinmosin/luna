@@ -20,25 +20,36 @@ static PROCESS_TESTS: Mutex<()> = Mutex::new(());
 
 struct Guest {
     dir: PathBuf,
+    scratch: PathBuf,
+    volume: Option<PathBuf>,
     uid: u32,
     gid: u32,
 }
 
 impl Guest {
     fn new() -> Self {
+        Self::at(&std::env::temp_dir(), false)
+    }
+
+    fn at(base: &Path, docker: bool) -> Self {
         let mut nonce = [0; 8];
         getrandom::fill(&mut nonce).unwrap();
-        let scratch = std::env::temp_dir().join(format!("lr-{:x}", u64::from_ne_bytes(nonce)));
+        let scratch = base.join(format!("lr-{:x}", u64::from_ne_bytes(nonce)));
         fs::create_dir(&scratch).unwrap();
         fs::set_permissions(&scratch, fs::Permissions::from_mode(0o711)).unwrap();
-        let dir = scratch.join("test-build");
+        let volume = docker.then(|| scratch.join("_data"));
+        let dir = volume.as_ref().map_or_else(|| scratch.join("test-build"), |volume| volume.join("luna"));
+        if let Some(volume) = &volume {
+            fs::create_dir(volume).unwrap();
+            fs::set_permissions(volume, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         fs::create_dir(&dir).unwrap();
         // The build container runs its checks as root. The guest process,
         // like the deployed one, runs as an ordinary user.
         // SAFETY: these getters have no preconditions.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let (uid, gid) = if uid == 0 { (1000, 1000) } else { (uid, gid) };
-        let guest = Self { dir, uid, gid };
+        let guest = Self { dir, scratch, volume, uid, gid };
         guest.own(&guest.dir, 0o700);
         let exe = guest.dir.join("luna");
         if fs::hard_link(env!("CARGO_BIN_EXE_luna"), &exe).is_err() {
@@ -72,6 +83,9 @@ impl Guest {
     fn connection(&self, gated: bool) -> Relay {
         let mut cmd = self.command(&self.dir.join("luna"));
         cmd.arg("relay");
+        if let Some(volume) = &self.volume {
+            cmd.env("LUNA_ENVIRONMENT_VOLUME", volume);
+        }
         if gated {
             cmd.env("LUNA_TEST_RELAY_START_GATE", "1");
         }
@@ -135,8 +149,7 @@ impl Drop for Guest {
                 unsafe { libc::kill(pid, libc::SIGKILL) };
             }
         }
-        let _ = fs::remove_dir_all(&self.dir);
-        let _ = fs::remove_dir(self.dir.parent().unwrap());
+        let _ = fs::remove_dir_all(&self.scratch);
     }
 }
 
@@ -177,6 +190,12 @@ impl Relay {
     fn response(&self, id: u64) -> Value {
         self.find(|kind, body| {
             (kind == 2 && body["id"] == id).then(|| body.get("ok").unwrap_or_else(|| panic!("request failed: {body}")).clone())
+        })
+    }
+
+    fn error(&self, id: u64) -> String {
+        self.find(|kind, body| {
+            (kind == 2 && body["id"] == id).then(|| body.get("err").and_then(Value::as_str).unwrap_or_else(|| panic!("{body}")).to_owned())
         })
     }
 
@@ -241,6 +260,15 @@ fn relay_concurrent_starts_share_one_core_and_reattach_to_its_live_session() {
     let _test = PROCESS_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
     let guest = Guest::new();
     let (account, project) = guest.stand_in();
+    let child = account.with_file_name("child");
+    fs::create_dir(&child).unwrap();
+    guest.own(&child, 0o700);
+    let parent_settings = account.join("settings.json");
+    fs::write(&parent_settings, "{}\n").unwrap();
+    guest.own(&parent_settings, 0o600);
+    let settings = guest.dir.join("settings.json");
+    fs::write(&settings, json!({"settingsParents":{"claude":"relay"},"settingsSyncOnStart":true}).to_string()).unwrap();
+    guest.own(&settings, 0o600);
     let gate = guest.dir.join("relay-start-gate");
     fs::create_dir(&gate).unwrap();
     guest.own(&gate, 0o700);
@@ -258,6 +286,18 @@ fn relay_concurrent_starts_share_one_core_and_reattach_to_its_live_session() {
     assert_eq!(discovery["pid"], first["pid"]);
     assert!(discovery["startTicks"].is_u64(), "{discovery}");
     assert!(discovery["bootId"].is_string(), "{discovery}");
+    let child_settings = child.join("settings.json");
+    let deadline = Instant::now() + WAIT;
+    while fs::read_to_string(&child_settings).as_deref().ok() != Some("{}\n") {
+        assert!(Instant::now() < deadline, "the lock-owning core did not sync settings");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let log_file = guest.dir.join("luna.log");
+    let deadline = Instant::now() + WAIT;
+    while !fs::read_to_string(&log_file).is_ok_and(|log| log.contains("another core already runs for this data dir")) {
+        assert!(Instant::now() < deadline, "the second contender did not reach core.lock");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     b.input.take();
     b.wait();
     b.stdout_eof();
@@ -285,6 +325,7 @@ fn relay_concurrent_starts_share_one_core_and_reattach_to_its_live_session() {
     a.wait();
     a.stdout_eof();
 
+    fs::write(&child_settings, "{\"keep\":true}\n").unwrap();
     let mut c = guest.connection(false);
     c.hello();
     let again = c.response(1);
@@ -297,6 +338,139 @@ fn relay_concurrent_starts_share_one_core_and_reattach_to_its_live_session() {
     c.send(3, "shutdown", json!({}));
     c.wait(); // The host stdin stays open, but EOF on the core ends the relay.
     assert!(guest.discovery().is_none());
+    assert_eq!(fs::read_to_string(&child_settings).unwrap(), "{\"keep\":true}\n");
+    let log = fs::read_to_string(log_file).unwrap();
+    assert_eq!(log.matches("starting CLI refresh and account settings sync services").count(), 1);
+    assert_eq!(log.matches("settings from \"relay\" copied to 1 account").count(), 1);
+}
+
+#[test]
+fn native_launcher_ignores_an_inherited_guest_volume_marker() {
+    let _test = PROCESS_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let native = Guest::new();
+    let status = native
+        .command(&native.dir.join("luna"))
+        .arg("--test-start-native-core")
+        .env("LUNA_ENVIRONMENT_VOLUME", "/not-a-guest-volume")
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    let deadline = Instant::now() + WAIT;
+    while native.discovery().is_none() {
+        assert!(Instant::now() < deadline, "the native core did not publish discovery");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut relay = native.connection(false);
+    relay.hello();
+    assert!(relay.response(1)["refused"].is_null());
+    relay.send(2, "folder_children", json!({"path":""}));
+    assert!(relay.error(2).contains("only available in a Docker environment"));
+    relay.send(3, "shutdown", json!({}));
+    relay.wait();
+}
+
+#[test]
+fn guest_library_ignores_a_persisted_outside_source_at_every_entry_point() {
+    // The pinned Docker test image is disposable. Do not populate an engine
+    // directory when a developer runs cargo test directly on their host.
+    if !Path::new("/.dockerenv").is_file() || unsafe { libc::geteuid() } != 0 {
+        eprintln!("requires the disposable Linux test container");
+        return;
+    }
+    let _test = PROCESS_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let base = Path::new("/var/lib/docker/volumes");
+    fs::create_dir_all(base).unwrap();
+    let guest = Guest::at(base, true);
+    let (account, project) = guest.stand_in();
+    let codex = guest.dir.join("accounts/openai/work");
+    fs::create_dir_all(&codex).unwrap();
+    guest.own(codex.parent().unwrap(), 0o700);
+    guest.own(&codex, 0o700);
+    let library = guest.dir.join("library");
+    let instructions = library.join("instructions");
+    let outside = guest.scratch.join("outside");
+    let foreign = outside.join("instructions");
+    for (root, entries, text) in [(&library, &instructions, "Guest marker"), (&outside, &foreign, "Outside marker")] {
+        fs::create_dir_all(entries).unwrap();
+        guest.own(root, 0o700);
+        guest.own(entries, 0o700);
+        let path = entries.join("notes.md");
+        fs::write(&path, text).unwrap();
+        guest.own(&path, 0o600);
+    }
+    let settings = guest.dir.join("settings.json");
+    let persisted = json!({
+        "library":{"source":outside,"instructions":{"notes":["all"]},"audience":{"instructions":{"notes":"chats"}}}
+    });
+    fs::write(&settings, persisted.to_string()).unwrap();
+    guest.own(&settings, 0o600);
+
+    let mut relay = guest.connection(false);
+    relay.hello();
+    assert!(relay.response(1)["refused"].is_null());
+    let inaccessible = codex.with_file_name("inaccessible");
+    fs::create_dir(&inaccessible).unwrap();
+    guest.own(&inaccessible, 0o000);
+    relay.send(30, "list_accounts", json!({}));
+    let why = relay.error(30);
+    assert!(why.contains("inaccessible") && why.contains("Permission denied"), "{why}");
+    fs::remove_dir(&inaccessible).unwrap();
+    for (id, command, path) in [
+        (2, "claude_defaults", &account),
+        (3, "claude_folder_trusted", &account),
+        (4, "claude_trust_folder", &account),
+        (5, "codex_defaults", &codex),
+        (6, "codex_folder_trusted", &codex),
+    ] {
+        relay.send(id, command, json!({"accountPath":path,"folder":project}));
+        relay.response(id);
+        relay.send(id + 10, command, json!({"accountPath":path,"folder":"relative"}));
+        let why = relay.error(id + 10);
+        assert!(why.starts_with("bad arguments") && why.contains("not absolute"), "{command}: {why}");
+    }
+    let check = |overview: Value| {
+        assert_eq!(overview["root"].as_str(), library.to_str(), "{overview}");
+        assert_eq!(overview["isDefault"], true, "{overview}");
+        assert_eq!(overview["found"], true, "{overview}");
+    };
+    relay.send(22, "library_overview", json!({}));
+    check(relay.response(22));
+    let entry = json!({"instructions":"notes"});
+    relay.send(23, "library_read", json!({"entry":entry}));
+    let file = relay.response(23);
+    assert_eq!(file["text"], "Guest marker");
+    relay.send(
+        24,
+        "library_write_checked",
+        json!({
+            "entry":entry,"text":"Edited guest marker","root":file["root"],"rootId":file["rootId"],"revision":file["revision"],"force":false
+        }),
+    );
+    let saved = relay.response(24);
+    assert!(saved["conflict"].is_null() && saved["layoutError"].is_null(), "{saved}");
+    relay.send(25, "library_sync", json!({}));
+    check(relay.response(25));
+    let ledger = fs::read_to_string(guest.dir.join("library-state.json")).unwrap();
+    assert!(ledger.contains(library.to_str().unwrap()) && !ledger.contains(outside.to_str().unwrap()), "{ledger}");
+    relay.send(
+        26,
+        "ensure_claude_session",
+        json!({
+            "id":"guest-library","folder":project,"accountPath":account,"model":"claude-sonnet-5",
+            "effort":"medium","permissionMode":"default","worktree":false
+        }),
+    );
+    relay.response(26);
+    let role = fs::read_to_string(guest.dir.join("hooks/guest-library/CLAUDE.md")).unwrap();
+    assert!(role.contains("Edited guest marker") && !role.contains("Outside marker"), "{role}");
+    assert_eq!(fs::read_to_string(foreign.join("notes.md")).unwrap(), "Outside marker");
+    assert_eq!(fs::read_to_string(instructions.join("notes.md")).unwrap(), "Edited guest marker");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&settings).unwrap()).unwrap()["library"]["source"],
+        persisted["library"]["source"]
+    );
+    relay.send(27, "shutdown", json!({}));
+    relay.wait();
 }
 
 #[test]

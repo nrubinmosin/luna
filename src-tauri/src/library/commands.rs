@@ -119,6 +119,11 @@ thread_local! {
 /// Nothing is moved.
 pub fn library_set_source(path: String) -> Result<Overview, String> {
     let path = path.trim().to_string();
+    let volume = crate::core_volume::root();
+    crate::core_volume::reject_override(volume, &path, &crate::paths::data_dir(), "library")?;
+    if volume.is_some() {
+        return library_overview();
+    }
     if !path.is_empty() && !Path::new(&path).is_absolute() {
         return Err("The library's folder must be an absolute path".into());
     }
@@ -255,7 +260,6 @@ fn read_bound(dirs: &Dirs, entry: &Entry) -> Result<LibraryFile, String> {
 /// `read_bound`, with `held` called once the root is held and before anything
 /// is read through it: where a test moves the path from under the read.
 fn read_held(dirs: &Dirs, entry: &Entry, held: impl FnOnce()) -> Result<LibraryFile, String> {
-    use crate::held::Dir;
     use std::io::Read;
     let (folders, name) = place(entry, "")?;
     let system = matches!(entry, Entry::System(_));
@@ -274,7 +278,7 @@ fn read_held(dirs: &Dirs, entry: &Entry, held: impl FnOnce()) -> Result<LibraryF
     let at = |e: std::io::Error| format!("{}: {e}", dirs.root.display());
     // The root as it leads (it may be a link of the person's choosing); none
     // there is none read, the id empty.
-    let mut dir = match Dir::open_followed(&dirs.root) {
+    let mut dir = match dirs.open_root() {
         Ok(dir) => dir,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return start(String::new()),
         Err(e) => return Err(at(e)),
@@ -328,8 +332,7 @@ pub struct Written {
 /// meanwhile (another path, a link there retargeted, a folder made again),
 /// is a `conflict`, nothing written, for the window to keep its text and
 /// offer to reload or overwrite. `force` (Overwrite) lets a changed file go,
-/// never another library. The native window's alone (native/panels.rs); an
-/// addition beside `library_write`, which the page keeps using.
+/// never another library. This is the editor's only save on the core endpoint.
 pub fn library_write_checked(
     entry: Entry,
     text: String,
@@ -416,7 +419,7 @@ fn save_held(
             None,
         )))
     };
-    let library = match Dir::open_followed(&dirs.root) {
+    let library = match dirs.open_root() {
         Ok(dir) if !root_id.is_empty() && dir.id().map_err(at)? == root_id => dir,
         Ok(_) => return elsewhere(),
         // None there when it was read, and none now: made here, as itself.
@@ -509,6 +512,7 @@ fn save_held(
 /// Saves what the editor has, then lays it out. A skill whose SKILL.md does
 /// not do is still saved — it is the user's draft — and laid out nowhere until
 /// it does. A system skill's override is laid out nowhere: it is served.
+#[cfg(test)]
 pub fn library_write(entry: Entry, text: String) -> Result<Overview, String> {
     if let Entry::System(name) = &entry {
         luna_text(name)?;
@@ -522,7 +526,8 @@ pub fn library_write(entry: Entry, text: String) -> Result<Overview, String> {
     overview_locked(true)
 }
 
-/// An unchecked save still uses the same held directories as the editor.
+/// A test save through the same held directories as the editor.
+#[cfg(test)]
 pub(super) fn write_entry(dirs: &Dirs, entry: &Entry, text: &str) -> Result<(), String> {
     write_entry_from_disk(dirs, entry, text, true)
 }

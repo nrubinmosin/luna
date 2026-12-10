@@ -31,6 +31,13 @@ fn platform() -> &'static str {
     }
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn linux_cli_install_targets_the_signed_linux_executable() {
+    assert_eq!(platform(), "linux-x64");
+    assert_eq!(SOURCE.bin_rel, "claude");
+}
+
 /// The `latest` pointer is not signed: what it names is held to the floor
 /// (cli.rs `floor`, `choice::plan`), which keeps a bucket in other hands from
 /// offering an old signed release with its known flaws.

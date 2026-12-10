@@ -107,12 +107,17 @@ pub fn from_args() -> bool {
     let (Some(data), Some(log)) = (value("--data-dir"), value("--log")) else {
         return true;
     };
+    crate::log::set_path(log);
+    crate::log::set_role("core");
+    if let Err(why) = crate::core_volume::init(&data) {
+        crate::log::error("core", &why);
+        eprintln!("luna: {why}");
+        return true;
+    }
     crate::paths::set_data_dir(data);
     if let Some(exe) = value("--window-exe") {
         crate::power::set_window_exe(exe);
     }
-    crate::log::set_path(log);
-    crate::log::set_role("core");
     crate::log::install_panic_hook();
     run();
     true
@@ -243,6 +248,7 @@ fn run() {
         crate::activity::start();
         crate::pty::prune_session_files_periodically();
         crate::media::prune_periodically();
+        start_settings_services();
     }
 
     let found = Discovery {
@@ -286,6 +292,14 @@ fn run() {
     }
 }
 
+// Only the process holding the core lock starts these services. Reattaching
+// or restarting a window does not start another pass.
+fn start_settings_services() {
+    crate::log::info("core", "starting CLI refresh and account settings sync services");
+    crate::cli::refresh_periodically();
+    crate::account_settings::sync_on_start();
+}
+
 /// The socket file to take along on the way out, off Windows, where a pipe
 /// goes with its process.
 #[cfg(unix)]
@@ -319,8 +333,13 @@ fn leave_telling(reason: &str, tell: &dyn Fn(usize)) -> ! {
     if let Some(socket) = ENDPOINT.get() {
         let _ = std::fs::remove_file(socket);
     }
-    wind_down(crate::agents::Stop::Leaving);
-    see_removals_out(tell);
+    std::thread::scope(|s| {
+        // Model lookups now borrow their account on the core. Give the CLI
+        // its cleanup grace before ending the process, alongside PTY shutdown.
+        s.spawn(crate::claude::models::wait_for_asks);
+        wind_down(crate::agents::Stop::Leaving);
+        see_removals_out(tell);
+    });
     crate::lifecycle::end_process()
 }
 

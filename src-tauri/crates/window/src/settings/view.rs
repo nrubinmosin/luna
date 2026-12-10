@@ -935,6 +935,7 @@ impl SettingsPanel {
     }
 
     fn updates(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
+        let desktop = !self.models.host.session_paths().is_guest();
         let vitals = self.models.status.read(cx);
         let phase = vitals.phase();
         let checking = vitals.checking();
@@ -966,8 +967,20 @@ impl SettingsPanel {
             .flex()
             .gap(u(4.))
             .items_center()
-            .child(ui::button("settings-update-check", p, "Check", !checking && !phase.busy(), self.act(cx, |v, _, cx| v.check_update(cx))))
-            .child(ui::primary("settings-update-install", p, update_label, can_install, self.act(cx, |v, _, cx| v.open_update(cx))));
+            .child(ui::button(
+                "settings-update-check",
+                p,
+                "Check",
+                desktop && !checking && !phase.busy(),
+                self.act(cx, |v, _, cx| v.check_update(cx)),
+            ))
+            .child(ui::primary(
+                "settings-update-install",
+                p,
+                update_label,
+                desktop && can_install,
+                self.act(cx, |v, _, cx| v.open_update(cx)),
+            ));
         let core = self.models.core.read(cx).link();
         let core_status = match (&core.state, &core.core) {
             (LinkState::Up, Some(c)) => {

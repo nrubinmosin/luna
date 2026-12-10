@@ -7,9 +7,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
-const FILE: &str = "account-settings-draft.json";
+pub(super) const FILE: &str = "account-settings-draft.json";
 // JSON can escape a byte of the settings text to six bytes.
 const MAX: u64 = 6 * SETTINGS_MAX + 64 * 1024;
 
@@ -38,14 +38,6 @@ impl Draft {
     }
 }
 
-fn path() -> PathBuf {
-    crate::paths::data_dir().join(FILE)
-}
-
-fn read() -> Result<Option<Draft>, String> {
-    read_at(&path())
-}
-
 fn read_at(path: &Path) -> Result<Option<Draft>, String> {
     let bytes = crate::secret::read_private(path, MAX).map_err(|e| format!("Cannot read the account settings draft: {e}"))?;
     let Some(bytes) = bytes else { return Ok(None) };
@@ -56,27 +48,90 @@ fn read_at(path: &Path) -> Result<Option<Draft>, String> {
 
 type Stored = Result<Option<Draft>, String>;
 
-fn state() -> std::sync::MutexGuard<'static, Option<Stored>> {
-    static STATE: Mutex<Option<Stored>> = Mutex::new(None);
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+pub(super) struct AccountDraft {
+    path: PathBuf,
+    state: Mutex<Option<Stored>>,
+    writer: Arc<Writer<Option<Draft>>>,
 }
 
-pub(super) fn get(a: Value) -> Result<Value, String> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        account_id: String,
+impl AccountDraft {
+    pub(super) fn new(path: PathBuf) -> Self {
+        let file = path.clone();
+        Self { path, state: Mutex::new(None), writer: Writer::new("account settings draft", move |draft| write(&file, draft)) }
     }
-    let Args { account_id } = args(a)?;
-    answer(matching(state().get_or_insert_with(read), &account_id)?)
-}
 
-pub(super) fn review() -> Result<Value, String> {
-    let mut state = state();
-    let kept = state.get_or_insert_with(read).as_ref().map_err(Clone::clone)?;
-    match kept {
-        Some(draft) => Ok(serde_json::json!({ "text": draft.text, "token": draft.token()? })),
-        None => Ok(Value::Null),
+    fn state(&self) -> std::sync::MutexGuard<'_, Option<Stored>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn read(&self) -> Stored {
+        read_at(&self.path)
+    }
+    pub(super) fn get(&self, a: Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Args {
+            account_id: String,
+        }
+        let Args { account_id } = args(a)?;
+        answer(matching(self.state().get_or_insert_with(|| self.read()), &account_id)?)
+    }
+
+    pub(super) fn review(&self) -> Result<Value, String> {
+        let mut state = self.state();
+        let kept = state.get_or_insert_with(|| self.read()).as_ref().map_err(Clone::clone)?;
+        match kept {
+            Some(draft) => Ok(serde_json::json!({ "text": draft.text, "token": draft.token()? })),
+            None => Ok(Value::Null),
+        }
+    }
+
+    pub(super) fn discard(&self, token: String) -> Result<(), String> {
+        let mut state = self.state();
+        discard_reviewed(state.get_or_insert_with(|| self.read()), &token)?;
+        self.writer.put(None);
+        Ok(())
+    }
+
+    pub(super) fn set(&self, a: Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        struct Args {
+            draft: Option<Draft>,
+            forget: Option<String>,
+        }
+        let Args { draft, forget } = args(a)?;
+        if let Some(draft) = draft {
+            draft.validate()?;
+            let mut state = self.state();
+            let kept = state.get_or_insert_with(|| self.read());
+            may_keep(kept, &draft.account_id)?;
+            *kept = Ok(Some(draft.clone()));
+            self.writer.put(Some(draft));
+        } else if let Some(id) = forget {
+            self.forget_key(&id);
+        }
+        Ok(Value::Null)
+    }
+
+    fn forget_key(&self, id: &str) {
+        let mut state = self.state();
+        if forget_from(state.get_or_insert_with(|| self.read()), id) {
+            self.writer.put(None);
+        }
+    }
+
+    pub(super) fn forget_account(&self, provider: crate::provider::Provider, path: &str, id: &str) {
+        self.forget_key(&account_key(provider, path, id));
+    }
+
+    pub(super) fn clear(&self) {
+        let mut state = self.state();
+        *state = Some(Ok(None));
+        self.writer.put(None);
+    }
+
+    pub(super) fn flush(&self, timeout: std::time::Duration) -> Result<(), String> {
+        self.writer.flush(timeout)
     }
 }
 
@@ -89,35 +144,8 @@ fn discard_reviewed(kept: &mut Stored, token: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn discard(token: String) -> Result<(), String> {
-    let mut state = state();
-    discard_reviewed(state.get_or_insert_with(read), &token)?;
-    writer().put(None);
-    Ok(())
-}
-
 fn matching<'a>(kept: &'a Stored, id: &str) -> Result<Option<&'a Draft>, String> {
     Ok(kept.as_ref().map_err(Clone::clone)?.as_ref().filter(|draft| draft.account_id == id))
-}
-
-pub(super) fn set(a: Value) -> Result<Value, String> {
-    #[derive(Deserialize)]
-    struct Args {
-        draft: Option<Draft>,
-        forget: Option<String>,
-    }
-    let Args { draft, forget } = args(a)?;
-    if let Some(draft) = draft {
-        draft.validate()?;
-        let mut state = state();
-        let kept = state.get_or_insert_with(read);
-        may_keep(kept, &draft.account_id)?;
-        *kept = Ok(Some(draft.clone()));
-        writer().put(Some(draft));
-    } else if let Some(id) = forget {
-        forget_key(&id);
-    }
-    Ok(Value::Null)
 }
 
 fn may_keep(kept: &Stored, id: &str) -> Result<(), String> {
@@ -137,47 +165,21 @@ fn forget_from(kept: &mut Stored, id: &str) -> bool {
     forgotten
 }
 
-fn forget_key(id: &str) {
-    let mut state = state();
-    if forget_from(state.get_or_insert_with(read), id) {
-        writer().put(None);
-    }
-}
-
-pub(super) fn forget_account(provider: crate::provider::Provider, path: &str, id: &str) {
-    forget_key(&account_key(provider, path, id));
-}
-
 fn account_key(provider: crate::provider::Provider, path: &str, id: &str) -> String {
     format!("{}:{id}:{path}", provider.as_str())
 }
 
-pub(super) fn clear() {
-    let mut state = state();
-    *state = Some(Ok(None));
-    writer().put(None);
-}
-
-fn write(draft: &Option<Draft>) -> Result<(), String> {
+fn write(path: &Path, draft: &Option<Draft>) -> Result<(), String> {
     let result = if let Some(draft) = draft {
         let bytes = serde_json::to_vec(draft).map_err(|e| e.to_string())?;
-        crate::secret::write_private(&path(), &bytes)
+        crate::secret::write_private(path, &bytes)
     } else {
-        match std::fs::remove_file(path()) {
+        match std::fs::remove_file(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             result => result,
         }
     };
     result.map_err(|e| format!("Cannot keep the account settings draft: {e}"))
-}
-
-fn writer() -> &'static Arc<Writer<Option<Draft>>> {
-    static WRITER: OnceLock<Arc<Writer<Option<Draft>>>> = OnceLock::new();
-    WRITER.get_or_init(|| Writer::new("account settings draft", write))
-}
-
-pub(in crate::native) fn flush(timeout: std::time::Duration) -> Result<(), String> {
-    writer().flush(timeout)
 }
 
 #[cfg(test)]

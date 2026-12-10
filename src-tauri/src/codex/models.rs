@@ -111,13 +111,16 @@ pub fn read_models(account_path: &str) -> Vec<CodexModel> {
 
 /// `codex debug models`, bounded: a hung network must not hold the dialog.
 fn from_cli(account_path: &str, bundled: bool) -> Vec<CodexModel> {
-    // The window runs this too, and a window run as administrator runs no CLI.
+    // An elevated process does not start a CLI model probe.
     if crate::elevation::guard().is_err() {
         return Vec::new();
     }
     // Held while it runs, so the sweep does not take its directory meanwhile.
     let Ok((exe, _on_version, prefix)) = crate::cli::for_account(Provider::Codex, account_path, None) else { return Vec::new() };
     let mut cmd = Command::new(exe);
+    if crate::core_volume::root().is_some() {
+        cmd.env_remove(crate::core_volume::DRIVER_VOLUME);
+    }
     cmd.args(prefix).args(["debug", "models"]);
     if bundled {
         cmd.arg("--bundled");
@@ -242,8 +245,7 @@ pub fn set_known_efforts_for_test(efforts: Option<&[&str]>) {
     *bundled_efforts().lock().unwrap_or_else(|e| e.into_inner()) = efforts.map(|e| e.iter().map(|s| s.to_string()).collect());
 }
 
-/// Async and off to a blocking thread: the CLI fallbacks take seconds, and a
-/// sync command would run them on the window's own thread.
+/// Async and off to a blocking thread: the CLI fallbacks take seconds.
 ///
 /// A miss in the catalog runs the CLI with `CODEX_HOME` set to the account,
 /// which reads its config and auth and may write its cache there: the page's
