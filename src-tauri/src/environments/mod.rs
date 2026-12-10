@@ -127,6 +127,13 @@ pub(crate) struct ImageDescriptor {
 }
 
 impl ImageDescriptor {
+    #[cfg(test)]
+    pub(crate) fn update_test_offer(installer_contract: u32) -> Self {
+        let mut image = Self::from_verified_manifest(REPOSITORY, &format!("sha256:{}", "b".repeat(64)), 2, PLATFORM).unwrap();
+        image.installer_contract = installer_contract;
+        image
+    }
+
     /// Slice 5 calls this only after authenticating the manifest and checking
     /// its version floor and rollback state.
     fn from_verified_manifest(repository: &str, hash: &str, image_version: u32, platform: &str) -> Result<Self, String> {

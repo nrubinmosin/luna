@@ -48,7 +48,6 @@ mod linux {
     pub(super) fn readback(data: &Path) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
 
-        let deadline = Instant::now() + Duration::from_secs(2);
         let denied = || io::Error::other("Cannot enumerate the environment accounts and work roots");
         let volume = data.parent().filter(|_| data.file_name() == Some("luna".as_ref())).ok_or_else(denied)?;
         for root in [data.join("accounts"), volume.join("work")] {
@@ -57,13 +56,14 @@ mod linux {
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
                 .open(root)
                 .map_err(|_| denied())?;
-            // Enumerate the opened directory, never pass names back to the host.
-            let entries = std::fs::read_dir(format!("/proc/self/fd/{}", held.as_raw_fd())).map_err(|_| denied())?;
-            for (i, entry) in entries.enumerate() {
-                if i == 16_384 || Instant::now() >= deadline || entry.is_err() {
-                    return Err(denied());
-                }
+            let fd = held.as_raw_fd();
+            // SAFETY: fd holds the directory and "." is NUL terminated.
+            if unsafe { libc::faccessat(fd, c".".as_ptr(), libc::R_OK | libc::X_OK, libc::AT_EACCESS) } != 0 {
+                return Err(denied());
             }
+            // One entry or a clean end proves the directory can be read,
+            // without making maintenance depend on its size or exposing names.
+            std::fs::read_dir(format!("/proc/self/fd/{fd}")).and_then(|mut entries| entries.next().transpose()).map_err(|_| denied())?;
         }
         println!("ok");
         Ok(())
@@ -615,6 +615,53 @@ mod linux {
             assert!(readback(&data).is_err());
             std::fs::remove_file(&work).unwrap();
             std::fs::create_dir(&work).unwrap();
+            assert!(readback(&data).is_ok());
+        }
+
+        #[test]
+        fn readback_requires_search_permission_on_both_roots() {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            // CI's Linux container runs as root, which bypasses directory permissions.
+            // SAFETY: geteuid has no preconditions.
+            if unsafe { libc::geteuid() } == 0 {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "relay::linux::tests::readback_requires_search_permission_on_both_roots", "--nocapture"])
+                    .uid(65534)
+                    .gid(65534)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+                return;
+            }
+            let volume = tempfile::tempdir().unwrap();
+            let data = volume.path().join("luna");
+            let accounts = data.join("accounts");
+            let work = volume.path().join("work");
+            std::fs::create_dir_all(&accounts).unwrap();
+            std::fs::create_dir(&work).unwrap();
+            for root in [accounts, work] {
+                std::fs::write(root.join("file"), b"").unwrap();
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o600)).unwrap();
+                assert!(std::fs::read_dir(&root).unwrap().next().unwrap().is_ok());
+                let refused = readback(&data).is_err();
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+                assert!(refused);
+                assert!(readback(&data).is_ok());
+            }
+        }
+
+        #[test]
+        fn readback_accepts_a_large_work_root() {
+            let volume = tempfile::tempdir().unwrap();
+            let data = volume.path().join("luna");
+            let work = volume.path().join("work");
+            std::fs::create_dir_all(data.join("accounts")).unwrap();
+            std::fs::create_dir(&work).unwrap();
+            for i in 0..16_385 {
+                std::fs::File::create(work.join(i.to_string())).unwrap();
+            }
             assert!(readback(&data).is_ok());
         }
 

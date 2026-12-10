@@ -78,16 +78,52 @@ fn list_with_offer(rows: Result<Vec<maintenance::Row>, String>, offer: Option<&I
         "environments": rows.unwrap_or_default().iter().map(|row| {
             let rec = &row.record;
             let refresh = id == Some(&rec.id) && s.guest.as_ref().is_some_and(|link| link.state().state == "mismatch");
-            let proposed = offer.and_then(|image| maintenance::offered_digest(rec, image, refresh));
-            let supported = row.supported && !(row.recovery.is_none() && proposed.is_some()
-                && offer.is_some_and(|image| !maintenance::installer_advertised(image)));
-            let offered = (row.recovery.is_none() && supported).then_some(proposed).flatten();
+            let offered = offered_update(row, offer, refresh);
             json!({
                 "id":rec.id,"name":rec.name,"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
-                "recovery":row.recovery,"recreate":!supported,
+                "recovery":row.recovery,"recreate":!row.supported,
             })
         }).collect::<Vec<_>>(),
     })
+}
+
+fn offered_update<'a>(row: &maintenance::Row, offer: Option<&'a ImageDescriptor>, refresh: bool) -> Option<&'a str> {
+    if !row.supported || row.recovery.is_some() {
+        return None;
+    }
+    let image = offer?;
+    let proposed = maintenance::offered_digest(&row.record, image, refresh)?;
+    if !maintenance::installer_advertised(image) {
+        crate::log::info("environment", "Ignoring the authenticated environment image offer: it does not advertise installer contract 1.");
+        return None;
+    }
+    Some(proposed)
+}
+
+#[cfg(test)]
+#[test]
+fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer() {
+    use crate::environments::EnvironmentRecord;
+    let record = EnvironmentRecord {
+        id: EnvironmentId::try_from("0".repeat(32)).unwrap(),
+        name: EnvironmentName::try_from("work".into()).unwrap(),
+        engine_id: "test engine".into(),
+        volume: "work-luna".into(),
+        container_id: Some("a".repeat(64)),
+        image_digest: format!("sha256:{}", "a".repeat(64)),
+        image_version: 1,
+    };
+    let compatible = ImageDescriptor::update_test_offer(1);
+    let incompatible = ImageDescriptor::update_test_offer(0);
+    for (installed, offer, recreate, available) in
+        [(false, &compatible, true, false), (true, &incompatible, false, false), (true, &compatible, false, true)]
+    {
+        let rows = vec![maintenance::Row { record: record.clone(), supported: installed, recovery: None }];
+        let value = list_with_offer(Ok(rows), Some(offer));
+        let row = &value["environments"][0];
+        assert_eq!(row["recreate"], recreate);
+        assert_eq!(row["offeredDigest"].as_str().is_some(), available);
+    }
 }
 
 pub(super) fn update(args: Value) -> Result<Value, String> {

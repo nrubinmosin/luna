@@ -688,29 +688,41 @@ http:
         if (Test-Path -LiteralPath $registry) {
             $entry = Checkpoint
             $managementName = if ($entry.Contains('slot')) { "luna-env-$($entry.slot)$suffix" } else { $volume }
+            $renamingId = $null
             $items = @(
                 @{ Name = $managementName; Role = 'container'; Id = $entry.record.containerId; Published = $true; Image = $entry.image_id },
                 @{ Name = "luna-seed-$($entry.record.id)$suffix"; Role = 'seed'; Id = $entry.seed_id; Image = $imageId }
             )
             if ($entry.Contains('update')) {
-                $items += @{ Name = "luna-env-$($entry.update.nonce)$suffix"; Role = 'container'; Id = $entry.update.candidate;
+                $candidateName = "luna-env-$($entry.update.nonce)$suffix"
+                if ($entry.update.phase -ceq 'Renaming' -and $entry.update.candidate -cmatch '^[0-9a-f]{64}$') {
+                    $renamingId = $entry.update.candidate
+                }
+                $items += @{ Name = $candidateName; Role = 'container'; Id = $entry.update.candidate;
                     Published = $false; Image = $entry.update.image_id }
             }
             foreach ($item in $items) {
                 try {
-                    $seen = Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "name=^/$($item.Name)$")
+                    $renamingCandidate = $renamingId -and !$item.Published -and $item.Id -ceq $renamingId
+                    $filter = if ($renamingCandidate) { "id=$renamingId" } else { "name=^/$($item.Name)$" }
+                    $seen = Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', $filter)
                     if (-not $seen) { continue }
+                    # The canonical name can now point at the candidate. It
+                    # is checked separately against its own receipt and image.
+                    if ($item.Published -and $item.Name -ceq $volume -and $renamingId -and $seen -ceq $renamingId) { continue }
                     Assert-RemovalReceipt $item.Id $seen
                     $c = Assert-Container $item.Id $entry.record.id $item.Role $item.Image
-                    if ($c.Name -cne "/$($item.Name)") { throw 'Container name changed' }
+                    if ($c.Name -cne "/$($item.Name)" -and !($renamingCandidate -and $c.Name -ceq "/$volume")) {
+                        throw 'Container name changed'
+                    }
                     if ($item.Role -ceq 'container' -and $entry.ready -and $c.State.Running) {
                         if (-not $item.Published -or (Driver @('status', $entry.record.id)).welcome.sessions -ne 0) {
-                            throw 'Test guest still has sessions, or its idle state cannot be proved'
+                            throw "Fixture container $($item.Id) was left running: active sessions or idle state not proved"
                         }
                     }
                     Assert-Engine
                     Docker-Checked @('container', 'rm', '-f', $item.Id) | Out-Null
-                } catch { $cleanup.Add("$($item.Name): $_") }
+                } catch { $cleanup.Add("$($item.Name) ($($item.Id)): $_") }
             }
         }
         foreach ($candidate in $volume, $foreign) {

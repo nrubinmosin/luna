@@ -467,14 +467,14 @@ fn occupied_canonical_name_is_not_touched_or_adopted() {
 
 #[test]
 fn old_guest_or_installer_cannot_enter_maintenance() {
-    for fault in [Fault::OldGuest, Fault::OldInstaller] {
+    for (fault, why) in [(Fault::OldGuest, "must be recreated"), (Fault::OldInstaller, "does not declare installer contract 1")] {
         let f = Fixture::new(fault);
-        assert!(f.run().unwrap_err().contains("must be recreated"));
+        assert!(f.run().unwrap_err().contains(why));
         assert!(f.actions().is_empty() && f.saved().update.is_none());
     }
     let mut f = Fixture::new(Fault::None);
     f.image.installer_contract = 0;
-    assert!(f.run().unwrap_err().contains("must be recreated"));
+    assert!(f.run().unwrap_err().contains("does not advertise installer contract 1"));
     assert!(f.actions().is_empty() && f.saved().update.is_none());
 }
 

@@ -129,8 +129,9 @@ The old container stays stopped and pins the same volume while Luna creates
 a candidate at a fresh name and records the returned ID. The candidate's
 validation relay starts a probe core with command dispatch and session
 restore disabled. The host checks its handshake, executable hash, owned
-configuration, and runs a bounded open and enumeration of the account and
-work roots as `agent`. Only success, not filenames, leaves the guest.
+configuration, and opens and checks read and search access on the account
+and work roots as `agent`. Reading one entry or a clean end suffices,
+regardless of directory size. Only success, not filenames, leaves the guest.
 
 Installer contract 1 is declared by the image label
 `io.github.nrubinmosin.luna.installer-contract=1`. Its signed descriptor

@@ -55,11 +55,11 @@ impl Driver {
         let old = store.entries[i].clone();
         request.check(&old.record)?;
         check_new_update(&old)?;
-        if !logic::installer_advertised(image) {
-            return Err(logic::RECREATE.into());
-        }
         if image.digest != request.offered_digest {
             return Err("The authenticated offer changed. Check for an update again.".into());
+        }
+        if !logic::installer_advertised(image) {
+            return Err("The offered environment image does not advertise installer contract 1.".into());
         }
         let engine = Engine::new(&self.docker)?;
         engine.check_entry(&old)?;
@@ -75,7 +75,7 @@ impl Driver {
         progress(Progress::Downloading);
         let image_id = engine.select_image(image)?;
         if !engine.installer_supported(&image_id)? {
-            return Err(logic::RECREATE.into());
+            return Err("The offered environment image does not declare installer contract 1.".into());
         }
         let state = engine.existing(&old)?;
         store.entries[i].update = Some(Journal {
