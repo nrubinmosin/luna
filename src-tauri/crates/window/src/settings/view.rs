@@ -286,11 +286,9 @@ impl SettingsPanel {
                 let args = json!({"id":id,"expectedRevision":revision});
                 let Ok(phase) = ask::<Option<UpdateProgress>>(&progress, cmd::ENVIRONMENT_UPDATE_PROGRESS, args).await else { break };
                 let _ = this.update(cx, |v, cx| {
-                    if let Some((_, shown)) = v.image_update.as_mut().filter(|(active, _)| active == &id) {
-                        if phase.is_some() {
-                            *shown = phase;
-                            cx.notify();
-                        }
+                    if let (Some((_, shown)), Some(phase)) = (v.image_update.as_mut().filter(|(active, _)| active == &id), phase) {
+                        *shown = Some(phase);
+                        cx.notify();
                     }
                 });
             }
