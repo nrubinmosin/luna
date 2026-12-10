@@ -214,11 +214,13 @@ pub(super) fn native_outputs(generation: u64) -> Option<Arc<Outputs>> {
 }
 
 pub(super) fn native_event(revision: u64, name: &str, payload: Value) {
-    let Some(inbox) = INBOX.get() else { return };
     let s = selected();
     if s.target != CoreTarget::ThisPc || corelink::core_state().revision != revision {
         return;
     }
+    #[cfg(test)]
+    crate::emit::record_for_test(name, payload.clone());
+    let Some(inbox) = INBOX.get() else { return };
     if name == event::PTY_OUTPUT {
         if let Some(outputs) = &s.outputs {
             outputs.feed(&payload);
