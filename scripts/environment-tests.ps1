@@ -1,6 +1,6 @@
 #Requires -Version 7.4
 param(
-    [Parameter(Mandatory)][ValidateSet('Provision')][string]$Case,
+    [Parameter(Mandatory)][ValidateSet('Provision', 'Switch')][string]$Case,
     [string]$WindowsExe = 'test-build/rm-luna-test.exe',
     [string]$LinuxCore = 'test-build/provision-artifacts/rm-luna-test-linux-x86_64'
 )
@@ -8,7 +8,7 @@ param(
 . "$PSScriptRoot/release-lib.ps1"
 
 if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
-    throw 'Provision needs a Windows x64 host with Docker Desktop Linux'
+    throw "$Case needs a Windows x64 host with Docker Desktop Linux"
 }
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Use an ordinary Windows terminal' }
@@ -134,6 +134,155 @@ function Assert-RemovalReceipt([string]$Receipt, [string]$Observed) {
     }
 }
 
+function Invoke-Switch {
+    $drive = Join-Path $stage 'drive.txt'
+    $log = Join-Path $stage 'luna.log'
+    $fault = Join-Path $stage 'relay-fault.txt'
+    $nativeWork = Join-Path $stage 'native-work'
+    $null = New-Item -ItemType Directory -Path (Join-Path $stage 'accounts'), $nativeWork
+    [IO.File]::WriteAllText((Join-Path $stage 'luna-test-fake-root'), "luna disposable fake accounts v1`n")
+    $created = Invoke-ProvisionProcess 'window-tool' @('fake-cli-provision', 'claude', 'native-fake') 15
+    if ($created.Code) { throw "Native fake provisioning failed: $($created.Err)" }
+    $start = [Diagnostics.ProcessStartInfo]::new($exe)
+    $start.WorkingDirectory = $stage
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.Environment['LUNA_TEST_WINDOW'] = 'background'
+    $start.Environment['LUNA_TEST_DRIVE'] = $drive
+    $start.Environment['LUNA_FAKE_CLI'] = '1'
+    $start.Environment['LUNA_TEST_LINUX_CORE'] = $core
+    $start.Environment['LUNA_TEST_ENVIRONMENT_IMAGE'] = $imageId
+    $start.Environment['LUNA_TEST_ENVIRONMENT_FAULT'] = $fault
+    $window = [Diagnostics.Process]::Start($start)
+    function Drive([string[]]$Lines) {
+        foreach ($line in $Lines) {
+            if ($window.HasExited) { throw "The background test window exited ($($window.ExitCode))" }
+            [IO.File]::AppendAllText($drive, "$line`n")
+            Start-Sleep -Milliseconds 400
+        }
+    }
+    function Until([string]$What, [scriptblock]$Ready, [int]$Seconds = 25) {
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            if (& $Ready) { return }
+            if ($window.HasExited) { throw "The test window exited while waiting for $What" }
+            Start-Sleep -Milliseconds 300
+        } while ($wait.Elapsed.TotalSeconds -lt $Seconds)
+        throw "Timed out waiting for $What. See $log"
+    }
+    function Expect-Drive([string]$Command, [string]$Pattern) {
+        Until $Pattern {
+            $before = if (Test-Path -LiteralPath $log) { (Get-Item -LiteralPath $log).Length } else { 0 }
+            Drive @($Command)
+            if (-not (Test-Path -LiteralPath $log)) { return $false }
+            $reader = [IO.File]::Open($log, 'Open', 'Read', 'ReadWrite')
+            try {
+                $reader.Position = $before
+                $tail = [IO.StreamReader]::new($reader)
+                $tail.ReadToEnd() -match $Pattern
+            } finally { $reader.Dispose() }
+        }
+    }
+    function Start-Chat([string]$Path, [int]$Account) {
+        Drive @("dialog new-chat $Path", "newchat account $Account")
+        Expect-Drive 'dialogs' 'new-chat up.*can create true'
+        Drive @('newchat create')
+    }
+    function Native-Fakes {
+        @(Get-CimInstance Win32_Process -Filter "Name = 'rm-luna-test-core.exe'" | Where-Object {
+            $_.ExecutablePath -and $_.ExecutablePath.StartsWith("$stage\", [StringComparison]::OrdinalIgnoreCase) -and
+                $_.CommandLine -match '\bfake-cli claude\b'
+        } | Select-Object -ExpandProperty ProcessId)
+    }
+    function Guest-Fakes([string]$Id) {
+        @((Docker-Checked @('top', $Id, '-eo', 'pid,args')) -split "`n" | ForEach-Object {
+            if ($_ -match '^\s*(\d+)\s+.*\bfake-cli (claude|codex)\b') { "$($Matches[2]):$($Matches[1])" }
+        } | Sort-Object)
+    }
+    try {
+        Expect-Drive 'dump' 'chats 0 folders 0'
+        Start-Chat $nativeWork 1
+        Until 'native fake' { @(Native-Fakes).Count -eq 1 }
+        $nativePid = @(Native-Fakes)[0]
+        Drive @('panel settings')
+        Expect-Drive 'environment state' 'environment Some.* Up'
+        Drive @("environment create $name")
+        Until 'Settings-created environment' {
+            if (-not (Test-Path -LiteralPath $registry)) { return $false }
+            (Checkpoint).ready
+        } 180
+        $entry = Checkpoint
+        $id = $entry.record.containerId
+        $null = Assert-Container $id $entry.record.id 'container'
+        $guestExe = "$root/luna/luna"
+        $null = Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec',
+            'umask 077; printf "luna disposable fake accounts v1\n" > "$1/luna-test-fake-root"', 'sh', "$root/luna")
+        foreach ($provider in 'claude', 'codex') {
+            $account = Docker-Checked @('exec', '-u', 'agent', $id, $guestExe, 'fake-cli-provision', $provider, "$provider-fake")
+            if ($account -cnotlike "$root/luna/accounts/*/$provider-fake") { throw "Unexpected guest account path: $account" }
+        }
+        Drive @("environment attach $name")
+        Expect-Drive 'environment state' 'active_id: Some.* Up'
+        Drive @('panel close')
+        Start-Chat "$root/work" 1
+        Until 'first guest fake' { @(Guest-Fakes $id).Count -eq 1 }
+        Start-Chat "$root/work" 2
+        Until 'both guest fakes' {
+            $p = @(Guest-Fakes $id)
+            $p.Count -eq 2 -and $p[0] -like 'claude:*' -and $p[1] -like 'codex:*'
+        }
+        $guestPids = @(Guest-Fakes $id) -join ','
+        $guestBefore = (Driver @('status', $entry.record.id)).welcome
+        if ($guestBefore.sessions -ne 2) { throw 'Guest core did not report both live sessions' }
+
+        Drive @('panel settings', 'environment attach this-pc')
+        Expect-Drive 'environment state' 'active_id: None.* Up'
+        Expect-Drive 'dump' 'chats 1 folders 1'
+        if ((@(Native-Fakes) -join ',') -cne "$nativePid") { throw 'Native session was replaced during the switch' }
+        if ((@(Guest-Fakes $id) -join ',') -cne $guestPids) { throw 'Guest fakes were replaced when detached' }
+        foreach ($faultKind in 'absent', 'slow', 'eof') {
+            [IO.File]::WriteAllText($fault, $faultKind)
+            Drive @("environment attach $name")
+            Expect-Drive 'environment state' 'active_id: Some.* Down'
+            Drive @('environment attach this-pc')
+            Expect-Drive 'environment state' 'active_id: None.* Up'
+        }
+        [IO.File]::WriteAllText($fault, '')
+        Drive @("environment attach $name")
+        Expect-Drive 'environment state' 'active_id: Some.* Up'
+        Expect-Drive 'dump' 'chats 2 folders 1'
+        $again = (Driver @('status', $entry.record.id)).welcome
+        if ($again.pid -ne $guestBefore.pid -or $again.started -ne $guestBefore.started -or $again.sessions -ne 2 -or
+            ((@(Guest-Fakes $id) -join ',') -cne $guestPids)) { throw 'Guest identity changed across detach or failure' }
+
+        Drive @('panel close', 'put 1 1', 'focus 1', 'text exit', 'keys enter')
+        Until 'first guest fake to exit' { @(Guest-Fakes $id).Count -eq 1 }
+        Drive @('put 1 2', 'focus 1', 'text exit', 'keys enter')
+        Until 'second guest fake to exit' { @(Guest-Fakes $id).Count -eq 0 }
+        Drive @('panel settings', 'environment attach this-pc')
+        Expect-Drive 'environment state' 'active_id: None.* Up'
+        Drive @('panel close', 'put 1 1', 'focus 1', 'text exit', 'keys enter')
+        Until 'native fake to exit' { @(Native-Fakes).Count -eq 0 }
+        Drive @('quit')
+        if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
+        Write-Host "Switch passed on $id (evidence in $stage)"
+    } finally {
+        if (-not $window.HasExited) {
+            try { Drive @('quit') } catch { Write-Warning $_ }
+            if (-not $window.WaitForExit(15000)) { $window.Kill(); $null = $window.WaitForExit(3000) }
+        }
+        $window.Dispose()
+        if (@(Native-Fakes).Count) {
+            $cleanup.Add("Native fixture core left with live work under $stage")
+        } else {
+            try {
+                $stop = Invoke-ProvisionProcess 'window-tool' @('--stop-core') 45
+                if ($stop.Code) { $cleanup.Add("Could not stop the native fixture core under $stage") }
+            } catch { $cleanup.Add("Native fixture core under ${stage}: $_") }
+        }
+    }
+}
+
 # An observed name can now point at another ID. The cleanup path must refuse
 # it even when an inspected object exists and has readable metadata.
 try {
@@ -160,6 +309,11 @@ try {
         throw 'Fixture build image identity changed'
     }
     $imageId = $built
+
+    if ($Case -eq 'Switch') {
+        Invoke-Switch
+        return
+    }
 
     if (Docker-Checked @('volume', 'ls', '-q', '--filter', "name=^${foreign}$")) { throw "Foreign test volume name in use: $foreign" }
     Docker-Checked @('volume', 'create', '--label', "$testLabel=$nonce", $foreign) | Out-Null
@@ -318,5 +472,5 @@ try {
             }
         } catch { $cleanup.Add("${image}: $_") }
     } catch { $cleanup.Add("engine: $_") }
-    if ($cleanup.Count) { throw "Provision cleanup was incomplete: $($cleanup -join '; ')" }
+    if ($cleanup.Count) { throw "$Case cleanup was incomplete: $($cleanup -join '; ')" }
 }
