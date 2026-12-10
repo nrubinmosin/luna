@@ -1,4 +1,10 @@
 # Dot-sourced by environment-tests.ps1 within its isolated window run.
+function Start-Chat([string]$Path, [int]$Account) {
+    Drive @("dialog new-chat $Path", "newchat account $Account", 'newchat worktree', 'newchat tools')
+    Expect-Drive 'dialogs' 'new-chat up.*worktree false, tools true, can create true'
+    Drive @('newchat create')
+}
+
 function Guest([string[]]$Arguments, [int]$Seconds = 20) {
     Docker-Checked (@('exec', '-u', 'agent', $id) + $Arguments) $Seconds
 }
