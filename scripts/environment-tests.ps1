@@ -337,8 +337,21 @@ function Invoke-Switch {
                 $null = Driver @('status', $entry.record.id)
             }
             [IO.File]::WriteAllText($interrupt, '')
+            $lastRefusal = 0
+            $refusedUpdate = 'environment_update: .*maintenance refused:'
+            if ($Case -ceq 'EndToEnd') {
+                $lastRefusal = (Select-String -LiteralPath $log -Pattern $refusedUpdate | Select-Object -Last 1).LineNumber
+            }
             Drive @("environment update $name")
-            Until 'verified replacement' { (Checkpoint).record.imageDigest -ceq $updateDigest } 120
+            Until 'verified replacement' {
+                if ($Case -ceq 'EndToEnd') {
+                    $refusal = Select-String -LiteralPath $log -Pattern $refusedUpdate | Select-Object -Last 1
+                    if ($refusal.LineNumber -gt $lastRefusal) {
+                        throw 'Guest maintenance refused the idle update after both providers exited with zero sessions'
+                    }
+                }
+                (Checkpoint).record.imageDigest -ceq $updateDigest
+            } 120
             $updated = Checkpoint
             $after = $updated.record.containerId
             $replacement = Assert-Container $after $entry.record.id 'container' $updateImageId
@@ -512,8 +525,9 @@ $updateImageId = $null
 if ($Case -in 'Image', 'Update', 'EndToEnd') {
     . "$PSScriptRoot/env-image-verify.ps1"
 }
-function Remove-AcceptanceWorkload {
-    if (!$evidence.Contains('composeProject')) { return }
+function Save-AcceptanceWorkloadReceipt([switch]$Required) {
+    if (!$evidence.Contains('composeProject') -or $evidence.assertions.Contains('composeCreationReceipt')) { return }
+    Assert-Engine
     $project = $evidence.composeProject
     $filters = @('--filter', "label=$testLabel=$nonce", '--filter', "label=com.docker.compose.project=$project")
     $until = [DateTimeOffset]::UtcNow.AddSeconds(1).ToUnixTimeSeconds()
@@ -523,9 +537,20 @@ function Remove-AcceptanceWorkload {
         $_.Actor.Attributes.$testLabel -ceq $nonce -and $_.Actor.Attributes.'com.docker.compose.project' -ceq $project
     } | ForEach-Object { $_.Actor.ID } | Sort-Object -Unique)
     $seen = Docker-Checked (@('container', 'ls', '-aq', '--no-trunc') + $filters)
-    if (!$seen -and !$evidence.assertions.Contains('composeReadWriteBind')) { return }
+    if (!$seen -and !$Required) { return }
     if ($receipts.Count -ne 1) { throw 'Compose workload has no unique Docker create receipt; left in place' }
     $receipt = $receipts[0]
+    Assert-RemovalReceipt $receipt $seen
+    # Docker's event history is bounded. Save the ID at creation, not after
+    # reconnect and update have had time to fill the daemon's event buffer.
+    Record-Acceptance 'composeCreationReceipt' $receipt
+}
+function Remove-AcceptanceWorkload {
+    Save-AcceptanceWorkloadReceipt
+    $receipt = $evidence.assertions.composeCreationReceipt
+    if (!$receipt) { return }
+    $project = $evidence.composeProject
+    $seen = Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$receipt")
     Assert-RemovalReceipt $receipt $seen
     $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $receipt) | ConvertFrom-Json
     $management = $evidence.assertions.settingsCreatedOwnedMounts
@@ -533,7 +558,6 @@ function Remove-AcceptanceWorkload {
         $c.Config.Labels.'com.docker.compose.project' -cne $project -or $c.Image -cne $imageId -or $c.State.Running) {
         throw "Compose workload identity changed or it is running ($receipt); left in place"
     }
-    Record-Acceptance 'composeCreationReceipt' $receipt
     Assert-Engine
     Docker-Checked @('container', 'rm', $receipt) | Out-Null
 }

@@ -122,6 +122,7 @@ services:
     # The driver is independently authorized to run this fixed fixture. A
     # guard refusal still fails acceptance, even if bind readback succeeds.
     Guest @('/usr/bin/docker', 'compose', '-f', 'acceptance.yml', 'up', '--no-build', '--pull', 'never') 60 | Out-Null
+    Save-AcceptanceWorkloadReceipt -Required
     if ((Guest @('/usr/bin/cat', "$root/work/acceptance-bind/result")) -cne $nonce) { throw 'Compose child did not copy the bind nonce' }
     Record-Acceptance 'composeReadWriteBind'
 }
