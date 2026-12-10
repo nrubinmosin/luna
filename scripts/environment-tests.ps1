@@ -179,7 +179,9 @@ try {
         $metadata = Join-Path $stage 'image-build.json'
         $fixtureTag = "$address/env-luna:fixture-$nonce$suffix"
         Use-BuildLock {
-            Docker-Checked @('buildx', 'build', '--platform', 'linux/amd64', '--provenance=false', '--sbom=false',
+            # A cold recipe prints more APT progress than the bounded fixture
+            # supervisor's stderr can hold. The metadata file carries the digest.
+            Docker-Checked @('buildx', 'build', '--quiet', '--platform', 'linux/amd64', '--provenance=false', '--sbom=false',
                 '--load', '--metadata-file', $metadata, '--label', "$testLabel=$nonce", '--tag', $fixtureTag,
                 (Join-Path $RepoRoot 'docker/env-luna')) 360 | Out-Host
         }
