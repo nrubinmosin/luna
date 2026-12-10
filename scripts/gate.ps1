@@ -68,6 +68,9 @@ $steps = @(
             Invoke-Checked 'check-commit-msg tests' { & $shell (Join-Path $RepoRoot 'scripts/check-commit-msg.test.sh') }
             Invoke-Checked 'docker-msys tests' { & $shell (Join-Path $RepoRoot '.agents/hooks/docker-msys.test.sh') }
             Invoke-Checked 'fake CLI exclusion tests' { & $shell (Join-Path $RepoRoot 'scripts/fake-cli-exclusion.test.sh') }
+            Invoke-Checked 'Linux Cargo lock-wait stream test' {
+                pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/linux-cargo.test.ps1') -Shell $shell
+            }
         }
     }
     @{
