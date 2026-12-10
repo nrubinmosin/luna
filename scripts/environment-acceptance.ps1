@@ -131,8 +131,17 @@ function Invoke-AcceptanceChats {
     [IO.File]::WriteAllText($fault, '')
     Expect-Drive 'environment state' 'active_id: Some.* Up' 60
     Drive @('panel close')
-    for ($i = 0; $i -lt 2; $i++) { Check-Marker ($i + 1) "LUNA-FAKE-ECHO $($markers[$i])" }
-    Record-Acceptance 'relayDropAndBacklog'
+    for ($i = 0; $i -lt 2; $i++) {
+        Check-Marker ($i + 1) "LUNA-FAKE-ECHO $($markers[$i])"
+        $marker = New-AcceptanceMarker
+        Type-Chat ($i + 1) $marker
+        Check-Marker ($i + 1) "LUNA-FAKE-ECHO $marker"
+    }
+    $reconnected = (Driver @('status', $entry.record.id)).welcome
+    if ($reconnected.pid -ne $guestBefore.pid -or $reconnected.started -ne $guestBefore.started -or $reconnected.sessions -ne 2) {
+        throw 'Relay reconnect did not keep the original guest core'
+    }
+    Record-Acceptance 'relayDropAndBacklog' @{ pid = $reconnected.pid; started = $reconnected.started }
 
     Drive @('panel settings', 'environment attach this-pc')
     Expect-Drive 'environment state' 'active_id: None.* Up'

@@ -486,6 +486,7 @@ $imageId = $null
 $partialId = $null
 $fixtureName = "partial-$nonce$suffix"
 $cleanup = [Collections.Generic.List[string]]::new()
+$retainedVolumes = [Collections.Generic.List[string]]::new()
 $registryContainer = $null
 $registryImage = $null
 $registryName = "registry-$nonce$suffix"
@@ -832,6 +833,7 @@ http:
         }
         foreach ($candidate in $volume, $foreign) {
             if (Docker-Checked @('volume', 'ls', '-q', '--filter', "name=^${candidate}$")) {
+                $retainedVolumes.Add($candidate)
                 Write-Warning "Named volume left in place (Docker has no ID-conditional removal): $candidate"
             }
         }
@@ -855,6 +857,9 @@ http:
                 $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $registryContainer) | ConvertFrom-Json
                 if ($c.Id -cne $registryContainer -or $c.Name -cne "/$registryName" -or $c.Config.Labels.$testLabel -cne $nonce -or
                     $c.Image -cne $registryImage) { throw 'Registry fixture identity changed' }
+                if ($Case -ceq 'EndToEnd') {
+                    foreach ($mount in $c.Mounts | Where-Object Type -ceq 'volume') { $retainedVolumes.Add($mount.Name) }
+                }
                 Assert-Engine
                 $remove = if ($Case -in 'Update', 'EndToEnd') { '-f' } else { '-fv' }
                 Docker-Checked @('container', 'rm', $remove, $registryContainer) | Out-Null
@@ -870,7 +875,7 @@ http:
         }
     } catch { $cleanup.Add("engine: $_") }
     if ($Case -in 'EndToEnd', 'ProviderProbe') {
-        Record-Acceptance 'cleanup' @{ failures = @($cleanup | ForEach-Object { "$_".Substring(0, [Math]::Min("$_".Length, 360)) }); volumeRetained = $volume }
+        Record-Acceptance 'cleanup' @{ failures = @($cleanup | ForEach-Object { "$_".Substring(0, [Math]::Min("$_".Length, 360)) }); retainedVolumes = @($retainedVolumes) }
         Write-Host "Acceptance evidence: $stage/acceptance.json ($($evidence.backend), $($evidence.kernel))"
     }
     if ($cleanup.Count) { throw "$Case cleanup was incomplete: $($cleanup -join '; ')" }
