@@ -56,6 +56,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("background_kill", Lane::Call),
     ("background_delete", Lane::Call),
     ("background_at_stake", Lane::Call),
+    ("docker_guard_answer", Lane::Call),
     ("background_transcript", Lane::Call),
     ("chat_names", Lane::Call),
     ("account_usage", Lane::Call),
@@ -272,6 +273,14 @@ pub fn dispatch_as(cmd: &str, args: Value, asker: Option<crate::agents::Window>,
         "background_delete" => call!(res args, crate::background::background_delete,
             id: String, stop_working: Option<bool>, of_chat: Option<String>),
         "background_at_stake" => call!(ok args, crate::background::background_at_stake, ids: Vec<String>),
+        "docker_guard_answer" => {
+            let answer = serde_json::from_value(args).map_err(|_| "bad arguments for Docker approval")?;
+            if asker.is_none() {
+                return Err("The Docker approval must come from a window connection.".into());
+            }
+            crate::environments::guard::answer(answer)?;
+            Ok(Value::Null)
+        }
         "background_transcript" => call!(res args, crate::background::background_transcript,
             id: String, since: Option<u64>, file: Option<String>),
         "chat_names" => call!(ok args, agents::chat_names,
@@ -752,6 +761,15 @@ mod tests {
             assert!(lane(cmd).is_none(), "{cmd}");
             assert!(dispatch(cmd, Value::Null).unwrap_err().contains("no command"), "{cmd}");
         }
+    }
+
+    #[test]
+    fn a_docker_approval_requires_the_window_role() {
+        let answer = json!({
+            "nonce":"nonce", "environment":"env", "session":"chat", "launch":"launch",
+            "cwd":"/work", "command":"docker stop foreign", "allow":true,
+        });
+        assert!(dispatch("docker_guard_answer", answer).unwrap_err().contains("window connection"));
     }
 
     #[test]

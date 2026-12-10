@@ -84,6 +84,9 @@ This PC keeps the existing native files and legacy import. Guest workspace
 files and drafts use the registry's stable environment ID. On a target
 change the window rebuilds the session models in place, retaining its
 theme and placement. Old callbacks retain their original host binding.
+Settings reads the last committed registry even while the driver holds
+its writer lock, so the route back to This PC does not disappear during
+an inspection.
 
 For a guest the driver checks the local Docker engine and the owned
 container, then supplies a piped Docker exec child without a terminal.
@@ -94,6 +97,8 @@ hello checks its revision, exact app version, core fingerprint, flavor,
 platform and environment ID before either side sends session work.
 Reconnection repeats the same checks, then uses the existing pane
 attachment and backlog. It does not install or replace the guest core.
+Docker guard questions belong to the selected environment and their
+answers go back only on the relay that delivered them.
 
 ## The crate and its host
 

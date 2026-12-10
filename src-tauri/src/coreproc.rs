@@ -119,6 +119,10 @@ pub fn from_args() -> bool {
         crate::power::set_window_exe(exe);
     }
     crate::log::install_panic_hook();
+    if let Err(why) = crate::environments::guard::configure() {
+        crate::log::error("core", why);
+        return true;
+    }
     run();
     true
 }

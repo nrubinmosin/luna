@@ -34,7 +34,8 @@ impl Guest {
     fn at(base: &Path, docker: bool) -> Self {
         let mut nonce = [0; 8];
         getrandom::fill(&mut nonce).unwrap();
-        let scratch = base.join(format!("lr-{:x}", u64::from_ne_bytes(nonce)));
+        let suffix = if docker { "-luna-test" } else { "" };
+        let scratch = base.join(format!("lr-{:x}{suffix}", u64::from_ne_bytes(nonce)));
         fs::create_dir(&scratch).unwrap();
         fs::set_permissions(&scratch, fs::Permissions::from_mode(0o711)).unwrap();
         let volume = docker.then(|| scratch.join("_data"));
@@ -51,6 +52,11 @@ impl Guest {
         let (uid, gid) = if uid == 0 { (1000, 1000) } else { (uid, gid) };
         let guest = Self { dir, scratch, volume, uid, gid };
         guest.own(&guest.dir, 0o700);
+        if let Some(volume) = &guest.volume {
+            let work = volume.join("work");
+            fs::create_dir(&work).unwrap();
+            guest.own(&work, 0o700);
+        }
         let exe = guest.dir.join("luna");
         if fs::hard_link(env!("CARGO_BIN_EXE_luna"), &exe).is_err() {
             fs::copy(env!("CARGO_BIN_EXE_luna"), &exe).unwrap();
@@ -84,7 +90,7 @@ impl Guest {
         let mut cmd = self.command(&self.dir.join("luna"));
         cmd.arg("relay");
         if let Some(volume) = &self.volume {
-            cmd.env("LUNA_ENVIRONMENT_VOLUME", volume);
+            cmd.env("LUNA_ENVIRONMENT_VOLUME", volume).env("LUNA_DOCKER_ENVIRONMENT", "0123456789abcdef0123456789abcdef");
         }
         if gated {
             cmd.env("LUNA_TEST_RELAY_START_GATE", "1");
@@ -345,13 +351,14 @@ fn relay_concurrent_starts_share_one_core_and_reattach_to_its_live_session() {
 }
 
 #[test]
-fn native_launcher_ignores_an_inherited_guest_volume_marker() {
+fn native_launcher_ignores_inherited_guest_markers() {
     let _test = PROCESS_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
     let native = Guest::new();
     let status = native
         .command(&native.dir.join("luna"))
         .arg("--test-start-native-core")
         .env("LUNA_ENVIRONMENT_VOLUME", "/not-a-guest-volume")
+        .env("LUNA_DOCKER_ENVIRONMENT", "not-a-guest-id")
         .status()
         .unwrap();
     assert!(status.success(), "{status}");

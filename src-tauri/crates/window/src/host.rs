@@ -253,11 +253,13 @@ pub mod event {
     /// finish by the core: `[{ id, name }]`, every time it changes (pty/mod.rs
     /// `publish_removals`), stamped with the core that sent it.
     pub const PTY_REMOVING: &str = "pty://removing";
+    pub const DOCKER_GUARD_ASK: &str = "docker-guard://ask";
 
     /// Every event the inbox takes beside the desktop's and the status bar's
     /// (`desktop::event`, `status::event`); any other is dropped before it is
     /// queued (`wants`). A view that listens to a new event adds it here.
-    pub const ALL: &[&str] = &[CORE_STATE, PTY_EXIT, PTY_INPUT_REFUSED, START_OVER, NOTIFY, STATE_SAVED, HELPERS, PTY_REMOVING];
+    pub const ALL: &[&str] =
+        &[CORE_STATE, PTY_EXIT, PTY_INPUT_REFUSED, START_OVER, NOTIFY, STATE_SAVED, HELPERS, PTY_REMOVING, DOCKER_GUARD_ASK];
     /// Of those, the ones where only the latest counts: one waits in the
     /// inbox at most, a newer replacing it, and where the payload carries a
     /// `revision`, an older one never replacing a newer (`Mailbox::event`).

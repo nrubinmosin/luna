@@ -1021,6 +1021,7 @@ mod tests {
             include_str!("pty/mod.rs"),
             include_str!("power/machine.rs"),
             include_str!("background/rows.rs"),
+            include_str!("environments/guard/runtime.rs"),
         ];
         for event in luna_window::event::ALL.iter().filter(|e| **e != luna_window::event::STATE_SAVED) {
             assert!(

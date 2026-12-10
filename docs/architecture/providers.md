@@ -30,6 +30,18 @@ folder (`accounts.rs`), CLI downloads (`cli.rs`), the 429 cool-off
 
 ## What Luna applies
 
+In a provisioned Docker environment, Luna installs a synchronous shell
+hook on both providers' chats, the Claude Code sign-in pane, and helpers
+even without Luna MCP tools.
+The guard has its own credential and response, separate from status hooks.
+Claude Code interactive sessions use their CLI's native ask. Codex and
+Claude Code helpers receive a denial until the operator allows that retry
+in the Luna window. A chat grant stays with that launch. A normally finished
+helper can carry its pending ask or grant to its next turn in the same chat.
+Each process still gets a fresh hook credential. Native sessions keep their
+normal hooks. No environment instruction layer is added.
+See [Docker shell guard](docker-guard.md) for what the check recognizes.
+
 Luna is a runtime ([ADR-0016](../adr/0016-luna-is-a-runtime.md)): it adds to a
 CLI what running it as a session needs, what protects its own boundary, and
 what the person chose. Each

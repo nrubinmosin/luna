@@ -324,6 +324,7 @@ pub(crate) struct InputRefused {
 /// the desktop's side of the window (desktop.rs).
 pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
     match name {
+        event::DOCKER_GUARD_ASK => crate::dialogs::docker_ask(payload, cx),
         event::CORE_STATE => match serde_json::from_value::<CoreState>(payload) {
             Ok(link) => models.core.update(cx, |c, cx| c.take(link, cx)),
             Err(e) => log::warn!("{name}: {e}"),
