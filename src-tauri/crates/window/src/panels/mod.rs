@@ -17,7 +17,6 @@ mod properties;
 mod tests;
 
 use crate::accounts::AccountsPanel;
-use crate::host::Host;
 use crate::library::LibraryPanel;
 use crate::models::Models;
 use crate::scale::u;
@@ -31,8 +30,6 @@ use gpui::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::future::Future;
-use std::sync::Arc;
 
 /// The commands the panels name, beside `cmd::ALL` and the desktop's (a test
 /// in luna_lib holds its dispatch to these too). Their arguments and answers
@@ -128,7 +125,14 @@ pub mod cmd {
     /// `{ provider, name, allowed }`: the list as it is then.
     pub const SET_AGENT_ACCOUNT: &str = "set_agent_account";
 
+    pub const ENVIRONMENT_LIST: &str = "environment_list";
+    pub const ENVIRONMENT_CREATE: &str = "environment_create";
+    pub const ENVIRONMENT_SELECT: &str = "environment_select";
+
     pub const CALLED: &[&str] = &[
+        ENVIRONMENT_LIST,
+        ENVIRONMENT_CREATE,
+        ENVIRONMENT_SELECT,
         LIBRARY_OVERVIEW,
         LIBRARY_SYNC,
         LIBRARY_SET_SOURCE,
@@ -298,20 +302,16 @@ impl From<Provider> for crate::term::paste::Provider {
 }
 
 /// A command's answer, read as `T`, off the window's thread.
-pub(crate) fn ask<T: DeserializeOwned + 'static>(
-    host: &Arc<dyn Host>,
-    cmd: &str,
-    args: Value,
-) -> impl Future<Output = Result<T, String>> + 'static {
-    let answer = host.call(cmd, args);
+pub(crate) fn ask<T: DeserializeOwned + 'static>(host: &impl crate::host::CommandSource, cmd: &str, args: Value) -> crate::host::Answer<T> {
+    let answer = host.command(cmd, args);
     let cmd = cmd.to_owned();
-    async move {
+    Box::pin(async move {
         let value = answer.await.inspect_err(|e| log::warn!("{cmd}: {e}"))?;
         serde_json::from_value(value).map_err(|e| {
             log::warn!("{cmd}: {e}");
             format!("{cmd} answered what the window cannot read: {e}")
         })
-    }
+    })
 }
 
 /// Now, in milliseconds since the epoch.
@@ -616,6 +616,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
     }
     let open = layer.read(cx).open.clone();
     match (verb, &open) {
+        ("environment", Some(Open::Settings(v))) => v.update(cx, |v, cx| v.drive_environment(rest, window, cx)),
         ("property-section", Some(Open::Properties(v))) => v.update(cx, |v, cx| v.jump(rest, cx)),
         ("property-expand-command", Some(Open::Properties(v))) => {
             v.update(cx, |v, cx| v.expand_command(cx));

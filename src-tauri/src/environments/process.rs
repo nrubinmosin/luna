@@ -97,12 +97,23 @@ impl Docker {
     }
 
     pub fn run(&self, args: &[&str], input: Input, within: Duration) -> Result<Vec<u8>, String> {
+        self.run_admitted(args, input, within, || Ok(()))
+    }
+
+    pub fn run_admitted<G>(
+        &self,
+        args: &[&str],
+        input: Input,
+        within: Duration,
+        admit: impl FnOnce() -> Result<G, String>,
+    ) -> Result<Vec<u8>, String> {
         #[cfg(test)]
         if let Some(script) = &self.script {
+            drop(admit()?);
             return script(args);
         }
         let mut cmd = self.command(args)?;
-        let (status, out, err) = capture(&mut cmd, input, within)?;
+        let (status, out, err) = capture_admitted(&mut cmd, input, within, admit)?;
         if status.success() {
             return Ok(out);
         }
@@ -178,19 +189,27 @@ fn first_response(mut pipe: impl Read, consumed: mpsc::Sender<()>) -> io::Result
 
 /// Drain both pipes concurrently. A short write, oversized output or
 /// deadline aborts and reaps this CLI child, never a guest/core PID.
+#[cfg(any(test, all(luna_test, windows)))]
 pub(super) fn capture(cmd: &mut Command, input: Input, within: Duration) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    capture_admitted(cmd, input, within, || Ok(()))
+}
+
+fn capture_admitted<G>(
+    cmd: &mut Command,
+    input: Input,
+    within: Duration,
+    admit: impl FnOnce() -> Result<G, String>,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
     let start = Instant::now();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
     }
-    let mut child = cmd
-        .stdin(if matches!(input, Input::None) { Stdio::null() } else { Stdio::piped() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    cmd.stdin(if matches!(input, Input::None) { Stdio::null() } else { Stdio::piped() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Hold admission through spawn, never while waiting on Docker.
+    let admission = admit()?;
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     #[cfg(windows)]
     let job = {
         let assigned = crate::procs::KillJob::new().and_then(|job| {
@@ -206,6 +225,7 @@ pub(super) fn capture(cmd: &mut Command, input: Input, within: Duration) -> Resu
             }
         }
     };
+    drop(admission);
     let (tx, rx) = mpsc::channel();
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();

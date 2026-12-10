@@ -18,6 +18,8 @@ pub(super) struct Ask {
     cwd: String,
     command: String,
     reason: String,
+    #[serde(default, rename = "relayRevision", skip_serializing_if = "Option::is_none")]
+    relay_revision: Option<u64>,
 }
 
 impl Ask {
@@ -30,11 +32,19 @@ impl Ask {
             && self.reason.len() <= 256
     }
 
+    pub(super) fn valid_wire(&self) -> bool {
+        self.relay_revision.is_none() && self.bounded()
+    }
+
     fn reply(&self, allow: bool) -> Value {
-        serde_json::json!({
+        let mut reply = serde_json::json!({
             "nonce": self.nonce, "environment": self.environment, "session": self.session,
             "launch": self.launch, "cwd": self.cwd, "command": self.command, "allow": allow,
-        })
+        });
+        if let Some(revision) = self.relay_revision {
+            reply["expectedRelayRevision"] = revision.into();
+        }
+        reply
     }
 }
 
@@ -88,6 +98,7 @@ pub(super) fn sample() -> Ask {
         cwd: "/var/lib/docker/volumes/test-luna/_data/work".into(),
         command: "docker stop shared-db".into(),
         reason: "A Docker target does not belong to this environment.".into(),
+        relay_revision: None,
     }
 }
 

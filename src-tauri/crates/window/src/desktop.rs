@@ -95,6 +95,31 @@ pub struct Notice {
     pub sound: bool,
 }
 
+/// Display-time authority for a toast to open its chat.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToastClick {
+    pub generation: u64,
+    pub chat_id: Option<String>,
+}
+
+impl ToastClick {
+    pub fn activation(self, dispatch: impl Fn(Self)) -> impl Fn(Option<&str>) {
+        move |action| {
+            // Windows names no action for the toast body, only for buttons.
+            if action.is_none() {
+                dispatch(self.clone());
+            }
+        }
+    }
+
+    pub fn open_chat(self, inbox: &crate::host::Mailbox, current: impl Fn(u64) -> bool + Send + 'static) -> bool {
+        let Some(chat_id) = self.chat_id.filter(|_| current(self.generation)) else {
+            return false;
+        };
+        inbox.trusted_scoped_event(event::OPEN_CHAT, serde_json::json!({ "chatId": chat_id }), move || current(self.generation))
+    }
+}
+
 /// What is on the clipboard, by what a paste does with it: the first of
 /// files, text, an image.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

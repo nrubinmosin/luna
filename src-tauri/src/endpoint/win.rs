@@ -105,6 +105,7 @@ struct Inner {
     server: bool,
     /// Set by `shutdown`: no read or write starts after it.
     closed: AtomicBool,
+    submit: Mutex<()>,
     /// Milliseconds, 0 for none: shared by every clone, as a socket's are.
     read_ms: AtomicU64,
     write_ms: AtomicU64,
@@ -115,7 +116,14 @@ pub struct Stream(Arc<Inner>);
 
 impl Stream {
     fn new(handle: Owned, server: bool) -> Stream {
-        Stream(Arc::new(Inner { handle, server, closed: AtomicBool::new(false), read_ms: AtomicU64::new(0), write_ms: AtomicU64::new(0) }))
+        Stream(Arc::new(Inner {
+            handle,
+            server,
+            closed: AtomicBool::new(false),
+            submit: Mutex::new(()),
+            read_ms: AtomicU64::new(0),
+            write_ms: AtomicU64::new(0),
+        }))
     }
 
     /// Opens the endpoint `name`, waiting up to `within` for a free instance
@@ -166,6 +174,7 @@ impl Stream {
     /// thread, returns, and none starts after. On the core's end the client
     /// is disconnected and hears the end at once.
     pub fn shutdown(&self) {
+        let _submission = self.0.submit.lock().unwrap_or_else(|e| e.into_inner());
         self.0.closed.store(true, Ordering::SeqCst);
         // SAFETY: the handle lives as long as `self`; canceling and
         // disconnecting are valid on any pipe handle, at any time.
@@ -211,10 +220,16 @@ impl Stream {
     fn overlapped(&self, ms: u64, start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>) -> io::Result<u32> {
         let done = event()?;
         let mut ov = OVERLAPPED { hEvent: done.0, ..Default::default() };
-        match start(&mut ov) {
-            Ok(()) => {}
-            Err(e) if is(&e, ERROR_IO_PENDING) => {}
-            Err(e) => return Err(io_err(e)),
+        {
+            let _submission = self.0.submit.lock().unwrap_or_else(|e| e.into_inner());
+            if self.closed() {
+                return Err(io::Error::from_raw_os_error(ERROR_OPERATION_ABORTED.0 as i32));
+            }
+            match start(&mut ov) {
+                Ok(()) => {}
+                Err(e) if is(&e, ERROR_IO_PENDING) => {}
+                Err(e) => return Err(io_err(e)),
+            }
         }
         let wait = if ms == 0 { INFINITE } else { ms.min(u64::from(INFINITE - 1)) as u32 };
         // SAFETY: the event made above, alive until the end of this call.
@@ -503,6 +518,28 @@ pub(super) fn inheritable_listener(l: &Listener) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_cancels_submitted_io_and_refuses_a_late_submission() {
+        let (_listener, client, _server) = super::super::tests::pair();
+        let reader = client.try_clone().unwrap();
+        let (entered, submitted) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut byte = [0];
+            reader.overlapped(2000, |ov| {
+                let result = unsafe { ReadFile(reader.raw(), Some(&mut byte), None, Some(ov)) };
+                entered.send(()).unwrap();
+                result
+            })
+        });
+        submitted.recv_timeout(Duration::from_secs(2)).unwrap();
+        client.shutdown();
+        assert_eq!(worker.join().unwrap().unwrap_err().raw_os_error(), Some(ERROR_OPERATION_ABORTED.0 as i32));
+        assert_eq!(
+            client.overlapped(100, |_| panic!("submitted after shutdown")).unwrap_err().raw_os_error(),
+            Some(ERROR_OPERATION_ABORTED.0 as i32)
+        );
+    }
 
     /// A name someone else made first is not served: whoever connected to it
     /// would be talking to them, under their DACL.

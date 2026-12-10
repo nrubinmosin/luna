@@ -16,6 +16,7 @@ type Responder = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 #[derive(Default)]
 pub struct FakeHost {
     session_paths: Mutex<crate::SessionPaths>,
+    revision: Mutex<Option<u64>>,
     answers: Mutex<HashMap<String, Value>>,
     failures: Mutex<HashMap<String, String>>,
     calls: Mutex<Vec<(String, Value)>>,
@@ -40,6 +41,11 @@ impl FakeHost {
 
     pub fn session_paths_as(&self, paths: crate::SessionPaths) {
         *self.session_paths.lock().unwrap() = paths;
+    }
+
+    #[cfg(test)]
+    pub fn reconnect(&self, revision: u64) {
+        *self.revision.lock().unwrap() = Some(revision);
     }
 
     /// What `cmd` answers from now on; null when nothing was set.
@@ -116,11 +122,32 @@ impl FakeHost {
     /// at `offset`.
     pub fn output_at(&self, session: &str, data: &[u8], offset: Option<u64>) -> bool {
         let sink = self.outputs.lock().unwrap().get(session).cloned();
-        sink.is_some_and(|s| s.bytes(data, offset))
+        sink.is_some_and(|s| s.bytes_at(data, offset, self.attachment_revision()))
     }
 }
 
 impl Host for FakeHost {
+    fn attachment_revision(&self) -> Option<u64> {
+        *self.revision.lock().unwrap()
+    }
+
+    fn call_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Answer {
+        if self.attachment_revision() != revision {
+            return Box::pin(async { Err(crate::host::Attachment::CHANGED.into()) });
+        }
+        self.call(cmd, args)
+    }
+
+    fn send_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Result<(), String> {
+        if self.attachment_revision() != revision {
+            return Err(crate::host::Attachment::CHANGED.into());
+        }
+        self.send(cmd, args)
+    }
+    fn offers_environments(&self) -> bool {
+        self.answers.lock().unwrap().contains_key(crate::panels::cmd::ENVIRONMENT_LIST)
+    }
+
     fn session_paths(&self) -> crate::SessionPaths {
         *self.session_paths.lock().unwrap()
     }
@@ -243,6 +270,15 @@ impl Scene {
         let host = FakeHost::new();
         host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::panels::demo::answer_all(&host);
+        if self.name == "settings-environments" {
+            host.answer(
+                crate::panels::cmd::ENVIRONMENT_LIST,
+                json!({
+                    "revision": 0, "activeId": null, "canCreate": true,
+                    "environments": [{"id":"0123456789abcdef0123456789abcdef","name":"work"}],
+                }),
+            );
+        }
         if self.name.starts_with("accounts-editor-") {
             crate::panels::demo::account_editor(&host, self.name);
         }

@@ -1,6 +1,6 @@
 //! A transient, read-only view over the board. The host owns file access.
 
-use crate::host::{FileRead, Host, cmd};
+use crate::host::{Attachment, FileRead, Host, cmd};
 use crate::kit::{self, Tipped};
 use crate::models::Shell;
 use crate::scale::{self, u};
@@ -73,6 +73,7 @@ impl Document {
 }
 
 struct FileView {
+    scope: Attachment,
     path: String,
     line: Option<u32>,
     markdown: bool,
@@ -122,12 +123,16 @@ impl Viewer {
     }
 
     pub(crate) fn open(&mut self, path: String, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_on(Attachment::capture(&self.host), path, line, window, cx);
+    }
+
+    pub(crate) fn open_on(&mut self, scope: Attachment, path: String, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
         let markdown = Path::new(&path)
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ["md", "markdown"].iter().any(|kind| ext.eq_ignore_ascii_case(kind)));
         let source = !markdown || line.is_some();
-        self.load(FileView { path, line, markdown, source, read: None, notice: None, changed: false }, window, cx);
+        self.load(FileView { scope, path, line, markdown, source, read: None, notice: None, changed: false }, window, cx);
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -138,7 +143,8 @@ impl Viewer {
 
     fn load(&mut self, view: FileView, window: &mut Window, cx: &mut Context<Self>) {
         let FileView { path, line, .. } = &view;
-        let answer = self.host.clone().read_text_file(path.clone());
+        let scope = view.scope.clone();
+        let answer = scope.read_text_file(path.clone());
         let line = *line;
         self.before_body_change(window, cx);
         self.watch = None;
@@ -162,7 +168,7 @@ impl Viewer {
                                 let modified = file.modified.clone();
                                 view.read = Some(Ok(Document::new(file, line, p, window, cx)));
                                 if let Some((check, modified)) = check.zip(modified) {
-                                    viewer.watch_file(check, modified, cx);
+                                    viewer.watch_file(scope, check, modified, cx);
                                 }
                             }
                             Err(error) => view.read = Some(Err(error)),
@@ -175,10 +181,19 @@ impl Viewer {
         cx.notify();
     }
 
-    fn watch_file(&mut self, check: Box<dyn Fn() -> crate::host::Answer + Send + Sync>, modified: String, cx: &mut Context<Self>) {
+    fn watch_file(
+        &mut self,
+        scope: Attachment,
+        check: Box<dyn Fn() -> crate::host::Answer + Send + Sync>,
+        modified: String,
+        cx: &mut Context<Self>,
+    ) {
         self.watch = Some(cx.spawn(async move |viewer, cx| {
             loop {
                 cx.background_executor().timer(CHANGE_CHECK).await;
+                if scope.ensure_current().is_err() {
+                    break;
+                }
                 if check().await.is_ok_and(|value| value == modified.as_str()) {
                     continue;
                 }
@@ -265,7 +280,10 @@ impl Viewer {
     fn follow(&mut self, destination: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = &mut self.view else { return };
         match markdown_target(destination, &view.path) {
-            Ok(path) if path != view.path => self.open(path, None, window, cx),
+            Ok(path) if path != view.path => {
+                let scope = view.scope.clone();
+                self.open_on(scope, path, None, window, cx);
+            }
             Ok(_) => {}
             Err(error) => {
                 view.notice = Some(error.into());
@@ -287,7 +305,7 @@ impl Viewer {
     fn open_elsewhere(&mut self, command: &str, failure: &'static str, cx: &mut Context<Self>) {
         let Some(view) = &self.view else { return };
         let path = view.path.clone();
-        let result = self.host.call(command, json!({ "path": path }));
+        let result = view.scope.call(command, json!({ "path": path }));
         cx.spawn(async move |viewer, cx| {
             if let Err(error) = result.await {
                 let _ = viewer.update(cx, |viewer, cx| {
@@ -303,7 +321,7 @@ impl Viewer {
 
     fn copy_path(&mut self, cx: &mut Context<Self>) {
         let Some(view) = &mut self.view else { return };
-        let copy = self.host.write_clipboard_text(view.path.clone());
+        let copy = view.scope.write_clipboard_text(view.path.clone());
         let path = view.path.clone();
         cx.spawn(async move |viewer, cx| {
             let result = copy.await;

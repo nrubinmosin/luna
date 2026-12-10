@@ -1,8 +1,9 @@
 //! The settings window's view, and what each of its rows asks of the host.
 
-use super::{COPY_ON_SELECT, CliState, CliStatus, CliVersions, HelperSettings, Page, RolledBack};
+use super::{COPY_ON_SELECT, CliState, CliStatus, CliVersions, Environments, HelperSettings, Page, RolledBack};
 use crate::desktop::{Pick, PickKind};
 use crate::dto::LinkState;
+use crate::host::Attachment;
 use crate::kit::{self as ui, Confirm, OnClick, Tipped, Tone};
 use crate::models::Models;
 use crate::motion;
@@ -23,11 +24,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// A question the window waits on.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 enum Ask {
     /// A CLI's rollback, from the version the person saw current to the one
     /// the record keeps: made only while `from` still is the current one.
-    RollBack { provider: Provider, from: String, to: String },
+    RollBack { provider: Provider, from: String, to: String, scope: Attachment },
 }
 
 pub struct SettingsPanel {
@@ -38,6 +39,9 @@ pub struct SettingsPanel {
     jump: Option<Jump>,
     editor: Entity<InputState>,
     editor_loaded: bool,
+    environment_name: Entity<InputState>,
+    environments: Option<Environments>,
+    changing_environment: bool,
     /// Luna's version, as the host says it.
     pub version: Option<String>,
     pub helpers: Option<HelperSettings>,
@@ -78,6 +82,7 @@ fn slot(p: Provider) -> usize {
 impl SettingsPanel {
     pub fn new(models: Models, layer: WeakEntity<PanelLayer>, window: &mut Window, cx: &mut Context<Self>) -> SettingsPanel {
         let editor = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. code --reuse-window"));
+        let environment_name = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. work"));
         let subs = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.observe(&models.core, |_, _, cx| cx.notify()),
@@ -91,6 +96,11 @@ impl SettingsPanel {
                 InputEvent::Change => cx.notify(),
                 _ => {}
             }),
+            cx.subscribe_in(&environment_name, window, |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } => this.create_environment(cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }),
         ];
         let mut panel = SettingsPanel {
             models,
@@ -100,6 +110,9 @@ impl SettingsPanel {
             jump: None,
             editor,
             editor_loaded: false,
+            environment_name,
+            environments: None,
+            changing_environment: false,
             version: None,
             helpers: None,
             trusted: None,
@@ -130,7 +143,24 @@ impl SettingsPanel {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
-        let answer = ask::<T>(&self.models.host, command, args);
+        self.call_on(&Attachment::capture(&self.models.host), page, command, args, cx, then);
+    }
+
+    fn call_on<T: DeserializeOwned + 'static>(
+        &self,
+        scope: &Attachment,
+        page: Page,
+        command: &str,
+        args: Value,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        let answer = if command == cmd::ENVIRONMENT_LIST {
+            // The target selector must remain usable without a core link.
+            ask::<T>(&self.models.host, command, args)
+        } else {
+            ask::<T>(scope, command, args)
+        };
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
@@ -151,6 +181,9 @@ impl SettingsPanel {
 
     /// Every setting, as the window opens.
     fn load(&mut self, cx: &mut Context<Self>) {
+        if self.models.host.offers_environments() {
+            self.call(Page::General, cmd::ENVIRONMENT_LIST, json!({}), cx, |v, rows, _| v.environments = Some(rows));
+        }
         // Shown and changed from the workspace's (`settled_prefs`); the
         // host's are offered to it, for a start whose own ask failed.
         self.call(Page::General, cmd::WINDOW_PREFS, json!({}), cx, |v, p: Prefs, cx| {
@@ -165,24 +198,129 @@ impl SettingsPanel {
         }
     }
 
+    fn change_environment(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
+        if self.changing_environment {
+            return;
+        }
+        self.changing_environment = true;
+        self.ask_environment(command, args, cx);
+    }
+
+    fn ask_environment(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
+        self.error = None;
+        let answer = ask::<Environments>(&self.models.host, command, args);
+        let workspace = self.models.workspace.downgrade();
+        let switching = command == cmd::ENVIRONMENT_SELECT;
+        cx.spawn(async move |this, cx| {
+            let reply = answer.await;
+            if switching && reply.is_err() {
+                let _ = workspace.update(cx, |w, cx| w.thaw(cx));
+            }
+            let _ = this.update(cx, |v, cx| {
+                v.changing_environment = false;
+                match reply {
+                    Ok(rows) => v.environments = Some(rows),
+                    Err(why) => v.error = Some((Page::General, why)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn create_environment(&mut self, cx: &mut Context<Self>) {
+        let name = self.environment_name.read(cx).value().trim().to_owned();
+        if !name.is_empty() && self.environments.as_ref().is_some_and(|rows| rows.can_create) {
+            self.change_environment(cmd::ENVIRONMENT_CREATE, json!({"name":name}), cx);
+        }
+    }
+
+    fn select_environment(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        let Some(rows) = &self.environments else { return };
+        if self.changing_environment || self.models.workspace.read(cx).frozen() || (id.is_none() && rows.active_id.is_none()) {
+            return;
+        }
+        let revision = rows.revision;
+        self.changing_environment = true;
+        let this = cx.weak_entity();
+        let workspace = self.models.workspace.downgrade();
+        self.models.workspace.update(cx, |w, cx| {
+            w.save_for_switch(
+                move |saved, cx| {
+                    cx.defer(move |cx| {
+                        let mut thaw = saved.is_err();
+                        if this
+                            .update(cx, |v, cx| match saved {
+                                Ok(()) => v.ask_environment(cmd::ENVIRONMENT_SELECT, json!({"id":id,"expectedRevision":revision}), cx),
+                                Err(why) => {
+                                    v.changing_environment = false;
+                                    v.error = Some((Page::General, why));
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            thaw = true;
+                        }
+                        if thaw {
+                            let _ = workspace.update(cx, |w, cx| w.thaw(cx));
+                        }
+                    });
+                },
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn drive_environment(&mut self, rest: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (action, name) = rest.split_once(' ').unwrap_or((rest, ""));
+        match action {
+            "create" => {
+                self.environment_name.update(cx, |input, cx| input.set_value(name.to_owned(), window, cx));
+                self.create_environment(cx);
+            }
+            "attach" if name == "this-pc" => self.select_environment(None, cx),
+            "attach" => {
+                let id = self
+                    .environments
+                    .as_ref()
+                    .and_then(|rows| rows.environments.iter().find(|row| row.name == name))
+                    .map(|row| row.id.clone());
+                if let Some(id) = id {
+                    self.select_environment(Some(id), cx);
+                }
+            }
+            "state" => log::warn!("drive: environment {:?} {:?}", self.environments, self.models.core.read(cx).link().state),
+            _ => return false,
+        }
+        true
+    }
+
     /// A CLI's status and versions read again (as Settings opens, after Check
     /// now, on `cli://canary`).
     pub(crate) fn refresh_cli(&mut self, p: Provider, cx: &mut Context<Self>) {
+        self.refresh_cli_on(&Attachment::capture(&self.models.host), p, cx);
+    }
+
+    fn refresh_cli_on(&mut self, scope: &Attachment, p: Provider, cx: &mut Context<Self>) {
         let n = self.clis[slot(p)].status_read.ask();
-        self.call(Page::Updates, cmd::CLI_STATUS, json!({ "provider": p }), cx, move |v, s: Option<CliStatus>, _| {
+        self.call_on(scope, Page::Updates, cmd::CLI_STATUS, json!({ "provider": p }), cx, move |v, s: Option<CliStatus>, _| {
             let c = &mut v.clis[slot(p)];
             if c.status_read.take(n) {
                 c.status = s;
             }
         });
-        self.read_versions(p, cx);
+        self.read_versions(scope, p, cx);
     }
 
     /// A CLI's versions read again; an answer to an earlier read that comes
     /// back after a later one's is dropped (`Fresh`).
-    fn read_versions(&mut self, p: Provider, cx: &mut Context<Self>) {
+    fn read_versions(&mut self, scope: &Attachment, p: Provider, cx: &mut Context<Self>) {
         let n = self.clis[slot(p)].versions_read.ask();
-        self.call(Page::Updates, cmd::CLI_VERSIONS, json!({ "provider": p }), cx, move |v, s: Option<CliVersions>, _| {
+        self.call_on(scope, Page::Updates, cmd::CLI_VERSIONS, json!({ "provider": p }), cx, move |v, s: Option<CliVersions>, _| {
             let c = &mut v.clis[slot(p)];
             if c.versions_read.take(n) {
                 c.versions = s;
@@ -200,12 +338,15 @@ impl SettingsPanel {
         self.clis[slot(p)].status = Some(status);
         self.clis[slot(p)].status_read.overtake();
         if done {
-            self.read_versions(p, cx);
+            self.read_versions(&Attachment::capture(&self.models.host), p, cx);
         }
         cx.notify();
     }
 
     pub fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.changing_environment {
+            return false;
+        }
         if self.ask.take().is_some() {
             cx.notify();
             return false;
@@ -301,7 +442,13 @@ impl SettingsPanel {
     }
 
     pub fn set_trusted(&mut self, roots: Vec<String>, cx: &mut Context<Self>) {
-        self.call(Page::Agents, cmd::SET_CODEX_TRUSTED_ROOTS, json!({ "roots": roots }), cx, |v, r: Vec<String>, _| v.trusted = Some(r));
+        self.set_trusted_on(&Attachment::capture(&self.models.host), roots, cx);
+    }
+
+    fn set_trusted_on(&self, scope: &Attachment, roots: Vec<String>, cx: &mut Context<Self>) {
+        self.call_on(scope, Page::Agents, cmd::SET_CODEX_TRUSTED_ROOTS, json!({ "roots": roots }), cx, |v, r: Vec<String>, _| {
+            v.trusted = Some(r)
+        });
     }
 
     pub fn set_copy_on_select(&mut self, value: &str, cx: &mut Context<Self>) {
@@ -312,12 +459,13 @@ impl SettingsPanel {
     /// What it does next comes as `cli://status`.
     pub fn check_cli(&mut self, p: Provider, cx: &mut Context<Self>) {
         self.clis[slot(p)].error = None;
-        let answer = self.models.host.call(cmd::CLI_UPDATE_NOW, json!({ "provider": p }));
+        let scope = Attachment::capture(&self.models.host);
+        let answer = scope.call(cmd::CLI_UPDATE_NOW, json!({ "provider": p }));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
                 match got {
-                    Ok(_) => v.refresh_cli(p, cx),
+                    Ok(_) => v.refresh_cli_on(&scope, p, cx),
                     Err(e) => v.clis[slot(p)].error = Some(e),
                 }
                 cx.notify();
@@ -332,7 +480,12 @@ impl SettingsPanel {
     pub fn ask_roll_back(&mut self, p: Provider, cx: &mut Context<Self>) {
         let Some(versions) = self.clis[slot(p)].versions.as_ref().filter(|v| v.roll_back_offer().2) else { return };
         let (Some(from), Some(back)) = (versions.current(), versions.way_back.as_ref()) else { return };
-        self.ask = Some(Ask::RollBack { provider: p, from: from.version.clone(), to: back.version.clone() });
+        self.ask = Some(Ask::RollBack {
+            provider: p,
+            from: from.version.clone(),
+            to: back.version.clone(),
+            scope: Attachment::capture(&self.models.host),
+        });
         cx.notify();
     }
 
@@ -340,10 +493,10 @@ impl SettingsPanel {
     /// it was asked for. The core makes it only while that still is, and says
     /// so when it is not: the versions are read again then, and again after
     /// it went through.
-    fn roll_back(&mut self, p: Provider, from: String, cx: &mut Context<Self>) {
+    fn roll_back(&mut self, scope: Attachment, p: Provider, from: String, cx: &mut Context<Self>) {
         self.clis[slot(p)].rolled = None;
         self.clis[slot(p)].rolling = true;
-        let answer = ask::<RolledBack>(&self.models.host, cmd::CLI_ROLL_BACK, json!({ "provider": p, "from": from }));
+        let answer = ask::<RolledBack>(&scope, cmd::CLI_ROLL_BACK, json!({ "provider": p, "from": from }));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
@@ -354,7 +507,7 @@ impl SettingsPanel {
                 v.clis[slot(p)].rolling = false;
                 v.clis[slot(p)].rolled = Some(got);
                 if moved {
-                    v.refresh_cli(p, cx);
+                    v.refresh_cli_on(&scope, p, cx);
                 }
                 cx.notify();
             });
@@ -384,6 +537,7 @@ impl SettingsPanel {
     }
 
     fn pick_trusted_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let scope = Attachment::capture(&self.models.host);
         let pick =
             Pick { kind: PickKind::Folder, title: Some("A folder whose projects Codex trusts".into()), start: None, filters: Vec::new() };
         let picked = self.models.host.pick(pick, Some(window));
@@ -394,7 +548,7 @@ impl SettingsPanel {
                     let mut roots = v.trusted.clone().unwrap_or_default();
                     if !roots.contains(&path) {
                         roots.push(path);
-                        v.set_trusted(roots, cx);
+                        v.set_trusted_on(&scope, roots, cx);
                     }
                 });
             }
@@ -406,7 +560,7 @@ impl SettingsPanel {
 
     fn yes(&mut self, cx: &mut Context<Self>) {
         match self.ask.take() {
-            Some(Ask::RollBack { provider, from, .. }) => self.roll_back(provider, from, cx),
+            Some(Ask::RollBack { provider, from, scope, .. }) => self.roll_back(scope, provider, from, cx),
             None => {}
         }
         cx.notify();
@@ -593,6 +747,7 @@ impl SettingsPanel {
         div()
             .flex()
             .flex_col()
+            .children(self.models.host.offers_environments().then(|| self.environment_rows(p, tips, width, cx)))
             .child(group(p, "Window"))
             .child(ui::setting_row(
                 "settings-editor-row",
@@ -665,6 +820,87 @@ impl SettingsPanel {
                     ),
                 ))
             })
+    }
+
+    fn environment_rows(&self, p: &Palette, tips: bool, width: f32, cx: &Context<Self>) -> Div {
+        let ready = self.environments.as_ref();
+        let active = ready.and_then(|rows| rows.active_id.as_deref());
+        let link = self.models.core.read(cx).link();
+        let notice = match link.state {
+            LinkState::Starting => "Connecting...",
+            LinkState::Up => "Active",
+            LinkState::Mismatch => "Version mismatch",
+            _ => "Unavailable",
+        };
+        let mut group_rows = div().flex().flex_col().child(group(p, "Environments")).child(ui::setting_row(
+            "environment-this-pc",
+            p,
+            tips,
+            "This PC",
+            if active.is_none() { notice } else { "Run sessions on this computer." },
+            ui::button(
+                "environment-select-this-pc",
+                p,
+                "Select",
+                active.is_some() && !self.changing_environment,
+                self.act(cx, |v, _, cx| v.select_environment(None, cx)),
+            ),
+        ));
+        if let Some(rows) = ready {
+            if let Some(error) = &rows.registry_error {
+                group_rows = group_rows.child(ui::alert(p, Tone::Trouble, error.clone()));
+            }
+            for (i, row) in rows.environments.iter().enumerate() {
+                let chosen = active == Some(row.id.as_str());
+                let id = row.id.clone();
+                group_rows = group_rows.child(ui::setting_row(
+                    &format!("environment-row-{i}"),
+                    p,
+                    tips,
+                    row.name.clone(),
+                    if chosen { notice } else { "Not attached" },
+                    ui::button(
+                        &format!("environment-attach-{i}"),
+                        p,
+                        "Attach",
+                        !self.changing_environment && (!chosen || !matches!(link.state, LinkState::Starting | LinkState::Up)),
+                        self.act(cx, move |v, _, cx| v.select_environment(Some(id.clone()), cx)),
+                    ),
+                ));
+            }
+        }
+        if active.is_some()
+            && let Some(error) = &link.error
+        {
+            group_rows = group_rows.child(ui::alert(p, Tone::Trouble, error.clone()));
+        }
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(u(6.))
+            .child(
+                ui::field(p, Input::new(&self.environment_name).appearance(false).disabled(self.changing_environment))
+                    .w(u(if width < 720. { 124. } else { 190. }))
+                    .relative()
+                    .selector(|| "environment-name".into()),
+            )
+            .child(ui::primary(
+                "environment-create",
+                p,
+                "Create",
+                ready.is_some_and(|r| r.can_create)
+                    && !self.changing_environment
+                    && !self.environment_name.read(cx).value().trim().is_empty(),
+                self.act(cx, |v, _, cx| v.create_environment(cx)),
+            ));
+        group_rows.child(ui::setting_row(
+            "environment-create-row",
+            p,
+            tips,
+            "New environment",
+            if self.changing_environment { "Working..." } else { "Create a Docker environment with its own accounts and projects." },
+            controls,
+        ))
     }
 
     fn chats(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
@@ -1007,7 +1243,7 @@ impl SettingsPanel {
                 p,
                 tips,
                 format!("Version {}", self.version.as_deref().unwrap_or("-")),
-                status,
+                if desktop { status } else { "Switch to This PC to install Luna updates.".into() },
                 buttons,
             ))
             .child(ui::setting_row(
@@ -1020,18 +1256,22 @@ impl SettingsPanel {
                     "settings-core-restart",
                     p,
                     if up { "Restart" } else { "Start" },
-                    !starting && !held,
+                    desktop && !starting && !held,
                     self.act(cx, |v, _, cx| v.models.restart_core(cx)),
                 ),
             ))
-            .child(note(p, "Restarting the core ends its sessions. Chats resume from their transcripts."))
+            .child(note(p, if desktop {
+                "Restarting the core ends its sessions. Chats resume from their transcripts."
+            } else {
+                "Attaching again does not restart or replace the environment's core."
+            }))
             .children(Provider::ALL.map(|provider| self.cli_group(provider, p, tips, cx)))
             .child(note(p, "Luna watches the first three sessions on a new CLI version. Two early failures trigger an automatic rollback. Rolling back uses the previous version and checks its files and minimum supported version. Running sessions keep the version they started with."))
     }
 
     fn question(&self, ask: Ask, _p: &Palette, cx: &Context<Self>) -> Confirm {
         let (title, body, yes): (String, String, String) = match &ask {
-            Ask::RollBack { provider, from, to } => (
+            Ask::RollBack { provider, from, to, .. } => (
                 roll_back_title(*provider, from, to),
                 format!(
                     "Luna goes back to {to}, the version it kept before {from}. {from} is not installed again while it is the newest \
@@ -1082,7 +1322,7 @@ fn roll_back_title(provider: Provider, from: &str, to: &str) -> String {
 #[cfg(test)]
 pub fn roll_back_asked(panel: &SettingsPanel) -> Option<String> {
     match &panel.ask {
-        Some(Ask::RollBack { provider, from, to }) => Some(roll_back_title(*provider, from, to)),
+        Some(Ask::RollBack { provider, from, to, .. }) => Some(roll_back_title(*provider, from, to)),
         _ => None,
     }
 }

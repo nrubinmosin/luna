@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 const SOCKET: &str = "/var/run/docker.sock";
@@ -52,14 +52,8 @@ pub(crate) struct RelayCommand<'a> {
 impl RelayCommand<'_> {
     /// Do not expose a raw, deferred Command whose admission cannot be checked
     /// again. The transport owns the returned child's pipes and lifetime.
-    pub(crate) fn spawn(self) -> Result<Child, String> {
-        self.driver
-            .relay_at_launch(&self.id)?
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())
+    pub(crate) fn start<T>(self, launch: impl FnOnce(Command) -> Result<T, String>) -> Result<T, String> {
+        launch(self.driver.relay_at_launch(&self.id)?)
     }
 }
 
@@ -76,6 +70,10 @@ impl Driver {
     /// The host registry can be listed even with Docker shut down.
     pub(crate) fn list(&self) -> Result<Vec<EnvironmentRecord>, String> {
         Ok(Store::open(&self.root)?.entries.into_iter().map(|e| e.record).collect())
+    }
+
+    pub(crate) fn registered() -> Result<Vec<EnvironmentRecord>, String> {
+        Ok(Store::snapshot(&crate::paths::data_dir())?.into_iter().map(|e| e.record).collect())
     }
 
     pub(crate) fn create(&self, name: EnvironmentName, image: &ImageDescriptor, core: &VerifiedCore) -> Result<EnvironmentRecord, String> {
@@ -250,16 +248,30 @@ impl Driver {
         Ok(Inspection { record: e.record.clone(), state })
     }
 
-    pub(crate) fn ensure_running(&self, id: &EnvironmentId) -> Result<(), String> {
+    pub(crate) fn ensure_running<G>(&self, id: &EnvironmentId, admit: impl FnOnce() -> Result<G, String>) -> Result<(), String> {
         let store = Store::open(&self.root)?;
         let e = ready(&store, id)?;
-        Engine::new(&self.docker)?.start(e)
+        Engine::new(&self.docker)?.start_admitted(e, admit)
     }
 
     /// The caller owns the long-lived relay child's streams, deadline and
     /// reaping. Creating a command does not start, install or replace a core.
     pub(crate) fn relay_command(&self, id: &EnvironmentId) -> RelayCommand<'_> {
         RelayCommand { driver: self, id: id.clone() }
+    }
+
+    #[cfg(all(luna_test, windows))]
+    pub(crate) fn fixture_relay(&self, id: &EnvironmentId, slow: bool) -> Result<Command, String> {
+        let inspected = self.inspect(id)?;
+        let id = inspected
+            .record
+            .container_id
+            .as_deref()
+            .filter(|_| inspected.state == State::Running)
+            .ok_or("The fixture container is not running")?;
+        let mut args = vec!["exec", "-i", "-u", "agent", id];
+        args.extend(if slow { &["/usr/bin/sleep", "12"][..] } else { &["/usr/bin/true"][..] });
+        self.docker.command(&args)
     }
 
     fn relay_at_launch(&self, id: &EnvironmentId) -> Result<Command, String> {
@@ -471,8 +483,13 @@ impl<'a> Engine<'a> {
     }
 
     fn start(&self, e: &Entry) -> Result<(), String> {
+        self.start_admitted(e, || Ok(()))
+    }
+
+    fn start_admitted<G>(&self, e: &Entry, admit: impl FnOnce() -> Result<G, String>) -> Result<(), String> {
         if self.existing(e)? == State::Stopped {
-            self.run(&["container", "start", e.record.container_id.as_deref().unwrap()])?;
+            self.check_current()?;
+            self.docker.run_admitted(&["container", "start", e.record.container_id.as_deref().unwrap()], Input::None, SHORT, admit)?;
             if self.existing(e)? != State::Running {
                 return Err("the Docker environment did not stay running".into());
             }
@@ -589,7 +606,7 @@ impl<'a> Engine<'a> {
         }
         let (id, exe) = relay_target(e)?;
         let mut bytes = vec![];
-        let hello = Hello { proto: ipc::PROTO, role: "ctl".into(), fingerprint: None, version: None };
+        let hello = Hello { proto: ipc::PROTO, role: "ctl".into(), fingerprint: None, version: None, guest: None };
         let req = Req { id: 1, cmd: "hello".into(), args: serde_json::to_value(hello).map_err(|e| e.to_string())? };
         ipc::send(&mut bytes, ipc::REQ, &req).map_err(|e| e.to_string())?;
         let response = self.call(&relay_args(id, &exe), Input::Hello(bytes), Duration::from_secs(25))?;
@@ -924,6 +941,34 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_inspection_never_starts_the_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = entry("work");
+        let id = "e".repeat(64);
+        e.record.container_id = Some(id.clone());
+        e.seed_id = Some("d".repeat(64));
+        e.seeded = true;
+        e.seed_removed = true;
+        e.ready = true;
+        resume_volume(&mut e, tmp.path());
+        let guest = crate::corelink::GuestLink::new(e.record.id.clone());
+        let inspecting = guest.clone();
+        let fixture = e.clone();
+        let docker = Docker::scripted(move |args| match args {
+            ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
+            ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
+            ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
+            ["container", "inspect", ..] => {
+                inspecting.close();
+                Ok(container_fixture(&fixture, &id, false, false).to_string().into_bytes())
+            }
+            _ => panic!("a canceled inspection must not send {args:?}"),
+        });
+        let driver = Driver { root: tmp.path().to_owned(), docker };
+        assert_eq!(driver.ensure_running(&e.record.id, || guest.admit_start()).unwrap_err(), "the environment was detached");
+    }
+
+    #[test]
     fn replacement_between_lookup_and_pin_is_never_written() {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
@@ -1075,7 +1120,7 @@ mod tests {
         });
         let d = Driver { root: tmp.path().to_owned(), docker };
         let pending = d.relay_command(&e.record.id);
-        assert!(pending.spawn().unwrap_err().contains("engine changed"));
+        assert!(pending.start::<()>(|_| panic!("foreign engine reached spawn")).unwrap_err().contains("engine changed"));
     }
 
     #[test]

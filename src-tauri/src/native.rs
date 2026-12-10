@@ -29,6 +29,7 @@
 
 mod desktop;
 mod dialogs;
+mod environments;
 mod files;
 mod import;
 mod pane_folder;
@@ -43,7 +44,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -66,6 +67,9 @@ const OWN: &[(&str, Command)] = &[
     ("update_download", desktop::update_download),
     ("update_install", desktop::update_install),
     ("gsync_turn_off", desktop::gsync_turn_off),
+    ("environment_list", environments::list),
+    ("environment_create", environments::create),
+    ("environment_select", environments::select),
 ];
 
 /// Every command of the window's own it may send, by name: taken on the
@@ -122,39 +126,69 @@ pub(crate) fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct NativeHost {
     guest: Option<target::Guest>,
+    generation: u64,
+    epoch: u64,
 }
 
 impl Host for NativeHost {
     fn call(&self, cmd: &str, args: Value) -> Answer {
-        let what = cmd.to_owned();
-        let guest = self.guest.clone();
-        off_thread(cmd, move || match guest {
-            Some(guest) => guest.call(&what, args, dispatch),
-            None => dispatch(&what, args),
-        })
+        let revision = self.attachment_revision();
+        // These commands address the selected target, not its connection.
+        // In particular This PC must cancel an attach even during hello.
+        let target_local = matches!(
+            cmd,
+            "environment_list" | "environment_create" | "environment_select" | "core_state" | "window_state" | "flush_window_state"
+        );
+        // An update's stop is independently held to its confirmed CoreId.
+        // It intentionally rejoins that core if its connection goes away.
+        let binds = !target_local
+            && (self.guest.is_some()
+                || (revision.is_some() && corecmd::lane(cmd).is_some() && !matches!(cmd, "stop_all_sessions" | "update_called_off")));
+        self.call_on(revision, binds, cmd, args)
+    }
+
+    fn call_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Answer {
+        self.call_on(revision, true, cmd, args)
+    }
+
+    fn attachment_revision(&self) -> Option<u64> {
+        match &self.guest {
+            Some(guest) => Some((guest.revision)()),
+            None => crate::corelink::native_connection(),
+        }
     }
 
     fn read_text_file(self: Arc<Self>, path: String) -> Answer<luna_window::FileRead> {
-        let guest = self.guest.is_some();
         off_thread(luna_window::cmd::READ_TEXT_FILE, move || {
-            if guest {
+            let _action = environments::ACTION.lock().unwrap_or_else(|e| e.into_inner());
+            self.check_current()?;
+            if self.guest.is_some() {
                 target::guard(luna_window::cmd::READ_TEXT_FILE)?;
             }
-            files::read_watched(&path)
+            let mut read = files::read_watched(&path)?;
+            if let Some(modified) = read.modified.take() {
+                read.modified = Some(Box::new(move || {
+                    if self.check_current().is_err() {
+                        Box::pin(async { Err("the core attachment changed".into()) })
+                    } else {
+                        modified()
+                    }
+                }));
+            }
+            Ok(read)
         })
     }
 
     fn send(&self, cmd: &str, args: Value) -> Result<(), String> {
-        if let Some(guest) = &self.guest {
-            return guest.send(cmd, args, |cmd| OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd).map(|(_, f)| *f));
-        }
-        match OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd) {
-            Some((_, f)) => f(args).map(drop),
-            None => crate::corelink::core_send(cmd.to_owned(), args),
-        }
+        let revision = self.attachment_revision();
+        self.send_on(revision, cmd != "save_window_state" && (self.guest.is_some() || corecmd::lane(cmd).is_some()), cmd, args)
+    }
+
+    fn send_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Result<(), String> {
+        self.send_on(revision, true, cmd, args)
     }
 
     fn session_paths(&self) -> luna_window::SessionPaths {
@@ -167,7 +201,95 @@ impl Host for NativeHost {
     fn route_output(&self, session: &str, sink: Option<Arc<dyn OutputSink>>) {
         match &self.guest {
             Some(guest) => guest.outputs.route(session, sink),
-            None => outputs().route(session, sink),
+            None => {
+                if let Some(outputs) = environments::native_outputs(self.generation) {
+                    outputs.route(session, sink);
+                }
+            }
+        }
+    }
+
+    fn attachment_current(&self) -> bool {
+        environments::current(self.generation)
+    }
+
+    fn offers_environments(&self) -> bool {
+        environments::enabled()
+    }
+}
+
+impl NativeHost {
+    fn call_on(&self, revision: Option<u64>, bound: bool, cmd: &str, args: Value) -> Answer {
+        let what = cmd.to_owned();
+        let host = self.clone();
+        off_thread(cmd, move || {
+            host.check_current()?;
+            if bound && host.attachment_revision() != revision {
+                return Err("the core attachment changed".into());
+            }
+            match what.as_str() {
+                "environment_list" => return environments::list(args),
+                "environment_create" => return environments::create_for(host.generation, args),
+                "environment_select" => return environments::select_for(host.generation, args),
+                _ => {}
+            }
+            if let Some(guest) = &host.guest {
+                return match what.as_str() {
+                    "core_state" => environments::guest_state(host.generation),
+                    _ => match environments::workspace_call(&guest.id, host.generation, &what) {
+                        Some(answer) => answer,
+                        None => guest.call(revision.ok_or("no originating relay")?, &what, args, dispatch),
+                    },
+                };
+            }
+            if what == "flush_window_state" {
+                return flush_window_state_for(host.generation);
+            }
+            // While a desktop command admits or starts a native action, the
+            // attachment cannot change underneath its admission.
+            if target::guard(&what).is_err() && corecmd::lane(&what).is_none() {
+                let _action = environments::ACTION.lock().unwrap_or_else(|e| e.into_inner());
+                host.check_current()?;
+                if bound && host.attachment_revision() != revision {
+                    return Err("the core attachment changed".into());
+                }
+                return crate::corelink::for_native_attachment(host.epoch, bound.then_some(revision), || dispatch(&what, args));
+            }
+            crate::corelink::for_native_attachment(host.epoch, bound.then_some(revision), || dispatch(&what, args))
+        })
+    }
+
+    fn send_on(&self, revision: Option<u64>, bound: bool, cmd: &str, args: Value) -> Result<(), String> {
+        let _writes = matches!(cmd, "save_window_state" | "set_library_draft" | "set_account_config_draft")
+            .then(|| environments::WRITES.lock().unwrap_or_else(|e| e.into_inner()));
+        self.check_current()?;
+        if bound && self.attachment_revision() != revision {
+            return Err("the core attachment changed".into());
+        }
+        if let Some(guest) = &self.guest {
+            if cmd == "save_window_state" {
+                return environments::workspace_save(&guest.id, self.generation, args);
+            }
+            return guest.send(revision.ok_or("no originating relay")?, cmd, args, |cmd| {
+                OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd).map(|(_, f)| *f)
+            });
+        }
+        if cmd == "save_window_state" {
+            return save_window_state_for(self.generation, args).map(drop);
+        }
+        match OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd) {
+            Some((_, f)) => f(args).map(drop),
+            None => crate::corelink::for_native_attachment(self.epoch, bound.then_some(revision), || {
+                crate::corelink::core_send(cmd.to_owned(), args)
+            }),
+        }
+    }
+
+    fn check_current(&self) -> Result<(), String> {
+        if self.attachment_current() {
+            Ok(())
+        } else {
+            Err("the core attachment changed".into())
         }
     }
 }
@@ -201,6 +323,7 @@ impl Outputs {
     }
 
     /// Any routed at all: `pty://output` is not even serialized otherwise.
+    #[cfg(test)]
     fn any(&self) -> bool {
         !self.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
@@ -208,14 +331,19 @@ impl Outputs {
     /// One `pty://output` payload, `{ id, data, offset }`, to its session's
     /// sink. A sink that says it is gone is let go of, unless another was
     /// routed in its place meanwhile.
+    #[cfg(test)]
     fn feed(&self, payload: &Value) {
+        self.feed_at(payload, None);
+    }
+
+    fn feed_at(&self, payload: &Value, revision: Option<u64>) {
         let (Some(id), Some(data)) = (payload.get("id").and_then(Value::as_str), payload.get("data").and_then(Value::as_str)) else {
             return;
         };
         let offset = payload.get("offset").and_then(Value::as_u64);
         let sink = self.0.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
         let Some(sink) = sink else { return };
-        if !sink.bytes(data.as_bytes(), offset) {
+        if !sink.bytes_at(data.as_bytes(), offset, revision) {
             let mut sinks = self.0.lock().unwrap_or_else(|e| e.into_inner());
             if sinks.get(id).is_some_and(|s| Arc::ptr_eq(s, &sink)) {
                 sinks.remove(id);
@@ -224,15 +352,8 @@ impl Outputs {
     }
 }
 
-fn outputs() -> &'static Outputs {
-    static OUTPUTS: OnceLock<Outputs> = OnceLock::new();
-    OUTPUTS.get_or_init(Outputs::default)
-}
-
-/// The events the native window's side of `emit` takes: those its inbox
-/// does, and a session's output while a sink is routed.
-fn wanted(event: &str) -> bool {
-    luna_window::event::wants(event) || (event == luna_window::event::PTY_OUTPUT && outputs().any())
+pub(crate) fn native_core_event(revision: u64, connection: Option<u64>, event: &str, payload: Value) {
+    environments::native_event(revision, connection, event, payload);
 }
 
 /// What the native window keeps of its own between runs, in
@@ -576,12 +697,37 @@ const QUIT_FLUSH: Duration = Duration::from_secs(5);
 /// window quits on that only if `seq` is the newest it sent: a state sent
 /// after this flush finished is not covered by it.
 fn flush_window_state(_: Value) -> Result<Value, String> {
-    state_writer().flush(QUIT_FLUSH)?;
-    Ok(json!({ "seq": WRITTEN_SEQ.load(Ordering::SeqCst) }))
+    flush_window_state_for(0)
 }
 
-/// The number (`Save::seq`) of the newest state written this run.
-static WRITTEN_SEQ: AtomicU64 = AtomicU64::new(0);
+fn flush_window_state_for(generation: u64) -> Result<Value, String> {
+    state_writer().flush(QUIT_FLUSH)?;
+    Ok(json!({ "seq": WRITTEN_SEQ.for_attachment(generation) }))
+}
+
+#[derive(Default)]
+struct Written(Mutex<(u64, u64)>);
+
+impl Written {
+    const fn new() -> Self {
+        Self(Mutex::new((0, 0)))
+    }
+
+    fn record(&self, save: &Save) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = (save.generation, save.seq);
+    }
+
+    fn for_attachment(&self, generation: u64) -> u64 {
+        let (owner, seq) = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if owner == generation {
+            seq
+        } else {
+            0
+        }
+    }
+}
+
+static WRITTEN_SEQ: Written = Written::new();
 
 /// Flushes what the window's writers hold, as an update's setup is about to
 /// close Luna (the installer's Restart Manager ends it): the chat list, the
@@ -597,14 +743,22 @@ fn flush_for_install() -> Result<(), String> {
 }
 
 /// One state the window sent, by its number (`seq`).
+#[derive(Deserialize)]
 struct Save {
+    #[serde(default)]
     seq: u64,
     text: String,
+    #[serde(skip)]
+    generation: u64,
 }
 
 /// `{ text, seq }`, sent on the window's thread: handed to the one writer
 /// (`state_writer`), so a later state is never overwritten by an earlier one.
 fn save_window_state(args: Value) -> Result<Value, String> {
+    save_window_state_for(0, args)
+}
+
+fn save_window_state_for(generation: u64, args: Value) -> Result<Value, String> {
     #[derive(Deserialize)]
     struct Args {
         text: String,
@@ -612,7 +766,7 @@ fn save_window_state(args: Value) -> Result<Value, String> {
         seq: u64,
     }
     let Args { text, seq } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
-    state_writer().put(Save { seq, text });
+    state_writer().put(Save { seq, text, generation });
     Ok(Value::Null)
 }
 
@@ -624,14 +778,14 @@ fn write_state(save: &Save) -> Result<(), String> {
         return Err("cannot keep the chat list: failing on purpose (test build)".into());
     }
     state_file::write(&crate::paths::data_dir(), &save.text).map_err(|e| format!("cannot keep the chat list: {e}"))?;
-    WRITTEN_SEQ.fetch_max(save.seq, Ordering::SeqCst);
+    WRITTEN_SEQ.record(save);
     Ok(())
 }
 
 /// Each attempt told to the window, which says so while the list is not
 /// saved.
 fn tell_saved(save: &Save, wrote: &Result<(), String>) {
-    crate::emit::to_ui(luna_window::event::STATE_SAVED, json!({ "seq": save.seq, "error": wrote.as_ref().err() }));
+    environments::tell_saved(save, wrote);
 }
 
 fn state_writer() -> &'static Arc<Writer<Save>> {
@@ -651,7 +805,7 @@ const OTHERS_DRAIN: Duration = Duration::from_secs(2);
 /// not written and why, each logged.
 fn drain_writers(chats: Duration, others: Duration) -> Result<(), String> {
     let mut failed = Vec::new();
-    if let Err(why) = state_writer().flush(chats) {
+    if let Err(why) = environments::flush_selected_workspace(chats) {
         crate::log::error("window", &format!("the chat list's last change was not saved: {why}"));
         failed.push(format!("the chat list: {why}"));
     }
@@ -777,6 +931,7 @@ pub(crate) fn run() -> Result<(), String> {
                 crate::lifecycle::exiting("the window's app quit; the core and its sessions stay");
             }
             desktop::stop();
+            environments::close_guest();
             // A quit from the window or the tray waited for the chat list
             // (`flush_window_state`), or the person chose to quit without
             // it; the session's end drained every writer in its hook. Either
@@ -784,7 +939,7 @@ pub(crate) fn run() -> Result<(), String> {
             // now may have handed over a last change), and the log is where
             // a failure can still be said.
             if crate::sysmenu::session_ending() {
-                if let Err(why) = state_writer().flush(CHATS_DRAIN) {
+                if let Err(why) = environments::flush_selected_workspace(CHATS_DRAIN) {
                     crate::log::error("window", &format!("the chat list's last change was not saved: {why}"));
                 }
             } else {
@@ -832,10 +987,10 @@ fn start(mailbox: Mailbox) {
     // Events reach the window through its inbox, a session's output its
     // sink; installed before anything that could send one starts.
     let events = mailbox.clone();
-    crate::emit::install_for(wanted, move |event, payload| {
-        if event == luna_window::event::PTY_OUTPUT {
-            outputs().feed(&payload);
-        } else {
+    environments::set_mailbox(mailbox.clone());
+    crate::emit::install_for(luna_window::event::wants, move |event, payload| {
+        // OPEN_CHAT is admitted only by a display-time toast token.
+        if event != luna_window::desktop::event::OPEN_CHAT {
             events.event(event, payload);
         }
     });
@@ -859,12 +1014,44 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_delayed_save_from_this_pc_cannot_acknowledge_its_next_attachment() {
+        let written = Arc::new(Written::new());
+        let (release, delayed) = std::sync::mpsc::channel();
+        let delayed = Mutex::new(delayed);
+        let saves = written.clone();
+        let pc = Writer::new_told(
+            "fixture",
+            move |save: &Save| {
+                if save.generation == 2 {
+                    delayed.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                saves.record(save);
+                Ok(())
+            },
+            None,
+        );
+        let save = |generation, seq| Save { seq, text: String::new(), generation };
+        pc.put(save(0, 40));
+        pc.flush(Duration::from_secs(2)).unwrap();
+        let guest = Written::new();
+        guest.record(&save(1, 7));
+        pc.put(save(2, 1));
+        assert_eq!(written.for_attachment(2), 0);
+        assert_eq!(guest.for_attachment(1), 7);
+        release.send(()).unwrap();
+        pc.flush(Duration::from_secs(2)).unwrap();
+        assert_eq!(written.for_attachment(2), 1);
+        assert_eq!(written.for_attachment(0), 0);
+    }
+
+    #[test]
     fn guest_paths_never_reach_local_openers() {
         let guest = target::Guest {
             id: "guest".into(),
             generation: 1,
-            request: Arc::new(|_, _, _| panic!("the desktop action reached the guest relay")),
-            send: Arc::new(|_, _| panic!("the desktop action reached the guest relay")),
+            revision: Arc::new(|| 1),
+            request: Arc::new(|_, _, _, _| panic!("the desktop action reached the guest relay")),
+            send: Arc::new(|_, _, _| panic!("the desktop action reached the guest relay")),
             outputs: Arc::new(Outputs::default()),
         };
         for command in [
@@ -881,11 +1068,11 @@ mod tests {
             "window_state",
         ] {
             assert!(guest
-                .call(command, json!({"path": r"C:\Windows\notepad.exe"}), |_, _| panic!("the guest reached the desktop"))
+                .call(1, command, json!({"path": r"C:\Windows\notepad.exe"}), |_, _| panic!("the guest reached the desktop"))
                 .is_err());
         }
-        assert!(guest.send("tray_awake", Value::Null, |_| panic!("guest reached the tray")).is_err());
-        let host = Arc::new(NativeHost { guest: Some(guest) });
+        assert!(guest.send(1, "tray_awake", Value::Null, |_| panic!("guest reached the tray")).is_err());
+        let host = Arc::new(NativeHost { guest: Some(guest), ..Default::default() });
         assert!(futures::executor::block_on(host.read_text_file("/etc/passwd".into())).is_err());
     }
 
@@ -894,12 +1081,13 @@ mod tests {
         let guest = target::Guest {
             id: "guest".into(),
             generation: 2,
-            request: Arc::new(|_, _, _| panic!("the stale offer reached the relay")),
-            send: Arc::new(|_, _| panic!("the stale offer reached the relay")),
+            revision: Arc::new(|| 1),
+            request: Arc::new(|_, _, _, _| panic!("the stale offer reached the relay")),
+            send: Arc::new(|_, _, _| panic!("the stale offer reached the relay")),
             outputs: Arc::new(Outputs::default()),
         };
         assert_eq!(
-            guest.call("gsync_turn_off", json!({"profile":"Luna"}), |_, _| panic!("guest reached the host")),
+            guest.call(1, "gsync_turn_off", json!({"profile":"Luna"}), |_, _| panic!("guest reached the host")),
             Err("This action is only available on This PC".into())
         );
     }
@@ -959,20 +1147,23 @@ mod tests {
             include_str!("environments/guard/runtime.rs"),
         ];
         for event in luna_window::event::ALL.iter().filter(|e| **e != luna_window::event::STATE_SAVED) {
-            assert!(senders.iter().any(|s| s.contains(&format!("\"{event}\""))), "{event} is sent nowhere");
+            assert!(
+                event == &luna_window::event::CORE_STATE || senders.iter().any(|s| s.contains(&format!("\"{event}\""))),
+                "{event} is sent nowhere"
+            );
         }
         // The window's own, from here.
         assert!(include_str!("native.rs").contains("emit::to_ui(luna_window::event::STATE_SAVED,"));
         // The desktop's, by their names in the window crate.
         let desktop = include_str!("native/desktop.rs");
         for (name, event) in [
-            ("OPEN_CHAT", luna_window::desktop::event::OPEN_CHAT),
             ("UPDATE_PROGRESS", luna_window::desktop::event::UPDATE_PROGRESS),
             ("GPU_HINT", luna_window::desktop::event::GPU_HINT),
             ("GSYNC_OFFER", luna_window::desktop::event::GSYNC_OFFER),
         ] {
             assert!(desktop.contains(&format!("emit::to_ui(event::{name},")), "{event} is sent nowhere");
         }
+        assert!(include_str!("native/environments.rs").contains("click.open_chat(inbox,"));
         assert_eq!(luna_window::desktop::event::ALL.len(), 4);
         // The status bar's: the core's power state reaches it through the
         // core's events, the CLI status from this process.
@@ -1005,9 +1196,9 @@ mod tests {
     /// and is not even taken while none is.
     #[test]
     fn a_sessions_output_goes_to_its_sink_and_nothing_else_comes_in_but_what_the_window_takes() {
-        assert!(wanted(luna_window::event::CORE_STATE));
-        assert!(!wanted("agents://changed"));
-        assert!(!wanted(luna_window::event::PTY_OUTPUT), "no sink routed");
+        assert!(luna_window::event::wants(luna_window::event::CORE_STATE));
+        assert!(!luna_window::event::wants("agents://changed"));
+        assert!(!luna_window::event::wants(luna_window::event::PTY_OUTPUT), "PTY output bypasses the inbox");
         let outputs = Outputs::default();
         let (a, b) = (Arc::new(Pane(Mutex::default(), true, Mutex::default())), Arc::new(Pane(Mutex::default(), false, Mutex::default())));
         outputs.route("a", Some(a.clone()));
@@ -1136,6 +1327,7 @@ mod tests {
             left_only: 0,
             stopped_for_update: false,
             refused: Some("elevated".into()),
+            guest: None,
         };
         for (state, seen) in [
             ("starting", Seen::Starting),

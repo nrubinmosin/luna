@@ -23,14 +23,13 @@ pub use editor::StatusKind;
 pub use view::Next;
 pub use view::{LibraryPanel, Sel};
 
-use crate::host::Host;
+use crate::host::Attachment;
 use crate::panels::{Provider, ask, cmd};
 use gpui::{Context, Task};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 /// Every account, in a reach.
 pub const ALL: &str = "all";
@@ -579,7 +578,7 @@ impl SyncReport {
 /// it: each answers the overview after the change, which is kept unless an
 /// answer to a later command came first.
 pub struct Library {
-    host: Arc<dyn Host>,
+    host: Attachment,
     pub overview: Option<Overview>,
     /// Why the last command failed.
     pub error: Option<String>,
@@ -592,7 +591,7 @@ pub struct Library {
 
 impl Library {
     /// Asks for the overview at once.
-    pub fn new(host: Arc<dyn Host>, cx: &mut Context<Self>) -> Library {
+    pub(crate) fn new(host: Attachment, cx: &mut Context<Self>) -> Library {
         let mut library = Library { host, overview: None, error: None, pending: 0, sync: SyncState::Idle, asked: 0, shown: 0 };
         let read = library.run(cmd::LIBRARY_OVERVIEW, json!({}), cx);
         cx.spawn(async move |this, cx| {

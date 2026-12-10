@@ -2,9 +2,8 @@
 //! (src/shared/lib/notify.ts) as Tauri's notification plugin sends it: a
 //! Windows toast on `tauri-winrt-notification`, a macOS notification on
 //! `notify-rust`, the crates the plugin is built on. A click on one calls the
-//! window back (`on_click`) with the chat it is about, if any, and the window
-//! brings itself up and opens that chat, as lib.rs does with the plugin's
-//! `chatId`.
+//! window back (`on_click`) with the chat and the attachment that showed
+//! it. The window brings itself up, and opens the chat only on that attachment.
 //!
 //! On Windows the toast goes out under the app's AUMID (`desktop::identifier`),
 //! the one the installer gives the Start-menu shortcut: Windows shows a toast
@@ -26,6 +25,7 @@
 //! macOS picks the sender. Linux, which Luna does not support, shows the
 //! notification and reports no click.
 
+use luna_window::desktop::ToastClick;
 use std::sync::{Arc, Mutex};
 
 /// One notification, as the page sends it.
@@ -33,19 +33,18 @@ use std::sync::{Arc, Mutex};
 pub struct Notice {
     pub title: String,
     pub body: String,
-    /// The chat it is about: a click opens it.
-    pub chat_id: Option<String>,
+    pub click: ToastClick,
     /// With the system's own notification sound (the page's sound setting).
     pub sound: bool,
 }
 
-type OnClick = Arc<dyn Fn(Option<String>) + Send + Sync>;
+type OnClick = Arc<dyn Fn(ToastClick) + Send + Sync>;
 
 static ON_CLICK: Mutex<Option<OnClick>> = Mutex::new(None);
 
-/// What a click on a notification does: `f` gets the chat id it carried. Set
+/// What a click on a notification does: `f` gets the token it carried. Set
 /// once, before the first notification; it runs on a thread of its own.
-pub fn on_click(f: impl Fn(Option<String>) + Send + Sync + 'static) {
+pub fn on_click(f: impl Fn(ToastClick) + Send + Sync + 'static) {
     *ON_CLICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
 }
 
@@ -131,7 +130,7 @@ pub fn show(notice: Notice) -> Result<(), String> {
         use tauri_winrt_notification::{Duration, Sound, Toast};
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let id = exe.parent().and_then(app_id).unwrap_or(Toast::POWERSHELL_APP_ID);
-        let chat = notice.chat_id;
+        let activate = notice.click.activation(clicked);
         // As notify-rust builds it: the title, no subtitle, the body; the
         // system's sound or none. Windows calls `on_activated` on a thread of
         // its own, and only if the toast is acted on; nothing waits for it.
@@ -142,9 +141,7 @@ pub fn show(notice: Notice) -> Result<(), String> {
             .sound(notice.sound.then_some(Sound::Default))
             .duration(Duration::Short)
             .on_activated(move |action| {
-                if toast_clicked(action.as_deref()) {
-                    clicked(chat.clone());
-                }
+                activate(action.as_deref());
                 Ok(())
             })
             .show()
@@ -168,11 +165,11 @@ pub fn show(notice: Notice) -> Result<(), String> {
                 drop(handle);
                 return Ok(());
             };
-            let chat = notice.chat_id;
+            let activate = notice.click.activation(clicked);
             let spawned = std::thread::Builder::new().name("notification".into()).spawn(move || {
                 let _ = handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
                     if matches!(response, notify_rust::NotificationResponse::Default) {
-                        clicked(chat.clone());
+                        activate(None);
                     }
                 });
                 waiters().done(id);
@@ -185,27 +182,20 @@ pub fn show(notice: Notice) -> Result<(), String> {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = notice.chat_id;
+            let _ = notice.click;
             n.show().map(drop).map_err(|e| e.to_string())
         }
     }
-}
-
-/// Whether a toast's activation is a click on the toast itself, which opens
-/// its chat: Windows names no action then. Its buttons name theirs.
-#[cfg(any(windows, test))]
-fn toast_clicked(action: Option<&str>) -> bool {
-    action.is_none()
 }
 
 /// Calls the window back (`on_click`) for a click on a notification about
 /// `chat`. Taken out of the lock first: the callback runs without it, and a
 /// panic in it stays on this side of the OS's call.
 #[cfg(any(windows, target_os = "macos", test))]
-fn clicked(chat: Option<String>) {
+fn clicked(click: ToastClick) {
     let f = ON_CLICK.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(f) = f {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(chat)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(click)));
     }
 }
 
@@ -229,17 +219,17 @@ mod tests {
 
     #[test]
     fn a_click_on_the_toast_opens_its_chat_and_its_buttons_do_not() {
-        assert!(toast_clicked(None));
-        assert!(!toast_clicked(Some("snooze")));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         on_click(move |chat| log.lock().unwrap().push(chat));
-        clicked(Some("chat-1".into()));
-        clicked(None);
-        assert_eq!(*seen.lock().unwrap(), [Some("chat-1".to_string()), None]);
+        let click = ToastClick { generation: 7, chat_id: Some("chat-1".into()) };
+        let activate = click.clone().activation(clicked);
+        activate(Some("snooze"));
+        activate(None);
+        assert_eq!(*seen.lock().unwrap(), [click]);
         // A callback that panics is contained.
         on_click(|_| panic!("the window's callback panicked"));
-        clicked(None);
+        activate(None);
         *ON_CLICK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 

@@ -1,5 +1,10 @@
 # Accounts
 
+The accounts list belongs to the selected target. A Docker environment
+keeps its accounts in its own volume. Create or sign into guest accounts
+while attached to that environment. Accounts on **This PC** are not shared
+with it.
+
 ## Account folders
 
 An account is a folder under one root, by default `Documents/luna-accounts`,

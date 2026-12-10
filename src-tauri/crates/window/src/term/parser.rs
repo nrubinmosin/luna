@@ -38,7 +38,7 @@ use alacritty_terminal::term::{Config, Osc52, Term};
 use alacritty_terminal::vte::ansi::Processor;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -61,6 +61,7 @@ pub(super) fn note_history(term: &Term<Listener>, truncated: &AtomicBool) {
 /// times what a CLI writes in a second. Past it, output is dropped. The tests
 /// reach a smaller one.
 pub const OUTPUT_MAX: usize = if cfg!(test) { 1 << 20 } else { 16 << 20 };
+const PIECES_MAX: usize = 4096;
 
 /// The most bytes of replies to the program waiting for the window's thread.
 pub const REPLIES_MAX: usize = 1 << 20;
@@ -85,7 +86,7 @@ pub enum UiMsg {
     Wake,
     /// A reply to the program's query, and what it counts against
     /// `REPLIES_MAX` until the pane has taken it (`Parser::took_reply`).
-    Reply(Event, usize),
+    Reply(Event, usize, Option<u64>),
     /// Output was missed after the backlog of the attach `Parser::hold`
     /// numbered so: what comes is held, not parsed, until the pane starts
     /// over.
@@ -96,6 +97,7 @@ pub enum UiMsg {
 #[derive(Default)]
 struct Budget {
     output: AtomicUsize,
+    pieces: AtomicUsize,
     output_dropped: AtomicUsize,
     replies: AtomicUsize,
     replies_dropped: AtomicUsize,
@@ -140,6 +142,7 @@ pub struct Listener {
     tx: UnboundedSender<UiMsg>,
     quiet: Arc<AtomicBool>,
     budget: Arc<Budget>,
+    relay: Arc<AtomicU64>,
 }
 
 impl EventListener for Listener {
@@ -152,7 +155,8 @@ impl EventListener for Listener {
         if self.quiet.load(Ordering::Acquire) || !Budget::take(&self.budget.replies, &self.budget.replies_dropped, cost, REPLIES_MAX) {
             return;
         }
-        let _ = self.tx.unbounded_send(UiMsg::Reply(event, cost));
+        let relay = self.relay.load(Ordering::Acquire);
+        let _ = self.tx.unbounded_send(UiMsg::Reply(event, cost, (relay != 0).then_some(relay)));
     }
 }
 
@@ -167,7 +171,8 @@ pub fn new_term(listener: Listener, cols: usize, rows: usize) -> Shared {
 enum Job {
     /// Output, parsed with the program's queries answered; its bytes count
     /// against `OUTPUT_MAX` until parsed.
-    Live(Vec<u8>),
+    Live(Vec<u8>, Option<u64>),
+    Boundary,
     /// Output from before (a backlog) or the pane's own notices: parsed with
     /// no query answered, after any synchronized update the live output left
     /// open is drawn, and with one it leaves open drawn too, still quiet.
@@ -207,6 +212,7 @@ pub struct Sink {
 
 struct SinkState {
     jobs: Option<Sender<Job>>,
+    relay: Option<u64>,
     /// Output held until the start answers, with its offsets; None once it
     /// has.
     held: Option<Vec<Held>>,
@@ -254,8 +260,15 @@ fn cut(end: u64, at: u64, len: usize) -> Cut {
 
 impl OutputSink for Sink {
     fn bytes(&self, data: &[u8], offset: Option<u64>) -> bool {
+        self.bytes_at(data, offset, None)
+    }
+
+    fn bytes_at(&self, data: &[u8], offset: Option<u64>, relay: Option<u64>) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(jobs) = s.jobs.clone() else { return false };
+        if s.relay != relay || data.is_empty() {
+            return true;
+        }
         if let Some(at) = offset {
             if let Some(next) = s.next.filter(|n| *n != at) {
                 let what = if at > next { "missing" } else { "twice" };
@@ -264,6 +277,11 @@ impl OutputSink for Sink {
             s.next = Some(at + data.len() as u64);
         }
         if !Budget::take(&self.budget.output, &self.budget.output_dropped, data.len(), OUTPUT_MAX) {
+            return true;
+        }
+        if self.budget.pieces.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < PIECES_MAX).then_some(n + 1)).is_err() {
+            Budget::release(&self.budget.output, data.len());
+            self.budget.output_dropped.fetch_add(data.len(), Ordering::AcqRel);
             return true;
         }
         if let Some(held) = s.held.as_mut() {
@@ -279,6 +297,7 @@ impl OutputSink for Sink {
             (Some(end), Some(at)) => match cut(end, at, data.len()) {
                 Cut::Before => {
                     Budget::release(&self.budget.output, data.len());
+                    Budget::release(&self.budget.pieces, 1);
                     return true;
                 }
                 Cut::From(i) => {
@@ -289,6 +308,7 @@ impl OutputSink for Sink {
                 // Nothing more is parsed until the pane starts over.
                 Cut::Gap => {
                     Budget::release(&self.budget.output, data.len());
+                    Budget::release(&self.budget.pieces, 1);
                     s.end = None;
                     s.held = Some(Vec::new());
                     let _ = self.tx.unbounded_send(UiMsg::Gap(s.round));
@@ -296,7 +316,7 @@ impl OutputSink for Sink {
                 }
             },
         };
-        jobs.send(Job::Live(data[from..].to_vec())).is_ok()
+        jobs.send(Job::Live(data[from..].to_vec(), relay)).is_ok()
     }
 }
 
@@ -307,12 +327,13 @@ impl Parser {
         let (tx, rx) = unbounded();
         let quiet = Arc::new(AtomicBool::new(false));
         let budget = Arc::new(Budget::default());
-        let listener = Listener { tx: tx.clone(), quiet: quiet.clone(), budget: budget.clone() };
+        let relay = Arc::new(AtomicU64::new(0));
+        let listener = Listener { tx: tx.clone(), quiet: quiet.clone(), budget: budget.clone(), relay: relay.clone() };
         let term = new_term(listener, cols, rows);
         let history_truncated = Arc::new(AtomicBool::new(false));
         let (jobs, work) = channel();
         let woken = Arc::new(AtomicBool::new(false));
-        let state = SinkState { jobs: Some(jobs.clone()), held: None, end: None, round: 0, next: None };
+        let state = SinkState { jobs: Some(jobs.clone()), held: None, end: None, round: 0, next: None, relay: None };
         let sink = Arc::new(Sink { state: Mutex::new(state), budget: budget.clone(), tx: tx.clone() });
         let thread = Thread {
             term: term.clone(),
@@ -322,6 +343,7 @@ impl Parser {
             tx,
             on_parsed: OnParsed::default(),
             budget: budget.clone(),
+            relay,
         };
         let on_parsed = thread.on_parsed.clone();
         let spawned = std::thread::Builder::new().name("luna-term-parser".into()).spawn(move || thread.run(work));
@@ -354,10 +376,15 @@ impl Parser {
     /// Holds the output that comes from now until `attach` or `attach_at`,
     /// and drops any held for a start that was never answered (its core
     /// went away): the attach's number.
-    pub fn hold(&self) -> u64 {
+    pub fn hold_at(&self, relay: Option<u64>) -> u64 {
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.relay != relay {
+            let _ = self.jobs.send(Job::Boundary);
+            s.relay = relay;
+        }
         if let Some(held) = s.held.replace(Vec::new()) {
             Budget::release(&self.budget.output, held.iter().map(|h| h.data.len()).sum());
+            Budget::release(&self.budget.pieces, held.len());
         }
         s.end = None;
         s.next = None;
@@ -375,6 +402,7 @@ impl Parser {
     pub fn attach_at(&self, before: Vec<u8>, live: Vec<u8>, end: u64) -> bool {
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
         let held = s.held.take().unwrap_or_default();
+        let pieces = held.len();
         let total: usize = held.iter().map(|h| h.data.len()).sum();
         let (mut kept, mut dropped, mut boundary) = (Vec::new(), 0, Some(end));
         for Held { mut data, offset } in held {
@@ -394,6 +422,7 @@ impl Parser {
                     }
                     Cut::Gap => {
                         Budget::release(&self.budget.output, total);
+                        Budget::release(&self.budget.pieces, pieces);
                         s.held = Some(Vec::new());
                         return false;
                     }
@@ -401,6 +430,7 @@ impl Parser {
             }
         }
         Budget::release(&self.budget.output, dropped);
+        Budget::release(&self.budget.pieces, pieces - kept.len());
         log::info!("terminal attached at {end}: {dropped} bytes held were in the backlog, {} chunks go after it", kept.len());
         s.end = boundary;
         if !before.is_empty() {
@@ -408,10 +438,11 @@ impl Parser {
         }
         if !live.is_empty() {
             self.budget.output.fetch_add(live.len(), Ordering::AcqRel);
-            let _ = self.jobs.send(Job::Live(live));
+            self.budget.pieces.fetch_add(1, Ordering::AcqRel);
+            let _ = self.jobs.send(Job::Live(live, s.relay));
         }
         for chunk in kept {
-            let _ = self.jobs.send(Job::Live(chunk));
+            let _ = self.jobs.send(Job::Live(chunk, s.relay));
         }
         true
     }
@@ -431,10 +462,11 @@ impl Parser {
         }
         if keep_held {
             for chunk in held {
-                let _ = self.jobs.send(Job::Live(chunk.data));
+                let _ = self.jobs.send(Job::Live(chunk.data, s.relay));
             }
         } else {
             Budget::release(&self.budget.output, held.iter().map(|h| h.data.len()).sum());
+            Budget::release(&self.budget.pieces, held.len());
         }
     }
 
@@ -457,7 +489,8 @@ impl Parser {
     #[cfg(test)]
     pub fn feed(&self, bytes: &[u8]) {
         self.budget.output.fetch_add(bytes.len(), Ordering::AcqRel);
-        let _ = self.jobs.send(Job::Live(bytes.to_vec()));
+        self.budget.pieces.fetch_add(1, Ordering::AcqRel);
+        let _ = self.jobs.send(Job::Live(bytes.to_vec(), None));
     }
 
     /// Calls `f` on the parser thread once everything sent before is parsed.
@@ -489,6 +522,7 @@ impl Drop for Parser {
 
 /// The parser thread's own.
 struct Thread {
+    relay: Arc<AtomicU64>,
     term: Shared,
     history_truncated: Arc<AtomicBool>,
     quiet: Arc<AtomicBool>,
@@ -530,9 +564,17 @@ impl Thread {
                 },
             };
             let woke = match job {
-                Job::Live(b) => {
+                Job::Live(b, relay) => {
                     Budget::release(&self.budget.output, b.len());
+                    Budget::release(&self.budget.pieces, 1);
+                    self.relay.store(relay.unwrap_or(0), Ordering::Release);
                     !self.parse(&mut parser, &mut osc, &b, false) || self.wake()
+                }
+                Job::Boundary => {
+                    self.end_sync_as(&mut parser, true);
+                    parser = Processor::new();
+                    osc = OscCap::default();
+                    true
                 }
                 Job::Quiet(b) => self.quiet(&mut parser, &mut osc, &b),
                 // Whoever waits for the parse to get here sees what was
@@ -691,6 +733,52 @@ pub fn answer_color(palette: &TermPalette, term: &Shared, index: usize) -> alacr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replacement_relay_cannot_feed_the_same_panes_old_output_or_reply() {
+        let (parser, mut messages) = Parser::start(80, 24);
+        let sink = parser.sink();
+        parser.hold_at(Some(1));
+        assert!(parser.attach_at(Vec::new(), Vec::new(), 0));
+        assert!(sink.bytes_at(b"\x1b[5n", Some(0), Some(1)));
+        parser.settle();
+        parser.hold_at(Some(2));
+        assert!(sink.bytes_at(b"\x1b[5n", Some(4), Some(1)));
+        assert!(sink.bytes_at(b"\x1b[5n", Some(4), Some(2)));
+        assert!(parser.attach_at(Vec::new(), Vec::new(), 4));
+        parser.settle();
+        let mut origins = Vec::new();
+        while let Ok(message) = messages.try_recv() {
+            if let UiMsg::Reply(_, _, relay) = message {
+                origins.push(relay);
+            }
+        }
+        assert_eq!(origins, [Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn live_and_held_pieces_share_a_count_limit_even_when_bytes_fit() {
+        let (parser, _messages) = Parser::start(80, 24);
+        let (release, wait) = channel();
+        parser.mark(move || {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+        });
+        let sink = parser.sink();
+        for _ in 0..PIECES_MAX / 2 {
+            assert!(sink.bytes(b"x", None));
+        }
+        parser.hold_at(None);
+        for _ in 0..PIECES_MAX {
+            assert!(sink.bytes(b"", None));
+            assert!(sink.bytes(b"x", None));
+        }
+        assert_eq!(parser.budget.pieces.load(Ordering::Acquire), PIECES_MAX);
+        assert_eq!(parser.budget.output.load(Ordering::Acquire), PIECES_MAX);
+        assert!(parser.attach_at(Vec::new(), Vec::new(), 0));
+        release.send(()).unwrap();
+        parser.settle();
+        assert_eq!(parser.budget.pieces.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn an_osc_payload_is_cut_and_still_ends() {

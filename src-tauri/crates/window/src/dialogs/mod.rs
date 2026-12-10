@@ -12,9 +12,9 @@
 //! The layer starts below the title bar, as the panels' does, so the window's
 //! own buttons stay in reach.
 
-mod choice;
+pub(crate) mod choice;
 mod crash;
-mod create;
+pub(crate) mod create;
 mod delete;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
@@ -325,6 +325,10 @@ impl DialogLayer {
             _ => {}
         }
     }
+}
+
+pub(crate) fn valid_docker_ask(payload: &serde_json::Value) -> bool {
+    <docker_guard::Ask as serde::Deserialize>::deserialize(payload).is_ok_and(|ask| ask.valid_wire())
 }
 
 pub(crate) fn docker_ask(payload: serde_json::Value, cx: &mut App) {

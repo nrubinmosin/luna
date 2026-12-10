@@ -74,6 +74,31 @@ If a destination closes before taking its pending bytes, the relay records
 that failure but still drains the other direction within the same deadline.
 Closing the relay does not ask the core to stop. Active sessions remain on
 the guest core and can be reattached using the usual session backlog.
+Quit while attached to a guest closes the relay and leaves both cores alone.
+
+### Selecting the core
+
+The window owns the selection and only attaches to one core at a time.
+Before switching, it flushes the old target's chat list and editor drafts.
+This PC keeps the existing native files and legacy import. Guest workspace
+files and drafts use the registry's stable environment ID. On a target
+change the window rebuilds the session models in place, retaining its
+theme and placement. Old callbacks retain their original host binding.
+Settings reads the last committed registry even while the driver holds
+its writer lock, so the route back to This PC does not disappear during
+an inspection.
+
+For a guest the driver checks the local Docker engine and the owned
+container, then supplies a piped Docker exec child without a terminal.
+The host drains bounded stderr concurrently and closes and reaps this
+child on a failed hello, lost link, or switch. Guest PIDs do not take part
+in the host's discovery, elevation or replacement decisions. The guest
+hello checks its revision, exact app version, core fingerprint, flavor,
+platform and environment ID before either side sends session work.
+Reconnection repeats the same checks, then uses the existing pane
+attachment and backlog. It does not install or replace the guest core.
+Docker guard questions belong to the selected environment and their
+answers go back only on the relay that delivered them.
 
 ## The crate and its host
 

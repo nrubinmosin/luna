@@ -122,10 +122,10 @@ pub(super) fn start(mailbox: Mailbox) {
     });
     // A click on a notification brings the window up, from the tray if need
     // be, and one about a chat opens that chat in it.
-    notify::on_click(|chat| {
+    notify::on_click(|click| {
         request(Request::Show);
-        if let Some(chat_id) = chat {
-            crate::emit::to_ui(event::OPEN_CHAT, json!({ "chatId": chat_id }));
+        if let Some(inbox) = WINDOW.get() {
+            super::environments::notification_click(inbox, click);
         }
     });
     let actions = tray::Actions {
@@ -241,7 +241,7 @@ pub(super) fn finish(way: Way, leaving: crate::lifecycle::Leaving) {
     match way {
         Way::Quit => {
             crate::lifecycle::exiting(crate::lifecycle::QUIT_REASON);
-            if !ending {
+            if !ending && super::environments::native_selected() {
                 crate::corelink::shut_down();
             }
         }
@@ -346,12 +346,21 @@ impl luna_window::Desktop for NativeHost {
     }
 
     fn notify(&self, n: Notice) -> Result<(), String> {
-        let notice = notify::Notice { title: n.title, body: n.body, chat_id: n.chat_id, sound: n.sound };
+        if self.guest.is_some() || self.check_current().is_err() {
+            return Ok(());
+        }
+        let notice = notify::Notice {
+            title: n.title,
+            body: n.body,
+            click: luna_window::desktop::ToastClick { generation: self.generation, chat_id: n.chat_id },
+            sound: n.sound,
+        };
         // Elsewhere the call stays as it was: macOS wants its notifications
         // from the main run loop, and the re-entry seen is Windows COM's.
         #[cfg(windows)]
         {
-            queue_toast(move || notify::show(notice))
+            let generation = self.generation;
+            queue_toast(move || if super::environments::current(generation) { notify::show(notice) } else { Ok(()) })
         }
         #[cfg(not(windows))]
         {
@@ -378,7 +387,7 @@ impl luna_window::Desktop for NativeHost {
     }
 
     fn pick(&self, pick: Pick, parent: Option<&dyn Parent>) -> LocalPending<Option<PathBuf>> {
-        if self.guest.is_some() {
+        if self.guest.is_some() || self.check_current().is_err() {
             return Box::pin(async { Err("The system picker only selects folders and files on This PC".into()) });
         }
         let ask = dialog::Ask {
@@ -394,7 +403,15 @@ impl luna_window::Desktop for NativeHost {
             PickKind::Folder => Box::pin(dialog::folder_async(&ask, parent)),
             PickKind::File => Box::pin(dialog::file_async(&ask, parent)),
         };
-        Box::pin(async move { Ok(picked.await) })
+        let generation = self.generation;
+        Box::pin(async move {
+            let result = picked.await;
+            if super::environments::current(generation) {
+                Ok(result)
+            } else {
+                Err("the core attachment changed".into())
+            }
+        })
     }
 
     fn placement(&self, displays: &[Screen], min: (f64, f64)) -> Option<Placement> {

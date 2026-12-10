@@ -1,5 +1,10 @@
 # Chats
 
+New chats run on the target selected under **Settings → General →
+Environments**. A Docker environment uses its own projects, accounts and
+chat list. Switching back brings back that target's saved workspace and
+reattaches panes to sessions still running there.
+
 ## Session Properties
 
 Choose **Properties…** from the pane's **…** menu or the chat row's context

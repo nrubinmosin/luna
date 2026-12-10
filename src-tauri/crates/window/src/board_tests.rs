@@ -122,6 +122,141 @@ impl W<'_> {
     }
 }
 
+#[gpui::test]
+fn environments_keep_identical_ids_in_separate_workspaces(cx: &mut TestAppContext) {
+    let state = demo::kept(&demo::chats_state(1, true));
+    let mut w = open(cx, state.clone());
+    let host = FakeHost::new();
+    host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    host.answer(cmd::CORE_STATE, up());
+    host.answer(cmd::WINDOW_STATE, state);
+    host.answer(cmd::LIST_ACCOUNTS, json!([]));
+    let shell = w.models.shell.clone();
+    let guest = w.cx.update(|_, cx| {
+        let guest = Models::with_shell(host, shell, cx);
+        crate::begin(&guest, cx);
+        guest
+    });
+    w.cx.run_until_parked();
+    let pc = w.state();
+    let guest_state = guest.workspace.read_with(w.cx, |v, _| v.state.clone());
+    assert_eq!(pc.chats().map(|c| &c.id).collect::<Vec<_>>(), guest_state.chats().map(|c| &c.id).collect::<Vec<_>>());
+    guest.workspace.update(w.cx, |v, cx| v.set_layout(2, cx));
+    assert_eq!(w.state().layout(), 1);
+    assert_eq!(guest.workspace.read_with(w.cx, |v, _| v.state.layout()), 2);
+}
+
+#[gpui::test]
+fn failed_environment_switch_unfreezes_the_original_workspace(cx: &mut TestAppContext) {
+    let kept = demo::kept(&demo::chats_state(1, true));
+    let mut w = open_as(cx, kept, up(), json!([]), |host| {
+        host.answer(cmd::FLUSH_WINDOW_STATE, json!({"seq":999}));
+        host.answer(
+            panels_cmd::ENVIRONMENT_LIST,
+            json!({
+                "revision":0, "activeId":null, "canCreate":true,
+                "environments":[{"id":"test","name":"work"}]
+            }),
+        );
+        host.fail(panels_cmd::ENVIRONMENT_SELECT, Some("Test switch refused"));
+    });
+    let before = w.state();
+    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+    w.cx.run_until_parked();
+    w.cx.update(|window, cx| assert!(crate::panels::drive("environment", "attach work", window, cx)));
+    w.cx.run_until_parked();
+    assert_eq!(w.host.calls_of(panels_cmd::ENVIRONMENT_SELECT).len(), 1);
+    assert!(!w.models.workspace.read_with(w.cx, |v, _| v.frozen()));
+    assert_eq!(w.state().chats().count(), before.chats().count());
+}
+
+#[gpui::test]
+fn stale_queued_events_do_not_open_a_chat_on_the_next_attachment(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mut w = chats(cx, 1);
+    let before = w.state().active.clone();
+    let id = w.state().chats().find(|c| before.as_deref() != Some(c.id.as_str())).unwrap().id.clone();
+    let attachment = Arc::new(AtomicU64::new(8));
+    let guard = attachment.clone();
+    let open = crate::desktop::event::OPEN_CHAT;
+    assert!(w.mailbox.trusted_scoped_event(open, json!({"chatId":id}), move || guard.load(Ordering::Acquire) == 8));
+    assert!(w.mailbox.scoped_event(event::STATE_SAVED, json!({"seq":999,"error":null}), 128, {
+        let guard = attachment.clone();
+        move || guard.load(Ordering::Acquire) == 8
+    }));
+    attachment.store(9, Ordering::Release);
+    w.cx.run_until_parked();
+    assert_eq!(w.state().active, before);
+    assert!(w.models.workspace.read_with(w.cx, |v, _| v.saved_sequence()) < 999);
+
+    // A native non-coalescible event behind the guest quota still reaches
+    // the real inbox pump and changes the workspace.
+    for _ in 0..256 {
+        assert!(w.mailbox.scoped_event(event::STATE_SAVED, Value::Null, 0, || false));
+    }
+    assert!(!w.mailbox.scoped_event(event::STATE_SAVED, Value::Null, 0, || false));
+    assert!(w.mailbox.native_event((9, 1), open, json!({"chatId":id}), || true));
+    w.cx.run_until_parked();
+    assert_eq!(w.state().active.as_deref(), Some(id.as_str()));
+}
+
+#[gpui::test]
+fn a_toast_callback_cannot_open_an_identically_named_chat_after_a_round_trip(cx: &mut TestAppContext) {
+    use crate::desktop::ToastClick;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mut w = chats(cx, 1);
+    let before = w.state().active.clone();
+    let id = w.state().chats().find(|c| before.as_deref() != Some(c.id.as_str())).unwrap().id.clone();
+    let attachment = Arc::new(AtomicU64::new(8));
+    let inbox = w.mailbox.clone();
+    let display = |generation| {
+        let attachment = attachment.clone();
+        let inbox = inbox.clone();
+        ToastClick { generation, chat_id: Some(id.clone()) }.activation(move |click| {
+            let attachment = attachment.clone();
+            click.open_chat(&inbox, move |origin| {
+                let selected = attachment.load(Ordering::Acquire);
+                selected.is_multiple_of(2) && selected == origin
+            });
+        })
+    };
+    let old_toast = display(8);
+    old_toast(None); // A click admitted just before the switch.
+    attachment.store(9, Ordering::Release);
+    old_toast(None);
+    attachment.store(10, Ordering::Release);
+    old_toast(None); // A click on a toast left in the notification center.
+    w.cx.run_until_parked();
+    assert_eq!(w.state().active, before);
+    display(10)(None);
+    w.cx.run_until_parked();
+    assert_eq!(w.state().active.as_deref(), Some(id.as_str()));
+}
+
+#[gpui::test]
+fn settings_returns_to_this_pc_when_its_registry_cannot_be_read(cx: &mut TestAppContext) {
+    let w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+        host.answer(cmd::FLUSH_WINDOW_STATE, json!({"seq":999}));
+        host.answer(
+            panels_cmd::ENVIRONMENT_LIST,
+            json!({
+                "revision":7,"activeId":"guest","canCreate":false,"environments":[],"registryError":"unreadable registry"
+            }),
+        );
+        host.answer(
+            panels_cmd::ENVIRONMENT_SELECT,
+            json!({
+                "revision":8,"activeId":null,"canCreate":false,"environments":[],"registryError":"unreadable registry"
+            }),
+        );
+    });
+    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+    w.cx.run_until_parked();
+    w.cx.update(|window, cx| assert!(crate::panels::drive("environment", "attach this-pc", window, cx)));
+    w.cx.run_until_parked();
+    assert_eq!(w.host.calls_of(panels_cmd::ENVIRONMENT_SELECT), [json!({"id":null,"expectedRevision":7})]);
+}
+
 /// The core up anew: another pid, a newer revision (a core replaced).
 fn replaced(revision: u64) -> Value {
     let mut core = demo::core();

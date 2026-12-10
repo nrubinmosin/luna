@@ -206,8 +206,34 @@ handler. Guest output does not share the native output sinks. Explicit text
 paste is allowed, but file and image paste and file drops are unavailable.
 The host chooses this policy from the inspected attachment, not from an
 event or a path sent by the guest. An old NVIDIA sync offer cannot turn
-off the host's setting while a guest is selected. The link's generation and event
-allowlist are the responsibility of the attachment transport.
+off the host's setting while a guest is selected.
+
+The host checks ownership against the registry and local engine before
+starting the relay. The guest hello's environment ID, revision, platform,
+flavor, version and fingerprint are consistency checks, not authorization.
+The two sides refuse work on mismatch. The host can close and reap only
+its own Docker CLI child. No reported guest PID reaches a host process
+lookup, termination, or native installer hold.
+
+The window accepts only typed terminal, helper, removal, CLI, account
+health and Docker approval question events from a guest. It accepts a
+question only for the selected environment and stamps the relay revision
+itself. An answer cannot go to a different or reconnected relay and never
+runs the command on the host. Notifications, file opens, update events,
+power events and lifecycle events are not accepted. The reader bounds the
+frame, the event and terminal output sizes. The mailbox bounds queued
+events by bytes and count, and checks their attachment again at delivery.
+PTY sinks belong to their attachment. Replies must correspond to pending
+requests, whose count is bounded and whose original transport is closed
+on switch. Native and guest dispatch do not fall back to each other's
+connection. A window workflow keeps the attachment that supplied its
+inputs through checks, writes, confirmations and delayed retries. An
+explicit recovery can act on durable rows read from a new attachment,
+but a delayed action cannot inherit that attachment. Native desktop
+toasts carry the target generation they were shown for, checked on
+activation and again on delivery. Checks cover wrong-version hello, a
+stalled or dead relay, a queued request on an old attachment, forged
+desktop events and reuse of a session ID in another workspace.
 
 The Linux guest's `luna relay` is a stdio transport for an already authorized
 guest exec. It opens no listener and uses no discovery credential. Its
@@ -844,9 +870,12 @@ as it did previously. The warning does not block downloads.
 ### B8. Host provisioner and guest to the Docker Desktop engine
 
 The [Docker driver](../architecture/docker-environments.md) owns the
-management container and volume. It exposes no MCP tool or window command
-in this slice. Its only guest IPC probe is B2's bounded Welcome, checked for
-version and fingerprint. The guest relay keeps B2's local OS peer checks.
+management container and volume. Settings lists owned environments and can
+create or select one in the Windows x64 test flavor. No MCP tool exposes
+these operations. The B2 relay is long-lived, keeps the guest's OS peer
+checks, and validates identity before session calls. Its bounded event
+and reply paths are scoped to one attachment. The host can return to
+This PC even if the registry is unreadable.
 The host neither opens a guest Unix socket nor uses a guest PID in a local
 process operation.
 
@@ -856,15 +885,15 @@ process operation.
 | T, E | A replacement container grants additional mounts, user privileges or host namespaces | mitigated: exact selected image ID, named volume path and socket source, two mounts only, expected user and groups, all capabilities dropped, no-new-privileges and private namespaces, checked against daemon inspection before use |
 | T, D | A volume is swapped between lookup and allocation, or a crash leaves a partial tree or executable | mitigated: create a stopped holder with copy-up disabled, verify the volume through the holder, and start the socketless initializer by ID. Its verified mount stays pinned through management-container creation. The initializer adds only missing directories, and the executable installer hash-checks before a no-replace rename. Tests cover a replacement after lookup, a partial tree, and retries after recording the container ID, after seed removal, and after installing the executable. Residual: before pinning there is no Docker volume ID, so a replacement indistinguishable by name, labels, creation stamp and mount metadata is not detectable. |
 | I, E | Host account or Docker configuration leaks into the guest, or a CLI launch chooses someone else's Docker | mitigated: B4's guest identity is unprivileged, and the host CLI uses absolute argv, protected Program Files, a known working directory and no inherited environment or user Docker configuration. B5's accounts for both providers stay under the guest volume's own `luna/accounts`, without a configurable override or a host account mount |
-| D | A Docker CLI operation hangs or floods host pipes | mitigated: driver and fixture operations cap both pipes and use one deadline to finish the process and its pipes. A kill-on-close Windows job also ends descendants retaining pipes after the leader exits. Long-lived relay supervision belongs to the window transport. |
-| T, I, E | A guest with the socket behaves as an independent Docker client | accepted design limit: the socket authorizes more than the management container can do by itself, including access to other resources and Docker-shared host files. The engine is trusted. The driver cannot serialize external Docker clients or treat guest volume files as host authority. Guest-to-window event filtering and the CLI guard are not implemented here |
+| D | A Docker CLI operation hangs or floods host pipes | mitigated: short operations bound both pipes and share a deadline. A canceled attach cannot start the container after inspection. The long-lived relay bounds its hello and stderr and is canceled on detach. The Windows job contains the local relay and its descendants before any can run, including descendants retaining pipes after the leader exits. |
+| T, I, E | A guest with the socket behaves as an independent Docker client | accepted design limit: the socket authorizes more than the management container can do by itself, including access to other resources and Docker-shared host files. The engine is trusted. The driver cannot serialize external Docker clients or treat guest volume files as host authority. B2 filters guest-to-window events and binds guard approval answers to their originating relay. |
 
 On Windows with WSL 2, Docker Desktop has no File sharing list. A client
 holding the socket can bind-mount from any Windows drive and from WSL
 distribution files available to the engine. On Docker VMM only configured
-Windows shares are reachable. The separate environment guard slice is
-responsible for asking for confirmation before an outside-work bind on
-either backend. That protection depends on the provider's CLI hook
+Windows shares are reachable. The guest's pre-tool guard asks for
+confirmation before an outside-work bind on either backend.
+That protection depends on the provider's CLI hook
 coverage. It does not cover direct socket use or Docker commands hidden
 inside scripts the guard does not see.
 

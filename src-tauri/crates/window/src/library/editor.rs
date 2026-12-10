@@ -17,12 +17,11 @@
 //! it (the tray's Quit or Restart window) offers it at the next open.
 
 use super::{Draft, Entry, Library, LibraryFile, Written};
-use crate::host::Host;
+use crate::host::Attachment;
 use crate::panels::{ask, cmd};
 use gpui::{App, AppContext, Context, Entity, Subscription, Task, Window};
 use gpui_component::input::{EditorState, InputEvent};
 use serde_json::json;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -30,7 +29,7 @@ use std::time::Duration;
 const CHECK_AFTER: Duration = Duration::from_millis(250);
 
 pub struct EditorDoc {
-    host: Arc<dyn Host>,
+    host: Attachment,
     library: Entity<Library>,
     pub entry: Entry,
     pub state: Entity<EditorState>,
@@ -61,8 +60,8 @@ pub struct EditorDoc {
 impl EditorDoc {
     /// Opens `entry`; with `draft`, its text in place of the file's once the
     /// file is read, bound to what the draft was read from.
-    pub fn new(
-        host: Arc<dyn Host>,
+    pub(super) fn new(
+        host: Attachment,
         library: Entity<Library>,
         entry: Entry,
         draft: Option<Draft>,
@@ -320,14 +319,14 @@ impl EditorDoc {
 }
 
 /// Keeps `draft` with the host, in place of any kept.
-fn keep(host: &Arc<dyn Host>, draft: Draft) {
+fn keep(host: &Attachment, draft: Draft) {
     if let Err(e) = host.send(cmd::SET_LIBRARY_DRAFT, json!({ "draft": draft })) {
         log::warn!("set_library_draft: {e}");
     }
 }
 
 /// Forgets the draft kept under `id`; one kept since under another stays.
-pub(super) fn forget(host: &Arc<dyn Host>, id: &str) {
+pub(super) fn forget(host: &Attachment, id: &str) {
     if let Err(e) = host.send(cmd::SET_LIBRARY_DRAFT, json!({ "draft": null, "forget": id })) {
         log::warn!("set_library_draft: {e}");
     }

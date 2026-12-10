@@ -82,6 +82,7 @@ pub(super) mod tests {
                                 left_only: 0,
                                 stopped_for_update: false,
                                 refused: None,
+                                guest: None,
                             };
                             Res { id: req.id, ok: serde_json::to_value(core).ok(), err: None }
                         }

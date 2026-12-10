@@ -21,6 +21,7 @@ pub mod dto;
 mod font;
 mod glow;
 mod guest_folders;
+pub mod guest_wire;
 mod host;
 mod import;
 mod keys;
@@ -147,10 +148,6 @@ pub fn run(host: Arc<dyn Host>, inbox: Inbox, options: Options) -> Result<(), St
         // open leaves nothing (the chat list's read and 0.19's import, the
         // update check) begun.
         let models = prepare(host, inbox, theme, cx);
-        // Ctrl+digit by the physical key, which gpui on Windows does not
-        // name the same on every layout (keys.rs).
-        #[cfg(windows)]
-        keys::watch_digit_row(models.clone(), keys::key_is_down, keys::key_names, cx);
         let (bounds, display) = if background {
             (WindowBounds::Windowed(offscreen::bounds(SIZE, cx)), None)
         } else {
@@ -158,6 +155,9 @@ pub fn run(host: Arc<dyn Host>, inbox: Inbox, options: Options) -> Result<(), St
         };
         match open(&models, &title, bounds, display, background, cx) {
             Ok((_window, _view)) => {
+                cx.set_global(AttachmentWindow { window: _window, view: _view.downgrade() });
+                #[cfg(windows)]
+                watch_digits(&models, cx);
                 #[cfg(luna_test)]
                 if let Some(file) = drive_file {
                     drive::start(file, _window.into(), _view, cx);
@@ -230,13 +230,19 @@ const BATCH: usize = 64;
 /// host's mailboxes are all gone: what is there in batches of `BATCH` at most,
 /// each in one update, and after a full one it lets the rest of the thread's
 /// work (input, frames) run before it takes the next.
-fn pump(models: Models, mut inbox: Inbox, cx: &mut App) {
+fn pump(mut models: Models, mut inbox: Inbox, cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(batch) = inbox.next_batch(BATCH).await {
             let full = batch.len() >= BATCH;
             cx.update(|cx| {
                 for message in batch {
-                    models::deliver(&models, message, cx);
+                    if let host::Message::Attachment(host) = message {
+                        if host.attachment_current() {
+                            retarget(&mut models, host, cx);
+                        }
+                    } else {
+                        models::deliver(&models, message, cx);
+                    }
                 }
             });
             if full {
@@ -245,6 +251,43 @@ fn pump(models: Models, mut inbox: Inbox, cx: &mut App) {
         }
     })
     .detach();
+}
+
+struct AttachmentWindow {
+    window: WindowHandle<Root>,
+    view: gpui::WeakEntity<root::LunaWindow>,
+}
+
+impl gpui::Global for AttachmentWindow {}
+
+fn retarget(models: &mut Models, host: Arc<dyn Host>, cx: &mut App) {
+    let Some(place) = cx.try_global::<AttachmentWindow>() else { return };
+    let (window, view) = (place.window, place.view.clone());
+    let Ok(next) = window.update(cx, |_, window, cx| {
+        let next = Models::with_shell(host, models.shell.clone(), cx);
+        view.update(cx, |view, cx| view.retarget(next.clone(), window, cx)).map(|()| next)
+    }) else {
+        return;
+    };
+    let Ok(next) = next else { return };
+    *models = next;
+    #[cfg(windows)]
+    watch_digits(models, cx);
+    begin(models, cx);
+}
+
+#[cfg(windows)]
+struct DigitWatch {
+    _watch: gpui::Subscription,
+}
+
+#[cfg(windows)]
+impl gpui::Global for DigitWatch {}
+
+#[cfg(windows)]
+fn watch_digits(models: &Models, cx: &mut App) {
+    let watch = keys::digit_row(models.clone(), keys::key_is_down, keys::key_names, cx);
+    cx.set_global(DigitWatch { _watch: watch });
 }
 
 /// Pending once, woken at once: the task goes to the back of the thread's
@@ -301,8 +344,10 @@ fn open(
         let view = cx.new(|cx| root::LunaWindow::new(models, window, cx));
         let bar = view.read(cx).title_bar.clone();
         bar.update(cx, |bar, _| bar.keeper = keeper);
-        let bar = bar.downgrade();
-        window.on_window_should_close(cx, move |window, cx| bar.update(cx, |bar, cx| bar.close(window, cx)).unwrap_or(true));
+        let weak = view.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.upgrade().map(|view| view.read(cx).title_bar.clone()).is_none_or(|bar| bar.update(cx, |bar, cx| bar.close(window, cx)))
+        });
         root = Some(view.clone());
         cx.new(|cx| Root::new(view, window, cx))
     })?;

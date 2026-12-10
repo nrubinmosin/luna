@@ -53,6 +53,15 @@ struct Registry {
 }
 
 impl Store {
+    /// Settings only needs the last committed registry. The writer renames
+    /// whole files into place, so an attach holding the lock cannot hide
+    /// either the selected target or the route back to This PC.
+    pub fn snapshot(root: &Path) -> Result<Vec<Entry>, String> {
+        let root = Dir::open_itself(root).map_err(|e| e.to_string())?;
+        let Some(dir) = root.read_child(DIRECTORY).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
+        Self::load(&dir)
+    }
+
     pub fn open(root: &Path) -> Result<Self, String> {
         Dir::open_itself(root).map_err(|e| e.to_string())?;
         let path = root.join(DIRECTORY);
@@ -136,6 +145,39 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_can_read_the_committed_registry_while_attach_holds_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(Store::snapshot(root.path()).unwrap().is_empty());
+        let mut writer = Store::open(root.path()).unwrap();
+        let name = super::super::EnvironmentName::try_from("work".to_owned()).unwrap();
+        let id = super::super::EnvironmentId::fresh();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        writer.entries.push(Entry {
+            record: EnvironmentRecord {
+                id: id.clone(),
+                volume: name.volume(),
+                name,
+                engine_id: "engine".into(),
+                image_digest: digest.clone(),
+                image_version: 1,
+                container_id: None,
+            },
+            image_id: digest,
+            core_hash: "b".repeat(64),
+            volume_created: None,
+            seed_id: None,
+            seeded: false,
+            seed_removed: false,
+            ready: false,
+            recovery: false,
+        });
+        assert!(Store::snapshot(root.path()).unwrap().is_empty());
+        writer.save().unwrap();
+        assert_eq!(Store::snapshot(root.path()).unwrap()[0].record.id, id);
+        assert!(Store::open(root.path()).is_err());
+    }
 
     #[test]
     fn a_registry_from_the_name_recovery_schema_is_refused() {
