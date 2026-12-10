@@ -30,10 +30,16 @@
 Guest enumeration inspects candidate names under a held provider directory,
 skips unrelated or vanished entries, and records account identities without
 keeping their descriptors. Guest settings sync holds the parent and reopens
-one destination at a time under the usage hold and settings edit lock. If
-the name no longer resolves to the same account, nothing is copied there.
+one destination at a time under the usage hold and settings edit lock.
+It checks the device, inode and birth time and drains a provider-directory
+watch after reopening. Any removal, move-out, or move-in invalidates the
+snapshot, regardless of the reported spelling. Luna's account mutations
+invalidate earlier snapshots under the edit lock. A copy whose source or destination
+continuity cannot be proven through admission is skipped and logged.
 File reads and replacement use the held account directories without
-following links. The native sync path retains its existing link behavior.
+following links. An external rename after admission can change the name
+of the directory the copy writes to. The native sync path retains its
+existing link behavior.
 
 `<accounts root>/anthropic/<name>` (Claude Code, `CLAUDE_CONFIG_DIR`) or
 `<accounts root>/openai/<name>` (Codex, `CODEX_HOME`); default root

@@ -8,6 +8,9 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod guest_sync;
+
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountInfo {
@@ -111,13 +114,7 @@ pub fn list_accounts() -> Result<Vec<AccountInfo>, String> {
 #[cfg(target_os = "linux")]
 fn guest_accounts(volume: &Path, provider: Provider) -> Result<Vec<AccountInfo>, String> {
     let Some(tree) = guest_provider(volume, provider)? else { return Ok(vec![]) };
-    Ok(tree.snapshot()?.into_iter().map(|a| a.info).collect())
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) struct GuestAccount {
-    pub info: AccountInfo,
-    id: String,
+    tree.accounts(|info, account| account.map(|_| info))?.into_iter().collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -151,30 +148,22 @@ pub(crate) fn guest_provider(volume: &Path, provider: Provider) -> Result<Option
 
 #[cfg(target_os = "linux")]
 impl GuestProvider {
-    /// Keep identities, not open handles, for accounts not being used yet.
-    pub(crate) fn snapshot(&self) -> Result<Vec<GuestAccount>, String> {
+    fn accounts<T>(&self, mut visit: impl FnMut(AccountInfo, Result<crate::held::Dir, String>) -> T) -> Result<Vec<T>, String> {
         let names = self
             .dir
             .named_directories(|name| !name.ends_with(".lock") && validate_name(name).is_ok())
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
         let mut out = vec![];
         for name in names {
-            if let Some(account) = guest_child(&self.dir, &name)? {
-                let info = AccountInfo { provider: self.provider, path: self.path.join(&name).to_string_lossy().into_owned(), name };
-                out.push(GuestAccount { info, id: account.id().map_err(|e| e.to_string())? });
-            }
+            let account = match guest_child(&self.dir, &name) {
+                Ok(None) => continue,
+                Ok(Some(dir)) => Ok(dir),
+                Err(e) => Err(e),
+            };
+            let info = AccountInfo { provider: self.provider, path: self.path.join(&name).to_string_lossy().into_owned(), name };
+            out.push(visit(info, account));
         }
         Ok(out)
-    }
-
-    pub(crate) fn reopen(&self, account: &GuestAccount) -> Result<crate::held::Dir, String> {
-        let name = &account.info.name;
-        if let Some(dir) = guest_child(&self.dir, name)? {
-            if dir.id().map_err(|e| e.to_string())? == account.id {
-                return Ok(dir);
-            }
-        }
-        Err(format!("The account \"{name}\" was moved or replaced; nothing was written"))
     }
 }
 
@@ -214,7 +203,12 @@ pub struct CreatedAccount {
 
 pub fn create_account(provider: Provider, name: String) -> Result<CreatedAccount, String> {
     validate_name(&name)?;
-    create_in(&accounts_root()?, provider, name)
+    let root = accounts_root()?;
+    #[cfg(target_os = "linux")]
+    if crate::core_volume::root().is_some() {
+        return guest_sync::create(&root, provider, name);
+    }
+    create_in(&root, provider, name)
 }
 
 fn create_in(root: &Path, provider: Provider, name: String) -> Result<CreatedAccount, String> {
@@ -315,6 +309,8 @@ fn rename_in(root: &Path, from: &Path, to: &str, id: &str) -> Result<PathBuf, St
     validate_name(to)?;
     let (parent, name) = held_parent(root, from)?;
     let parent = parent.ok_or_else(|| format!("Account \"{name}\" is not there any more"))?;
+    #[cfg(target_os = "linux")]
+    guest_sync::invalidate(root);
     parent.rename_child_dir(name, to, id).map_err(|e| format!("Could not rename the folder: {e}"))?;
     Ok(from.with_file_name(to))
 }
@@ -657,6 +653,8 @@ fn remove_under_root(now: PathBuf, root: &Path, dir: &Path, id: Option<&str>) ->
     if now != root {
         return Err("The accounts folder was changed in Settings meanwhile; nothing was deleted.".into());
     }
+    #[cfg(target_os = "linux")]
+    guest_sync::invalidate(root);
     remove_account_dir(dir, root, id)
 }
 

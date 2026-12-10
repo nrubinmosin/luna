@@ -452,15 +452,19 @@ account enumeration holds the provider and account directories on the
 volume without following links, ignoring unrelated names and vanished entries
 without treating an inaccessible account as absent. Guest settings sync
 records account identities, then reopens and checks the destination under
-the usage hold and edit lock. A rename or replacement before admission
-cannot send a write to an account active under another name. On Linux the
-recorded identity is the device and inode, which a filesystem may reuse: an
-account deleted and recreated under the same name in that window can pass
-the check and receive the parent's settings, which sync would give it
-anyway; an active account is still refused by the usage hold. Only the
-source and one destination are held for the bounded, no-follow file reads
-and replacement. Sync rejects multiply linked settings files. The native
-sync still uses its existing path and link policy. Direct
+the usage hold and edit lock. Guest sync checks device, inode and Linux
+`STATX_BTIME`. The provider-directory watch invalidates the snapshot on any
+removal, move-out, or move-in, regardless of the event's spelling, even if a
+replacement reused the inode within the same birth-time tick. Luna's create,
+rename and delete invalidate outstanding snapshots under the edit lock.
+Copies without verifiable continuity through admission are skipped and
+logged, including if the edit lock cannot be taken, birth time is
+unavailable, the filesystem's notifications are not known to be local, or
+the watch loses events. Only the source and one destination are held for the
+bounded, no-follow file reads and replacement. An external rename after
+admission can leave the admitted directory at a new name when the write
+commits. Sync rejects multiply linked settings files. The native sync still
+uses its existing path and link policy. Direct
 project paths are checked on that core's OS. The folder browser lists
 directories through a held Linux directory within the volume and refuses
 parent traversal, symlinks along the walk and filesystem crossings. Each

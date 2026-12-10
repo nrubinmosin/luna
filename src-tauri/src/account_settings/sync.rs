@@ -201,7 +201,30 @@ fn sync_guest_seeing(
     volume: &Path,
     provider: Provider,
     parent_name: &str,
+    before_copy: impl FnMut(&crate::accounts::AccountInfo),
+) -> Result<SyncReport, String> {
+    sync_guest_identifying(volume, provider, parent_name, before_copy, crate::accounts::guest_sync::identity)
+}
+
+#[cfg(target_os = "linux")]
+fn sync_guest_identifying(
+    volume: &Path,
+    provider: Provider,
+    parent_name: &str,
+    before_copy: impl FnMut(&crate::accounts::AccountInfo),
+    identify: impl Fn(&crate::held::Dir) -> Result<crate::accounts::guest_sync::Identity, String>,
+) -> Result<SyncReport, String> {
+    sync_guest_watching(volume, provider, parent_name, before_copy, identify, crate::accounts::guest_sync::Watch::new)
+}
+
+#[cfg(target_os = "linux")]
+fn sync_guest_watching(
+    volume: &Path,
+    provider: Provider,
+    parent_name: &str,
     mut before_copy: impl FnMut(&crate::accounts::AccountInfo),
+    identify: impl Fn(&crate::held::Dir) -> Result<crate::accounts::guest_sync::Identity, String>,
+    open_watch: impl FnOnce(&crate::held::Dir) -> std::io::Result<crate::accounts::guest_sync::Watch>,
 ) -> Result<SyncReport, String> {
     use crate::held::Dir;
     use std::io::{Read, Write};
@@ -222,9 +245,9 @@ fn sync_guest_seeing(
 
     let gone = || format!("The parent account \"{parent_name}\" is gone");
     let tree = crate::accounts::guest_provider(volume, provider)?.ok_or_else(gone)?;
-    let accounts = tree.snapshot()?;
+    let (mut snapshot, accounts) = tree.sync_snapshot(&identify, open_watch)?;
     let parent = accounts.iter().find(|a| a.info.name == parent_name).ok_or_else(gone)?;
-    let source = tree.reopen(parent)?;
+    let source = snapshot.reopen(parent, &identify);
     let name = match provider {
         Provider::Claude => "settings.json",
         Provider::Codex => "config.toml",
@@ -233,14 +256,16 @@ fn sync_guest_seeing(
     for account in accounts.iter().filter(|a| a.info.name != parent_name) {
         let a = &account.info;
         before_copy(a);
-        let copy = || -> Result<(), String> {
+        let mut copy = || -> Result<(), String> {
             let _held = sync_gate(provider, &a.path)?;
             let _editing = editing()?;
-            // Renames take the edit lock. Only trust the usage hold after
-            // reopening the exact account currently named by its path.
-            drop(tree.reopen(parent)?);
-            let child = tree.reopen(account)?;
-            let from = checked_parent(provider, name, || read(&source, name)?.ok_or_else(|| format!("{name} does not exist")))?;
+            // Only trust the usage hold after confirming that both names still
+            // refer to the accounts enumerated before we took it.
+            let source = source.as_ref().map_err(Clone::clone)?;
+            drop(snapshot.reopen(parent, &identify)?);
+            let child = snapshot.reopen(account, &identify)?;
+            snapshot.check_entries()?;
+            let from = checked_parent(provider, name, || read(source, name)?.ok_or_else(|| format!("{name} does not exist")))?;
             let before = read(&child, name)?;
             let text = match provider {
                 Provider::Claude => from,
@@ -324,6 +349,333 @@ pub fn sync_on_start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_sync_refuses_reused_device_and_inode_even_with_the_same_birth_time() {
+        use crate::accounts::guest_sync::simulated_identity;
+        use std::{cell::Cell, fs};
+        for birth_changes in [true, false] {
+            let volume = dir("guest-sync-reused-inode");
+            let tree = volume.join("luna/accounts/openai");
+            let child = tree.join("child");
+            let sibling = tree.join("sibling");
+            let parent = tree.join("parent");
+            for path in [&parent, &child, &sibling] {
+                fs::create_dir_all(path).unwrap();
+                fs::write(path.join("config.toml"), "model = 'original'\n").unwrap();
+            }
+            fs::write(parent.join("config.toml"), "model = 'parent'\n").unwrap();
+            let parent_id = crate::held::Dir::open_itself(&parent).unwrap().id().unwrap();
+            let sibling_id = crate::held::Dir::open_itself(&sibling).unwrap().id().unwrap();
+            let replaced = Cell::new(false);
+            let report = sync_guest_identifying(
+                &volume,
+                Provider::Codex,
+                "parent",
+                |_| {
+                    if !replaced.replace(true) {
+                        fs::remove_dir_all(&child).unwrap();
+                        fs::create_dir(&child).unwrap();
+                        fs::write(child.join("config.toml"), "model = 'replacement'\n").unwrap();
+                    }
+                },
+                |dir| {
+                    let id = dir.id().unwrap();
+                    let birth = if id == parent_id {
+                        0
+                    } else if id == sibling_id {
+                        1
+                    } else if replaced.get() && birth_changes {
+                        3
+                    } else {
+                        2
+                    };
+                    Ok(simulated_identity(birth))
+                },
+            )
+            .unwrap();
+            assert!(report.synced.is_empty());
+            assert_eq!(report.failed.len(), 2);
+            assert!(report.failed.iter().any(|e| e.contains("provider watch saw an entry removed")), "{:?}", report.failed);
+            assert_eq!(fs::read_to_string(child.join("config.toml")).unwrap(), "model = 'replacement'\n");
+            assert_eq!(fs::read_to_string(sibling.join("config.toml")).unwrap(), "model = 'original'\n");
+            fs::remove_dir_all(volume).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_sync_refuses_a_rename_into_the_provider_with_the_same_identity() {
+        use crate::accounts::guest_sync::simulated_identity;
+        use std::fs;
+        let volume = guest_sync_fixture("guest-sync-incoming-rename", &["child", "sibling"]);
+        let root = volume.join("luna/accounts");
+        let child = root.join("anthropic/child");
+        let incoming = root.join("import/staged");
+        let sentinel = r#"{"model":"replacement"}"#;
+        fs::create_dir_all(&incoming).unwrap();
+        fs::write(incoming.join("settings.json"), sentinel).unwrap();
+        let mut replace = true;
+        let report = sync_guest_identifying(
+            &volume,
+            Provider::Claude,
+            "parent",
+            |_| {
+                if std::mem::take(&mut replace) {
+                    // This replaces the empty child in one rename without
+                    // deleting it by name or moving it out of the provider.
+                    fs::rename(&incoming, &child).unwrap();
+                }
+            },
+            |_| Ok(simulated_identity(0)),
+        )
+        .unwrap();
+        assert!(report.synced.is_empty());
+        assert_eq!(report.failed.len(), 2);
+        assert!(report.failed.iter().all(|e| e.contains("provider watch saw an entry removed or moved")), "{:?}", report.failed);
+        assert_eq!(fs::read_to_string(child.join("settings.json")).unwrap(), sentinel);
+        assert!(!root.join("anthropic/sibling/settings.json").exists());
+        fs::remove_dir_all(volume).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_sync_refuses_changed_birth_time_with_a_quiet_watch() {
+        use crate::accounts::guest_sync::simulated_identity;
+        use std::{cell::Cell, fs};
+        let volume = guest_sync_fixture("guest-sync-birth-alone", &["child", "sibling"]);
+        let tree = volume.join("luna/accounts/anthropic");
+        let child = tree.join("child");
+        let child_id = crate::held::Dir::open_itself(&child).unwrap().id().unwrap();
+        let changed = Cell::new(false);
+        let report = sync_guest_identifying(
+            &volume,
+            Provider::Claude,
+            "parent",
+            |_| changed.set(true),
+            // Change only the reported birth time. No directory entry
+            // changes, so the real provider watch remains quiet.
+            |dir| Ok(simulated_identity(i64::from(changed.get() && dir.id().unwrap() == child_id))),
+        )
+        .unwrap();
+        assert_eq!(report.synced, ["sibling"]);
+        assert_eq!(report.failed, ["child: The account \"child\" was moved or replaced; nothing was written"]);
+        assert!(!child.join("settings.json").exists());
+        assert_eq!(fs::read_to_string(tree.join("sibling/settings.json")).unwrap(), "{}");
+        fs::remove_dir_all(volume).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_sync_luna_delete_and_create_invalidate_a_pending_pass() {
+        use crate::accounts::guest_sync::{create, delete_for_test, simulated_identity};
+        use std::fs;
+        let volume = dir("guest-sync-epoch");
+        let root = volume.join("luna/accounts");
+        let tree = root.join("anthropic");
+        let child = tree.join("child");
+        fs::create_dir_all(tree.join("parent")).unwrap();
+        fs::write(tree.join("parent/settings.json"), "{}").unwrap();
+        let old = create(&root, Provider::Claude, "child".into()).unwrap();
+
+        let report = sync_guest_identifying(
+            &volume,
+            Provider::Claude,
+            "parent",
+            |_| {
+                delete_for_test(&root, &child, &old.id).unwrap();
+                create(&root, Provider::Claude, "child".into()).unwrap();
+                fs::write(child.join("settings.json"), r#"{"model":"replacement"}"#).unwrap();
+            },
+            |_| Ok(simulated_identity(0)),
+        )
+        .unwrap();
+        assert!(report.synced.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].contains("Luna changed the accounts"), "{:?}", report.failed);
+        assert_eq!(fs::read_to_string(child.join("settings.json")).unwrap(), r#"{"model":"replacement"}"#);
+        assert_eq!(sync_guest(&volume, Provider::Claude, "parent").unwrap().synced, ["child"]);
+        fs::remove_dir_all(volume).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn guest_sync_fixture(tag: &str, children: &[&str]) -> PathBuf {
+        use std::fs;
+        let volume = dir(tag);
+        let tree = volume.join("luna/accounts/anthropic");
+        fs::create_dir_all(tree.join("parent")).unwrap();
+        fs::write(tree.join("parent/settings.json"), "{}").unwrap();
+        for name in children {
+            fs::create_dir(tree.join(name)).unwrap();
+        }
+        volume
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_sync_luna_mutations_each_invalidate_a_pending_snapshot() {
+        use crate::accounts::guest_sync::{create, delete_for_test, rename_for_test};
+        use std::fs;
+        for operation in ["create", "delete", "rename"] {
+            let volume = guest_sync_fixture("guest-sync-single-mutation", &["child"]);
+            let root = volume.join("luna/accounts");
+            let other = root.join("openai");
+            fs::create_dir(&other).unwrap();
+            let old = if operation == "create" { None } else { Some(create(&root, Provider::Codex, "other".into()).unwrap()) };
+            // Mutate the other provider, so its watch events cannot account
+            // for the refusal. Only this operation's root epoch can do so.
+            let report = sync_guest_seeing(&volume, Provider::Claude, "parent", |_| match operation {
+                "create" => {
+                    create(&root, Provider::Codex, "other".into()).unwrap();
+                }
+                "delete" => delete_for_test(&root, &other.join("other"), &old.as_ref().unwrap().id).unwrap(),
+                "rename" => rename_for_test(&root, &other.join("other"), "renamed", &old.as_ref().unwrap().id).unwrap(),
+                _ => unreachable!(),
+            })
+            .unwrap();
+            assert!(report.synced.is_empty(), "{operation}");
+            assert_eq!(report.failed.len(), 1, "{operation}");
+            assert!(report.failed[0].contains("Luna changed the accounts"), "{operation}: {:?}", report.failed);
+            assert!(!root.join("anthropic/child/settings.json").exists(), "{operation}");
+            assert_eq!(sync_guest(&volume, Provider::Claude, "parent").unwrap().synced, ["child"]);
+            fs::remove_dir_all(volume).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_sync_refuses_equivalent_spelling_removal_with_the_same_identity() {
+        use crate::accounts::guest_sync::{simulated_identity, Watch};
+        use std::fs;
+        for mask in [libc::IN_DELETE, libc::IN_MOVED_FROM] {
+            let volume = guest_sync_fixture("guest-sync-casefold", &["child", "sibling"]);
+            let tree = volume.join("luna/accounts/anthropic");
+            let child = tree.join("child");
+            let mut replace = true;
+            let report = sync_guest_watching(
+                &volume,
+                Provider::Claude,
+                "parent",
+                |_| {
+                    if std::mem::take(&mut replace) {
+                        fs::remove_dir(&child).unwrap();
+                        fs::create_dir(&child).unwrap();
+                        fs::write(child.join("settings.json"), r#"{"model":"replacement"}"#).unwrap();
+                    }
+                },
+                |_| Ok(simulated_identity(0)),
+                // Simulate what casefolded ext4 can report, without requiring
+                // casefold support in the filesystem running this test.
+                |_| Ok(Watch::simulated_event(mask | libc::IN_ISDIR, b"CHILD")),
+            )
+            .unwrap();
+            assert!(report.synced.is_empty());
+            assert_eq!(report.failed.len(), 2);
+            assert!(report.failed.iter().all(|e| e.contains("provider watch saw an entry removed")), "{:?}", report.failed);
+            assert_eq!(fs::read_to_string(child.join("settings.json")).unwrap(), r#"{"model":"replacement"}"#);
+            assert!(!tree.join("sibling/settings.json").exists());
+            assert_eq!(sync_guest(&volume, Provider::Claude, "parent").unwrap().synced.len(), 2);
+            fs::remove_dir_all(volume).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_sync_skips_without_a_working_watch_and_recovers_on_a_fresh_pass() {
+        use crate::accounts::guest_sync::{identity, Watch};
+        use std::{fs, io};
+        for overflow in [false, true] {
+            let volume = guest_sync_fixture("guest-sync-watch-failure", &["child", "sibling"]);
+            let tree = volume.join("luna/accounts/anthropic");
+            let report = sync_guest_watching(
+                &volume,
+                Provider::Claude,
+                "parent",
+                |_| (),
+                identity,
+                |_| {
+                    if overflow {
+                        Ok(Watch::simulated_event(libc::IN_Q_OVERFLOW, b""))
+                    } else {
+                        Err(io::Error::other("injected watch setup failure"))
+                    }
+                },
+            )
+            .unwrap();
+            let reason = if overflow { "provider watch queue overflowed" } else { "cannot watch the provider folder" };
+            assert!(report.synced.is_empty());
+            assert_eq!(report.failed.len(), 2);
+            assert!(report.failed.iter().all(|e| e.contains(reason)), "{:?}", report.failed);
+            for name in ["child", "sibling"] {
+                assert!(!tree.join(name).join("settings.json").exists());
+            }
+            assert_eq!(sync_guest(&volume, Provider::Claude, "parent").unwrap().synced.len(), 2);
+            fs::remove_dir_all(volume).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_sync_skips_if_the_snapshot_edit_lock_cannot_open() {
+        use std::fs;
+        let volume = guest_sync_fixture("guest-sync-lock-failure", &["child", "sibling"]);
+        let tree = volume.join("luna/accounts/anthropic");
+        LOCK_AT.with(|lock| *lock.borrow_mut() = Some(volume.join("missing/edit.lock")));
+        let report = sync_guest_seeing(&volume, Provider::Claude, "parent", |_| {
+            // Even if admission can now lock, the snapshot was not protected.
+            LOCK_AT.with(|lock| *lock.borrow_mut() = Some(volume.join("edit.lock")));
+        });
+        LOCK_AT.with(|lock| *lock.borrow_mut() = None);
+        let report = report.unwrap();
+        assert!(report.synced.is_empty());
+        assert_eq!(report.failed.len(), 2);
+        assert!(report.failed.iter().all(|e| e.contains("no lock on") && e.contains("missing")), "{:?}", report.failed);
+        for name in ["child", "sibling"] {
+            assert!(!tree.join(name).join("settings.json").exists());
+        }
+        assert_eq!(sync_guest(&volume, Provider::Claude, "parent").unwrap().synced.len(), 2);
+        fs::remove_dir_all(volume).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_sync_skips_a_destination_without_birth_time() {
+        use crate::accounts::guest_sync::identity;
+        use std::fs;
+        let volume = dir("guest-sync-missing-birth");
+        let tree = volume.join("luna/accounts/anthropic");
+        for name in ["parent", "unknown", "sibling"] {
+            fs::create_dir_all(tree.join(name)).unwrap();
+        }
+        fs::write(tree.join("parent/settings.json"), "{}").unwrap();
+        let unknown = tree.join("unknown");
+        let unknown_id = crate::held::Dir::open_itself(&unknown).unwrap().id().unwrap();
+        let unsupported = "the filesystem does not report account birth time";
+        let report = sync_guest_identifying(
+            &volume,
+            Provider::Claude,
+            "parent",
+            |_| (),
+            |dir| {
+                if dir.id().unwrap() == unknown_id {
+                    Err(unsupported.into())
+                } else {
+                    identity(dir)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(report.synced, ["sibling"]);
+        assert_eq!(report.failed, [format!("unknown: {unsupported}")]);
+        assert!(!unknown.join("settings.json").exists());
+        // A missing birth time for the source is also a skipped copy, not a pass error.
+        let report = sync_guest_identifying(&volume, Provider::Claude, "parent", |_| (), |_| Err(unsupported.into())).unwrap();
+        assert_eq!(report.failed.len(), 2);
+        assert!(report.synced.is_empty());
+        assert!(!unknown.join("settings.json").exists());
+        fs::remove_dir_all(volume).unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
