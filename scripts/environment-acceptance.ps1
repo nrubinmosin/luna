@@ -11,8 +11,12 @@ function Guest([string[]]$Arguments, [int]$Seconds = 20) {
 
 function Observe([hashtable]$Request, [int]$Seconds = 15) {
     $argsJson = $Request | ConvertTo-Json -Compress
-    Guest @($guestExe, '--environment-provision-test', "$root/luna/acceptance-packet.json", 'guest-acceptance', $argsJson) $Seconds | Out-Null
-    Guest @('/usr/bin/cat', "$root/luna/acceptance-packet.json") | ConvertFrom-Json
+    $packet = "$root/luna/acceptance-packet.json"
+    Guest @('/usr/bin/rm', '-f', '--', $packet) | Out-Null
+    $status = Docker-Checked @('exec', '-u', 'agent', $id, $guestExe, '--environment-provision-test', $packet, 'guest-acceptance', $argsJson) $Seconds -AllowFailure
+    $answer = Guest @('/usr/bin/cat', $packet) | ConvertFrom-Json
+    if ($status.Code) { throw "Guest observation $($Request.op) failed: $($answer.error)" }
+    $answer
 }
 
 function Assert-AcceptanceMount($Entry) {
@@ -85,22 +89,30 @@ services:
     Guest @('/bin/sh', '-ec', 'umask 077; mkdir acceptance-bind; printf %s "$1" > acceptance-bind/source; printf "%s\n" "$2" > acceptance.yml', 'sh', $nonce, $manifest) | Out-Null
     # Record the normalized fixture model without touching the daemon. If
     # the guard refuses it, the renderer and engine checks can be told apart.
-    $rendered = Guest @('/usr/libexec/docker/cli-plugins/docker-compose', '--env-file', '/dev/null',
+    $rendered = Guest @('/usr/bin/env', '-i', 'HOME=/nonexistent', 'PATH=/usr/bin:/bin',
+        'DOCKER_HOST=unix:///nonexistent/docker.sock', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1',
+        'GIT_ALLOW_PROTOCOL=', 'GIT_TERMINAL_PROMPT=0', '/usr/bin/timeout', '--signal=KILL', '3',
+        '/usr/libexec/docker/cli-plugins/docker-compose', '--env-file', '/dev/null',
         '--file', 'acceptance.yml', 'config', '--no-interpolate', '--format', 'json')
     if ($rendered.Length -gt 16KB) { throw 'Normalized Compose fixture is unexpectedly large' }
     [IO.File]::WriteAllText((Join-Path $stage 'compose-config.json'), $rendered)
     Type-Chat 1 'acceptance-compose'
-    Until 'authenticated Compose allow receipt' {
-        $receipt = Observe @{ op = 'inspect'; id = $chats[0].id; marker = '' }
-        if ($receipt.composeError) { throw "Compose fixture rejected by the guard: $($receipt.composeError)" }
-        $receipt.compose
+    Until 'authenticated Compose decision' {
+        $decision = Observe @{ op = 'inspect'; id = $chats[0].id; marker = '' }
+        $decision.compose -or $decision.composeError
     }
+    $receipt = Observe @{ op = 'inspect'; id = $chats[0].id; marker = '' }
+    if ($receipt.composeError) {
+        Record-Acceptance 'composeGuardRefused' $receipt.composeError
+        Write-Warning "Compose fixture rejected by the guard: $($receipt.composeError)"
+    } else { Record-Acceptance 'guardAllowedCompose' }
     # Record the daemon's create event, never infer an ID from a container
     # name. The project creates no network, image or volume of its own.
     $evidence.composeSince = [DateTimeOffset]::UtcNow.AddSeconds(-5).ToUnixTimeSeconds()
     $evidence.composeProject = $composeProject
-    Record-Acceptance 'guardAllowedCompose'
     Assert-Engine
+    # The driver is independently authorized to run this fixed fixture. A
+    # guard refusal still fails acceptance, even if bind readback succeeds.
     Guest @('/usr/bin/docker', 'compose', '-f', 'acceptance.yml', 'up', '--no-build', '--pull', 'never') 60 | Out-Null
     if ((Guest @('/usr/bin/cat', "$root/work/acceptance-bind/result")) -cne $nonce) { throw 'Compose child did not copy the bind nonce' }
     Record-Acceptance 'composeReadWriteBind'

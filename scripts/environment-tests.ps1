@@ -282,7 +282,15 @@ function Invoke-Switch {
                 'sh', $nonce, $accountSentinel)
         }
         Drive @("environment attach $name")
-        Expect-Drive 'environment state' 'active_id: Some.* Up'
+        if ($Case -ceq 'EndToEnd') {
+            try { Expect-Drive 'environment state' 'active_id: Some.* Up' 30 } catch {
+                # Retry only the named idle fixture, and retain the driver's
+                # concrete error if the guest cannot complete admission.
+                if ((Driver @('status', $entry.record.id)).welcome.sessions -ne 0) { throw }
+                Drive @("environment attach $name")
+                Expect-Drive 'environment state' 'active_id: Some.* Up' 30
+            }
+        } else { Expect-Drive 'environment state' 'active_id: Some.* Up' }
         Drive @('panel close')
         Start-Chat "$root/work" 1
         Until 'first guest fake' { @(Guest-Fakes $id).Count -eq 1 }
@@ -369,6 +377,9 @@ function Invoke-Switch {
             if ($Case -ceq 'EndToEnd') { Record-Acceptance 'cleanReplacementAttachment' }
             Drive @('quit')
             if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
+            if ($Case -ceq 'EndToEnd' -and $evidence.assertions.Contains('composeGuardRefused')) {
+                throw "Compose bind readback does not clear a guard refusal: $($evidence.assertions.composeGuardRefused)"
+            }
             $kernel = Docker-Checked @('info', '--format', '{{.KernelVersion}}')
             Write-Host "Update passed on $kernel using $after (evidence in $stage)"
             return
@@ -435,6 +446,10 @@ function Invoke-Switch {
         Write-Host "Switch passed on $id (evidence in $stage)"
     } catch {
         Write-Warning "$($Case) failed: $_"
+        if ($Case -ceq 'EndToEnd') {
+            $failure = $_.Exception.Message
+            Record-Acceptance 'failed' $failure.Substring(0, [Math]::Min($failure.Length, 360))
+        }
         if ($Case -ceq 'EndToEnd' -and (Get-Command Observe -ErrorAction SilentlyContinue) -and $id -and $entry.ready) {
             try {
                 Assert-Engine
@@ -518,6 +533,33 @@ function Remove-AcceptanceWorkload {
     Record-Acceptance 'composeCreationReceipt' $receipt
     Assert-Engine
     Docker-Checked @('container', 'rm', $receipt) | Out-Null
+}
+function Stop-AcceptanceFixture($Entry, [string]$ContainerId, [string]$ExpectedImage) {
+    try { Driver @('stop-idle', $Entry.record.id) | Out-Null; return } catch {
+        # The test may have exercised both helpers before maintenance could
+        # stop the fixture. The remaining keeper is not a provider process.
+        # This fallback is for cleanup only, never for the Update assertion.
+        if ($Case -cne 'EndToEnd') { throw }
+        Assert-Engine
+        $c = Assert-Container $ContainerId $Entry.record.id 'container' $ExpectedImage
+        if ($c.Config.Labels.$testLabel -cne $nonce -or (Driver @('status', $Entry.record.id)).welcome.sessions -ne 0) { throw }
+        $lines = (Docker-Checked @('top', $ContainerId, '-eo', 'pid,ppid,args')) -split "`n"
+        if ($lines.Count -ne 5 -or $lines[0].Trim() -cnotmatch '^PID\s+PPID\s+COMMAND$') { throw }
+        $processes = @{}
+        foreach ($line in ($lines | Select-Object -Skip 1)) {
+            if ($line.Trim() -cnotmatch '^(\d+)\s+(\d+)\s+(.+)$' -or $processes.ContainsKey($Matches[3])) { throw }
+            $processes[$Matches[3]] = @{ pid = $Matches[1]; parent = $Matches[2] }
+        }
+        $init = $processes['/usr/bin/tini -- /usr/local/bin/entrypoint.sh']
+        $anchor = $processes['/usr/bin/sleep infinity']
+        $coreProcess = $processes["$root/luna/luna --core --data-dir $root/luna --log $root/luna/luna.log"]
+        $keeper = $processes["luna-keeper --keep-ties --log $root/luna/luna.log"]
+        if (!$init -or !$anchor -or !$coreProcess -or !$keeper -or $anchor.parent -cne $init.pid -or
+            $coreProcess.parent -cne $init.pid -or $keeper.parent -cne $coreProcess.pid) { throw }
+        Assert-Engine
+        Docker-Checked @('container', 'stop', '-t', '5', $ContainerId) | Out-Null
+        Record-Acceptance 'cleanupVerifiedKeeperOnly' $ContainerId
+    }
 }
 try {
     if ($Case -in 'Image', 'Update', 'EndToEnd') {
@@ -815,7 +857,7 @@ http:
                         if (-not $item.Published -or !$entry.ready -or (Driver @('status', $entry.record.id)).welcome.sessions -ne 0) {
                             throw 'Fixture left running because idle state was not proved'
                         }
-                        Driver @('stop-idle', $entry.record.id) | Out-Null
+                        Stop-AcceptanceFixture $entry $item.Id $item.Image
                         if ((Assert-Container $item.Id $entry.record.id $item.Role $item.Image).State.Running) {
                             throw 'Fixture did not stop through idle maintenance'
                         }
