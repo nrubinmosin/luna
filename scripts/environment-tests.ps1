@@ -46,6 +46,7 @@ $foreign = "$collision$suffix"
 $root = "$parent$volume/_data"
 $image = "env-luna:provision-$nonce$suffix"
 $testLabel = 'io.github.nrubinmosin.luna.provision-test'
+$workloadOwner = 'io.github.nrubinmosin.luna.workload'
 $owner = 'io.github.nrubinmosin.luna.environment'
 $flavor = 'io.github.nrubinmosin.luna.flavor'
 $roleLabel = 'io.github.nrubinmosin.luna.role'
@@ -377,8 +378,10 @@ function Invoke-Switch {
             if ($Case -ceq 'EndToEnd') { Record-Acceptance 'cleanReplacementAttachment' }
             Drive @('quit')
             if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
-            if ($Case -ceq 'EndToEnd' -and $evidence.assertions.Contains('composeGuardRefused')) {
-                throw "Compose bind readback does not clear a guard refusal: $($evidence.assertions.composeGuardRefused)"
+            if ($Case -ceq 'EndToEnd') {
+                $failures = @('composeGuardRefused', 'relayScrollbackMissing', 'reattachedScrollbackMissing' |
+                    Where-Object { $evidence.assertions.Contains($_) })
+                if ($failures.Count) { throw "Acceptance assertions failed: $($failures -join ', ')" }
             }
             $kernel = Docker-Checked @('info', '--format', '{{.KernelVersion}}')
             Write-Host "Update passed on $kernel using $after (evidence in $stage)"
@@ -526,7 +529,7 @@ function Remove-AcceptanceWorkload {
     Assert-RemovalReceipt $receipt $seen
     $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $receipt) | ConvertFrom-Json
     $management = $evidence.assertions.settingsCreatedOwnedMounts
-    if ($c.Id -cne $receipt -or $c.Config.Labels.$testLabel -cne $nonce -or $c.Config.Labels.$owner -cne $management.environment -or
+    if ($c.Id -cne $receipt -or $c.Config.Labels.$testLabel -cne $nonce -or $c.Config.Labels.$workloadOwner -cne $management.environment -or
         $c.Config.Labels.'com.docker.compose.project' -cne $project -or $c.Image -cne $imageId -or $c.State.Running) {
         throw "Compose workload identity changed or it is running ($receipt); left in place"
     }

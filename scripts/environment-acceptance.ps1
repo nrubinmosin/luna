@@ -41,6 +41,14 @@ function Check-Marker([int]$Row, [string]$Marker) {
     Expect-Drive "term-marker $Marker" "term-marker $([regex]::Escape($Marker)) present true"
 }
 
+function Test-ReplayedMarker([int]$Row, [string]$Marker, [string]$Assertion) {
+    try { Check-Marker $Row $Marker } catch {
+        $missing = @($evidence.assertions[$Assertion] | Where-Object { $_ }) + $Marker
+        Record-Acceptance $Assertion $missing
+        Write-Warning "Pane $Row did not replay $Marker"
+    }
+}
+
 function New-AcceptanceMarker {
     'acceptance-' + [guid]::NewGuid().ToString('n').Substring(0, 24)
 }
@@ -75,7 +83,7 @@ services:
     cap_drop: [ALL]
     user: '1000:1000'
     labels:
-      ${owner}: $($entry.record.id)
+      ${workloadOwner}: $($entry.record.id)
       ${testLabel}: $nonce
     entrypoint: [/bin/sh, -ec]
     command: ['cat /fixture/source > /fixture/result']
@@ -170,6 +178,16 @@ function Invoke-AcceptanceChats {
     Record-Acceptance 'uniqueGuestConversations' $fingerprints
     Invoke-AcceptanceBind
 
+    # Reattach intentionally repaints the previous visible screen. Put the
+    # startup marker in actual scrollback before testing backlog replay.
+    for ($i = 0; $i -lt 2; $i++) {
+        $row = $i + 1
+        Drive @("put 1 $row", 'focus 1')
+        [IO.File]::AppendAllText($drive, ("text size`nkeys enter`n" * 64))
+        Assert-FakeInput $chats[$i] $row (New-AcceptanceMarker)
+        Check-Marker $row $markers[$i]
+    }
+
     Drive @('panel settings')
     [IO.File]::WriteAllText($fault, 'drop')
     Until 'only the selected relay to close' {
@@ -178,15 +196,24 @@ function Invoke-AcceptanceChats {
     [IO.File]::WriteAllText($fault, '')
     Expect-Drive 'environment state' 'active_id: Some.* Up' 60
     Drive @('panel close')
-    for ($i = 0; $i -lt 2; $i++) {
-        Check-Marker ($i + 1) $markers[$i]
-        Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
-    }
     $reconnected = (Driver @('status', $entry.record.id)).welcome
     if ($reconnected.pid -ne $guestBefore.pid -or $reconnected.started -ne $guestBefore.started -or $reconnected.sessions -ne 2) {
         throw 'Relay reconnect did not keep the original guest core'
     }
-    Record-Acceptance 'relayDropAndBacklog' @{ pid = $reconnected.pid; started = $reconnected.started }
+    $reconnectedChats = @(Observe @{ op = 'list' } | Sort-Object provider)
+    for ($i = 0; $i -lt 2; $i++) {
+        if ($reconnectedChats[$i].pid -ne $chats[$i].pid -or $reconnectedChats[$i].id -cne $chats[$i].id -or
+            (Observe @{ op = 'inspect'; id = $chats[$i].id; marker = '' }).conversation -cne $conversations[$i]) {
+            throw 'A PTY process or conversation changed when the relay reconnected'
+        }
+    }
+    Record-Acceptance 'relayDropAndSameIdentities' @{ pid = $reconnected.pid; started = $reconnected.started }
+    for ($i = 0; $i -lt 2; $i++) {
+        Test-ReplayedMarker ($i + 1) $markers[$i] 'relayScrollbackMissing'
+        Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
+    }
+    Record-Acceptance 'relayReconnectedInput'
+    if (!$evidence.assertions.Contains('relayScrollbackMissing')) { Record-Acceptance 'relayReplayedScrollback' }
 
     Drive @('panel settings', 'environment attach this-pc')
     Expect-Drive 'environment state' 'active_id: None.* Up'
@@ -206,7 +233,7 @@ function Invoke-AcceptanceChats {
             (Observe @{ op = 'inspect'; id = $chats[$i].id; marker = '' }).conversation -cne $conversations[$i]) {
             throw 'A PTY process or conversation changed during reattachment'
         }
-        Check-Marker ($i + 1) $markers[$i]
+        Test-ReplayedMarker ($i + 1) $markers[$i] 'reattachedScrollbackMissing'
         Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
     }
     Record-Acceptance 'isolatedTargetAndSameLiveSessions' @{ pid = $again.pid; started = $again.started }
