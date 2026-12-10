@@ -46,6 +46,7 @@ pub(super) struct Environment {
 pub(super) enum Provisioning {
     RetryCreation,
     MissingReceipt,
+    ImageUnavailable,
 }
 
 impl Provisioning {
@@ -53,6 +54,7 @@ impl Provisioning {
         match self {
             Self::RetryCreation => "Creation incomplete. Retry with the same name.",
             Self::MissingReceipt => "Ownership receipt missing. Luna cannot resume creation.",
+            Self::ImageUnavailable => "The original signed image can no longer be used. Create a new environment with a different name.",
         }
     }
 }
@@ -130,14 +132,16 @@ fn a_channel_error_does_not_disable_attachment_but_provisioning_does() {
             {"id":"ready","name":"ready"},
             {"id":"retry","name":"retry","provisioning":"retryCreation"},
             {"id":"receipt","name":"receipt","provisioning":"missingReceipt"},
+            {"id":"old","name":"old","provisioning":"imageUnavailable"},
         ],
     }))
     .unwrap();
     assert_eq!(rows.update_error.as_deref(), Some("image signature invalid"));
     assert!(rows.environments[0].can_attach());
-    assert!(!rows.environments[1].can_attach() && !rows.environments[2].can_attach());
+    assert!(rows.environments[1..].iter().all(|row| !row.can_attach()));
     assert_eq!(rows.environments[1].provisioning.unwrap().label(), "Creation incomplete. Retry with the same name.");
     assert_eq!(rows.environments[2].provisioning.unwrap().label(), "Ownership receipt missing. Luna cannot resume creation.");
+    assert!(rows.environments[3].provisioning.unwrap().label().contains("with a different name"));
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]

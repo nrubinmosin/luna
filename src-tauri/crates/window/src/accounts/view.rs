@@ -45,6 +45,7 @@ pub enum LimitsState {
 pub struct AccountsPanel {
     models: Models,
     layer: WeakEntity<PanelLayer>,
+    displayed_on: Option<Attachment>,
     pub accounts: Option<Vec<Account>>,
     accounts_request: u64,
     /// The accounts agents may not spawn on, as `provider/name`, once read.
@@ -103,6 +104,7 @@ impl AccountsPanel {
         let mut panel = AccountsPanel {
             models,
             layer,
+            displayed_on: None,
             accounts: None,
             accounts_request: 0,
             blocked: None,
@@ -136,9 +138,12 @@ impl AccountsPanel {
     }
 
     fn load_initial(&mut self, cx: &mut Context<Self>) {
+        self.displayed_on = Some(Attachment::capture(&self.models.host));
         self.accounts = None;
         self.blocked = None;
         self.sync = None;
+        self.syncing = None;
+        self.sync_note.clear();
         self.limits.clear();
         self.refreshing.clear();
         self.root = None;
@@ -170,6 +175,15 @@ impl AccountsPanel {
         let this = cx.weak_entity();
         Rc::new(move |window, cx| {
             let _ = this.update(cx, |v, cx| f(v, window, cx));
+        })
+    }
+
+    fn act_on_display(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> OnClick {
+        let shown = self.displayed_on.clone();
+        self.act(cx, move |v, window, cx| {
+            if shown.as_ref().is_some_and(|scope| v.still_displayed_on(scope)) {
+                f(v, window, cx);
+            }
         })
     }
 
@@ -343,15 +357,14 @@ impl AccountsPanel {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Value, &mut Context<Self>) + 'static,
     ) {
-        let answer = self.models.host.call(command, args);
-        self.show(answer, cx, then);
-    }
-
-    /// Answers `then` once `answer` has come; a failure is said at the top.
-    fn show(&mut self, answer: Answer, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, Value, &mut Context<Self>) + 'static) {
+        let Some(scope) = self.edit_scope(cx) else { return };
+        let answer = scope.call(command, args);
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
+                if !v.still_displayed_on(&scope) {
+                    return;
+                }
                 match got {
                     Ok(value) => {
                         v.error = None;
@@ -363,6 +376,21 @@ impl AccountsPanel {
             });
         })
         .detach();
+    }
+
+    fn still_displayed_on(&self, scope: &Attachment) -> bool {
+        self.displayed_on.as_ref().is_some_and(|shown| shown.same(scope)) && scope.ensure_current().is_ok()
+    }
+
+    fn edit_scope(&mut self, cx: &mut Context<Self>) -> Option<Attachment> {
+        if self.models.core.read(cx).link().state == crate::dto::LinkState::Up
+            && let Some(scope) = self.displayed_on.as_ref().filter(|scope| self.still_displayed_on(scope))
+        {
+            return Some(scope.clone());
+        }
+        self.error = Some(Attachment::CHANGED.into());
+        cx.notify();
+        None
     }
 
     /// The name typed, made an account of the CLI chosen, and its sign-in
@@ -575,11 +603,15 @@ impl AccountsPanel {
         if self.syncing.is_some() {
             return;
         }
+        let Some(scope) = self.edit_scope(cx) else { return };
         self.syncing = Some(p);
-        let answer = ask::<SyncReport>(&self.models.host, cmd::SYNC_SETTINGS_NOW, json!({ "provider": p }));
+        let answer = ask::<SyncReport>(&scope, cmd::SYNC_SETTINGS_NOW, json!({ "provider": p }));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
+                if !v.still_displayed_on(&scope) {
+                    return;
+                }
                 v.syncing = None;
                 v.sync_note.insert(p, got.map_or_else(|e| e, |r| r.said()));
                 cx.notify();
@@ -966,7 +998,7 @@ impl AccountsPanel {
                     "",
                     may && !signed_out,
                     enabled && self.blocked.is_some() && !signed_out && a.blocked.is_none(),
-                    self.act(cx, move |v, _, cx| {
+                    self.act_on_display(cx, move |v, _, cx| {
                         let now = v.agents_may(&toggle);
                         v.set_agents_may(&toggle, !now, cx);
                     }),
@@ -985,7 +1017,7 @@ impl AccountsPanel {
             chosen: parent.is_none(),
             enabled: true,
             group: None,
-            pick: self.act(cx, move |v, _, cx| v.set_parent(prov, None, cx)),
+            pick: self.act_on_display(cx, move |v, _, cx| v.set_parent(prov, None, cx)),
         }];
         items.extend(self.accounts.iter().flatten().filter(|a| a.provider == prov).map(|a| {
             let name = a.name.clone();
@@ -994,7 +1026,7 @@ impl AccountsPanel {
                 chosen: parent.as_deref() == Some(name.as_str()),
                 enabled: true,
                 group: None,
-                pick: self.act(cx, move |v, _, cx| v.set_parent(prov, Some(name.clone()), cx)),
+                pick: self.act_on_display(cx, move |v, _, cx| v.set_parent(prov, Some(name.clone()), cx)),
             }
         }));
         let face = parent.as_deref().unwrap_or("No parent");
@@ -1037,7 +1069,7 @@ impl AccountsPanel {
                     p,
                     if syncing { "Syncing..." } else { "Sync now" },
                     ready && parent.is_some(),
-                    self.act(cx, move |v, _, cx| v.sync_now(prov, cx)),
+                    self.act_on_display(cx, move |v, _, cx| v.sync_now(prov, cx)),
                 )),
             ))
             .child(ui::fade(p))
@@ -1051,7 +1083,7 @@ impl AccountsPanel {
                     "",
                     on,
                     ready && parent.is_some(),
-                    self.act(cx, move |v, _, cx| v.set_sync_on_start(!on, cx)),
+                    self.act_on_display(cx, move |v, _, cx| v.set_sync_on_start(!on, cx)),
                 ),
             ));
         ui::card(p)

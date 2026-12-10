@@ -57,6 +57,7 @@ pub(crate) struct Row {
 pub(crate) enum Provisioning {
     RetryCreation,
     MissingReceipt,
+    ImageUnavailable,
 }
 
 pub(crate) const MAINTENANCE_VERSION: u32 = 1;

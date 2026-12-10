@@ -67,12 +67,6 @@ const OWN: &[(&str, Command)] = &[
     ("update_download", desktop::update_download),
     ("update_install", desktop::update_install),
     ("gsync_turn_off", desktop::gsync_turn_off),
-    ("environment_list", environments::list),
-    ("environment_create", environments::create),
-    ("environment_select", environments::select),
-    ("environment_update", environments::update),
-    ("environment_recover", environments::recover),
-    ("environment_update_progress", environments::update_progress),
 ];
 
 /// Every command of the window's own it may send, by name: taken on the
@@ -97,6 +91,9 @@ fn core_restart(args: Value) -> Result<Value, String> {
 
 /// Answers one of the window's commands. Blocks for as long as it takes.
 pub(crate) fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
+    if environments::handles(cmd) {
+        return environments::dispatch_selected(cmd, args).expect("known environment command");
+    }
     match corecmd::lane(cmd) {
         // The window's look at the sessions gives up after `POLL_TIMEOUT`
         // and asks again: its request is given up then too, so a core that
@@ -114,10 +111,7 @@ pub(crate) fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
         // again of that core where its connection ended first; a call off
         // ends that.
         Some(Lane::Call) if cmd == luna_window::status::cmd::STOP_ALL_SESSIONS => crate::corelink::stop_all_sessions(cmd.to_owned(), args),
-        Some(Lane::Call) if cmd == luna_window::status::cmd::UPDATE_CALLED_OFF => {
-            crate::corelink::update_called_off();
-            crate::corelink::request(cmd.to_owned(), args)
-        }
+        Some(Lane::Call) if cmd == luna_window::status::cmd::UPDATE_CALLED_OFF => crate::corelink::call_off_update(cmd.to_owned(), args),
         Some(Lane::Call) => {
             panels::adapt_core_call(&panels::drafts_for(None), cmd, args, |args| crate::corelink::request(cmd.to_owned(), args))
         }
@@ -141,18 +135,7 @@ impl Host for NativeHost {
         let revision = self.attachment_revision();
         // These commands address the selected target, not its connection.
         // In particular This PC must cancel an attach even during hello.
-        let target_local = matches!(
-            cmd,
-            "environment_list"
-                | "environment_create"
-                | "environment_select"
-                | "environment_update"
-                | "environment_recover"
-                | "environment_update_progress"
-                | "core_state"
-                | "window_state"
-                | "flush_window_state"
-        );
+        let target_local = environments::handles(cmd) || matches!(cmd, "core_state" | "window_state" | "flush_window_state");
         // An update's stop is independently held to its confirmed CoreId.
         // It intentionally rejoins that core if its connection goes away.
         let binds = !target_local
@@ -235,19 +218,11 @@ impl NativeHost {
         let host = self.clone();
         off_thread(cmd, move || {
             host.check_current()?;
-            let environment_action =
-                matches!(what.as_str(), "environment_list" | "environment_update" | "environment_recover" | "environment_update_progress");
-            if bound && !environment_action && host.attachment_revision() != revision {
-                return Err("the core attachment changed".into());
+            if environments::handles(&what) {
+                return environments::dispatch(host.generation, &what, args).expect("known environment command");
             }
-            match what.as_str() {
-                "environment_list" => return environments::list(args),
-                "environment_create" => return environments::create_for(host.generation, args),
-                "environment_select" => return environments::select_for(host.generation, args),
-                "environment_update" => return environments::update_for(host.generation, args),
-                "environment_recover" => return environments::recover_for(host.generation, args),
-                "environment_update_progress" => return environments::progress_for(host.generation, args),
-                _ => {}
+            if bound && host.attachment_revision() != revision {
+                return Err("the core attachment changed".into());
             }
             if let Some(guest) = &host.guest {
                 return match what.as_str() {
@@ -1133,7 +1108,7 @@ mod tests {
             .chain(luna_window::dialogs::cmd::CALLED)
         {
             let own = OWN.iter().chain(panels::OWN).chain(dialogs::OWN).any(|(c, _)| c == cmd);
-            assert!(own || corecmd::lane(cmd) == Some(Lane::Call), "{cmd} has no answer in native.rs");
+            assert!(own || environments::handles(cmd) || corecmd::lane(cmd) == Some(Lane::Call), "{cmd} has no answer in native.rs");
         }
         for cmd in luna_window::cmd::SENT.iter().chain(luna_window::desktop::cmd::SENT).chain(luna_window::panels::cmd::SENT) {
             let own = OWN_SENT.iter().chain(panels::OWN_SENT).any(|(c, _)| c == cmd);
@@ -1145,6 +1120,10 @@ mod tests {
         // One name, one answer.
         let mut names: Vec<&str> =
             OWN.iter().chain(OWN_SENT).chain(panels::OWN).chain(panels::OWN_SENT).chain(dialogs::OWN).map(|(c, _)| *c).collect();
+        for (cmd, _) in environments::COMMANDS {
+            assert!(corecmd::lane(cmd).is_none(), "{cmd} is the core's");
+            names.push(cmd);
+        }
         names.sort_unstable();
         assert!(names.windows(2).all(|w| w[0] != w[1]), "a name twice: {names:?}");
         assert!(dispatch("nope", Value::Null).unwrap_err().contains("no command"));

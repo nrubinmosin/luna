@@ -872,6 +872,23 @@ pub(crate) fn update_called_off() {
     *STOPS_CALLED_OFF.lock().unwrap_or_else(|e| e.into_inner()) += 1;
 }
 
+/// Cancel the host's pending stop, and release only the core named by it.
+/// A new connection can serve the call only if it leads to that same core.
+pub(crate) fn call_off_update(cmd: String, args: Value) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    struct CallOff {
+        core: Option<CoreId>,
+    }
+    let CallOff { core } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
+    update_called_off();
+    let Some(core) = core else { return Ok(Value::Null) };
+    let conn = current_by(std::time::Instant::now() + LINK_WAIT)?;
+    if conn.core.as_ref() != Some(&core) {
+        return Err(CORE_CHANGED.to_owned());
+    }
+    ask(&conn, cmd, json!({}), None)
+}
+
 /// The native window's stop of the sessions before an update
 /// (`stop_all_sessions`), `{ core, confirmed }`: the core the update's panel
 /// was drawn for (`CoreId`) and the sessions the person agreed to stop there,
@@ -1646,6 +1663,17 @@ mod tests {
         let (core, args) = stop_for(json!({ "core": core_id(1), "confirmed": ["c-1", "h-2"] })).unwrap();
         assert_eq!((core, args), (core_id(1), json!({ "confirmed": ["c-1", "h-2"] })));
         assert!(stop_for(json!({ "core": core_id(1) })).unwrap_err().starts_with("bad arguments"), "none said is no consent");
+    }
+
+    #[test]
+    fn update_call_off_does_not_release_a_replacement_core() {
+        let link = TestLink::new();
+        link.connect(Some(core_id(2)));
+        assert_eq!(call_off_update("update_called_off".into(), json!({"core":core_id(1)})), Err(CORE_CHANGED.to_owned()));
+        assert!(current().pending.lock().unwrap().as_ref().unwrap().is_empty(), "replacement was not asked");
+        let call = std::thread::spawn(|| call_off_update("update_called_off".into(), json!({"core":core_id(2)})));
+        answer(&current(), Value::Null);
+        assert_eq!(call.join().unwrap(), Ok(Value::Null));
     }
 
     /// A stop whose connection ended before its answer is asked again of the

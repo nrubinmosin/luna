@@ -923,6 +923,37 @@ fn accounts_open_before_native_hello_load_in_place(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn accounts_edits_do_not_follow_the_next_native_hello(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| host.reconnect(1));
+    let accounts = f.accounts();
+    let account = accounts.read_with(f.cx, |v, _| v.accounts.as_ref().unwrap()[0].clone());
+    // The transport went away, but the old controls are still on screen.
+    f.host.disconnect();
+    accounts.update(f.cx, |v, cx| {
+        v.set_agents_may(&account, false, cx);
+        v.set_parent(Provider::Claude, None, cx);
+        v.set_sync_on_start(true, cx);
+        v.sync_now(Provider::Claude, cx);
+    });
+    f.connect(2);
+    for cmd in [cmd::SET_AGENT_ACCOUNT, cmd::SET_SETTINGS_PARENT, cmd::SET_SETTINGS_SYNC_ON_START, cmd::SYNC_SETTINGS_NOW] {
+        assert!(f.host.calls_of(cmd).is_empty(), "{cmd} followed the next hello");
+    }
+    f.host.defer(cmd::SET_AGENT_ACCOUNT);
+    f.host.defer(cmd::SYNC_SETTINGS_NOW);
+    accounts.update(f.cx, |v, cx| {
+        v.set_agents_may(&account, false, cx);
+        v.sync_now(Provider::Claude, cx);
+    });
+    f.cx.run_until_parked();
+    f.connect(3);
+    assert!(f.host.resolve(cmd::SET_AGENT_ACCOUNT, Ok(json!(["stale"]))));
+    assert!(f.host.resolve(cmd::SYNC_SETTINGS_NOW, Err("stale sync reply".into())));
+    f.cx.run_until_parked();
+    assert!(accounts.read_with(f.cx, |v, _| v.sync_note.is_empty() && !v.blocked.as_ref().unwrap().iter().any(|key| key == "stale")));
+}
+
+#[gpui::test]
 fn library_open_before_native_hello_loads_in_place(cx: &mut TestAppContext) {
     let mut f = open_with_core(cx, |_| {}, LinkState::Starting);
     let library = f.library();

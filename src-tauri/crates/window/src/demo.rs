@@ -48,6 +48,11 @@ impl FakeHost {
         *self.revision.lock().unwrap() = Some(revision);
     }
 
+    #[cfg(test)]
+    pub fn disconnect(&self) {
+        *self.revision.lock().unwrap() = None;
+    }
+
     /// What `cmd` answers from now on; null when nothing was set.
     pub fn answer(&self, cmd: &str, value: Value) {
         self.answers.lock().unwrap().insert(cmd.to_owned(), value);

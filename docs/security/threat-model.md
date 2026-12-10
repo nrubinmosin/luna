@@ -229,7 +229,10 @@ on switch. Native and guest dispatch do not fall back to each other's
 connection. A window workflow keeps the attachment that supplied its
 inputs through checks, writes, confirmations and delayed retries. An
 explicit recovery can act on durable rows read from a new attachment,
-but a delayed action cannot inherit that attachment. Native desktop
+but a delayed action cannot inherit that attachment. Account permission
+and shared-settings controls use the attachment that supplied their rows.
+An app update can stop or release only the core named by its confirmation,
+even when that core reconnects. Native desktop
 toasts carry the target generation they were shown for, checked on
 activation and again on delivery. Checks cover wrong-version hello, a
 stalled or dead relay, a queued request on an old attachment, forged
@@ -931,9 +934,12 @@ engine client or make guest-writable volume contents trustworthy.
 
 ### B9. Host image selector to the environment channel and registry
 
-Release Settings offers Environments only with a compiled, authenticated,
-installer-compatible baseline and a supported local Docker Desktop Linux
-engine on Windows x64. Creation uses the host image selector; Settings
+The host refuses every environment command before registry or engine access
+in a keyless release. Release Settings also requires a supported local
+Docker Desktop Linux engine on Windows x64. Creation uses the host image
+selector. An interrupted creation can resume only with its recorded image
+descriptor, verified again under the signing key and rollback floor. It
+does not consult the channel first or substitute a new image. Settings
 reports a failed authenticated update check without blocking attachment.
 Neither that selector nor the installation path is exposed to guests or MCP.
 Its signing key cannot sign an app update or Linux core. This boundary is

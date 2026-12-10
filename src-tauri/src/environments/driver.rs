@@ -125,7 +125,10 @@ impl Driver {
         let i = match found {
             Some(i) => {
                 if store.entries[i].core_hash != core_hash {
-                    return Err("the Linux executable differs from the interrupted creation".into());
+                    return Err(
+                        "The Linux executable differs from the interrupted creation. Create a new environment with a different name."
+                            .into(),
+                    );
                 }
                 i
             }
@@ -852,11 +855,11 @@ fn environment(list: &Value, key: &str, value: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::json;
 
-    pub(super) fn entry(name: &str) -> Entry {
+    pub(in crate::environments) fn entry(name: &str) -> Entry {
         let name = EnvironmentName::try_from(name.to_owned()).unwrap();
         Entry {
             record: EnvironmentRecord {

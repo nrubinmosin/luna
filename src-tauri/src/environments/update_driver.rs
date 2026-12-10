@@ -2,10 +2,16 @@ use super::*;
 use crate::environments::update::{self as logic, Journal, Phase, Progress, Provisioning, Recover, RecoveryOffer, Request, Row};
 use crate::ipc::GuestIdentity;
 
-fn settings_row(e: Entry) -> Row {
+fn settings_row(e: Entry, image_usable: bool) -> Row {
     let supported = e.maintenance == logic::MAINTENANCE_VERSION;
     let recovery = e.update.map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
-    let provisioning = if e.recovery { Some(Provisioning::MissingReceipt) } else { (!e.ready).then_some(Provisioning::RetryCreation) };
+    let provisioning = if e.recovery {
+        Some(Provisioning::MissingReceipt)
+    } else if !e.ready {
+        Some(if image_usable { Provisioning::RetryCreation } else { Provisioning::ImageUnavailable })
+    } else {
+        None
+    };
     Row { record: e.record, supported, recovery, provisioning }
 }
 
@@ -14,18 +20,30 @@ fn settings_row(e: Entry) -> Row {
 fn settings_rows_distinguish_incomplete_creation_from_a_missing_receipt() {
     let mut entry = super::tests::entry("work");
     entry.ready = false;
-    assert_eq!(settings_row(entry.clone()).provisioning, Some(Provisioning::RetryCreation));
+    assert_eq!(settings_row(entry.clone(), true).provisioning, Some(Provisioning::RetryCreation));
+    assert_eq!(settings_row(entry.clone(), false).provisioning, Some(Provisioning::ImageUnavailable));
     entry.recovery = true;
-    assert_eq!(settings_row(entry.clone()).provisioning, Some(Provisioning::MissingReceipt));
+    assert_eq!(settings_row(entry.clone(), true).provisioning, Some(Provisioning::MissingReceipt));
     entry.ready = true;
-    assert_eq!(settings_row(entry.clone()).provisioning, Some(Provisioning::MissingReceipt));
+    assert_eq!(settings_row(entry.clone(), false).provisioning, Some(Provisioning::MissingReceipt));
     entry.recovery = false;
-    assert_eq!(settings_row(entry).provisioning, None);
+    assert_eq!(settings_row(entry, true).provisioning, None);
 }
 
 impl Driver {
     pub(crate) fn update_rows() -> Result<Vec<Row>, String> {
-        Ok(Store::snapshot(&crate::paths::data_dir())?.into_iter().map(settings_row).collect())
+        let root = crate::paths::data_dir();
+        let entries = Store::snapshot(&root)?;
+        let resume = (!cfg!(luna_test) && entries.iter().any(|e| !e.ready && !e.recovery))
+            .then(|| image::ResumeImages::compiled(&root).ok())
+            .flatten();
+        Ok(entries
+            .into_iter()
+            .map(|e| {
+                let image_usable = cfg!(luna_test) || resume.as_ref().is_some_and(|images| images.recorded(&e.record).is_ok());
+                settings_row(e, image_usable)
+            })
+            .collect())
     }
 
     pub(crate) fn update(&self, request: &Request, progress: impl Fn(Progress)) -> Result<EnvironmentRecord, String> {

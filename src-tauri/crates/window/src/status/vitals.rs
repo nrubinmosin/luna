@@ -273,6 +273,7 @@ pub struct Vitals {
     listed_once: bool,
     /// The core's epoch the window last refreshed itself in.
     epoch: u64,
+    ready_scope: Option<Attachment>,
     ticking: bool,
     /// The panes open (models.rs), and those whose sessions an update's stop
     /// ended: started again if the update is called off.
@@ -363,6 +364,7 @@ impl Vitals {
             usage_gen: HashMap::new(),
             listed_once: false,
             epoch: 0,
+            ready_scope: None,
             ticking: false,
             panes,
             stopped_panes: Vec::new(),
@@ -661,6 +663,7 @@ impl Vitals {
             // Nothing is looked for while it is not there, and nothing is
             // known to run.
             self._scan = None;
+            self.ready_scope = None;
             self._poll = None;
             self.blocked_lookup = None;
             let mut changed = false;
@@ -691,6 +694,7 @@ impl Vitals {
         let epoch = self.core.read(cx).epoch();
         if epoch != self.epoch {
             self.epoch = epoch;
+            self.ready_scope = Some(Attachment::capture(&self.host));
             self.start_polling(cx);
             // A core that is new knows nothing the window told the old one,
             // and the power rule is its own, its states counted from 1.
@@ -959,7 +963,8 @@ impl Vitals {
 
     /// A failed update pass's chip: check again and install what is newer.
     pub fn retry_cli(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        let answer = self.host.call(cmd::CLI_UPDATE_NOW, json!({ "provider": provider_key(provider) }));
+        let Some(scope) = &self.ready_scope else { return };
+        let answer = scope.call(cmd::CLI_UPDATE_NOW, json!({ "provider": provider_key(provider) }));
         cx.background_spawn(async move {
             if let Err(e) = answer.await {
                 log::warn!("cli_update_now: {e}");
@@ -1093,11 +1098,13 @@ impl Vitals {
     }
 
     fn power_call(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
-        let answer = self.host.call(command, args);
+        let Some(scope) = self.ready_scope.clone() else { return };
+        let answer = scope.call(command, args);
         let epoch = self.epoch;
         cx.spawn(async move |this, cx| {
             let done = answer.await;
             let _ = this.update(cx, |this, cx| match done {
+                _ if scope.ensure_current().is_err() => {}
                 Ok(v) => {
                     this.take_power(v, Some(epoch), cx);
                 }
@@ -1541,7 +1548,8 @@ impl Vitals {
     fn resume(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.update_stopped) {
             // The call is made as it is asked; what it answers changes nothing.
-            drop(self.host.call(cmd::UPDATE_CALLED_OFF, json!({})));
+            let core = self.stopped_core.clone().or_else(|| self.confirmed.as_ref().and_then(|confirmed| confirmed.core.clone()));
+            drop(self.host.call(cmd::UPDATE_CALLED_OFF, json!({"core": core})));
             // Every pane the stop asked to end, its exit come or not: the
             // stop can return before the exits do. A late exit of the
             // session before is told from the new one's by its generation

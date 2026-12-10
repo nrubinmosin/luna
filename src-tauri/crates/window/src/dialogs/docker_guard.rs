@@ -1,4 +1,5 @@
 use super::{DialogLayer, cmd};
+use crate::host::Attachment;
 use crate::kit::{self as ui, OnClick, Tone};
 use crate::models::Models;
 use crate::panels::ask;
@@ -50,6 +51,7 @@ impl Ask {
 
 pub(crate) struct View {
     models: Models,
+    scope: Attachment,
     layer: WeakEntity<DialogLayer>,
     ask: Ask,
     answered: bool,
@@ -58,7 +60,8 @@ pub(crate) struct View {
 
 impl View {
     pub(super) fn new(models: Models, layer: WeakEntity<DialogLayer>, ask: Ask) -> Self {
-        Self { models, layer, ask, answered: false, outcome: None }
+        let scope = Attachment::capture(&models.host);
+        Self { models, scope, layer, ask, answered: false, outcome: None }
     }
 
     fn decide(&mut self, allow: bool, cx: &mut Context<Self>) {
@@ -66,7 +69,7 @@ impl View {
             return;
         }
         self.answered = true;
-        let asked = ask::<Value>(&self.models.host, cmd::DOCKER_GUARD_ANSWER, self.ask.reply(allow));
+        let asked = ask::<Value>(&self.scope, cmd::DOCKER_GUARD_ANSWER, self.ask.reply(allow));
         cx.spawn(async move |this, cx| {
             let result = asked.await;
             let _ = this.update(cx, |v, cx| {
