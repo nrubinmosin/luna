@@ -124,3 +124,20 @@ complete. Once the repair succeeds, start Luna normally. Its downloads
 create new provider directories that inherit the protected root ACL.
 Check the dated backups before removing them yourself.
 They keep their original permissions and may remain exposed.
+
+## Docker commands in an environment
+
+When a session runs in a Docker environment, Luna checks visible shell
+commands that use Docker. Binds inside that environment's workspace and
+actions on its labeled workload resources can proceed normally. Commands
+that reach outside that scope can ask for confirmation. If Luna cannot
+interpret a shell command, it asks only when the text still mentions Docker,
+Podman, nerdctl, or a Docker socket or context setting. This does not change
+how sessions running on This PC use Docker.
+
+In a Claude Code chat or sign-in pane, answer its native prompt. For Codex
+and background helpers, review the exact command and working directory
+in Luna's confirmation dialog. **Allow once** gives that session 30 seconds
+to retry. If a helper finished normally after being blocked, ask the same
+helper to retry in its next turn. Approval does not run the command or
+approve a modified command or another chat.

@@ -321,6 +321,22 @@ The draft may hold the config's secrets and is private like the file it copies.
 
 ### B3. Agent sessions to the hub (`hub.rs`, `mcp/`)
 
+The Docker guard has a separate loopback route and eight inspection slots.
+Before the hub reads its bounded hook body, it checks the chat's current
+launch token. The guard checks it again after reading and only acts on the
+same launch after inspection. Its separate command hook returns a blocking
+decision when the core cannot verify an action. The existing status hook
+and MCP authorization matrix are unchanged. The guard is not an MCP tool.
+
+The window's `docker_guard_answer` call is on the ordinary B2 request lane.
+It can change only an existing, unexpired pending ask matching the nonce,
+environment, session, launch, working directory, and exact shell command.
+An affirmative answer expires after 30 seconds and is consumed atomically
+on the first matching retry that can proceed. A normally completed helper
+can carry an ask or grant only to its next turn in the same chat. The retry
+must use the same reported shell and recognized execution context.
+Failed inspection does not consume a grant or let the command run.
+
 | STRIDE | Threat | Status |
 | --- | --- | --- |
 | S | A local process or web page posts forged hook events or MCP calls | mitigated: loopback only (`hub.rs:79`); every hook carries its chat's secret, in its URL's path or as a bearer token, none or a wrong one answered 403 (`hub.rs` `route`, F7); MCP needs a per-session bearer token, looked up by its SHA-256 (`agents/registry.rs`, H1); a browser cannot set `Authorization` cross-origin without a preflight the hub never answers |
@@ -349,13 +365,22 @@ continues to use the existing token, caller, and subtree checks.
 
 ### B4. Core to CLI child processes (`pty/`, `background/`)
 
+A provisioned Linux guest sets the Docker environment identity on core
+startup. The core validates the engine-visible work tree and strips the
+startup marker and inherited guard credentials before launching a CLI.
+Each environment chat and helper gets its own guard hook credential in
+the process environment. Native sessions get no guard. Claude's shell
+matcher is separate from its status hooks. Codex receives the exact hook
+hash in the same `hooks.state` table as its other trusted hooks.
+
 Model lookups requested over the endpoint use the same managed binaries and
 validated account paths as the window's launch flow. Sign-in still starts
 through the PTY, with the account path and the identity of a newly created
 account checked by the core.
 
-The native core launcher removes the guest volume marker, including from
-the merged Windows profile environment when using the desktop shell token.
+The native core launcher removes both guest startup markers. On Windows,
+where guest guard startup is disabled, the desktop shell token path removes
+the guest volume marker from the merged profile environment.
 Only the process that holds the core singleton lock starts CLI refresh and
 account settings sync. Relaying or reattaching cannot start another pass.
 
@@ -1121,6 +1146,32 @@ removes a predefined profile or touches another setting.
   points to the manual setting; the uninstaller says the profile stays.
 
 ## 8. Accepted risks
+
+**Docker socket in a Linux environment (ADR-0039).** The hook prevents
+accidental visible shell operations, not hostile code running beside the
+socket. A script or other indirect command can call Docker without the
+hook seeing the operation. When the shell classifier cannot read a command,
+Luna asks only if the text contains `docker`, `podman`, `nerdctl`,
+`docker.sock`, `DOCKER_HOST`, or `DOCKER_CONTEXT`, ignoring case after
+removing quotes, escape markers, and line continuations. Recognized Docker
+commands are still checked, and an inspection failure still denies. A
+deliberately obfuscated call built from fragments at runtime belongs to
+the same accepted class as a call made inside a script.
+
+An environment-owned shell profile or rc file
+can change the working directory, `DOCKER_HOST`, or the Docker context
+before a classified command runs. Examples include `pwsh -Command`
+without `-NoProfile` and Claude's shell snapshot. Luna classifies the
+command as seen from the hook's working directory and environment.
+A same-UID guest process can also connect to the
+guest core endpoint, self-declare the window role (`Hello.role = "ui"`), and
+send a forged or replayed `docker_guard_answer` against a matching pending
+ask. The core admits that role after its same-UID peer check, not by a
+separate window identity. These are accepted residuals of
+the same design. A stale, already consumed, or different-command
+approval still does not match. Checks use current engine data and paths,
+not leases on Docker names or files. A separate actor can replace a
+resource or change a Compose file after inspection and before execution.
 
 - **R1. Broad agent read/send access (by design), from a person's chat.** A
   person's chat with Luna's tools may read and wait on every session, and send

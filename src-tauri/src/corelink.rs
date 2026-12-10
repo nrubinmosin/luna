@@ -916,7 +916,8 @@ pub(crate) fn test_start_from_args() -> bool {
 fn core_command(exe: &std::path::Path) -> std::process::Command {
     let data = crate::paths::data_dir();
     let mut cmd = std::process::Command::new(exe);
-    cmd.env_remove(crate::core_volume::DRIVER_VOLUME)
+    cmd.env_remove(crate::environments::GUEST_ENV)
+        .env_remove(crate::environments::GUEST_VOLUME)
         .arg(crate::coreproc::FLAG)
         .arg("--data-dir")
         .arg(&data)
@@ -1753,8 +1754,8 @@ mod tests {
         assert_eq!(args.len(), 7, "{args:?}");
         assert_eq!(
             cmd.get_envs().collect::<Vec<_>>(),
-            [(std::ffi::OsStr::new(crate::core_volume::DRIVER_VOLUME), None)],
-            "only the guest volume marker is removed"
+            [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME].map(|key| (std::ffi::OsStr::new(key), None)),
+            "only the guest startup markers are removed"
         );
     }
 

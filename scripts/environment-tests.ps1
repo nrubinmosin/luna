@@ -303,6 +303,14 @@ try {
         'set -- "${HOME%/home}"/luna/core/core-*.sock; test "$#" = 1 && test -S "$1" && test "${#1}" = 107'
     ) -join "`n"
     Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec', $checkGuest) | Out-Host
+    Docker-Checked @('exec', '-u', 'agent', $id, "$root/luna/luna", '--environment-provision-test',
+        "$root/luna/guard.json", 'guest-guard', $imageId) | Out-Null
+    $guard = Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/cat', "$root/luna/guard.json") | ConvertFrom-Json
+    if ($guard.environment -cne $record.id -or $guard.work -cne "$root/work" -or $guard.ownWork -cne 'pass' -or
+        $guard.outside -cne 'ask') {
+        throw 'The guard did not use the provisioned ID and workspace or classified a bind incorrectly'
+    }
+    Write-Host 'Provisioned guard: own-work bind passed, outside bind asked (classification only)'
     $wrongVolume = Docker-Checked @('exec', '-u', 'agent', '-e', "LUNA_ENVIRONMENT_VOLUME=$root/work", $id,
         "$root/luna/luna", '--environment-provision-test', "$root/luna/wrong-volume.json", 'guest-accounts') -AllowFailure
     $refusal = Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/cat', "$root/luna/wrong-volume.json") | ConvertFrom-Json

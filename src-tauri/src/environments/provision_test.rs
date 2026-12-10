@@ -104,13 +104,18 @@ fn fixture_process(mode: &str, seconds: &str, args: &[String]) -> Result<serde_j
 #[cfg(target_os = "linux")]
 fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
     use crate::{accounts, core_volume, provider::Provider};
-    if args.as_slice() != ["guest-accounts"] {
-        return Err("expected guest-accounts".into());
-    }
+    let guard_image = match args.as_slice() {
+        [op] if op == "guest-accounts" => None,
+        [op, image] if op == "guest-guard" => Some(image),
+        _ => return Err("expected guest-accounts or guest-guard".into()),
+    };
     let data = crate::paths::exe_dir().ok_or("guest executable must have a directory")?;
     core_volume::init(&data)?;
     crate::paths::set_data_dir(data.clone());
     let volume = core_volume::root().ok_or("not a Docker environment")?;
+    if let Some(image) = guard_image {
+        return super::guard::provision_bind_check(image);
+    }
     let root = accounts::accounts_root()?;
     if root != volume.join("luna/accounts") {
         return Err("the core did not use the provisioned volume's accounts root".into());

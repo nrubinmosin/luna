@@ -425,6 +425,42 @@ pub(crate) fn status_hook(curl: &str) -> serde_json::Value {
     serde_json::json!({ "type": "command", "command": hook_command(curl), "timeout": 5, "onFailure": "continue" })
 }
 
+pub(crate) fn add_docker_guard(
+    settings: &mut serde_json::Map<String, serde_json::Value>,
+    command: &str,
+    mode: crate::environments::guard::Mode,
+) {
+    let hooks = settings.entry("hooks").or_insert_with(|| serde_json::json!({}));
+    let groups =
+        hooks.as_object_mut().expect("Luna settings hooks are an object").entry("PreToolUse").or_insert_with(|| serde_json::json!([]));
+    groups.as_array_mut().expect("Luna hook groups are an array").push(serde_json::json!({
+        "matcher": mode.matcher(),
+        "hooks": [{ "type": "command", "command": command, "timeout": crate::environments::guard::TIMEOUT }],
+    }));
+}
+
+#[test]
+fn docker_guard_composes_with_the_claude_question_hook_and_also_runs_alone() {
+    use crate::environments::guard::Mode;
+    let skills = crate::library::SessionSkills::default();
+    for (mode, curl) in [(Mode::ClaudeChat, Some("/usr/bin/curl")), (Mode::ClaudeHelper, None)] {
+        let mut settings = claude_settings(curl, &skills, "/guest/luna/core", None);
+        add_docker_guard(&mut settings, "/guest/luna docker-guard", mode);
+        let hooks = settings["hooks"].as_object().unwrap();
+        let pre = hooks["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), if curl.is_some() { 2 } else { 1 });
+        if curl.is_some() {
+            assert_eq!(pre[0]["matcher"], "AskUserQuestion");
+        } else {
+            assert_eq!(hooks.len(), 1);
+        }
+        let guard = pre.last().unwrap();
+        assert_eq!(guard["matcher"], "Bash|PowerShell");
+        assert_eq!(guard["hooks"][0]["command"], "/guest/luna docker-guard");
+        assert!(guard["hooks"][0].get("onFailure").is_none());
+    }
+}
+
 /// `claude_settings_file`'s settings: the session's hooks, run by `curl`, the
 /// skills and instructions it does not get (the account's, and the other
 /// memory `memory_excludes` names), `FULLSCREEN` for a session

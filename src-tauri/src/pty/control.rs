@@ -1714,6 +1714,7 @@ pub(super) mod tests {
         std::thread::spawn(move || {
             crate::runtime::block_on(spawn(id.into(), "acc", None, None, move || {
                 Ok(Launch {
+                    guard: None,
                     account_sign_in: false,
                     provider: Provider::Claude,
                     cwd,

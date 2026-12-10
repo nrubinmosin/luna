@@ -1,5 +1,6 @@
 pub(crate) mod artifact;
 pub(crate) mod driver;
+pub(crate) mod guard;
 pub(crate) mod image;
 mod image_claims;
 mod process;
