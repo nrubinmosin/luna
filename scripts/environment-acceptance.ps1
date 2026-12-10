@@ -114,6 +114,11 @@ function Invoke-AcceptanceChats {
         $size = "LUNA-FAKE-SIZE ${rows}x${cols}"
         Until "PTY to observe $size" { (Observe @{ op = 'inspect'; id = $chat.id; marker = $size }).screen }
         Type-Chat $row 'acceptance-refuse'
+        if ($chat.provider -ceq 'codex') {
+            Expect-Drive 'dialogs' 'docker-guard up'
+            Drive @('dialog none')
+            Expect-Drive 'dialogs' 'no dialog up'
+        }
         Type-Chat $row 'mcp'
         Until 'authenticated pre-tool and MCP receipts' {
             $receipt = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
