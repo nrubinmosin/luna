@@ -70,6 +70,8 @@ const OWN: &[(&str, Command)] = &[
     ("environment_list", environments::list),
     ("environment_create", environments::create),
     ("environment_select", environments::select),
+    ("environment_update", environments::update),
+    ("environment_update_progress", environments::update_progress),
 ];
 
 /// Every command of the window's own it may send, by name: taken on the
@@ -140,7 +142,14 @@ impl Host for NativeHost {
         // In particular This PC must cancel an attach even during hello.
         let target_local = matches!(
             cmd,
-            "environment_list" | "environment_create" | "environment_select" | "core_state" | "window_state" | "flush_window_state"
+            "environment_list"
+                | "environment_create"
+                | "environment_select"
+                | "environment_update"
+                | "environment_update_progress"
+                | "core_state"
+                | "window_state"
+                | "flush_window_state"
         );
         // An update's stop is independently held to its confirmed CoreId.
         // It intentionally rejoins that core if its connection goes away.
@@ -224,13 +233,16 @@ impl NativeHost {
         let host = self.clone();
         off_thread(cmd, move || {
             host.check_current()?;
-            if bound && host.attachment_revision() != revision {
+            let environment_action = matches!(what.as_str(), "environment_list" | "environment_update" | "environment_update_progress");
+            if bound && !environment_action && host.attachment_revision() != revision {
                 return Err("the core attachment changed".into());
             }
             match what.as_str() {
                 "environment_list" => return environments::list(args),
                 "environment_create" => return environments::create_for(host.generation, args),
                 "environment_select" => return environments::select_for(host.generation, args),
+                "environment_update" => return environments::update_for(host.generation, args),
+                "environment_update_progress" => return environments::progress_for(host.generation, args),
                 _ => {}
             }
             if let Some(guest) = &host.guest {

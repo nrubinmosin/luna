@@ -33,6 +33,13 @@ on the old target. To return to them, select that target again. If Luna
 reports a version mismatch after an app upgrade, it leaves the guest core
 and its sessions alone. **Attach** never upgrades a guest core.
 
+When Luna verifies a newer image, that row shows **Image update
+available**. Choose **Update** to replace the environment's container
+without changing its accounts, projects, or volume. Let its chats, sign-ins,
+helpers, and pending removals finish first. An update does not close them
+for you. If an interruption leaves **Update needs recovery** on the row,
+choose **Recover** before attaching again.
+
 Switch to **This PC** to install an app update or use the PC's power
 controls. The guest's own Claude Code and Codex updates remain separate.
 

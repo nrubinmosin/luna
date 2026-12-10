@@ -160,6 +160,29 @@ pub(crate) fn latest_supported() -> Result<ImageDescriptor, String> {
     refresh(&crate::paths::data_dir())
 }
 
+pub(crate) fn update_offer() -> Result<ImageDescriptor, String> {
+    #[cfg(all(luna_test, windows))]
+    if let Some(port) = std::env::var_os("LUNA_TEST_UPDATE_REGISTRY") {
+        let port = port.to_str().and_then(|n| n.parse::<u16>().ok()).filter(|n| *n != 0).ok_or("invalid fixture registry port")?;
+        let root = crate::paths::data_dir();
+        let stage = crate::held::Dir::open_itself(&root.join("environment-test")).map_err(|e| e.to_string())?;
+        let read = |name| -> Result<Vec<u8>, String> {
+            let file = stage.open_file(name).map_err(|e| e.to_string())?.ok_or("missing signed update fixture")?;
+            let mut bytes = vec![];
+            file.take((MAX + 1) as u64).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX {
+                return Err("signed update fixture exceeds its limit".into());
+            }
+            Ok(bytes)
+        };
+        let key = String::from_utf8(read("image-fixture-key.txt")?).map_err(|e| e.to_string())?;
+        let version = String::from_utf8(read("update-version.txt")?).map_err(|e| e.to_string())?;
+        let version = image_claims::parse_tag(version.trim())?;
+        return fixture(&root, &read("update-fixture.json")?, key.trim(), version, port);
+    }
+    latest_supported()
+}
+
 /// Creation can continue without the channel if a trusted choice is still
 /// available. Once a newer version is accepted, the baseline cannot roll it back.
 pub(crate) fn for_creation() -> Result<ImageDescriptor, String> {
@@ -202,12 +225,28 @@ pub(super) fn fixture(root: &Path, envelope: &[u8], key: &str, version: u32, por
     Ok(image)
 }
 
+// Fixed public test-fixture material, not a release signing key.
+#[cfg(any(test, all(luna_test, windows)))]
+pub(super) fn fixture_signature(claims: &serde_json::Value) -> (Vec<u8>, String) {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use serde_json::json;
+    let pair = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
+    let payload = serde_json::to_vec(claims).unwrap();
+    let mut message = b"Luna environment-image v1\n".to_vec();
+    message.extend_from_slice(&payload);
+    let signature = pair.sign(&message);
+    (
+        serde_json::to_vec(&json!({"payload": STANDARD.encode(payload), "signature": STANDARD.encode(signature.as_ref())})).unwrap(),
+        STANDARD.encode(pair.public_key().as_ref()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine};
     use image_claims::{parse_tag, MIN_ENV_IMAGE_VERSION};
-    use ring::signature::{Ed25519KeyPair, KeyPair};
     use serde_json::{json, Value};
 
     fn hash(c: char) -> String {
@@ -223,15 +262,7 @@ mod tests {
     }
 
     fn signed(c: &Value) -> (Vec<u8>, String) {
-        let pair = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
-        let payload = serde_json::to_vec(c).unwrap();
-        let mut message = b"Luna environment-image v1\n".to_vec();
-        message.extend_from_slice(&payload);
-        let signature = pair.sign(&message);
-        (
-            serde_json::to_vec(&json!({"payload": STANDARD.encode(payload), "signature": STANDARD.encode(signature.as_ref())})).unwrap(),
-            STANDARD.encode(pair.public_key().as_ref()),
-        )
+        fixture_signature(c)
     }
 
     fn verify(c: &Value) -> Result<ImageDescriptor, String> {

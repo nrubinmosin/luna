@@ -275,7 +275,10 @@ impl Scene {
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
                     "revision": 0, "activeId": null, "canCreate": true,
-                    "environments": [{"id":"0123456789abcdef0123456789abcdef","name":"work"}],
+                    "environments": [{
+                        "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),
+                        "digest":format!("sha256:{}", "a".repeat(64)), "offeredDigest":format!("sha256:{}", "b".repeat(64))
+                    }],
                 }),
             );
         }

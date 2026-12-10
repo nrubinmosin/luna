@@ -2,10 +2,11 @@
 //! discovery credential, and the core sees this process as its OS peer.
 
 pub(crate) fn from_args() -> bool {
-    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("relay")) {
+    let arg = std::env::args_os().nth(1);
+    let Some(mode @ ("relay" | "relay-maintenance" | "relay-check")) = arg.as_deref().and_then(std::ffi::OsStr::to_str) else {
         return false;
-    }
-    if let Err(e) = run_from_exe() {
+    };
+    if let Err(e) = run_from_exe(mode) {
         eprintln!("luna relay: {e}");
         std::process::exit(1);
     }
@@ -13,14 +14,14 @@ pub(crate) fn from_args() -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_from_exe() -> std::io::Result<()> {
+fn run_from_exe(_mode: &str) -> std::io::Result<()> {
     Err(std::io::Error::other("relay is only supported on Linux"))
 }
 
 #[cfg(target_os = "linux")]
-fn run_from_exe() -> std::io::Result<()> {
+fn run_from_exe(mode: &str) -> std::io::Result<()> {
     let data = crate::paths::exe_dir().ok_or_else(|| std::io::Error::other("cannot locate the guest executable's folder"))?;
-    linux::run(&data, &data.join("luna.log"))
+    linux::run_mode(&data, &data.join("luna.log"), mode)
 }
 
 #[cfg(target_os = "linux")]
@@ -40,13 +41,48 @@ mod linux {
     const DRAIN_WAIT: Duration = Duration::from_secs(2);
     const DISCOVERY_MAX: u64 = 4096;
 
-    pub(super) fn run(data: &Path, log: &Path) -> io::Result<()> {
+    pub(super) fn run_mode(data: &Path, log: &Path, mode: &str) -> io::Result<()> {
         if let Some(why) = crate::elevation::refusal() {
             return Err(io::Error::new(ErrorKind::PermissionDenied, why));
         }
         crate::paths::set_data_dir(data.to_owned());
         ipc::prepare_core_dir()?;
+        if mode == "relay-maintenance" {
+            let mut stream = attach(&ipc::discovery_file(), || Err(io::Error::other("no running guest core could attest that it is idle")))
+                .map_err(|why| io::Error::other(format!("maintenance refused: {why}")))?;
+            stream.set_read_timeout(Some(Duration::from_secs(12)))?;
+            stream.set_write_timeout(Some(HELLO_WAIT))?;
+            let hello =
+                ipc::Hello { proto: ipc::PROTO, role: "environment-maintenance".into(), fingerprint: None, version: None, guest: None };
+            ipc::send(&mut stream, ipc::REQ, &ipc::Req { id: 1, cmd: "hello".into(), args: serde_json::to_value(hello)? })?;
+            let (kind, body) = ipc::read_frame_within(&mut stream, 4096)?;
+            let res: ipc::Res = serde_json::from_slice(&body)?;
+            return if kind == ipc::RES && res.id == 1 && res.ok == Some(serde_json::Value::Bool(true)) {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "maintenance refused: {}",
+                    res.err.unwrap_or_else(|| "the core did not admit maintenance".into())
+                )))
+            };
+        }
+        if mode == "relay-check" {
+            let mut child = spawn_core(data, log, true)?;
+            let result = attach(&ipc::discovery_file(), || Ok(())).and_then(|stream| {
+                if stream.server_pid()? != child.id() {
+                    return Err(io::Error::other("the validation relay did not find its own probe core"));
+                }
+                forward(&stream)
+            });
+            let _ = child.kill();
+            child.wait()?;
+            return result;
+        }
         let stream = attach(&ipc::discovery_file(), || start(data, log))?;
+        forward(&stream)
+    }
+
+    fn forward(stream: &Stream) -> io::Result<()> {
         // SAFETY: the entry point owns its standard streams for its lifetime.
         // The socket stays owned by `stream` until the pump returns.
         unsafe {
@@ -75,6 +111,16 @@ mod linux {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        let mut child = spawn_core(data, log, false)?;
+        // Reap a contender that loses core.lock without waiting for the
+        // winner here. If we leave first, the guest's init reaps our child.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+
+    fn spawn_core(data: &Path, log: &Path, probe: bool) -> io::Result<std::process::Child> {
         // Never consult PATH or ask for another identity. The core inherits
         // the relay's confinement, but none of the docker exec stdio.
         let mut cmd = Command::new(std::env::current_exe()?);
@@ -86,9 +132,12 @@ mod linux {
                 cmd.env(key, value);
             }
         }
-        let mut child = cmd
-            .arg(crate::coreproc::FLAG)
-            .arg("--data-dir")
+        if probe {
+            cmd.arg(crate::coreproc::FLAG).arg("--environment-probe");
+        } else {
+            cmd.arg(crate::coreproc::FLAG);
+        }
+        cmd.arg("--data-dir")
             .arg(data)
             .arg("--log")
             .arg(log)
@@ -97,13 +146,7 @@ mod linux {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()?;
-        // Reap a contender that loses core.lock without waiting for the
-        // winner here. If we leave first, the guest's init reaps our child.
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
+            .spawn()
     }
 
     fn attach(file: &Path, start: impl FnOnce() -> io::Result<()>) -> io::Result<Stream> {

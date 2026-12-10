@@ -123,7 +123,8 @@ pub fn from_args() -> bool {
         crate::log::error("core", why);
         return true;
     }
-    run();
+    let probe = args.iter().any(|arg| arg == "--environment-probe") && crate::core_volume::root().is_some();
+    run(probe);
     true
 }
 
@@ -167,7 +168,7 @@ pub fn stop_from_args() -> bool {
 /// `--stop-core`'s exit code where a core still runs (windows/hooks.nsh).
 const STILL_RUNNING: i32 = 3;
 
-fn run() {
+fn run(probe: bool) {
     // Before anything is written there. A failure is logged and shown in
     // Settings' checks; the token folders below are made private regardless.
     let _ = crate::paths::protect_data_dir();
@@ -226,7 +227,7 @@ fn run() {
 
     // What the sessions send the page goes to every window there is.
     crate::emit::install(broadcast);
-    if refused.is_none() {
+    if refused.is_none() && !probe {
         // A CLI rollback the last core went away in the middle of, finished
         // before any session starts on the version it was rolling back from.
         crate::cli::finish_rollbacks();
@@ -273,7 +274,9 @@ fn run() {
     let _ = ENDPOINT.set(crate::endpoint::socket_path(&endpoint));
 
     ALONE_SINCE.store(started, Ordering::SeqCst);
-    std::thread::spawn(leave_when_alone);
+    if !probe {
+        std::thread::spawn(leave_when_alone);
+    }
     let strangers = Slots::new(STRANGERS);
     loop {
         let stream = match listener.accept() {
@@ -289,7 +292,7 @@ fn run() {
         // Past the cap the connection is closed at once, with nothing said.
         let Some(slot) = strangers.take() else { continue };
         std::thread::spawn(move || {
-            if let Err(e) = serve(stream, slot, started) {
+            if let Err(e) = serve_mode(stream, slot, started, probe) {
                 crate::log::info("core", &format!("connection ended: {e}"));
             }
         });
@@ -516,7 +519,7 @@ fn hello(stream: &Stream, _slot: Slot, within: Duration) -> io::Result<(u64, Hel
 
 /// One connection: who opened it, the hello, then requests until the other
 /// end goes.
-fn serve(mut stream: Stream, slot: Slot, started: u64) -> io::Result<()> {
+fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::Result<()> {
     // Who opened the endpoint decides, before anything is read: this user's
     // own processes, unconfined, at the core's integrity (peer.rs, threat
     // model F3). Fail closed, and say nothing back. A core run as
@@ -536,6 +539,22 @@ fn serve(mut stream: Stream, slot: Slot, started: u64) -> io::Result<()> {
         let err = format!("protocol {} spoken here, {} asked for", ipc::PROTO, hello.proto);
         ipc::send(&mut stream, ipc::RES, &Res { id: first_id, ok: None, err: Some(err) })?;
         return Ok(());
+    }
+    if probe {
+        if hello.role == "environment-probe" {
+            let welcome = serde_json::to_value(Welcome::of_this_process(started))?;
+            ipc::send(&mut stream, ipc::RES, &Res { id: first_id, ok: Some(welcome), err: None })?;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if hello.role == "environment-maintenance"
+        && !stop_only
+        && crate::core_volume::root().is_some()
+        && crate::elevation::refusal().is_none()
+    {
+        let err = crate::environments::update::stop_idle_guest().err();
+        return ipc::send(&mut stream, ipc::RES, &Res { id: first_id, ok: err.is_none().then_some(serde_json::Value::Bool(true)), err });
     }
     // The caller, by its process: an update's stop stands against a
     // `shutdown` from any but the window that asked for it (`requests`).
@@ -601,7 +620,7 @@ fn serve(mut stream: Stream, slot: Slot, started: u64) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) fn serve_for_test(stream: Stream) -> io::Result<()> {
     let slots = Slots::new(STRANGERS);
-    serve(stream, slots.take().expect("a slot"), now_ms())
+    serve_mode(stream, slots.take().expect("a slot"), now_ms(), false)
 }
 
 /// Where a connection's answers go: its queue, and its end of the connection,

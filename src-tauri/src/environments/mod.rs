@@ -7,6 +7,7 @@ mod process;
 #[cfg(luna_test)]
 pub(crate) mod provision_test;
 mod store;
+pub(crate) mod update;
 pub(crate) use crate::core_volume::DRIVER_VOLUME as GUEST_VOLUME;
 pub(crate) use store::DIRECTORY;
 

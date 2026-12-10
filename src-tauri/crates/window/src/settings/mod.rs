@@ -26,9 +26,37 @@ pub(super) struct Environments {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Environment {
     pub id: String,
     pub name: String,
+    pub container_id: Option<String>,
+    pub digest: Option<String>,
+    pub offered_digest: Option<String>,
+    #[serde(default)]
+    pub recovering: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum UpdateProgress {
+    Downloading,
+    CheckingActivity,
+    Replacing,
+    CheckingReplacement,
+    Restoring,
+}
+
+impl UpdateProgress {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Downloading => "Preparing the verified image…",
+            Self::CheckingActivity => "Checking for active work…",
+            Self::Replacing => "Replacing the container…",
+            Self::CheckingReplacement => "Checking the replacement…",
+            Self::Restoring => "Recovering the environment…",
+        }
+    }
 }
 
 /// The sections in scroll order.

@@ -102,6 +102,41 @@ The caller owns the long-lived relay, including its handshake deadline
 and reaping. The relay checks the local core's OS peer identity inside
 the guest. No host listener or archive extraction is involved.
 
+## Image update and core refresh
+
+The host resolves the signed offer again at the time of the request. The
+window's expected environment, container ID, digest, and target generation
+do not grant permission to use a different offer or a different attachment.
+The host holds a private per-environment maintenance lock and the registry
+lock. Ordinary attach refuses a pending update rather than starting either
+side. The journal's original record includes its container receipt, image
+digest, and volume creation stamp. The pending fields add the candidate
+image, executable hash, name, create receipt, and phase.
+
+Luna verifies the image and Linux executable before asking the guest to stop.
+The guest's existing core, verified by the relay's OS peer check, takes its
+shutdown admission and seals and drains ordinary requests and starts. Its
+snapshot includes panes, logins, pending removals, and in-turn or surviving
+helper jobs. A bounded process inspection also refuses leftovers the core
+cannot account for. Only an idle core signals the verified init child
+through a Linux pidfd. The core retains the startup lock and admission until
+the namespace exits, so another relay cannot start new work in the gap.
+This needs no backend-specific host PID or signal.
+
+The old container stays stopped and pins the same volume while Luna creates
+a candidate at a fresh name and records the returned ID. The candidate's
+validation relay starts a probe core with command dispatch and session
+restore disabled. The host checks its handshake, executable hash, owned
+configuration, and account and work directories. A core refresh stages a
+hash-named executable without overwriting the old one.
+
+A failed probe can stop and remove only the unpublished candidate by its
+receipt, then restart the original. A verified journal can finish retirement
+after a crash, including when removal of the original had already succeeded.
+A missing receipt, ambiguous stop, changed daemon, or unknown process is
+reported as recovery, never permission to delete or adopt a resource.
+No path initializes, copies, recreates, or deletes the existing volume.
+
 ## Limits
 
 The socket grants the guest real authority over Docker Desktop. Container

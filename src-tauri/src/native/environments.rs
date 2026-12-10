@@ -3,7 +3,7 @@
 
 use super::{panels, state_file, NativeHost, Outputs, Writer};
 use crate::corelink::{self, GuestLink, ATTACHING, GUEST_PREPARE};
-use crate::environments::{driver::Driver, EnvironmentId, EnvironmentName};
+use crate::environments::{driver::Driver, image, update as maintenance, EnvironmentId, EnvironmentName, ImageDescriptor};
 use luna_window::{event, Mailbox};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -25,6 +25,7 @@ struct Selected {
 
 static SELECTED: Mutex<Selected> = Mutex::new(Selected { target: CoreTarget::ThisPc, generation: 0, guest: None, outputs: None });
 static INBOX: OnceLock<Mailbox> = OnceLock::new();
+static PROGRESS: Mutex<Option<(u64, EnvironmentId, maintenance::Progress)>> = Mutex::new(None);
 /// Serializes a switch with native-only actions that have passed dispatch.
 pub(super) static ACTION: Mutex<()> = Mutex::new(());
 pub(super) static WRITES: Mutex<()> = Mutex::new(());
@@ -58,11 +59,15 @@ pub(super) fn enabled() -> bool {
     cfg!(all(luna_test, windows, target_arch = "x86_64"))
 }
 
-pub(super) fn list(_: Value) -> Result<Value, String> {
-    Ok(list_with(Driver::registered()))
+pub(super) fn list(args: Value) -> Result<Value, String> {
+    let rows = Driver::registered();
+    let offer =
+        (args["checkUpdates"] == true && rows.as_ref().is_ok_and(|rows| !rows.is_empty())).then(|| image::update_offer().ok()).flatten();
+    Ok(list_with_offer(rows, offer.as_ref()))
 }
 
-fn list_with(rows: Result<Vec<crate::environments::EnvironmentRecord>, String>) -> Value {
+fn list_with_offer(rows: Result<Vec<crate::environments::EnvironmentRecord>, String>, offer: Option<&ImageDescriptor>) -> Value {
+    let pending = Driver::update_pending().unwrap_or_default();
     let s = selected();
     let id = match &s.target {
         CoreTarget::ThisPc => None,
@@ -71,8 +76,60 @@ fn list_with(rows: Result<Vec<crate::environments::EnvironmentRecord>, String>) 
     json!({
         "revision": s.generation, "activeId": id, "canCreate": enabled() && rows.is_ok(),
         "registryError": rows.as_ref().err(),
-        "environments": rows.unwrap_or_default().iter().map(|rec| json!({"id":rec.id,"name":rec.name})).collect::<Vec<_>>(),
+        "environments": rows.unwrap_or_default().iter().map(|rec| {
+            let refresh = id == Some(&rec.id) && s.guest.as_ref().is_some_and(|link| link.state().state == "mismatch");
+            let recovering = pending.contains(&rec.id);
+            let offered = if recovering { Some(rec.image_digest.as_str()) } else {
+                offer.and_then(|image| maintenance::offered_digest(rec, image, refresh))
+            };
+            json!({"id":rec.id,"name":rec.name,"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,"recovering":recovering})
+        }).collect::<Vec<_>>(),
     })
+}
+
+pub(super) fn update(args: Value) -> Result<Value, String> {
+    let generation = selected().generation;
+    update_for(generation, args)
+}
+
+pub(super) fn update_for(generation: u64, args: Value) -> Result<Value, String> {
+    let request: maintenance::Request = serde_json::from_value(args).map_err(|e| format!("Invalid environment update: {e}"))?;
+    if request.expected_revision != generation || !current(generation) {
+        return Err("The selected environment changed. Check for an update again.".into());
+    }
+    let _prepare = GUEST_PREPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let _action = ACTION.lock().unwrap_or_else(|e| e.into_inner());
+    if !current(generation) {
+        return Err("The selected environment changed. Check for an update again.".into());
+    }
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let _clear = Clear;
+    let result = Driver::new()?.update(&request, |phase| {
+        *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, request.id.clone(), phase));
+    });
+    match result {
+        Ok(_) => list(Value::Null),
+        Err(why) => Err(why),
+    }
+}
+
+pub(super) fn update_progress(args: Value) -> Result<Value, String> {
+    let generation = selected().generation;
+    progress_for(generation, args)
+}
+
+pub(super) fn progress_for(generation: u64, args: Value) -> Result<Value, String> {
+    if args["expectedRevision"].as_u64() != Some(generation) || !current(generation) {
+        return Err("The selected environment changed.".into());
+    }
+    let state = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+    let phase = state.as_ref().filter(|(rev, id, _)| *rev == generation && args["id"].as_str() == Some(id.as_str()));
+    Ok(json!(phase.map(|(_, _, progress)| progress)))
 }
 
 #[cfg(luna_test)]

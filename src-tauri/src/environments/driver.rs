@@ -13,6 +13,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+#[path = "update_driver.rs"]
+mod update;
+
 const SOCKET: &str = "/var/run/docker.sock";
 const SEED: &str = "/luna-seed";
 const INITIALIZER: &str = "/usr/local/bin/init-volume.sh";
@@ -93,7 +96,7 @@ impl Driver {
         if let Some(i) = found {
             let e = &store.entries[i];
             engine.check_entry(e)?;
-            if e.recovery {
+            if e.recovery || e.update.is_some() {
                 return Err(RECOVERY.into());
             }
             if e.record.image_digest != image.digest || e.record.image_version != image.image_version {
@@ -138,6 +141,9 @@ impl Driver {
                     seed_removed: false,
                     ready: false,
                     recovery: false,
+                    slot: None,
+                    named_core: false,
+                    update: None,
                 });
                 store.save()?;
                 store.entries.len() - 1
@@ -229,7 +235,7 @@ impl Driver {
     pub(crate) fn inspect(&self, id: &EnvironmentId) -> Result<Inspection, String> {
         let store = Store::open(&self.root)?;
         let e = by_id(&store, id)?;
-        if e.recovery {
+        if e.recovery || e.update.is_some() {
             return Ok(Inspection { record: e.record.clone(), state: State::Recovery });
         }
         let engine = Engine::new(&self.docker)?;
@@ -320,7 +326,7 @@ fn by_id<'a>(store: &'a Store, id: &EnvironmentId) -> Result<&'a Entry, String> 
 
 fn ready<'a>(store: &'a Store, id: &EnvironmentId) -> Result<&'a Entry, String> {
     let entry = by_id(store, id)?;
-    if entry.recovery {
+    if entry.recovery || entry.update.is_some() {
         return Err(RECOVERY.into());
     }
     if !entry.ready {
@@ -601,15 +607,29 @@ impl<'a> Engine<'a> {
     }
 
     fn welcome(&self, e: &Entry) -> Result<Welcome, String> {
+        self.welcome_mode(e, false)
+    }
+
+    fn welcome_mode(&self, e: &Entry, probe: bool) -> Result<Welcome, String> {
         if self.existing(e)? != State::Running {
             return Err("the Docker environment is not running".into());
         }
         let (id, exe) = relay_target(e)?;
         let mut bytes = vec![];
-        let hello = Hello { proto: ipc::PROTO, role: "ctl".into(), fingerprint: None, version: None, guest: None };
+        let hello = Hello {
+            proto: ipc::PROTO,
+            role: if probe { "environment-probe" } else { "ctl" }.into(),
+            fingerprint: None,
+            version: None,
+            guest: None,
+        };
         let req = Req { id: 1, cmd: "hello".into(), args: serde_json::to_value(hello).map_err(|e| e.to_string())? };
         ipc::send(&mut bytes, ipc::REQ, &req).map_err(|e| e.to_string())?;
-        let response = self.call(&relay_args(id, &exe), Input::Hello(bytes), Duration::from_secs(25))?;
+        let mut args = relay_args(id, &exe);
+        if probe {
+            args[6] = "relay-check";
+        }
+        let response = self.call(&args, Input::Hello(bytes), Duration::from_secs(25))?;
         let mut input = response.as_slice();
         let (kind, body) = ipc::read_frame_within(&mut input, WELCOME_MAX).map_err(|e| e.to_string())?;
         let res: Res = parse(&body)?;
@@ -633,7 +653,8 @@ fn same_engine(actual: &str, expected: &str) -> Result<(), String> {
 }
 
 fn relay_target(e: &Entry) -> Result<(&str, String), String> {
-    Ok((e.record.container_id.as_deref().ok_or("missing Docker container ID")?, format!("{}/luna/luna", e.record.root())))
+    let exe = if e.named_core { format!("luna-{}", e.core_hash) } else { "luna".into() };
+    Ok((e.record.container_id.as_deref().ok_or("missing Docker container ID")?, format!("{}/luna/{exe}", e.record.root())))
 }
 
 fn relay_args<'a>(id: &'a str, exe: &'a str) -> [&'a str; 7] {
@@ -684,6 +705,8 @@ fn verify_volume(e: &Entry, v: &Value) -> Result<String, String> {
 fn container_name(e: &Entry, seed: bool) -> String {
     if seed {
         format!("luna-seed-{}{SUFFIX}", e.record.id.as_str())
+    } else if let Some(slot) = &e.slot {
+        format!("luna-env-{}{SUFFIX}", slot)
     } else {
         e.record.volume.clone()
     }
@@ -805,7 +828,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn entry(name: &str) -> Entry {
+    pub(super) fn entry(name: &str) -> Entry {
         let name = EnvironmentName::try_from(name.to_owned()).unwrap();
         Entry {
             record: EnvironmentRecord {
@@ -823,6 +846,9 @@ mod tests {
             seed_removed: false,
             ready: false,
             recovery: false,
+            slot: None,
+            named_core: false,
+            update: None,
             image_id: format!("sha256:{}", "b".repeat(64)),
             core_hash: "c".repeat(64),
         }
@@ -832,14 +858,14 @@ mod tests {
         json!({ (OWNER): e.record.id.as_str(), (FLAVOR_LABEL): FLAVOR, (ROLE): role })
     }
 
-    fn volume(e: &Entry) -> Value {
+    pub(super) fn volume(e: &Entry) -> Value {
         json!({
             "Name": e.record.volume, "Labels": label_values(e, "volume"), "Driver": "local", "Scope": "local",
             "Options": null, "Mountpoint": e.record.root(), "CreatedAt": "2026-12-10T00:00:00Z",
         })
     }
 
-    fn container_fixture(e: &Entry, id: &str, seed: bool, running: bool) -> Value {
+    pub(super) fn container_fixture(e: &Entry, id: &str, seed: bool, running: bool) -> Value {
         let root = e.record.root();
         let destination = if seed { SEED } else { &root };
         let mut c = json!({
@@ -872,7 +898,7 @@ mod tests {
         c
     }
 
-    fn engine_fixture(id: &str) -> Value {
+    pub(super) fn engine_fixture(id: &str) -> Value {
         json!({"ID": id, "OperatingSystem": "Docker Desktop", "OSType": "linux", "Architecture": "x86_64", "DockerRootDir": "/var/lib/docker"})
     }
 

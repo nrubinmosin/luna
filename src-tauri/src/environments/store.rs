@@ -25,6 +25,12 @@ pub(super) struct Entry {
     pub seed_removed: bool,
     pub ready: bool,
     pub recovery: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named_core: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<super::update::Journal>,
 }
 
 pub(super) struct Store {
@@ -33,7 +39,18 @@ pub(super) struct Store {
     pub entries: Vec<Entry>,
 }
 
-struct StoreLock(File);
+pub(super) struct StoreLock(File);
+
+impl StoreLock {
+    fn take(path: &Path) -> Result<Self, String> {
+        let lock = crate::secret::open_private(path).map_err(|e| e.to_string())?;
+        lock.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => "another Docker environment operation is in progress".into(),
+            std::fs::TryLockError::Error(e) => e.to_string(),
+        })?;
+        Ok(Self(lock))
+    }
+}
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
@@ -67,17 +84,16 @@ impl Store {
         let path = root.join(DIRECTORY);
         crate::secret::private_dir(&path).map_err(|e| e.to_string())?;
         let dir = Dir::open_itself(&path).map_err(|e| e.to_string())?;
-        let lock = crate::secret::open_private(&path.join(LOCK)).map_err(|e| e.to_string())?;
         // Never block the window on another process's pull or provisioning.
-        lock.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => "another Docker environment operation is in progress".into(),
-            std::fs::TryLockError::Error(e) => e.to_string(),
-        })?;
-        let lock = StoreLock(lock);
+        let lock = StoreLock::take(&path.join(LOCK))?;
         let entries = Self::load(&dir)?;
         // Only this registry's interrupted writes, and only while locked.
         dir.sweep_temps(REGISTRY).map_err(|e| e.to_string())?;
         Ok(Self { dir, _lock: lock, entries })
+    }
+
+    pub(super) fn maintenance(root: &Path, id: &super::EnvironmentId) -> Result<StoreLock, String> {
+        StoreLock::take(&root.join(DIRECTORY).join(format!("maintenance-{}.lock", id.as_str())))
     }
 
     fn load(dir: &Dir) -> Result<Vec<Entry>, String> {
@@ -105,6 +121,15 @@ impl Store {
                 || (entry.seeded && entry.seed_id.is_none())
                 || (entry.seed_removed && r.container_id.is_none())
                 || (entry.ready && !entry.seed_removed)
+                || entry.slot.as_ref().is_some_and(|slot| !hex(slot, 32) || !entry.ready)
+                || (entry.named_core && entry.slot.is_none())
+                || entry.update.as_ref().is_some_and(|update| {
+                    !entry.ready
+                        || entry.volume_created.is_none()
+                        || !update.valid()
+                        || entry.slot.as_ref() == Some(&update.nonce)
+                        || (update.candidate.is_some() && update.candidate == r.container_id)
+                })
                 || registry.entries[..i].iter().any(|e| e.record.id == r.id || e.record.name == r.name)
             {
                 return Err("invalid Docker environment registry entry".into());
@@ -172,6 +197,9 @@ mod tests {
             seed_removed: false,
             ready: false,
             recovery: false,
+            slot: None,
+            named_core: false,
+            update: None,
         });
         assert!(Store::snapshot(root.path()).unwrap().is_empty());
         writer.save().unwrap();
