@@ -539,12 +539,23 @@ fn serve(mut stream: Stream, slot: Slot, started: u64) -> io::Result<()> {
     // The window: what it says of its build may call off an update's stop
     // that no install followed (agents `window_came`), and its asking for
     // that stop is noted (`requests`).
-    let window = caller.filter(|_| hello.role == "ui" && !stop_only);
+    let welcome = Welcome::of_this_process(started);
+    let guest_ui = hello.role == "guest-ui"
+        && !stop_only
+        && welcome.guest.is_some()
+        && hello.guest == welcome.guest
+        && hello.version.as_deref() == Some(welcome.version.as_str())
+        && hello.fingerprint.as_deref() == Some(welcome.fingerprint.as_str());
+    let is_window = hello.role == "ui" || guest_ui;
+    let window = caller.filter(|_| is_window && !stop_only);
     if let Some(window) = window {
         crate::agents::window_came(window, hello.fingerprint.as_deref());
     }
-    let welcome = serde_json::to_value(Welcome::of_this_process(started)).ok();
+    let welcome = serde_json::to_value(welcome).ok();
     ipc::send(&mut stream, ipc::RES, &Res { id: first_id, ok: welcome, err: None })?;
+    if hello.role == "guest-ui" && !guest_ui {
+        return Ok(());
+    }
 
     // Everything this connection is sent from here on goes through its queue
     // and one writer thread, so answers and events never interleave mid-frame.
@@ -564,7 +575,7 @@ fn serve(mut stream: Stream, slot: Slot, started: u64) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     // One let in only to stop the core hears none of its events either.
-    if hello.role == "ui" && !stop_only {
+    if is_window && !stop_only {
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
         // Under the windows' lock, so nothing held can slip past in between.
         for frame in HELD.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {

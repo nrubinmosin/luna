@@ -586,7 +586,7 @@ impl<'a> Engine<'a> {
         }
         let (id, exe) = relay_target(e)?;
         let mut bytes = vec![];
-        let hello = Hello { proto: ipc::PROTO, role: "ctl".into(), fingerprint: None, version: None };
+        let hello = Hello { proto: ipc::PROTO, role: "ctl".into(), fingerprint: None, version: None, guest: None };
         let req = Req { id: 1, cmd: "hello".into(), args: serde_json::to_value(hello).map_err(|e| e.to_string())? };
         ipc::send(&mut bytes, ipc::REQ, &req).map_err(|e| e.to_string())?;
         let response = self.call(&relay_args(id, &exe), Input::Hello(bytes), Duration::from_secs(25))?;

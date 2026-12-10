@@ -620,6 +620,7 @@ fn hello(found: &Discovery, role: &str) -> io::Result<(Stream, Welcome)> {
         role: role.into(),
         fingerprint: Some(env!("LUNA_CORE_FP").into()),
         version: Some(env!("CARGO_PKG_VERSION").into()),
+        guest: None,
     })?;
     ipc::send(&mut stream, ipc::REQ, &Req { id: 1, cmd: "hello".into(), args })?;
     let res: Res = ipc::recv(&mut stream, ipc::RES)?;
@@ -1596,6 +1597,7 @@ mod tests {
             left_only: 0,
             stopped_for_update: false,
             refused: refused.map(String::from),
+            guest: None,
         }
     }
 

@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 
 const VOLUME_PARENT: &str = "/var/lib/docker/volumes/";
 const SOCKET_TAIL: &str = "/_data/luna/core/core-0000000000000000.sock";
-const PLATFORM: &str = "linux/amd64";
+pub(crate) const PLATFORM: &str = "linux/amd64";
 const REPOSITORY: &str = "ghcr.io/nrubinmosin/env-luna";
 const SUFFIX: &str = if cfg!(luna_test) { "-luna-test" } else { "-luna" };
-const FLAVOR: &str = if cfg!(luna_test) { "test" } else { "release" };
+pub(crate) const FLAVOR: &str = if cfg!(luna_test) { "test" } else { "release" };
 
 fn hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))

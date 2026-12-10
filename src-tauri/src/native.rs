@@ -1135,6 +1135,7 @@ mod tests {
             left_only: 0,
             stopped_for_update: false,
             refused: Some("elevated".into()),
+            guest: None,
         };
         for (state, seen) in [
             ("starting", Seen::Starting),
