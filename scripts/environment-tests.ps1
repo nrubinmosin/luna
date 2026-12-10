@@ -305,7 +305,8 @@ function Invoke-Switch {
             Until 'verified replacement' { (Checkpoint).record.imageDigest -ceq $updateDigest } 120
             $updated = Checkpoint
             $after = $updated.record.containerId
-            $null = Assert-Container $after $entry.record.id 'container' $updateImageId
+            $replacement = Assert-Container $after $entry.record.id 'container' $updateImageId
+            if ($replacement.Name -cne "/$volume") { throw 'Replacement did not restore the canonical container name' }
             $vol = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $volume) | ConvertFrom-Json
             if ($after -ceq $id -or $updated.record.id -cne $entry.record.id -or $vol.CreatedAt -cne $entry.volume_created -or
                 $vol.Labels.$owner -cne $entry.record.id -or $vol.Mountpoint -cne $root -or

@@ -33,8 +33,68 @@ pub(super) struct Environment {
     pub container_id: Option<String>,
     pub digest: Option<String>,
     pub offered_digest: Option<String>,
+    pub recovery: Option<RecoveryOffer>,
     #[serde(default)]
-    pub recovering: bool,
+    pub recreate: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RecoveryOffer {
+    pub nonce: String,
+    pub candidate_digest: String,
+}
+
+impl Environment {
+    fn intent(&self, revision: u64) -> Option<(&'static str, serde_json::Value)> {
+        use crate::panels::cmd;
+        use serde_json::json;
+        if self.recreate {
+            return None;
+        }
+        if let Some(recovery) = &self.recovery {
+            return Some((
+                cmd::ENVIRONMENT_RECOVER,
+                json!({
+                    "id":self.id,"nonce":recovery.nonce,"candidateDigest":recovery.candidate_digest,"expectedRevision":revision,
+                }),
+            ));
+        }
+        Some((
+            cmd::ENVIRONMENT_UPDATE,
+            json!({
+                "id":self.id,"expectedContainerId":self.container_id.as_ref()?,"expectedDigest":self.digest.as_ref()?,
+                "offeredDigest":self.offered_digest.as_ref()?,"expectedRevision":revision,
+            }),
+        ))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
+    use crate::panels::cmd;
+    let mut row = Environment {
+        id: "env".into(),
+        name: "work".into(),
+        container_id: Some("original".into()),
+        digest: Some("A".into()),
+        offered_digest: Some("B".into()),
+        recovery: None,
+        recreate: false,
+    };
+    let (shown_update, captured) = row.intent(3).unwrap();
+    row.offered_digest = None;
+    row.recovery = Some(RecoveryOffer { nonce: "different attempt".into(), candidate_digest: "C".into() });
+    let (shown_recover, current) = row.intent(4).unwrap();
+    assert_eq!(shown_update, cmd::ENVIRONMENT_UPDATE);
+    assert_eq!(captured["offeredDigest"], "B");
+    assert_eq!(captured["expectedRevision"], 3);
+    assert_eq!(shown_recover, cmd::ENVIRONMENT_RECOVER);
+    assert_eq!(current["candidateDigest"], "C");
+    assert_eq!(current["nonce"], "different attempt");
+    row.recreate = true;
+    assert!(row.intent(4).is_none());
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]

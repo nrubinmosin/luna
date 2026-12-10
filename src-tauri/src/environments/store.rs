@@ -24,6 +24,8 @@ pub(super) struct Entry {
     pub seeded: bool,
     pub seed_removed: bool,
     pub ready: bool,
+    #[serde(default)]
+    pub maintenance: u32,
     pub recovery: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
@@ -122,7 +124,6 @@ impl Store {
                 || (entry.seed_removed && r.container_id.is_none())
                 || (entry.ready && !entry.seed_removed)
                 || entry.slot.as_ref().is_some_and(|slot| !hex(slot, 32) || !entry.ready)
-                || (entry.named_core && entry.slot.is_none())
                 || entry.update.as_ref().is_some_and(|update| {
                     !entry.ready
                         || entry.volume_created.is_none()
@@ -199,6 +200,7 @@ mod tests {
             recovery: false,
             slot: None,
             named_core: false,
+            maintenance: 0,
             update: None,
         });
         assert!(Store::snapshot(root.path()).unwrap().is_empty());

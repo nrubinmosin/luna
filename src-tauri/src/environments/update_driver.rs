@@ -1,30 +1,51 @@
 use super::*;
-use crate::environments::update::{self as logic, Journal, Phase, Progress, Request};
+use crate::environments::update::{self as logic, Journal, Phase, Progress, Recover, RecoveryOffer, Request, Row};
 use crate::ipc::GuestIdentity;
 
 impl Driver {
-    pub(crate) fn update_pending() -> Result<Vec<EnvironmentId>, String> {
-        Ok(Store::snapshot(&crate::paths::data_dir())?.into_iter().filter(|e| e.update.is_some()).map(|e| e.record.id).collect())
+    pub(crate) fn update_rows() -> Result<Vec<Row>, String> {
+        Ok(Store::snapshot(&crate::paths::data_dir())?
+            .into_iter()
+            .map(|e| {
+                let supported = e.maintenance == logic::MAINTENANCE_VERSION;
+                let recovery = e.update.map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
+                Row { record: e.record, supported, recovery }
+            })
+            .collect())
     }
 
     pub(crate) fn update(&self, request: &Request, progress: impl Fn(Progress)) -> Result<EnvironmentRecord, String> {
         let snapshot = Store::snapshot(&self.root)?;
         let old = snapshot.iter().find(|e| e.record.id == request.id).ok_or("Unknown Docker environment")?;
         request.check(&old.record)?;
-        let offer = if old.update.is_some() {
-            None
-        } else {
-            progress(Progress::Downloading);
-            Some(image::update_offer()?)
-        };
+        check_new_update(old)?;
+        progress(Progress::Downloading);
+        let offer = image::update_offer()?;
         let bytes = || artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy();
-        self.update_with(request, offer.as_ref(), bytes, progress)
+        self.update_with(request, &offer, bytes, progress)
+    }
+
+    pub(crate) fn recover_update(&self, request: &Recover, progress: impl Fn(Progress)) -> Result<EnvironmentRecord, String> {
+        let _maintenance = Store::maintenance(&self.root, &request.id)?;
+        let mut store = Store::open(&self.root)?;
+        let i = store.entries.iter().position(|e| e.record.id == request.id).ok_or("Unknown Docker environment")?;
+        let old = &store.entries[i];
+        if old.update.as_ref().is_none_or(|j| j.nonce != request.nonce || j.digest != request.candidate_digest) {
+            return Err("The recovery changed. Check Settings again.".into());
+        }
+        if old.maintenance != logic::MAINTENANCE_VERSION {
+            return Err(logic::RECREATE.into());
+        }
+        let engine = Engine::new(&self.docker)?;
+        engine.check_entry(old)?;
+        progress(Progress::Restoring);
+        reconcile(&engine, &mut store, i)
     }
 
     fn update_with(
         &self,
         request: &Request,
-        offer: Option<&ImageDescriptor>,
+        image: &ImageDescriptor,
         verified_bytes: impl FnOnce() -> Result<Vec<u8>, String>,
         progress: impl Fn(Progress),
     ) -> Result<EnvironmentRecord, String> {
@@ -33,16 +54,15 @@ impl Driver {
         let i = store.entries.iter().position(|e| e.record.id == request.id).ok_or("Unknown Docker environment")?;
         let old = store.entries[i].clone();
         request.check(&old.record)?;
-        let engine = Engine::new(&self.docker)?;
-        engine.check_entry(&old)?;
-        if old.update.is_some() {
-            progress(Progress::Restoring);
-            return reconcile(&engine, &mut store, i);
+        check_new_update(&old)?;
+        if !logic::installer_advertised(image) {
+            return Err(logic::RECREATE.into());
         }
-        let image = offer.ok_or("No authenticated update is available. Check for an update again.")?;
         if image.digest != request.offered_digest {
             return Err("The authenticated offer changed. Check for an update again.".into());
         }
+        let engine = Engine::new(&self.docker)?;
+        engine.check_entry(&old)?;
         ready(&store, &request.id)?;
         image::check_for_create(&store, image)?;
         let bytes = verified_bytes()?;
@@ -54,6 +74,9 @@ impl Driver {
         }
         progress(Progress::Downloading);
         let image_id = engine.select_image(image)?;
+        if !engine.installer_supported(&image_id)? {
+            return Err(logic::RECREATE.into());
+        }
         let state = engine.existing(&old)?;
         store.entries[i].update = Some(Journal {
             phase: Phase::Planned,
@@ -65,10 +88,12 @@ impl Driver {
             core_hash,
             candidate: None,
         });
+        fault("before-journal")?;
         store.save()?;
+        fault("after-journal")?;
         match replace(&engine, &mut store, i, image, bytes, &progress) {
             Ok(record) => Ok(record),
-            Err(error) if store.entries[i].update.as_ref().is_some_and(|j| j.phase == Phase::Verified) => {
+            Err(error) if store.entries[i].update.as_ref().is_some_and(|j| j.phase.verified()) => {
                 Err(format!("{error}. Use Recover in Settings to finish the verified update."))
             }
             Err(error) => {
@@ -80,6 +105,16 @@ impl Driver {
             }
         }
     }
+}
+
+fn check_new_update(old: &Entry) -> Result<(), String> {
+    if old.update.is_some() {
+        return Err("An update is already pending. Use Recover in Settings.".into());
+    }
+    if old.maintenance != logic::MAINTENANCE_VERSION {
+        return Err(logic::RECREATE.into());
+    }
+    Ok(())
 }
 
 fn candidate(old: &Entry, journal: &Journal) -> Entry {
@@ -145,7 +180,7 @@ fn replace(
     progress(Progress::CheckingReplacement);
     verify_core_file(engine, &next)?;
     let welcome = engine.welcome_mode(&next, true)?;
-    if !GuestIdentity::expected(next.record.id.clone().into()).accepts(&welcome) {
+    if !valid_candidate(&next, &welcome) {
         return Err("The replacement relay did not match this environment and Luna build.".into());
     }
     fault("failed-handshake")?;
@@ -158,21 +193,22 @@ fn replace(
 }
 
 fn readback(engine: &Engine<'_>, next: &Entry) -> Result<(), String> {
-    let (id, _) = relay_target(next)?;
-    for path in [format!("{}/luna/accounts", next.record.root()), format!("{}/work", next.record.root())] {
-        engine.existing(next)?;
-        let stamp = engine.run(&["exec", "-u", "agent", id, "/usr/bin/stat", "--format=%F", "--", &path])?;
-        if stamp != b"directory\n" {
-            return Err("The replacement cannot read its own accounts and work directory.".into());
-        }
+    let (id, exe) = relay_target(next)?;
+    engine.existing(next)?;
+    if !engine.run(&["exec", "-u", "agent", id, &exe, "relay-readback"]).is_ok_and(|stamp| stamp == b"ok\n") {
+        return Err("The replacement cannot read its own accounts and work directory.".into());
     }
     Ok(())
+}
+
+fn valid_candidate(next: &Entry, welcome: &Welcome) -> bool {
+    welcome.maintenance == logic::MAINTENANCE_VERSION && GuestIdentity::expected(next.record.id.clone().into()).accepts(welcome)
 }
 
 fn reconcile(engine: &Engine<'_>, store: &mut Store, i: usize) -> Result<EnvironmentRecord, String> {
     let old = store.entries[i].clone();
     let journal = old.update.as_ref().ok_or("There is no environment update to recover")?;
-    if journal.phase == Phase::Verified {
+    if journal.phase.verified() {
         return finish(engine, store, i);
     }
     let next = candidate(&old, journal);
@@ -183,8 +219,8 @@ fn reconcile(engine: &Engine<'_>, store: &mut Store, i: usize) -> Result<Environ
         );
     }
     if let Some(id) = &journal.candidate {
-        stopped(engine, &old)?;
         if engine.has_container(id)? {
+            stopped(engine, &old)?;
             if engine.existing(&next)? == State::Running {
                 // This receipt has never been published to a regular relay.
                 // Only the probe core (which does not accept commands or
@@ -200,29 +236,46 @@ fn reconcile(engine: &Engine<'_>, store: &mut Store, i: usize) -> Result<Environ
         // Never reconstruct a lost receipt from an exact name or labels.
         return Err(RECOVERY.into());
     }
-    engine.existing(&old)?;
-    if journal.was_running {
+    let original = engine.existing(&old)?;
+    if journal.was_running && original == State::Stopped {
+        // Distinguish an interrupted restart from an unconfirmed stop,
+        // even when we had not received a candidate receipt yet.
+        store.entries[i].update.as_mut().unwrap().phase = Phase::RollingBack;
+        store.save()?;
         engine.start(&old)?;
     }
+    fault("after-rollback-start")?;
     store.entries[i].update = None;
-    store.save()?;
-    Ok(old.record)
+    if let Err(why) = store.save() {
+        store.entries[i] = old;
+        return Err(why);
+    }
+    Ok(store.entries[i].record.clone())
 }
 
 fn finish(engine: &Engine<'_>, store: &mut Store, i: usize) -> Result<EnvironmentRecord, String> {
-    let old = &store.entries[i];
+    let old = store.entries[i].clone();
     let journal = old.update.as_ref().ok_or("There is no verified update")?;
-    let next = candidate(old, journal);
+    let mut next = candidate(&old, journal);
+    let next_id = next.record.container_id.clone().ok_or("Missing replacement container receipt")?;
     let old_id = old.record.container_id.as_deref().ok_or("Missing original container receipt")?;
     let retained = engine.has_container(old_id)?;
+    let canonical = engine.container_named(&old.record.volume)?;
+    let renamed = journal.phase == Phase::Renaming && !retained && canonical.as_deref() == Some(&next_id);
+    if canonical.as_deref().is_some_and(|id| !(renamed || retained && id == old_id)) {
+        return Err("The canonical environment container name is occupied. No replacement was renamed.".into());
+    }
+    if renamed {
+        next.slot = None;
+    }
     if retained {
-        stopped(engine, old)?;
+        stopped(engine, &old)?;
     }
     if engine.existing(&next)? == State::Stopped {
         engine.start(&next)?;
         verify_core_file(engine, &next)?;
         let welcome = engine.welcome_mode(&next, true)?;
-        if !GuestIdentity::expected(next.record.id.clone().into()).accepts(&welcome) {
+        if !valid_candidate(&next, &welcome) {
             return Err("The restarted replacement did not match this environment and Luna build.".into());
         }
         readback(engine, &next)?;
@@ -230,10 +283,22 @@ fn finish(engine: &Engine<'_>, store: &mut Store, i: usize) -> Result<Environmen
     verify_core_file(engine, &next)?;
     readback(engine, &next)?;
     if retained {
-        stopped(engine, old)?;
+        stopped(engine, &old)?;
         engine.run(&["container", "rm", old_id])?;
     }
     fault("after-remove")?;
+    if !renamed {
+        store.entries[i].update.as_mut().unwrap().phase = Phase::Renaming;
+        store.save()?;
+        if engine.container_named(&old.record.volume)?.is_some() {
+            return Err("The canonical environment container name is occupied. No replacement was renamed.".into());
+        }
+        engine.existing(&next)?;
+        engine.run(&["container", "rename", &next_id, &old.record.volume])?;
+        fault("after-rename")?;
+        next.slot = None;
+    }
+    engine.existing(&next)?;
     let record = next.record.clone();
     let previous = std::mem::replace(&mut store.entries[i], next);
     if let Err(why) = store.save() {
@@ -309,6 +374,8 @@ fn stopped(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
 }
 
 fn fault(_point: &str) -> Result<(), String> {
+    #[cfg(test)]
+    tests::crash_at_checkpoint(_point);
     #[cfg(luna_test)]
     {
         let path = crate::paths::data_dir().join("environment-test");

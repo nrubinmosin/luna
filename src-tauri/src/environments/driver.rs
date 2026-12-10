@@ -143,6 +143,7 @@ impl Driver {
                     recovery: false,
                     slot: None,
                     named_core: false,
+                    maintenance: 0,
                     update: None,
                 });
                 store.save()?;
@@ -226,6 +227,9 @@ impl Driver {
         interrupt("after-exe-install")?;
         let welcome = engine.welcome(&e)?;
         artifact::check_guest(&welcome)?;
+        if super::update::guest_supports(&e.record.id, &welcome) && engine.installer_supported(&e.image_id)? {
+            e.maintenance = welcome.maintenance;
+        }
         e.ready = true;
         store.entries[i] = e.clone();
         store.save()?;
@@ -410,6 +414,11 @@ impl<'a> Engine<'a> {
             return Err("Docker did not resolve the expected Linux environment image".into());
         }
         Ok(id.to_owned())
+    }
+
+    fn installer_supported(&self, image_id: &str) -> Result<bool, String> {
+        let info = self.inspect("image", image_id)?;
+        Ok(info["Id"] == image_id && info["Config"]["Labels"][super::update::INSTALLER_LABEL] == super::update::INSTALLER_VERSION)
     }
 
     fn volume(&self, name: &str) -> Result<Option<Value>, String> {
@@ -848,6 +857,7 @@ mod tests {
             recovery: false,
             slot: None,
             named_core: false,
+            maintenance: 0,
             update: None,
             image_id: format!("sha256:{}", "b".repeat(64)),
             core_hash: "c".repeat(64),

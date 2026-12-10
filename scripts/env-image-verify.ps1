@@ -54,7 +54,7 @@ function Assert-EnvImageAttestation(
     foreach ($result in $verified) { Assert-EnvImageSubject $result.verificationResult.statement $Digest $Repository }
 }
 
-function Assert-EnvImageProvenance([string]$Tag, [string]$Commit, [string]$Digest) {
+function Assert-EnvImageProvenance([string]$Tag, [string]$Commit, [string]$Digest, [switch]$RequireInstallerContract) {
     $null = Get-EnvImageVersion $Tag
     Assert-EnvImageDigest $Digest
     if ($Commit -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Expected the release source commit SHA' }
@@ -68,8 +68,15 @@ function Assert-EnvImageProvenance([string]$Tag, [string]$Commit, [string]$Diges
     }
     $config = docker buildx imagetools inspect $reference --format '{{json .Image}}'
     if ($LASTEXITCODE) { throw 'Could not inspect the registry image configuration' }
-    $config = $config | ConvertFrom-Json
+    $config = $config | ConvertFrom-Json -AsHashtable
     if ($config.os -cne 'linux' -or $config.architecture -cne 'amd64') { throw 'Wrong registry image platform' }
+    if ($RequireInstallerContract) {
+        $settings = $config['config']
+        $labels = if ($settings -is [Collections.IDictionary]) { $settings['Labels'] }
+        if ($labels -isnot [Collections.IDictionary] -or $labels['io.github.nrubinmosin.luna.installer-contract'] -cne '1') {
+            throw 'Registry image does not declare installer contract 1'
+        }
+    }
     Assert-EnvImageAttestation $EnvImageRepository $EnvImageSource "$EnvImageSource/.github/workflows/env-image.yml" "refs/tags/$Tag" $Commit $Digest
 }
 

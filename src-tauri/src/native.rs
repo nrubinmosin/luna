@@ -71,6 +71,7 @@ const OWN: &[(&str, Command)] = &[
     ("environment_create", environments::create),
     ("environment_select", environments::select),
     ("environment_update", environments::update),
+    ("environment_recover", environments::recover),
     ("environment_update_progress", environments::update_progress),
 ];
 
@@ -146,6 +147,7 @@ impl Host for NativeHost {
                 | "environment_create"
                 | "environment_select"
                 | "environment_update"
+                | "environment_recover"
                 | "environment_update_progress"
                 | "core_state"
                 | "window_state"
@@ -233,7 +235,8 @@ impl NativeHost {
         let host = self.clone();
         off_thread(cmd, move || {
             host.check_current()?;
-            let environment_action = matches!(what.as_str(), "environment_list" | "environment_update" | "environment_update_progress");
+            let environment_action =
+                matches!(what.as_str(), "environment_list" | "environment_update" | "environment_recover" | "environment_update_progress");
             if bound && !environment_action && host.attachment_revision() != revision {
                 return Err("the core attachment changed".into());
             }
@@ -242,6 +245,7 @@ impl NativeHost {
                 "environment_create" => return environments::create_for(host.generation, args),
                 "environment_select" => return environments::select_for(host.generation, args),
                 "environment_update" => return environments::update_for(host.generation, args),
+                "environment_recover" => return environments::recover_for(host.generation, args),
                 "environment_update_progress" => return environments::progress_for(host.generation, args),
                 _ => {}
             }
@@ -1340,6 +1344,7 @@ mod tests {
             stopped_for_update: false,
             refused: Some("elevated".into()),
             guest: None,
+            maintenance: 0,
         };
         for (state, seen) in [
             ("starting", Seen::Starting),

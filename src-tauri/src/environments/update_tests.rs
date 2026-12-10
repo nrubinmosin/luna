@@ -5,6 +5,20 @@ use std::sync::{Arc, Mutex};
 
 const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const FOREIGN: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+thread_local! {
+    static CRASH_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn crash_at_checkpoint(point: &str) {
+    CRASH_AT.with(|p| {
+        if p.get() == Some(point) {
+            p.set(None);
+            panic!("simulated process interruption at {point}");
+        }
+    });
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fault {
@@ -19,11 +33,17 @@ enum Fault {
     Welcome,
     UnknownProcess,
     FinalRemove,
+    BeforeRemove,
+    Occupied,
+    OldInstaller,
+    OldGuest,
+    Readback,
 }
 
 struct Runtime {
     old: Option<bool>,
     new: Option<bool>,
+    renamed: bool,
     fault: Fault,
     actions: Vec<String>,
 }
@@ -46,6 +66,17 @@ impl Fixture {
         old.seeded = true;
         old.seed_removed = true;
         old.ready = true;
+        let mut welcome = Welcome::of_this_process(0);
+        welcome.guest = Some(GuestIdentity::expected(old.record.id.clone().into()));
+        welcome.maintenance = logic::MAINTENANCE_VERSION;
+        if fault == Fault::OldGuest {
+            let mut legacy = serde_json::to_value(welcome).unwrap();
+            legacy.as_object_mut().unwrap().remove("maintenance");
+            welcome = serde_json::from_value(legacy).unwrap();
+        }
+        if logic::guest_supports(&old.record.id, &welcome) {
+            old.maintenance = welcome.maintenance;
+        }
         old.core_hash = format!("{:x}", Sha256::digest(b"core"));
         let mut store = Store::open(root.path()).unwrap();
         store.entries.push(old.clone());
@@ -53,8 +84,9 @@ impl Fixture {
         drop(store);
 
         let offered = format!("sha256:{}", "9".repeat(64));
-        let image =
+        let mut image =
             ImageDescriptor::from_verified_manifest(crate::environments::REPOSITORY, &offered, 2, crate::environments::PLATFORM).unwrap();
+        image.installer_contract = logic::MAINTENANCE_VERSION;
         let request = Request {
             id: old.record.id.clone(),
             expected_container_id: OLD.into(),
@@ -64,7 +96,7 @@ impl Fixture {
         };
         let reference = image.reference();
         let image_id = format!("sha256:{}", "8".repeat(64));
-        let runtime = Arc::new(Mutex::new(Runtime { old: Some(true), new: None, fault, actions: vec![] }));
+        let runtime = Arc::new(Mutex::new(Runtime { old: Some(true), new: None, renamed: false, fault, actions: vec![] }));
         let engine = runtime.clone();
         let path = root.path().to_owned();
         let docker = Docker::scripted(move |args| {
@@ -74,6 +106,9 @@ impl Fixture {
                 ["info", ..] => output(engine_fixture(&old.record.engine_id)),
                 ["image", "inspect", .., find] if *find == reference => output(json!({
                     "Id": image_id, "Os": "linux", "Architecture": "amd64", "RepoDigests": [reference],
+                })),
+                ["image", "inspect", .., find] if *find == image_id => output(json!({
+                    "Id": image_id, "Config": {"Labels": { (logic::INSTALLER_LABEL): if r.fault == Fault::OldInstaller { "" } else { "1" } }},
                 })),
                 ["volume", "ls", ..] => Ok(old.record.volume.as_bytes().to_vec()),
                 ["volume", "inspect", ..] => {
@@ -92,7 +127,10 @@ impl Fixture {
                 }
                 ["container", "inspect", .., NEW] => {
                     let snapshot = Store::snapshot(&path)?;
-                    let next = candidate(&old, snapshot[0].update.as_ref().unwrap());
+                    let mut next = candidate(&old, snapshot[0].update.as_ref().unwrap());
+                    if r.renamed {
+                        next.slot = None;
+                    }
                     output(container_fixture(&next, NEW, false, r.new.ok_or("candidate is absent")?))
                 }
                 ["container", "ls", ..] => {
@@ -100,6 +138,9 @@ impl Fixture {
                     let id = match filter {
                         f if f == format!("id={OLD}") && r.old.is_some() => OLD,
                         f if f == format!("id={NEW}") && r.new.is_some() => NEW,
+                        f if f == format!("name=^/{}$", old.record.volume) && r.old.is_some() => OLD,
+                        f if f == format!("name=^/{}$", old.record.volume) && r.renamed => NEW,
+                        f if f == format!("name=^/{}$", old.record.volume) && r.fault == Fault::Occupied => FOREIGN,
                         f if f.starts_with("name=") && r.fault == Fault::ForeignCandidate => NEW,
                         _ => "",
                     };
@@ -138,6 +179,7 @@ impl Fixture {
                     let mut welcome = Welcome::of_this_process(0);
                     welcome.refused = None;
                     welcome.guest = Some(GuestIdentity::expected(old.record.id.clone().into()));
+                    welcome.maintenance = logic::MAINTENANCE_VERSION;
                     if matches!(r.fault, Fault::Welcome | Fault::UnknownProcess) {
                         welcome.fingerprint = "wrong build".into();
                     }
@@ -146,7 +188,8 @@ impl Fixture {
                     ipc::send(&mut bytes, ipc::RES, &res).unwrap();
                     Ok(bytes)
                 }
-                ["exec", "-u", "agent", NEW, "/usr/bin/stat", "--format=%F", "--", _] => Ok(b"directory\n".to_vec()),
+                ["exec", "-u", "agent", NEW, _, "relay-readback"] if r.fault == Fault::Readback => Err("unreadable directory".into()),
+                ["exec", "-u", "agent", NEW, _, "relay-readback"] => Ok(b"ok\n".to_vec()),
                 ["top", NEW, "-eo", "pid,args"] => {
                     let mut top =
                         b"PID     COMMAND\n1051    /usr/bin/tini -- /usr/local/bin/entrypoint.sh\n1077    /usr/bin/sleep infinity\n"
@@ -176,11 +219,20 @@ impl Fixture {
                 ["container", "rm", OLD] => {
                     assert_eq!(r.old, Some(false));
                     assert_eq!(r.new, Some(true));
+                    if r.fault == Fault::BeforeRemove {
+                        return Err("interrupted before removal".into());
+                    }
                     r.old = None;
                     r.actions.push("rm old".into());
                     if r.fault == Fault::FinalRemove {
                         return Err("lost removal reply".into());
                     }
+                    Ok(vec![])
+                }
+                ["container", "rename", NEW, name] if *name == old.record.volume => {
+                    assert!(r.old.is_none() && r.new.is_some() && !r.renamed);
+                    r.renamed = true;
+                    r.actions.push("rename new".into());
                     Ok(vec![])
                 }
                 _ => panic!("unexpected Docker call: {args:?}"),
@@ -190,7 +242,22 @@ impl Fixture {
     }
 
     fn run(&self) -> Result<EnvironmentRecord, String> {
-        self.driver.update_with(&self.request, Some(&self.image), || Ok(b"core".to_vec()), |_| {})
+        self.driver.update_with(&self.request, &self.image, || Ok(b"core".to_vec()), |_| {})
+    }
+
+    fn recovery(&self) -> Recover {
+        let journal = self.saved().update.unwrap();
+        Recover { id: self.request.id.clone(), expected_revision: 0, nonce: journal.nonce, candidate_digest: journal.digest }
+    }
+
+    fn recover(&self) -> Result<EnvironmentRecord, String> {
+        self.driver.recover_update(&self.recovery(), |_| {})
+    }
+
+    fn interrupted(&self, point: &'static str) {
+        CRASH_AT.with(|p| p.set(Some(point)));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run())).is_err());
+        CRASH_AT.with(|p| assert!(p.take().is_none(), "must reach the named checkpoint"));
     }
 
     fn actions(&self) -> Vec<String> {
@@ -215,7 +282,7 @@ fn new_start_cannot_race_recreate() {
     f.driver
         .update_with(
             &f.request,
-            Some(&f.image),
+            &f.image,
             || Ok(b"core".to_vec()),
             |step| {
                 if matches!(step, Progress::Replacing) {
@@ -226,7 +293,7 @@ fn new_start_cannot_race_recreate() {
             },
         )
         .unwrap();
-    assert_eq!(f.actions(), ["stop old", "create new", "start new", "rm old"]);
+    assert_eq!(f.actions(), ["stop old", "create new", "start new", "rm old", "rename new"]);
 }
 
 #[test]
@@ -275,9 +342,9 @@ fn retry_after_crash_converges() {
     let f = Fixture::new(Fault::FinalRemove);
     assert!(f.run().unwrap_err().contains("lost removal reply"));
     assert_eq!(f.saved().update.unwrap().phase, Phase::Verified);
-    assert_eq!(f.driver.update(&f.request, |_| {}).unwrap().container_id.as_deref(), Some(NEW));
+    assert_eq!(f.recover().unwrap().container_id.as_deref(), Some(NEW));
     assert!(f.saved().update.is_none());
-    assert_eq!(f.actions(), ["stop old", "create new", "start new", "rm old"]);
+    assert_eq!(f.actions(), ["stop old", "create new", "start new", "rm old", "rename new"]);
 }
 
 #[test]
@@ -295,4 +362,137 @@ fn rollback_does_not_stop_a_candidate_running_unknown_work() {
     assert!(f.run().unwrap_err().contains("unverified process"));
     assert_eq!(f.actions(), ["stop old", "create new", "start new"]);
     assert_eq!(f.saved().update.unwrap().phase, Phase::Probing);
+}
+
+#[test]
+fn interruption_around_initial_journal_publication_converges() {
+    let before = Fixture::new(Fault::None);
+    before.interrupted("before-journal");
+    assert!(before.saved().update.is_none() && before.actions().is_empty());
+    before.run().unwrap();
+
+    let after = Fixture::new(Fault::None);
+    after.interrupted("after-journal");
+    assert_eq!(after.saved().update.unwrap().phase, Phase::Planned);
+    assert_eq!(after.recover().unwrap().container_id.as_deref(), Some(OLD));
+    assert!(after.saved().update.is_none() && after.actions().is_empty());
+
+    let receipt_published = Fixture::new(Fault::None);
+    receipt_published.interrupted("after-create");
+    let journal = receipt_published.saved().update.unwrap();
+    assert_eq!(journal.phase, Phase::Probing);
+    assert_eq!(journal.candidate.as_deref(), Some(NEW));
+    assert_eq!(receipt_published.recover().unwrap().container_id.as_deref(), Some(OLD));
+    assert!(receipt_published.saved().update.is_none());
+    assert_eq!(receipt_published.actions(), ["stop old", "create new", "rm new", "start old"]);
+}
+
+#[test]
+fn interruption_after_rollback_restart_does_not_stop_the_original_again() {
+    let f = Fixture::new(Fault::Welcome);
+    f.interrupted("after-rollback-start");
+    assert_eq!(f.saved().update.unwrap().phase, Phase::RollingBack);
+    assert_eq!(f.runtime.lock().unwrap().old, Some(true));
+    let actions = f.actions();
+    assert_eq!(actions, ["stop old", "create new", "start new", "stop new", "rm new", "start old"]);
+    assert_eq!(f.recover().unwrap().container_id.as_deref(), Some(OLD));
+    assert!(f.saved().update.is_none());
+    assert_eq!(f.actions(), actions);
+}
+
+#[test]
+fn rollback_restart_without_a_candidate_receipt_also_converges() {
+    let f = Fixture::new(Fault::None);
+    f.interrupted("after-stop");
+    let journal = f.saved().update.unwrap();
+    assert_eq!(journal.phase, Phase::Stopping);
+    assert!(journal.candidate.is_none());
+
+    CRASH_AT.with(|p| p.set(Some("after-rollback-start")));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.recover())).is_err());
+    CRASH_AT.with(|p| assert!(p.take().is_none()));
+    assert_eq!(f.saved().update.unwrap().phase, Phase::RollingBack);
+    assert_eq!(f.recover().unwrap().container_id.as_deref(), Some(OLD));
+    assert!(f.saved().update.is_none());
+    assert_eq!(f.actions(), ["stop old", "start old"]);
+}
+
+#[test]
+fn stale_update_and_stale_recover_cannot_finish_another_offer() {
+    let f = Fixture::new(Fault::BeforeRemove);
+    assert!(f.run().is_err());
+    let stale = f.recovery();
+    let mut store = Store::open(&f.driver.root).unwrap();
+    let journal = store.entries[0].update.as_mut().unwrap();
+    assert_eq!(journal.phase, Phase::Verified);
+    journal.digest = format!("sha256:{}", "7".repeat(64));
+    journal.nonce = "3".repeat(32);
+    store.save().unwrap();
+    drop(store);
+
+    let actions = f.actions();
+    assert!(f.driver.update(&f.request, |_| {}).unwrap_err().contains("already pending"));
+    assert!(f.run().unwrap_err().contains("already pending"));
+    assert!(f.driver.recover_update(&stale, |_| {}).unwrap_err().contains("recovery changed"));
+    let mut wrong_digest = f.recovery();
+    wrong_digest.candidate_digest = stale.candidate_digest;
+    assert!(f.driver.recover_update(&wrong_digest, |_| {}).unwrap_err().contains("recovery changed"));
+    assert_eq!(f.actions(), actions);
+    assert!(!actions.contains(&"rm old".into()));
+}
+
+#[test]
+fn interruption_after_rename_revalidates_the_canonical_receipt() {
+    let f = Fixture::new(Fault::None);
+    f.interrupted("after-rename");
+    assert_eq!(f.saved().update.unwrap().phase, Phase::Renaming);
+    assert_eq!(f.recover().unwrap().container_id.as_deref(), Some(NEW));
+    assert!(f.saved().update.is_none() && f.saved().slot.is_none());
+    assert_eq!(f.actions(), ["stop old", "create new", "start new", "rm old", "rename new"]);
+}
+
+#[test]
+fn occupied_canonical_name_is_not_touched_or_adopted() {
+    let f = Fixture::new(Fault::Occupied);
+    assert!(f.run().unwrap_err().contains("canonical environment container name is occupied"));
+    assert_eq!(f.saved().update.unwrap().phase, Phase::Renaming);
+    let actions = f.actions();
+    assert!(f.recover().unwrap_err().contains("canonical environment container name is occupied"));
+    assert_eq!(f.actions(), actions);
+    assert_eq!(actions, ["stop old", "create new", "start new", "rm old"]);
+    f.runtime.lock().unwrap().fault = Fault::None;
+    f.recover().unwrap();
+    assert!(f.saved().update.is_none() && f.saved().slot.is_none());
+}
+
+#[test]
+fn old_guest_or_installer_cannot_enter_maintenance() {
+    for fault in [Fault::OldGuest, Fault::OldInstaller] {
+        let f = Fixture::new(fault);
+        assert!(f.run().unwrap_err().contains("must be recreated"));
+        assert!(f.actions().is_empty() && f.saved().update.is_none());
+    }
+    let mut f = Fixture::new(Fault::None);
+    f.image.installer_contract = 0;
+    assert!(f.run().unwrap_err().contains("must be recreated"));
+    assert!(f.actions().is_empty() && f.saved().update.is_none());
+}
+
+#[test]
+fn older_guest_refuses_same_digest_core_refresh() {
+    let mut f = Fixture::new(Fault::OldGuest);
+    f.image.digest.clone_from(&f.request.expected_digest);
+    f.image.image_version = f.saved().record.image_version;
+    f.request.offered_digest.clone_from(&f.image.digest);
+    assert!(f.driver.update_with(&f.request, &f.image, || Ok(b"next core".to_vec()), |_| {}).unwrap_err().contains("must be recreated"));
+    assert!(f.actions().is_empty() && f.saved().update.is_none());
+}
+
+#[test]
+fn unreadable_root_keeps_the_original_and_rolls_back() {
+    let f = Fixture::new(Fault::Readback);
+    assert!(f.run().unwrap_err().contains("cannot read its own accounts and work directory"));
+    assert_eq!(f.saved().record.container_id.as_deref(), Some(OLD));
+    assert!(f.saved().update.is_none());
+    assert_eq!(f.actions(), ["stop old", "create new", "start new", "stop new", "rm new", "start old"]);
 }

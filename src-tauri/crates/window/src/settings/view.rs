@@ -255,22 +255,12 @@ impl SettingsPanel {
         }
     }
 
-    fn update_environment(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(rows) = &self.environments else { return };
-        let Some(row) = rows.environments.iter().find(|row| row.id == id) else { return };
-        let (Some(container), Some(digest), Some(offered)) = (&row.container_id, &row.digest, &row.offered_digest) else { return };
+    fn update_environment(&mut self, id: &str, revision: u64, command: &'static str, args: Value, cx: &mut Context<Self>) {
         if self.changing_environment {
             return;
         }
-        let revision = rows.revision;
         let scope = Attachment::for_target(&self.models.host);
-        let answer = ask::<Environments>(
-            &scope,
-            cmd::ENVIRONMENT_UPDATE,
-            json!({
-                "id": id, "expectedContainerId": container, "expectedDigest": digest, "offeredDigest": offered, "expectedRevision": revision,
-            }),
-        );
+        let answer = ask::<Environments>(&scope, command, args);
         self.changing_environment = true;
         self.image_update = Some((id.into(), None));
         self.error = None;
@@ -367,14 +357,14 @@ impl SettingsPanel {
                 self.create_environment(cx);
             }
             "attach" if name == "this-pc" => self.select_environment(None, cx),
-            "update" => {
-                let id = self
-                    .environments
-                    .as_ref()
-                    .and_then(|rows| rows.environments.iter().find(|row| row.name == name))
-                    .map(|row| row.id.clone());
-                if let Some(id) = id {
-                    self.update_environment(&id, cx);
+            "update" | "recover" => {
+                if let Some((id, revision, command, args)) = self.environments.as_ref().and_then(|rows| {
+                    let row = rows.environments.iter().find(|row| row.name == name)?;
+                    let (command, args) = row.intent(rows.revision)?;
+                    let recover = command == cmd::ENVIRONMENT_RECOVER;
+                    ((action == "recover") == recover).then(|| (row.id.clone(), rows.revision, command, args))
+                }) {
+                    self.update_environment(&id, revision, command, args, cx);
                 }
             }
             "attach" => {
@@ -950,12 +940,16 @@ impl SettingsPanel {
                 let chosen = active == Some(row.id.as_str());
                 let id = row.id.clone();
                 let update_id = id.clone();
+                let revision = rows.revision;
                 let offered = row.offered_digest.as_ref();
+                let recovering = row.recovery.is_some();
                 let refresh = offered.is_some() && offered == row.digest.as_ref();
                 let progress = self.image_update.as_ref().filter(|(id, _)| *id == row.id);
                 let detail = if let Some((_, phase)) = progress {
                     phase.map_or("Checking the update…", UpdateProgress::label)
-                } else if row.recovering {
+                } else if row.recreate {
+                    "Recreate to support updates"
+                } else if recovering {
                     "Update needs recovery"
                 } else if refresh {
                     "Luna core refresh available"
@@ -969,11 +963,11 @@ impl SettingsPanel {
                 let controls = div()
                     .flex()
                     .gap(u(6.))
-                    .children(offered.map(|_| {
+                    .children(row.intent(revision).map(|(command, args)| {
                         ui::button(
                             &format!("environment-update-{i}"),
                             p,
-                            if row.recovering {
+                            if recovering {
                                 "Recover"
                             } else if refresh {
                                 "Refresh"
@@ -981,7 +975,7 @@ impl SettingsPanel {
                                 "Update"
                             },
                             !self.changing_environment,
-                            self.act(cx, move |v, _, cx| v.update_environment(&update_id, cx)),
+                            self.act(cx, move |v, _, cx| v.update_environment(&update_id, revision, command, args.clone(), cx)),
                         )
                     }))
                     .child(ui::button(
@@ -989,7 +983,7 @@ impl SettingsPanel {
                         p,
                         "Attach",
                         !self.changing_environment
-                            && !row.recovering
+                            && !recovering
                             && (!chosen || !matches!(link.state, LinkState::Starting | LinkState::Up)),
                         self.act(cx, move |v, _, cx| v.select_environment(Some(id.clone()), cx)),
                     ));

@@ -43,7 +43,9 @@ fn compiled_baseline() -> Result<Option<VerifiedBaseline>, String> {
 }
 
 fn descriptor(claims: Claims) -> Result<ImageDescriptor, String> {
-    ImageDescriptor::from_verified_manifest(REPOSITORY, &claims.digest, claims.version, PLATFORM)
+    let mut image = ImageDescriptor::from_verified_manifest(REPOSITORY, &claims.digest, claims.version, PLATFORM)?;
+    image.installer_contract = claims.installer_contract;
+    Ok(image)
 }
 
 fn authenticate(bytes: &[u8], key: &str) -> Result<ImageDescriptor, String> {

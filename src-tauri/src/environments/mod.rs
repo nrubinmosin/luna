@@ -121,6 +121,7 @@ pub(crate) struct ImageDescriptor {
     digest: String,
     image_version: u32,
     platform: &'static str,
+    installer_contract: u32,
     #[cfg(luna_test)]
     local: bool,
 }
@@ -137,6 +138,7 @@ impl ImageDescriptor {
             digest: hash.into(),
             image_version,
             platform: PLATFORM,
+            installer_contract: 0,
             #[cfg(luna_test)]
             local: false,
         })
@@ -147,7 +149,14 @@ impl ImageDescriptor {
         if !digest(image_id) {
             return Err("a local test image needs its immutable sha256 image ID".into());
         }
-        Ok(Self { repository: String::new(), digest: image_id.into(), image_version: 0, platform: PLATFORM, local: true })
+        Ok(Self {
+            repository: String::new(),
+            digest: image_id.into(),
+            image_version: 0,
+            platform: PLATFORM,
+            installer_contract: 0,
+            local: true,
+        })
     }
 
     fn reference(&self) -> String {

@@ -33,7 +33,7 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
             let (envelope, key) = super::image::fixture_signature(&serde_json::json!({
                 "schema": 1, "purpose": "environment-image", "version": version,
                 "repository": super::REPOSITORY, "platform": super::PLATFORM, "digest": digest,
-                "min_luna": "0.1.0", "signed_at": 1
+                "min_luna": "0.1.0", "signed_at": 1, "installer_contract": 1
             }));
             let envelope: serde_json::Value = serde_json::from_slice(&envelope).map_err(|e| e.to_string())?;
             Ok(serde_json::json!({ "envelope": envelope, "key": key }))

@@ -139,6 +139,8 @@ pub struct Welcome {
     pub refused: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest: Option<GuestIdentity>,
+    #[serde(default)]
+    pub maintenance: u32,
 }
 
 impl Welcome {
@@ -155,6 +157,7 @@ impl Welcome {
             stopped_for_update: crate::agents::stopped_for_update(),
             refused: crate::elevation::refusal().map(String::from),
             guest: GuestIdentity::of_this_process(),
+            maintenance: crate::core_volume::root().map_or(0, |_| crate::environments::update::MAINTENANCE_VERSION),
         }
     }
 }

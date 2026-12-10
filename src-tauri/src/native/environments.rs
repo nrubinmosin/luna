@@ -60,14 +60,13 @@ pub(super) fn enabled() -> bool {
 }
 
 pub(super) fn list(args: Value) -> Result<Value, String> {
-    let rows = Driver::registered();
+    let rows = Driver::update_rows();
     let offer =
         (args["checkUpdates"] == true && rows.as_ref().is_ok_and(|rows| !rows.is_empty())).then(|| image::update_offer().ok()).flatten();
     Ok(list_with_offer(rows, offer.as_ref()))
 }
 
-fn list_with_offer(rows: Result<Vec<crate::environments::EnvironmentRecord>, String>, offer: Option<&ImageDescriptor>) -> Value {
-    let pending = Driver::update_pending().unwrap_or_default();
+fn list_with_offer(rows: Result<Vec<maintenance::Row>, String>, offer: Option<&ImageDescriptor>) -> Value {
     let s = selected();
     let id = match &s.target {
         CoreTarget::ThisPc => None,
@@ -76,13 +75,17 @@ fn list_with_offer(rows: Result<Vec<crate::environments::EnvironmentRecord>, Str
     json!({
         "revision": s.generation, "activeId": id, "canCreate": enabled() && rows.is_ok(),
         "registryError": rows.as_ref().err(),
-        "environments": rows.unwrap_or_default().iter().map(|rec| {
+        "environments": rows.unwrap_or_default().iter().map(|row| {
+            let rec = &row.record;
             let refresh = id == Some(&rec.id) && s.guest.as_ref().is_some_and(|link| link.state().state == "mismatch");
-            let recovering = pending.contains(&rec.id);
-            let offered = if recovering { Some(rec.image_digest.as_str()) } else {
-                offer.and_then(|image| maintenance::offered_digest(rec, image, refresh))
-            };
-            json!({"id":rec.id,"name":rec.name,"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,"recovering":recovering})
+            let proposed = offer.and_then(|image| maintenance::offered_digest(rec, image, refresh));
+            let supported = row.supported && !(row.recovery.is_none() && proposed.is_some()
+                && offer.is_some_and(|image| !maintenance::installer_advertised(image)));
+            let offered = (row.recovery.is_none() && supported).then_some(proposed).flatten();
+            json!({
+                "id":rec.id,"name":rec.name,"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
+                "recovery":row.recovery,"recreate":!supported,
+            })
         }).collect::<Vec<_>>(),
     })
 }
@@ -94,7 +97,26 @@ pub(super) fn update(args: Value) -> Result<Value, String> {
 
 pub(super) fn update_for(generation: u64, args: Value) -> Result<Value, String> {
     let request: maintenance::Request = serde_json::from_value(args).map_err(|e| format!("Invalid environment update: {e}"))?;
-    if request.expected_revision != generation || !current(generation) {
+    maintain(generation, request.expected_revision, &request.id, |driver, progress| driver.update(&request, progress))
+}
+
+pub(super) fn recover(args: Value) -> Result<Value, String> {
+    let generation = selected().generation;
+    recover_for(generation, args)
+}
+
+pub(super) fn recover_for(generation: u64, args: Value) -> Result<Value, String> {
+    let request: maintenance::Recover = serde_json::from_value(args).map_err(|e| format!("Invalid environment recovery: {e}"))?;
+    maintain(generation, request.expected_revision, &request.id, |driver, progress| driver.recover_update(&request, progress))
+}
+
+fn maintain(
+    generation: u64,
+    expected_revision: u64,
+    id: &EnvironmentId,
+    run: impl FnOnce(Driver, &dyn Fn(maintenance::Progress)) -> Result<crate::environments::EnvironmentRecord, String>,
+) -> Result<Value, String> {
+    if expected_revision != generation || !current(generation) {
         return Err("The selected environment changed. Check for an update again.".into());
     }
     let _prepare = GUEST_PREPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -109,8 +131,8 @@ pub(super) fn update_for(generation: u64, args: Value) -> Result<Value, String> 
         }
     }
     let _clear = Clear;
-    let result = Driver::new()?.update(&request, |phase| {
-        *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, request.id.clone(), phase));
+    let result = run(Driver::new()?, &|phase| {
+        *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, id.clone(), phase));
     });
     match result {
         Ok(_) => list(Value::Null),

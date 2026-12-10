@@ -29,8 +29,43 @@ impl Request {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Recover {
+    pub id: EnvironmentId,
+    pub nonce: String,
+    pub candidate_digest: String,
+    pub expected_revision: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecoveryOffer {
+    pub nonce: String,
+    pub candidate_digest: String,
+}
+
+pub(crate) struct Row {
+    pub record: EnvironmentRecord,
+    pub supported: bool,
+    pub recovery: Option<RecoveryOffer>,
+}
+
+pub(crate) const MAINTENANCE_VERSION: u32 = 1;
+pub(super) const INSTALLER_LABEL: &str = "io.github.nrubinmosin.luna.installer-contract";
+pub(super) const INSTALLER_VERSION: &str = "1";
+pub(super) const RECREATE: &str = "This environment must be recreated to support image updates.";
+
+pub(super) fn guest_supports(id: &EnvironmentId, welcome: &crate::ipc::Welcome) -> bool {
+    welcome.maintenance == MAINTENANCE_VERSION && welcome.guest.as_ref() == Some(&crate::ipc::GuestIdentity::expected(id.clone().into()))
+}
+
 pub(crate) fn advances(record: &EnvironmentRecord, image: &ImageDescriptor) -> bool {
     image.image_version > record.image_version && image.digest != record.image_digest
+}
+
+pub(crate) fn installer_advertised(image: &ImageDescriptor) -> bool {
+    image.installer_contract == MAINTENANCE_VERSION
 }
 
 pub(crate) fn offered_digest<'a>(record: &EnvironmentRecord, image: &'a ImageDescriptor, refresh: bool) -> Option<&'a str> {
@@ -55,6 +90,14 @@ pub(super) enum Phase {
     Creating,
     Probing,
     Verified,
+    Renaming,
+    RollingBack,
+}
+
+impl Phase {
+    pub(super) fn verified(self) -> bool {
+        matches!(self, Self::Verified | Self::Renaming)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -77,7 +120,7 @@ impl Journal {
             && digest(&self.digest)
             && hex(&self.core_hash, 64)
             && self.candidate.as_ref().is_none_or(|id| hex(id, 64))
-            && (matches!(self.phase, Phase::Probing | Phase::Verified) == self.candidate.is_some())
+            && (self.phase == Phase::RollingBack || ((self.phase == Phase::Probing || self.phase.verified()) == self.candidate.is_some()))
     }
 }
 
@@ -167,12 +210,17 @@ impl GuestSeal {
     fn take() -> Result<Self, String> {
         crate::starts::set_update(true);
         let mut seal = Self(None);
-        crate::starts::seal(std::time::Duration::from_secs(3)).map_err(|_| BUSY)?;
+        seal_starts()?;
         seal.0 = Some(crate::background::close_if_left_only().ok_or(BUSY)?);
         let panes = crate::pty::manager();
         idle(panes.live_count(), panes.removals_pending(), crate::background::running())?;
         Ok(seal)
     }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn seal_starts() -> Result<(), String> {
+    crate::starts::seal(std::time::Duration::from_secs(3)).map_err(|_| BUSY.into())
 }
 
 #[cfg(target_os = "linux")]
@@ -277,4 +325,55 @@ mod tests {
         }
         assert_eq!(idle(0, 0, 0), Ok(()));
     }
+
+    #[test]
+    fn competing_guest_start_is_refused_or_published_before_idle() {
+        use std::{sync::mpsc::sync_channel, time::Duration};
+        let _alone = crate::agents::stops_for_test();
+        let id = "environment-maintenance-launch";
+        crate::starts::under_update_for_test(id);
+        let (ready, admitted) = sync_channel(0);
+        let (release, proceed) = sync_channel(0);
+        let (registered, panes) = sync_channel(1);
+        let (sealing, sealed) = sync_channel(1);
+        std::thread::scope(|s| {
+            let launch = s.spawn(move || {
+                let ticket = crate::starts::launching(id).unwrap();
+                ready.send(()).unwrap();
+                proceed.recv().unwrap();
+                let child = ticket
+                    .create(|| {
+                        std::process::Command::new(std::env::current_exe().unwrap())
+                            .args(["--exact", "environments::update::tests::guest_start_child", "--ignored"])
+                            .stdout(std::process::Stdio::null())
+                            .spawn()
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert!(ticket.register(child, |child| registered.send(child).unwrap()).is_ok());
+            });
+            admitted.recv().unwrap();
+            crate::starts::set_update(true);
+            assert!(crate::starts::launching(id).is_err());
+            let stop = s.spawn(move || sealing.send(seal_starts()).unwrap());
+            let waited = sealed.recv_timeout(Duration::from_millis(20));
+            release.send(()).unwrap();
+            launch.join().unwrap();
+            let ran_early = waited.is_ok();
+            let result = waited.unwrap_or_else(|_| sealed.recv_timeout(Duration::from_secs(3)).unwrap());
+            stop.join().unwrap();
+            crate::starts::set_update(false);
+            let published = panes.try_recv();
+            let decision = idle(usize::from(published.is_ok()), 0, 0);
+            let mut child = published.unwrap();
+            assert!(child.wait().unwrap().success());
+            assert!(!ran_early, "the idle check ran before a start published");
+            assert_eq!(result, Ok(()));
+            assert_eq!(decision.unwrap_err(), BUSY);
+        });
+    }
+
+    #[test]
+    #[ignore = "spawned by the competing start test"]
+    fn guest_start_child() {}
 }

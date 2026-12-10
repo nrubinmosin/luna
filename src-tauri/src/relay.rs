@@ -3,7 +3,8 @@
 
 pub(crate) fn from_args() -> bool {
     let arg = std::env::args_os().nth(1);
-    let Some(mode @ ("relay" | "relay-maintenance" | "relay-check")) = arg.as_deref().and_then(std::ffi::OsStr::to_str) else {
+    let Some(mode @ ("relay" | "relay-maintenance" | "relay-check" | "relay-readback")) = arg.as_deref().and_then(std::ffi::OsStr::to_str)
+    else {
         return false;
     };
     if let Err(e) = run_from_exe(mode) {
@@ -21,6 +22,9 @@ fn run_from_exe(_mode: &str) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 fn run_from_exe(mode: &str) -> std::io::Result<()> {
     let data = crate::paths::exe_dir().ok_or_else(|| std::io::Error::other("cannot locate the guest executable's folder"))?;
+    if mode == "relay-readback" {
+        return linux::readback(&data);
+    }
     linux::run_mode(&data, &data.join("luna.log"), mode)
 }
 
@@ -40,6 +44,30 @@ mod linux {
     const HELLO_WAIT: Duration = Duration::from_secs(6);
     const DRAIN_WAIT: Duration = Duration::from_secs(2);
     const DISCOVERY_MAX: u64 = 4096;
+
+    pub(super) fn readback(data: &Path) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let denied = || io::Error::other("Cannot enumerate the environment accounts and work roots");
+        let volume = data.parent().filter(|_| data.file_name() == Some("luna".as_ref())).ok_or_else(denied)?;
+        for root in [data.join("accounts"), volume.join("work")] {
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(root)
+                .map_err(|_| denied())?;
+            // Enumerate the opened directory, never pass names back to the host.
+            let entries = std::fs::read_dir(format!("/proc/self/fd/{}", held.as_raw_fd())).map_err(|_| denied())?;
+            for (i, entry) in entries.enumerate() {
+                if i == 16_384 || Instant::now() >= deadline || entry.is_err() {
+                    return Err(denied());
+                }
+            }
+        }
+        println!("ok");
+        Ok(())
+    }
 
     pub(super) fn run_mode(data: &Path, log: &Path, mode: &str) -> io::Result<()> {
         if let Some(why) = crate::elevation::refusal() {
@@ -573,6 +601,22 @@ mod linux {
         use std::sync::mpsc::{channel, Receiver, Sender};
 
         const WAIT: Duration = Duration::from_secs(3);
+
+        #[test]
+        fn readback_requires_both_plain_roots() {
+            let volume = tempfile::tempdir().unwrap();
+            let data = volume.path().join("luna");
+            let accounts = data.join("accounts");
+            let work = volume.path().join("work");
+            std::fs::create_dir_all(&accounts).unwrap();
+            std::fs::write(accounts.join("private-filename"), b"").unwrap();
+            assert!(readback(&data).is_err());
+            std::os::unix::fs::symlink(&accounts, &work).unwrap();
+            assert!(readback(&data).is_err());
+            std::fs::remove_file(&work).unwrap();
+            std::fs::create_dir(&work).unwrap();
+            assert!(readback(&data).is_ok());
+        }
 
         struct Pipe {
             host_input: UnixStream,

@@ -24,6 +24,8 @@ pub(crate) struct Claims {
     repository: String,
     platform: String,
     pub(crate) digest: String,
+    #[serde(default)]
+    pub(crate) installer_contract: u32,
     min_luna: String,
     signed_at: u64,
 }

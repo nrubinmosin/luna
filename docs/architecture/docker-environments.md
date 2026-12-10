@@ -107,6 +107,8 @@ the guest. No host listener or archive extraction is involved.
 The host resolves the signed offer again at the time of the request. The
 window's expected environment, container ID, digest, and target generation
 do not grant permission to use a different offer or a different attachment.
+Update refuses any pending journal. Recover is a separate action bound to
+the displayed journal nonce and candidate digest.
 The host holds a private per-environment maintenance lock and the registry
 lock. Ordinary attach refuses a pending update rather than starting either
 side. The journal's original record includes its container receipt, image
@@ -127,12 +129,28 @@ The old container stays stopped and pins the same volume while Luna creates
 a candidate at a fresh name and records the returned ID. The candidate's
 validation relay starts a probe core with command dispatch and session
 restore disabled. The host checks its handshake, executable hash, owned
-configuration, and account and work directories. A core refresh stages a
-hash-named executable without overwriting the old one.
+configuration, and runs a bounded open and enumeration of the account and
+work roots as `agent`. Only success, not filenames, leaves the guest.
 
-A failed probe can stop and remove only the unpublished candidate by its
-receipt, then restart the original. A verified journal can finish retirement
-after a crash, including when removal of the original had already succeeded.
+Installer contract 1 is declared by the image label
+`io.github.nrubinmosin.luna.installer-contract=1`. Its signed descriptor
+advertises `installer_contract: 1` so Settings can check the offer before
+pulling. Luna checks the label on the verified image ID after pulling.
+Contract 1 provides `install-core.sh <sha256> --named` to stage a hash-named
+executable without overwriting the old one. Provisioning records support
+only when the verified core's Welcome advertises maintenance version 1
+and its image has the installer label. Older pre-release environments
+must be recreated to use Update or Refresh.
+
+A failed probe checks the unpublished candidate's receipt before stopping
+or removing it, then revalidates and journals the original's restart. If
+the candidate is already absent and the original is running after rollback,
+recovery leaves it running.
+A verified journal can finish retirement after a crash. Once the original
+is absent, Luna journals the rename, checks that the canonical
+`<name>-luna` name is free, and renames the replacement by its recorded ID.
+If the rename already happened, Luna validates the canonical name against
+that same receipt. An occupant with any other ID prevents recovery.
 A missing receipt, ambiguous stop, changed daemon, or unknown process is
 reported as recovery, never permission to delete or adopt a resource.
 No path initializes, copies, recreates, or deletes the existing volume.
@@ -147,6 +165,10 @@ does not protect a volume against a different client with full access to
 that same daemon. Volume names, labels and creation timestamps are not
 immutable IDs. An indistinguishable
 replacement before the holder pins the volume cannot be detected from them.
+Container inspection and operations are separate Docker calls. If the
+checked container disappears in between, Moby can resolve the full ID
+argument to another container with that exact name. See boundary B8 in the
+[threat model](../security/threat-model.md#b8-host-provisioner-and-guest-to-the-docker-desktop-engine).
 Holding the volume prevents ordinary removal while the reference exists.
 The CLI pins the local named pipe on every call, but it does not offer a
 transaction tying an engine identity check to the next command across a
