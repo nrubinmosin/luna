@@ -28,7 +28,7 @@ pub(super) struct Entry {
 }
 
 pub(super) struct Store {
-    dir: Dir,
+    pub(super) dir: Dir,
     _lock: StoreLock,
     pub entries: Vec<Entry>,
 }
@@ -119,12 +119,18 @@ impl Store {
         if bytes.len() as u64 > MAX {
             return Err("Docker environment registry is full".into());
         }
-        let name = format!("{REGISTRY}.{}.tmp", crate::secret::random_hex(16));
+        self.replace(REGISTRY, &bytes)
+    }
+
+    // Both journals use the same cross-process lock and publish complete records.
+    pub(super) fn replace(&self, destination: &str, bytes: &[u8]) -> Result<(), String> {
+        self.dir.sweep_temps(destination).map_err(|e| e.to_string())?;
+        let name = format!("{destination}.{}.tmp", crate::secret::random_hex(16));
         let mut file = self.dir.create_new(&name, true).map_err(|e| e.to_string())?;
         let result = (|| -> io::Result<()> {
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
-            self.dir.rename(&self.dir, &file, &name, REGISTRY, true)?;
+            self.dir.rename(&self.dir, &file, &name, destination, true)?;
             #[cfg(unix)]
             self.dir.sync()?;
             Ok(())

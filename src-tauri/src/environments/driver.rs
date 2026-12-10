@@ -1,6 +1,6 @@
 use super::{
     artifact::{self, VerifiedCore},
-    digest, hex,
+    digest, hex, image,
     process::{Docker, Input, SHORT, WELCOME_MAX},
     store::{Entry, Store, DIRECTORY},
     EnvironmentId, EnvironmentName, EnvironmentRecord, ImageDescriptor, FLAVOR, GUEST_ENV, GUEST_VOLUME, SUFFIX, VOLUME_PARENT,
@@ -87,6 +87,7 @@ impl Driver {
         bytes_for_copy: impl FnOnce() -> Result<Vec<u8>, String>,
     ) -> Result<EnvironmentRecord, String> {
         let mut store = Store::open(&self.root)?;
+        image::check_for_create(&store, image)?;
         let engine = Engine::new(&self.docker)?;
         let found = store.entries.iter().position(|e| e.record.name == name);
         if let Some(i) = found {
@@ -169,7 +170,7 @@ impl Driver {
         }
         if e.seed_id.is_none() {
             engine.owned_volume(&e)?;
-            let Some(holder) = engine.create_unclaimed(&e, true)? else {
+            let Some(holder) = engine.create_unclaimed(&e, image, true)? else {
                 return needs_recovery(&mut store, i);
             };
             e.seed_id = Some(holder);
@@ -189,7 +190,7 @@ impl Driver {
                 Err(error) if matches!(error.as_str(), WRONG_VOLUME | REPLACED_VOLUME) => return needs_recovery(&mut store, i),
                 result => result?,
             };
-            let Some(id) = engine.create_unclaimed(&e, false)? else {
+            let Some(id) = engine.create_unclaimed(&e, image, false)? else {
                 return needs_recovery(&mut store, i);
             };
             e.record.container_id = Some(id);
@@ -387,7 +388,8 @@ impl<'a> Engine<'a> {
         let found = self.inspect("image", &reference);
         let info = match found {
             Err(_) if !local => {
-                self.call(&["image", "pull", "--platform", image.platform, &reference], Input::None, Duration::from_secs(300))?;
+                self.call(&["image", "pull", "--platform", image.platform, &reference], Input::None, Duration::from_secs(300))
+                    .map_err(|error| format!("could not pull the authenticated environment image {reference}: {error}"))?;
                 self.inspect("image", &reference)?
             }
             other => other?,
@@ -450,12 +452,12 @@ impl<'a> Engine<'a> {
 
     // The only proof of origin is the full ID returned by our create call.
     // A name lookup may veto creation, but never supplies a receipt.
-    fn create_unclaimed(&self, e: &Entry, seed: bool) -> Result<Option<String>, String> {
+    fn create_unclaimed(&self, e: &Entry, image: &ImageDescriptor, seed: bool) -> Result<Option<String>, String> {
         let name = container_name(e, seed);
         if self.container_named(&name)?.is_some() {
             return Ok(None);
         }
-        match self.create_container(e, seed) {
+        match self.create_container(e, image, seed) {
             Ok(id) => Ok(Some(id)),
             // A name may have appeared after lookup, or create may have
             // succeeded without returning a receipt (for example on timeout).
@@ -490,7 +492,7 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    fn create_container(&self, e: &Entry, seed: bool) -> Result<String, String> {
+    fn create_container(&self, e: &Entry, image: &ImageDescriptor, seed: bool) -> Result<String, String> {
         let name = container_name(e, seed);
         let labels = labels(e, if seed { "seed" } else { "container" });
         let root = e.record.root();
@@ -567,7 +569,8 @@ impl<'a> Engine<'a> {
                 args.extend(["--env", "LUNA_FAKE_CLI=1"]);
             }
         }
-        args.push(&e.image_id);
+        let reference = image.reference();
+        args.push(&reference);
         let bytes = self.run(&args)?;
         let id = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?.trim();
         if !hex(id, 64) {
@@ -706,7 +709,7 @@ fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State,
         || c["Image"] != e.image_id
         || !owned(e, &cfg["Labels"], role)
         || cfg["User"] != user
-        || cfg["Image"] != e.image_id
+        || !record_image_reference(e, &cfg["Image"])
         || cfg["Entrypoint"] != entry
         || !empty(&cfg["Cmd"])
         || !empty(&cfg["Volumes"])
@@ -771,6 +774,22 @@ fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State,
     }
 }
 
+fn record_image_reference(e: &Entry, reference: &Value) -> bool {
+    let Some(reference) = reference.as_str() else { return false };
+    #[cfg(luna_test)]
+    {
+        if e.record.image_version == 0 {
+            return reference == e.image_id;
+        }
+        if let Some((repo, hash)) = reference.split_once('@') {
+            if repo.strip_prefix("127.0.0.1:").and_then(|s| s.strip_suffix("/env-luna")).and_then(|s| s.parse::<u16>().ok()).is_some() {
+                return hash == e.record.image_digest;
+            }
+        }
+    }
+    reference == format!("{}@{}", super::REPOSITORY, e.record.image_digest)
+}
+
 fn environment(list: &Value, key: &str, value: &str) -> bool {
     let mut matched = list.as_array().into_iter().flatten().filter_map(|s| s.as_str()?.split_once('=')).filter(|(k, _)| *k == key);
     matched.next() == Some((key, value)) && matched.next().is_none()
@@ -820,7 +839,7 @@ mod tests {
         let destination = if seed { SEED } else { &root };
         let mut c = json!({
             "Id": id, "Image": e.image_id, "Name": format!("/{}", container_name(e, seed)),
-            "Config": { "Image": e.image_id, "Labels": label_values(e, if seed {"seed"} else {"container"}),
+            "Config": { "Image": format!("{}@{}", super::super::REPOSITORY, e.record.image_digest), "Labels": label_values(e, if seed {"seed"} else {"container"}),
                 "User": "agent", "Entrypoint": ENTRYPOINT, "Tty": false, "OpenStdin": false,
                 "WorkingDir": format!("{root}/work"),
                 "Env": [format!("HOME={root}/home"), format!("{GUEST_ENV}={}", e.record.id.as_str()), format!("{GUEST_VOLUME}={root}")] },
@@ -1126,6 +1145,26 @@ mod tests {
     }
 
     #[test]
+    fn image_inspect_requires_the_qualified_digest_even_with_the_right_platform() {
+        let e = entry("work");
+        let image =
+            ImageDescriptor::from_verified_manifest(super::super::REPOSITORY, &e.record.image_digest, 1, super::super::PLATFORM).unwrap();
+        let wrong = format!("ghcr.io/other/env-luna@{}", e.record.image_digest);
+        let expected = image.reference();
+        let info = json!({"ID": "desktop-1", "OperatingSystem": "Docker Desktop", "OSType": "linux",
+            "Architecture": "x86_64", "DockerRootDir": "/var/lib/docker"});
+        let docker = Docker::scripted(move |argv| match argv {
+            ["info", ..] => Ok(serde_json::to_vec(&info).unwrap()),
+            ["image", "inspect", "--format", _, reference] if *reference == expected => Ok(serde_json::to_vec(&json!({
+                "Id": e.image_id, "Os": "linux", "Architecture": "amd64", "RepoDigests": [wrong],
+            }))
+            .unwrap()),
+            _ => panic!("unexpected Docker command {argv:?}"),
+        });
+        assert!(Engine::new(&docker).unwrap().select_image(&image).unwrap_err().contains("expected Linux environment image"));
+    }
+
+    #[test]
     fn duplicate_create_converges() {
         let tmp = tempfile::tempdir().unwrap();
         let mut a = Store::open(tmp.path()).unwrap();
@@ -1210,6 +1249,7 @@ mod tests {
         assert!(verify_container(&e, &id, true, &c).is_err());
         for (field, wrong) in [
             ("Image", json!("other")),
+            ("Config/Image", json!(e.image_id)),
             ("HostConfig/Privileged", json!(true)),
             ("HostConfig/NetworkMode", json!("host")),
             ("Config/User", json!("root")),
