@@ -106,7 +106,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
     use crate::environments::EnvironmentRecord;
     let record = EnvironmentRecord {
         id: EnvironmentId::try_from("0".repeat(32)).unwrap(),
-        name: EnvironmentName::try_from("work".into()).unwrap(),
+        name: EnvironmentName::try_from("work".to_owned()).unwrap(),
         engine_id: "test engine".into(),
         volume: "work-luna".into(),
         container_id: Some("a".repeat(64)),
