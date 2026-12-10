@@ -122,7 +122,7 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
 
 #[cfg(windows)]
 fn stop_native_idle() -> Result<serde_json::Value, String> {
-    use crate::{endpoint::Timeouts, ipc};
+    use crate::ipc;
     use std::time::{Duration, Instant};
 
     crate::paths::set_data_dir(crate::paths::exe_dir().ok_or("native fixture executable has no directory")?);
