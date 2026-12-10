@@ -337,7 +337,7 @@ mod tests {
     #[test]
     fn interrupted_creation_uses_its_signed_image_until_the_floor_advances() {
         let root = tempfile::tempdir().unwrap();
-        let mut entry = super::super::driver::tests::entry("work");
+        let mut entry = super::super::driver::test_creation_entry("work");
         entry.record.image_version = 908;
         let name = entry.record.name.clone();
         let load_baseline = || Ok(Some(baseline(907, 'c')));

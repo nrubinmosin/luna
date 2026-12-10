@@ -855,11 +855,16 @@ fn environment(list: &Value, key: &str, value: &str) -> bool {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(super) fn test_creation_entry(name: &str) -> Entry {
+    tests::entry(name)
+}
+
+#[cfg(test)]
+mod tests {
     use super::*;
     use serde_json::json;
 
-    pub(in crate::environments) fn entry(name: &str) -> Entry {
+    pub(super) fn entry(name: &str) -> Entry {
         let name = EnvironmentName::try_from(name.to_owned()).unwrap();
         Entry {
             record: EnvironmentRecord {
