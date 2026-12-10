@@ -15,6 +15,21 @@ pub(crate) use view::{cli_line, roll_back_asked};
 use crate::panels::Provider;
 use serde::Deserialize;
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Environments {
+    pub revision: u64,
+    pub active_id: Option<String>,
+    pub can_create: bool,
+    pub environments: Vec<Environment>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct Environment {
+    pub id: String,
+    pub name: String,
+}
+
 /// The sections in scroll order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {

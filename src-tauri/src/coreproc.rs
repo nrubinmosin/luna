@@ -542,8 +542,7 @@ fn serve(mut stream: Stream, slot: Slot, started: u64) -> io::Result<()> {
     let welcome = Welcome::of_this_process(started);
     let guest_ui = hello.role == "guest-ui"
         && !stop_only
-        && welcome.guest.is_some()
-        && hello.guest == welcome.guest
+        && hello.guest.as_ref().is_some_and(|id| id.accepts(&welcome))
         && hello.version.as_deref() == Some(welcome.version.as_str())
         && hello.fingerprint.as_deref() == Some(welcome.fingerprint.as_str());
     let is_window = hello.role == "ui" || guest_ui;

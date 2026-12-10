@@ -206,8 +206,26 @@ handler. Guest output does not share the native output sinks. Explicit text
 paste is allowed, but file and image paste and file drops are unavailable.
 The host chooses this policy from the inspected attachment, not from an
 event or a path sent by the guest. An old NVIDIA sync offer cannot turn
-off the host's setting while a guest is selected. The link's generation and event
-allowlist are the responsibility of the attachment transport.
+off the host's setting while a guest is selected.
+
+The host checks ownership against the registry and local engine before
+starting the relay. The guest hello's environment ID, revision, platform,
+flavor, version and fingerprint are consistency checks, not authorization.
+The two sides refuse work on mismatch. The host can close and reap only
+its own Docker CLI child. No reported guest PID reaches a host process
+lookup, termination, or native installer hold.
+
+The window accepts only typed terminal, helper, removal, CLI and account
+health events from a guest. Notifications, file opens, update events,
+power events and lifecycle events are not accepted. The reader bounds the
+frame, the event and terminal output sizes. The mailbox bounds queued
+events by bytes and count, and checks their attachment again at delivery.
+PTY sinks belong to their attachment. Replies must correspond to pending
+requests, whose count is bounded and whose original transport is closed
+on switch. Native and guest dispatch do not fall back to each other's
+connection. Checks cover wrong-version hello, a stalled or dead relay,
+a queued request on an old attachment, forged desktop events and reuse
+of a session ID in another workspace.
 
 The Linux guest's `luna relay` is a stdio transport for an already authorized
 guest exec. It opens no listener and uses no discovery credential. Its

@@ -1,0 +1,297 @@
+//! Settings manages only host-owned environment records. Nothing from a
+//! guest frame can select a target, an executable, or a Docker resource.
+
+use super::{panels, state_file, NativeHost, Outputs, Writer};
+use crate::corelink::{self, GuestLink, ATTACHING};
+use crate::environments::{driver::Driver, EnvironmentId, EnvironmentName};
+use luna_window::{event, Mailbox};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Clone, PartialEq, Eq)]
+enum CoreTarget {
+    ThisPc,
+    Docker(EnvironmentId),
+}
+
+struct Selected {
+    target: CoreTarget,
+    generation: u64,
+    guest: Option<Arc<GuestLink>>,
+    outputs: Option<Arc<Outputs>>,
+}
+
+static SELECTED: Mutex<Selected> = Mutex::new(Selected { target: CoreTarget::ThisPc, generation: 0, guest: None, outputs: None });
+static INBOX: OnceLock<Mailbox> = OnceLock::new();
+/// Serializes a switch with native-only actions that have passed dispatch.
+pub(super) static ACTION: Mutex<()> = Mutex::new(());
+pub(super) static WRITES: Mutex<()> = Mutex::new(());
+
+fn selected() -> std::sync::MutexGuard<'static, Selected> {
+    SELECTED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn set_mailbox(mailbox: Mailbox) {
+    let _ = INBOX.set(mailbox);
+}
+
+pub(super) fn current(generation: u64) -> bool {
+    selected().generation == generation
+}
+
+pub(super) fn native_selected() -> bool {
+    selected().target == CoreTarget::ThisPc
+}
+
+pub(super) fn enabled() -> bool {
+    // The production image verifier and the pre-tool guard land separately.
+    // The fixture uses an immutable local image ID and the staged test core.
+    cfg!(all(luna_test, windows, target_arch = "x86_64"))
+}
+
+pub(super) fn list(_: Value) -> Result<Value, String> {
+    let rows = Driver::registered()?;
+    let s = selected();
+    let id = match &s.target {
+        CoreTarget::ThisPc => None,
+        CoreTarget::Docker(id) => Some(id),
+    };
+    Ok(json!({
+        "revision": s.generation, "activeId": id, "canCreate": enabled(),
+        "environments": rows.iter().map(|rec| json!({"id":rec.id,"name":rec.name})).collect::<Vec<_>>(),
+    }))
+}
+
+#[cfg(luna_test)]
+fn create_fixture(name: EnvironmentName) -> Result<(), String> {
+    use crate::environments::{artifact, ImageDescriptor};
+    let image = std::env::var("LUNA_TEST_ENVIRONMENT_IMAGE").map_err(|_| "Set LUNA_TEST_ENVIRONMENT_IMAGE to the test image ID")?;
+    let image = ImageDescriptor::local_test_image(&image)?;
+    let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), "linux-x86_64")?;
+    Driver::new()?.create(name, &image, &core)?;
+    Ok(())
+}
+
+pub(super) fn create(args: Value) -> Result<Value, String> {
+    let generation = selected().generation;
+    create_for(generation, args)
+}
+
+pub(super) fn create_for(generation: u64, args: Value) -> Result<Value, String> {
+    if !enabled() {
+        return Err("Docker environment creation is unavailable in this build".into());
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        name: EnvironmentName,
+    }
+    let Args { name } = serde_json::from_value(args).map_err(|e| format!("Invalid environment name: {e}"))?;
+    let _action = ACTION.lock().unwrap_or_else(|e| e.into_inner());
+    let _attaching = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
+    if !current(generation) {
+        return Err("the core attachment changed".into());
+    }
+    #[cfg(luna_test)]
+    create_fixture(name)?;
+    #[cfg(not(luna_test))]
+    drop(name);
+    list(Value::Null)
+}
+
+pub(super) fn select(args: Value) -> Result<Value, String> {
+    let generation = selected().generation;
+    select_for(generation, args)
+}
+
+pub(super) fn select_for(generation: u64, args: Value) -> Result<Value, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Args {
+        id: Option<EnvironmentId>,
+        expected_revision: u64,
+    }
+    let Args { id, expected_revision } = serde_json::from_value(args).map_err(|e| format!("Invalid environment selection: {e}"))?;
+    if id.is_some() && !enabled() {
+        return Err("Docker environments are unavailable in this build".into());
+    }
+    let _action = ACTION.lock().unwrap_or_else(|e| e.into_inner());
+    let _attaching = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
+    let inbox = INBOX.get().ok_or("the Luna window is closed")?;
+    if let Some(id) = &id {
+        if !Driver::registered()?.iter().any(|row| row.id == *id) {
+            return Err("This Docker environment is not registered on This PC".into());
+        }
+    }
+    let (old_target, old_guest) = {
+        let s = selected();
+        if expected_revision != s.generation || generation != s.generation {
+            return Err("The selected environment changed. Open Settings again to see it.".into());
+        }
+        (s.target.clone(), s.guest.clone())
+    };
+    if old_target == CoreTarget::ThisPc && id.is_none() {
+        return list(Value::Null);
+    }
+    let _writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let old_id = match &old_target {
+        CoreTarget::ThisPc => None,
+        CoreTarget::Docker(id) => Some(id.as_str()),
+    };
+    if let Some(id) = old_id {
+        workspace_writer(id).writer.flush(super::QUIT_FLUSH)?;
+    } else {
+        super::state_writer().flush(super::QUIT_FLUSH)?;
+    }
+    panels::flush_drafts(panels::PREFS_DRAIN)?;
+    if let Some(link) = old_guest {
+        link.close();
+    } else {
+        corelink::detach_native()?;
+    }
+    let generation = expected_revision + 1;
+    let guest = id.map(|id| {
+        let link = GuestLink::new(id.clone());
+        let request = link.clone();
+        let send = link.clone();
+        let outputs = Arc::new(Outputs::default());
+        let guest_id = Arc::<str>::from(id.as_str());
+        (
+            id,
+            link,
+            super::target::Guest {
+                id: guest_id,
+                generation,
+                request: Arc::new(move |cmd, args, wait| request.request(cmd, args, wait)),
+                send: Arc::new(move |cmd, args| send.send(cmd, args)),
+                outputs,
+            },
+        )
+    });
+    let host =
+        Arc::new(NativeHost { epoch: corelink::native_epoch(), guest: guest.as_ref().map(|(_, _, guest)| guest.clone()), generation });
+    *selected() = Selected {
+        generation,
+        target: guest.as_ref().map_or(CoreTarget::ThisPc, |(id, _, _)| CoreTarget::Docker(id.clone())),
+        guest: guest.as_ref().map(|(_, link, _)| link.clone()),
+        outputs: None,
+    };
+    inbox.attachment(host);
+    if let Some((_, link, guest)) = guest {
+        let inbox = inbox.clone();
+        let read_link = link.clone();
+        link.start(Arc::new(move |revision, name, payload, bytes| {
+            if !current(generation) || !read_link.is_current(revision) {
+                return false;
+            }
+            if name == event::PTY_OUTPUT {
+                guest.outputs.feed(&payload);
+                return true;
+            }
+            let link = read_link.clone();
+            inbox.scoped_event(name, payload, bytes, move || current(generation) && link.is_current(revision))
+        }));
+    } else {
+        corelink::resume_native();
+    }
+    list(Value::Null)
+}
+
+pub(super) fn guest_state(generation: u64) -> Result<Value, String> {
+    let s = selected();
+    let link = s.guest.as_ref().filter(|_| s.generation == generation).ok_or("the core attachment changed")?;
+    serde_json::to_value(link.state()).map_err(|e| e.to_string())
+}
+
+pub(super) fn native_outputs(generation: u64) -> Option<Arc<Outputs>> {
+    let mut s = selected();
+    (s.generation == generation && s.target == CoreTarget::ThisPc).then(|| s.outputs.get_or_insert_with(Default::default).clone())
+}
+
+pub(super) fn native_event(revision: u64, name: &str, payload: Value) {
+    let Some(inbox) = INBOX.get() else { return };
+    let s = selected();
+    if s.target != CoreTarget::ThisPc || corelink::core_state().revision != revision {
+        return;
+    }
+    if name == event::PTY_OUTPUT {
+        if let Some(outputs) = &s.outputs {
+            outputs.feed(&payload);
+        }
+    } else if event::wants(name) {
+        let generation = s.generation;
+        drop(s);
+        let _ = inbox.scoped_event(name, payload, 0, move || current(generation) && corelink::core_state().revision == revision);
+    }
+}
+
+pub(super) fn close_guest() {
+    if let Some(link) = &selected().guest {
+        link.close();
+    }
+}
+
+struct GuestSave {
+    writer: Arc<Writer<super::Save>>,
+    seq: Arc<std::sync::atomic::AtomicU64>,
+}
+
+fn workspace_data(id: &str) -> std::path::PathBuf {
+    crate::paths::data_dir().join(state_file::DIR).join(format!("environment-{id}"))
+}
+
+fn workspace_writer(id: &str) -> Arc<GuestSave> {
+    static WRITERS: Mutex<Option<HashMap<String, Arc<GuestSave>>>> = Mutex::new(None);
+    WRITERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .entry(id.to_owned())
+        .or_insert_with(|| {
+            let data = workspace_data(id);
+            let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let written = seq.clone();
+            Arc::new(GuestSave {
+                seq,
+                writer: Writer::new_told(
+                    "environment chat list",
+                    move |save: &super::Save| {
+                        if !data.is_dir() {
+                            crate::secret::private_dir(&data).map_err(|e| e.to_string())?;
+                        }
+                        state_file::write(&data, &save.text).map_err(|e| e.to_string())?;
+                        written.store(save.seq, std::sync::atomic::Ordering::Release);
+                        Ok(())
+                    },
+                    Some(tell_guest_saved),
+                ),
+            })
+        })
+        .clone()
+}
+
+pub(super) fn workspace_call(id: &str, cmd: &str) -> Option<Result<Value, String>> {
+    Some(match cmd {
+        "window_state" => Ok(state_file::load(&workspace_data(id), || Ok(None))),
+        "flush_window_state" => {
+            let guest = workspace_writer(id);
+            guest.writer.flush(super::QUIT_FLUSH).map(|()| json!({"seq":guest.seq.load(std::sync::atomic::Ordering::Acquire)}))
+        }
+        _ => return None,
+    })
+}
+
+pub(super) fn workspace_save(id: &str, generation: u64, args: Value) -> Result<(), String> {
+    let mut save: super::Save = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
+    save.generation = generation;
+    workspace_writer(id).writer.put(save);
+    Ok(())
+}
+
+fn tell_guest_saved(save: &super::Save, wrote: &Result<(), String>) {
+    let Some(inbox) = INBOX.get() else { return };
+    let generation = save.generation;
+    inbox.scoped_event(event::STATE_SAVED, json!({"seq":save.seq,"error":wrote.as_ref().err()}), 4096, move || current(generation));
+}

@@ -175,6 +175,17 @@ struct Attached {
     skills_unhidden: usize,
 }
 
+pub(crate) fn valid_guest_attachment(value: &Value) -> bool {
+    Attached::deserialize(value).is_ok_and(|a| {
+        a.generation > 0
+            // The core trims at 2 MiB plus slack, and lossy UTF-8 conversion
+            // may expand an individual scrollback byte into three.
+            && a.backlog.len() <= 7 * 1024 * 1024
+            && a.backlog_end.is_some_and(|end| end >= a.backlog.len() as u64)
+            && a.modes.is_none_or(|m| m.len() <= 64 * 1024)
+    })
+}
+
 /// Where the pane's session stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {

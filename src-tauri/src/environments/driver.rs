@@ -78,6 +78,10 @@ impl Driver {
         Ok(Store::open(&self.root)?.entries.into_iter().map(|e| e.record).collect())
     }
 
+    pub(crate) fn registered() -> Result<Vec<EnvironmentRecord>, String> {
+        Ok(Store::open(&crate::paths::data_dir())?.entries.into_iter().map(|e| e.record).collect())
+    }
+
     pub(crate) fn create(&self, name: EnvironmentName, image: &ImageDescriptor, core: &VerifiedCore) -> Result<EnvironmentRecord, String> {
         self.provision(name, image, || core.bytes_for_copy())
     }
@@ -259,6 +263,20 @@ impl Driver {
     /// reaping. Creating a command does not start, install or replace a core.
     pub(crate) fn relay_command(&self, id: &EnvironmentId) -> RelayCommand<'_> {
         RelayCommand { driver: self, id: id.clone() }
+    }
+
+    #[cfg(all(luna_test, windows))]
+    pub(crate) fn fixture_relay(&self, id: &EnvironmentId, slow: bool) -> Result<Child, String> {
+        let inspected = self.inspect(id)?;
+        let id = inspected
+            .record
+            .container_id
+            .as_deref()
+            .filter(|_| inspected.state == State::Running)
+            .ok_or("The fixture container is not running")?;
+        let mut args = vec!["exec", "-i", "-u", "agent", id];
+        args.extend(if slow { &["/usr/bin/sleep", "4"][..] } else { &["/usr/bin/true"][..] });
+        self.docker.command(&args)?.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())
     }
 
     fn relay_at_launch(&self, id: &EnvironmentId) -> Result<Command, String> {

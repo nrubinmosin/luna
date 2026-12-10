@@ -1709,6 +1709,20 @@ impl Workspace {
     /// last; the others are sent as they change.
     pub fn save_for_install(&mut self, then: impl FnOnce(Result<(), String>, &mut App) + 'static, cx: &mut Context<Self>) {
         crate::desktop::seal_places(cx);
+        self.save_and_seal(then, cx);
+    }
+
+    /// Finish admitted chat mutations before the target loses its transport.
+    /// This does not hold the native window's placement or stop its sessions.
+    pub(crate) fn save_for_switch(&mut self, then: impl FnOnce(Result<(), String>, &mut App) + 'static, cx: &mut Context<Self>) {
+        if let Err(why) = self.unfrozen() {
+            return then(Err(why), cx);
+        }
+        self.freeze(cx);
+        self.save_and_seal(then, cx);
+    }
+
+    fn save_and_seal(&mut self, then: impl FnOnce(Result<(), String>, &mut App) + 'static, cx: &mut Context<Self>) {
         // Asked again (Retry, Install anyway): written anew.
         self.sealed = false;
         if !self.loaded {

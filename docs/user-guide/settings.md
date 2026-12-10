@@ -20,6 +20,22 @@ Luna does not use a per-user Docker Desktop installation.
 
 ## Sections
 
+### Environments
+
+On supported builds for Windows x64, **Settings → General → Environments**
+selects where Luna runs sessions. **This PC** is always available as a
+selection, including when Docker Desktop is down. To add an environment,
+enter a name and choose **Create**, then choose **Attach** on its row.
+Each environment keeps its own accounts and projects in a Docker volume.
+
+The window shows one target at a time. Switching does not stop sessions
+on the old target. To return to them, select that target again. If Luna
+reports a version mismatch after an app upgrade, it leaves the guest core
+and its sessions alone. **Attach** never upgrades a guest core.
+
+Switch to **This PC** to install an app update or use the PC's power
+controls. The guest's own Claude Code and Codex updates remain separate.
+
 | Section | Settings |
 | --- | --- |
 | General | Editor for the file viewer, window scale (80% to 250%, on top of the display's scaling and Windows' text size), Frosted title bar (Windows 11), notification sound, and prompts to turn off G-SYNC (Windows with an NVIDIA driver). See [The window and panes](window.md). |

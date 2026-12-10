@@ -63,9 +63,14 @@ fn fixture_process(mode: &str, seconds: &str, args: &[String]) -> Result<serde_j
     let timeout = seconds.parse::<u64>().ok().filter(|n| (1..=360).contains(n)).ok_or("invalid fixture deadline")?;
     let mut command = match mode {
         "docker" => Docker::new(stage.join("docker-config"))?.fixture_command(&args.iter().map(String::as_str).collect::<Vec<_>>()),
-        "driver" => {
+        "driver" | "window-tool" => {
             let mut command = Command::new(&exe);
-            command.arg("--environment-provision-test").arg(stage.join("report.json")).args(args);
+            if mode == "driver" {
+                command.arg("--environment-provision-test").arg(stage.join("report.json"));
+            } else if !matches!(args.first().map(String::as_str), Some("fake-cli-provision" | "--stop-core")) {
+                return Err("unsupported window fixture tool".into());
+            }
+            command.args(args);
             command
         }
         _ => return Err("unsupported fixture process".into()),

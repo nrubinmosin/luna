@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Page {
+pub(crate) struct Page {
     path: String,
     parent: Option<String>,
     entries: Vec<String>,

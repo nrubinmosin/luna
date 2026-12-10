@@ -122,6 +122,54 @@ impl W<'_> {
     }
 }
 
+#[gpui::test]
+fn environments_keep_identical_ids_in_separate_workspaces(cx: &mut TestAppContext) {
+    let state = demo::kept(&demo::chats_state(1, true));
+    let mut w = open(cx, state.clone());
+    let host = FakeHost::new();
+    host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    host.answer(cmd::CORE_STATE, up());
+    host.answer(cmd::WINDOW_STATE, state);
+    host.answer(cmd::LIST_ACCOUNTS, json!([]));
+    let shell = w.models.shell.clone();
+    let guest = w.cx.update(|_, cx| {
+        let guest = Models::with_shell(host, shell, cx);
+        crate::begin(&guest, cx);
+        guest
+    });
+    w.cx.run_until_parked();
+    let pc = w.state();
+    let guest_state = guest.workspace.read_with(w.cx, |v, _| v.state.clone());
+    assert_eq!(pc.chats().map(|c| &c.id).collect::<Vec<_>>(), guest_state.chats().map(|c| &c.id).collect::<Vec<_>>());
+    guest.workspace.update(w.cx, |v, cx| v.set_layout(2, cx));
+    assert_eq!(w.state().layout(), 1);
+    assert_eq!(guest.workspace.read_with(w.cx, |v, _| v.state.layout()), 2);
+}
+
+#[gpui::test]
+fn failed_environment_switch_unfreezes_the_original_workspace(cx: &mut TestAppContext) {
+    let kept = demo::kept(&demo::chats_state(1, true));
+    let mut w = open_as(cx, kept, up(), json!([]), |host| {
+        host.answer(cmd::FLUSH_WINDOW_STATE, json!({"seq":999}));
+        host.answer(
+            panels_cmd::ENVIRONMENT_LIST,
+            json!({
+                "revision":0, "activeId":null, "canCreate":true,
+                "environments":[{"id":"test","name":"work"}]
+            }),
+        );
+        host.fail(panels_cmd::ENVIRONMENT_SELECT, Some("Test switch refused"));
+    });
+    let before = w.state();
+    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+    w.cx.run_until_parked();
+    w.cx.update(|window, cx| assert!(crate::panels::drive("environment", "attach work", window, cx)));
+    w.cx.run_until_parked();
+    assert_eq!(w.host.calls_of(panels_cmd::ENVIRONMENT_SELECT).len(), 1);
+    assert!(!w.models.workspace.read_with(w.cx, |v, _| v.frozen()));
+    assert_eq!(w.state().chats().count(), before.chats().count());
+}
+
 /// The core up anew: another pid, a newer revision (a core replaced).
 fn replaced(revision: u64) -> Value {
     let mut core = demo::core();

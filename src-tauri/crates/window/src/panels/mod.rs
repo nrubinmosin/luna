@@ -128,7 +128,14 @@ pub mod cmd {
     /// `{ provider, name, allowed }`: the list as it is then.
     pub const SET_AGENT_ACCOUNT: &str = "set_agent_account";
 
+    pub const ENVIRONMENT_LIST: &str = "environment_list";
+    pub const ENVIRONMENT_CREATE: &str = "environment_create";
+    pub const ENVIRONMENT_SELECT: &str = "environment_select";
+
     pub const CALLED: &[&str] = &[
+        ENVIRONMENT_LIST,
+        ENVIRONMENT_CREATE,
+        ENVIRONMENT_SELECT,
         LIBRARY_OVERVIEW,
         LIBRARY_SYNC,
         LIBRARY_SET_SOURCE,
@@ -616,6 +623,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
     }
     let open = layer.read(cx).open.clone();
     match (verb, &open) {
+        ("environment", Some(Open::Settings(v))) => v.update(cx, |v, cx| v.drive_environment(rest, window, cx)),
         ("property-section", Some(Open::Properties(v))) => v.update(cx, |v, cx| v.jump(rest, cx)),
         ("property-expand-command", Some(Open::Properties(v))) => {
             v.update(cx, |v, cx| v.expand_command(cx));

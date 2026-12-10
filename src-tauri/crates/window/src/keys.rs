@@ -241,13 +241,23 @@ pub(crate) fn digit_key(ks: &Keystroke, down: impl Fn(u16) -> bool, names: impl 
 /// nothing here goes on, to the bindings and the terminal. `down` reads a
 /// virtual key's state and `names` what the layout calls a key:
 /// `GetKeyState` and `key_names` on Windows, fakes in the tests.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) fn watch_digit_row(
     models: Models,
     down: impl Fn(u16) -> bool + 'static,
     names: impl Fn(u16) -> KeyNames + 'static,
     cx: &mut App,
 ) {
+    digit_row(models, down, names, cx).detach();
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn digit_row(
+    models: Models,
+    down: impl Fn(u16) -> bool + 'static,
+    names: impl Fn(u16) -> KeyNames + 'static,
+    cx: &mut App,
+) -> gpui::Subscription {
     cx.intercept_keystrokes(move |event, window, cx| {
         let home = &models.home;
         if !(home.is_focused(window) || home.contains_focused(window, cx)) {
@@ -268,7 +278,6 @@ pub(crate) fn watch_digit_row(
             Some(DigitKey::Pane(_) | DigitKey::Peek(_)) | None => {}
         }
     })
-    .detach();
 }
 
 /// A virtual key's state as the keystroke being handled came (`GetKeyState`

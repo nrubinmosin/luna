@@ -29,6 +29,7 @@
 
 mod desktop;
 mod dialogs;
+mod environments;
 mod files;
 mod import;
 mod pane_folder;
@@ -66,6 +67,9 @@ const OWN: &[(&str, Command)] = &[
     ("update_download", desktop::update_download),
     ("update_install", desktop::update_install),
     ("gsync_turn_off", desktop::gsync_turn_off),
+    ("environment_list", environments::list),
+    ("environment_create", environments::create),
+    ("environment_select", environments::select),
 ];
 
 /// Every command of the window's own it may send, by name: taken on the
@@ -122,38 +126,79 @@ pub(crate) fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct NativeHost {
     guest: Option<target::Guest>,
+    generation: u64,
+    epoch: u64,
 }
 
 impl Host for NativeHost {
     fn call(&self, cmd: &str, args: Value) -> Answer {
         let what = cmd.to_owned();
-        let guest = self.guest.clone();
-        off_thread(cmd, move || match guest {
-            Some(guest) => guest.call(&what, args, dispatch),
-            None => dispatch(&what, args),
+        let host = self.clone();
+        off_thread(cmd, move || {
+            host.check_current()?;
+            match what.as_str() {
+                "environment_list" => return environments::list(args),
+                "environment_create" => return environments::create_for(host.generation, args),
+                "environment_select" => return environments::select_for(host.generation, args),
+                _ => {}
+            }
+            if let Some(guest) = &host.guest {
+                return match what.as_str() {
+                    "core_state" => environments::guest_state(host.generation),
+                    _ => match environments::workspace_call(&guest.id, &what) {
+                        Some(answer) => answer,
+                        None => guest.call(&what, args, dispatch),
+                    },
+                };
+            }
+            // While a desktop command admits or starts a native action, the
+            // attachment cannot change underneath its admission.
+            if target::guard(&what).is_err() && corecmd::lane(&what).is_none() {
+                let _action = environments::ACTION.lock().unwrap_or_else(|e| e.into_inner());
+                host.check_current()?;
+                return crate::corelink::for_native(host.epoch, || dispatch(&what, args));
+            }
+            crate::corelink::for_native(host.epoch, || dispatch(&what, args))
         })
     }
 
     fn read_text_file(self: Arc<Self>, path: String) -> Answer<luna_window::FileRead> {
-        let guest = self.guest.is_some();
         off_thread(luna_window::cmd::READ_TEXT_FILE, move || {
-            if guest {
+            let _action = environments::ACTION.lock().unwrap_or_else(|e| e.into_inner());
+            self.check_current()?;
+            if self.guest.is_some() {
                 target::guard(luna_window::cmd::READ_TEXT_FILE)?;
             }
-            files::read_watched(&path)
+            let mut read = files::read_watched(&path)?;
+            if let Some(modified) = read.modified.take() {
+                read.modified = Some(Box::new(move || {
+                    if self.check_current().is_err() {
+                        Box::pin(async { Err("the core attachment changed".into()) })
+                    } else {
+                        modified()
+                    }
+                }));
+            }
+            Ok(read)
         })
     }
 
     fn send(&self, cmd: &str, args: Value) -> Result<(), String> {
+        let _writes = matches!(cmd, "save_window_state" | "set_library_draft" | "set_account_config_draft")
+            .then(|| environments::WRITES.lock().unwrap_or_else(|e| e.into_inner()));
+        self.check_current()?;
         if let Some(guest) = &self.guest {
+            if cmd == "save_window_state" {
+                return environments::workspace_save(&guest.id, self.generation, args);
+            }
             return guest.send(cmd, args, |cmd| OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd).map(|(_, f)| *f));
         }
         match OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd) {
             Some((_, f)) => f(args).map(drop),
-            None => crate::corelink::core_send(cmd.to_owned(), args),
+            None => crate::corelink::for_native(self.epoch, || crate::corelink::core_send(cmd.to_owned(), args)),
         }
     }
 
@@ -167,7 +212,29 @@ impl Host for NativeHost {
     fn route_output(&self, session: &str, sink: Option<Arc<dyn OutputSink>>) {
         match &self.guest {
             Some(guest) => guest.outputs.route(session, sink),
-            None => outputs().route(session, sink),
+            None => {
+                if let Some(outputs) = environments::native_outputs(self.generation) {
+                    outputs.route(session, sink);
+                }
+            }
+        }
+    }
+
+    fn attachment_current(&self) -> bool {
+        environments::current(self.generation)
+    }
+
+    fn offers_environments(&self) -> bool {
+        environments::enabled()
+    }
+}
+
+impl NativeHost {
+    fn check_current(&self) -> Result<(), String> {
+        if self.attachment_current() {
+            Ok(())
+        } else {
+            Err("the core attachment changed".into())
         }
     }
 }
@@ -201,6 +268,7 @@ impl Outputs {
     }
 
     /// Any routed at all: `pty://output` is not even serialized otherwise.
+    #[cfg(test)]
     fn any(&self) -> bool {
         !self.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
@@ -224,15 +292,8 @@ impl Outputs {
     }
 }
 
-fn outputs() -> &'static Outputs {
-    static OUTPUTS: OnceLock<Outputs> = OnceLock::new();
-    OUTPUTS.get_or_init(Outputs::default)
-}
-
-/// The events the native window's side of `emit` takes: those its inbox
-/// does, and a session's output while a sink is routed.
-fn wanted(event: &str) -> bool {
-    luna_window::event::wants(event) || (event == luna_window::event::PTY_OUTPUT && outputs().any())
+pub(crate) fn native_core_event(revision: u64, event: &str, payload: Value) {
+    environments::native_event(revision, event, payload);
 }
 
 /// What the native window keeps of its own between runs, in
@@ -597,9 +658,13 @@ fn flush_for_install() -> Result<(), String> {
 }
 
 /// One state the window sent, by its number (`seq`).
+#[derive(Deserialize)]
 struct Save {
+    #[serde(default)]
     seq: u64,
     text: String,
+    #[serde(skip)]
+    generation: u64,
 }
 
 /// `{ text, seq }`, sent on the window's thread: handed to the one writer
@@ -612,7 +677,7 @@ fn save_window_state(args: Value) -> Result<Value, String> {
         seq: u64,
     }
     let Args { text, seq } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
-    state_writer().put(Save { seq, text });
+    state_writer().put(Save { seq, text, generation: 0 });
     Ok(Value::Null)
 }
 
@@ -777,6 +842,7 @@ pub(crate) fn run() -> Result<(), String> {
                 crate::lifecycle::exiting("the window's app quit; the core and its sessions stay");
             }
             desktop::stop();
+            environments::close_guest();
             // A quit from the window or the tray waited for the chat list
             // (`flush_window_state`), or the person chose to quit without
             // it; the session's end drained every writer in its hook. Either
@@ -832,10 +898,9 @@ fn start(mailbox: Mailbox) {
     // Events reach the window through its inbox, a session's output its
     // sink; installed before anything that could send one starts.
     let events = mailbox.clone();
-    crate::emit::install_for(wanted, move |event, payload| {
-        if event == luna_window::event::PTY_OUTPUT {
-            outputs().feed(&payload);
-        } else {
+    environments::set_mailbox(mailbox.clone());
+    crate::emit::install_for(luna_window::event::wants, move |event, payload| {
+        if environments::native_selected() || event != luna_window::desktop::event::OPEN_CHAT {
             events.event(event, payload);
         }
     });
@@ -885,7 +950,7 @@ mod tests {
                 .is_err());
         }
         assert!(guest.send("tray_awake", Value::Null, |_| panic!("guest reached the tray")).is_err());
-        let host = Arc::new(NativeHost { guest: Some(guest) });
+        let host = Arc::new(NativeHost { guest: Some(guest), ..Default::default() });
         assert!(futures::executor::block_on(host.read_text_file("/etc/passwd".into())).is_err());
     }
 
@@ -958,7 +1023,10 @@ mod tests {
             include_str!("background/rows.rs"),
         ];
         for event in luna_window::event::ALL.iter().filter(|e| **e != luna_window::event::STATE_SAVED) {
-            assert!(senders.iter().any(|s| s.contains(&format!("\"{event}\""))), "{event} is sent nowhere");
+            assert!(
+                event == &luna_window::event::CORE_STATE || senders.iter().any(|s| s.contains(&format!("\"{event}\""))),
+                "{event} is sent nowhere"
+            );
         }
         // The window's own, from here.
         assert!(include_str!("native.rs").contains("emit::to_ui(luna_window::event::STATE_SAVED,"));
@@ -1004,9 +1072,9 @@ mod tests {
     /// and is not even taken while none is.
     #[test]
     fn a_sessions_output_goes_to_its_sink_and_nothing_else_comes_in_but_what_the_window_takes() {
-        assert!(wanted(luna_window::event::CORE_STATE));
-        assert!(!wanted("agents://changed"));
-        assert!(!wanted(luna_window::event::PTY_OUTPUT), "no sink routed");
+        assert!(luna_window::event::wants(luna_window::event::CORE_STATE));
+        assert!(!luna_window::event::wants("agents://changed"));
+        assert!(!luna_window::event::wants(luna_window::event::PTY_OUTPUT), "PTY output bypasses the inbox");
         let outputs = Outputs::default();
         let (a, b) = (Arc::new(Pane(Mutex::default(), true, Mutex::default())), Arc::new(Pane(Mutex::default(), false, Mutex::default())));
         outputs.route("a", Some(a.clone()));

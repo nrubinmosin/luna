@@ -121,6 +121,10 @@ impl FakeHost {
 }
 
 impl Host for FakeHost {
+    fn offers_environments(&self) -> bool {
+        self.answers.lock().unwrap().contains_key(crate::panels::cmd::ENVIRONMENT_LIST)
+    }
+
     fn session_paths(&self) -> crate::SessionPaths {
         *self.session_paths.lock().unwrap()
     }
@@ -243,6 +247,15 @@ impl Scene {
         let host = FakeHost::new();
         host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::panels::demo::answer_all(&host);
+        if self.name == "settings-environments" {
+            host.answer(
+                crate::panels::cmd::ENVIRONMENT_LIST,
+                json!({
+                    "revision": 0, "activeId": null, "canCreate": true,
+                    "environments": [{"id":"0123456789abcdef0123456789abcdef","name":"work"}],
+                }),
+            );
+        }
         if self.name.starts_with("accounts-editor-") {
             crate::panels::demo::account_editor(&host, self.name);
         }

@@ -24,7 +24,7 @@ use crate::workspace::StateNotice;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, Window, WindowAppearance, div, px,
+    StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Window, WindowAppearance, div, px,
 };
 
 pub struct LunaWindow {
@@ -39,6 +39,7 @@ pub struct LunaWindow {
     pub(crate) panels: Entity<PanelLayer>,
     /// The new-chat, delete, helpers and crash dialogs, over the panels.
     pub(crate) dialogs: Entity<DialogLayer>,
+    _attachment: Vec<Subscription>,
     /// The kit's every part over all of it, for the `kit` shot.
     #[cfg(feature = "shots")]
     pub(crate) gallery: bool,
@@ -51,35 +52,32 @@ pub fn is_dark(appearance: WindowAppearance) -> bool {
 
 impl LunaWindow {
     pub fn new(models: Models, window: &mut Window, cx: &mut Context<Self>) -> LunaWindow {
-        cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
-        cx.observe(&models.workspace, |_, _, cx| cx.notify()).detach();
+        let mut attachment = vec![cx.observe(&models.shell, |_, _, cx| cx.notify()), cx.observe(&models.workspace, |_, _, cx| cx.notify())];
         window.focus(&models.home, cx);
         // "system" follows the window's appearance, which follows the
         // system's light or dark mode.
         let shell = models.shell.clone();
         shell.update(cx, |s, cx| s.set_system_dark(is_dark(window.appearance()), cx));
-        cx.observe_window_appearance(window, move |_, window, cx| {
+        attachment.push(cx.observe_window_appearance(window, move |_, window, cx| {
             let dark = is_dark(window.appearance());
             shell.update(cx, |s, cx| s.set_system_dark(dark, cx));
-        })
-        .detach();
+        }));
         // The scale follows the choice, the window's size (`scale::fitted`),
         // and the system's text size, read again as the window is activated:
         // the moment a change made in the system's settings has most likely
         // just happened.
         scale::read_system();
-        cx.observe_in(&models.workspace, window, |this, _, window, cx| this.rescale(window, cx)).detach();
-        cx.observe_window_bounds(window, |this, window, cx| this.rescale(window, cx)).detach();
+        attachment.push(cx.observe_in(&models.workspace, window, |this, _, window, cx| this.rescale(window, cx)));
+        attachment.push(cx.observe_window_bounds(window, |this, window, cx| this.rescale(window, cx)));
         let shell = models.shell.clone();
-        cx.observe_window_activation(window, move |this, window, cx| {
+        attachment.push(cx.observe_window_activation(window, move |this, window, cx| {
             let active = window.is_window_active();
             shell.update(cx, |s, cx| s.set_active(active, cx));
             if active {
                 scale::read_system();
                 this.rescale(window, cx);
             }
-        })
-        .detach();
+        }));
         let mut this = LunaWindow {
             title_bar: cx.new(|cx| TitleBar::new(models.clone(), cx)),
             banner: cx.new(|cx| Banner::new(models.clone(), cx)),
@@ -90,11 +88,20 @@ impl LunaWindow {
             panels: cx.new(|cx| PanelLayer::new(models.clone(), cx)),
             dialogs: cx.new(|cx| DialogLayer::new(models.clone(), window, cx)),
             models,
+            _attachment: attachment,
             #[cfg(feature = "shots")]
             gallery: false,
         };
         this.rescale(window, cx);
         this
+    }
+
+    pub(crate) fn retarget(&mut self, models: Models, window: &mut Window, cx: &mut Context<Self>) {
+        let keeper = self.title_bar.read(cx).keeper.clone();
+        *self = Self::new(models, window, cx);
+        self.title_bar.update(cx, |bar, _| bar.keeper = keeper);
+        self.panels.update(cx, |p, cx| p.open(crate::panels::Panel::Settings, window, cx));
+        cx.notify();
     }
 
     /// The window at the scale chosen times the system's text size, as far

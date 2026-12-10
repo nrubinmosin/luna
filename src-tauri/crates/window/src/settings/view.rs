@@ -1,6 +1,6 @@
 //! The settings window's view, and what each of its rows asks of the host.
 
-use super::{COPY_ON_SELECT, CliState, CliStatus, CliVersions, HelperSettings, Page, RolledBack};
+use super::{COPY_ON_SELECT, CliState, CliStatus, CliVersions, Environments, HelperSettings, Page, RolledBack};
 use crate::desktop::{Pick, PickKind};
 use crate::dto::LinkState;
 use crate::kit::{self as ui, Confirm, OnClick, Tipped, Tone};
@@ -38,6 +38,9 @@ pub struct SettingsPanel {
     jump: Option<Jump>,
     editor: Entity<InputState>,
     editor_loaded: bool,
+    environment_name: Entity<InputState>,
+    environments: Option<Environments>,
+    changing_environment: bool,
     /// Luna's version, as the host says it.
     pub version: Option<String>,
     pub helpers: Option<HelperSettings>,
@@ -78,6 +81,7 @@ fn slot(p: Provider) -> usize {
 impl SettingsPanel {
     pub fn new(models: Models, layer: WeakEntity<PanelLayer>, window: &mut Window, cx: &mut Context<Self>) -> SettingsPanel {
         let editor = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. code --reuse-window"));
+        let environment_name = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. work"));
         let subs = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.observe(&models.core, |_, _, cx| cx.notify()),
@@ -91,6 +95,11 @@ impl SettingsPanel {
                 InputEvent::Change => cx.notify(),
                 _ => {}
             }),
+            cx.subscribe_in(&environment_name, window, |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } => this.create_environment(cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }),
         ];
         let mut panel = SettingsPanel {
             models,
@@ -100,6 +109,9 @@ impl SettingsPanel {
             jump: None,
             editor,
             editor_loaded: false,
+            environment_name,
+            environments: None,
+            changing_environment: false,
             version: None,
             helpers: None,
             trusted: None,
@@ -151,6 +163,9 @@ impl SettingsPanel {
 
     /// Every setting, as the window opens.
     fn load(&mut self, cx: &mut Context<Self>) {
+        if self.models.host.offers_environments() {
+            self.call(Page::General, cmd::ENVIRONMENT_LIST, json!({}), cx, |v, rows, _| v.environments = Some(rows));
+        }
         // Shown and changed from the workspace's (`settled_prefs`); the
         // host's are offered to it, for a start whose own ask failed.
         self.call(Page::General, cmd::WINDOW_PREFS, json!({}), cx, |v, p: Prefs, cx| {
@@ -163,6 +178,107 @@ impl SettingsPanel {
         for p in Provider::ALL {
             self.refresh_cli(p, cx);
         }
+    }
+
+    fn change_environment(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
+        if self.changing_environment {
+            return;
+        }
+        self.changing_environment = true;
+        self.ask_environment(command, args, cx);
+    }
+
+    fn ask_environment(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
+        self.error = None;
+        let answer = ask::<Environments>(&self.models.host, command, args);
+        let workspace = self.models.workspace.downgrade();
+        let switching = command == cmd::ENVIRONMENT_SELECT;
+        cx.spawn(async move |this, cx| {
+            let reply = answer.await;
+            if switching && reply.is_err() {
+                let _ = workspace.update(cx, |w, cx| w.thaw(cx));
+            }
+            let _ = this.update(cx, |v, cx| {
+                v.changing_environment = false;
+                match reply {
+                    Ok(rows) => v.environments = Some(rows),
+                    Err(why) => v.error = Some((Page::General, why)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn create_environment(&mut self, cx: &mut Context<Self>) {
+        let name = self.environment_name.read(cx).value().trim().to_owned();
+        if !name.is_empty() && self.environments.as_ref().is_some_and(|rows| rows.can_create) {
+            self.change_environment(cmd::ENVIRONMENT_CREATE, json!({"name":name}), cx);
+        }
+    }
+
+    fn select_environment(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        let Some(rows) = &self.environments else { return };
+        if self.changing_environment || self.models.workspace.read(cx).frozen() || (id.is_none() && rows.active_id.is_none()) {
+            return;
+        }
+        let revision = rows.revision;
+        self.changing_environment = true;
+        let this = cx.weak_entity();
+        let workspace = self.models.workspace.downgrade();
+        self.models.workspace.update(cx, |w, cx| {
+            w.save_for_switch(
+                move |saved, cx| {
+                    cx.defer(move |cx| {
+                        let mut thaw = saved.is_err();
+                        if this
+                            .update(cx, |v, cx| match saved {
+                                Ok(()) => v.ask_environment(cmd::ENVIRONMENT_SELECT, json!({"id":id,"expectedRevision":revision}), cx),
+                                Err(why) => {
+                                    v.changing_environment = false;
+                                    v.error = Some((Page::General, why));
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            thaw = true;
+                        }
+                        if thaw {
+                            let _ = workspace.update(cx, |w, cx| w.thaw(cx));
+                        }
+                    });
+                },
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn drive_environment(&mut self, rest: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (action, name) = rest.split_once(' ').unwrap_or((rest, ""));
+        match action {
+            "create" => {
+                self.environment_name.update(cx, |input, cx| input.set_value(name.to_owned(), window, cx));
+                self.create_environment(cx);
+            }
+            "attach" if name == "this-pc" => self.select_environment(None, cx),
+            "attach" => {
+                let id = self
+                    .environments
+                    .as_ref()
+                    .and_then(|rows| rows.environments.iter().find(|row| row.name == name))
+                    .map(|row| row.id.clone());
+                if let Some(id) = id {
+                    self.select_environment(Some(id), cx);
+                }
+            }
+            "state" => log::warn!("drive: environment {:?} {:?}", self.environments, self.models.core.read(cx).link().state),
+            _ => return false,
+        }
+        true
     }
 
     /// A CLI's status and versions read again (as Settings opens, after Check
@@ -206,6 +322,9 @@ impl SettingsPanel {
     }
 
     pub fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.changing_environment {
+            return false;
+        }
         if self.ask.take().is_some() {
             cx.notify();
             return false;
@@ -593,6 +712,7 @@ impl SettingsPanel {
         div()
             .flex()
             .flex_col()
+            .children(self.models.host.offers_environments().then(|| self.environment_rows(p, tips, width, cx)))
             .child(group(p, "Window"))
             .child(ui::setting_row(
                 "settings-editor-row",
@@ -665,6 +785,84 @@ impl SettingsPanel {
                     ),
                 ))
             })
+    }
+
+    fn environment_rows(&self, p: &Palette, tips: bool, width: f32, cx: &Context<Self>) -> Div {
+        let ready = self.environments.as_ref();
+        let active = ready.and_then(|rows| rows.active_id.as_deref());
+        let link = self.models.core.read(cx).link();
+        let notice = match link.state {
+            LinkState::Starting => "Connecting...",
+            LinkState::Up => "Active",
+            LinkState::Mismatch => "Version mismatch",
+            _ => "Unavailable",
+        };
+        let mut group_rows = div().flex().flex_col().child(group(p, "Environments")).child(ui::setting_row(
+            "environment-this-pc",
+            p,
+            tips,
+            "This PC",
+            if active.is_none() { notice } else { "Run sessions on this computer." },
+            ui::button(
+                "environment-select-this-pc",
+                p,
+                "Select",
+                active.is_some() && !self.changing_environment,
+                self.act(cx, |v, _, cx| v.select_environment(None, cx)),
+            ),
+        ));
+        if let Some(rows) = ready {
+            for (i, row) in rows.environments.iter().enumerate() {
+                let chosen = active == Some(row.id.as_str());
+                let id = row.id.clone();
+                group_rows = group_rows.child(ui::setting_row(
+                    &format!("environment-row-{i}"),
+                    p,
+                    tips,
+                    row.name.clone(),
+                    if chosen { notice } else { "Not attached" },
+                    ui::button(
+                        &format!("environment-attach-{i}"),
+                        p,
+                        "Attach",
+                        !self.changing_environment && (!chosen || !matches!(link.state, LinkState::Starting | LinkState::Up)),
+                        self.act(cx, move |v, _, cx| v.select_environment(Some(id.clone()), cx)),
+                    ),
+                ));
+            }
+        }
+        if active.is_some()
+            && let Some(error) = &link.error
+        {
+            group_rows = group_rows.child(ui::alert(p, Tone::Trouble, error.clone()));
+        }
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(u(6.))
+            .child(
+                ui::field(p, Input::new(&self.environment_name).appearance(false).disabled(self.changing_environment))
+                    .w(u(if width < 720. { 124. } else { 190. }))
+                    .relative()
+                    .selector(|| "environment-name".into()),
+            )
+            .child(ui::primary(
+                "environment-create",
+                p,
+                "Create",
+                ready.is_some_and(|r| r.can_create)
+                    && !self.changing_environment
+                    && !self.environment_name.read(cx).value().trim().is_empty(),
+                self.act(cx, |v, _, cx| v.create_environment(cx)),
+            ));
+        group_rows.child(ui::setting_row(
+            "environment-create-row",
+            p,
+            tips,
+            "New environment",
+            if self.changing_environment { "Working..." } else { "Create a Docker environment with its own accounts and projects." },
+            controls,
+        ))
     }
 
     fn chats(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
@@ -1007,7 +1205,7 @@ impl SettingsPanel {
                 p,
                 tips,
                 format!("Version {}", self.version.as_deref().unwrap_or("-")),
-                status,
+                if desktop { status } else { "Switch to This PC to install Luna updates.".into() },
                 buttons,
             ))
             .child(ui::setting_row(
@@ -1020,11 +1218,15 @@ impl SettingsPanel {
                     "settings-core-restart",
                     p,
                     if up { "Restart" } else { "Start" },
-                    !starting && !held,
+                    desktop && !starting && !held,
                     self.act(cx, |v, _, cx| v.models.restart_core(cx)),
                 ),
             ))
-            .child(note(p, "Restarting the core ends its sessions. Chats resume from their transcripts."))
+            .child(note(p, if desktop {
+                "Restarting the core ends its sessions. Chats resume from their transcripts."
+            } else {
+                "Attaching again does not restart or replace the environment's core."
+            }))
             .children(Provider::ALL.map(|provider| self.cli_group(provider, p, tips, cx)))
             .child(note(p, "Luna watches the first three sessions on a new CLI version. Two early failures trigger an automatic rollback. Rolling back uses the previous version and checks its files and minimum supported version. Running sessions keep the version they started with."))
     }

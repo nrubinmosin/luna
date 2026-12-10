@@ -1,5 +1,10 @@
 # The window and panes
 
+The window shows the workspace of one selected core. Switch between
+**This PC** and a Docker environment in Settings. A disconnected guest
+link does not mean its sessions stopped. While looking at a guest,
+host file openers, app installation and power controls are unavailable.
+
 Luna's native window has a sidebar of chats, a board of terminal panes and a
 status bar. The title bar holds the board controls, Menu and the theme switch. Drag it
 to move the window or double-click it to maximize. The window uses Cascadia

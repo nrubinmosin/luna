@@ -73,6 +73,14 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
         SessionPaths::ThisPc
     }
 
+    fn attachment_current(&self) -> bool {
+        true
+    }
+
+    fn offers_environments(&self) -> bool {
+        false
+    }
+
     /// A command answered off the window's thread: the future resolves when
     /// the answer is there, and the window waits for it on a task, never on
     /// its thread.
@@ -273,6 +281,13 @@ pub(crate) enum Message {
     },
     /// The latest payload of an `event::LATEST` event waits in `Latest`.
     Latest(&'static str),
+    Scoped {
+        name: String,
+        payload: Value,
+        current: Box<dyn FnOnce() -> bool + Send>,
+        _reservation: Reservation,
+    },
+    Attachment(Arc<dyn Host>),
     Run(Box<dyn FnOnce() + Send>),
     Request(crate::desktop::Request),
 }
@@ -286,9 +301,43 @@ type Latest = Arc<Mutex<HashMap<&'static str, Value>>>;
 pub struct Mailbox {
     tx: mpsc::UnboundedSender<Message>,
     latest: Latest,
+    scoped: Arc<Mutex<(usize, usize)>>,
+}
+
+pub(crate) struct Reservation(Arc<Mutex<(usize, usize)>>, usize);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut budget = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        budget.0 -= 1;
+        budget.1 -= self.1;
+    }
 }
 
 impl Mailbox {
+    /// Bounds what a relay can leave with the UI, including the batch it is
+    /// about to deliver. Recheck the attachment on delivery, not on dequeue.
+    pub fn scoped_event(&self, name: &str, payload: Value, bytes: usize, current: impl FnOnce() -> bool + Send + 'static) -> bool {
+        let mut budget = self.scoped.lock().unwrap_or_else(|e| e.into_inner());
+        if budget.0 >= 256 || bytes > (4 << 20) - budget.1 {
+            return false;
+        }
+        budget.0 += 1;
+        budget.1 += bytes;
+        drop(budget);
+        self.tx
+            .unbounded_send(Message::Scoped {
+                name: name.into(),
+                payload,
+                current: Box::new(current),
+                _reservation: Reservation(self.scoped.clone(), bytes),
+            })
+            .is_ok()
+    }
+
+    pub fn attachment(&self, host: Arc<dyn Host>) -> bool {
+        self.tx.unbounded_send(Message::Attachment(host)).is_ok()
+    }
     /// An event for the window, as the page would hear it. One the window
     /// does not take (`event::wants`) is dropped here; one of `event::LATEST`
     /// replaces the one still waiting, unless that one's `revision` is newer.
@@ -379,7 +428,7 @@ impl Inbox {
 pub fn mailbox() -> (Mailbox, Inbox) {
     let (tx, rx) = mpsc::unbounded();
     let latest = Latest::default();
-    (Mailbox { tx, latest: latest.clone() }, Inbox { rx, latest })
+    (Mailbox { tx, latest: latest.clone(), scoped: Arc::default() }, Inbox { rx, latest })
 }
 
 #[cfg(test)]
@@ -395,6 +444,7 @@ mod tests {
                 Message::Latest(_) => panic!("a note is never handed out"),
                 Message::Run(_) => ("run".into(), Value::Null),
                 Message::Request(_) => ("request".into(), Value::Null),
+                Message::Scoped { .. } | Message::Attachment(_) => panic!("not an ordinary event"),
             })
             .collect()
     }
