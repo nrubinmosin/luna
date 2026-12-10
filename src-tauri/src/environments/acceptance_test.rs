@@ -1,7 +1,7 @@
 //! Fixed, local observations for the disposable Docker acceptance fixture.
 //! No command here is admitted on the host's guest-wire allowlist.
 
-use crate::{endpoint::Stream, ipc, provider::Provider, pty};
+use crate::{endpoint::Stream, environments::guard::Decision, ipc, provider::Provider, pty};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -16,7 +16,7 @@ pub(crate) const COMPOSE: &str = "docker compose -f acceptance.yml up --no-build
 #[derive(Default)]
 struct Receipt {
     guard: bool,
-    compose: bool,
+    compose: Option<Decision>,
     mcp: bool,
     exit: Option<Option<u32>>,
 }
@@ -31,10 +31,10 @@ fn receipt(id: &str, record: impl FnOnce(&mut Receipt)) {
     }
 }
 
-pub(crate) fn guard(id: &str, command: &str, pass: bool) {
-    match (command, pass) {
-        (REFUSAL, false) => receipt(id, |r| r.guard = true),
-        (COMPOSE, true) => receipt(id, |r| r.compose = true),
+pub(crate) fn guard(id: &str, command: &str, decision: Decision) {
+    match (command, decision) {
+        (REFUSAL, Decision::NeedsConfirmation(_) | Decision::Unavailable(_)) => receipt(id, |r| r.guard = true),
+        (COMPOSE, _) => receipt(id, |r| r.compose = Some(decision)),
         _ => {}
     }
 }
@@ -59,12 +59,12 @@ enum Request {
 }
 
 pub(crate) fn observe(args: Value) -> Result<Value, String> {
+    let request = serde_json::from_value::<Request>(args).map_err(|e| format!("bad arguments: {e}"))?;
     let root = crate::core_volume::root().ok_or("not a disposable Docker guest")?;
     if !root.join("luna/acceptance-fixture").is_file() {
         return Err("acceptance observations were not enabled for this guest".into());
     }
     let manager = pty::manager();
-    let request = serde_json::from_value::<Request>(args).map_err(|e| e.to_string())?;
     let id = match &request {
         Request::List => {
             let rows = manager
@@ -112,10 +112,15 @@ pub(crate) fn observe(args: Value) -> Result<Value, String> {
                 return Err("invalid fixture screen marker".into());
             }
             let props = crate::agents::session_properties(id.clone())?;
+            let compose_error = match compose {
+                Some(Decision::NeedsConfirmation(why) | Decision::Unavailable(why)) => Some(why),
+                _ => None,
+            };
             Ok(json!({"alive":manager.alive(&id),"prompt":manager.composer(&id).is_some(),
                 "screen":!marker.is_empty() && manager.screen(&id).is_some_and(|s| s.contains(&marker)),
                 "conversation":props.as_ref().and_then(|p| p.conversation.as_deref()),
-                "cliVersion":crate::cli::session_version(&id),"guard":guard,"compose":compose,"mcp":mcp,
+                "cliVersion":crate::cli::session_version(&id),"guard":guard,"compose":compose == Some(Decision::Pass),
+                "composeError":compose_error,"mcp":mcp,
                 "exited":exit.is_some(),"exitCode":exit.flatten()}))
         }
         Request::Helper { id } => {

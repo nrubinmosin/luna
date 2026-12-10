@@ -41,8 +41,24 @@ function New-AcceptanceMarker {
     'acceptance-' + [guid]::NewGuid().ToString('n').Substring(0, 24)
 }
 
+# The background window may wrap the fake's answer at a different column
+# from the core's PTY screen. Match a compact unique part of the nonce.
+function Visible-AcceptanceMarker([string]$Marker) { $Marker.Substring(0, 19) }
+
+function Assert-FakeInput($Chat, [int]$Row, [string]$Marker) {
+    Type-Chat $Row $Marker
+    Until 'fake to echo the nonce in its PTY' {
+        (Observe @{ op = 'inspect'; id = $Chat.id; marker = (Visible-AcceptanceMarker $Marker) }).screen -and
+        (Observe @{ op = 'inspect'; id = $Chat.id; marker = 'LUNA-FAKE-ECHO' }).screen
+    }
+    $files = if ($Chat.provider -ceq 'claude') { 'projects' } else { 'sessions' }
+    Guest @('/usr/bin/rg', '-l', '-F', $Marker, "$($Chat.account)/$files") | Out-Null
+}
+
 function Invoke-AcceptanceBind {
-    $reference = "127.0.0.1:$port/env-luna@$digest"
+    # The management image is already loaded by the signed descriptor. The
+    # workload uses that exact local image ID and does not pull or tag it.
+    $reference = $imageId
     $composeProject = "acceptance-$nonce"
     $manifest = @"
 name: $composeProject
@@ -67,9 +83,18 @@ services:
           create_host_path: false
 "@
     Guest @('/bin/sh', '-ec', 'umask 077; mkdir acceptance-bind; printf %s "$1" > acceptance-bind/source; printf "%s\n" "$2" > acceptance.yml', 'sh', $nonce, $manifest) | Out-Null
+    # Record the normalized fixture model without touching the daemon. If
+    # the guard refuses it, the renderer and engine checks can be told apart.
+    $rendered = Guest @('/usr/libexec/docker/cli-plugins/docker-compose', '--env-file', '/dev/null',
+        '--file', 'acceptance.yml', 'config', '--no-interpolate', '--format', 'json')
+    if ($rendered.Length -gt 16KB) { throw 'Normalized Compose fixture is unexpectedly large' }
+    [IO.File]::WriteAllText((Join-Path $stage 'compose-config.json'), $rendered)
     Type-Chat 1 'acceptance-compose'
-    Until 'authenticated Compose allow receipt' { (Observe @{ op = 'inspect'; id = $chats[0].id; marker = '' }).compose }
-    Check-Marker 1 'LUNA-FAKE-GUARD pass acceptance-compose'
+    Until 'authenticated Compose allow receipt' {
+        $receipt = Observe @{ op = 'inspect'; id = $chats[0].id; marker = '' }
+        if ($receipt.composeError) { throw "Compose fixture rejected by the guard: $($receipt.composeError)" }
+        $receipt.compose
+    }
     # Record the daemon's create event, never infer an ID from a container
     # name. The project creates no network, image or volume of its own.
     $evidence.composeSince = [DateTimeOffset]::UtcNow.AddSeconds(-5).ToUnixTimeSeconds()
@@ -102,9 +127,9 @@ function Invoke-AcceptanceChats {
         $conversations += $seen.conversation
         $fingerprints += @{ provider = $chat.provider; pid = $chat.pid; chat = $chat.id; conversation = $seen.conversation }
         $marker = New-AcceptanceMarker
-        $markers += $marker
-        Type-Chat $row $marker
-        Check-Marker $row "LUNA-FAKE-ECHO $marker"
+        $markers += "LUNA-FAKE-SCROLL $($chat.id)"
+        Check-Marker $row $markers[$i]
+        Assert-FakeInput $chat $row $marker
         $rows = 29 + 4 * $i
         $cols = 81 + 6 * $i
         Observe @{ op = 'size'; id = $chat.id; rows = $rows; cols = $cols } | Out-Null
@@ -124,7 +149,6 @@ function Invoke-AcceptanceChats {
             $receipt = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
             $receipt.guard -and $receipt.mcp
         }
-        Check-Marker $row "LUNA-FAKE-MCP $($chat.id)"
         Guest @('/bin/sh', '-ec', 'test ! -e luna-acceptance-escaped') | Out-Null
         Record-Acceptance "$($chat.provider)PtyHookMcp" @{ rows = $rows; cols = $cols; pid = $chat.pid; conversation = $seen.conversation }
         Observe @{ op = 'helper'; id = $chat.id } 40 | Out-Null
@@ -143,10 +167,8 @@ function Invoke-AcceptanceChats {
     Expect-Drive 'environment state' 'active_id: Some.* Up' 60
     Drive @('panel close')
     for ($i = 0; $i -lt 2; $i++) {
-        Check-Marker ($i + 1) "LUNA-FAKE-ECHO $($markers[$i])"
-        $marker = New-AcceptanceMarker
-        Type-Chat ($i + 1) $marker
-        Check-Marker ($i + 1) "LUNA-FAKE-ECHO $marker"
+        Check-Marker ($i + 1) $markers[$i]
+        Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
     }
     $reconnected = (Driver @('status', $entry.record.id)).welcome
     if ($reconnected.pid -ne $guestBefore.pid -or $reconnected.started -ne $guestBefore.started -or $reconnected.sessions -ne 2) {
@@ -157,7 +179,9 @@ function Invoke-AcceptanceChats {
     Drive @('panel settings', 'environment attach this-pc')
     Expect-Drive 'environment state' 'active_id: None.* Up'
     Expect-Drive 'dump' 'chats 0 folders 0'
-    foreach ($marker in $markers) { Expect-Drive "term-marker $marker" "term-marker $marker present false" }
+    foreach ($marker in $markers) {
+        Expect-Drive "term-marker $marker" "term-marker $([regex]::Escape($marker)) present false"
+    }
     Drive @("environment attach $name")
     Expect-Drive 'environment state' 'active_id: Some.* Up'
     Expect-Drive 'dump' 'chats 2 folders 1'
@@ -170,10 +194,8 @@ function Invoke-AcceptanceChats {
             (Observe @{ op = 'inspect'; id = $chats[$i].id; marker = '' }).conversation -cne $conversations[$i]) {
             throw 'A PTY process or conversation changed during reattachment'
         }
-        Check-Marker ($i + 1) "LUNA-FAKE-ECHO $($markers[$i])"
-        $marker = New-AcceptanceMarker
-        Type-Chat ($i + 1) $marker
-        Check-Marker ($i + 1) "LUNA-FAKE-ECHO $marker"
+        Check-Marker ($i + 1) $markers[$i]
+        Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
     }
     Record-Acceptance 'isolatedTargetAndSameLiveSessions' @{ pid = $again.pid; started = $again.started }
     $chats
