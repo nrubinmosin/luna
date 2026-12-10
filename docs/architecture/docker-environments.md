@@ -121,8 +121,10 @@ Luna verifies the image and Linux executable before asking the guest to stop.
 The guest's existing core, verified by the relay's OS peer check, takes its
 shutdown admission and seals and drains ordinary requests and starts. Its
 snapshot includes panes, logins, pending removals, and in-turn or surviving
-helper jobs. A bounded process inspection also refuses leftovers the core
-cannot account for. Only an idle core signals the verified init child
+helper jobs. Any active keeper tie refuses maintenance. With no ties, the
+sealed core closes its own keeper pipe and waits for the child to be reaped.
+A bounded process inspection still refuses leftovers the core cannot
+account for. Only an idle core signals the verified init child
 through a Linux pidfd. The core retains the startup lock and admission until
 the namespace exits, so another relay cannot start new work in the gap.
 This needs no backend-specific host PID or signal.

@@ -180,6 +180,9 @@ pub(crate) fn stop_idle_guest() -> Result<(), String> {
         }
     };
     let seal = GuestSeal::take()?;
+    if !crate::keeper::retire_idle_keeper(std::time::Duration::from_secs(2)) {
+        return Err(BUSY.into());
+    }
     let anchor = guest_anchor()?;
     crate::agents::save_chats();
     crate::background::save();
@@ -290,13 +293,20 @@ fn guest_anchor() -> Result<std::os::fd::OwnedFd, String> {
             && anchor.is_none()
         {
             anchor = Some(fd);
-        } else if proc_exe != exe
-            || !matches!(argv.split(|&b| b == 0).collect::<Vec<_>>().as_slice(), [_, b"relay" | b"relay-maintenance", []])
-        {
-            return Err(BUSY.into());
+        } else {
+            verify_guest_relay(&exe, &proc_exe, &argv)?;
         }
     }
     anchor.ok_or_else(|| "Cannot verify the environment's idle entrypoint".into())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn verify_guest_relay(core: &std::path::Path, exe: &std::path::Path, argv: &[u8]) -> Result<(), String> {
+    if exe == core && matches!(argv.split(|&b| b == 0).collect::<Vec<_>>().as_slice(), [_, b"relay" | b"relay-maintenance", []]) {
+        Ok(())
+    } else {
+        Err(BUSY.into())
+    }
 }
 
 #[cfg(test)]
@@ -324,6 +334,21 @@ mod tests {
             assert_eq!(idle(panes, removals, helpers).unwrap_err(), BUSY);
         }
         assert_eq!(idle(0, 0, 0), Ok(()));
+    }
+
+    #[test]
+    fn guest_maintenance_refuses_unknown_processes_after_keeper_retirement() {
+        use std::path::Path;
+        let core = Path::new("/guest/luna");
+        assert_eq!(verify_guest_relay(core, core, b"luna\0relay\0"), Ok(()));
+        assert_eq!(verify_guest_relay(core, core, b"luna\0relay-maintenance\0"), Ok(()));
+        for (exe, argv) in [
+            (core, b"luna-keeper\0--keep-ties\0".as_slice()),
+            (Path::new("/usr/bin/sleep"), b"luna\0relay\0".as_slice()),
+            (core, b"luna\0relay\0unexpected\0".as_slice()),
+        ] {
+            assert_eq!(verify_guest_relay(core, exe, argv), Err(BUSY.into()));
+        }
     }
 
     #[test]
