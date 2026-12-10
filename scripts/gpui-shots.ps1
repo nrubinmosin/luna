@@ -64,7 +64,7 @@ if (-not (Test-Path $exe)) { throw "no $exe yet - run without -NoBuild first" }
 
 $outDir = Join-Path $RepoRoot $Out
 New-Item -ItemType Directory -Force $outDir | Out-Null
-$filter = if ($Scenes) { @($Scenes) } else { @() }
+$filter = @(if ($Scenes) { $Scenes })
 if ($Fit) {
     $outDir = Join-Path $outDir 'fit'
     New-Item -ItemType Directory -Force $outDir | Out-Null

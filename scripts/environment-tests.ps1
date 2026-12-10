@@ -51,6 +51,29 @@ Copy-Item -LiteralPath $LinuxCore -Destination $core
 $report = Join-Path $stage 'report.json'
 $registry = Join-Path $stage 'docker-environments/registry.json'
 
+if ($Case -eq 'Switch') {
+    # Refuse a mixed pair before building an image or creating any volumes.
+    # The Linux build script writes the fingerprint beside its executable.
+    $linuxFingerprintFile = Join-Path (Split-Path -Parent $LinuxCore) 'core-fingerprint.txt'
+    Assert-PlainReleasePath $linuxFingerprintFile
+    $linuxFingerprint = (Get-Content -LiteralPath $linuxFingerprintFile -Raw).Trim()
+    Assert-CoreFingerprint $linuxFingerprint $LinuxCore
+    $windowsFingerprintFile = Join-Path $stage 'windows-fingerprint.txt'
+    $probe = [Diagnostics.ProcessStartInfo]::new($exe)
+    $probe.UseShellExecute = $false
+    $probe.CreateNoWindow = $true
+    $probe.ArgumentList.Add('--core-fingerprint')
+    $probe.ArgumentList.Add($windowsFingerprintFile)
+    $p = [Diagnostics.Process]::Start($probe)
+    try {
+        if (-not $p.WaitForExit(5000)) { $p.Kill(); throw 'The Windows fingerprint probe timed out' }
+        if ($p.ExitCode) { throw 'The Windows test executable did not report its core fingerprint' }
+        $windowsFingerprint = (Get-Content -LiteralPath $windowsFingerprintFile -Raw).Trim()
+        if ($windowsFingerprint -cne $linuxFingerprint) {
+            throw 'The Windows and Linux test cores do not match. Build both artifacts from the same sources.'
+        }
+    } finally { $p.Dispose() }
+}
 
 # The test exe supervises each fixture child in a kill-on-close Windows
 # job. Its bounded stream capture uses the same deadline as process exit.
