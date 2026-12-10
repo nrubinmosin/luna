@@ -216,7 +216,7 @@ fn a_toast_callback_cannot_open_an_identically_named_chat_after_a_round_trip(cx:
             let attachment = attachment.clone();
             click.open_chat(&inbox, move |origin| {
                 let selected = attachment.load(Ordering::Acquire);
-                selected % 2 == 0 && selected == origin
+                selected.is_multiple_of(2) && selected == origin
             });
         })
     };
