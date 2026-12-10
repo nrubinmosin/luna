@@ -33,16 +33,14 @@ function Assert-AcceptanceMount($Entry) {
 }
 
 function Type-Chat([int]$Row, [string]$InputText) {
-    Drive @("put 1 $Row", 'focus 1', "text $InputText", 'keys enter')
+    Drive @("focus $Row", "text $InputText", 'keys enter')
 }
 
-function Check-Marker([int]$Row, [string]$Marker) {
-    Drive @("put 1 $Row")
+function Check-Marker([string]$Marker) {
     Expect-Drive "term-marker $Marker" "term-marker $([regex]::Escape($Marker)) present true"
 }
 
-function Observe-Scrollback([int]$Row, [string]$Marker, [string]$After) {
-    Drive @("put 1 $Row")
+function Observe-Scrollback([string]$Marker, [string]$After) {
     $pattern = "term-marker $([regex]::Escape($Marker)) present (true|false)"
     Expect-Drive "term-marker $Marker" $pattern
     $last = Select-String -LiteralPath $log -Pattern $pattern | Select-Object -Last 1
@@ -52,8 +50,7 @@ function Observe-Scrollback([int]$Row, [string]$Marker, [string]$After) {
     Record-Observation $After $observed
 }
 
-function Check-Repaint([int]$Row, [string]$ChatId) {
-    Drive @("put 1 $Row")
+function Check-Repaint([string]$ChatId) {
     $marker = "LUNA-FAKE-REPAINT $ChatId"
     Expect-Drive "term-visible $marker" "term-visible $([regex]::Escape($marker)) present true"
 }
@@ -140,6 +137,11 @@ function Invoke-AcceptanceChats {
     $chats = @(Observe @{ op = 'list' } | Sort-Object provider)
     if ($chats.Count -ne 2 -or $chats[0].provider -cne 'claude' -or $chats[1].provider -cne 'codex' -or
         !$chats[0].pid -or !$chats[1].pid -or $chats[0].pid -eq $chats[1].pid) { throw 'Missing distinct guest chat PIDs' }
+    # Keep both panes on the board through reattachment so each is laid out
+    # and can receive its own repaint resize when the target comes back.
+    Drive @('put 1 1', 'put 2 2')
+    $seats = 'seats \[Some\("' + $chats[0].id + '"\), Some\("' + $chats[1].id + '"\)\]'
+    Expect-Drive 'dump' $seats
     $markers = @()
     $conversations = @()
     $fingerprints = @()
@@ -158,7 +160,7 @@ function Invoke-AcceptanceChats {
         $fingerprints += @{ provider = $chat.provider; pid = $chat.pid; chat = $chat.id; conversation = $seen.conversation }
         $marker = New-AcceptanceMarker
         $markers += "LUNA-FAKE-SCROLL $($chat.id)"
-        Check-Marker $row $markers[$i]
+        Check-Marker $markers[$i]
         Assert-FakeInput $chat $row $marker
         $rows = 29 + 4 * $i
         $cols = 81 + 6 * $i
@@ -192,10 +194,10 @@ function Invoke-AcceptanceChats {
     # screen by design, then asks the CLI to paint again via a PTY resize.
     for ($i = 0; $i -lt 2; $i++) {
         $row = $i + 1
-        Drive @("put 1 $row", 'focus 1')
+        Drive @("focus $row")
         [IO.File]::AppendAllText($drive, ("text size`nkeys enter`n" * 64))
         Assert-FakeInput $chats[$i] $row (New-AcceptanceMarker)
-        Check-Marker $row $markers[$i]
+        Check-Marker $markers[$i]
         Type-Chat $row 'acceptance-repaint'
         Until 'fake to arm repaint on resize' {
             (Observe @{ op = 'inspect'; id = $chats[$i].id; marker = 'LUNA-FAKE-REPAINT-ARMED' }).screen
@@ -223,8 +225,8 @@ function Invoke-AcceptanceChats {
     }
     Record-Acceptance 'relayDropAndSameIdentities' @{ pid = $reconnected.pid; started = $reconnected.started }
     for ($i = 0; $i -lt 2; $i++) {
-        Check-Repaint ($i + 1) $chats[$i].id
-        Observe-Scrollback ($i + 1) $markers[$i] 'scrollbackAfterRelay'
+        Check-Repaint $chats[$i].id
+        Observe-Scrollback $markers[$i] 'scrollbackAfterRelay'
         Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
     }
     Record-Acceptance 'relayRepaintedAndAcceptedInput'
@@ -241,7 +243,7 @@ function Invoke-AcceptanceChats {
     }
     Drive @("environment attach $name")
     Expect-Drive 'environment state' 'active_id: Some.* Up'
-    Expect-Drive 'dump' 'chats 2 folders 1'
+    Expect-Drive 'dump' "$seats.*chats 2 folders 1"
     Drive @('panel close')
     $again = (Driver @('status', $entry.record.id)).welcome
     if ($again.pid -ne $guestBefore.pid -or $again.started -ne $guestBefore.started -or $again.sessions -ne 2) { throw 'Guest core was replaced' }
@@ -251,8 +253,8 @@ function Invoke-AcceptanceChats {
             (Observe @{ op = 'inspect'; id = $chats[$i].id; marker = '' }).conversation -cne $conversations[$i]) {
             throw 'A PTY process or conversation changed during reattachment'
         }
-        Check-Repaint ($i + 1) $chats[$i].id
-        Observe-Scrollback ($i + 1) $markers[$i] 'scrollbackAfterTargetSwitch'
+        Check-Repaint $chats[$i].id
+        Observe-Scrollback $markers[$i] 'scrollbackAfterTargetSwitch'
         Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
     }
     Record-Acceptance 'isolatedTargetAndRepaintedLiveSessions' @{ pid = $again.pid; started = $again.started }
