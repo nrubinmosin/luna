@@ -49,6 +49,14 @@ pub(crate) struct Row {
     pub record: EnvironmentRecord,
     pub supported: bool,
     pub recovery: Option<RecoveryOffer>,
+    pub provisioning: Option<Provisioning>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Provisioning {
+    RetryCreation,
+    MissingReceipt,
 }
 
 pub(crate) const MAINTENANCE_VERSION: u32 = 1;

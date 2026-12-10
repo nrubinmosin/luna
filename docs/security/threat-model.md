@@ -931,7 +931,10 @@ engine client or make guest-writable volume contents trustworthy.
 
 ### B9. Host image selector to the environment channel and registry
 
-Settings asks the host image selector for an authenticated update offer.
+Release Settings offers Environments only with a compiled, authenticated,
+installer-compatible baseline and a supported local Docker Desktop Linux
+engine on Windows x64. Creation uses the host image selector; Settings
+reports a failed authenticated update check without blocking attachment.
 Neither that selector nor the installation path is exposed to guests or MCP.
 Its signing key cannot sign an app update or Linux core. This boundary is
 independent of B6's app-latest endpoint and precedes B8's engine checks.

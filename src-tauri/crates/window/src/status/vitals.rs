@@ -24,7 +24,7 @@ use crate::desktop::{self, CORE_CHANGED, CoreId, UpdateCheck, UpdateProgress};
 use crate::dialogs::rows::HelperCounts;
 use crate::dto::LinkState;
 use crate::host::{Attachment, Host};
-use crate::models::CoreLink;
+use crate::models::{CoreLink, NewEpoch};
 use crate::state::Status;
 use crate::term::TermPane;
 use crate::term::paste::Provider;
@@ -315,6 +315,7 @@ impl Vitals {
     ) -> Vitals {
         cx.observe(&workspace, |this, _, cx| this.on_workspace(cx)).detach();
         cx.observe(&core, |this, _, cx| this.on_core(cx)).detach();
+        cx.subscribe(&core, |this, _, _: &NewEpoch, cx| this.on_core(cx)).detach();
         cx.observe_global::<UpdateProgress>(|this, cx| this.on_progress(cx)).detach();
         // Hidden to the tray the orphan line is not seen: no look until it
         // is shown again, and one then.
@@ -660,6 +661,8 @@ impl Vitals {
             // Nothing is looked for while it is not there, and nothing is
             // known to run.
             self._scan = None;
+            self._poll = None;
+            self.blocked_lookup = None;
             let mut changed = false;
             if !self.orphans.is_empty() || self.confirm.is_some() || self.kill_one.is_some() {
                 self.orphans.clear();
@@ -688,6 +691,7 @@ impl Vitals {
         let epoch = self.core.read(cx).epoch();
         if epoch != self.epoch {
             self.epoch = epoch;
+            self.start_polling(cx);
             // A core that is new knows nothing the window told the old one,
             // and the power rule is its own, its states counted from 1.
             self.usage_told = None;
@@ -762,21 +766,29 @@ impl Vitals {
         self._poll = None;
         self.blocked_lookup = None;
         self.cadence = Cadence::default();
-        if self.accounts.is_empty() {
+        if self.accounts.is_empty() || !self.core_up(cx) {
             return;
         }
+        let scope = Attachment::capture(&self.host);
         let gap = self.gap;
         self._poll = Some(cx.spawn(async move |this, cx| {
             loop {
-                let Ok((todo, scope)) = this.update(cx, |this, cx| {
-                    let scope = Attachment::capture(&this.host);
+                if scope.ensure_current().is_err() {
+                    return;
+                }
+                let Ok(todo) = this.update(cx, |this, cx| {
+                    let scope = scope.clone();
                     let answer = scope.call(cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
                     this.blocked_lookup = Some(cx.spawn(async move |this, cx| {
                         if let Some(blocked) = answer.await.ok().and_then(|list| serde_json::from_value(list).ok()) {
-                            let _ = this.update(cx, |this, cx| this.take_blocked(blocked, cx));
+                            let _ = this.update(cx, |this, cx| {
+                                if scope.ensure_current().is_ok() {
+                                    this.take_blocked(blocked, cx);
+                                }
+                            });
                         }
                     }));
-                    (this.accounts.iter().map(|a| (a.provider, a.path.clone())).collect::<Vec<_>>(), scope)
+                    this.accounts.iter().map(|a| (a.provider, a.path.clone())).collect::<Vec<_>>()
                 }) else {
                     return;
                 };

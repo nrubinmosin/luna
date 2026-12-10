@@ -237,12 +237,13 @@ impl LibraryPanel {
                         "Remove folder",
                         !page.busy,
                         self.act(cx, move |v, _, cx| {
+                            let scope = v.scope_host.clone();
                             let task = v.library.update(cx, |l, cx| l.set_folder(&path, false, cx));
                             let path = path.clone();
                             cx.spawn(async move |this, cx| {
                                 if task.await {
                                     let _ = this.update(cx, |v, cx| {
-                                        if v.folder.as_ref() == Some(&path) {
+                                        if v.on_scope(&scope) && v.folder.as_ref() == Some(&path) {
                                             v.folder = None;
                                             cx.notify();
                                         }

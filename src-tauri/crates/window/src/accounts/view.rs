@@ -6,7 +6,7 @@ use super::{Account, AccountsRoot, Identity, Limits, SyncReport, SyncState, badg
 use crate::desktop::{Pick, PickKind};
 use crate::host::{Answer, Attachment};
 use crate::kit::{self as ui, Button, Confirm, DropItem, Dropdown, OnClick, Tone};
-use crate::models::Models;
+use crate::models::{Models, NewEpoch};
 use crate::panels::{PanelLayer, Provider, ask, cmd};
 use crate::scale::u;
 use crate::theme::Palette;
@@ -93,6 +93,7 @@ impl AccountsPanel {
                 }
                 cx.notify();
             }),
+            cx.subscribe(&models.core, |v, _, _: &NewEpoch, cx| v.load_initial(cx)),
             cx.subscribe_in(&add_name, window, |this, _, e: &InputEvent, window, cx| match e {
                 InputEvent::PressEnter { .. } => this.create(window, cx),
                 InputEvent::Change => cx.notify(),
@@ -128,13 +129,31 @@ impl AccountsPanel {
             error: None,
             _subs: subs,
         };
-        panel.load(cx);
-        panel.load_sync(cx);
-        let root = ask::<AccountsRoot>(&panel.models.host, cmd::GET_ACCOUNTS_ROOT, json!({}));
+        if panel.models.core.read(cx).link().state == crate::dto::LinkState::Up {
+            panel.load_initial(cx);
+        }
+        panel
+    }
+
+    fn load_initial(&mut self, cx: &mut Context<Self>) {
+        self.accounts = None;
+        self.blocked = None;
+        self.sync = None;
+        self.limits.clear();
+        self.refreshing.clear();
+        self.root = None;
+        self.root_error = None;
+        self.error = None;
+        self.menu = None;
+        self.load(cx);
+        self.load_sync(cx);
+        let scope = Attachment::capture(&self.models.host);
+        let root = ask::<AccountsRoot>(&scope, cmd::GET_ACCOUNTS_ROOT, json!({}));
+        let request = self.root_request;
         cx.spawn(async move |this, cx| {
             let result = root.await;
             let _ = this.update(cx, |v, cx| {
-                if v.root_request == 0 {
+                if v.root_request == request && scope.ensure_current().is_ok() {
                     match result {
                         Ok(root) => v.root = Some(root),
                         Err(e) => v.root_error = Some(e),
@@ -144,7 +163,7 @@ impl AccountsPanel {
             });
         })
         .detach();
-        panel
+        cx.notify();
     }
 
     fn act(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> OnClick {
@@ -190,10 +209,14 @@ impl AccountsPanel {
 
     /// The accounts agents may not spawn on (`agent_blocked_accounts`).
     fn load_blocked(&mut self, cx: &mut Context<Self>) {
-        let answer = ask::<Vec<String>>(&self.models.host, cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
+        let scope = Attachment::capture(&self.models.host);
+        let answer = ask::<Vec<String>>(&scope, cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
+                if scope.ensure_current().is_err() {
+                    return;
+                }
                 match got {
                     Ok(list) => v.blocked = Some(list),
                     Err(e) => v.error = Some(e),
@@ -229,10 +252,14 @@ impl AccountsPanel {
     }
 
     fn load_sync(&mut self, cx: &mut Context<Self>) {
-        let answer = ask::<SyncState>(&self.models.host, cmd::SETTINGS_SYNC_STATE, json!({}));
+        let scope = Attachment::capture(&self.models.host);
+        let answer = ask::<SyncState>(&scope, cmd::SETTINGS_SYNC_STATE, json!({}));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
+                if scope.ensure_current().is_err() {
+                    return;
+                }
                 match got {
                     Ok(s) => v.sync = Some(s),
                     Err(e) => v.error = Some(e),

@@ -1,3 +1,3 @@
-### Added
+### None
 
-- Update a Docker environment to a verified image in Settings without replacing its volume. Luna refuses busy environments and can recover an interrupted replacement.
+Image update controls will be announced in the app release that enables Environments after the verified image is published.

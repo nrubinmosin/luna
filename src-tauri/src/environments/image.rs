@@ -33,13 +33,28 @@ struct VerifiedBaseline {
 }
 
 fn compiled_baseline() -> Result<Option<VerifiedBaseline>, String> {
-    let source: Option<Baseline> = serde_json::from_str(BASELINE).map_err(|e| e.to_string())?;
+    parse_baseline(BASELINE)
+}
+
+fn parse_baseline(config: &str) -> Result<Option<VerifiedBaseline>, String> {
+    let source: Option<Baseline> = serde_json::from_str(config).map_err(|e| e.to_string())?;
     source
         .map(|source| {
             let image = authenticate(source.envelope.as_bytes(), &source.public_key)?;
             Ok(VerifiedBaseline { image, source })
         })
         .transpose()
+}
+
+pub(crate) fn environments_enabled() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| enabled_for(cfg!(all(windows, target_arch = "x86_64")), cfg!(luna_test), BASELINE))
+}
+
+fn enabled_for(windows_x64: bool, test_build: bool, config: &str) -> bool {
+    windows_x64
+        && (test_build
+            || parse_baseline(config).ok().flatten().is_some_and(|baseline| super::update::installer_advertised(&baseline.image)))
 }
 
 fn descriptor(claims: Claims) -> Result<ImageDescriptor, String> {
@@ -189,12 +204,20 @@ pub(crate) fn update_offer() -> Result<ImageDescriptor, String> {
 /// available. Once a newer version is accepted, the baseline cannot roll it back.
 pub(crate) fn for_creation() -> Result<ImageDescriptor, String> {
     let root = crate::paths::data_dir();
-    match refresh(&root) {
+    creation_at(&root, refresh, compiled_baseline)
+}
+
+fn creation_at(
+    root: &Path,
+    fetch: impl FnOnce(&Path) -> Result<ImageDescriptor, String>,
+    baseline: impl FnOnce() -> Result<Option<VerifiedBaseline>, String>,
+) -> Result<ImageDescriptor, String> {
+    match fetch(root) {
         Ok(image) => Ok(image),
         Err(error) => {
             crate::log::info("environment-image", &error);
-            let store = Store::open(&root)?;
-            offline(&store, compiled_baseline()?).map_err(|why| format!("{error}; {why}"))
+            let store = Store::open(root)?;
+            offline(&store, baseline()?).map_err(|why| format!("{error}; {why}"))
         }
     }
 }
@@ -250,6 +273,30 @@ mod tests {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use image_claims::{parse_tag, MIN_ENV_IMAGE_VERSION};
     use serde_json::{json, Value};
+
+    #[test]
+    fn release_creation_requires_an_authenticated_usable_compiled_baseline() {
+        let release_on_windows = |config: &str| enabled_for(true, false, config);
+        assert!(!release_on_windows("null"));
+        let mut payload = claims(907, 'a');
+        let config = |payload: &Value| {
+            let (envelope, public_key) = signed(payload);
+            image_claims::prepare("env-v907", &envelope, &public_key).unwrap()
+        };
+        assert!(!release_on_windows(&serde_json::to_string(&config(&payload)).unwrap()));
+        payload["installer_contract"] = json!(super::super::update::MAINTENANCE_VERSION);
+        let mut baseline = config(&payload);
+        let configured = serde_json::to_string(&baseline).unwrap();
+        assert!(release_on_windows(&configured));
+        assert!(!enabled_for(false, false, &configured));
+        baseline.public_key.clear();
+        assert!(!release_on_windows(&serde_json::to_string(&baseline).unwrap()));
+
+        let root = tempfile::tempdir().unwrap();
+        let selected = creation_at(root.path(), |_| Err("fixture channel unavailable".into()), || parse_baseline(&configured)).unwrap();
+        assert_eq!(selected.digest, hash('a'));
+        assert!(creation_at(root.path(), |_| Err("channel unavailable".into()), || parse_baseline("null")).is_err());
+    }
 
     fn hash(c: char) -> String {
         format!("sha256:{}", c.to_string().repeat(64))

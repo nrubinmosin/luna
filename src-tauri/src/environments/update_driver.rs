@@ -1,17 +1,31 @@
 use super::*;
-use crate::environments::update::{self as logic, Journal, Phase, Progress, Recover, RecoveryOffer, Request, Row};
+use crate::environments::update::{self as logic, Journal, Phase, Progress, Provisioning, Recover, RecoveryOffer, Request, Row};
 use crate::ipc::GuestIdentity;
+
+fn settings_row(e: Entry) -> Row {
+    let supported = e.maintenance == logic::MAINTENANCE_VERSION;
+    let recovery = e.update.map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
+    let provisioning = if e.recovery { Some(Provisioning::MissingReceipt) } else { (!e.ready).then_some(Provisioning::RetryCreation) };
+    Row { record: e.record, supported, recovery, provisioning }
+}
+
+#[cfg(test)]
+#[test]
+fn settings_rows_distinguish_incomplete_creation_from_a_missing_receipt() {
+    let mut entry = super::tests::entry("work");
+    entry.ready = false;
+    assert_eq!(settings_row(entry.clone()).provisioning, Some(Provisioning::RetryCreation));
+    entry.recovery = true;
+    assert_eq!(settings_row(entry.clone()).provisioning, Some(Provisioning::MissingReceipt));
+    entry.ready = true;
+    assert_eq!(settings_row(entry.clone()).provisioning, Some(Provisioning::MissingReceipt));
+    entry.recovery = false;
+    assert_eq!(settings_row(entry).provisioning, None);
+}
 
 impl Driver {
     pub(crate) fn update_rows() -> Result<Vec<Row>, String> {
-        Ok(Store::snapshot(&crate::paths::data_dir())?
-            .into_iter()
-            .map(|e| {
-                let supported = e.maintenance == logic::MAINTENANCE_VERSION;
-                let recovery = e.update.map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
-                Row { record: e.record, supported, recovery }
-            })
-            .collect())
+        Ok(Store::snapshot(&crate::paths::data_dir())?.into_iter().map(settings_row).collect())
     }
 
     pub(crate) fn update(&self, request: &Request, progress: impl Fn(Progress)) -> Result<EnvironmentRecord, String> {

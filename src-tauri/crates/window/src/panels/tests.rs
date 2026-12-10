@@ -51,6 +51,10 @@ fn a_deferred_library_draft_is_not_offered_on_another_target(cx: &mut TestAppCon
 
 /// `open`, the host told `first` before the window starts.
 fn open_as(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost)) -> Fixture<'_> {
+    open_with_core(cx, first, LinkState::Up)
+}
+
+fn open_with_core(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost), state: LinkState) -> Fixture<'_> {
     // A sign-in terminal's parser has a thread of its own.
     cx.executor().allow_parking();
     let host = FakeHost::new();
@@ -60,8 +64,8 @@ fn open_as(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost)) -> Fixture<'_
     // As a core answers: none would have the window ask again.
     host.answer(crate::dialogs::cmd::BACKGROUND_HELPERS, serde_json::json!([]));
     first(&host);
-    let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 1 };
-    host.answer(crate::cmd::CORE_STATE, serde_json::to_value(up).unwrap());
+    let state = CoreState { state, core: (state == LinkState::Up).then(crate::demo::core), error: None, revision: 1 };
+    host.answer(crate::cmd::CORE_STATE, serde_json::to_value(state).unwrap());
     let (mailbox, inbox) = mailbox();
     let models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
     let (view, cx) = cx.add_window_view(move |window, cx| LunaWindow::new(models, window, cx));
@@ -71,6 +75,13 @@ fn open_as(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost)) -> Fixture<'_
 }
 
 impl Fixture<'_> {
+    fn connect(&mut self, revision: u64) {
+        self.host.reconnect(revision);
+        let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision };
+        assert!(self.mailbox.event(crate::event::CORE_STATE, serde_json::to_value(up).unwrap()));
+        self.cx.run_until_parked();
+    }
+
     fn show(&mut self, panel: Panel) -> Open {
         self.cx.update(|window, cx| super::open(panel, window, cx));
         self.cx.run_until_parked();
@@ -874,6 +885,52 @@ fn editor_settings_save_the_typed_command(cx: &mut TestAppContext) {
     assert!(f.host.sends_of(cmd::SET_WINDOW_PREFS).is_empty());
     press(&mut f, "settings-editor-save");
     assert_eq!(f.host.sends_of(cmd::SET_WINDOW_PREFS)[0]["prefs"]["editor"], "code --reuse-window");
+}
+
+#[gpui::test]
+fn settings_open_before_native_hello_loads_and_refreshes_in_place(cx: &mut TestAppContext) {
+    let mut f = open_with_core(cx, |_| {}, LinkState::Starting);
+    let settings = f.settings();
+    let reads = [cmd::HELPER_SETTINGS, cmd::CODEX_TRUSTED_ROOTS, cmd::COPY_ON_SELECT];
+    for cmd in reads {
+        assert!(f.calls(cmd).is_empty(), "{cmd} was bound before hello");
+    }
+    assert!(settings.read_with(f.cx, |v, _| v.helpers.is_none() && v.trusted.is_none() && v.copy_on_select.is_none()));
+    f.connect(2);
+    assert!(settings.read_with(f.cx, |v, _| v.helpers.is_some() && v.trusted.is_some() && v.copy_on_select.as_deref() == Some("off")));
+
+    f.host.defer(cmd::SET_COPY_ON_SELECT);
+    settings.update(f.cx, |v, cx| v.set_copy_on_select("on", cx));
+    f.cx.run_until_parked();
+    f.host.answer(cmd::COPY_ON_SELECT, json!("account"));
+    f.connect(3);
+    assert!(f.host.resolve(cmd::SET_COPY_ON_SELECT, Ok(json!("on"))));
+    f.cx.run_until_parked();
+    for cmd in reads {
+        assert_eq!(f.calls(cmd).len(), 2, "{cmd}");
+    }
+    assert_eq!(f.calls(cmd::SET_COPY_ON_SELECT), [json!({"value":"on"})]);
+    assert_eq!(settings.read_with(f.cx, |v, _| v.copy_on_select.clone()).as_deref(), Some("account"));
+}
+
+#[gpui::test]
+fn accounts_open_before_native_hello_load_in_place(cx: &mut TestAppContext) {
+    let mut f = open_with_core(cx, |_| {}, LinkState::Starting);
+    let accounts = f.accounts();
+    assert!(accounts.read_with(f.cx, |v, _| v.accounts.is_none()));
+    f.connect(2);
+    assert!(accounts.read_with(f.cx, |v, _| v.accounts.is_some() && v.sync.is_some() && v.blocked.is_some()));
+}
+
+#[gpui::test]
+fn library_open_before_native_hello_loads_in_place(cx: &mut TestAppContext) {
+    let mut f = open_with_core(cx, |_| {}, LinkState::Starting);
+    let library = f.library();
+    assert!(f.calls(cmd::LIBRARY_OVERVIEW).is_empty());
+    f.connect(2);
+    assert_eq!(f.calls(cmd::LIBRARY_OVERVIEW).len(), 1);
+    assert_eq!(f.calls(cmd::LIBRARY_DRAFT).len(), 1);
+    assert!(library.read_with(f.cx, |v, cx| v.library.read(cx).overview.is_some()));
 }
 
 #[gpui::test]

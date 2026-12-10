@@ -11,7 +11,7 @@ use super::{
 use crate::desktop::{Pick, PickKind};
 use crate::host::Attachment;
 use crate::kit::{self as ui, Confirm, OnClick, Tipped, Tone};
-use crate::models::Models;
+use crate::models::{Models, NewEpoch};
 use crate::panels::{PanelLayer, Save, ask, cmd};
 use crate::scale::u;
 use crate::selector::Selector;
@@ -151,6 +151,7 @@ pub struct LibraryPanel {
     /// until it is restored or thrown away.
     pub offer: Option<Draft>,
     browser: Option<(Entity<crate::guest_folders::Browser>, Subscription)>,
+    library_sub: Subscription,
     _subs: Vec<Subscription>,
 }
 
@@ -158,12 +159,13 @@ impl LibraryPanel {
     pub fn new(models: Models, layer: WeakEntity<PanelLayer>, window: &mut Window, cx: &mut Context<Self>) -> LibraryPanel {
         let scope_host = Attachment::capture(&models.host);
         let host = scope_host.clone();
-        let library = cx.new(|cx| Library::new(host, cx));
+        let library = cx.new(|_| Library::new(host));
+        let library_sub = cx.observe(&library, |_, _, cx| cx.notify());
         let new_instructions = cx.new(|cx| InputState::new(window, cx).placeholder("new-instructions-name"));
         let new_skill = cx.new(|cx| InputState::new(window, cx).placeholder("new-skill-name"));
         let subs = vec![
-            cx.observe(&library, |_, _, cx| cx.notify()),
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
+            cx.subscribe(&models.core, |v, _, _: &NewEpoch, cx| v.reload(cx)),
             cx.subscribe_in(&new_instructions, window, |this, _, e: &InputEvent, window, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
                     this.create(false, window, cx);
@@ -177,19 +179,7 @@ impl LibraryPanel {
                 cx.notify();
             }),
         ];
-        let kept = ask::<Option<Draft>>(&scope_host, cmd::LIBRARY_DRAFT, json!({}));
-        cx.spawn(async move |this, cx| {
-            if let Ok(Some(draft)) = kept.await {
-                let _ = this.update(cx, |v, cx| {
-                    if v.scope_host.ensure_current().is_ok() {
-                        v.offer = Some(draft);
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
-        LibraryPanel {
+        let mut panel = LibraryPanel {
             models,
             scope_host,
             layer,
@@ -218,8 +208,51 @@ impl LibraryPanel {
             compare: None,
             offer: None,
             browser: None,
+            library_sub,
             _subs: subs,
+        };
+        if panel.models.core.read(cx).link().state == crate::dto::LinkState::Up {
+            panel.load(cx);
         }
+        panel
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        // Old editors and in-flight work retain the original Library and
+        // Attachment. Replace only the browsing model, not an unsaved editor.
+        self.scope_host = Attachment::capture(&self.models.host);
+        self.library = cx.new(|_| Library::new(self.scope_host.clone()));
+        self.library_sub = cx.observe(&self.library, |_, _, cx| cx.notify());
+        self.ask = None;
+        self.browser = None;
+        self.renaming = None;
+        self.creation = None;
+        self.menu = None;
+        self.compare = None;
+        self.offer = None;
+        self.load(cx);
+        cx.notify();
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        self.library.update(cx, |l, cx| l.load(cx));
+        let scope = self.scope_host.clone();
+        let kept = ask::<Option<Draft>>(&scope, cmd::LIBRARY_DRAFT, json!({}));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(draft)) = kept.await {
+                let _ = this.update(cx, |v, cx| {
+                    if v.on_scope(&scope) {
+                        v.offer = Some(draft);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_scope(&self, scope: &Attachment) -> bool {
+        scope.same(&self.scope_host) && scope.ensure_current().is_ok()
     }
 
     fn act(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> OnClick {
@@ -289,28 +322,34 @@ impl LibraryPanel {
             Next::Delete(entry) => self.ask = Some(Ask::Delete(entry)),
             Next::Reset(name) => self.ask = Some(Ask::Reset(name)),
             Next::Source(path) => {
+                let scope = self.scope_host.clone();
                 let task = self.library.update(cx, |l, cx| l.set_source(&path, cx));
                 // The editor's file was the old library's: nothing of it is
                 // left open on the new one.
                 cx.spawn(async move |this, cx| {
                     if task.await {
                         let _ = this.update(cx, |v, cx| {
-                            v.reset(cx);
-                            v.folder = None;
+                            if v.on_scope(&scope) {
+                                v.reset(cx);
+                                v.folder = None;
+                            }
                         });
                     }
                 })
                 .detach();
             }
             Next::AddFolder(path) => {
+                let scope = self.scope_host.clone();
                 let task = self.library.update(cx, |l, cx| l.set_folder(&path, true, cx));
                 cx.spawn(async move |this, cx| {
                     if task.await {
                         let _ = this.update(cx, |v, cx| {
-                            v.reset(cx);
-                            v.tab = Tab::Placement;
-                            v.folder = Some(path.clone());
-                            v.selected = Some(Sel::Folder(path));
+                            if v.on_scope(&scope) {
+                                v.reset(cx);
+                                v.tab = Tab::Placement;
+                                v.folder = Some(path.clone());
+                                v.selected = Some(Sel::Folder(path));
+                            }
                         });
                     }
                 })
@@ -391,6 +430,7 @@ impl LibraryPanel {
         }
         let entry = if skill { Entry::Skill(name) } else { Entry::Instructions(name) };
         let setup = self.creation.clone().filter(|setup| setup.skill == skill);
+        let scope = self.scope_host.clone();
         let library = self.library.clone();
         let task = self.library.update(cx, |l, cx| l.create(&entry, cx));
         cx.spawn_in(window, async move |this, cx| {
@@ -399,7 +439,11 @@ impl LibraryPanel {
                     if !setup.audience.every() {
                         let task = library.update(cx, |l, cx| l.set_audience(&entry, setup.audience, cx));
                         if !task.await {
-                            let _ = this.update_in(cx, |v, w, cx| v.finish_creation(field, &entry, w, cx));
+                            let _ = this.update_in(cx, |v, w, cx| {
+                                if v.on_scope(&scope) {
+                                    v.finish_creation(field, &entry, w, cx);
+                                }
+                            });
                             return;
                         }
                     }
@@ -419,7 +463,9 @@ impl LibraryPanel {
                     }
                 }
                 let _ = this.update_in(cx, |v, window, cx| {
-                    v.finish_creation(field, &entry, window, cx);
+                    if v.on_scope(&scope) {
+                        v.finish_creation(field, &entry, window, cx);
+                    }
                 });
             }
         })
@@ -473,10 +519,14 @@ impl LibraryPanel {
     }
 
     fn rename(&mut self, entry: Entry, to: String, window: &mut Window, cx: &mut Context<Self>) {
+        let scope = self.scope_host.clone();
         let task = self.library.update(cx, |l, cx| l.rename(&entry, &to, cx));
         cx.spawn_in(window, async move |this, cx| {
             if task.await {
                 let _ = this.update_in(cx, |v, window, cx| {
+                    if !v.on_scope(&scope) {
+                        return;
+                    }
                     let sel = match entry {
                         Entry::Skill(_) => Sel::Skill(to),
                         _ => Sel::Instructions(to),
@@ -493,15 +543,18 @@ impl LibraryPanel {
     /// The question answered yes.
     fn yes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ask) = self.ask.take() else { return };
+        let scope = self.scope_host.clone();
         match ask {
             Ask::Delete(entry) => {
                 let task = self.library.update(cx, |l, cx| l.delete(&entry, cx));
                 cx.spawn(async move |this, cx| {
                     if task.await {
                         let _ = this.update(cx, |v, cx| {
-                            v.selected = None;
-                            v.editor = None;
-                            cx.notify();
+                            if v.on_scope(&scope) {
+                                v.selected = None;
+                                v.editor = None;
+                                cx.notify();
+                            }
                         });
                     }
                 })
@@ -514,9 +567,11 @@ impl LibraryPanel {
                 cx.spawn_in(window, async move |this, cx| {
                     if task.await {
                         let _ = this.update_in(cx, |v, window, cx| {
-                            v.editor = None;
-                            v.selected = None;
-                            v.show(Sel::System(name), None, window, cx);
+                            if v.on_scope(&scope) {
+                                v.editor = None;
+                                v.selected = None;
+                                v.show(Sel::System(name), None, window, cx);
+                            }
                         });
                     }
                 })
@@ -545,6 +600,7 @@ impl LibraryPanel {
     /// The system's folder picker, modal to the window; `then` of what was
     /// picked, guarded (`guard`).
     fn pick_folder(&mut self, title: &str, window: &mut Window, cx: &mut Context<Self>, then: fn(String) -> Next) {
+        let scope = self.scope_host.clone();
         let target = self.models.host.session_paths();
         if target.is_guest() {
             return;
@@ -554,7 +610,7 @@ impl LibraryPanel {
         cx.spawn_in(window, async move |this, cx| match picked.await {
             Ok(Some(path)) => {
                 let _ = this.update_in(cx, |v, window, cx| {
-                    if v.scope_host.ensure_current().is_ok() {
+                    if v.on_scope(&scope) {
                         v.guard(then(path.to_string_lossy().into_owned()), window, cx);
                     }
                 });
@@ -593,12 +649,15 @@ impl LibraryPanel {
             cx.notify();
             return;
         }
-        let answer = ask::<SystemCompare>(&self.scope_host, cmd::LIBRARY_SYSTEM_COMPARE, json!({ "name": name }));
+        let scope = self.scope_host.clone();
+        let answer = ask::<SystemCompare>(&scope, cmd::LIBRARY_SYSTEM_COMPARE, json!({ "name": name }));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
-                v.compare = Some((name, got));
-                cx.notify();
+                if v.on_scope(&scope) {
+                    v.compare = Some((name, got));
+                    cx.notify();
+                }
             });
         })
         .detach();

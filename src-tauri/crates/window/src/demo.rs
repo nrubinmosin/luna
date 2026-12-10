@@ -274,11 +274,25 @@ impl Scene {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
-                    "revision": 0, "activeId": null, "canCreate": true,
+                    "revision": 0, "activeId": null, "available": true, "canCreate": true,
                     "environments": [{
                         "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),
                         "digest":format!("sha256:{}", "a".repeat(64)), "offeredDigest":format!("sha256:{}", "b".repeat(64))
                     }],
+                }),
+            );
+        }
+        if self.name == "settings-environments-trouble" {
+            host.answer(
+                crate::panels::cmd::ENVIRONMENT_LIST,
+                json!({
+                    "revision": 0, "activeId": null, "available": true, "canCreate": true,
+                    "updateError":"The environment image signature is invalid.",
+                    "environments":[
+                        {"id":"ready","name":"work"},
+                        {"id":"retry","name":"sandbox","provisioning":"retryCreation"},
+                        {"id":"receipt","name":"archive","provisioning":"missingReceipt"},
+                    ],
                 }),
             );
         }

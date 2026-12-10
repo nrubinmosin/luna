@@ -154,7 +154,7 @@ fn failed_environment_switch_unfreezes_the_original_workspace(cx: &mut TestAppCo
         host.answer(
             panels_cmd::ENVIRONMENT_LIST,
             json!({
-                "revision":0, "activeId":null, "canCreate":true,
+                "revision":0, "activeId":null, "available":true, "canCreate":true,
                 "environments":[{"id":"test","name":"work"}]
             }),
         );
@@ -240,13 +240,13 @@ fn settings_returns_to_this_pc_when_its_registry_cannot_be_read(cx: &mut TestApp
         host.answer(
             panels_cmd::ENVIRONMENT_LIST,
             json!({
-                "revision":7,"activeId":"guest","canCreate":false,"environments":[],"registryError":"unreadable registry"
+                "revision":7,"activeId":"guest","available":true,"canCreate":false,"environments":[],"registryError":"unreadable registry"
             }),
         );
         host.answer(
             panels_cmd::ENVIRONMENT_SELECT,
             json!({
-                "revision":8,"activeId":null,"canCreate":false,"environments":[],"registryError":"unreadable registry"
+                "revision":8,"activeId":null,"available":true,"canCreate":false,"environments":[],"registryError":"unreadable registry"
             }),
         );
     });

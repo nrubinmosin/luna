@@ -171,6 +171,7 @@ const OPENS: &[Opens] = &[
     popup("library-source-missing", "lib-change", "library"),
     popup("settings", "settings-close", "settings"),
     popup("settings-environments", "environment-attach-0", "settings"),
+    popup("settings-environments-trouble", "environment-update-error", "settings"),
     popup("settings-editor", "settings-editor-input", "settings"),
     popup("settings-chats", "settings-close", "settings"),
     popup("settings-agents", "settings-close", "settings"),

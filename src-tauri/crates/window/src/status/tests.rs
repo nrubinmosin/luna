@@ -124,6 +124,18 @@ fn open(cx: &mut TestAppContext) -> S<'_> {
     open_with(cx, |_| {})
 }
 
+#[gpui::test]
+fn account_usage_poll_begins_at_native_hello(cx: &mut TestAppContext) {
+    let mut s = open_with(cx, |host| {
+        host.answer(host_cmd::CORE_STATE, json!({"state":"starting","revision":0}));
+    });
+    assert!(!s.v(|v| v.accounts().is_empty()));
+    assert!(s.host.calls_of(cmd::ACCOUNT_LIMITS).is_empty());
+    s.host.reconnect(1);
+    s.tell(host_event::CORE_STATE, up());
+    assert_eq!(s.host.calls_of(cmd::ACCOUNT_LIMITS).len(), 1);
+}
+
 impl S<'_> {
     fn v<R>(&mut self, f: impl FnOnce(&Vitals) -> R) -> R {
         self.models.status.read_with(self.cx, |v, _| f(v))
