@@ -319,6 +319,14 @@ function Invoke-Switch {
             }
             Drive @("environment attach $name")
             Expect-Drive 'environment state' 'active_id: Some.* Up'
+            # Restoring the saved board can resume its visible fake. End
+            # it through the pane before asking cleanup to remove anything.
+            Drive @('panel close')
+            foreach ($fake in @(Guest-Fakes $after)) {
+                $chat = if ($fake -like 'claude:*') { 1 } else { 2 }
+                Drive @("put 1 $chat", 'focus 1', 'text exit', 'keys enter')
+            }
+            Until 'reattached guest to become idle' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
             Drive @('quit')
             if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
             $kernel = Docker-Checked @('info', '--format', '{{.KernelVersion}}')
