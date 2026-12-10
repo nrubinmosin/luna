@@ -1,6 +1,8 @@
 pub(crate) mod artifact;
 pub(crate) mod driver;
 pub(crate) mod guard;
+pub(crate) mod image;
+mod image_claims;
 mod process;
 #[cfg(luna_test)]
 pub(crate) mod provision_test;
@@ -12,8 +14,7 @@ use serde::{Deserialize, Serialize};
 
 const VOLUME_PARENT: &str = "/var/lib/docker/volumes/";
 const SOCKET_TAIL: &str = "/_data/luna/core/core-0000000000000000.sock";
-const PLATFORM: &str = "linux/amd64";
-const REPOSITORY: &str = "ghcr.io/nrubinmosin/env-luna";
+use image_claims::{PLATFORM, REPOSITORY};
 const SUFFIX: &str = if cfg!(luna_test) { "-luna-test" } else { "-luna" };
 const FLAVOR: &str = if cfg!(luna_test) { "test" } else { "release" };
 
@@ -112,6 +113,7 @@ impl EnvironmentRecord {
 }
 
 /// A capability from the image verifier, not a deserializable window argument.
+#[derive(Debug)]
 pub(crate) struct ImageDescriptor {
     repository: String,
     digest: String,

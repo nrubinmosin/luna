@@ -868,6 +868,28 @@ either backend. That protection depends on the provider's CLI hook
 coverage. It does not cover direct socket use or Docker commands hidden
 inside scripts the guard does not see.
 
+### B9. Host image selector to the environment channel and registry
+
+The image selector does not expose a new command, guest route, or MCP tool.
+Its signing key cannot sign an app update or Linux core. This boundary is
+independent of B6's app-latest endpoint and precedes B8's engine checks.
+
+| STRIDE | Threat | Status |
+| --- | --- | --- |
+| S, T, E | A registry, locator, or app signature substitutes image code | mitigated: bounded envelope, separate compiled Ed25519 key and signing domain, signature checked before claims, one exact repository/platform, schema and Luna floor. Pull and create by the signed platform manifest digest. Check the registry-qualified digest and OS/architecture on image inspect, and the engine's immutable image ID and requested reference before starting the container. A build without the image key only uses its compiled baseline, when provisioned. |
+| T, R | Build output or an unrelated attestation reaches the signing key | mitigated: package-write build and OIDC provenance jobs have no signing key. The protected tag-only sign job runs no build code. It checks out the reviewed source SHA, reads the registry manifest/config, and checks verified SLSA provenance against the exact subject, repository, workflow, tag and commit before it signs. Publish has contents write alone. |
+| T | The package mirror replays an older signed Debian index during the image build | mitigated: HTTPS, APT's Debian signature checks, and exact snapshot `InRelease` hashes verified for all suites before package installation. |
+| T, D | A stale publish, replay, interrupted update, or concurrent Luna process rolls back the image | mitigated: the publisher retains numbered releases independently of order. The pointer advances only to larger tags and compares the previous blob SHA. The whole baseline descriptor uses the same target-version claim checks as downloaded descriptors. Selecting it offline and accepting remote candidates both advance the private version and digest floor atomically under the same lock used at create time. Equal version with a different digest and invalid state fail closed. |
+| I | Image discovery discloses a token or account path | mitigated: fixed public endpoints, no request credentials, no account/project paths. The Docker guest makes no discovery request on the host's behalf. |
+| D | The service withholds new descriptors or registry content | accepted: no hard expiry for offline use. The locator can be frozen or unavailable, and a new installation cannot infer the latest release number. The bundled floor/baseline bounds replay, and existing installations retain the last verified compatible descriptor. This does not make registry content available offline. |
+
+Key theft remains a separate image supply-chain risk, including the risk of
+an arbitrary accepted version preventing recovery on an affected host. The
+receipt is not a defense against tampering by the same OS user who owns
+Luna's files or an independent client that controls the entire Docker engine.
+See the bootstrap and rotation procedure in
+[Releasing](../releasing.md#releasing-the-docker-environment-image).
+
 ## 5. MCP authorization matrix
 
 Callers are sessions holding a Luna MCP token, which only a session with

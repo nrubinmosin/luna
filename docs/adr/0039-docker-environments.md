@@ -102,7 +102,14 @@ engine's socket for Docker inside it.
   - the Docker CLI and Compose;
   - the libraries Luna's Linux exe needs.
 
-  It changes rarely and does not follow Luna's version.
+  It changes rarely and does not follow Luna's version. An `env-v<N>` tag
+  publishes one Linux amd64 platform manifest, not an index. A separately
+  protected image key authenticates its descriptor after provenance is
+  checked. The host pulls and creates by that exact digest, never by tag,
+  and remembers the highest accepted version. The app release embeds a
+  baseline digest and a floor. A distinct non-latest release channel keeps
+  image discovery out of the Windows updater's app releases. See
+  [Releasing](../releasing.md#releasing-the-docker-environment-image).
 - **Volume.** Mounted at `/var/lib/docker/volumes/<name>-luna/_data`, so the
   host engine resolves compose bind mounts. It holds everything that
   accumulates:

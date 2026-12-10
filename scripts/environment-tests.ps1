@@ -1,8 +1,9 @@
 #Requires -Version 7.4
 param(
-    [Parameter(Mandatory)][ValidateSet('Provision')][string]$Case,
+    [Parameter(Mandatory)][ValidateSet('Provision', 'Image')][string]$Case,
     [string]$WindowsExe = 'test-build/rm-luna-test.exe',
-    [string]$LinuxCore = 'test-build/provision-artifacts/rm-luna-test-linux-x86_64'
+    [string]$LinuxCore = 'test-build/provision-artifacts/rm-luna-test-linux-x86_64',
+    [string]$OpenSsl = 'openssl'
 )
 . "$PSScriptRoot/lib.ps1"
 . "$PSScriptRoot/release-lib.ps1"
@@ -148,7 +149,92 @@ $imageId = $null
 $partialId = $null
 $fixtureName = "partial-$nonce$suffix"
 $cleanup = [Collections.Generic.List[string]]::new()
+$registryContainer = $null
+$registryImage = $null
+$registryName = "registry-$nonce$suffix"
+if ($Case -ceq 'Image') {
+    . "$PSScriptRoot/env-image-verify.ps1"
+}
 try {
+    if ($Case -ceq 'Image') {
+        $registryContext = Join-Path $stage 'registry'
+        New-Item -ItemType Directory -Path $registryContext | Out-Null
+        # A wrapper keeps the pinned base in BuildKit and gives the only
+        # loaded registry image a unique tag and ownership label.
+        Set-Content -LiteralPath (Join-Path $registryContext 'Dockerfile') -Value (
+            'FROM registry:3.1.4@sha256:d7dbad838027a9f30bac9bf39cb9be62e47b2a90173fd103e81235bc63861309')
+        $registryTag = "env-image-fixture:$registryName"
+        $registryImage = Use-BuildLock {
+            Docker-Checked @('build', '--quiet', '--platform', 'linux/amd64', '--provenance=false', '--sbom=false',
+                '--label', "$testLabel=$nonce", '--tag', $registryTag, $registryContext) 360
+        }
+        Assert-EnvImageDigest $registryImage
+        # Desktop's published loopback port belongs to Windows on some
+        # backends. Push and pull originate in the Linux daemon, so have the
+        # registry listen only on that namespace's loopback. A minimal
+        # config also drops the image's default all-interfaces debug port.
+        $registryConfig = Join-Path $stage 'registry.yml'
+        Set-Content -LiteralPath $registryConfig -Value @'
+version: 0.1
+storage:
+  filesystem:
+    rootdirectory: /var/lib/registry
+http:
+  addr: 127.0.0.1:0
+'@
+        $registryContainer = Docker-Checked @('container', 'create', '--name', $registryName, '--network', 'host',
+            '--mount', "type=bind,source=$registryConfig,target=/etc/distribution/config.yml,readonly",
+            '--tmpfs', '/var/lib/registry', '--label', "$testLabel=$nonce", $registryImage)
+        if ($registryContainer -cnotmatch '^[0-9a-f]{64}$') { throw 'No registry container creation receipt' }
+        Docker-Checked @('container', 'start', $registryContainer) | Out-Null
+        $port = $null
+        $ready = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $logs = Docker-Checked @('container', 'logs', '--tail', '16', $registryContainer) 5 -AllowFailure
+            if ($logs.Code) { throw 'Could not read the loopback registry startup log' }
+            if ("$($logs.Out)`n$($logs.Err)" -cmatch 'listening on 127\.0\.0\.1:([1-9][0-9]{0,4})"') {
+                $port = $Matches[1]
+                break
+            }
+            Start-Sleep -Milliseconds 250
+        } while ($ready.Elapsed.TotalSeconds -lt 15)
+        if (!$port) { throw 'Fixture registry did not announce a daemon-loopback listener' }
+        $address = "127.0.0.1:$port"
+        $metadata = Join-Path $stage 'image-build.json'
+        $fixtureTag = "$address/env-luna:fixture-$nonce$suffix"
+        Use-BuildLock {
+            # A cold recipe prints more APT progress than the bounded fixture
+            # supervisor's stderr can hold. The metadata file carries the digest.
+            Docker-Checked @('buildx', 'build', '--quiet', '--platform', 'linux/amd64', '--provenance=false', '--sbom=false',
+                '--load', '--metadata-file', $metadata, '--label', "$testLabel=$nonce", '--tag', $fixtureTag,
+                (Join-Path $RepoRoot 'docker/env-luna')) 360 | Out-Host
+        }
+        $imageId = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', $fixtureTag)
+        Assert-EnvImageDigest $imageId
+        $digest = Get-EnvImageDigest $metadata
+        $pushed = Docker-Checked @('image', 'push', $fixtureTag) 120
+        if ($pushed -cnotmatch "(?m)digest: $digest size:") { throw 'The loopback registry stored a different platform manifest' }
+        Docker-Checked @('image', 'rm', $imageId) | Out-Null
+        $fixture = Join-Path $assetDir 'image-fixture.json'
+        $key = Join-Path $assetDir 'image-fixture-key.txt'
+        & "$PSScriptRoot/env-image-manifest.ps1" -Tag env-v1 -Digest $digest -MinLuna '0.1.0' -Out $fixture -Throwaway -FixturePublicKey $key -OpenSsl $OpenSsl
+        $record = Driver @('create-signed', $name, '1', $port)
+        $reference = "$address/env-luna@$digest"
+        $c = Assert-Container $record.containerId $record.id 'container'
+        if ($c.Config.Image -cne $reference -or $record.imageDigest -cne $digest -or $record.imageVersion -ne 1 -or
+            (Driver @('status', $record.id)).welcome.sessions -ne 0) { throw 'Creation did not use the signed digest' }
+
+        $bad = 'sha256:' + '0' * 64
+        & "$PSScriptRoot/env-image-manifest.ps1" -Tag env-v2 -Digest $bad -MinLuna '0.1.0' -Out $fixture -Throwaway -FixturePublicKey $key -OpenSsl $OpenSsl
+        Driver @('create-signed', $collision, '2', $port) -Refused "could not pull the authenticated environment image $address/env-luna@$bad" | Out-Null
+        if ((Docker-Checked @('volume', 'ls', '-q', '--filter', "name=^$foreign$")) -or
+            (Docker-Checked @('container', 'ls', '-aq', '--filter', "name=^/$foreign$"))) {
+            throw 'The wrong digest left a provisioned resource'
+        }
+        Write-Host "Signed image creation used $reference and refused a wrong digest (evidence in $stage)"
+        return
+    }
+
     $built = Use-BuildLock {
         Docker-Checked @('build', '--quiet', '--platform', 'linux/amd64', '--label', "$testLabel=$nonce", '--tag', $image,
             (Join-Path $RepoRoot 'docker/env-luna')) 360
@@ -317,14 +403,34 @@ try {
         }
         try {
             if ($imageId -cmatch '^sha256:[0-9a-f]{64}$') {
-                $im = Docker-Checked @('image', 'inspect', '--format', '{{json .}}', $imageId) | ConvertFrom-Json
-                if ($im.Id -cne $imageId -or $im.Config.Labels.$testLabel -cne $nonce) { throw 'Image ownership changed' }
-                Assert-Engine
-                Docker-Checked @('image', 'rm', $imageId) | Out-Null
+                $observed = Docker-Checked @('image', 'inspect', '--format', '{{json .}}', $imageId) -AllowFailure
+                if (!$observed.Code) {
+                    $im = $observed.Out | ConvertFrom-Json
+                    if ($im.Id -cne $imageId -or $im.Config.Labels.$testLabel -cne $nonce) { throw 'Image ownership changed' }
+                    Assert-Engine
+                    Docker-Checked @('image', 'rm', $imageId) | Out-Null
+                }
             } elseif (-not (Docker-Checked @('image', 'inspect', $image) -AllowFailure).Code) {
                 throw 'No image ID was recorded; image left in place'
             }
         } catch { $cleanup.Add("${image}: $_") }
+        if ($registryContainer -cmatch '^[0-9a-f]{64}$') {
+            try {
+                $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $registryContainer) | ConvertFrom-Json
+                if ($c.Id -cne $registryContainer -or $c.Name -cne "/$registryName" -or $c.Config.Labels.$testLabel -cne $nonce -or
+                    $c.Image -cne $registryImage) { throw 'Registry fixture identity changed' }
+                Assert-Engine
+                Docker-Checked @('container', 'rm', '-fv', $registryContainer) | Out-Null
+            } catch { $cleanup.Add("${registryName}: $_") }
+        }
+        if ($registryImage -cmatch '^sha256:[0-9a-f]{64}$') {
+            try {
+                $im = Docker-Checked @('image', 'inspect', '--format', '{{json .}}', $registryImage) | ConvertFrom-Json
+                if ($im.Id -cne $registryImage -or $im.Config.Labels.$testLabel -cne $nonce) { throw 'Registry image identity changed' }
+                Assert-Engine
+                Docker-Checked @('image', 'rm', $registryImage) | Out-Null
+            } catch { $cleanup.Add("${registryImage}: $_") }
+        }
     } catch { $cleanup.Add("engine: $_") }
     if ($cleanup.Count) { throw "Provision cleanup was incomplete: $($cleanup -join '; ')" }
 }

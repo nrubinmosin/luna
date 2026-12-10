@@ -25,6 +25,31 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
     };
     match args.as_slice() {
         [op, seconds, mode, rest @ ..] if op == "fixture-process" => fixture_process(mode, seconds, rest),
+        [op, name, version, port] if op == "create-signed" => {
+            use std::io::Read;
+            let root = crate::paths::data_dir();
+            let staging = crate::held::Dir::open_itself(&root.join("environment-test")).map_err(|e| e.to_string())?;
+            let read = |name| -> Result<Vec<u8>, String> {
+                let file = staging.open_file(name).map_err(|e| e.to_string())?.ok_or("missing signed image fixture")?;
+                let mut bytes = vec![];
+                file.take(4097).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                if bytes.len() > 4096 {
+                    return Err("signed image fixture exceeds its limit".into());
+                }
+                Ok(bytes)
+            };
+            let key = String::from_utf8(read("image-fixture-key.txt")?).map_err(|e| e.to_string())?;
+            let image = super::image::fixture(
+                &root,
+                &read("image-fixture.json")?,
+                key.trim(),
+                version.parse().map_err(|_| "invalid fixture version")?,
+                port.parse().map_err(|_| "invalid loopback registry port")?,
+            )?;
+            let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?;
+            let record = Driver::new()?.create(EnvironmentName::try_from(name.clone())?, &image, &core)?;
+            serde_json::to_value(record).map_err(|e| e.to_string())
+        }
         [op, name, image] if op == "create" => {
             let d = Driver::new()?;
             let image = ImageDescriptor::local_test_image(image)?;
