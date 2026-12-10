@@ -812,6 +812,9 @@ impl SettingsPanel {
             ),
         ));
         if let Some(rows) = ready {
+            if let Some(error) = &rows.registry_error {
+                group_rows = group_rows.child(ui::alert(p, Tone::Trouble, error.clone()));
+            }
             for (i, row) in rows.environments.iter().enumerate() {
                 let chosen = active == Some(row.id.as_str());
                 let id = row.id.clone();

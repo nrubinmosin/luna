@@ -21,6 +21,7 @@ pub(super) struct Environments {
     pub revision: u64,
     pub active_id: Option<String>,
     pub can_create: bool,
+    pub registry_error: Option<String>,
     pub environments: Vec<Environment>,
 }
 

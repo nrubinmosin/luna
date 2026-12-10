@@ -3,7 +3,7 @@
 //! not evidence of ownership or permission to operate on the desktop.
 
 use super::transport::{AttachError, Relay, RelayStop};
-use super::{answer_to, passes, submit, Conn, LinkState, ATTACHING, LINK_WAIT};
+use super::{answer_to, passes, submit, Conn, LinkState, LINK_WAIT};
 use crate::corecmd::Lane;
 use crate::environments::{driver::Driver, EnvironmentId};
 use crate::ipc::{self, Event, GuestIdentity, Req};
@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 const HELLO_WAIT: Duration = Duration::from_secs(22);
 const MAX_EVENT: usize = 512 * 1024;
-const MAX_OUTPUT: usize = 64 * 1024;
+const MAX_OUTPUT: usize = luna_window::guest_wire::PTY_PIECE_MAX;
+pub(crate) static GUEST_PREPARE: Mutex<()> = Mutex::new(());
 
 struct Slot {
     active: bool,
@@ -54,6 +55,12 @@ impl GuestLink {
         slot.active && slot.state.revision == revision
     }
 
+    /// One attempt, including calls made while that attempt's hello is pending.
+    pub(crate) fn revision_for_call(&self) -> u64 {
+        let slot = self.lock();
+        slot.state.revision + u64::from(slot.state.state == "starting")
+    }
+
     pub(crate) fn close(&self) {
         let (conn, relay) = {
             let mut slot = self.lock();
@@ -78,7 +85,6 @@ impl GuestLink {
                 if attempt > 0 && !self.publish(LinkState { state: "starting", ..Default::default() }, None, &*deliver) {
                     return;
                 }
-                let attaching = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
                 if !self.lock().active {
                     return;
                 }
@@ -106,7 +112,6 @@ impl GuestLink {
                 if !self.publish(LinkState { state: "up", core: Some(welcome), ..Default::default() }, Some(&conn), &*deliver) {
                     return;
                 }
-                drop(attaching);
                 let revision = self.state().revision;
                 read(&mut reader, &conn, &self.id, revision, &*deliver);
                 conn.close();
@@ -131,24 +136,36 @@ impl GuestLink {
         if fault == "absent" {
             return Err(AttachError::Unavailable("Docker Desktop is unavailable (test fixture)".into()));
         }
+        let prepare = GUEST_PREPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.lock().active {
+            return Err(AttachError::Unavailable("the environment was detached".into()));
+        }
         let driver = Driver::new().map_err(AttachError::Unavailable)?;
         driver.ensure_running(&self.id).map_err(AttachError::Unavailable)?;
         #[cfg(all(luna_test, windows))]
-        let (child, wait) = match fault.as_str() {
-            "slow" | "eof" => (driver.fixture_relay(&self.id, fault == "slow"), Duration::from_secs(2)),
-            _ => (driver.relay_command(&self.id).spawn(), HELLO_WAIT),
-        };
+        let wait = if matches!(fault.as_str(), "slow" | "eof") { Duration::from_secs(2) } else { HELLO_WAIT };
         #[cfg(not(all(luna_test, windows)))]
-        let (child, wait) = (driver.relay_command(&self.id).spawn(), HELLO_WAIT);
-        let child = child.map_err(AttachError::Unavailable)?;
-        let (mut owner, reader, writer) = Relay::open(child).map_err(|e| AttachError::Unavailable(e.to_string()))?;
-        {
+        let wait = HELLO_WAIT;
+        let launch = |command| {
+            // Docker inspection is outside this lock. Selecting This PC
+            // can cancel it without waiting, and no late child can start.
             let mut slot = self.lock();
             if !slot.active {
-                return Err(AttachError::Unavailable("the environment was detached".into()));
+                return Err("the environment was detached".into());
             }
+            let (owner, reader, writer) = Relay::spawn(command).map_err(|e| e.to_string())?;
             slot.relay = Some(owner.stop());
-        }
+            Ok((owner, reader, writer))
+        };
+        #[cfg(all(luna_test, windows))]
+        let started = match fault.as_str() {
+            "slow" | "cancel" | "eof" => driver.fixture_relay(&self.id, fault != "eof").and_then(launch),
+            _ => driver.relay_command(&self.id).start(launch),
+        };
+        #[cfg(not(all(luna_test, windows)))]
+        let started = driver.relay_command(&self.id).start(launch);
+        let (mut owner, reader, writer) = started.map_err(AttachError::Unavailable)?;
+        drop(prepare);
         let (reader, writer, welcome) = owner.hello(reader, writer, GuestIdentity::expected(self.id.clone().into()), wait)?;
         Ok((owner, reader, writer, welcome))
     }
@@ -168,7 +185,7 @@ impl GuestLink {
         deliver(revision, luna_window::event::CORE_STATE, serde_json::to_value(state).unwrap_or_default(), 4096)
     }
 
-    pub(crate) fn request(&self, cmd: String, mut args: Value, within: Option<Duration>) -> Result<Value, String> {
+    pub(crate) fn request(&self, revision: u64, cmd: String, mut args: Value, within: Option<Duration>) -> Result<Value, String> {
         passes(&cmd, Lane::Call)?;
         let within = within.unwrap_or(LINK_WAIT);
         let started = Instant::now();
@@ -183,10 +200,13 @@ impl GuestLink {
                 slot
             } else {
                 self.changed
-                    .wait_timeout_while(slot, within, |s| s.active && s.state.state == "starting")
+                    .wait_timeout_while(slot, within, |s| s.active && s.state.state == "starting" && s.state.revision + 1 == revision)
                     .unwrap_or_else(|e| e.into_inner())
                     .0
             };
+            if slot.state.revision != revision {
+                return Err("the core attachment changed".into());
+            }
             let conn = slot.conn.clone().ok_or("the environment core is not connected")?;
             let asked = submit(&conn, cmd.clone(), args)?;
             (conn, asked)
@@ -201,9 +221,12 @@ impl GuestLink {
         Ok(value)
     }
 
-    pub(crate) fn send(&self, cmd: String, args: Value) -> Result<(), String> {
+    pub(crate) fn send(&self, revision: u64, cmd: String, args: Value) -> Result<(), String> {
         passes(&cmd, Lane::Send)?;
         let slot = self.lock();
+        if slot.state.revision != revision {
+            return Err("the core attachment changed".into());
+        }
         let conn = slot.conn.as_ref().filter(|conn| !conn.ended()).ok_or("the environment core is not connected")?;
         let frame = ipc::encode(ipc::SEND, &Req { id: 0, cmd, args }).map_err(|e| e.to_string())?;
         conn.send(frame)
@@ -283,11 +306,29 @@ mod tests {
     }
 
     #[test]
+    fn a_final_wide_burst_reaches_the_guest_wire_in_full() {
+        let text = format!("{}\u{03bb}{}", "\0".repeat(65535), "€".repeat(30000));
+        let frames = crate::pty::test_output_wire(&text, 13);
+        let reconstructed = Arc::new(Mutex::new(String::new()));
+        let output = reconstructed.clone();
+        let conn = Conn::over(std::io::sink(), None);
+        read(&mut frames.as_slice(), &conn, &link().id, 1, &move |_, name, payload, _| {
+            assert_eq!(name, luna_window::event::PTY_OUTPUT);
+            let mut output = output.lock().unwrap();
+            assert_eq!(payload["offset"].as_u64(), Some(13 + output.len() as u64));
+            output.push_str(payload["data"].as_str().unwrap());
+            true
+        });
+        assert_eq!(*reconstructed.lock().unwrap(), text);
+        conn.close();
+    }
+
+    #[test]
     fn queued_request_cannot_cross_switch() {
         let old = link();
         let queued = old.clone();
         let requester = std::thread::spawn(move || {
-            queued.request("session_modes".into(), serde_json::json!({"id":"same"}), Some(Duration::from_secs(2)))
+            queued.request(1, "session_modes".into(), serde_json::json!({"id":"same"}), Some(Duration::from_secs(2)))
         });
         old.close();
         let next = link();
@@ -299,42 +340,39 @@ mod tests {
     }
 
     #[test]
-    fn stale_output_cannot_reach_same_id_on_new_target() {
-        let old = link();
-        let next = link();
-        let event = ipc::encode(
-            ipc::EVENT,
-            &Event {
-                event: luna_window::event::PTY_OUTPUT.into(),
-                payload: serde_json::json!({"id":"same","offset":0,"data":"old bytes"}),
-            },
-        )
-        .unwrap();
-        assert!(old.is_current(0) && next.is_current(0));
-        old.close();
-        let conn = Conn::over(std::io::sink(), None);
-        let environment = old.id.clone();
-        read(&mut event.as_slice(), &conn, &environment, 0, &move |revision, _, _, _| {
-            assert!(!old.is_current(revision));
-            assert!(next.is_current(revision), "a revision alone cannot select an output sink");
-            false
-        });
-    }
-
-    #[test]
-    fn reconnect_invalidates_events_that_were_already_queued() {
+    fn a_worker_released_after_reconnect_cannot_call_or_write_the_same_chat() {
+        struct Wire(std::sync::mpsc::Sender<Vec<u8>>);
+        impl std::io::Write for Wire {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.send(data.to_vec()).unwrap();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
         let link = link();
         let deliver = |_, _: &str, _, _| true;
-        assert!(link.publish(LinkState { state: "up", ..Default::default() }, None, &deliver));
-        let old = link.state().revision;
-        let (mailbox, inbox) = luna_window::mailbox();
-        let for_event = link.clone();
-        assert!(mailbox.scoped_event(luna_window::event::PTY_EXIT, Value::Null, 40, move || for_event.is_current(old)));
-        assert!(link.publish(LinkState { state: "up", ..Default::default() }, None, &deliver));
-        assert!(!link.is_current(old));
-        // The unconsumed event and its guard share the queue's budget.
-        // Dropping the receiver must be safe too.
-        drop(inbox);
+        let old = Conn::over(std::io::sink(), None);
+        assert!(link.publish(LinkState { state: "up", ..Default::default() }, Some(&old), &deliver));
+        let revision = link.revision_for_call();
+        let (release, queued) = std::sync::mpsc::channel();
+        let guest = link.clone();
+        let worker = std::thread::spawn(move || {
+            queued.recv_timeout(Duration::from_secs(2)).unwrap();
+            let call = guest.request(revision, "session_modes".into(), serde_json::json!({"id":"same"}), Some(Duration::from_millis(100)));
+            let send = guest.send(revision, "write_session".into(), serde_json::json!({"id":"same","reply":true,"data":"old"}));
+            assert!(call.is_err() && send.is_err());
+        });
+        old.close();
+        assert!(link.publish(LinkState { state: "starting", ..Default::default() }, None, &deliver));
+        let (bytes, wire) = std::sync::mpsc::channel();
+        let next = Conn::over(Wire(bytes), None);
+        assert!(link.publish(LinkState { state: "up", ..Default::default() }, Some(&next), &deliver));
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(wire.recv_timeout(Duration::from_millis(100)).is_err(), "stale work was written to the replacement relay");
+        link.close();
     }
 
     #[test]
@@ -373,7 +411,7 @@ mod tests {
         assert!(link.publish(LinkState { state: "up", ..Default::default() }, Some(&next), &deliver));
         let answer = serde_json::json!({"environment":link.id.as_str(),"expectedRelayRevision":old});
         assert!(link
-            .request("docker_guard_answer".into(), answer, Some(Duration::ZERO))
+            .request(old, "docker_guard_answer".into(), answer, Some(Duration::ZERO))
             .unwrap_err()
             .contains("different core attachment"));
         assert!(next.pending.lock().unwrap().as_ref().unwrap().is_empty());

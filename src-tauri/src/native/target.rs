@@ -5,8 +5,8 @@ use super::{corecmd, panels, Command, Lane};
 use serde_json::Value;
 use std::sync::Arc;
 
-type Request = dyn Fn(String, Value, Option<std::time::Duration>) -> Result<Value, String> + Send + Sync;
-type Transmit = dyn Fn(String, Value) -> Result<(), String> + Send + Sync;
+type Request = dyn Fn(u64, String, Value, Option<std::time::Duration>) -> Result<Value, String> + Send + Sync;
+type Transmit = dyn Fn(u64, String, Value) -> Result<(), String> + Send + Sync;
 
 /// The attachment layer binds these to an inspected target and one generation.
 /// A guest attachment has no fallback to the ordinary local core link.
@@ -14,6 +14,7 @@ type Transmit = dyn Fn(String, Value) -> Result<(), String> + Send + Sync;
 pub(super) struct Guest {
     pub id: Arc<str>,
     pub generation: u64,
+    pub revision: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub request: Arc<Request>,
     pub send: Arc<Transmit>,
     pub outputs: Arc<super::Outputs>,
@@ -57,7 +58,13 @@ pub(super) fn guard(cmd: &str) -> Result<(), String> {
 }
 
 impl Guest {
-    pub fn call(&self, cmd: &str, args: Value, window: impl FnOnce(&str, Value) -> Result<Value, String>) -> Result<Value, String> {
+    pub fn call(
+        &self,
+        revision: u64,
+        cmd: &str,
+        args: Value,
+        window: impl FnOnce(&str, Value) -> Result<Value, String>,
+    ) -> Result<Value, String> {
         guard(cmd)?;
         let drafts = panels::drafts_for(Some(&self.id));
         if let Some(reply) = drafts.call(cmd, &args) {
@@ -71,19 +78,19 @@ impl Guest {
                     luna_window::cmd::FOLDER_CHILDREN => Some(std::time::Duration::from_secs(5)),
                     _ => None,
                 };
-                let call = |args| (self.request)(cmd.to_owned(), args, timeout);
+                let call = |args| (self.request)(revision, cmd.to_owned(), args, timeout);
                 panels::adapt_core_call(&drafts, cmd, args, call)
             }
             Some(Lane::Send) => Err(format!("{cmd} is sent, not called")),
             None if cmd == "write_account_config_checked" => {
-                panels::save_account_config_with(args, |args| (self.request)("save_account_config".into(), args, None))
+                panels::save_account_config_with(args, |args| (self.request)(revision, "save_account_config".into(), args, None))
             }
             None if matches!(cmd, "window_prefs" | "app_version" | "crash_report" | "restart_window") => window(cmd, args),
             None => Err(format!("{cmd} is unavailable for an environment")),
         }
     }
 
-    pub fn send(&self, cmd: &str, args: Value, window: impl FnOnce(&str) -> Option<Command>) -> Result<(), String> {
+    pub fn send(&self, revision: u64, cmd: &str, args: Value, window: impl FnOnce(&str) -> Option<Command>) -> Result<(), String> {
         guard(cmd)?;
         let drafts = panels::drafts_for(Some(&self.id));
         if let Some(reply) = drafts.send(cmd, &args) {
@@ -95,6 +102,6 @@ impl Guest {
         if corecmd::lane(cmd) != Some(Lane::Send) {
             return Err(format!("{cmd} is not sent to the core"));
         }
-        (self.send)(cmd.to_owned(), args)
+        (self.send)(revision, cmd.to_owned(), args)
     }
 }

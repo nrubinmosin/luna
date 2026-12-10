@@ -497,9 +497,11 @@ impl TermPane {
             // does without it.
             self.parser.notice("\x1bc");
         }
-        self.round = self.parser.hold();
+        let relay = self.models.host.relay_revision();
+        self.io.bind_relay(relay);
+        self.round = self.parser.hold_at(relay);
         self.models.host.route_output(&self.spec.id, Some(self.parser.sink()));
-        let answer = self.models.host.call(self.spec.start, self.spec.args.clone());
+        let answer = self.models.host.call_at(relay, self.spec.start, self.spec.args.clone());
         let asked = self.asked;
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
@@ -733,7 +735,7 @@ impl TermPane {
     /// screen whole.
     fn replay(&mut self, asked: u64, backlog: String, cx: &mut Context<Self>) {
         self.begin_attach(asked, cx);
-        let modes = self.models.host.call(cmd::SESSION_MODES, json!({ "id": self.spec.id }));
+        let modes = self.models.host.call_at(self.io.relay(), cmd::SESSION_MODES, json!({ "id": self.spec.id }));
         cx.spawn(async move |this, cx| {
             let modes = modes.await;
             let _ = this.update(cx, |this, cx| {
@@ -809,9 +811,12 @@ impl TermPane {
         let Some(size) = self.io.size() else { return };
         self.io.send_size(io::PtySize { rows: size.rows.saturating_sub(1).max(1), ..size });
         let io = self.io.clone();
+        let relay = io.relay();
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(NUDGE).await;
-            if let Some(size) = io.size() {
+            if io.relay() == relay
+                && let Some(size) = io.size()
+            {
                 io.send_size(size);
             }
         })
@@ -868,10 +873,10 @@ impl TermPane {
                 // Answers to the program's queries: device attributes, modes,
                 // the colors it paints over, the text area's size. The cursor
                 // position query never gets here: the core answers it.
-                UiMsg::Reply(event, cost) => {
+                UiMsg::Reply(event, cost, relay) => {
                     self.parser.took_reply(cost);
                     match event {
-                        Event::PtyWrite(text) => self.io.reply(&text),
+                        Event::PtyWrite(text) => self.io.reply(relay, &text),
                         Event::TextAreaSizeRequest(reply) => {
                             let g = self.geom.get();
                             let s = g.pty_size();
@@ -881,11 +886,11 @@ impl TermPane {
                                 cell_width: s.width / s.cols.max(1),
                                 cell_height: s.height / s.rows.max(1),
                             };
-                            self.io.reply(&reply(ws));
+                            self.io.reply(relay, &reply(ws));
                         }
                         Event::ColorRequest(index, reply) => {
                             let palette = self.palette(cx);
-                            self.io.reply(&reply(parser::answer_color(palette, &self.parser.term, index)));
+                            self.io.reply(relay, &reply(parser::answer_color(palette, &self.parser.term, index)));
                         }
                         _ => {}
                     }

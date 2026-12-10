@@ -87,6 +87,27 @@ struct PtyOutput<'a> {
     offset: u64,
 }
 
+fn emit_pieces<'a>(id: &'a str, mut text: &'a str, mut offset: u64, mut emit: impl FnMut(PtyOutput<'a>)) {
+    while !text.is_empty() {
+        let end = text.floor_char_boundary(text.len().min(luna_window::guest_wire::PTY_PIECE_MAX));
+        let (piece, rest) = text.split_at(end);
+        emit(PtyOutput { id, data: piece, offset });
+        offset += end as u64;
+        text = rest;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_output_wire(text: &str, offset: u64) -> Vec<u8> {
+    let mut wire = Vec::new();
+    emit_pieces("same", text, offset, |piece| {
+        let payload = serde_json::to_value(piece).unwrap();
+        let event = crate::ipc::Event { event: luna_window::event::PTY_OUTPUT.into(), payload };
+        wire.extend(crate::ipc::encode(crate::ipc::EVENT, &event).unwrap());
+    });
+    wire
+}
+
 /// A session's exit, with its spawn's number (`Session::generation`): the
 /// window applies it to the session its start answered with that number
 /// (`Attached`), not to one started under the chat's id since.
@@ -676,15 +697,16 @@ pub(super) async fn spawn(
                         Ok(more) => carry.extend_from_slice(&more),
                         Err(_) => break,
                     }
+                    if carry.len() >= luna_window::guest_wire::PTY_PIECE_MAX {
+                        break;
+                    }
                 }
 
                 let (text, used) = text_of(&carry);
                 // Counted before it goes out: a backlog taken in between
                 // has it, and the pane drops the event by its offset.
                 let offset = sent.lock().unwrap_or_else(|e| e.into_inner()).took(&carry[..used], text.len());
-                if !text.is_empty() {
-                    crate::emit::to_ui("pty://output", PtyOutput { id: &id, data: &text, offset });
-                }
+                emit_pieces(&id, &text, offset, |piece| crate::emit::to_ui("pty://output", piece));
                 carry.drain(..used);
             }
             id

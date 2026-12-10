@@ -865,9 +865,12 @@ as it did previously. The warning does not block downloads.
 ### B8. Host provisioner and guest to the Docker Desktop engine
 
 The [Docker driver](../architecture/docker-environments.md) owns the
-management container and volume. It exposes no MCP tool or window command
-in this slice. Its only guest IPC probe is B2's bounded Welcome, checked for
-version and fingerprint. The guest relay keeps B2's local OS peer checks.
+management container and volume. Settings lists owned environments and can
+create or select one in the Windows x64 test flavor. No MCP tool exposes
+these operations. The B2 relay is long-lived, keeps the guest's OS peer
+checks, and validates identity before session calls. Its bounded event
+and reply paths are scoped to one attachment. The host can return to
+This PC even if the registry is unreadable.
 The host neither opens a guest Unix socket nor uses a guest PID in a local
 process operation.
 
@@ -877,15 +880,15 @@ process operation.
 | T, E | A replacement container grants additional mounts, user privileges or host namespaces | mitigated: exact selected image ID, named volume path and socket source, two mounts only, expected user and groups, all capabilities dropped, no-new-privileges and private namespaces, checked against daemon inspection before use |
 | T, D | A volume is swapped between lookup and allocation, or a crash leaves a partial tree or executable | mitigated: create a stopped holder with copy-up disabled, verify the volume through the holder, and start the socketless initializer by ID. Its verified mount stays pinned through management-container creation. The initializer adds only missing directories, and the executable installer hash-checks before a no-replace rename. Tests cover a replacement after lookup, a partial tree, and retries after recording the container ID, after seed removal, and after installing the executable. Residual: before pinning there is no Docker volume ID, so a replacement indistinguishable by name, labels, creation stamp and mount metadata is not detectable. |
 | I, E | Host account or Docker configuration leaks into the guest, or a CLI launch chooses someone else's Docker | mitigated: B4's guest identity is unprivileged, and the host CLI uses absolute argv, protected Program Files, a known working directory and no inherited environment or user Docker configuration. B5's accounts for both providers stay under the guest volume's own `luna/accounts`, without a configurable override or a host account mount |
-| D | A Docker CLI operation hangs or floods host pipes | mitigated: driver and fixture operations cap both pipes and use one deadline to finish the process and its pipes. A kill-on-close Windows job also ends descendants retaining pipes after the leader exits. Long-lived relay supervision belongs to the window transport. |
-| T, I, E | A guest with the socket behaves as an independent Docker client | accepted design limit: the socket authorizes more than the management container can do by itself, including access to other resources and Docker-shared host files. The engine is trusted. The driver cannot serialize external Docker clients or treat guest volume files as host authority. Guest-to-window event filtering and the CLI guard are not implemented here |
+| D | A Docker CLI operation hangs or floods host pipes | mitigated: short operations bound both pipes and share a deadline. The long-lived relay bounds its hello and stderr and is canceled on detach. The Windows job contains the local relay and its descendants before any can run, including descendants retaining pipes after the leader exits. |
+| T, I, E | A guest with the socket behaves as an independent Docker client | accepted design limit: the socket authorizes more than the management container can do by itself, including access to other resources and Docker-shared host files. The engine is trusted. The driver cannot serialize external Docker clients or treat guest volume files as host authority. B2 filters guest-to-window events and binds guard approval answers to their originating relay. |
 
 On Windows with WSL 2, Docker Desktop has no File sharing list. A client
 holding the socket can bind-mount from any Windows drive and from WSL
 distribution files available to the engine. On Docker VMM only configured
-Windows shares are reachable. The separate environment guard slice is
-responsible for asking for confirmation before an outside-work bind on
-either backend. That protection depends on the provider's CLI hook
+Windows shares are reachable. The guest's pre-tool guard asks for
+confirmation before an outside-work bind on either backend.
+That protection depends on the provider's CLI hook
 coverage. It does not cover direct socket use or Docker commands hidden
 inside scripts the guard does not see.
 

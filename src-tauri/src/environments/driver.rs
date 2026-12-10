@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 const SOCKET: &str = "/var/run/docker.sock";
@@ -52,14 +52,8 @@ pub(crate) struct RelayCommand<'a> {
 impl RelayCommand<'_> {
     /// Do not expose a raw, deferred Command whose admission cannot be checked
     /// again. The transport owns the returned child's pipes and lifetime.
-    pub(crate) fn spawn(self) -> Result<Child, String> {
-        self.driver
-            .relay_at_launch(&self.id)?
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())
+    pub(crate) fn start<T>(self, launch: impl FnOnce(Command) -> Result<T, String>) -> Result<T, String> {
+        launch(self.driver.relay_at_launch(&self.id)?)
     }
 }
 
@@ -266,7 +260,7 @@ impl Driver {
     }
 
     #[cfg(all(luna_test, windows))]
-    pub(crate) fn fixture_relay(&self, id: &EnvironmentId, slow: bool) -> Result<Child, String> {
+    pub(crate) fn fixture_relay(&self, id: &EnvironmentId, slow: bool) -> Result<Command, String> {
         let inspected = self.inspect(id)?;
         let id = inspected
             .record
@@ -275,8 +269,8 @@ impl Driver {
             .filter(|_| inspected.state == State::Running)
             .ok_or("The fixture container is not running")?;
         let mut args = vec!["exec", "-i", "-u", "agent", id];
-        args.extend(if slow { &["/usr/bin/sleep", "4"][..] } else { &["/usr/bin/true"][..] });
-        self.docker.command(&args)?.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())
+        args.extend(if slow { &["/usr/bin/sleep", "12"][..] } else { &["/usr/bin/true"][..] });
+        self.docker.command(&args)
     }
 
     fn relay_at_launch(&self, id: &EnvironmentId) -> Result<Command, String> {
@@ -1074,7 +1068,7 @@ mod tests {
         });
         let d = Driver { root: tmp.path().to_owned(), docker };
         let pending = d.relay_command(&e.record.id);
-        assert!(pending.spawn().unwrap_err().contains("engine changed"));
+        assert!(pending.start::<()>(|_| panic!("foreign engine reached spawn")).unwrap_err().contains("engine changed"));
     }
 
     #[test]

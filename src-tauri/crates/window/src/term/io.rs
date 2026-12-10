@@ -40,6 +40,7 @@ pub struct Io {
     host: Arc<dyn Host>,
     id: String,
     live: Cell<bool>,
+    relay: Cell<Option<u64>>,
     /// Input goes, while live (`set_typing`).
     typing: Cell<bool>,
     /// The size the pane last laid out at, and the last one the host took.
@@ -58,6 +59,7 @@ impl Io {
             host,
             id,
             live: Cell::new(false),
+            relay: Cell::new(None),
             typing: Cell::new(false),
             size: Cell::new(None),
             sent: Cell::new(None),
@@ -65,6 +67,14 @@ impl Io {
             held: Cell::new(false),
             held_sent: Cell::new(None),
         }
+    }
+
+    pub fn bind_relay(&self, relay: Option<u64>) {
+        self.relay.set(relay);
+    }
+
+    pub fn relay(&self) -> Option<u64> {
+        self.relay.get()
     }
 
     /// The session runs (or no longer does). Coming alive sends the size the
@@ -104,8 +114,10 @@ impl Io {
     /// attributes): sent with `reply`, so the core does not count it as a
     /// person typing (pty/control.rs `write_session`); while the session
     /// runs, input or not.
-    pub fn reply(&self, data: &str) {
-        self.write_as(data, true);
+    pub fn reply(&self, relay: Option<u64>, data: &str) {
+        if self.relay.get() == relay {
+            self.write_as(data, true);
+        }
     }
 
     fn write_as(&self, data: &str, reply: bool) {
@@ -113,7 +125,7 @@ impl Io {
             return;
         }
         let args = if reply { json!({ "id": self.id, "data": data, "reply": true }) } else { json!({ "id": self.id, "data": data }) };
-        if let Err(e) = self.host.send(cmd::WRITE_SESSION, args) {
+        if let Err(e) = self.host.send_at(self.relay.get(), cmd::WRITE_SESSION, args) {
             log::warn!("write_session: {e}");
         }
     }
@@ -179,13 +191,15 @@ impl Io {
             "pixelWidth": size.width,
             "pixelHeight": size.height,
         });
-        match self.host.send(cmd::RESIZE_SESSION, args) {
+        match self.host.send_at(self.relay.get(), cmd::RESIZE_SESSION, args) {
             Ok(()) => self.sent.set(Some(size)),
             Err(e) => {
                 log::warn!("resize_session: {e}");
                 // Whatever went before, the host does not have this one.
                 self.sent.set(None);
-                let _ = self.retry.unbounded_send(());
+                if self.relay.get() == self.host.relay_revision() {
+                    let _ = self.retry.unbounded_send(());
+                }
             }
         }
     }

@@ -170,6 +170,60 @@ fn failed_environment_switch_unfreezes_the_original_workspace(cx: &mut TestAppCo
     assert_eq!(w.state().chats().count(), before.chats().count());
 }
 
+#[gpui::test]
+fn stale_queued_events_do_not_open_a_chat_on_the_next_attachment(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mut w = chats(cx, 1);
+    let before = w.state().active.clone();
+    let id = w.state().chats().find(|c| before.as_deref() != Some(c.id.as_str())).unwrap().id.clone();
+    let attachment = Arc::new(AtomicU64::new(8));
+    let guard = attachment.clone();
+    let open = crate::desktop::event::OPEN_CHAT;
+    assert!(w.mailbox.trusted_scoped_event(open, json!({"chatId":id}), move || guard.load(Ordering::Acquire) == 8));
+    assert!(w.mailbox.scoped_event(event::STATE_SAVED, json!({"seq":999,"error":null}), 128, {
+        let guard = attachment.clone();
+        move || guard.load(Ordering::Acquire) == 8
+    }));
+    attachment.store(9, Ordering::Release);
+    w.cx.run_until_parked();
+    assert_eq!(w.state().active, before);
+    assert!(w.models.workspace.read_with(w.cx, |v, _| v.saved_sequence()) < 999);
+
+    // A native non-coalescible event behind the guest quota still reaches
+    // the real inbox pump and changes the workspace.
+    for _ in 0..256 {
+        assert!(w.mailbox.scoped_event(event::STATE_SAVED, Value::Null, 0, || false));
+    }
+    assert!(!w.mailbox.scoped_event(event::STATE_SAVED, Value::Null, 0, || false));
+    assert!(w.mailbox.native_event((9, 1), open, json!({"chatId":id}), || true));
+    w.cx.run_until_parked();
+    assert_eq!(w.state().active.as_deref(), Some(id.as_str()));
+}
+
+#[gpui::test]
+fn settings_returns_to_this_pc_when_its_registry_cannot_be_read(cx: &mut TestAppContext) {
+    let w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+        host.answer(cmd::FLUSH_WINDOW_STATE, json!({"seq":999}));
+        host.answer(
+            panels_cmd::ENVIRONMENT_LIST,
+            json!({
+                "revision":7,"activeId":"guest","canCreate":false,"environments":[],"registryError":"unreadable registry"
+            }),
+        );
+        host.answer(
+            panels_cmd::ENVIRONMENT_SELECT,
+            json!({
+                "revision":8,"activeId":null,"canCreate":false,"environments":[],"registryError":"unreadable registry"
+            }),
+        );
+    });
+    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+    w.cx.run_until_parked();
+    w.cx.update(|window, cx| assert!(crate::panels::drive("environment", "attach this-pc", window, cx)));
+    w.cx.run_until_parked();
+    assert_eq!(w.host.calls_of(panels_cmd::ENVIRONMENT_SELECT), [json!({"id":null,"expectedRevision":7})]);
+}
+
 /// The core up anew: another pid, a newer revision (a core replaced).
 fn replaced(revision: u64) -> Value {
     let mut core = demo::core();

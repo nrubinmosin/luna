@@ -26,6 +26,8 @@ pub(crate) mod probe;
 mod removal;
 mod screen;
 mod spawn;
+#[cfg(test)]
+pub(crate) use spawn::test_output_wire;
 #[cfg(any(test, luna_test))]
 mod stand_in;
 mod start;

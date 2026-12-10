@@ -267,6 +267,15 @@ function Invoke-Switch {
         Expect-Drive 'dump' 'chats 1 folders 1'
         if ((@(Native-Fakes) -join ',') -cne "$nativePid") { throw 'Native session was replaced during the switch' }
         if ((@(Guest-Fakes $id) -join ',') -cne $guestPids) { throw 'Guest fakes were replaced when detached' }
+        [IO.File]::WriteAllText($fault, 'cancel')
+        Drive @("environment attach $name")
+        Until 'guest relay with hello still pending' {
+            (Docker-Checked @('top', $id, '-eo', 'pid,args')) -match '/usr/bin/sleep 12'
+        }
+        $canceled = [Diagnostics.Stopwatch]::StartNew()
+        Drive @('environment attach this-pc')
+        Expect-Drive 'environment state' 'active_id: None.* Up'
+        if ($canceled.Elapsed.TotalSeconds -ge 8) { throw 'This PC waited for the pending guest hello' }
         foreach ($faultKind in 'absent', 'slow', 'eof') {
             [IO.File]::WriteAllText($fault, $faultKind)
             Drive @("environment attach $name")
@@ -281,6 +290,21 @@ function Invoke-Switch {
         $again = (Driver @('status', $entry.record.id)).welcome
         if ($again.pid -ne $guestBefore.pid -or $again.started -ne $guestBefore.started -or $again.sessions -ne 2 -or
             ((@(Guest-Fakes $id) -join ',') -cne $guestPids)) { throw 'Guest identity changed across detach or failure' }
+
+        # A failed registry read must not disable This PC, even on a freshly
+        # opened Settings panel with no cached rows.
+        $registryBytes = [IO.File]::ReadAllBytes($registry)
+        try {
+            [IO.File]::WriteAllText($registry, 'unreadable registry fixture')
+            Drive @('panel close', 'panel settings')
+            Expect-Drive 'environment state' 'active_id: Some.*registry_error: Some.* Up'
+            Drive @('environment attach this-pc')
+            Expect-Drive 'environment state' 'active_id: None.*registry_error: Some.* Up'
+        } finally {
+            [IO.File]::WriteAllBytes($registry, $registryBytes)
+        }
+        Drive @('panel close', 'panel settings', "environment attach $name")
+        Expect-Drive 'environment state' 'active_id: Some.* Up'
 
         Drive @('panel close', 'put 1 1', 'focus 1', 'text exit', 'keys enter')
         Until 'first guest fake to exit' { @(Guest-Fakes $id).Count -eq 1 }

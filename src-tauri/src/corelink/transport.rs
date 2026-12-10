@@ -3,7 +3,7 @@
 
 use crate::ipc::{self, GuestIdentity, Hello, Req, Res, Welcome};
 use std::io::{self, Read};
-use std::process::{Child, ChildStdin, ChildStdout};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -19,16 +19,68 @@ pub(super) enum AttachError {
 /// Shared with the switching thread, which can close the local child while
 /// the reader or writer is blocked. Only one caller can take and reap it.
 #[derive(Clone)]
-pub(super) struct RelayStop(Arc<Mutex<Option<Child>>>);
+pub(super) struct RelayStop(Arc<Mutex<Option<Process>>>);
+
+struct Process {
+    child: Child,
+    #[cfg(windows)]
+    job: crate::procs::KillJob,
+}
+
+impl Process {
+    fn spawn(mut command: Command) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[allow(unused_mut)]
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        #[cfg(windows)]
+        let job = match crate::procs::KillJob::new().and_then(|job| {
+            job.assign(child.id())?;
+            Ok(job)
+        }) {
+            Ok(job) if crate::procs::resume_primary(&child).is_ok() => job,
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::other("cannot supervise the Docker relay process tree"));
+            }
+        };
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    fn close(mut self) {
+        #[cfg(windows)]
+        drop(self.job);
+        #[cfg(unix)]
+        // The freshly spawned group leader has not been reaped. This is
+        // our host child's group, never an identity from the guest.
+        unsafe {
+            libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL);
+        }
+        let _ = self.child.kill();
+        if let Err(e) = self.child.wait() {
+            crate::log::warn("core", &format!("cannot reap the Docker relay: {e}"));
+        }
+    }
+}
 
 impl RelayStop {
     pub(super) fn close(&self) {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut child) = slot.take() {
-            let _ = child.kill();
-            if let Err(e) = child.wait() {
-                crate::log::warn("core", &format!("cannot reap the Docker relay: {e}"));
-            }
+        if let Some(process) = slot.take() {
+            process.close();
         }
     }
 }
@@ -40,9 +92,11 @@ pub(super) struct Relay {
 }
 
 impl Relay {
-    pub(super) fn open(mut child: Child) -> io::Result<(Self, ChildStdout, ChildStdin)> {
+    pub(super) fn spawn(command: Command) -> io::Result<(Self, ChildStdout, ChildStdin)> {
+        let mut process = Process::spawn(command)?;
+        let child = &mut process.child;
         let ends = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-        let mut relay = Self { stop: RelayStop(Arc::new(Mutex::new(Some(child)))), diagnostics: Arc::default(), err: None };
+        let mut relay = Self { stop: RelayStop(Arc::new(Mutex::new(Some(process)))), diagnostics: Arc::default(), err: None };
         let (Some(input), Some(output), Some(mut err)) = ends else {
             return Err(io::Error::other("Docker relay did not have three pipes"));
         };
@@ -164,10 +218,9 @@ mod tests {
         assert!(sent.is_empty());
     }
 
-    fn child(slow: bool) -> Child {
-        use std::process::{Command, Stdio};
+    fn child_command(slow: bool) -> Command {
         #[cfg(windows)]
-        let mut cmd = {
+        let cmd = {
             use std::os::windows::process::CommandExt;
             let mut cmd = Command::new("powershell.exe");
             cmd.creation_flags(0x0800_0000).args([
@@ -179,17 +232,17 @@ mod tests {
             cmd
         };
         #[cfg(unix)]
-        let mut cmd = {
+        let cmd = {
             let mut cmd = Command::new("sleep");
             cmd.arg(if slow { "30" } else { "0" });
             cmd
         };
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        cmd
     }
 
     #[test]
     fn slow_relay_hello_is_cancelled_and_reaped() {
-        let (mut relay, r, w) = Relay::open(child(true)).unwrap();
+        let (mut relay, r, w) = Relay::spawn(child_command(true)).unwrap();
         let start = std::time::Instant::now();
         let result = relay.hello(r, w, GuestIdentity::expected("0".repeat(32)), Duration::from_millis(100));
         assert!(matches!(result, Err(AttachError::Unavailable(why)) if why.contains("in time")));
@@ -199,8 +252,8 @@ mod tests {
 
     #[test]
     fn dead_relay_is_reaped_without_stopping_guest() {
-        let mut guest = child(true);
-        let (mut relay, r, w) = Relay::open(child(false)).unwrap();
+        let mut guest = child_command(true).spawn().unwrap();
+        let (mut relay, r, w) = Relay::spawn(child_command(false)).unwrap();
         let result = relay.hello(r, w, GuestIdentity::expected("0".repeat(32)), Duration::from_secs(5));
         let reaped = relay.stop.0.lock().unwrap().is_none();
         let guest_alive = matches!(guest.try_wait(), Ok(None));
@@ -208,5 +261,34 @@ mod tests {
         let _ = guest.wait();
         assert!(matches!(result, Err(AttachError::Unavailable(why)) if !why.contains("in time")));
         assert!(reaped && guest_alive);
+    }
+
+    #[test]
+    fn relay_cancel_ends_descendants_that_keep_its_pipes() {
+        #[cfg(windows)]
+        let command = {
+            use std::os::windows::process::CommandExt;
+            let mut command = Command::new("cmd.exe");
+            command.args(["/D", "/C"]).raw_arg("ping.exe -n 31 127.0.0.1 1>&2");
+            command
+        };
+        #[cfg(unix)]
+        let command = {
+            let mut command = Command::new("sh");
+            command.args(["-c", "(printf holding >&2; sleep 30) & wait"]);
+            command
+        };
+        let (mut relay, r, w) = Relay::spawn(command).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while relay.diagnostics.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!relay.diagnostics.lock().unwrap().is_empty());
+        let stop = relay.stop();
+        let worker = std::thread::spawn(move || relay.hello(r, w, GuestIdentity::expected("0".repeat(32)), Duration::from_secs(10)));
+        let start = std::time::Instant::now();
+        stop.close();
+        assert!(worker.join().unwrap().is_err());
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 }

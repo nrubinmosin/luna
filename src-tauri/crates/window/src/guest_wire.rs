@@ -5,6 +5,9 @@ use crate::{event, panels, settings, workspace};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
+/// Decoded UTF-8 bytes per live PTY event, shared with the producer.
+pub const PTY_PIECE_MAX: usize = 64 * 1024;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Output<'a> {
@@ -38,8 +41,9 @@ pub fn valid_event(name: &str, value: &Value, max_output: usize) -> bool {
         return false;
     }
     match name {
-        event::PTY_OUTPUT => Output::deserialize(value)
-            .is_ok_and(|o| id(o.id) && o.data.len() <= max_output && o.offset.checked_add(o.data.len() as u64).is_some()),
+        event::PTY_OUTPUT => Output::deserialize(value).is_ok_and(|o| {
+            id(o.id) && !o.data.is_empty() && o.data.len() <= max_output && o.offset.checked_add(o.data.len() as u64).is_some()
+        }),
         event::PTY_EXIT => crate::models::PtyExit::deserialize(value).is_ok_and(|v| id(&v.id)),
         event::PTY_INPUT_REFUSED => crate::models::InputRefused::deserialize(value).is_ok_and(|v| id(&v.id)),
         event::HELPERS => typed::<Vec<crate::dialogs::rows::Helper>>(value),

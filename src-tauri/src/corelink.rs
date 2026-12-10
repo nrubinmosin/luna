@@ -19,7 +19,7 @@
 mod guest;
 mod transport;
 mod v1;
-pub(crate) use guest::GuestLink;
+pub(crate) use guest::{GuestLink, GUEST_PREPARE};
 
 use crate::backlog::Backlog;
 use crate::corecmd;

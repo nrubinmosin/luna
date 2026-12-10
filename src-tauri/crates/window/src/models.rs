@@ -277,7 +277,7 @@ pub(crate) fn deliver(models: &Models, message: Message, cx: &mut App) {
         }
         Message::Request(request) => crate::desktop::on_request(request, &*models.host, cx),
         // The inbox hands these out as the event they stand for.
-        Message::Latest(_) | Message::Attachment(_) => {}
+        Message::Latest(_) | Message::TrustedLatest(_) | Message::Attachment(_) => {}
     }
 }
 
