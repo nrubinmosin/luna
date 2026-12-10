@@ -46,8 +46,11 @@ jobs:
           }
           $min = (Get-Content docker/env-luna/min-luna.txt -Raw).Trim()
           if ($min -cnotmatch '\A(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}\z') { throw 'Invalid minimum Luna version' }
+          $commit = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE) { throw 'Could not resolve the image source commit' }
+          Write-Output "Image source commit $commit"
           "min-luna=$min" >> $env:GITHUB_OUTPUT
-          "commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+          "commit=$commit" >> $env:GITHUB_OUTPUT
       - run: ./scripts/env-image-verify.test.ps1
 
   dry-run:
@@ -57,11 +60,13 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - env:
+          GH_TOKEN: ${{ github.token }}
           MIN_LUNA: ${{ needs.verify.outputs.min-luna }}
         run: ./scripts/env-image-dry-run.ps1 -Out $env:RUNNER_TEMP -MinLuna $env:MIN_LUNA
 
@@ -81,7 +86,7 @@ jobs:
           persist-credentials: false
       - env:
           MIN_LUNA: ${{ needs.verify.outputs.min-luna }}
-        run: ./scripts/env-image-dry-run.ps1 -Out $env:RUNNER_TEMP -MinLuna $env:MIN_LUNA
+        run: ./scripts/env-image-dry-run.ps1 -Out $env:RUNNER_TEMP -MinLuna $env:MIN_LUNA -RecipeOnly
       - env:
           REGISTRY_TOKEN: ${{ github.token }}
         run: |
@@ -133,6 +138,7 @@ jobs:
           sparse-checkout: |
             /scripts/env-image-verify.ps1
             /scripts/env-image-manifest.ps1
+          ref: ${{ needs.verify.outputs.commit }}
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -162,7 +168,7 @@ jobs:
       contents: write
     concurrency:
       group: environment-image-channel
-      cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

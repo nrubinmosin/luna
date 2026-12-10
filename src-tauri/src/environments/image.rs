@@ -1,42 +1,23 @@
 //! Authenticated image selection. The channel names a numbered asset, never
 //! an image or a URL. The signed claims are the only remote authority.
 
-use super::{digest, store::Store, ImageDescriptor, PLATFORM, REPOSITORY};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use super::{
+    digest,
+    image_claims::{self, Baseline, Claims, MAX},
+    store::Store,
+    ImageDescriptor, PLATFORM, REPOSITORY,
+};
 use serde::{Deserialize, Serialize};
 use std::{io::Read, path::Path, time::Duration};
 
-pub(crate) const MIN_ENV_IMAGE_VERSION: u32 = 1;
-// Bootstrap pins the first published, attested platform manifest here. There
-// is no safe bootstrap digest or production key before operator publication.
-const BASELINE: Option<(u32, &str)> = None;
-const IMAGE_KEY: Option<&str> = None;
+// Bootstrap embeds a prepared signed descriptor and key. Before publication
+// this is null: there is no production key or usable baseline yet.
+const BASELINE: &str = include_str!("image-baseline.json");
 const CHANNEL: &str = "https://raw.githubusercontent.com/nrubinmosin/luna/environment-image-channel/env-image.txt";
 const RELEASES: &str = "https://github.com/nrubinmosin/luna/releases/download";
 const ASSET: &str = "environment-image.json";
 const STATE: &str = "image-selection.json";
-const MAX: usize = 4096;
 const STATE_MAX: usize = MAX + 512;
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Envelope {
-    payload: String,
-    signature: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Claims {
-    schema: u32,
-    purpose: String,
-    version: u32,
-    repository: String,
-    platform: String,
-    digest: String,
-    min_luna: String,
-    signed_at: u64,
-}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -46,34 +27,32 @@ struct Accepted {
     envelope: String,
 }
 
+struct VerifiedBaseline {
+    image: ImageDescriptor,
+    source: Baseline,
+}
+
+fn compiled_baseline() -> Result<Option<VerifiedBaseline>, String> {
+    let source: Option<Baseline> = serde_json::from_str(BASELINE).map_err(|e| e.to_string())?;
+    source
+        .map(|source| {
+            let image = authenticate(source.envelope.as_bytes(), &source.public_key)?;
+            Ok(VerifiedBaseline { image, source })
+        })
+        .transpose()
+}
+
+fn descriptor(claims: Claims) -> Result<ImageDescriptor, String> {
+    ImageDescriptor::from_verified_manifest(REPOSITORY, &claims.digest, claims.version, PLATFORM)
+}
+
 fn authenticate(bytes: &[u8], key: &str) -> Result<ImageDescriptor, String> {
-    if bytes.len() > MAX {
-        return Err("the environment image descriptor exceeds its size limit".into());
-    }
-    let envelope: Envelope = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    let body = STANDARD.decode(envelope.payload).map_err(|_| "invalid environment image payload encoding")?;
-    let signature = STANDARD.decode(envelope.signature).map_err(|_| "invalid environment image signature encoding")?;
-    crate::release_signature::verify_environment_image(&body, &signature, key)?;
-    let c: Claims = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-    if c.schema != 1 || c.purpose != "environment-image" || c.signed_at == 0 {
-        return Err("wrong environment image schema, purpose or signing time".into());
-    }
-    let min = semver::Version::parse(&c.min_luna).map_err(|_| "invalid minimum Luna version")?;
-    let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo provides Luna's version");
-    if !min.pre.is_empty() || !min.build.is_empty() || min > current {
-        return Err(format!("the environment image requires Luna {} or later", c.min_luna));
-    }
-    let image = ImageDescriptor::from_verified_manifest(&c.repository, &c.digest, c.version, &c.platform)?;
-    image.check_floor()?;
-    Ok(image)
+    descriptor(image_claims::authenticate(bytes, key)?.0)
 }
 
 impl ImageDescriptor {
     fn check_floor(&self) -> Result<(), String> {
-        if self.image_version < MIN_ENV_IMAGE_VERSION {
-            return Err("the environment image is below Luna's minimum version".into());
-        }
-        Ok(())
+        image_claims::check_floor(self.image_version)
     }
 
     fn not_older_than(&self, version: u32, digest: &str) -> Result<(), String> {
@@ -100,10 +79,10 @@ fn read_accepted(store: &Store) -> Result<Option<Accepted>, String> {
     Ok(Some(record))
 }
 
-fn check(image: &ImageDescriptor, accepted: Option<&Accepted>) -> Result<(), String> {
+fn check(image: &ImageDescriptor, accepted: Option<&Accepted>, baseline: Option<&ImageDescriptor>) -> Result<(), String> {
     image.check_floor()?;
-    if let Some((version, digest)) = BASELINE {
-        image.not_older_than(version, digest)?;
+    if let Some(baseline) = baseline {
+        image.not_older_than(baseline.image_version, &baseline.digest)?;
     }
     if let Some(record) = accepted {
         image.not_older_than(record.version, &record.digest)?;
@@ -118,34 +97,44 @@ pub(super) fn check_for_create(store: &Store, image: &ImageDescriptor) -> Result
     if image.local {
         return Ok(());
     }
-    check(image, read_accepted(store)?.as_ref())
+    #[cfg(luna_test)]
+    if image.repository.starts_with("127.0.0.1:") {
+        return check(image, read_accepted(store)?.as_ref(), None);
+    }
+    check(image, read_accepted(store)?.as_ref(), compiled_baseline()?.as_ref().map(|b| &b.image))
 }
 
-fn accept(store: &Store, bytes: &[u8], key: &str, version: u32) -> Result<ImageDescriptor, String> {
-    let image = authenticate(bytes, key)?;
+fn accept_candidate(
+    store: &Store,
+    bytes: &[u8],
+    key: &str,
+    version: u32,
+    baseline: Option<&ImageDescriptor>,
+) -> Result<ImageDescriptor, String> {
+    let (claims, envelope) = image_claims::authenticate(bytes, key)?;
+    let image = descriptor(claims)?;
     if version != image.image_version {
         return Err("the signed environment image version does not match the channel tag".into());
     }
     let accepted = read_accepted(store)?;
-    check(&image, accepted.as_ref())?;
+    check(&image, accepted.as_ref(), baseline)?;
     // Drop unauthenticated whitespace before embedding the envelope in
     // the journal. Otherwise JSON escaping can exceed the journal's bound.
-    let envelope: Envelope = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let envelope = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
-    if !accepted.is_some_and(|r| r.envelope == envelope) {
-        let record = Accepted { version, digest: image.digest.clone(), envelope };
-        store.replace(STATE, &serde_json::to_vec(&record).map_err(|e| e.to_string())?)?;
-    }
+    persist(store, &image, envelope, accepted.as_ref())?;
     Ok(image)
 }
 
-fn parse_tag(text: &str) -> Result<u32, String> {
-    let number = text.strip_prefix("env-v").ok_or("invalid environment image channel tag")?;
-    number.parse::<u32>().ok().filter(|n| *n != 0 && n.to_string() == number).ok_or("invalid environment image channel version".into())
+fn persist(store: &Store, image: &ImageDescriptor, envelope: String, previous: Option<&Accepted>) -> Result<(), String> {
+    if !previous.is_some_and(|r| r.version == image.image_version && r.digest == image.digest && r.envelope == envelope) {
+        let record = Accepted { version: image.image_version, digest: image.digest.clone(), envelope };
+        store.replace(STATE, &serde_json::to_vec(&record).map_err(|e| e.to_string())?)?;
+    }
+    Ok(())
 }
 
 fn refresh(root: &Path) -> Result<ImageDescriptor, String> {
-    let key = IMAGE_KEY.ok_or("environment image updates are disabled because this Luna build has no image signing key")?;
+    let baseline = compiled_baseline()?.ok_or("environment image updates are disabled because this Luna build has no image signing key")?;
     let agent = crate::http::Agent::new(crate::http::Timeouts {
         connect: Duration::from_secs(3),
         read: Duration::from_secs(5),
@@ -159,10 +148,10 @@ fn refresh(root: &Path) -> Result<ImageDescriptor, String> {
         response.bytes(limit)
     };
     let pointer = get(CHANNEL, 32)?;
-    let version = parse_tag(std::str::from_utf8(&pointer).map_err(|e| e.to_string())?.trim_end_matches('\n'))?;
+    let version = image_claims::parse_tag(std::str::from_utf8(&pointer).map_err(|e| e.to_string())?.trim_end_matches('\n'))?;
     let envelope = get(&format!("{RELEASES}/env-v{version}/{ASSET}"), MAX)?;
     // Network reads do not hold the lock. A late response cannot lower the floor.
-    accept(&Store::open(root)?, &envelope, key, version)
+    accept_candidate(&Store::open(root)?, &envelope, &baseline.source.public_key, version, Some(&baseline.image))
 }
 
 /// Run on a blocking worker. Reports a refused update without hiding it
@@ -180,29 +169,33 @@ pub(crate) fn for_creation() -> Result<ImageDescriptor, String> {
         Err(error) => {
             crate::log::info("environment-image", &error);
             let store = Store::open(&root)?;
-            let accepted = read_accepted(&store)?;
-            offline(accepted.as_ref(), IMAGE_KEY, BASELINE).map_err(|why| format!("{error}; {why}"))
+            offline(&store, compiled_baseline()?).map_err(|why| format!("{error}; {why}"))
         }
     }
 }
 
-fn offline(accepted: Option<&Accepted>, key: Option<&str>, baseline: Option<(u32, &str)>) -> Result<ImageDescriptor, String> {
-    let cached = accepted.and_then(|record| {
-        let image = authenticate(record.envelope.as_bytes(), key?).ok()?;
-        (image.image_version == record.version && image.digest == record.digest && check(&image, Some(record)).is_ok()).then_some(image)
+fn offline(store: &Store, baseline: Option<VerifiedBaseline>) -> Result<ImageDescriptor, String> {
+    let baseline = baseline.ok_or("this Luna build has no published baseline environment image")?;
+    let accepted = read_accepted(store)?;
+    let cached = accepted.as_ref().and_then(|record| {
+        let image = authenticate(record.envelope.as_bytes(), &baseline.source.public_key).ok()?;
+        (image.image_version == record.version
+            && image.digest == record.digest
+            && check(&image, Some(record), Some(&baseline.image)).is_ok())
+        .then_some(image)
     });
     if let Some(image) = cached {
         return Ok(image);
     }
-    let (version, hash) = baseline.ok_or("this Luna build has no published baseline environment image")?;
-    let image = ImageDescriptor::from_verified_manifest(REPOSITORY, hash, version, PLATFORM)?;
-    check(&image, accepted)?;
-    Ok(image)
+    check(&baseline.image, accepted.as_ref(), None)?;
+    // Baselines advance the same high-water mark, even without network access.
+    persist(store, &baseline.image, baseline.source.envelope, accepted.as_ref())?;
+    Ok(baseline.image)
 }
 
 #[cfg(all(luna_test, windows))]
 pub(super) fn fixture(root: &Path, envelope: &[u8], key: &str, version: u32, port: u16) -> Result<ImageDescriptor, String> {
-    let mut image = accept(&Store::open(root)?, envelope, key, version)?;
+    let mut image = accept_candidate(&Store::open(root)?, envelope, key, version, None)?;
     // A disposable loopback registry transports the signed fixture digest.
     // The signed claim must still name the production repository exactly.
     image.repository = format!("127.0.0.1:{port}/env-luna");
@@ -212,6 +205,8 @@ pub(super) fn fixture(root: &Path, envelope: &[u8], key: &str, version: u32, por
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use image_claims::{parse_tag, MIN_ENV_IMAGE_VERSION};
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use serde_json::{json, Value};
 
@@ -242,6 +237,16 @@ mod tests {
     fn verify(c: &Value) -> Result<ImageDescriptor, String> {
         let (body, key) = signed(c);
         authenticate(&body, &key)
+    }
+
+    fn accept(store: &Store, bytes: &[u8], key: &str, version: u32) -> Result<ImageDescriptor, String> {
+        accept_candidate(store, bytes, key, version, None)
+    }
+
+    fn baseline(version: u32, value: char) -> VerifiedBaseline {
+        let (body, key) = signed(&claims(version, value));
+        let source = image_claims::prepare(&format!("env-v{version}"), &body, &key).unwrap();
+        VerifiedBaseline { image: authenticate(source.envelope.as_bytes(), &source.public_key).unwrap(), source }
     }
 
     #[test]
@@ -337,15 +342,46 @@ mod tests {
 
     #[test]
     fn offline_baseline_cannot_undo_a_previously_accepted_update() {
-        let older = hash('a');
-        let baseline = Some((906, older.as_str()));
-        assert_eq!(offline(None, None, baseline).unwrap().digest, older);
-        assert!(offline(None, None, None).unwrap_err().contains("no published baseline"));
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        assert!(offline(&store, None).unwrap_err().contains("no published baseline"));
         let (body, key) = signed(&claims(907, 'b'));
-        let record = Accepted { version: 907, digest: hash('b'), envelope: String::from_utf8(body).unwrap() };
-        assert_eq!(offline(Some(&record), Some(&key), baseline).unwrap().digest, record.digest);
-        // After key rotation the untrusted envelope can't lower the floor.
-        assert!(offline(Some(&record), None, baseline).unwrap_err().contains("roll back"));
+        accept(&store, &body, &key, 907).unwrap();
+        assert_eq!(offline(&store, Some(baseline(906, 'a'))).unwrap().digest, hash('b'));
+    }
+
+    #[test]
+    fn selecting_an_offline_baseline_persists_its_floor_across_app_downgrades() {
+        let root = tempfile::tempdir().unwrap();
+        let latest = baseline(908, 'b');
+        assert_eq!(offline(&Store::open(root.path()).unwrap(), Some(latest)).unwrap().digest, hash('b'));
+        let store = Store::open(root.path()).unwrap();
+        let old = baseline(907, 'a');
+        let record = read_accepted(&store).unwrap().unwrap();
+        assert_eq!((record.version, record.digest), (908, hash('b')));
+        assert!(accept_candidate(&store, old.source.envelope.as_bytes(), &old.source.public_key, 907, Some(&old.image))
+            .unwrap_err()
+            .contains("roll back"));
+        assert_eq!(offline(&store, Some(old)).unwrap().digest, hash('b'));
+    }
+
+    #[test]
+    fn baseline_preparation_checks_compatibility_and_keeps_all_claims() {
+        let mut c = claims(909, 'c');
+        c["min_luna"] = json!("999.1.0");
+        let (incompatible, key) = signed(&c);
+        assert!(image_claims::prepare("env-v909", &incompatible, &key).unwrap_err().contains("requires Luna"));
+        c["min_luna"] = json!("0.1.0");
+        c["signed_at"] = json!(0);
+        let (untimed, _) = signed(&c);
+        assert!(image_claims::prepare("env-v909", &untimed, &key).unwrap_err().contains("signing time"));
+        c["signed_at"] = json!(123);
+        let (valid, _) = signed(&c);
+        assert!(image_claims::prepare("env-v910", &valid, &key).unwrap_err().contains("baseline tag"));
+        let prepared = image_claims::prepare("env-v909", &valid, &key).unwrap();
+        let raw: Value = serde_json::from_str(&prepared.envelope).unwrap();
+        let payload = STANDARD.decode(raw["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&payload).unwrap(), c);
     }
 
     #[test]

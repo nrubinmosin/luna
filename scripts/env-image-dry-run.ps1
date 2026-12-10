@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Out,
     [string]$MinLuna = (Get-Content "$PSScriptRoot/../docker/env-luna/min-luna.txt" -Raw).Trim(),
-    [string]$OpenSsl = 'openssl'
+    [string]$OpenSsl = 'openssl',
+    [switch]$RecipeOnly
 )
 . "$PSScriptRoot/env-image-verify.ps1"
 $nonce = [guid]::NewGuid().ToString('n')
@@ -11,6 +12,7 @@ $tag = "env-luna:$name"
 $work = New-Item -ItemType Directory -Path (Join-Path $Out $name)
 $metadata = Join-Path $work.FullName 'metadata.json'
 $manifest = Join-Path $work.FullName $EnvImageAsset
+$badContext = Join-Path $work.FullName 'bad-snapshot'
 $id = $null
 try {
     $build = @('buildx', 'build', '--platform', $EnvImagePlatform, '--provenance=false', '--sbom=false', '--load',
@@ -31,12 +33,34 @@ try {
         throw 'The attestation subject is not the loaded platform manifest'
     }
     Test-EnvImageRecipe $tag $name
-    Assert-EnvImageSubject @{
-        predicateType = 'https://slsa.dev/provenance/v1'
-        subject = @(@{ name = $EnvImageRepository; digest = @{ sha256 = $digest.Substring(7) } })
-    } $digest
     & "$PSScriptRoot/env-image-manifest.ps1" -Tag env-v1 -Digest $digest -MinLuna $MinLuna -Out $manifest -Throwaway -OpenSsl $OpenSsl
-    Write-Output "Dry run verified manifest subject $EnvImageRepository@$digest; nothing published or attested"
+    if (!$RecipeOnly) {
+        # This public OCI fixture was attested by its own release workflow.
+        # Use the same Sigstore and subject checks as signing, but never run
+        # the fixture image or give its issuer access to the release key.
+        Assert-EnvImageAttestation 'ghcr.io/tekmora/diallak' 'tekmora/diallak' `
+            'tekmora/diallak/.github/workflows/release-image.yml' 'refs/tags/v0.1.1' `
+            '2470b87c680300a986e44d7557473482925f38b3' 'sha256:65aacd457c9df4cd331c7ad356e9410ee241e188b36feb9d76b2b26eb2fa4e01'
+        Write-Output 'Verified independent OCI build provenance with gh'
+
+        # An authentic signed index from a different snapshot is not the
+        # pinned one. Simulate that mismatch against the real APT build.
+        New-Item -ItemType Directory -Path $badContext | Out-Null
+        $recipe = "$PSScriptRoot/../docker/env-luna"
+        foreach ($file in @('Dockerfile', 'entrypoint.sh', 'init-volume.sh', 'install-core.sh', 'inrelease.sha256')) {
+            Copy-Item -LiteralPath (Join-Path $recipe $file) -Destination $badContext
+        }
+        $pins = Join-Path $badContext 'inrelease.sha256'
+        $pinned = Get-Content -LiteralPath $pins -Raw
+        [IO.File]::WriteAllText($pins, ($pinned -creplace '\A[0-9a-f]{64}', ('0' * 64)))
+        $badBuild = docker buildx build --platform $EnvImagePlatform --provenance=false --sbom=false --progress plain $badContext 2>&1
+        if ($LASTEXITCODE -eq 0 -or ($badBuild -join "`n") -cnotmatch 'trixie_InRelease: FAILED') {
+            $badBuild | Out-Host
+            throw 'The build did not reject the mismatched signed Debian index'
+        }
+        Write-Output 'Rejected the mismatched signed Debian index before installing packages'
+    }
+    Write-Output "Dry run verified local manifest $EnvImageRepository@$digest; nothing published or attested"
 } finally {
     if ($id) {
         $observed = docker image inspect --format '{{.Id}}' $tag
@@ -46,5 +70,11 @@ try {
         } else { Write-Warning "Did not remove unconfirmed Docker image $tag ($id)" }
     }
     Remove-Item -LiteralPath $metadata, $manifest -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $badContext) {
+        foreach ($file in @('Dockerfile', 'entrypoint.sh', 'init-volume.sh', 'install-core.sh', 'inrelease.sha256')) {
+            Remove-Item -LiteralPath (Join-Path $badContext $file) -ErrorAction SilentlyContinue
+        }
+        Remove-Item -LiteralPath $badContext
+    }
     Remove-Item -LiteralPath $work.FullName
 }

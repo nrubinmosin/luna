@@ -31,13 +31,27 @@ function Get-EnvImageDigest([string]$MetadataPath) {
     $digest
 }
 
-function Assert-EnvImageSubject($Statement, [string]$Digest) {
+function Assert-EnvImageSubject($Statement, [string]$Digest, [string]$Repository = $EnvImageRepository) {
     Assert-EnvImageDigest $Digest
     $subject = @($Statement.subject)
     if ($Statement.predicateType -cne 'https://slsa.dev/provenance/v1' -or $subject.Count -ne 1 -or
-        $subject[0].name -cne $EnvImageRepository -or $subject[0].digest.sha256 -cne $Digest.Substring(7)) {
+        $subject[0].name -cne $Repository -or $subject[0].digest.sha256 -cne $Digest.Substring(7)) {
         throw 'The verified provenance has the wrong subject'
     }
+}
+
+function Assert-EnvImageAttestation(
+    [string]$Repository, [string]$SourceRepo, [string]$Workflow, [string]$SourceRef, [string]$Commit, [string]$Digest
+) {
+    Assert-EnvImageDigest $Digest
+    if ($Commit -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Expected the release source commit SHA' }
+    $proof = gh attestation verify "oci://$Repository@$Digest" --repo $SourceRepo `
+        --signer-workflow $Workflow --source-ref $SourceRef `
+        --source-digest $Commit --deny-self-hosted-runners --format json
+    if ($LASTEXITCODE) { throw 'Environment image provenance verification failed' }
+    $verified = $proof | ConvertFrom-Json -NoEnumerate
+    if (-not $verified.Count) { throw 'No verified environment image provenance' }
+    foreach ($result in $verified) { Assert-EnvImageSubject $result.verificationResult.statement $Digest $Repository }
 }
 
 function Assert-EnvImageProvenance([string]$Tag, [string]$Commit, [string]$Digest) {
@@ -56,13 +70,7 @@ function Assert-EnvImageProvenance([string]$Tag, [string]$Commit, [string]$Diges
     if ($LASTEXITCODE) { throw 'Could not inspect the registry image configuration' }
     $config = $config | ConvertFrom-Json
     if ($config.os -cne 'linux' -or $config.architecture -cne 'amd64') { throw 'Wrong registry image platform' }
-    $proof = gh attestation verify "oci://$reference" --repo $EnvImageSource `
-        --signer-workflow "$EnvImageSource/.github/workflows/env-image.yml" --source-ref "refs/tags/$Tag" `
-        --source-digest $Commit --deny-self-hosted-runners --format json
-    if ($LASTEXITCODE) { throw 'Environment image provenance verification failed' }
-    $verified = $proof | ConvertFrom-Json -NoEnumerate
-    if (-not $verified.Count) { throw 'No verified environment image provenance' }
-    foreach ($result in $verified) { Assert-EnvImageSubject $result.verificationResult.statement $Digest }
+    Assert-EnvImageAttestation $EnvImageRepository $EnvImageSource "$EnvImageSource/.github/workflows/env-image.yml" "refs/tags/$Tag" $Commit $Digest
 }
 
 function Test-EnvImageAdvance([string]$Current, [string]$Candidate) {

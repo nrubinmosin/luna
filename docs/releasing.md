@@ -313,11 +313,14 @@ Assert-ReleaseSignature <folder> 1.2.3            # -Pubkey <old key> for a brid
 Run this from the checkout of the release being verified. It verifies both
 signatures. The optional old bridge key applies only to the installer, while
 the Linux signature is always checked against that checkout's embedded key.
+
 ## Releasing the Docker environment image
 
 The `env-v<N>` series is separate from Luna's app releases. `N` is a
 positive decimal `u32` without leading zeroes. The workflow pins the Debian
-base and signed package snapshot. It publishes and tests a **single
+base and the exact HTTPS snapshot `InRelease` hashes for all three suites.
+APT still verifies their signatures and the package checksums. The build
+checks the pinned hashes before installing any package. It publishes and tests a **single
 `linux/amd64` platform manifest**, not a manifest index or a Docker config ID.
 The same GHCR digest identifies the provenance subject, the signed
 descriptor, and the engine pull and create reference. GHCR retention must
@@ -374,6 +377,9 @@ Once the workflow is on the default branch, a branch dispatch of
 `env-image.yml` uses only a throwaway signing key and
 makes no package, GitHub attestation, environment deployment, or release.
 Local rehearsal uses `./scripts/env-image-dry-run.ps1 -Out test-build`.
+It verifies an independently published OCI provenance fixture with `gh`
+and proves that a mismatched Debian index pin prevents package installation.
+It never executes or publishes the external OCI fixture.
 
 ```sh
 git tag -a env-v1 origin/master -m "Luna environment image 1"
@@ -384,44 +390,59 @@ gh run list --workflow env-image.yml --branch env-v1
 The build job has Contents read and Packages write. Attest has Contents
 read, Attestations write, and OIDC. Sign has Contents, Packages and
 Attestations read, plus the protected key only after approval. Before
-approving, inspect the tag/commit, the pinned recipe, and the digest from the
-build job. The signer uses only runner tools and the sparse-checked-out
+approving, fetch `master` and the tag, resolve the tag to the same commit
+printed by the verify job, and confirm it is on reviewed `master` history.
+Open the **exact workflow and both signing scripts at that SHA**. Do not
+approve code only reviewed on a moving branch. Also review the recipe,
+snapshot pins, and the digest printed by the build job.
+
+```powershell
+git fetch origin master --tags
+if ($LASTEXITCODE) { throw 'Could not fetch release source' }
+$commit = git rev-parse "$tag^{commit}"
+if ($LASTEXITCODE -or $commit -cne $reviewedSha) { throw 'Tag does not match the reviewed run' }
+git merge-base --is-ancestor $commit origin/master
+if ($LASTEXITCODE) { throw 'The tagged commit is not on reviewed master history' }
+foreach ($file in @('.github/workflows/env-image.yml', 'scripts/env-image-manifest.ps1', 'scripts/env-image-verify.ps1')) {
+    git show "${commit}:$file"
+    if ($LASTEXITCODE) { throw "Cannot inspect $file at the tagged commit" }
+}
+```
+
+Set `$tag` to the image tag and `$reviewedSha` to the verify job's full
+commit SHA. The signer uses only runner tools and the sparse-checked-out
 signing scripts. It checks the registry digest, platform, and verified
 provenance bound to this repository, workflow, tag and commit before signing.
 Publish has Contents write alone. It never uses the private key, and
-publishes a numbered prerelease with `--latest=false`. A stale run that
-finishes after the pointer has advanced does not publish. The app's
+publishes each numbered prerelease with `--latest=false`, even if a newer
+run completed first. A stale run cannot move the pointer backward. The app's
 `releases/latest/download/latest.json` channel is unchanged.
 
 Use the signed asset from the numbered release and the operator's public key
-to verify it. This PowerShell 7 example runs from the repo in a fresh
-`test-build` verification directory and uses OpenSSL 3. Set `$number` to the
-image release number.
+to verify it. Run the PowerShell 7 example from the **target app version's
+checkout**, with that app's final version set in Cargo. The preparation
+script uses the same Rust claim checks as that app, including its image
+floor, `min_luna`, and the required signing time.
 
 ```powershell
 $number = 1
 $tag = "env-v$number"
 New-Item -ItemType Directory test-build/image-verify | Out-Null
 gh release download $tag --repo nrubinmosin/luna --pattern environment-image.json --dir test-build/image-verify
-$pub = [Convert]::FromBase64String((Get-Content /private/env-image-public.b64 -Raw).Trim())
-$dir = (Resolve-Path test-build/image-verify).Path
-$envelope = Get-Content "$dir/environment-image.json" -Raw | ConvertFrom-Json
-$body = [Convert]::FromBase64String($envelope.payload)
-[IO.File]::WriteAllBytes("$dir/message", [byte[]]([Text.Encoding]::ASCII.GetBytes("Luna environment-image v1`n") + $body))
-[IO.File]::WriteAllBytes("$dir/signature", [Convert]::FromBase64String($envelope.signature))
-[IO.File]::WriteAllBytes("$dir/public.der", [byte[]]([Convert]::FromHexString('302A300506032B6570032100') + $pub))
-openssl pkeyutl -verify -pubin -keyform DER -inkey "$dir/public.der" -rawin -in "$dir/message" -sigfile "$dir/signature"
-if ($LASTEXITCODE) { throw 'Descriptor signature failed' }
-$claims = [Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json
-if ($claims.schema -ne 1 -or $claims.purpose -cne 'environment-image' -or $claims.version -ne $number -or
-    $claims.repository -cne 'ghcr.io/nrubinmosin/env-luna' -or $claims.platform -cne 'linux/amd64') { throw 'Wrong descriptor' }
+if ($LASTEXITCODE) { throw 'Could not download the numbered descriptor' }
+./scripts/env-image-baseline.ps1 -Tag $tag -Asset test-build/image-verify/environment-image.json `
+    -PublicKey /private/env-image-public.b64 -Out test-build/image-verify/image-baseline.json
+$prepared = Get-Content test-build/image-verify/image-baseline.json -Raw | ConvertFrom-Json
+$envelope = $prepared.envelope | ConvertFrom-Json
+$claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($envelope.payload)) | ConvertFrom-Json
 . ./scripts/env-image-verify.ps1
 $commit = git rev-parse "$tag^{commit}"
 Assert-EnvImageProvenance $tag $commit $claims.digest
 $claims
 ```
 
-The locator branch's `env-image.txt` must name the published tag. If release
+The locator branch's `env-image.txt` must name the highest published tag
+that has advanced the channel. If release
 upload succeeds but the pointer write fails, verify the existing signed
 asset and its provenance as above. Read the current pointer and its blob
 SHA with `gh api 'repos/nrubinmosin/luna/contents/env-image.txt?ref=environment-image-channel'`.
@@ -431,23 +452,25 @@ Contents PUT with the current `-f sha=<blob SHA>` and
 rerun it with different bytes, or move the pointer backwards. A read or
 write conflict calls for a fresh read and comparison.
 
-For the first app build that offers environments, set `IMAGE_KEY` to the
-verified public key and `BASELINE` to `Some((N, "sha256:..."))` in
-`src-tauri/src/environments/image.rs`. Check the image version is at least
-`MIN_ENV_IMAGE_VERSION`. Without a published baseline and a key, this
-checkout does not choose an unofficial image. Subsequent app releases keep
-a compiled known-good baseline at or above the floor. If discovery is
-unavailable, Luna uses that baseline or, if a newer version was already
-accepted, its cached signed descriptor. Offline creation still needs that
-image to be present in the engine.
+For the first app build that offers environments, copy the prepared
+`test-build/image-verify/image-baseline.json` into
+`src-tauri/src/environments/image-baseline.json` after verification. The
+file embeds the public key and whole signed descriptor, preserving all
+claims. Commit it with the app release. Without one, this checkout does not
+choose an unofficial image. Subsequent app releases keep a compiled
+known-good baseline at or above the floor. If discovery is unavailable,
+Luna uses its baseline or, if a newer version was already accepted, the
+cached compatible descriptor. Selecting the baseline also advances the
+local high-water mark. Offline creation still needs the selected image in
+the engine.
 
 ### Rotate or recover the image key
 
 Generate a replacement with the same bootstrap commands. Change only the
 `env-release` secret and public variable. Publish a **higher** image tag
 under the replacement key with `min_luna` set to the upcoming app version.
-Verify it, then ship that Luna app version through the normal app updater
-with its new `IMAGE_KEY` and verified `BASELINE`. Older apps refuse the new
+Verify and prepare it as above, then ship that Luna app version through the
+normal app updater with the new prepared baseline file. Older apps refuse the new
 signature and stay on their baseline or verified cache. The newer app
 never deletes its anti-rollback state to force a downgrade. If the old key
 was stolen, revoke it promptly and investigate affected installations before

@@ -72,9 +72,10 @@ The host image selector authenticates the numbered descriptor before it
 reads the image claims. A separate locator names candidate releases only.
 Under the provisioner's lock, Luna atomically records the highest accepted
 version and its signed descriptor in `docker-environments/image-selection.json`.
-New creation can use the compiled baseline offline unless that would roll
-back an accepted image. In that case it needs the last verified compatible
-descriptor or a valid newer one.
+New creation can use the compiled signed baseline offline unless that would
+roll back an accepted image. In that case it needs the last verified
+compatible descriptor or a valid newer one. Choosing the baseline writes
+the same high-water record before returning it, even offline.
 
 The provisioner pulls and creates from the exact authenticated
 `repository@digest`, with no implicit pull at create time. The daemon must
