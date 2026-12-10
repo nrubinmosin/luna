@@ -77,6 +77,11 @@ impl Process {
 }
 
 impl RelayStop {
+    #[cfg(all(luna_test, windows))]
+    pub(super) fn open(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     pub(super) fn close(&self) {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(process) = slot.take() {

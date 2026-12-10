@@ -974,6 +974,8 @@ pub(super) fn exit_word(id: &str, generation: u64, code: Option<u32>) {
 pub(super) fn say_exit(generations: &mut std::collections::HashMap<String, u64>, id: &str, generation: u64, code: Option<u32>) {
     generations.remove(id);
     crate::agents::session_exited(id, code);
+    #[cfg(all(luna_test, target_os = "linux"))]
+    crate::environments::acceptance_test::exit(id, code);
     crate::emit::to_ui("pty://exit", PtyExit { id, code, generation });
     #[cfg(test)]
     said::note(&format!("exit {id}"));

@@ -316,6 +316,12 @@ the Linux signature is always checked against that checkout's embedded key.
 
 ## Releasing the Docker environment image
 
+Production image signing and publishing are release-time setup. Until the
+image key, protected `env-release` environment, GHCR publication, and
+verified baseline are in place, release builds fail closed on environments.
+The loopback acceptance fixtures and the local signing dry run do not
+exercise production signing or publication.
+
 The `env-v<N>` series is separate from Luna's app releases. `N` is a
 positive decimal `u32` without leading zeroes. The workflow pins the Debian
 base and the exact HTTPS snapshot `InRelease` hashes for all three suites.

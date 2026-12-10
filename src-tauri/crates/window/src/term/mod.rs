@@ -328,6 +328,16 @@ pub struct TermPane {
 }
 
 impl TermPane {
+    #[cfg(luna_test)]
+    pub(crate) fn fixture_contains(&self, marker: &str) -> bool {
+        use alacritty_terminal::grid::Dimensions;
+        let term = self.parser.term.lock();
+        let grid = term.grid();
+        let history = grid.history_size().min(512) as i32;
+        (-history..grid.screen_lines() as i32)
+            .any(|line| (0..grid.columns()).map(|col| grid[Line(line)][Column(col)].c).collect::<String>().contains(marker))
+    }
+
     pub fn new(models: Models, spec: SessionSpec, window: &mut Window, cx: &mut Context<Self>) -> TermPane {
         Self::with_scope(models, spec, None, window, cx)
     }

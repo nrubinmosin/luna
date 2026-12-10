@@ -912,7 +912,18 @@ Windows shares are reachable. The guest's pre-tool guard asks for
 confirmation before an outside-work bind on either backend.
 That protection depends on the provider's CLI hook
 coverage. It does not cover direct socket use or Docker commands hidden
-inside scripts the guard does not see.
+inside scripts the guard does not see. Host services reachable through
+`host.docker.internal` are also outside this guard. A filtering Docker API
+proxy is planned in [#171](https://github.com/nrubinmosin/luna/issues/171).
+
+The [acceptance case](../testing.md#docker-environment-acceptance) uses one
+throwaway test window, signed test fixtures on a loopback registry, and a
+networkless Compose service. It matches run labels and immutable Docker
+create receipts again at cleanup, admits only idle maintenance on its
+published guest, and does not pass `--force` for workload or management
+removal. It retains named volumes because the engine supplies no ID-based
+conditional removal. This is not a defense against a concurrent engine
+client or a way to trust guest-writable volume contents.
 
 ### B9. Host image selector to the environment channel and registry
 
@@ -923,7 +934,7 @@ independent of B6's app-latest endpoint and precedes B8's engine checks.
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |
-| S, T, E | A registry, locator, or app signature substitutes image code | mitigated: bounded envelope, separate compiled Ed25519 key and signing domain, signature checked before claims, one exact repository/platform, schema and Luna floor. Pull and create by the signed platform manifest digest. Check the registry-qualified digest and OS/architecture on image inspect, and the engine's immutable image ID and requested reference before starting the container. A build without the image key only uses its compiled baseline, when provisioned. |
+| S, T, E | A registry, locator, or app signature substitutes image code | mitigated: bounded envelope, separate compiled Ed25519 key and signing domain, signature checked before claims, one exact repository/platform, schema and Luna floor. Pull and create by the signed platform manifest digest. Check the registry-qualified digest and OS/architecture on image inspect, and the engine's immutable image ID and requested reference before starting the container. Release builds with no authenticated baseline fail closed. The separate Linux core asset also binds purpose, exact app version, filename and target under B6. |
 | T, R | Build output or an unrelated attestation reaches the signing key | mitigated: package-write build and OIDC provenance jobs have no signing key. The protected tag-only sign job runs no build code. It checks out the reviewed source SHA, reads the registry manifest/config, and checks verified SLSA provenance against the exact subject, repository, workflow, tag and commit before it signs. Publish has contents write alone. |
 | T | The package mirror replays an older signed Debian index during the image build | mitigated: HTTPS, APT's Debian signature checks, and exact snapshot `InRelease` hashes verified for all suites before package installation. |
 | T, D | A stale publish, replay, interrupted update, or concurrent Luna process rolls back the image | mitigated: the publisher retains numbered releases independently of order. The pointer advances only to larger tags and compares the previous blob SHA. The whole baseline descriptor uses the same target-version claim checks as downloaded descriptors. Selecting it offline and accepting remote candidates both advance the private version and digest floor atomically under the same lock used at create time. Equal version with a different digest and invalid state fail closed. |

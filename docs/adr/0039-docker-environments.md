@@ -91,10 +91,10 @@ engine's socket for Docker inside it.
   migrate images, containers, or volumes, and Luna will not adopt
   resources from a different engine.
 - **Environment.** The user names it. Luna creates the container and the
-  volume `<name>-luna` from one shared image, `env-luna`. The window lists
-  environments in Settings with their state. New chat asks whether a chat runs
-  natively or in an environment, and the chat list groups chats by
-  environment.
+  volume `<name>-luna` from one shared image, `env-luna`. In Settings the
+  window attaches to **This PC** or one named environment at a time. New
+  chat and workspace state belong to that target. Switching leaves the old
+  target's sessions running.
 - **Image.** Debian 13 slim, chosen for glibc: the user's Node, Python and Go
   toolchains and native packages expect it. It carries:
   - the base tools: `git`, `curl`, `ca-certificates`, `ripgrep`, `procps`,
@@ -117,38 +117,43 @@ engine's socket for Docker inside it.
   - `home` for the user's caches and toolchains, installed per user, e.g.
     with `mise`;
   - `luna`: Luna's data dir with its Linux exe, managed CLIs, accounts and
-    library copy.
+    guest-local library, initialized from Luna's shipped defaults.
 
-  Luna copies its own Linux exe in and updates it, so the core inside always
-  matches the window. A user who needs more system packages builds on
-  `FROM env-luna`.
+  The host authenticates the separate Linux executable from the matching
+  release before installation. Attach checks version, build fingerprint, and
+  environment identity without replacing a mismatched core. Image update
+  recreates the owned container only after guest idle admission, preserving
+  the volume. A failed recreation rolls back or shows recovery. Core refresh
+  is explicit and requires an idle guest even if the image stays current.
 - **Container.** It runs as `agent` (uid 1000) with group `0` for the engine
   socket. No capabilities, and no host bind mounts beyond the socket.
 - **Guarding the socket.** Sessions in an environment, and only they, get a
   pre-tool hook from the core inside it. It stops a shell command that would:
-  - bind-mount a host path;
+  - bind-mount a path outside the environment's `work` tree;
   - start a privileged container, or add capabilities or devices;
   - use the host's network or PID namespace;
   - change or remove a container, network, volume or image that the
-    environment did not create (Luna labels what it creates).
+    environment does not own (workloads need explicit resource labels).
 
-  The hook asks for confirmation where the CLI's hooks can ask. Where they
-  can only block, its message tells the session to get the operator's
-  explicit yes and retry. Sessions are not told that they run in an
+  Interactive Claude asks in its CLI. Codex and headless uses block until
+  the operator allows one exact retry in Luna, bound to the session,
+  operation, and expiry. Sessions are not told that they run in an
   environment or what lies behind the socket: the hook enforces the rule, and
   what a session does not know about the host, hostile content in its context
   cannot use. Native sessions get no hook.
-- **Link.** The window runs `docker exec -i -u agent <name>-luna luna relay`.
+- **Link.** The window runs `docker exec -i -u agent` by inspected container
+  ID with the absolute guest executable and `relay`, without a TTY.
   The relay connects to the core's endpoint under the existing peer admission
   ([ADR-0021](0021-core-endpoint-by-os-identity.md)), starting the core if none
-  runs, and copies frames both ways. The host never listens.
-- **First slice.**
-  - Luna creates and starts an environment, copies its exe in and attaches
-    the window to the core inside.
-  - An account is signed in inside the environment.
-  - It is accepted when Claude Code and Codex both start interactively,
-    resize, make a real Luna MCP call, run a compose project with a bind
-    mount, survive a lost link, reattach with scrollback and exit cleanly.
+  runs, and copies frames both ways. The host never listens. The window
+  bounds and allowlists guest messages, binds work to the active attachment,
+  and does not perform host desktop actions on a guest's behalf.
+- **Acceptance.** The [Docker Desktop test](../testing.md#docker-environment-acceptance)
+  uses fake CLIs with real PTYs, hooks, MCP, a Compose bind, relay recovery,
+  helpers, and volume-preserving recreation. Real CLI hook behavior and
+  guest authentication have a separate, operator-driven procedure. Test
+  fixtures do not exercise production signing. Release environments remain
+  disabled until the production image channel and baseline are provisioned.
 
 ## Consequences
 
@@ -165,31 +170,16 @@ engine's socket for Docker inside it.
   runs, not those a script it starts runs (a Makefile calling `docker run`).
   It stops a model's mistake, not a session steered by hostile content
   (prompt injection). Containers can also reach services on the host's
-  loopback.
-  Rootless Podman remains the option if this risk becomes unacceptable.
-  See [Docker Desktop's backend comparison](https://docs.docker.com/desktop/features/vmm/).
-- **Owed in the window.** Work it now does on local files moves behind core
-  commands, so it can act on a remote core:
-  - CLI install and refresh, and account settings sync
-    (`native.rs:848-852`);
-  - account listing and defaults, trust, library editing, folder pickers
-    (`native.rs`, `native/panels.rs`, `native/dialogs.rs`);
-  - path equality and paste quoting, which follow the core's OS.
-- **Owed in the link.** A versioned protocol, a stable environment identity,
-  and reconnect without replacing a running core inside. Discovery, the server
-  pid check and fingerprint-based replacement now assume locality
-  (`corelink.rs`, `coreproc.rs`, `peer/`).
-- **Owed in security.** The threat model gets the environment as a trust
-  boundary:
-  - guest events bounded and allowlisted on the host;
-  - no route from a guest to host file opens, updates or power actions;
-  - power may keep the host awake for guest work, never shut it down;
-  - the socket's reach, recorded as accepted.
+  loopback through `host.docker.internal`. Accepted limits include direct
+  socket and obfuscated calls, shell profiles changing execution context,
+  same-UID approval forgery, and the engine's full-ID-to-name fallback if a
+  concurrent client removes an inspected object. Guest-writable volume
+  data is not host authority. See [the threat model](../security/threat-model.md).
+- **Host isolation is later work.** A filtering Docker API proxy is tracked
+  in [#171](https://github.com/nrubinmosin/luna/issues/171) for the next wave.
+  Rootless Podman remains a separate engine option.
 - **Later.** A core-only build without GTK, to save 170 MB. Other environment
   kinds (SSH, WSL) through the same relay over another command. Docker on Linux
   and macOS hosts, which the same image serves.
-- **Unproven.**
-  - Codex login inside the environment (device code);
-  - the TUI through `docker exec` in ConPTY;
-  - the library's delivery into the volume;
-  - whether Codex's hooks can ask rather than only block.
+- **Not in the first wave.** Simultaneous core aggregation, choosing a target
+  in New chat, cross-target grouping, and host account or library sync.

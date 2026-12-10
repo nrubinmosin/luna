@@ -195,6 +195,10 @@ pub fn handle(caller: &str, body: &str) -> Option<Value> {
             if call_out.call.canceled() {
                 return None;
             }
+            #[cfg(all(luna_test, target_os = "linux"))]
+            if params["name"] == "luna_session_list" && r["isError"] != true {
+                crate::environments::acceptance_test::mcp(caller);
+            }
             Ok(r)
         }
         _ => Err((-32601, format!("method not found: {method}"))),

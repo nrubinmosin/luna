@@ -214,6 +214,14 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     .collect();
                 log::warn!("drive: terms {said:?}");
             }
+            #[cfg(luna_test)]
+            "term-marker" => {
+                if !rest.is_empty() && rest.len() <= 96 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-')) {
+                    let board = view.read(cx).board.read(cx);
+                    let found = board.terminal_in(0, cx).is_some_and(|p| p.read(cx).fixture_contains(rest));
+                    log::warn!("drive: term-marker {rest} present {found}");
+                }
+            }
             "close" => window.remove_window(),
             "panels" => log::warn!("drive: {}", crate::panels::describe(cx)),
             "dialogs" => log::warn!("drive: {}", crate::dialogs::describe(cx)),

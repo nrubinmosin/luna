@@ -27,6 +27,9 @@ selects where Luna runs sessions. **This PC** is always available as a
 selection, including when Docker Desktop is down. To add an environment,
 enter a name and choose **Create**, then choose **Attach** on its row.
 Each environment keeps its own accounts and projects in a Docker volume.
+It does not share Windows account credentials or synchronize the host
+library. Release builds do not offer environments until Luna ships a
+verified baseline for the production image channel.
 
 The window shows one target at a time. Switching does not stop sessions
 on the old target. To return to them, select that target again. If Luna
@@ -164,3 +167,10 @@ in Luna's confirmation dialog. **Allow once** gives that session 30 seconds
 to retry. If a helper finished normally after being blocked, ask the same
 helper to retry in its next turn. Approval does not run the command or
 approve a modified command or another chat.
+
+This guard is not a Docker sandbox. Programs using the socket directly,
+including scripts, are not checked command by command. The engine can reach
+other containers and host services. On WSL 2 it can mount files from every
+Windows drive, and on Docker VMM it can mount the configured shares.
+Luna supports both backends. Filtering access at the engine API is planned
+in [#171](https://github.com/nrubinmosin/luna/issues/171).

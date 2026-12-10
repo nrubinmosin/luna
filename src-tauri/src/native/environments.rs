@@ -193,8 +193,17 @@ pub(super) fn progress_for(generation: u64, args: Value) -> Result<Value, String
 #[cfg(luna_test)]
 fn create_fixture(name: EnvironmentName) -> Result<(), String> {
     use crate::environments::{artifact, ImageDescriptor};
-    let image = std::env::var("LUNA_TEST_ENVIRONMENT_IMAGE").map_err(|_| "Set LUNA_TEST_ENVIRONMENT_IMAGE to the test image ID")?;
-    let image = ImageDescriptor::local_test_image(&image)?;
+    let local_image = || {
+        let image = std::env::var("LUNA_TEST_ENVIRONMENT_IMAGE").map_err(|_| "Set LUNA_TEST_ENVIRONMENT_IMAGE to the test image ID")?;
+        ImageDescriptor::local_test_image(&image)
+    };
+    #[cfg(windows)]
+    let image = match std::env::var("LUNA_TEST_SIGNED_CREATION") {
+        Ok(port) => crate::environments::provision_test::creation_fixture(port.parse().map_err(|_| "Invalid fixture registry port")?, 1)?,
+        Err(_) => local_image()?,
+    };
+    #[cfg(not(windows))]
+    let image = local_image()?;
     let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), "linux-x86_64")?;
     Driver::new()?.create(name, &image, &core)?;
     Ok(())
