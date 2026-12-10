@@ -185,6 +185,10 @@ function Invoke-Switch {
     }
     function Start-Chat([string]$Path, [int]$Account) {
         Drive @("dialog new-chat $Path", "newchat account $Account")
+        # Native fixture files live under this checkout's test-build. The
+        # normal default offers a worktree there, which the fixture must not
+        # ask the provider to create.
+        if ($Path -ceq $nativeWork) { Drive @('newchat worktree') }
         Expect-Drive 'dialogs' 'new-chat up.*can create true'
         Drive @('newchat create')
     }
