@@ -401,3 +401,25 @@ Luna needs no extra grant for Claude Code helpers.
 | 0.172.0 | text steered into a turn while a tool runs: `wait_agent`'s description says "The wait also ends early when new user input is steered into the active turn"; code mode's `exec` cells and `exec_command` hand control back to the model at their yield (`yield_time_ms`; `exec`'s default from `default_exec_yield_time_ms`, `write_stdin`'s "Defaults to 10000 ms"), the command running on as a background terminal. A `write_stdin` poll may wait up to `background_terminal_max_timeout` (300000 ms by default); whether a steer cuts that short was not found. Read in the binary's strings, not run live | a send's `behindTool` is for a Claude Code helper alone, whose stream-json input waits for the tool call under way to end (2.1.332: a send behind a long Bash call or subagent waited for it); a Codex helper's steer waits for a yield, not for the command or subagent |
 | 0.172.0 | No idle compaction: the binary has no setting or notice for one. Its compaction runs at `auto_compact_token_limit` (or `floor(0.9·W)`), on `/compact`, and after a turn with a positive `model_post_turn_compact_threshold_percent`. Read in the binary's strings | Nothing changes. The context reading follows the rollout's token counts across a compaction |
 | 0.172.0 | skills a curated plugin brings stay hidden by `[[skills.config]]` `name = "<plugin>:<skill>"`, `enabled = false` in the account's `config.toml`: a helper on an account that turns off `pages:*`, `sites:*`, `work-pets:*` and `openai-templates:*` listed none of them, only the system skills (`imagegen`, `openai-docs`, `skill-creator`, `skill-installer`), the folder's and the library's. Seen live, 2026-12-01, checking whether Claude Code's renamed browser skill (2.1.333) had a Codex counterpart | nothing |
+
+### Docker guard hook probe (Windows)
+
+Marker commands on disposable Windows accounts established the pre-execution
+contract. This probe did not exercise the Linux guest.
+
+- Claude Code 2.1.325 and 2.1.340 ran a synchronous `PreToolUse` hook for
+  `Bash` with matcher `Bash|PowerShell`. An exit-zero JSON
+  `hookSpecificOutput` with `hookEventName: "PreToolUse"` and
+  `permissionDecision: "ask"` opened the native prompt in interactive default,
+  auto, and bypass modes. The marker was not written before approval. In
+  `-p`, the same decision denied with its reason and offered no prompt.
+  `deny` and exit 2 blocked in both surfaces. A separate native `PowerShell`
+  tool call was not tested.
+- Codex 0.169.0 and 0.175.0 called the shell tool `Bash`, even when it ran
+  PowerShell. A `PreToolUse` matcher of `Bash` with its exact `hooks.state`
+  grant ran before the marker in the TUI, `exec`, and app-server, including
+  app-server code mode. Exit-zero JSON `deny` and legacy
+  `decision: "block"` blocked, with the reason reaching the model.
+  `ask`, `approve`, and bare `allow` did not stop the command. Exit 2
+  blocked only with a reason on stderr. On Windows the floor hook launcher
+  needed `; exit $LASTEXITCODE` to propagate that exit status.

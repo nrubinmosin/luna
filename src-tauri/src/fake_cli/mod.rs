@@ -325,7 +325,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         }
         helper::claude(account, &cwd, &args)?;
     } else if provider == Provider::Codex && args.first().is_some_and(|a| a == "app-server") {
-        helper::codex(account, &cwd)?;
+        helper::codex(account, &cwd, &args)?;
     } else {
         interactive::run(provider, account, &cwd, &args)?;
     }

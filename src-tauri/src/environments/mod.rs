@@ -1,5 +1,6 @@
 pub(crate) mod artifact;
 pub(crate) mod driver;
+pub(crate) mod guard;
 mod process;
 #[cfg(luna_test)]
 pub(crate) mod provision_test;

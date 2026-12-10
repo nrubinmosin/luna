@@ -54,6 +54,10 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
             registry.status("busy")?;
         }
         let result = match line {
+            "guard-inventory" => format!("LUNA-FAKE-GUARD inventory {}", if config.guard.is_some() { "present" } else { "absent" }),
+            #[cfg(target_os = "linux")]
+            "guard-fixture" | "guard-pass" | "guard-retry" | "guard-replay" | "guard-other" | "guard-wrong-chat" | "guard-long-pass"
+            | "guard-long-other" => config.guard_fixture(provider, false, cwd, line)?,
             "size" => {
                 let (rows, cols) = dimensions()?;
                 format!("LUNA-FAKE-SIZE {rows}x{cols}")
@@ -89,17 +93,24 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
     Ok(())
 }
 
-struct Config {
+pub(super) struct Config {
     hook: Option<String>,
     mcp: Option<String>,
+    guard: Option<String>,
 }
 
 impl Config {
-    fn load(provider: Provider, args: &[String]) -> Result<Self> {
+    pub(super) fn load(provider: Provider, args: &[String]) -> Result<Self> {
         match provider {
             Provider::Claude => {
                 let settings: Value = flag(args, "--settings")
-                    .map(|file| fs::read(file).map_err(|_| "cannot read Claude launch settings"))
+                    .map(|value| {
+                        if value.starts_with('{') {
+                            Ok(value.as_bytes().to_vec())
+                        } else {
+                            fs::read(value).map_err(|_| "cannot read Claude launch settings")
+                        }
+                    })
                     .transpose()?
                     .map(|bytes| serde_json::from_slice(&bytes))
                     .transpose()?
@@ -115,25 +126,38 @@ impl Config {
                     .then(|| server["url"].as_str().map(str::to_owned))
                     .flatten();
                 let hook = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().map(str::to_owned);
-                Ok(Self { hook, mcp })
+                let guard = settings["hooks"]["PreToolUse"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|group| group["matcher"] == "Bash|PowerShell")
+                    .and_then(|group| group["hooks"][0]["command"].as_str())
+                    .map(str::to_owned);
+                Ok(Self { hook, mcp, guard })
             }
             Provider::Codex => {
                 let mut hook = None;
+                let mut guard = None;
+                let mut guard_grant = None;
                 let mut mcp = None;
                 let mut bearer = false;
                 for arg in args.windows(2).filter(|a| a[0] == "-c").map(|a| &a[1]) {
                     let Some((key, value)) = arg.split_once('=') else { continue };
-                    if !matches!(key, "hooks.UserPromptSubmit" | "mcp_servers.luna.url" | "mcp_servers.luna.bearer_token_env_var") {
+                    if !matches!(
+                        key,
+                        "hooks.UserPromptSubmit"
+                            | "hooks.PreToolUse"
+                            | "hooks.state"
+                            | "mcp_servers.luna.url"
+                            | "mcp_servers.luna.bearer_token_env_var"
+                    ) {
                         continue;
                     }
                     let doc = format!("v={value}").parse::<DocumentMut>().map_err(|_| "invalid Codex launch config")?;
                     match key {
-                        "hooks.UserPromptSubmit" => {
-                            hook = doc
-                                .get("v")
-                                .and_then(Item::as_array)
-                                .and_then(|a| a.get(0))
-                                .and_then(|v| v.as_inline_table())
+                        "hooks.UserPromptSubmit" | "hooks.PreToolUse" => {
+                            let group = doc.get("v").and_then(Item::as_array).and_then(|a| a.get(0)).and_then(|v| v.as_inline_table());
+                            let command = group
                                 .and_then(|t| t.get("hooks"))
                                 .and_then(|v| v.as_array())
                                 .and_then(|a| a.get(0))
@@ -141,14 +165,99 @@ impl Config {
                                 .and_then(|t| t.get("command"))
                                 .and_then(|v| v.as_str())
                                 .map(str::to_owned);
+                            if key == "hooks.UserPromptSubmit" {
+                                hook = command;
+                            } else if group.and_then(|g| g.get("matcher")).and_then(|m| m.as_str()) == Some("Bash") {
+                                guard = command;
+                            }
+                        }
+                        "hooks.state" => {
+                            let key = crate::codex::hooks::trust_key("pre_tool_use", cfg!(windows));
+                            guard_grant = doc["v"]
+                                .as_inline_table()
+                                .and_then(|state| state.get(&key))
+                                .and_then(|grant| grant.as_inline_table())
+                                .and_then(|grant| grant.get("trusted_hash"))
+                                .and_then(|hash| hash.as_str())
+                                .map(str::to_owned);
                         }
                         "mcp_servers.luna.url" => mcp = doc["v"].as_str().map(str::to_owned),
                         _ => bearer = doc["v"].as_str() == Some("LUNA_MCP_TOKEN"),
                     }
                 }
-                Ok(Self { hook, mcp: mcp.filter(|_| bearer) })
+                if guard.as_ref().is_some_and(|command| guard_grant.as_deref() != Some(&crate::codex::hooks::guard_hash(command))) {
+                    return Err("fake Codex did not receive the exact Docker guard grant".into());
+                }
+                Ok(Self { hook, mcp: mcp.filter(|_| bearer), guard })
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn guard_fixture(&self, provider: Provider, helper: bool, cwd: &Path, fixture: &str) -> Result<String> {
+        use crate::environments::guard::{self, Mode, URL_ENV};
+        for marker in [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME] {
+            if std::env::var_os(marker).is_some() {
+                return Err("a provider inherited a core-only startup marker".into());
+            }
+        }
+        let mode = match (provider, helper) {
+            (Provider::Claude, false) => Mode::ClaudeChat,
+            (Provider::Claude, true) => Mode::ClaudeHelper,
+            (Provider::Codex, _) => Mode::Codex,
+        };
+        let configured = self.guard.as_deref().ok_or("missing Docker guard hook")?;
+        if !guard::fake_check_command(configured, mode) {
+            return Err("fake CLI will only run Luna's generated Docker guard hook".into());
+        }
+        let long;
+        let command = match fixture {
+            "guard-pass" | "guard-wrong-chat" => "printf fake",
+            "guard-long-pass" | "guard-long-other" => {
+                let exe = if fixture == "guard-long-pass" { "printf" } else { "docker guard-fixture" };
+                long = format!("{exe} {}", "x".repeat(9000));
+                &long
+            }
+            "guard-other" => "docker guard-other-fixture",
+            _ => "docker guard-fixture",
+        };
+        let chat = std::env::var("LUNA_SESSION_ID")?;
+        let mut url = std::env::var(URL_ENV)?;
+        if !loopback(&url, |p| {
+            p.strip_prefix("docker-guard/")
+                .and_then(|s| s.split_once('/'))
+                .is_some_and(|(id, key)| id == chat && key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+        }) {
+            return Err("fake Docker guard needs its own loopback URL".into());
+        }
+        if fixture == "guard-wrong-chat" {
+            let port = url.strip_prefix("http://127.0.0.1:").and_then(|s| s.split_once('/')).ok_or("no guard port")?.0.to_owned();
+            let token = url.rsplit_once('/').ok_or("no guard token")?.1;
+            url = format!("http://127.0.0.1:{port}/docker-guard/fake-wrong-chat/{token}");
+        }
+        let mut child = Command::new("/usr/bin/timeout")
+            .args(["10", "/bin/sh", "-c", configured])
+            .env(URL_ENV, url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let sent = child.stdin.take().ok_or("no Docker guard input").and_then(|mut pipe| {
+            json_line(&mut pipe, &json!({"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":cwd,"tool_input":{"command":command}}))
+                .map_err(|_| "cannot send Docker guard input")
+        });
+        let result = child.wait_with_output()?;
+        sent?;
+        let allowed = hook_decision(provider, result.status.code(), &result.stdout)?;
+        let reply: Value = serde_json::from_slice(&result.stdout)?;
+        let action = if reply["hookSpecificOutput"]["permissionDecision"] == "ask" {
+            "ask"
+        } else if allowed {
+            "pass"
+        } else {
+            "deny"
+        };
+        Ok(format!("LUNA-FAKE-GUARD {action} {fixture}"))
     }
 }
 

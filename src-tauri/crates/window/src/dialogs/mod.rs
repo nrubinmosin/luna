@@ -18,6 +18,7 @@ mod create;
 mod delete;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
+mod docker_guard;
 pub(crate) mod helpers;
 mod new_chat;
 pub mod rows;
@@ -67,6 +68,7 @@ pub mod cmd {
     pub const BACKGROUND_PROMOTE: &str = "background_promote";
     pub const BACKGROUND_PROMOTED: &str = "background_promoted";
     pub const BACKGROUND_TRANSCRIPT: &str = "background_transcript";
+    pub const DOCKER_GUARD_ANSWER: &str = "docker_guard_answer";
     /// `{}`: what the record of the run before says of how it ended, or null
     /// when it ended by itself: `{ reason, at, log }`.
     pub const CRASH_REPORT: &str = "crash_report";
@@ -91,6 +93,7 @@ pub mod cmd {
         BACKGROUND_PROMOTE,
         BACKGROUND_PROMOTED,
         BACKGROUND_TRANSCRIPT,
+        DOCKER_GUARD_ANSWER,
         CRASH_REPORT,
         RESTART_WINDOW,
     ];
@@ -114,6 +117,7 @@ pub(crate) enum Dialog {
     Delete(Entity<DeleteChat>),
     Helpers(Entity<HelpersView>),
     Crash(Entity<CrashView>),
+    DockerGuard(Entity<docker_guard::View>),
 }
 
 impl Dialog {
@@ -123,6 +127,7 @@ impl Dialog {
             Dialog::Delete(v) => v.clone().into(),
             Dialog::Helpers(v) => v.clone().into(),
             Dialog::Crash(v) => v.clone().into(),
+            Dialog::DockerGuard(v) => v.clone().into(),
         }
     }
 
@@ -132,6 +137,7 @@ impl Dialog {
             Dialog::Delete(_) => "delete",
             Dialog::Helpers(_) => "helpers",
             Dialog::Crash(_) => "crash",
+            Dialog::DockerGuard(_) => "docker-guard",
         }
     }
 }
@@ -147,6 +153,8 @@ pub struct DialogLayer {
     before: Option<WeakFocusHandle>,
     /// The chat the Delete up asks about.
     deleting: Option<String>,
+    window: gpui::AnyWindowHandle,
+    docker_asks: std::collections::VecDeque<(std::time::Instant, docker_guard::Ask)>,
 }
 
 /// The window's layer, for whoever opens a dialog from outside its views.
@@ -188,7 +196,15 @@ impl DialogLayer {
             }
         })
         .detach();
-        DialogLayer { models, open: None, focus: cx.focus_handle(), before: None, deleting: None }
+        DialogLayer {
+            models,
+            open: None,
+            focus: cx.focus_handle(),
+            before: None,
+            deleting: None,
+            window: window.window_handle(),
+            docker_asks: Default::default(),
+        }
     }
 
     pub fn shown(&self) -> Option<&'static str> {
@@ -248,6 +264,20 @@ impl DialogLayer {
         self.show(Dialog::Crash(dialog), window, cx);
     }
 
+    fn next_docker_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.is_some() {
+            return;
+        }
+        while let Some((at, ask)) = self.docker_asks.pop_front() {
+            if at.elapsed() < std::time::Duration::from_secs(90) {
+                let (models, layer) = (self.models.clone(), cx.weak_entity());
+                let view = cx.new(|_| docker_guard::View::new(models, layer, ask));
+                self.show(Dialog::DockerGuard(view), window, cx);
+                break;
+            }
+        }
+    }
+
     /// Takes the dialog down, at once: what asks first has asked already. The
     /// keyboard goes back to the terminal it belongs in; from a Delete whose
     /// chat is still listed (Esc, Cancel), back where it was before, while
@@ -271,6 +301,7 @@ impl DialogLayer {
             }
         }
         cx.notify();
+        self.next_docker_ask(window, cx);
     }
 
     /// Esc: the dialog says whether it may go (a list open, a chat being made).
@@ -278,7 +309,7 @@ impl DialogLayer {
         let go = match &self.open {
             Some(Dialog::NewChat(v)) => v.update(cx, |v, cx| v.may_close(cx)),
             Some(Dialog::Helpers(v)) => v.update(cx, |v, cx| v.may_close(cx)),
-            Some(Dialog::Delete(_) | Dialog::Crash(_)) => true,
+            Some(Dialog::Delete(_) | Dialog::Crash(_) | Dialog::DockerGuard(_)) => true,
             None => false,
         };
         if go {
@@ -294,6 +325,23 @@ impl DialogLayer {
             _ => {}
         }
     }
+}
+
+pub(crate) fn docker_ask(payload: serde_json::Value, cx: &mut App) {
+    let Ok(ask) = serde_json::from_value::<docker_guard::Ask>(payload) else { return };
+    if !ask.bounded() {
+        return;
+    }
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+    let handle = layer.read(cx).window;
+    let _ = handle.update(cx, |_, window, cx| {
+        layer.update(cx, |l, cx| {
+            if l.docker_asks.len() < 32 {
+                l.docker_asks.push_back((std::time::Instant::now(), ask));
+                l.next_docker_ask(window, cx);
+            }
+        });
+    });
 }
 
 /// The helpers popover: `chat`'s helpers, or all of them, in the bottom
@@ -538,6 +586,10 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                         window,
                         cx,
                     )
+                }),
+                "docker-guard" => layer.update(cx, |l, cx| {
+                    l.docker_asks.push_back((std::time::Instant::now(), docker_guard::sample()));
+                    l.next_docker_ask(window, cx);
                 }),
                 _ => layer.update(cx, |l, cx| l.close(window, cx)),
             }

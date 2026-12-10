@@ -134,6 +134,24 @@ fn a_deferred_picker_result_cannot_cross_to_another_target(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+#[cfg(debug_assertions)]
+fn docker_approval_needs_an_explicit_click_for_the_displayed_command(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));
+    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
+    d.settle();
+    assert_eq!(d.name(), Some("docker-guard"));
+    d.cx.dispatch_action(super::Confirm);
+    d.settle();
+    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
+    d.click("docker-guard-allow");
+    let called = d.calls(cmd::DOCKER_GUARD_ANSWER);
+    assert_eq!(called.len(), 1);
+    assert_eq!(called[0]["command"], "docker stop shared-db");
+    assert_eq!(called[0]["session"], "c-parser");
+    assert_eq!(called[0]["allow"], true);
+}
+
+#[gpui::test]
 fn ctrl_n_opens_the_dialog_on_what_the_accounts_settings_say(cx: &mut TestAppContext) {
     let mut d = open(cx);
     assert_eq!(d.name(), None);

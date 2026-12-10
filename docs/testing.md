@@ -121,6 +121,24 @@ The smoke checks the list's authenticated caller, rejects swapped live
 tokens, and observes accepted and rejected hook deliveries at the hub.
 Continuing in the fake after a status hook does not prove delivery.
 
+The focused Linux smoke reads the driver's ID and volume markers against a
+private fixture volume after the native checks. It runs both providers'
+real guard hook configuration in a
+pane and in a helper without Luna MCP tools. The fakes report the guard
+decision without running the proposed command. The smoke checks Claude's
+native ask in chat and sign-in panes, rejected chat credentials, and denial,
+exact retry, and replay refusal through the window's core command. For both
+helper providers, it approves after the denied turn exits and retries in
+the next turn. The Linux gate runs the same integration test. To run it
+alone, use `./scripts/linux-check.ps1 -Filter both_fake_providers_run_the_guard`.
+This is not a real-provider Linux capability test. The Docker Desktop
+Provision case also checks an own-work bind and an outside bind against the
+real startup markers, without executing either proposed command.
+
+The scripts gate also runs a PowerShell native child as an argv recorder.
+It checks that a splat can deliver more arguments than it occupies in the
+shell text. No recorded command is sent to Docker.
+
 ## Fuzzing
 
 Luna reads both CLIs' transcripts, and a prompt-injected agent decides much of

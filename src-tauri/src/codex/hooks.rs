@@ -131,22 +131,51 @@ pub(crate) fn append_trust(args: &mut Vec<String>, state: &toml_edit::InlineTabl
 /// The `-c` overrides that give a chat Luna's hooks and trust each of them:
 /// one `hooks.<Event>` per event, then one `hooks.state` table naming them
 /// all, as a later `-c` of the same key would replace the whole table.
-pub(crate) fn status_hook_args(curl: &str, windows: bool, mut state: toml_edit::InlineTable) -> Vec<String> {
-    let command = command(curl, windows);
+#[cfg(test)]
+pub(crate) fn status_hook_args(curl: &str, windows: bool, state: toml_edit::InlineTable) -> Vec<String> {
+    args_with_guard(Some(curl), windows, state, None)
+}
+
+pub(crate) fn args_with_guard(curl: Option<&str>, windows: bool, mut state: toml_edit::InlineTable, guard: Option<&str>) -> Vec<String> {
     let mut args = Vec::new();
-    for (event, label, timeout) in EVENTS {
-        let mut handler = toml_edit::InlineTable::new();
-        handler.insert("type", "command".into());
-        handler.insert("command", command.as_str().into());
-        handler.insert("timeout", (timeout as i64).into());
-        let mut group = toml_edit::InlineTable::new();
-        group.insert("hooks", toml_edit::Value::Array([toml_edit::Value::InlineTable(handler)].into_iter().collect()));
-        let groups: toml_edit::Array = [toml_edit::Value::InlineTable(group)].into_iter().collect();
-        args.extend(["-c".to_string(), format!("hooks.{event}={groups}")]);
-        trust(&mut state, &trust_key(label, windows), trusted_hash(label, &command, timeout));
+    if let Some(curl) = curl {
+        let command = command(curl, windows);
+        for (event, label, timeout) in EVENTS {
+            hook_arg(&mut args, event, None, &command, timeout);
+            trust(&mut state, &trust_key(label, windows), trusted_hash(label, &command, timeout));
+        }
+    }
+    if let Some(command) = guard {
+        let timeout = crate::environments::guard::TIMEOUT;
+        let matcher = crate::environments::guard::Mode::Codex.matcher();
+        let label = "pre_tool_use";
+        hook_arg(&mut args, "PreToolUse", Some(matcher), command, timeout);
+        trust(&mut state, &trust_key(label, windows), guard_hash(command));
     }
     append_trust(&mut args, &state);
     args
+}
+
+pub(crate) fn guard_hash(command: &str) -> String {
+    identity_hash(serde_json::json!({
+        "event_name": "pre_tool_use",
+        "matcher": crate::environments::guard::Mode::Codex.matcher(),
+        "hooks": [{ "async": false, "command": command, "timeout": crate::environments::guard::TIMEOUT, "type": "command" }],
+    }))
+}
+
+fn hook_arg(args: &mut Vec<String>, event: &str, matcher: Option<&str>, command: &str, timeout: u64) {
+    let mut handler = toml_edit::InlineTable::new();
+    handler.insert("type", "command".into());
+    handler.insert("command", command.into());
+    handler.insert("timeout", (timeout as i64).into());
+    let mut group = toml_edit::InlineTable::new();
+    if let Some(matcher) = matcher {
+        group.insert("matcher", matcher.into());
+    }
+    group.insert("hooks", toml_edit::Value::Array([toml_edit::Value::InlineTable(handler)].into_iter().collect()));
+    let groups: toml_edit::Array = [toml_edit::Value::InlineTable(group)].into_iter().collect();
+    args.extend(["-c".to_string(), format!("hooks.{event}={groups}")]);
 }
 
 #[cfg(test)]
@@ -228,6 +257,33 @@ mod tests {
                     Some(trusted_hash(label, &command(curl, windows), timeout).as_str())
                 );
             }
+        }
+    }
+
+    #[test]
+    fn docker_guard_joins_status_and_project_grants_or_runs_alone() {
+        let project_key = "/project/.codex/hooks.json:stop:0:0";
+        for curl in [Some(UNIX_CURL), None] {
+            let mut project = toml_edit::InlineTable::new();
+            trust(&mut project, project_key, "sha256:project".into());
+            let args = args_with_guard(curl, false, project, Some("/guest/luna docker-guard codex"));
+            let values: Vec<&str> = args.iter().skip(1).step_by(2).map(String::as_str).collect();
+            assert_eq!(values.len(), if curl.is_some() { EVENTS.len() + 2 } else { 2 });
+            let handler = values[values.len() - 2].strip_prefix("hooks.PreToolUse=").unwrap();
+            let doc: toml_edit::DocumentMut = format!("v = {handler}").parse().unwrap();
+            assert_eq!(doc["v"][0]["matcher"].as_str(), Some("Bash"));
+            assert_eq!(doc["v"][0]["hooks"][0]["command"].as_str(), Some("/guest/luna docker-guard codex"));
+            let grant = values.last().unwrap().strip_prefix("hooks.state=").unwrap();
+            let doc: toml_edit::DocumentMut = format!("v = {grant}").parse().unwrap();
+            let grants = doc["v"].as_inline_table().unwrap();
+            assert_eq!(grants.len(), if curl.is_some() { EVENTS.len() + 2 } else { 2 });
+            assert!(grants.contains_key(project_key));
+            let key = "/<session-flags>/config.toml:pre_tool_use:0:0";
+            let entry = grants.get(key).unwrap().as_inline_table().unwrap();
+            assert_eq!(
+                entry.get("trusted_hash").unwrap().as_str().unwrap(),
+                "sha256:8f57f3a6234726d2237d512d145ec39ff0788bfb473829842d495ad341d84ade"
+            );
         }
     }
 

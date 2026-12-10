@@ -115,6 +115,13 @@ $steps = @(
         }
     }
     @{
+        Name  = 'Docker guard native argv fixture'
+        Group = 'scripts'
+        Run   = {
+            Invoke-Checked 'Docker guard native argv fixture' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/docker-guard-argv.test.ps1') }
+        }
+    }
+    @{
         Name  = 'third-party components listed'
         Group = 'scripts'
         Run   = {

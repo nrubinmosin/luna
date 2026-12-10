@@ -340,6 +340,7 @@ impl PropertyScrub {
 fn secret_env(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     key == crate::codex::hooks::HOOK_URL_ENV
+        || key == crate::environments::guard::URL_ENV
         || ["TOKEN", "API_KEY", "SECRET", "PASSWORD", "CREDENTIAL", "HEADER", "AUTHORIZATION", "KEY"].iter().any(|k| key.contains(k))
 }
 

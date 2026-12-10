@@ -45,15 +45,16 @@ pub(super) fn claude_stream(account: &Path, cwd: &Path, args: &[String], input: 
                     holding = true;
                     continue;
                 }
+                let answer = fixture_reply(Provider::Claude, args, cwd, &content)?;
                 let mut transcript = transcript::Transcript::open(Provider::Claude, account, cwd, &id, false)?;
-                transcript.turn(&content, ANSWER, frame["uuid"].as_str())?;
+                transcript.turn(&content, &answer, frame["uuid"].as_str())?;
                 json_line(
                     out,
                     &json!({
-                        "type":"assistant","session_id":id,"message":{"role":"assistant","model":MODEL,"content":[{"type":"text","text":ANSWER}]}
+                        "type":"assistant","session_id":id,"message":{"role":"assistant","model":MODEL,"content":[{"type":"text","text":answer}]}
                     }),
                 )?;
-                json_line(out, &json!({"type":"result","subtype":"success","session_id":id,"is_error":false,"result":ANSWER}))?;
+                json_line(out, &json!({"type":"result","subtype":"success","session_id":id,"is_error":false,"result":answer}))?;
                 return Ok(());
             }
             _ => return Err("unsupported Claude fake stream record".into()),
@@ -74,11 +75,16 @@ fn complete(out: &mut impl Write, thread: &str, turn: &str, status: &str) -> Res
     notify(out, "turn/completed", json!({"threadId":thread,"turn":{"id":turn,"status":status,"error":null}}))
 }
 
-pub(super) fn codex(account: &Path, cwd: &Path) -> Result<()> {
-    codex_stream(account, cwd, io::stdin().lock(), &mut io::stdout().lock())
+pub(super) fn codex(account: &Path, cwd: &Path, args: &[String]) -> Result<()> {
+    codex_stream_with_args(account, cwd, args, io::stdin().lock(), &mut io::stdout().lock())
 }
 
+#[cfg(test)]
 pub(super) fn codex_stream(account: &Path, cwd: &Path, input: impl BufRead, out: &mut impl Write) -> Result<()> {
+    codex_stream_with_args(account, cwd, &[], input, out)
+}
+
+fn codex_stream_with_args(account: &Path, cwd: &Path, args: &[String], input: impl BufRead, out: &mut impl Write) -> Result<()> {
     let mut opened: Option<transcript::Transcript> = None;
     let mut pending = None;
     for line in input.lines() {
@@ -134,12 +140,13 @@ pub(super) fn codex_stream(account: &Path, cwd: &Path, input: impl BufRead, out:
                     pending = Some(turn);
                     continue;
                 }
-                t.codex_complete(&turn, ANSWER)?;
+                let answer = fixture_reply(Provider::Codex, args, cwd, prompt)?;
+                t.codex_complete(&turn, &answer)?;
                 notify(
                     out,
                     "item/completed",
                     json!({
-                        "threadId":t.id,"turnId":turn,"item":{"id":uuid(),"type":"agentMessage","text":ANSWER,"phase":"final_answer"}
+                        "threadId":t.id,"turnId":turn,"item":{"id":uuid(),"type":"agentMessage","text":answer,"phase":"final_answer"}
                     }),
                 )?;
                 complete(out, &t.id, &turn, "completed")?;
@@ -170,4 +177,16 @@ pub(super) fn codex_stream(account: &Path, cwd: &Path, input: impl BufRead, out:
         complete(out, &thread.id, &turn, "interrupted")?;
     }
     Ok(())
+}
+
+fn fixture_reply(provider: Provider, args: &[String], cwd: &Path, prompt: &str) -> Result<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(fixture) = prompt.lines().map(str::trim).find(|line| matches!(*line, "guard-fixture" | "guard-retry" | "guard-replay")) {
+        if std::env::var_os("LUNA_MCP_TOKEN").is_some() {
+            return Err("the fake guard helper must not have a Luna MCP token".into());
+        }
+        return interactive::Config::load(provider, args)?.guard_fixture(provider, true, cwd, fixture);
+    }
+    let _ = (provider, args, cwd, prompt);
+    Ok(ANSWER.into())
 }

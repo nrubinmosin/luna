@@ -43,6 +43,8 @@ pub(crate) use screen::{sane_title, session_modes, title_from_prompt, CliTitle, 
 #[cfg(test)]
 pub(crate) use spawn::observe_claude_exit;
 pub(crate) use spawn::{clean_env, finish_spec};
+#[cfg(test)]
+pub(crate) use start::claude_settings_file;
 // Golden starts and the fake execute what a start finds of curl.
 #[cfg(all(test, luna_test))]
 pub(crate) use screen::read_composer;
@@ -51,7 +53,7 @@ pub(crate) use start::codex_hook_curl;
 #[cfg(test)]
 pub(crate) use start::codex_modes;
 pub(crate) use start::{
-    claude_instructions_dir, claude_mcp_file, claude_memory_off, claude_settings_file, codex_git_envs, codex_sandbox_args,
+    claude_instructions_dir, claude_mcp_file, claude_memory_off, claude_settings_file_with_guard, codex_git_envs, codex_sandbox_args,
     codex_sandbox_path, ensure_claude_session, ensure_codex_session, helper_prompt, session_envs, without_note, MCP_TOOL_TIMEOUT_MS,
 };
 

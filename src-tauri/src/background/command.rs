@@ -62,7 +62,7 @@ pub(super) fn command_and_open(
     texts: &crate::library::RoleTexts,
     compact_tokens: Option<u32>,
 ) -> Result<(Command, Option<Value>), String> {
-    let (mut command, open) = build_command(e, id, texts, compact_tokens)?;
+    let (mut command, open) = build_command(e, id, texts, compact_tokens, None)?;
     let Some(open) = open else { return Ok((command, None)) };
     let trust = crate::codex::trust::trust_override(&crate::codex::trust::override_key(&e.spec.folder));
     let response = crate::codex::snapshot::testing::fixture_for(&e.spec.account_path, &command.1, &trust);
@@ -90,6 +90,7 @@ pub(super) fn build_command(
     id: &str,
     texts: &crate::library::RoleTexts,
     compact_tokens: Option<u32>,
+    guard: Option<&crate::environments::guard::Launch>,
 ) -> Result<(Command, Option<CodexOpen>), String> {
     let mut open = None;
     let s = &e.spec;
@@ -97,6 +98,9 @@ pub(super) fn build_command(
     let constraints: Vec<String> = s.constraints.iter().map(|c| c.text.clone()).collect();
     let mut args: Vec<String> = Vec::new();
     let mut envs: Vec<(&'static str, String)> = Vec::new();
+    if let Some(guard) = guard.filter(|_| s.provider == Provider::Claude) {
+        envs.push((crate::environments::guard::URL_ENV, guard.url.clone()));
+    }
     let mut applied = vec![
         Item::Account.with(match s.provider {
             Provider::Claude => format!("CLAUDE_CONFIG_DIR={}", s.account_path),
@@ -194,7 +198,7 @@ pub(super) fn build_command(
             }
             // The skills the library gives sessions where it works and keeps
             // from them, on every turn: each is a process of its own
-            // (library/folders.rs `session_args`). No hooks: its stream says it all.
+            // (library/folders.rs `session_args`). No status hooks: its stream says it all.
             let mut skills = crate::library::session_args(Provider::Claude, &s.account_path, &dir, role);
             // Its role layers, written afresh every turn: an edit reaches it
             // at its next (library/role.rs).
@@ -210,7 +214,7 @@ pub(super) fn build_command(
             if own.is_some() {
                 (skills.memory_off, skills.memory_kept) = crate::pty::claude_memory_off(&luna_dirs, &s.account_path, &dir, own.as_deref());
             }
-            let (settings, holds, _) = crate::pty::claude_settings_file(id, false, &skills, Some(helper), None)?;
+            let (settings, holds, _) = crate::pty::claude_settings_file_with_guard(id, false, &skills, Some(helper), None, guard)?;
             // The folders' skills as a plugin of this helper's own, made afresh
             // every turn (library/session_plugin.rs) once nothing that can
             // refuse the turn is left; a turn whose plugin will not write runs
@@ -1742,7 +1746,7 @@ mod tests {
             }
             assert_eq!(open["params"]["config"]["mcp_servers"]["luna"], luna, "{approval:?} {thread:?}");
         }
-        let ((args, _, _, _), _) = build_command(&e, ID, &crate::library::role_texts(role_of(&e.spec)), None).unwrap();
+        let ((args, _, _, _), _) = build_command(&e, ID, &crate::library::role_texts(role_of(&e.spec)), None, None).unwrap();
         assert!(args.windows(2).any(|pair| pair == ["-c", "features.plugins=false"]));
         e.spec.tools = false;
         e.spec.token = None;

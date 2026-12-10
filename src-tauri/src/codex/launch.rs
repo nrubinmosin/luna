@@ -87,7 +87,15 @@ pub(crate) fn thread_to_resume(id: &str) -> Result<String, String> {
 
 /// The arguments and environment of a Codex chat's start, and what Luna
 /// applied in them (applied.rs); `codex login` takes none of them.
+#[cfg(test)]
 pub(crate) fn chat_args(s: &ChatStart) -> (Vec<String>, Vec<(&'static str, String)>, Vec<Applied>) {
+    chat_args_with_guard(s, None)
+}
+
+pub(crate) fn chat_args_with_guard(
+    s: &ChatStart,
+    guard: Option<&crate::environments::guard::Launch>,
+) -> (Vec<String>, Vec<(&'static str, String)>, Vec<Applied>) {
     let mut args: Vec<String> = vec![];
     let mut envs = vec![("CODEX_HOME", s.account_path.to_string())];
     let mut applied = vec![
@@ -201,12 +209,18 @@ pub(crate) fn chat_args(s: &ChatStart) -> (Vec<String>, Vec<(&'static str, Strin
     }
     // Its status hooks, trusted for this run alone (codex/hooks.rs); the URL
     // in the environment, out of the command line.
-    if let Some((url, curl)) = s.hooks {
-        args.extend(crate::codex::hooks::status_hook_args(curl, cfg!(windows), s.project_hooks.clone()));
+    args.extend(crate::codex::hooks::args_with_guard(
+        s.hooks.map(|(_, curl)| curl),
+        cfg!(windows),
+        s.project_hooks.clone(),
+        guard.map(|g| g.command.as_str()),
+    ));
+    if let Some((url, _)) = s.hooks {
         envs.push((crate::codex::hooks::HOOK_URL_ENV, url.to_string()));
         applied.push(Item::ActivityHooks.with(HOOKS_VALUE));
-    } else {
-        crate::codex::hooks::append_trust(&mut args, &s.project_hooks);
+    }
+    if let Some(guard) = guard {
+        envs.push((crate::environments::guard::URL_ENV, guard.url.clone()));
     }
     if let Some((url, token)) = s.mcp {
         args.extend(mcp_args(url, s.prompt_for_spawn));
