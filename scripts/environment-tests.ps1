@@ -144,11 +144,11 @@ function Checkpoint {
 function Assert-Engine {
     if ((Docker-Checked @('info', '--format', '{{.ID}}')) -cne $engine) { throw 'The Docker engine changed during Provision' }
 }
-function Assert-Container([string]$Id, [string]$EnvironmentId, [string]$Role) {
+function Assert-Container([string]$Id, [string]$EnvironmentId, [string]$Role, [string]$ExpectedImage = $imageId) {
     if ($Id -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid Docker container ID' }
     $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $Id) | ConvertFrom-Json
     if ($c.Id -cne $Id -or $c.Config.Labels.$owner -cne $EnvironmentId -or $c.Config.Labels.$flavor -cne 'test' -or
-        $c.Config.Labels.$roleLabel -cne $Role -or $c.Image -cne $imageId) { throw "Container ownership changed: $Id" }
+        $c.Config.Labels.$roleLabel -cne $Role -or $c.Image -cne $ExpectedImage) { throw "Container ownership changed: $Id" }
     $c
 }
 
@@ -295,7 +295,7 @@ function Invoke-Switch {
                 Drive @("environment update $name")
                 Expect-Drive 'environment state' "Interrupted at the $point checkpoint" 120
                 $rolledBack = Checkpoint
-                if ($rolledBack.record.containerId -cne $id -or $rolledBack.volume_created -cne $entry.volume_created -or $rolledBack.update) {
+                if ($rolledBack.record.containerId -cne $id -or $rolledBack.volume_created -cne $entry.volume_created -or $rolledBack.Contains('update')) {
                     throw "Rollback after $point did not restore the original receipt and volume"
                 }
                 $null = Driver @('status', $entry.record.id)
@@ -305,7 +305,7 @@ function Invoke-Switch {
             Until 'verified replacement' { (Checkpoint).record.imageDigest -ceq $updateDigest } 120
             $updated = Checkpoint
             $after = $updated.record.containerId
-            $null = Assert-Container $after $entry.record.id 'container'
+            $null = Assert-Container $after $entry.record.id 'container' $updateImageId
             $vol = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $volume) | ConvertFrom-Json
             if ($after -ceq $id -or $updated.record.id -cne $entry.record.id -or $vol.CreatedAt -cne $entry.volume_created -or
                 $vol.Labels.$owner -cne $entry.record.id -or $vol.Mountpoint -cne $root -or
@@ -678,20 +678,21 @@ http:
         }
         if (Test-Path -LiteralPath $registry) {
             $entry = Checkpoint
-            $managementName = if ($entry.PSObject.Properties['slot']) { "luna-env-$($entry.slot)$suffix" } else { $volume }
+            $managementName = if ($entry.Contains('slot')) { "luna-env-$($entry.slot)$suffix" } else { $volume }
             $items = @(
-                @{ Name = $managementName; Role = 'container'; Id = $entry.record.containerId; Published = $true },
-                @{ Name = "luna-seed-$($entry.record.id)$suffix"; Role = 'seed'; Id = $entry.seed_id }
+                @{ Name = $managementName; Role = 'container'; Id = $entry.record.containerId; Published = $true; Image = $entry.image_id },
+                @{ Name = "luna-seed-$($entry.record.id)$suffix"; Role = 'seed'; Id = $entry.seed_id; Image = $imageId }
             )
-            if ($entry.PSObject.Properties['update']) {
-                $items += @{ Name = "luna-env-$($entry.update.nonce)$suffix"; Role = 'container'; Id = $entry.update.candidate; Published = $false }
+            if ($entry.Contains('update')) {
+                $items += @{ Name = "luna-env-$($entry.update.nonce)$suffix"; Role = 'container'; Id = $entry.update.candidate;
+                    Published = $false; Image = $entry.update.image_id }
             }
             foreach ($item in $items) {
                 try {
                     $seen = Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "name=^/$($item.Name)$")
                     if (-not $seen) { continue }
                     Assert-RemovalReceipt $item.Id $seen
-                    $c = Assert-Container $item.Id $entry.record.id $item.Role
+                    $c = Assert-Container $item.Id $entry.record.id $item.Role $item.Image
                     if ($c.Name -cne "/$($item.Name)") { throw 'Container name changed' }
                     if ($item.Role -ceq 'container' -and $entry.ready -and $c.State.Running) {
                         if (-not $item.Published -or (Driver @('status', $entry.record.id)).welcome.sessions -ne 0) {
