@@ -85,6 +85,11 @@ Options for Docker inside the environment:
 Take B, with Docker as the environment Luna creates and manages, and the host
 engine's socket for Docker inside it.
 
+- **Host.** Windows x64 with Docker Desktop installed for all users in
+  Program Files and its Linux engine on either Docker VMM or WSL 2. A
+  per-user installation is not supported. A backend switch does not
+  migrate images, containers, or volumes, and Luna will not adopt
+  resources from a different engine.
 - **Environment.** The user names it. Luna creates the container and the
   volume `<name>-luna` from one shared image, `env-luna`. The window lists
   environments in Settings with their state. New chat asks whether a chat runs
@@ -144,14 +149,18 @@ engine's socket for Docker inside it.
   unchanged inside the environment. A session's ordinary work (files, git,
   package installs) cannot touch the host's files or OS. Tests run on the real
   engine with its image cache.
-- **Accepted risk.** Through the socket, a session can still reach every
-  folder in Docker Desktop's file sharing list, and every container on the
-  engine. Only the hook stands in the way. It sees the commands a session
+- **Accepted risk.** Anything holding the socket can reach every container
+  on the engine. WSL 2 shares all Windows drives with the engine and has no
+  File sharing list, so a client holding the socket can bind-mount from any
+  Windows drive. On Docker VMM it can bind-mount only the configured Windows
+  shares. The guard asks for confirmation for any bind outside the
+  environment's own work tree on both backends. It sees the commands a session
   runs, not those a script it starts runs (a Makefile calling `docker run`).
   It stops a model's mistake, not a session steered by hostile content
   (prompt injection). Containers can also reach services on the host's
   loopback.
   Rootless Podman remains the option if this risk becomes unacceptable.
+  See [Docker Desktop's backend comparison](https://docs.docker.com/desktop/features/vmm/).
 - **Owed in the window.** Work it now does on local files moves behind core
   commands, so it can act on a remote core:
   - CLI install and refresh, and account settings sync

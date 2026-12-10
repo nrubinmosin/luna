@@ -89,6 +89,26 @@ Windows test build. The guest handshake must report the window's version
 and fingerprint, which includes the test flavor. A release build cannot
 use this override.
 
+To exercise the internal [Docker environment driver](architecture/docker-environments.md)
+on ordinary-token Windows x64 with local Docker Desktop in Linux mode:
+
+```powershell
+./scripts/test-build.ps1
+./scripts/build-linux-core.ps1 -Test -Out test-build/provision-artifacts
+./scripts/environment-tests.ps1 -Case Provision
+```
+
+The last command stages the matching test executables in a new directory
+under `test-build` and builds the Debian 13 image from `docker/env-luna`.
+It does not launch a window or sign a CLI in. It provisions the longest
+supported test name, checks the real socket, runtime, mounts and guest
+accounts for both providers, and checks that the partial tree, executable
+and management container survive interrupted checkpoints and restart. The
+runner removes fixture containers and the image only by their recorded IDs.
+Docker has no ID-conditional volume removal, so it reports and leaves the
+disposable named volumes in place. Its host evidence stays in
+`test-build/provision-*`.
+
 Write release notes in `changes/<slug>.md` with a lowercase slug and a
 `###` heading such as `### Fixed`, followed by bullets. Use `### None` with
 a line explaining why when a product change needs no note. The scripts group

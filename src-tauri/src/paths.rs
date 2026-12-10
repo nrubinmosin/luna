@@ -101,6 +101,7 @@ const OWN_NAMES: &[&str] = &[
     "codex-cli",
     "core",
     crate::environments::artifact::CACHE,
+    crate::environments::DIRECTORY,
     // Kept by 0.19 and no longer written: still Luna's, so a data folder an
     // update leaves it in is Luna's alone as before.
     "handoffs",

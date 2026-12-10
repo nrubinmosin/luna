@@ -1,0 +1,156 @@
+use super::{digest, hex, EnvironmentRecord, FLAVOR};
+use crate::held::Dir;
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+pub(crate) const DIRECTORY: &str = "docker-environments";
+const REGISTRY: &str = "registry.json";
+const LOCK: &str = "registry.lock";
+const MAX: u64 = 1 << 20;
+// Older journals could have recorded IDs recovered by name. Do not trust
+// those receipts under the create-output-only rule.
+const SCHEMA: u32 = 3;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Entry {
+    pub record: EnvironmentRecord,
+    pub image_id: String,
+    pub core_hash: String,
+    pub volume_created: Option<String>,
+    pub seed_id: Option<String>,
+    pub seeded: bool,
+    pub seed_removed: bool,
+    pub ready: bool,
+    pub recovery: bool,
+}
+
+pub(super) struct Store {
+    dir: Dir,
+    _lock: StoreLock,
+    pub entries: Vec<Entry>,
+}
+
+struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // On Unix a child briefly inherits the file description between
+        // fork and close-on-exec. End the lock here, not when that last
+        // description closes, so a finished operation cannot look busy.
+        let _ = self.0.unlock();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registry {
+    schema: u32,
+    flavor: String,
+    entries: Vec<Entry>,
+}
+
+impl Store {
+    pub fn open(root: &Path) -> Result<Self, String> {
+        Dir::open_itself(root).map_err(|e| e.to_string())?;
+        let path = root.join(DIRECTORY);
+        crate::secret::private_dir(&path).map_err(|e| e.to_string())?;
+        let dir = Dir::open_itself(&path).map_err(|e| e.to_string())?;
+        let lock = crate::secret::open_private(&path.join(LOCK)).map_err(|e| e.to_string())?;
+        // Never block the window on another process's pull or provisioning.
+        lock.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => "another Docker environment operation is in progress".into(),
+            std::fs::TryLockError::Error(e) => e.to_string(),
+        })?;
+        let lock = StoreLock(lock);
+        let entries = Self::load(&dir)?;
+        // Only this registry's interrupted writes, and only while locked.
+        dir.sweep_temps(REGISTRY).map_err(|e| e.to_string())?;
+        Ok(Self { dir, _lock: lock, entries })
+    }
+
+    fn load(dir: &Dir) -> Result<Vec<Entry>, String> {
+        let Some(file) = dir.open_file(REGISTRY).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
+        crate::secret::private_file(&file).map_err(|e| e.to_string())??;
+        let mut bytes = Vec::new();
+        file.take(MAX + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX {
+            return Err("Docker environment registry exceeds its size limit".into());
+        }
+        let registry: Registry = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if registry.schema != SCHEMA || registry.flavor != FLAVOR {
+            return Err("wrong Docker environment registry schema or build flavor".into());
+        }
+        for (i, entry) in registry.entries.iter().enumerate() {
+            let r = &entry.record;
+            if r.volume != r.name.volume()
+                || !digest(&r.image_digest)
+                || (!cfg!(luna_test) && r.image_version == 0)
+                || !digest(&entry.image_id)
+                || !hex(&entry.core_hash, 64)
+                || r.engine_id.is_empty()
+                || r.container_id.as_ref().is_some_and(|id| !hex(id, 64) || !entry.seeded)
+                || entry.seed_id.as_ref().is_some_and(|id| !hex(id, 64) || entry.volume_created.is_none())
+                || (entry.seeded && entry.seed_id.is_none())
+                || (entry.seed_removed && r.container_id.is_none())
+                || (entry.ready && !entry.seed_removed)
+                || registry.entries[..i].iter().any(|e| e.record.id == r.id || e.record.name == r.name)
+            {
+                return Err("invalid Docker environment registry entry".into());
+            }
+        }
+        Ok(registry.entries)
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let bytes = serde_json::to_vec(&Registry { schema: SCHEMA, flavor: FLAVOR.into(), entries: self.entries.clone() })
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX {
+            return Err("Docker environment registry is full".into());
+        }
+        let name = format!("{REGISTRY}.{}.tmp", crate::secret::random_hex(16));
+        let mut file = self.dir.create_new(&name, true).map_err(|e| e.to_string())?;
+        let result = (|| -> io::Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            self.dir.rename(&self.dir, &file, &name, REGISTRY, true)?;
+            #[cfg(unix)]
+            self.dir.sync()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.dir.remove_file(&file, &name);
+        }
+        result.map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_registry_from_the_name_recovery_schema_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let mut file = store.dir.create_new(REGISTRY, true).unwrap();
+        serde_json::to_writer(&mut file, &Registry { schema: 2, flavor: FLAVOR.into(), entries: Vec::new() }).unwrap();
+        drop(file);
+        drop(store);
+        assert_eq!(Store::open(root.path()).err().unwrap(), "wrong Docker environment registry schema or build flavor");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_operation_releases_the_lock_even_with_an_inherited_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let inherited = store._lock.0.try_clone().unwrap();
+        assert!(Store::open(root.path()).is_err());
+        drop(store);
+        assert!(Store::open(root.path()).is_ok());
+        drop(inherited);
+    }
+}

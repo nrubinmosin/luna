@@ -1,0 +1,112 @@
+# Docker environments
+
+[A Docker environment](../adr/0039-docker-environments.md) puts Luna's
+Linux core and its sessions in a container on the local Docker Desktop Linux
+engine. The provisioner is internal. It is not a Settings entry or a way for
+sessions to request arbitrary host Docker commands.
+
+## Host ownership
+
+The driver accepts an environment name made of lowercase letters, digits
+and hyphens, beginning with a letter. It budgets the entire guest socket
+path, not just the Docker name. It derives both the container and the volume
+name as `<name>-luna` (`<name>-luna-test` in the test flavor). A random
+environment ID lasts beyond the lifetime of a particular container. The
+registry in the host Luna data directory records the engine, volume
+creation stamp, container IDs, image identity and provisioning checkpoints.
+It is private, bounded and published atomically under an exclusive lock.
+Listing the registry does not require the engine to be running.
+
+On Windows x64 the driver runs Docker Desktop's CLI from Program Files,
+without elevation, with a fixed local Linux named pipe and an empty Luna
+CLI configuration directory. It does not use `PATH`, the current project's
+directory, the user's current Docker context, or their Docker credentials.
+It rejects another engine or volume layout. The driver validates labels
+for the owning environment ID, flavor and resource role, and uses the
+container's full ID for subsequent operations. Luna journals the full ID
+from its own create response before inspecting, starting or removing that
+container. If it finds a named candidate without that receipt, the journal
+reports **Recovery** and Luna does not adopt, execute or remove it, even
+when its configuration and labels match. An interrupted volume creation
+without a creation stamp likewise cannot adopt a volume already there.
+Earlier unreleased test journals allowed recovery by name and are refused.
+
+Docker VMM and WSL 2 use the same local `dockerDesktopLinuxEngine` pipe. The
+driver checks `docker info` for `OperatingSystem = Docker Desktop`,
+`OSType = linux`, `Architecture = x86_64`, and
+`DockerRootDir = /var/lib/docker`. It pins the nonempty daemon `ID` from
+that response and does not rely on the hostname, kernel version or any
+Docker context field. Changing to a backend with a different daemon ID
+does not make the registry entries usable on the new backend.
+
+## Volume and startup
+
+Luna creates a stopped holder with copy-up disabled and checks the volume
+against the journal while the holder pins it. Only then does Luna start the
+initializer by full container ID. The initializer has no networking or
+engine socket, a read-only root filesystem, and only the capabilities needed
+to prepare the volume for UID and GID 1000. It publishes missing directories
+with mode 0700, checks the tree and does not replace existing entries. An
+interruption can be retried on a partially populated volume. The holder
+stays until the verified management container has its own reference and is
+then removed by ID. The management container mounts the volume at the path Docker
+itself reports, `/var/lib/docker/volumes/<volume>/_data`. This lets the
+engine resolve Compose's bind sources in `work` to the guest's data.
+The volume also holds `home` and `luna`. `HOME` points to `home`
+and the working directory is `work`. Both
+providers use `luna/accounts` regardless of saved account-root settings.
+The guest uses its own library and Luna's shipped defaults.
+The driver supplies `LUNA_DOCKER_ENVIRONMENT` as the environment ID and
+`LUNA_ENVIRONMENT_VOLUME` as the engine-visible volume root. Luna data is
+the `luna` directory directly inside that root. The relay preserves both
+settings for the core, but provider launches drop them.
+
+The container runs as `agent` with supplementary group 0 for the socket,
+all capabilities dropped and no-new-privileges. The only other mount is
+the Docker engine socket. Docker Desktop may report its proxy socket as
+the resolved source. The entrypoint does not change permissions or
+prepare a volume that no longer has the expected tree. A restart is a
+start of the inspected container, not a recreation, migration or install.
+
+The provisioner selects an immutable image ID from the authenticated
+repository digest. The image-manifest source is a later slice, so there is
+no production image picker yet. A test build can instead take the ID of
+a local test image. This route is not compiled into release builds.
+The provisioner streams the verified Linux core bytes to a fixed guest
+installer, checks the staged hash and atomically renames the executable.
+It refuses to overwrite a different executable. Interrupted operations
+can be retried with the same name and inputs. A retry does not remove a
+volume, and an unavailable daemon never means a resource is absent.
+
+Provisioning validates the first relay Welcome against the exact Luna
+version, build fingerprint and flavor. An attachment uses
+`docker exec -i -u agent <container-id> <absolute-path-to-luna> relay`
+without a TTY. The deferred relay launcher rechecks the registry, engine,
+mount and immutable container ID when spawned. It does not install or
+replace the guest executable.
+The caller owns the long-lived relay, including its handshake deadline
+and reaping. The relay checks the local core's OS peer identity inside
+the guest. No host listener or archive extraction is involved.
+
+## Limits
+
+The socket grants the guest real authority over Docker Desktop. Container
+user, capability and mount checks constrain the management container's
+configuration, not what a program can ask the engine to run. The guard
+and the guest-to-window message boundary are separate work. The driver
+does not protect a volume against a different client with full access to
+that same daemon. Volume names, labels and creation timestamps are not
+immutable IDs. An indistinguishable
+replacement before the holder pins the volume cannot be detected from them.
+Holding the volume prevents ordinary removal while the reference exists.
+The CLI pins the local named pipe on every call, but it does not offer a
+transaction tying an engine identity check to the next command across a
+daemon reset. Luna passes the recorded full ID to start, exec and remove.
+[Moby's container lookup](https://github.com/moby/moby/blob/master/daemon/container.go)
+tries the full ID first and, if no container has it, tries an exact name.
+Full IDs are valid container names. If the verified container disappears
+between Luna's inspection and the separate command, the command can act
+on a different container named with that ID. The ownership checks protect
+against accidental collisions and stale state, not against a concurrent
+engine client. That client already has full control of the engine and can
+exec into, stop or remove Luna's containers and act on its volumes directly.

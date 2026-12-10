@@ -44,3 +44,4 @@ src-tauri/vendor/**          -text
 
 # The native window's font goes into the exe byte for byte (font.rs `include_bytes!`).
 src-tauri/crates/window/assets/fonts/*.ttf  binary
+docker/env-luna/*.sh         eol=lf

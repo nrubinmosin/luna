@@ -1,0 +1,113 @@
+use std::path::PathBuf;
+
+pub(crate) fn from_args() -> bool {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--environment-provision-test") {
+        return false;
+    }
+    let Some(report) = args.next().map(PathBuf::from) else { std::process::exit(2) };
+    let (result, code) = match run(args.collect()) {
+        Ok(value) => (value, 0),
+        Err(error) => (serde_json::json!({ "error": error }), 1),
+    };
+    if std::fs::write(report, result.to_string()).is_err() {
+        std::process::exit(2);
+    }
+    std::process::exit(code);
+}
+
+#[cfg(windows)]
+fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
+    use super::{
+        artifact,
+        driver::{Driver, State},
+        EnvironmentId, EnvironmentName, ImageDescriptor,
+    };
+    match args.as_slice() {
+        [op, seconds, mode, rest @ ..] if op == "fixture-process" => fixture_process(mode, seconds, rest),
+        [op, name, image] if op == "create" => {
+            let d = Driver::new()?;
+            let image = ImageDescriptor::local_test_image(image)?;
+            let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?;
+            let record = d.create(EnvironmentName::try_from(name.clone())?, &image, &core)?;
+            let found = d.list()?.into_iter().filter(|e| e.name == record.name).collect::<Vec<_>>();
+            if found.as_slice() != std::slice::from_ref(&record) {
+                return Err("the registry did not keep one matching Docker environment".into());
+            }
+            serde_json::to_value(record).map_err(|e| e.to_string())
+        }
+        [op, id] if matches!(op.as_str(), "status" | "start") => {
+            let d = Driver::new()?;
+            let id = EnvironmentId::try_from(id.clone())?;
+            if op == "start" {
+                d.ensure_running(&id)?;
+            }
+            let inspection = d.inspect(&id)?;
+            if inspection.state != State::Running {
+                return Err("the test environment is not running".into());
+            }
+            let welcome = d.test_welcome(&id)?;
+            artifact::check_guest(&welcome)?;
+            Ok(serde_json::json!({ "record": inspection.record, "welcome": welcome }))
+        }
+        _ => Err("expected create <name> <image ID>, status <id>, or start <id>".into()),
+    }
+}
+
+#[cfg(windows)]
+fn fixture_process(mode: &str, seconds: &str, args: &[String]) -> Result<serde_json::Value, String> {
+    use super::process::{capture, Docker, Input};
+    use std::{process::Command, time::Duration};
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let stage = exe.parent().ok_or("no provisioning fixture directory")?;
+    let timeout = seconds.parse::<u64>().ok().filter(|n| (1..=360).contains(n)).ok_or("invalid fixture deadline")?;
+    let mut command = match mode {
+        "docker" => Docker::new(stage.join("docker-config"))?.fixture_command(&args.iter().map(String::as_str).collect::<Vec<_>>()),
+        "driver" => {
+            let mut command = Command::new(&exe);
+            command.arg("--environment-provision-test").arg(stage.join("report.json")).args(args);
+            command
+        }
+        _ => return Err("unsupported fixture process".into()),
+    };
+    let (status, out, err) = capture(&mut command, Input::None, Duration::from_secs(timeout))?;
+    Ok(serde_json::json!({
+        "Code": status.code().unwrap_or(-1), "Out": String::from_utf8_lossy(&out).trim(), "Err": String::from_utf8_lossy(&err).trim(),
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
+    use crate::{accounts, core_volume, provider::Provider};
+    if args.as_slice() != ["guest-accounts"] {
+        return Err("expected guest-accounts".into());
+    }
+    let data = crate::paths::exe_dir().ok_or("guest executable must have a directory")?;
+    core_volume::init(&data)?;
+    crate::paths::set_data_dir(data.clone());
+    let volume = core_volume::root().ok_or("not a Docker environment")?;
+    let root = accounts::accounts_root()?;
+    if root != volume.join("luna/accounts") {
+        return Err("the core did not use the provisioned volume's accounts root".into());
+    }
+    let refused = data.parent().unwrap().join("outside-accounts");
+    if crate::settings::set_accounts_root(refused.to_string_lossy().into()).is_ok() || refused.exists() {
+        return Err("guest accounts root could be changed".into());
+    }
+    for p in Provider::ALL {
+        let account = accounts::create_account(p, "provision-test".into())?;
+        if !PathBuf::from(&account.account.path).starts_with(&root) {
+            return Err("account created outside the environment's accounts root".into());
+        }
+        let outside = data.parent().unwrap().join("work");
+        if crate::boundary::account(&outside.to_string_lossy()).is_ok() {
+            return Err("a non-account path was accepted".into());
+        }
+    }
+    Ok(serde_json::json!({ "root": root, "accounts": accounts::list_accounts()? }))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn run(_args: Vec<String>) -> Result<serde_json::Value, String> {
+    Err("Docker environment provisioning is not supported on this OS".into())
+}

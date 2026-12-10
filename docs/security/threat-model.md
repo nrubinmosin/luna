@@ -72,6 +72,8 @@ flowchart LR
 | Prompts, transcripts, agent history | CLI transcript dirs; `agents.jsonl` (`agentlog.rs`) | may hold pasted secrets |
 | Integrity of the Luna binary | install dir, updater | code execution as the user |
 | Availability of the PC and sessions | `power/`, `agents/` kill/delete | lost work, forced shutdown |
+| Docker environment identity and data | private host `docker-environments/registry.json` and the selected engine's named volume | starting foreign workloads or losing access to guest code, settings and accounts |
+| Docker Desktop engine access | its host named pipe and guest Unix socket | control over engine workloads and host files shared with Docker |
 
 ## 3. Actors
 
@@ -85,6 +87,8 @@ flowchart LR
 | Network attacker | on-path for HTTPS; can host content agents fetch | no |
 | Release-signing key holder | signs updates | yes (single maintainer key, R7) |
 | CLI vendors' release infrastructure | publishes the Claude Code and Codex binaries Luna downloads | Claude Code: its release key, pinned in Luna, not the bucket that serves it. Codex: yes off Windows; on Windows its program files must also carry the publisher's Authenticode signature (F10) |
+| Docker Desktop Linux engine | resolves local resource identities, reports mount and container configuration, starts containers | yes, its CLI comes from Program Files (B8) |
+| Guest process or other Docker client | can use the engine socket or modify guest-writable volume contents | not trusted to tell the host what to execute, open or delete (B8) |
 
 ### Trust contract for Luna's tools
 
@@ -222,6 +226,11 @@ to launch an admitted guest exec with its own stdio can speak the core
 protocol through the relay, just as an admitted local peer can (R3). Host-side
 selection and handling of guest data are outside this entry point.
 
+The host provisioner (B8) chooses the installed relay path from the
+volume and checks the engine and container first. Its probe keeps relay
+stdin open until one bounded Welcome arrives. It does not process guest
+events or dispatch any other request.
+
 The core's existing first-frame bound and admission deadline still apply.
 The relay adds bounded startup and first-response deadlines and fixed-size
 buffers in both directions. It refuses an invalid first response header
@@ -357,6 +366,10 @@ and stderr to the null device. The relay does not hold a session job, transfer
 CLI credentials, or change either provider's launch rules. Losing the relay
 does not stop the core or its sessions.
 
+For a provisioned container, B8 fixes the user, group and capabilities.
+The relay passes the driver identity marker to its core, and both
+providers' CLI launches strip it. It is not a token or an IPC credential.
+
 The test flavor alone accepts `luna-test-fake-cli.json` under the executable's
 own accounts tree, provisioned explicitly by `luna-test-fake-root`. A
 different core data directory, any custom accounts root, or a linked
@@ -445,8 +458,9 @@ content, including the command text.
 
 ### B5. Core and window to account folders and project folders
 
-The guest core derives its accounts and Library source from its own volume
-and ignores saved overrides in overview, editing, sync, and session launch.
+The guest core derives its private `luna/accounts` tree and Library source
+from the engine-visible volume the driver supplies. It ignores saved
+overrides in overview, editing, sync, and session launch.
 The Library's held root open does not follow a link at the source. Guest
 account enumeration holds the provider and account directories on the
 volume without following links, ignoring unrelated names and vanished entries
@@ -801,6 +815,33 @@ inherit the data root's ACL (`cli.rs` `clean_staging`, `promote`, and
 and owners stay as they were in the backup. Residual: until this repair
 is run, a legacy installation can keep downloading into exposed storage
 as it did previously. The warning does not block downloads.
+
+### B8. Host provisioner and guest to the Docker Desktop engine
+
+The [Docker driver](../architecture/docker-environments.md) owns the
+management container and volume. It exposes no MCP tool or window command
+in this slice. Its only guest IPC probe is B2's bounded Welcome, checked for
+version and fingerprint. The guest relay keeps B2's local OS peer checks.
+The host neither opens a guest Unix socket nor uses a guest PID in a local
+process operation.
+
+| STRIDE | Threat | Status |
+| --- | --- | --- |
+| S, T | A foreign or opposite-flavor resource shares a Luna name or the daemon changes | mitigated for accidental collisions and stale state: fixed local Linux named pipe, verified Docker Desktop Linux x64 and root layout, rechecked engine ID, private registry and full container IDs recorded from Luna's own create responses. A named candidate without an ID receipt, or a volume without a creation stamp, results in Recovery. Accepted residual: the checks and operations run on separate CLI connections. Moby looks up a full container ID first, then falls back to an exact name when no container has that ID. A full ID is a valid name, so if the verified container disappears after the check, a later start, exec or remove can act on a different container named with that ID. The ownership checks do not protect against a concurrent engine client, which already has full control of the engine and can act on Luna's containers and volumes directly. |
+| T, E | A replacement container grants additional mounts, user privileges or host namespaces | mitigated: exact selected image ID, named volume path and socket source, two mounts only, expected user and groups, all capabilities dropped, no-new-privileges and private namespaces, checked against daemon inspection before use |
+| T, D | A volume is swapped between lookup and allocation, or a crash leaves a partial tree or executable | mitigated: create a stopped holder with copy-up disabled, verify the volume through the holder, and start the socketless initializer by ID. Its verified mount stays pinned through management-container creation. The initializer adds only missing directories, and the executable installer hash-checks before a no-replace rename. Tests cover a replacement after lookup, a partial tree, and retries after recording the container ID, after seed removal, and after installing the executable. Residual: before pinning there is no Docker volume ID, so a replacement indistinguishable by name, labels, creation stamp and mount metadata is not detectable. |
+| I, E | Host account or Docker configuration leaks into the guest, or a CLI launch chooses someone else's Docker | mitigated: B4's guest identity is unprivileged, and the host CLI uses absolute argv, protected Program Files, a known working directory and no inherited environment or user Docker configuration. B5's accounts for both providers stay under the guest volume's own `luna/accounts`, without a configurable override or a host account mount |
+| D | A Docker CLI operation hangs or floods host pipes | mitigated: driver and fixture operations cap both pipes and use one deadline to finish the process and its pipes. A kill-on-close Windows job also ends descendants retaining pipes after the leader exits. Long-lived relay supervision belongs to the window transport. |
+| T, I, E | A guest with the socket behaves as an independent Docker client | accepted design limit: the socket authorizes more than the management container can do by itself, including access to other resources and Docker-shared host files. The engine is trusted. The driver cannot serialize external Docker clients or treat guest volume files as host authority. Guest-to-window event filtering and the CLI guard are not implemented here |
+
+On Windows with WSL 2, Docker Desktop has no File sharing list. A client
+holding the socket can bind-mount from any Windows drive and from WSL
+distribution files available to the engine. On Docker VMM only configured
+Windows shares are reachable. The separate environment guard slice is
+responsible for asking for confirmation before an outside-work bind on
+either backend. That protection depends on the provider's CLI hook
+coverage. It does not cover direct socket use or Docker commands hidden
+inside scripts the guard does not see.
 
 ## 5. MCP authorization matrix
 

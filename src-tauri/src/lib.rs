@@ -93,7 +93,7 @@ pub fn run() {
         return;
     }
     #[cfg(luna_test)]
-    if fake_cli::from_args() {
+    if environments::provision_test::from_args() || fake_cli::from_args() {
         return;
     }
     // The exit watcher, the keeper and the core are this same exe; none may

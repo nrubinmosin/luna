@@ -14,6 +14,10 @@ and helper settings. The title bar, sound and editor preference stay with
 the desktop. App installation and power actions are available only on
 **This PC**.
 
+On Windows x64, Docker environments require Docker Desktop installed for
+all users in Program Files, with Linux containers on Docker VMM or WSL 2.
+Luna does not use a per-user Docker Desktop installation.
+
 ## Sections
 
 | Section | Settings |

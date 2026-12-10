@@ -1127,8 +1127,10 @@ pub(crate) fn removed_env() -> Vec<&'static str> {
         out.push("NO_COLOR");
     }
     out.push(crate::claude::launch::NO_FLICKER_ENV);
-    if crate::core_volume::root().is_some() {
-        out.push(crate::core_volume::DRIVER_VOLUME);
+    for key in [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME] {
+        if std::env::var_os(key).is_some() {
+            out.push(key);
+        }
     }
     out
 }
