@@ -23,7 +23,7 @@ if (!$Throwaway) {
     if (!$pem -or !$env:LUNA_ENV_IMAGE_PUBLIC_KEY) {
         throw 'The protected env-release key and public key have not been set up'
     }
-    Assert-EnvImageProvenance $Tag $Commit $Digest
+    Assert-EnvImageProvenance $Tag $Commit $Digest -RequireInstallerContract
 }
 
 $payload = [Text.Encoding]::UTF8.GetBytes(([ordered]@{
@@ -33,6 +33,7 @@ $payload = [Text.Encoding]::UTF8.GetBytes(([ordered]@{
     repository = $EnvImageRepository
     platform = $EnvImagePlatform
     digest = $Digest
+    installer_contract = 1
     min_luna = $MinLuna
     signed_at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 } | ConvertTo-Json -Compress))

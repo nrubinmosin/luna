@@ -229,6 +229,7 @@ pub fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
 /// held to (`agents::freeze_for_update`).
 pub fn dispatch_as(cmd: &str, args: Value, asker: Option<crate::agents::Window>, call_offs: u64) -> Result<Value, String> {
     use crate::{account_settings, accounts, agents, power, pty};
+    let _maintenance = crate::environments::update::guest_command()?;
     if lane(cmd).is_none() {
         return Err(format!("the core has no command {cmd}"));
     }

@@ -20,5 +20,6 @@ RUN --mount=type=bind,from=tls,source=/etc/ssl/certs/ca-certificates.crt,target=
     && mkdir /luna-seed
 
 COPY --chmod=0755 entrypoint.sh init-volume.sh install-core.sh /usr/local/bin/
+LABEL io.github.nrubinmosin.luna.installer-contract="1"
 USER agent
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]

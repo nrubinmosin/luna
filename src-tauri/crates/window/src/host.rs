@@ -28,17 +28,27 @@ pub(crate) struct Attachment {
     host: Arc<dyn Host>,
     revision: Option<u64>,
     paths: SessionPaths,
+    target_only: bool,
 }
 
 impl Attachment {
     pub(crate) const CHANGED: &str = "the core attachment changed; try again";
 
     pub(crate) fn capture(host: &Arc<dyn Host>) -> Self {
-        Self { revision: host.attachment_revision(), paths: host.session_paths(), host: host.clone() }
+        Self { revision: host.attachment_revision(), paths: host.session_paths(), host: host.clone(), target_only: false }
+    }
+
+    /// Host-owned maintenance survives the relay loss it causes, but never
+    /// follows the window to another selected target.
+    pub(crate) fn for_target(host: &Arc<dyn Host>) -> Self {
+        Self { target_only: true, ..Self::capture(host) }
     }
 
     pub(crate) fn ensure_current(&self) -> Result<(), String> {
-        if self.host.attachment_current() && self.host.attachment_revision() == self.revision && self.host.session_paths() == self.paths {
+        if self.host.attachment_current()
+            && (self.target_only || self.host.attachment_revision() == self.revision)
+            && self.host.session_paths() == self.paths
+        {
             Ok(())
         } else {
             Err(Self::CHANGED.into())

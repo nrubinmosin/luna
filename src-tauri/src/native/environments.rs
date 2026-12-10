@@ -3,7 +3,7 @@
 
 use super::{panels, state_file, NativeHost, Outputs, Writer};
 use crate::corelink::{self, GuestLink, ATTACHING, GUEST_PREPARE};
-use crate::environments::{driver::Driver, EnvironmentId, EnvironmentName};
+use crate::environments::{driver::Driver, image, update as maintenance, EnvironmentId, EnvironmentName, ImageDescriptor};
 use luna_window::{event, Mailbox};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -25,6 +25,7 @@ struct Selected {
 
 static SELECTED: Mutex<Selected> = Mutex::new(Selected { target: CoreTarget::ThisPc, generation: 0, guest: None, outputs: None });
 static INBOX: OnceLock<Mailbox> = OnceLock::new();
+static PROGRESS: Mutex<Option<(u64, EnvironmentId, maintenance::Progress)>> = Mutex::new(None);
 /// Serializes a switch with native-only actions that have passed dispatch.
 pub(super) static ACTION: Mutex<()> = Mutex::new(());
 pub(super) static WRITES: Mutex<()> = Mutex::new(());
@@ -58,11 +59,14 @@ pub(super) fn enabled() -> bool {
     cfg!(all(luna_test, windows, target_arch = "x86_64"))
 }
 
-pub(super) fn list(_: Value) -> Result<Value, String> {
-    Ok(list_with(Driver::registered()))
+pub(super) fn list(args: Value) -> Result<Value, String> {
+    let rows = Driver::update_rows();
+    let offer =
+        (args["checkUpdates"] == true && rows.as_ref().is_ok_and(|rows| !rows.is_empty())).then(|| image::update_offer().ok()).flatten();
+    Ok(list_with_offer(rows, offer.as_ref()))
 }
 
-fn list_with(rows: Result<Vec<crate::environments::EnvironmentRecord>, String>) -> Value {
+fn list_with_offer(rows: Result<Vec<maintenance::Row>, String>, offer: Option<&ImageDescriptor>) -> Value {
     let s = selected();
     let id = match &s.target {
         CoreTarget::ThisPc => None,
@@ -71,8 +75,119 @@ fn list_with(rows: Result<Vec<crate::environments::EnvironmentRecord>, String>) 
     json!({
         "revision": s.generation, "activeId": id, "canCreate": enabled() && rows.is_ok(),
         "registryError": rows.as_ref().err(),
-        "environments": rows.unwrap_or_default().iter().map(|rec| json!({"id":rec.id,"name":rec.name})).collect::<Vec<_>>(),
+        "environments": rows.unwrap_or_default().iter().map(|row| {
+            let rec = &row.record;
+            let refresh = id == Some(&rec.id) && s.guest.as_ref().is_some_and(|link| link.state().state == "mismatch");
+            let offered = offered_update(row, offer, refresh);
+            json!({
+                "id":rec.id,"name":rec.name,"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
+                "recovery":row.recovery,"recreate":!row.supported,
+            })
+        }).collect::<Vec<_>>(),
     })
+}
+
+fn offered_update<'a>(row: &maintenance::Row, offer: Option<&'a ImageDescriptor>, refresh: bool) -> Option<&'a str> {
+    if !row.supported || row.recovery.is_some() {
+        return None;
+    }
+    let image = offer?;
+    let proposed = maintenance::offered_digest(&row.record, image, refresh)?;
+    if !maintenance::installer_advertised(image) {
+        crate::log::info("environment", "Ignoring the authenticated environment image offer: it does not advertise installer contract 1.");
+        return None;
+    }
+    Some(proposed)
+}
+
+#[cfg(test)]
+#[test]
+fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer() {
+    use crate::environments::EnvironmentRecord;
+    let record = EnvironmentRecord {
+        id: EnvironmentId::try_from("0".repeat(32)).unwrap(),
+        name: EnvironmentName::try_from("work".to_owned()).unwrap(),
+        engine_id: "test engine".into(),
+        volume: "work-luna".into(),
+        container_id: Some("a".repeat(64)),
+        image_digest: format!("sha256:{}", "a".repeat(64)),
+        image_version: 1,
+    };
+    let compatible = ImageDescriptor::update_test_offer(1);
+    let incompatible = ImageDescriptor::update_test_offer(0);
+    for (installed, offer, recreate, available) in
+        [(false, &compatible, true, false), (true, &incompatible, false, false), (true, &compatible, false, true)]
+    {
+        let rows = vec![maintenance::Row { record: record.clone(), supported: installed, recovery: None }];
+        let value = list_with_offer(Ok(rows), Some(offer));
+        let row = &value["environments"][0];
+        assert_eq!(row["recreate"], recreate);
+        assert_eq!(row["offeredDigest"].as_str().is_some(), available);
+    }
+}
+
+pub(super) fn update(args: Value) -> Result<Value, String> {
+    let generation = selected().generation;
+    update_for(generation, args)
+}
+
+pub(super) fn update_for(generation: u64, args: Value) -> Result<Value, String> {
+    let request: maintenance::Request = serde_json::from_value(args).map_err(|e| format!("Invalid environment update: {e}"))?;
+    maintain(generation, request.expected_revision, &request.id, |driver, progress| driver.update(&request, progress))
+}
+
+pub(super) fn recover(args: Value) -> Result<Value, String> {
+    let generation = selected().generation;
+    recover_for(generation, args)
+}
+
+pub(super) fn recover_for(generation: u64, args: Value) -> Result<Value, String> {
+    let request: maintenance::Recover = serde_json::from_value(args).map_err(|e| format!("Invalid environment recovery: {e}"))?;
+    maintain(generation, request.expected_revision, &request.id, |driver, progress| driver.recover_update(&request, progress))
+}
+
+fn maintain(
+    generation: u64,
+    expected_revision: u64,
+    id: &EnvironmentId,
+    run: impl FnOnce(Driver, &dyn Fn(maintenance::Progress)) -> Result<crate::environments::EnvironmentRecord, String>,
+) -> Result<Value, String> {
+    if expected_revision != generation || !current(generation) {
+        return Err("The selected environment changed. Check for an update again.".into());
+    }
+    let _prepare = GUEST_PREPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let _action = ACTION.lock().unwrap_or_else(|e| e.into_inner());
+    if !current(generation) {
+        return Err("The selected environment changed. Check for an update again.".into());
+    }
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let _clear = Clear;
+    let result = run(Driver::new()?, &|phase| {
+        *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, id.clone(), phase));
+    });
+    match result {
+        Ok(_) => list(Value::Null),
+        Err(why) => Err(why),
+    }
+}
+
+pub(super) fn update_progress(args: Value) -> Result<Value, String> {
+    let generation = selected().generation;
+    progress_for(generation, args)
+}
+
+pub(super) fn progress_for(generation: u64, args: Value) -> Result<Value, String> {
+    if args["expectedRevision"].as_u64() != Some(generation) || !current(generation) {
+        return Err("The selected environment changed.".into());
+    }
+    let state = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+    let phase = state.as_ref().filter(|(rev, id, _)| *rev == generation && args["id"].as_str() == Some(id.as_str()));
+    Ok(json!(phase.map(|(_, _, progress)| progress)))
 }
 
 #[cfg(luna_test)]

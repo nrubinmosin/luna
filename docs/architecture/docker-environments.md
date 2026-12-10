@@ -102,6 +102,60 @@ The caller owns the long-lived relay, including its handshake deadline
 and reaping. The relay checks the local core's OS peer identity inside
 the guest. No host listener or archive extraction is involved.
 
+## Image update and core refresh
+
+The host resolves the signed offer again at the time of the request. The
+window's expected environment, container ID, digest, and target generation
+do not grant permission to use a different offer or a different attachment.
+Update refuses any pending journal. Recover is a separate action bound to
+the displayed journal nonce and candidate digest.
+The host holds a private per-environment maintenance lock and the registry
+lock. Ordinary attach refuses a pending update rather than starting either
+side. The journal's original record includes its container receipt, image
+digest, and volume creation stamp. The pending fields add the candidate
+image, executable hash, name, create receipt, and phase.
+
+Luna verifies the image and Linux executable before asking the guest to stop.
+The guest's existing core, verified by the relay's OS peer check, takes its
+shutdown admission and seals and drains ordinary requests and starts. Its
+snapshot includes panes, logins, pending removals, and in-turn or surviving
+helper jobs. A bounded process inspection also refuses leftovers the core
+cannot account for. Only an idle core signals the verified init child
+through a Linux pidfd. The core retains the startup lock and admission until
+the namespace exits, so another relay cannot start new work in the gap.
+This needs no backend-specific host PID or signal.
+
+The old container stays stopped and pins the same volume while Luna creates
+a candidate at a fresh name and records the returned ID. The candidate's
+validation relay starts a probe core with command dispatch and session
+restore disabled. The host checks its handshake, executable hash, owned
+configuration, and opens and checks read and search access on the account
+and work roots as `agent`. Reading one entry or a clean end suffices,
+regardless of directory size. Only success, not filenames, leaves the guest.
+
+Installer contract 1 is declared by the image label
+`io.github.nrubinmosin.luna.installer-contract=1`. Its signed descriptor
+advertises `installer_contract: 1` so Settings can check the offer before
+pulling. Luna checks the label on the verified image ID after pulling.
+Contract 1 provides `install-core.sh <sha256> --named` to stage a hash-named
+executable without overwriting the old one. Provisioning records support
+only when the verified core's Welcome advertises maintenance version 1
+and its image has the installer label. Older pre-release environments
+must be recreated to use Update or Refresh.
+
+A failed probe checks the unpublished candidate's receipt before stopping
+or removing it, then revalidates and journals the original's restart. If
+the candidate is already absent and the original is running after rollback,
+recovery leaves it running.
+A verified journal can finish retirement after a crash. Once the original
+is absent, Luna journals the rename, checks that the canonical
+`<name>-luna` name is free, and renames the replacement by its recorded ID.
+If the rename already happened, Luna validates the canonical name against
+that same receipt. An occupant with any other ID prevents recovery.
+A missing receipt, ambiguous stop, changed daemon, or unknown process is
+reported as recovery, never permission to delete or adopt a resource.
+No path initializes, copies, recreates, or deletes the existing volume.
+
 ## Limits
 
 The socket grants the guest real authority over Docker Desktop. Container
@@ -112,6 +166,10 @@ does not protect a volume against a different client with full access to
 that same daemon. Volume names, labels and creation timestamps are not
 immutable IDs. An indistinguishable
 replacement before the holder pins the volume cannot be detected from them.
+Container inspection and operations are separate Docker calls. If the
+checked container disappears in between, Moby can resolve the full ID
+argument to another container with that exact name. See boundary B8 in the
+[threat model](../security/threat-model.md#b8-host-provisioner-and-guest-to-the-docker-desktop-engine).
 Holding the volume prevents ordinary removal while the reference exists.
 The CLI pins the local named pipe on every call, but it does not offer a
 transaction tying an engine identity check to the next command across a

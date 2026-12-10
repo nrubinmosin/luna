@@ -345,6 +345,16 @@ Discard is bound to the reviewed draft contents. Save still checks file
 identity, revision, and syntax.
 The draft may hold the config's secrets and is private like the file it copies.
 
+Image maintenance adds a host-only Settings request tied to the selected
+target generation, original container ID and the authenticated digest.
+It is not a guest command, event, or MCP operation. The existing guest
+peer check runs before the dedicated maintenance hello is read. An idle
+maintenance request closes guest command admission, drains starts, and
+holds the singleton until the container exits. The probe hello accepts
+no session commands and restores no work. Progress is a host reply bound
+to the originating target. A Welcome's session count does not authorize
+container replacement.
+
 ### B3. Agent sessions to the hub (`hub.rs`, `mcp/`)
 
 The Docker guard has a separate loopback route and eight inspection slots.
@@ -706,6 +716,12 @@ Luna-owned path for whole-install ACL repair. On Luna 0.19 the cryptographic
 check would accept the small framed digest itself, but the Windows installer
 parser rejects it as neither an EXE, MSI, nor ZIP.
 
+Environment image maintenance cannot choose the Linux core's version,
+source, or signature key. A core refresh uses the same B6 artifact
+verification as provisioning, stages by verified hash, and leaves the
+previous executable in place. The candidate's B2 relay must return the
+matching version, fingerprint, flavor, and environment ID before commit.
+
 ### B7. Core to vendor CLI releases (managed CLI downloads)
 
 Automatic CLI refresh starts once in the process holding the core lock.
@@ -881,11 +897,12 @@ process operation.
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |
-| S, T | A foreign or opposite-flavor resource shares a Luna name or the daemon changes | mitigated for accidental collisions and stale state: fixed local Linux named pipe, verified Docker Desktop Linux x64 and root layout, rechecked engine ID, private registry and full container IDs recorded from Luna's own create responses. A named candidate without an ID receipt, or a volume without a creation stamp, results in Recovery. Accepted residual: the checks and operations run on separate CLI connections. Moby looks up a full container ID first, then falls back to an exact name when no container has that ID. A full ID is a valid name, so if the verified container disappears after the check, a later start, exec or remove can act on a different container named with that ID. The ownership checks do not protect against a concurrent engine client, which already has full control of the engine and can act on Luna's containers and volumes directly. |
+| S, T | A foreign or opposite-flavor resource shares a Luna name or the daemon changes | mitigated for accidental collisions and stale state: fixed local Linux named pipe, verified Docker Desktop Linux x64 and root layout, rechecked engine ID, private registry and full container IDs recorded from Luna's own create responses. A named candidate without an ID receipt, or a volume without a creation stamp, results in Recovery. Accepted residual: the checks and operations run on separate CLI connections. Moby looks up a full container ID first, then falls back to an exact name when no container has that ID. A full ID is a valid name, so if the verified container disappears after the check, a later operation can act on a different container named with that ID. This includes Update's maintenance `exec` on the original, rollback `stop` and `rm` on the candidate, `rm` on the original, and the final candidate `rename`, as well as ordinary start and exec. The ownership checks do not protect against a concurrent engine client, which already has full control of the engine and can act on Luna's containers and volumes directly. |
 | T, E | A replacement container grants additional mounts, user privileges or host namespaces | mitigated: exact selected image ID, named volume path and socket source, two mounts only, expected user and groups, all capabilities dropped, no-new-privileges and private namespaces, checked against daemon inspection before use |
 | T, D | A volume is swapped between lookup and allocation, or a crash leaves a partial tree or executable | mitigated: create a stopped holder with copy-up disabled, verify the volume through the holder, and start the socketless initializer by ID. Its verified mount stays pinned through management-container creation. The initializer adds only missing directories, and the executable installer hash-checks before a no-replace rename. Tests cover a replacement after lookup, a partial tree, and retries after recording the container ID, after seed removal, and after installing the executable. Residual: before pinning there is no Docker volume ID, so a replacement indistinguishable by name, labels, creation stamp and mount metadata is not detectable. |
 | I, E | Host account or Docker configuration leaks into the guest, or a CLI launch chooses someone else's Docker | mitigated: B4's guest identity is unprivileged, and the host CLI uses absolute argv, protected Program Files, a known working directory and no inherited environment or user Docker configuration. B5's accounts for both providers stay under the guest volume's own `luna/accounts`, without a configurable override or a host account mount |
 | D | A Docker CLI operation hangs or floods host pipes | mitigated: short operations bound both pipes and share a deadline. A canceled attach cannot start the container after inspection. The long-lived relay bounds its hello and stderr and is canceled on detach. The Windows job contains the local relay and its descendants before any can run, including descendants retaining pipes after the leader exits. |
+| T, D | Updating races a session start, misidentifies a rollback target, or discards the data volume | mitigated within Luna: guest admission and PID namespace verification precede the old container's exit. The host journals full IDs and phases before operating on the replacement and requires a verified stopped container at the check before removal. A rollback first verifies the unpublished candidate has only its expected probe processes before stopping it. Recovery is bound to the displayed journal, and a canonical name lookup can veto a rename but cannot confer a receipt. A missing receipt never authorizes adoption or cleanup. No volume is created or removed by update. The concurrent Docker-client residual above applies to every check followed by a destructive call. |
 | T, I, E | A guest with the socket behaves as an independent Docker client | accepted design limit: the socket authorizes more than the management container can do by itself, including access to other resources and Docker-shared host files. The engine is trusted. The driver cannot serialize external Docker clients or treat guest volume files as host authority. B2 filters guest-to-window events and binds guard approval answers to their originating relay. |
 
 On Windows with WSL 2, Docker Desktop has no File sharing list. A client
@@ -899,7 +916,8 @@ inside scripts the guard does not see.
 
 ### B9. Host image selector to the environment channel and registry
 
-The image selector does not expose a new command, guest route, or MCP tool.
+Settings asks the host image selector for an authenticated update offer.
+Neither that selector nor the installation path is exposed to guests or MCP.
 Its signing key cannot sign an app update or Linux core. This boundary is
 independent of B6's app-latest endpoint and precedes B8's engine checks.
 

@@ -1,6 +1,6 @@
 #Requires -Version 7.4
 param(
-    [Parameter(Mandatory)][ValidateSet('Provision', 'Image', 'Switch')][string]$Case,
+    [Parameter(Mandatory)][ValidateSet('Provision', 'Image', 'Switch', 'Update')][string]$Case,
     [string]$WindowsExe = 'test-build/rm-luna-test.exe',
     [string]$LinuxCore = 'test-build/provision-artifacts/rm-luna-test-linux-x86_64',
     [string]$OpenSsl = 'openssl'
@@ -52,7 +52,7 @@ Copy-Item -LiteralPath $LinuxCore -Destination $core
 $report = Join-Path $stage 'report.json'
 $registry = Join-Path $stage 'docker-environments/registry.json'
 
-if ($Case -eq 'Switch') {
+if ($Case -in 'Switch', 'Update') {
     # Refuse a mixed pair before building an image or creating any volumes.
     # The Linux build script writes the fingerprint beside its executable.
     $linuxFingerprintFile = Join-Path (Split-Path -Parent $LinuxCore) 'core-fingerprint.txt'
@@ -144,11 +144,11 @@ function Checkpoint {
 function Assert-Engine {
     if ((Docker-Checked @('info', '--format', '{{.ID}}')) -cne $engine) { throw 'The Docker engine changed during Provision' }
 }
-function Assert-Container([string]$Id, [string]$EnvironmentId, [string]$Role) {
+function Assert-Container([string]$Id, [string]$EnvironmentId, [string]$Role, [string]$ExpectedImage = $imageId) {
     if ($Id -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid Docker container ID' }
     $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $Id) | ConvertFrom-Json
     if ($c.Id -cne $Id -or $c.Config.Labels.$owner -cne $EnvironmentId -or $c.Config.Labels.$flavor -cne 'test' -or
-        $c.Config.Labels.$roleLabel -cne $Role -or $c.Image -cne $imageId) { throw "Container ownership changed: $Id" }
+        $c.Config.Labels.$roleLabel -cne $Role -or $c.Image -cne $ExpectedImage) { throw "Container ownership changed: $Id" }
     $c
 }
 
@@ -177,6 +177,7 @@ function Invoke-Switch {
     $start.Environment['LUNA_TEST_LINUX_CORE'] = $core
     $start.Environment['LUNA_TEST_ENVIRONMENT_IMAGE'] = $imageId
     $start.Environment['LUNA_TEST_ENVIRONMENT_FAULT'] = $fault
+    if ($Case -ceq 'Update') { $start.Environment['LUNA_TEST_UPDATE_REGISTRY'] = $port }
     $window = [Diagnostics.Process]::Start($start)
     function Drive([string[]]$Lines) {
         foreach ($line in $Lines) {
@@ -194,7 +195,7 @@ function Invoke-Switch {
         } while ($wait.Elapsed.TotalSeconds -lt $Seconds)
         throw "Timed out waiting for $What. See $log"
     }
-    function Expect-Drive([string]$Command, [string]$Pattern) {
+    function Expect-Drive([string]$Command, [string]$Pattern, [int]$Seconds = 25) {
         Until $Pattern {
             $before = if (Test-Path -LiteralPath $log) { (Get-Item -LiteralPath $log).Length } else { 0 }
             Drive @($Command)
@@ -205,14 +206,14 @@ function Invoke-Switch {
                 $tail = [IO.StreamReader]::new($reader)
                 $tail.ReadToEnd() -match $Pattern
             } finally { $reader.Dispose() }
-        }
+        } $Seconds
     }
     function Start-Chat([string]$Path, [int]$Account) {
         Drive @("dialog new-chat $Path", "newchat account $Account")
         # Native fixture files live under this checkout's test-build. The
         # normal default offers a worktree there, which the fixture must not
         # ask the provider to create.
-        if ($Path -ceq $nativeWork) { Drive @('newchat worktree') }
+        if ($Path -ceq $nativeWork -or $Case -ceq 'Update') { Drive @('newchat worktree') }
         Expect-Drive 'dialogs' 'new-chat up.*can create true'
         Drive @('newchat create')
     }
@@ -229,12 +230,14 @@ function Invoke-Switch {
     }
     try {
         Expect-Drive 'dump' 'chats 0 folders 0'
-        Start-Chat $nativeWork 1
-        Until 'native fake' { @(Native-Fakes).Count -eq 1 }
-        $nativePid = @(Native-Fakes)[0]
+        if ($Case -ceq 'Switch') {
+            Start-Chat $nativeWork 1
+            Until 'native fake' { @(Native-Fakes).Count -eq 1 }
+            $nativePid = @(Native-Fakes)[0]
+        }
         Drive @('panel settings')
         Expect-Drive 'environment state' 'environment Some.* Up'
-        Drive @("environment create $name")
+        if ($Case -ceq 'Switch') { Drive @("environment create $name") }
         Until 'Settings-created environment' {
             if (-not (Test-Path -LiteralPath $registry)) { return $false }
             (Checkpoint).ready
@@ -249,6 +252,12 @@ function Invoke-Switch {
             $account = Docker-Checked @('exec', '-u', 'agent', $id, $guestExe, 'fake-cli-provision', $provider, "$provider-fake")
             if ($account -cnotlike "$root/luna/accounts/*/$provider-fake") { throw "Unexpected guest account path: $account" }
         }
+        if ($Case -ceq 'Update') {
+            $accountSentinel = "$account/luna-update-sentinel"
+            $repoHead = Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec',
+                'umask 077; printf %s "$1" > "$2"; git init -q; printf %s "$1" > update-sentinel; git add update-sentinel; git -c user.email=fixture@example.invalid -c user.name=Fixture commit -qm fixture; git rev-parse HEAD',
+                'sh', $nonce, $accountSentinel)
+        }
         Drive @("environment attach $name")
         Expect-Drive 'environment state' 'active_id: Some.* Up'
         Drive @('panel close')
@@ -262,6 +271,69 @@ function Invoke-Switch {
         $guestPids = @(Guest-Fakes $id) -join ','
         $guestBefore = (Driver @('status', $entry.record.id)).welcome
         if ($guestBefore.sessions -ne 2) { throw 'Guest core did not report both live sessions' }
+
+        if ($Case -ceq 'Update') {
+            Drive @('panel settings')
+            Expect-Drive 'environment state' 'offered_digest: Some.* Up'
+            Drive @("environment update $name")
+            Expect-Drive 'environment state' 'still has work running' 120
+            if ((Checkpoint).record.containerId -cne $id -or ((@(Guest-Fakes $id) -join ',') -cne $guestPids)) {
+                throw 'Busy update changed the container or its running sessions'
+            }
+            Drive @('panel close', 'put 1 1', 'focus 1', 'text exit', 'keys enter')
+            Until 'first guest fake to exit' { @(Guest-Fakes $id).Count -eq 1 }
+            Drive @('put 1 2', 'focus 1', 'text exit', 'keys enter')
+            Until 'second guest fake to exit' { @(Guest-Fakes $id).Count -eq 0 }
+            Drive @('panel settings', 'environment attach this-pc')
+            Expect-Drive 'environment state' 'active_id: None.* Up'
+            Drive @('panel close', 'panel settings')
+            Expect-Drive 'environment state' 'offered_digest: Some.* Up'
+            $interrupt = Join-Path $assetDir 'update-fault.txt'
+            foreach ($point in 'after-create', 'failed-handshake') {
+                [IO.File]::WriteAllText($interrupt, $point)
+                $null = Driver @('status', $entry.record.id)
+                Drive @("environment update $name")
+                Expect-Drive 'environment state' "Interrupted at the $point checkpoint" 120
+                $rolledBack = Checkpoint
+                if ($rolledBack.record.containerId -cne $id -or $rolledBack.volume_created -cne $entry.volume_created -or $rolledBack.Contains('update')) {
+                    throw "Rollback after $point did not restore the original receipt and volume"
+                }
+                $null = Driver @('status', $entry.record.id)
+            }
+            [IO.File]::WriteAllText($interrupt, '')
+            Drive @("environment update $name")
+            Until 'verified replacement' { (Checkpoint).record.imageDigest -ceq $updateDigest } 120
+            $updated = Checkpoint
+            $after = $updated.record.containerId
+            $replacement = Assert-Container $after $entry.record.id 'container' $updateImageId
+            if ($replacement.Name -cne "/$volume") { throw 'Replacement did not restore the canonical container name' }
+            $vol = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $volume) | ConvertFrom-Json
+            if ($after -ceq $id -or $updated.record.id -cne $entry.record.id -or $vol.CreatedAt -cne $entry.volume_created -or
+                $vol.Labels.$owner -cne $entry.record.id -or $vol.Mountpoint -cne $root -or
+                (Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$id"))) {
+                throw 'Replacement did not preserve the environment and volume identity or retire the original container'
+            }
+            if ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/git', 'rev-parse', 'HEAD')) -cne $repoHead -or
+                (Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/work/update-sentinel")) -cne $nonce -or
+                (Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', $accountSentinel)) -cne $nonce) {
+                throw 'Account or repository contents did not survive the update'
+            }
+            Drive @("environment attach $name")
+            Expect-Drive 'environment state' 'active_id: Some.* Up'
+            # Restoring the saved board can resume its visible fake. End
+            # it through the pane before asking cleanup to remove anything.
+            Drive @('panel close')
+            foreach ($fake in @(Guest-Fakes $after)) {
+                $chat = if ($fake -like 'claude:*') { 1 } else { 2 }
+                Drive @("put 1 $chat", 'focus 1', 'text exit', 'keys enter')
+            }
+            Until 'reattached guest to become idle' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
+            Drive @('quit')
+            if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
+            $kernel = Docker-Checked @('info', '--format', '{{.KernelVersion}}')
+            Write-Host "Update passed on $kernel using $after (evidence in $stage)"
+            return
+        }
 
         Drive @('panel settings', 'environment attach this-pc')
         Expect-Drive 'environment state' 'active_id: None.* Up'
@@ -319,7 +391,7 @@ function Invoke-Switch {
         if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
         Write-Host "Switch passed on $id (evidence in $stage)"
     } catch {
-        Write-Warning "Switch failed: $_"
+        Write-Warning "$($Case) failed: $_"
         throw
     } finally {
         if (-not $window.HasExited) {
@@ -353,11 +425,12 @@ $cleanup = [Collections.Generic.List[string]]::new()
 $registryContainer = $null
 $registryImage = $null
 $registryName = "registry-$nonce$suffix"
-if ($Case -ceq 'Image') {
+$updateImageId = $null
+if ($Case -in 'Image', 'Update') {
     . "$PSScriptRoot/env-image-verify.ps1"
 }
 try {
-    if ($Case -ceq 'Image') {
+    if ($Case -in 'Image', 'Update') {
         $registryContext = Join-Path $stage 'registry'
         New-Item -ItemType Directory -Path $registryContext | Out-Null
         # A wrapper keeps the pinned base in BuildKit and gives the only
@@ -415,9 +488,38 @@ http:
         $digest = Get-EnvImageDigest $metadata
         $pushed = Docker-Checked @('image', 'push', $fixtureTag) 120
         if ($pushed -cnotmatch "(?m)digest: $digest size:") { throw 'The loopback registry stored a different platform manifest' }
-        Docker-Checked @('image', 'rm', $imageId) | Out-Null
         $fixture = Join-Path $assetDir 'image-fixture.json'
         $key = Join-Path $assetDir 'image-fixture-key.txt'
+        if ($Case -ceq 'Update') {
+            $metadata2 = Join-Path $stage 'update-build.json'
+            $updateTag = "$address/env-luna:update-$nonce$suffix"
+            Use-BuildLock {
+                Docker-Checked @('buildx', 'build', '--quiet', '--platform', 'linux/amd64', '--provenance=false', '--sbom=false',
+                    '--load', '--metadata-file', $metadata2, '--label', "$testLabel=$nonce", '--label', 'io.github.nrubinmosin.luna.fixture-version=2',
+                    '--tag', $updateTag, (Join-Path $RepoRoot 'docker/env-luna')) 360 | Out-Host
+            }
+            $updateImageId = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', $updateTag)
+            Assert-EnvImageDigest $updateImageId
+            $updateDigest = Get-EnvImageDigest $metadata2
+            $pushed = Docker-Checked @('image', 'push', $updateTag) 120
+            if ($updateDigest -ceq $digest -or $pushed -cnotmatch "(?m)digest: $updateDigest size:") {
+                throw 'The update fixture did not publish its distinct platform digest to loopback'
+            }
+            Assert-Engine
+            Docker-Checked @('image', 'rm', $imageId) | Out-Null
+            Docker-Checked @('image', 'rm', $updateImageId) | Out-Null
+            $original = Driver @('signed-update-fixture', $digest, 'env-v1')
+            $next = Driver @('signed-update-fixture', $updateDigest, 'env-v2')
+            if ($original.key -cne $next.key) { throw 'The signed test fixtures do not use the same test key' }
+            $original.envelope | ConvertTo-Json -Compress | Set-Content -LiteralPath $fixture -Encoding utf8NoBOM
+            $next.envelope | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $assetDir 'update-fixture.json') -Encoding utf8NoBOM
+            [IO.File]::WriteAllText($key, $original.key)
+            [IO.File]::WriteAllText((Join-Path $assetDir 'update-version.txt'), 'env-v2')
+            $null = Driver @('create-signed', $name, '1', $port)
+            Invoke-Switch
+            return
+        }
+        Docker-Checked @('image', 'rm', $imageId) | Out-Null
         & "$PSScriptRoot/env-image-manifest.ps1" -Tag env-v1 -Digest $digest -MinLuna '0.1.0' -Out $fixture -Throwaway -FixturePublicKey $key -OpenSsl $OpenSsl
         $record = Driver @('create-signed', $name, '1', $port)
         $reference = "$address/env-luna@$digest"
@@ -585,21 +687,42 @@ http:
         }
         if (Test-Path -LiteralPath $registry) {
             $entry = Checkpoint
-            foreach ($item in @(
-                @{ Name = $volume; Role = 'container'; Id = $entry.record.containerId },
-                @{ Name = "luna-seed-$($entry.record.id)$suffix"; Role = 'seed'; Id = $entry.seed_id }
-            )) {
+            $managementName = if ($entry.Contains('slot')) { "luna-env-$($entry.slot)$suffix" } else { $volume }
+            $renamingId = $null
+            $items = @(
+                @{ Name = $managementName; Role = 'container'; Id = $entry.record.containerId; Published = $true; Image = $entry.image_id },
+                @{ Name = "luna-seed-$($entry.record.id)$suffix"; Role = 'seed'; Id = $entry.seed_id; Published = $false; Image = $imageId }
+            )
+            if ($entry.Contains('update')) {
+                $candidateName = "luna-env-$($entry.update.nonce)$suffix"
+                if ($entry.update.phase -ceq 'Renaming' -and $entry.update.candidate -cmatch '^[0-9a-f]{64}$') {
+                    $renamingId = $entry.update.candidate
+                }
+                $items += @{ Name = $candidateName; Role = 'container'; Id = $entry.update.candidate;
+                    Published = $false; Image = $entry.update.image_id }
+            }
+            foreach ($item in $items) {
                 try {
-                    $seen = Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "name=^/$($item.Name)$")
+                    $renamingCandidate = $renamingId -and !$item.Published -and $item.Id -ceq $renamingId
+                    $filter = if ($renamingCandidate) { "id=$renamingId" } else { "name=^/$($item.Name)$" }
+                    $seen = Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', $filter)
                     if (-not $seen) { continue }
+                    # The canonical name can now point at the candidate. It
+                    # is checked separately against its own receipt and image.
+                    if ($item.Published -and $item.Name -ceq $volume -and $renamingId -and $seen -ceq $renamingId) { continue }
                     Assert-RemovalReceipt $item.Id $seen
-                    $c = Assert-Container $item.Id $entry.record.id $item.Role
-                    if ($c.Name -cne "/$($item.Name)") { throw 'Container name changed' }
-                    if ($item.Role -ceq 'container' -and $entry.ready -and $c.State.Running -and
-                        (Driver @('status', $entry.record.id)).welcome.sessions -ne 0) { throw 'Test guest still has sessions' }
+                    $c = Assert-Container $item.Id $entry.record.id $item.Role $item.Image
+                    if ($c.Name -cne "/$($item.Name)" -and !($renamingCandidate -and $c.Name -ceq "/$volume")) {
+                        throw 'Container name changed'
+                    }
+                    if ($item.Role -ceq 'container' -and $entry.ready -and $c.State.Running) {
+                        if (-not $item.Published -or (Driver @('status', $entry.record.id)).welcome.sessions -ne 0) {
+                            throw "Fixture container $($item.Id) was left running: active sessions or idle state not proved"
+                        }
+                    }
                     Assert-Engine
                     Docker-Checked @('container', 'rm', '-f', $item.Id) | Out-Null
-                } catch { $cleanup.Add("$($item.Name): $_") }
+                } catch { $cleanup.Add("$($item.Name) ($($item.Id)): $_") }
             }
         }
         foreach ($candidate in $volume, $foreign) {
@@ -607,26 +730,29 @@ http:
                 Write-Warning "Named volume left in place (Docker has no ID-conditional removal): $candidate"
             }
         }
-        try {
-            if ($imageId -cmatch '^sha256:[0-9a-f]{64}$') {
-                $observed = Docker-Checked @('image', 'inspect', '--format', '{{json .}}', $imageId) -AllowFailure
-                if (!$observed.Code) {
-                    $im = $observed.Out | ConvertFrom-Json
-                    if ($im.Id -cne $imageId -or $im.Config.Labels.$testLabel -cne $nonce) { throw 'Image ownership changed' }
-                    Assert-Engine
-                    Docker-Checked @('image', 'rm', $imageId) | Out-Null
+        foreach ($fixtureImage in $imageId, $updateImageId) {
+            try {
+                if ($fixtureImage -cmatch '^sha256:[0-9a-f]{64}$') {
+                    $observed = Docker-Checked @('image', 'inspect', '--format', '{{json .}}', $fixtureImage) -AllowFailure
+                    if (!$observed.Code) {
+                        $im = $observed.Out | ConvertFrom-Json
+                        if ($im.Id -cne $fixtureImage -or $im.Config.Labels.$testLabel -cne $nonce) { throw 'Image ownership changed' }
+                        Assert-Engine
+                        Docker-Checked @('image', 'rm', $fixtureImage) | Out-Null
+                    }
+                } elseif (-not (Docker-Checked @('image', 'inspect', $image) -AllowFailure).Code) {
+                    throw 'No image ID was recorded; image left in place'
                 }
-            } elseif (-not (Docker-Checked @('image', 'inspect', $image) -AllowFailure).Code) {
-                throw 'No image ID was recorded; image left in place'
-            }
-        } catch { $cleanup.Add("${image}: $_") }
+            } catch { $cleanup.Add("${fixtureImage}: $_") }
+        }
         if ($registryContainer -cmatch '^[0-9a-f]{64}$') {
             try {
                 $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $registryContainer) | ConvertFrom-Json
                 if ($c.Id -cne $registryContainer -or $c.Name -cne "/$registryName" -or $c.Config.Labels.$testLabel -cne $nonce -or
                     $c.Image -cne $registryImage) { throw 'Registry fixture identity changed' }
                 Assert-Engine
-                Docker-Checked @('container', 'rm', '-fv', $registryContainer) | Out-Null
+                $remove = if ($Case -ceq 'Update') { '-f' } else { '-fv' }
+                Docker-Checked @('container', 'rm', $remove, $registryContainer) | Out-Null
             } catch { $cleanup.Add("${registryName}: $_") }
         }
         if ($registryImage -cmatch '^sha256:[0-9a-f]{64}$') {

@@ -25,6 +25,19 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
     };
     match args.as_slice() {
         [op, seconds, mode, rest @ ..] if op == "fixture-process" => fixture_process(mode, seconds, rest),
+        [op, digest, version] if op == "signed-update-fixture" => {
+            let version = super::image_claims::parse_tag(version)?;
+            if !super::digest(digest) {
+                return Err("invalid signed fixture digest".into());
+            }
+            let (envelope, key) = super::image::fixture_signature(&serde_json::json!({
+                "schema": 1, "purpose": "environment-image", "version": version,
+                "repository": super::REPOSITORY, "platform": super::PLATFORM, "digest": digest,
+                "min_luna": "0.1.0", "signed_at": 1, "installer_contract": 1
+            }));
+            let envelope: serde_json::Value = serde_json::from_slice(&envelope).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({ "envelope": envelope, "key": key }))
+        }
         [op, name, version, port] if op == "create-signed" => {
             use std::io::Read;
             let root = crate::paths::data_dir();

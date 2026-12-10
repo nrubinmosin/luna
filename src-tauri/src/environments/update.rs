@@ -1,0 +1,379 @@
+//! Host update requests and the guest admission that precedes replacement.
+
+use super::{digest, hex, EnvironmentId, EnvironmentRecord, ImageDescriptor};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Request {
+    pub id: EnvironmentId,
+    pub expected_container_id: String,
+    pub expected_digest: String,
+    pub offered_digest: String,
+    pub expected_revision: u64,
+}
+
+impl Request {
+    pub(super) fn check(&self, record: &EnvironmentRecord) -> Result<(), String> {
+        if !hex(&self.expected_container_id, 64)
+            || !digest(&self.expected_digest)
+            || !digest(&self.offered_digest)
+            || self.id != record.id
+            || record.container_id.as_deref() != Some(&self.expected_container_id)
+            || record.image_digest != self.expected_digest
+        {
+            return Err("The environment changed. Check for an update again.".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Recover {
+    pub id: EnvironmentId,
+    pub nonce: String,
+    pub candidate_digest: String,
+    pub expected_revision: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecoveryOffer {
+    pub nonce: String,
+    pub candidate_digest: String,
+}
+
+pub(crate) struct Row {
+    pub record: EnvironmentRecord,
+    pub supported: bool,
+    pub recovery: Option<RecoveryOffer>,
+}
+
+pub(crate) const MAINTENANCE_VERSION: u32 = 1;
+pub(super) const INSTALLER_LABEL: &str = "io.github.nrubinmosin.luna.installer-contract";
+pub(super) const INSTALLER_VERSION: &str = "1";
+pub(super) const RECREATE: &str = "This environment must be recreated to support image updates.";
+
+pub(super) fn guest_supports(id: &EnvironmentId, welcome: &crate::ipc::Welcome) -> bool {
+    welcome.maintenance == MAINTENANCE_VERSION && welcome.guest.as_ref() == Some(&crate::ipc::GuestIdentity::expected(id.clone().into()))
+}
+
+pub(crate) fn advances(record: &EnvironmentRecord, image: &ImageDescriptor) -> bool {
+    image.image_version > record.image_version && image.digest != record.image_digest
+}
+
+pub(crate) fn installer_advertised(image: &ImageDescriptor) -> bool {
+    image.installer_contract == MAINTENANCE_VERSION
+}
+
+pub(crate) fn offered_digest<'a>(record: &EnvironmentRecord, image: &'a ImageDescriptor, refresh: bool) -> Option<&'a str> {
+    (advances(record, image) || (refresh && image.image_version == record.image_version && image.digest == record.image_digest))
+        .then_some(image.digest.as_str())
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Progress {
+    Downloading,
+    CheckingActivity,
+    Replacing,
+    CheckingReplacement,
+    Restoring,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) enum Phase {
+    Planned,
+    Stopping,
+    Creating,
+    Probing,
+    Verified,
+    Renaming,
+    RollingBack,
+}
+
+impl Phase {
+    pub(super) fn verified(self) -> bool {
+        matches!(self, Self::Verified | Self::Renaming)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Journal {
+    pub phase: Phase,
+    pub was_running: bool,
+    pub nonce: String,
+    pub image_id: String,
+    pub digest: String,
+    pub version: u32,
+    pub core_hash: String,
+    pub candidate: Option<String>,
+}
+
+impl Journal {
+    pub fn valid(&self) -> bool {
+        hex(&self.nonce, 32)
+            && digest(&self.image_id)
+            && digest(&self.digest)
+            && hex(&self.core_hash, 64)
+            && self.candidate.as_ref().is_none_or(|id| hex(id, 64))
+            && (self.phase == Phase::RollingBack || ((self.phase == Phase::Probing || self.phase.verified()) == self.candidate.is_some()))
+    }
+}
+
+static COMMANDS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static COMMANDS_CLOSING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn guest_command() -> Result<Option<std::sync::RwLockReadGuard<'static, ()>>, String> {
+    if crate::core_volume::root().is_none() {
+        return Ok(None);
+    }
+    command_ticket().map(Some)
+}
+
+fn command_ticket() -> Result<std::sync::RwLockReadGuard<'static, ()>, String> {
+    let refused = || "The environment is preparing an image update.".to_owned();
+    if COMMANDS_CLOSING.load(Ordering::Acquire) {
+        return Err(refused());
+    }
+    let ticket = COMMANDS.try_read().map_err(|_| refused())?;
+    if COMMANDS_CLOSING.load(Ordering::Acquire) {
+        return Err(refused());
+    }
+    Ok(ticket)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+struct CommandSeal;
+
+#[cfg(any(test, target_os = "linux"))]
+impl CommandSeal {
+    fn take() -> Result<Self, String> {
+        if COMMANDS_CLOSING.swap(true, Ordering::AcqRel) {
+            return Err(BUSY.into());
+        }
+        Ok(Self)
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl Drop for CommandSeal {
+    fn drop(&mut self) {
+        COMMANDS_CLOSING.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn stop_idle_guest() -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let leaving = crate::agents::admit_shutdown(None, false)?;
+    let closing = CommandSeal::take()?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let commands = loop {
+        match COMMANDS.try_write() {
+            Ok(commands) => break commands,
+            Err(_) if std::time::Instant::now() >= until => return Err(BUSY.into()),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+    let seal = GuestSeal::take()?;
+    let anchor = guest_anchor()?;
+    crate::agents::save_chats();
+    crate::background::save();
+    if std::time::Instant::now() >= deadline {
+        return Err("Idle admission expired before the environment could stop".into());
+    }
+    // Signal only the verified entrypoint child, never a CLI, process group,
+    // or host PID. Its exit makes tini and this PID namespace exit together.
+    // The core remains sealed and holds its singleton lock until then.
+    use std::os::fd::AsRawFd;
+    // SAFETY: anchor is an owned pidfd and a null siginfo is allowed.
+    if unsafe { libc::syscall(libc::SYS_pidfd_send_signal, anchor.as_raw_fd(), libc::SIGTERM, std::ptr::null::<libc::siginfo_t>(), 0) } != 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    std::mem::forget(seal);
+    std::mem::forget(leaving);
+    std::mem::forget(commands);
+    std::mem::forget(closing);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct GuestSeal(Option<crate::background::Closed>);
+
+#[cfg(target_os = "linux")]
+impl GuestSeal {
+    fn take() -> Result<Self, String> {
+        crate::starts::set_update(true);
+        let mut seal = Self(None);
+        seal_starts()?;
+        seal.0 = Some(crate::background::close_if_left_only().ok_or(BUSY)?);
+        let panes = crate::pty::manager();
+        idle(panes.live_count(), panes.removals_pending(), crate::background::running())?;
+        Ok(seal)
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn seal_starts() -> Result<(), String> {
+    crate::starts::seal(std::time::Duration::from_secs(3)).map_err(|_| BUSY.into())
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for GuestSeal {
+    fn drop(&mut self) {
+        if let Some(closed) = self.0.take() {
+            closed.reopen();
+        }
+        crate::starts::set_update(false);
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+const BUSY: &str = "This environment still has work running. Let its sessions, sign-ins, helpers, and removals finish first.";
+
+#[cfg(any(test, target_os = "linux"))]
+fn idle(panes: usize, removals: usize, helpers: usize) -> Result<(), String> {
+    if (panes, removals, helpers) == (0, 0, 0) {
+        Ok(())
+    } else {
+        Err(BUSY.into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn guest_anchor() -> Result<std::os::fd::OwnedFd, String> {
+    use std::{io::Read, os::fd::FromRawFd, path::Path};
+
+    let unverified = |e: std::io::Error| format!("Cannot verify an idle environment: {e}");
+    if std::fs::read_link("/proc/1/exe").map_err(unverified)? != Path::new("/usr/bin/tini") {
+        return Err("Cannot verify the environment's init process".into());
+    }
+    let exe = std::env::current_exe().map_err(unverified)?;
+    let children = std::fs::read_to_string("/proc/1/task/1/children").map_err(unverified)?;
+    let mut anchor = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    for (count, path) in std::fs::read_dir("/proc").map_err(unverified)?.enumerate() {
+        if count >= 1024 || std::time::Instant::now() >= deadline {
+            return Err("Cannot verify all environment processes within the maintenance limit".into());
+        }
+        let path = path.map_err(unverified)?.path();
+        let Some(pid) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if pid == 1 || pid == std::process::id() {
+            continue;
+        }
+        // SAFETY: pid names a procfs entry in this PID namespace.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(unverified(e));
+        }
+        // SAFETY: pidfd_open returned a new descriptor.
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+        let proc_exe = match std::fs::read_link(path.join("exe")) {
+            Ok(exe) => exe,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && crate::keeper::inspect_start(pid as i32).ok() == Some(None) => continue,
+            Err(e) => return Err(unverified(e)),
+        };
+        let mut argv = Vec::new();
+        std::fs::File::open(path.join("cmdline")).and_then(|f| f.take(4097).read_to_end(&mut argv)).map_err(unverified)?;
+        if proc_exe == Path::new("/usr/bin/sleep")
+            && argv == b"/usr/bin/sleep\0infinity\0"
+            && children.split_whitespace().any(|child| child.parse::<u32>() == Ok(pid))
+            && anchor.is_none()
+        {
+            anchor = Some(fd);
+        } else if proc_exe != exe
+            || !matches!(argv.split(|&b| b == 0).collect::<Vec<_>>().as_slice(), [_, b"relay" | b"relay-maintenance", []])
+        {
+            return Err(BUSY.into());
+        }
+    }
+    anchor.ok_or_else(|| "Cannot verify the environment's idle entrypoint".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_maintenance_refuses_late_requests_and_reopens_on_abort() {
+        let earlier = command_ticket().unwrap();
+        let closing = CommandSeal::take().unwrap();
+        assert!(command_ticket().is_err());
+        assert!(CommandSeal::take().is_err());
+        assert!(COMMANDS.try_write().is_err());
+        drop(earlier);
+        let sealed = COMMANDS.try_write().unwrap();
+        assert!(command_ticket().is_err());
+        drop(sealed);
+        drop(closing);
+        assert!(command_ticket().is_ok());
+    }
+
+    #[test]
+    fn every_kind_of_registered_guest_work_refuses_admission() {
+        for (panes, removals, helpers) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            assert_eq!(idle(panes, removals, helpers).unwrap_err(), BUSY);
+        }
+        assert_eq!(idle(0, 0, 0), Ok(()));
+    }
+
+    #[test]
+    fn competing_guest_start_is_refused_or_published_before_idle() {
+        use std::{sync::mpsc::sync_channel, time::Duration};
+        let _alone = crate::agents::stops_for_test();
+        let id = "environment-maintenance-launch";
+        crate::starts::under_update_for_test(id);
+        let (ready, admitted) = sync_channel(0);
+        let (release, proceed) = sync_channel(0);
+        let (registered, panes) = sync_channel(1);
+        let (sealing, sealed) = sync_channel(1);
+        std::thread::scope(|s| {
+            let launch = s.spawn(move || {
+                let ticket = crate::starts::launching(id).unwrap();
+                ready.send(()).unwrap();
+                proceed.recv().unwrap();
+                let child = ticket
+                    .create(|| {
+                        std::process::Command::new(std::env::current_exe().unwrap())
+                            .args(["--exact", "environments::update::tests::guest_start_child", "--ignored"])
+                            .stdout(std::process::Stdio::null())
+                            .spawn()
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert!(ticket.register(child, |child| registered.send(child).unwrap()).is_ok());
+            });
+            admitted.recv().unwrap();
+            crate::starts::set_update(true);
+            assert!(crate::starts::launching(id).is_err());
+            let stop = s.spawn(move || sealing.send(seal_starts()).unwrap());
+            let waited = sealed.recv_timeout(Duration::from_millis(20));
+            release.send(()).unwrap();
+            launch.join().unwrap();
+            let ran_early = waited.is_ok();
+            let result = waited.unwrap_or_else(|_| sealed.recv_timeout(Duration::from_secs(3)).unwrap());
+            stop.join().unwrap();
+            crate::starts::set_update(false);
+            let published = panes.try_recv();
+            let decision = idle(usize::from(published.is_ok()), 0, 0);
+            let mut child = published.unwrap();
+            assert!(child.wait().unwrap().success());
+            assert!(!ran_early, "the idle check ran before a start published");
+            assert_eq!(result, Ok(()));
+            assert_eq!(decision.unwrap_err(), BUSY);
+        });
+    }
+
+    #[test]
+    #[ignore = "spawned by the competing start test"]
+    fn guest_start_child() {}
+}

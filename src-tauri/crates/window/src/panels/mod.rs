@@ -128,11 +128,17 @@ pub mod cmd {
     pub const ENVIRONMENT_LIST: &str = "environment_list";
     pub const ENVIRONMENT_CREATE: &str = "environment_create";
     pub const ENVIRONMENT_SELECT: &str = "environment_select";
+    pub const ENVIRONMENT_UPDATE: &str = "environment_update";
+    pub const ENVIRONMENT_RECOVER: &str = "environment_recover";
+    pub const ENVIRONMENT_UPDATE_PROGRESS: &str = "environment_update_progress";
 
     pub const CALLED: &[&str] = &[
         ENVIRONMENT_LIST,
         ENVIRONMENT_CREATE,
         ENVIRONMENT_SELECT,
+        ENVIRONMENT_UPDATE,
+        ENVIRONMENT_RECOVER,
+        ENVIRONMENT_UPDATE_PROGRESS,
         LIBRARY_OVERVIEW,
         LIBRARY_SYNC,
         LIBRARY_SET_SOURCE,

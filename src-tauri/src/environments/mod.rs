@@ -7,6 +7,7 @@ mod process;
 #[cfg(luna_test)]
 pub(crate) mod provision_test;
 mod store;
+pub(crate) mod update;
 pub(crate) use crate::core_volume::DRIVER_VOLUME as GUEST_VOLUME;
 pub(crate) use store::DIRECTORY;
 
@@ -120,11 +121,19 @@ pub(crate) struct ImageDescriptor {
     digest: String,
     image_version: u32,
     platform: &'static str,
+    installer_contract: u32,
     #[cfg(luna_test)]
     local: bool,
 }
 
 impl ImageDescriptor {
+    #[cfg(test)]
+    pub(crate) fn update_test_offer(installer_contract: u32) -> Self {
+        let mut image = Self::from_verified_manifest(REPOSITORY, &format!("sha256:{}", "b".repeat(64)), 2, PLATFORM).unwrap();
+        image.installer_contract = installer_contract;
+        image
+    }
+
     /// Slice 5 calls this only after authenticating the manifest and checking
     /// its version floor and rollback state.
     fn from_verified_manifest(repository: &str, hash: &str, image_version: u32, platform: &str) -> Result<Self, String> {
@@ -136,6 +145,7 @@ impl ImageDescriptor {
             digest: hash.into(),
             image_version,
             platform: PLATFORM,
+            installer_contract: 0,
             #[cfg(luna_test)]
             local: false,
         })
@@ -146,7 +156,14 @@ impl ImageDescriptor {
         if !digest(image_id) {
             return Err("a local test image needs its immutable sha256 image ID".into());
         }
-        Ok(Self { repository: String::new(), digest: image_id.into(), image_version: 0, platform: PLATFORM, local: true })
+        Ok(Self {
+            repository: String::new(),
+            digest: image_id.into(),
+            image_version: 0,
+            platform: PLATFORM,
+            installer_contract: 0,
+            local: true,
+        })
     }
 
     fn reference(&self) -> String {

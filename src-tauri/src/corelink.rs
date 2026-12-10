@@ -1761,6 +1761,7 @@ mod tests {
             stopped_for_update: false,
             refused: refused.map(String::from),
             guest: None,
+            maintenance: 0,
         }
     }
 

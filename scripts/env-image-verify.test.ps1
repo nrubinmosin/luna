@@ -41,6 +41,20 @@ Expect-Error { Assert-EnvImageSubject $statement ('sha256:' + 'b' * 64) } 'wrong
 $statement.subject[0].name = 'ghcr.io/another/env-luna'
 Expect-Error { Assert-EnvImageSubject $statement $digest } 'wrong subject'
 
+$registryConfig = @{ os = 'linux'; architecture = 'amd64'; config = @{ Labels = @{} } }
+function docker {
+    $global:LASTEXITCODE = 0
+    if ($args[-1] -ceq '{{json .Manifest}}') {
+        return (@{ digest = $digest; mediaType = $EnvImageMediaTypes[0] } | ConvertTo-Json)
+    }
+    if ($args[-1] -ceq '{{json .Image}}') { return ($registryConfig | ConvertTo-Json -Depth 4) }
+    throw 'Unexpected Docker operation'
+}
+function Assert-EnvImageAttestation { }
+Expect-Error { Assert-EnvImageProvenance 'env-v1' ('f' * 40) $digest -RequireInstallerContract } 'installer contract 1'
+$registryConfig.config.Labels['io.github.nrubinmosin.luna.installer-contract'] = '1'
+Assert-EnvImageProvenance 'env-v1' ('f' * 40) $digest -RequireInstallerContract
+
 # Exercise publication itself with three out-of-order completions and the
 # same compare-and-replace contract as the Contents API.
 $channel = @{ Tag = 'env-v9'; Sha = 'a' * 40; Releases = @{}; History = [Collections.Generic.List[string]]::new() }

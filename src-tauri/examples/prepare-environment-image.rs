@@ -1,6 +1,7 @@
 //! Verifies a signed descriptor with this checkout's app version before
 //! producing the source file a release build can embed.
 
+#[allow(dead_code)] // Offline preparation preserves, but does not use, the installer capability.
 #[path = "../src/environments/image_claims.rs"]
 mod image_claims;
 #[allow(dead_code)]
