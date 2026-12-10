@@ -218,7 +218,7 @@ pub(crate) struct Fence {
 
 /// `CliTitleDto`.
 #[derive(Deserialize)]
-struct SavedTitle {
+pub(crate) struct SavedTitle {
     title: String,
     #[serde(default)]
     renamed: bool,

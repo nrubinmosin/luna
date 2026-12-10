@@ -716,7 +716,7 @@ const OTHERS_DRAIN: Duration = Duration::from_secs(2);
 /// not written and why, each logged.
 fn drain_writers(chats: Duration, others: Duration) -> Result<(), String> {
     let mut failed = Vec::new();
-    if let Err(why) = state_writer().flush(chats) {
+    if let Err(why) = environments::flush_selected_workspace(chats) {
         crate::log::error("window", &format!("the chat list's last change was not saved: {why}"));
         failed.push(format!("the chat list: {why}"));
     }
@@ -850,7 +850,7 @@ pub(crate) fn run() -> Result<(), String> {
             // now may have handed over a last change), and the log is where
             // a failure can still be said.
             if crate::sysmenu::session_ending() {
-                if let Err(why) = state_writer().flush(CHATS_DRAIN) {
+                if let Err(why) = environments::flush_selected_workspace(CHATS_DRAIN) {
                     crate::log::error("window", &format!("the chat list's last change was not saved: {why}"));
                 }
             } else {

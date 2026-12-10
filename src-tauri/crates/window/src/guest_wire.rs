@@ -59,24 +59,33 @@ pub fn valid_event(name: &str, value: &Value, max_output: usize) -> bool {
     }
 }
 
-/// Validate data that can select a session, a path or a settings action
-/// before exposing it to a caller. The other read models deserialize their
-/// own DTOs, and cannot authorize a desktop action.
+/// Validate successful responses using the receiving window models' DTOs
+/// before exposing them to a caller. Adding a guest command requires a
+/// response shape here as well as a lane on the core.
 pub fn valid_reply(name: &str, value: &Value) -> bool {
     if !within(value, &mut 64_000) {
         return false;
     }
+    use crate::{accounts, dialogs, dto, library};
+    use dialogs::{choice, helpers, rows};
     match name {
         "ensure_claude_session" | "ensure_codex_session" => crate::term::valid_guest_attachment(value),
         "sessions_meta" => typed::<Vec<workspace::Look>>(value),
-        "background_helpers" => typed::<Vec<crate::dialogs::rows::Helper>>(value),
+        "session_properties" => typed::<Option<dto::SessionProperties>>(value),
+        "delete_session" => value.get("removing").is_some_and(Value::is_boolean),
+        "background_helpers" => typed::<Vec<rows::Helper>>(value),
+        "background_promote" => typed::<helpers::Promoted>(value),
+        "background_promoted" => value.is_boolean(),
+        "background_at_stake" => typed::<Vec<rows::AtStake>>(value),
+        "background_transcript" => typed::<helpers::Transcript>(value),
         "worktree_removals" => typed::<Vec<workspace::Removing>>(value),
         "list_accounts" => typed::<Vec<workspace::Account>>(value),
         "folder_children" => typed::<crate::guest_folders::Page>(value),
         "cli_status" => typed::<Option<settings::CliStatus>>(value),
         "cli_versions" => typed::<Option<settings::CliVersions>>(value),
-        "library_overview" => typed::<crate::library::Overview>(value),
-        "library_sync"
+        "library_overview"
+        | "library_set_audience"
+        | "library_sync"
         | "library_set_source"
         | "library_set_instructions"
         | "library_set_accounts"
@@ -87,20 +96,37 @@ pub fn valid_reply(name: &str, value: &Value) -> bool {
         | "library_delete_skill"
         | "library_new_instructions"
         | "library_rename_instructions"
-        | "library_delete_instructions" => typed::<crate::library::Overview>(value),
-        "library_read" => typed::<crate::library::LibraryFile>(value),
+        | "library_delete_instructions" => typed::<library::Overview>(value),
+        "library_read" => typed::<library::LibraryFile>(value),
+        "library_write_checked" => typed::<library::Written>(value),
         "library_check_system" => typed::<Option<String>>(value),
-        "library_system_compare" => typed::<crate::library::SystemCompare>(value),
-        "library_rename_skill" => typed::<crate::library::Renamed>(value),
+        "library_system_compare" => typed::<library::SystemCompare>(value),
+        "library_rename_skill" => typed::<library::Renamed>(value),
         "orphan_sessions" => typed::<Vec<crate::status::dto::Orphan>>(value),
-        "account_identity" | "edit_account_identity" => typed::<crate::accounts::Identity>(value),
+        "account_identity" | "edit_account_identity" => typed::<accounts::Identity>(value),
+        "create_account" => typed::<accounts::Account>(value) && value.get("id").and_then(Value::as_str).is_some_and(id),
+        "rename_account" => typed::<accounts::Account>(value),
+        "read_account_config" => typed::<accounts::editor::File>(value),
+        "check_account_config" => typed::<Option<accounts::editor::Problem>>(value),
+        "save_account_config" => typed::<accounts::editor::Written>(value),
+        "format_account_config" => value.is_string(),
         "account_limits" => typed::<Option<crate::status::dto::ClaudeLimits>>(value),
         "codex_limits" => typed::<Option<crate::status::dto::CodexLimits>>(value),
-        "settings_sync_state" | "set_settings_parent" | "set_settings_sync_on_start" => typed::<crate::accounts::SyncState>(value),
-        "sync_settings_now" => typed::<crate::accounts::SyncReport>(value),
+        "settings_sync_state" | "set_settings_parent" | "set_settings_sync_on_start" => typed::<accounts::SyncState>(value),
+        "sync_settings_now" => typed::<accounts::SyncReport>(value),
         "helper_settings" | "set_max_helpers" | "set_delegate_auto_compact_tokens" => typed::<settings::HelperSettings>(value),
+        "agent_blocked_accounts" | "set_agent_account" => typed::<Vec<String>>(value),
+        "copy_on_select" | "set_copy_on_select" => {
+            value.as_str().is_some_and(|mode| settings::COPY_ON_SELECT.iter().any(|(key, _)| *key == mode))
+        }
+        "claude_defaults" => typed::<choice::ClaudeDefaults>(value),
+        "codex_defaults" => typed::<choice::CodexDefaults>(value),
+        "claude_models" => typed::<Vec<choice::ClaudeModel>>(value),
+        "codex_models" => typed::<Vec<choice::CodexModel>>(value),
+        "chat_folder_check" => typed::<dialogs::create::FolderCheck>(value),
+        "saved_title" => typed::<Option<workspace::SavedTitle>>(value),
         "claude_folder_trusted" => value.is_boolean(),
-        "codex_folder_trusted" => typed::<crate::dto::CodexFolderTrust>(value),
+        "codex_folder_trusted" => typed::<dto::CodexFolderTrust>(value),
         "codex_trusted_roots" | "set_codex_trusted_roots" => typed::<Vec<String>>(value),
         "cli_roll_back" => typed::<settings::RolledBack>(value),
         "session_modes" => value.is_string(),
@@ -114,8 +140,16 @@ pub fn valid_reply(name: &str, value: &Value) -> bool {
             Root::deserialize(value).is_ok_and(|v| v.is_default && v.path.starts_with('/') && v.path.len() <= 4096)
         }
         "orphan_live" => value.is_boolean(),
-        // The receiving command's model checks its own shape.
-        _ => true,
+        "kill_session"
+        | "kill_orphan"
+        | "background_delete"
+        | "background_kill"
+        | "chat_names"
+        | "account_usage"
+        | "delete_account_checked"
+        | "claude_trust_folder"
+        | "cli_update_now" => value.is_null(),
+        _ => false,
     }
 }
 
@@ -138,5 +172,14 @@ mod tests {
         }
         assert!(valid_event(event::PTY_OUTPUT, &serde_json::json!({"id":"same","data":"test","offset":0}), 64));
         assert!(!valid_event(event::PTY_OUTPUT, &serde_json::json!({"id":"same","data":"test","offset":u64::MAX}), 64));
+    }
+
+    #[test]
+    fn guest_replies_do_not_change_shape_or_admit_desktop_actions() {
+        let valid = serde_json::json!({"path":"/work","parent":"/","entries":["Project"],"next":null});
+        assert!(valid_reply("folder_children", &valid));
+        assert!(!valid_reply("folder_children", &serde_json::json!({"path":7,"entries":[]})));
+        assert!(!valid_reply("update_install", &Value::Null));
+        assert!(!valid_reply("power_state", &Value::Null));
     }
 }

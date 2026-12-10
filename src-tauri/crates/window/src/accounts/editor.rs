@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct File {
+pub(crate) struct File {
     text: String,
     revision: Option<String>,
     will_overwrite_on_sync: bool,
@@ -66,7 +66,7 @@ impl LineEnding {
 }
 
 #[derive(Clone, Deserialize)]
-struct Problem {
+pub(crate) struct Problem {
     message: String,
     line: usize,
     column: usize,
@@ -100,7 +100,7 @@ impl Problem {
 
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
-enum Written {
+pub(crate) enum Written {
     Saved { revision: String, will_overwrite_on_sync: bool, durability_error: Option<String> },
     Conflict { revision: Option<String> },
     Invalid { problem: Problem },

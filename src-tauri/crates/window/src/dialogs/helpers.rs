@@ -95,7 +95,7 @@ pub struct Promoted {
 /// What a look at a helper's conversation answers (`background_transcript`).
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
-struct Transcript {
+pub(crate) struct Transcript {
     messages: Vec<Message>,
     cursor: i64,
     file: Option<String>,

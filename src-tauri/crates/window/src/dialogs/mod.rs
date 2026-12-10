@@ -12,9 +12,9 @@
 //! The layer starts below the title bar, as the panels' does, so the window's
 //! own buttons stay in reach.
 
-mod choice;
+pub(crate) mod choice;
 mod crash;
-mod create;
+pub(crate) mod create;
 mod delete;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;

@@ -191,6 +191,9 @@ pub(super) fn select_for(generation: u64, args: Value) -> Result<Value, String> 
                 return true;
             }
             let link = read_link.clone();
+            if name == event::CORE_STATE {
+                return inbox.attachment_state(payload, move || current(generation) && link.is_current(revision));
+            }
             inbox.scoped_event(name, payload, bytes, move || current(generation) && link.is_current(revision))
         }));
     } else {
@@ -223,13 +226,26 @@ pub(super) fn native_event(revision: u64, name: &str, payload: Value) {
     } else if event::wants(name) {
         let generation = s.generation;
         drop(s);
-        let _ = inbox.scoped_event(name, payload, 0, move || current(generation) && corelink::core_state().revision == revision);
+        let current = move || current(generation) && corelink::core_state().revision == revision;
+        if name == event::CORE_STATE {
+            let _ = inbox.attachment_state(payload, current);
+        } else {
+            let _ = inbox.scoped_event(name, payload, 0, current);
+        }
     }
 }
 
 pub(super) fn close_guest() {
     if let Some(link) = &selected().guest {
         link.close();
+    }
+}
+
+pub(super) fn flush_selected_workspace(within: std::time::Duration) -> Result<(), String> {
+    let target = selected().target.clone();
+    match target {
+        CoreTarget::ThisPc => super::state_writer().flush(within),
+        CoreTarget::Docker(id) => workspace_writer(id.as_str()).writer.flush(within),
     }
 }
 
