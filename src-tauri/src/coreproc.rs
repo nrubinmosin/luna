@@ -697,11 +697,15 @@ fn frame_lane(kind: u8) -> Option<Lane> {
 /// The lane `cmd` comes on, the protocol's `info` and `shutdown` being
 /// calls; None for a name the core does not have.
 fn command_lane(cmd: &str) -> Option<Lane> {
-    if matches!(cmd, "info" | "shutdown") {
+    if matches!(cmd, "info" | "shutdown") || fixture_idle_shutdown(cmd) {
         Some(Lane::Call)
     } else {
         crate::corecmd::lane(cmd)
     }
+}
+
+fn fixture_idle_shutdown(cmd: &str) -> bool {
+    cfg!(all(windows, luna_test)) && cmd == "fixture_idle_shutdown"
 }
 
 /// Why `cmd` is not taken on the lane `on`, if it is not: every command
@@ -758,7 +762,7 @@ fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: boo
         }
         match req.cmd.as_str() {
             "info" => answer(replies, req.id, serde_json::to_value(Welcome::of_this_process(started)).map_err(|e| e.to_string())),
-            "shutdown" => {
+            cmd if cmd == "shutdown" || fixture_idle_shutdown(cmd) => {
                 // Answered, as anything refused is, and the connection kept:
                 // a window's Quit hears it at once and goes on without the
                 // core (corelink.rs `stop_as`). Admitted, it is held until the
@@ -771,7 +775,15 @@ fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: boo
                         continue;
                     }
                 };
-                if req.args.get("ifLeftOnly").and_then(serde_json::Value::as_bool) == Some(true) {
+                #[cfg(all(windows, luna_test))]
+                if fixture_idle_shutdown(cmd) {
+                    if let Err(why) = crate::environments::update::seal_fixture_shutdown() {
+                        drop(leaving);
+                        answer(replies, req.id, Err(why));
+                        continue;
+                    }
+                }
+                if !fixture_idle_shutdown(cmd) && req.args.get("ifLeftOnly").and_then(serde_json::Value::as_bool) == Some(true) {
                     if let Err(why) = left_only_now() {
                         drop(leaving);
                         answer(replies, req.id, Err(why));
@@ -1033,6 +1045,8 @@ mod tests {
             assert_eq!(off_lane(cmd, lane), None, "{cmd} on its lane");
             assert!(off_lane(cmd, other(lane)).is_some(), "{cmd} on the other lane");
         }
+        assert_eq!(command_lane("fixture_idle_shutdown"), cfg!(all(windows, luna_test)).then_some(Lane::Call));
+        assert!(off_lane("fixture_idle_shutdown", Lane::Send).is_some());
         for k in [ipc::REQ, ipc::SEND] {
             let on = frame_lane(k).unwrap();
             assert!(off_lane("nope", on).is_some_and(|why| why.contains("no command")));

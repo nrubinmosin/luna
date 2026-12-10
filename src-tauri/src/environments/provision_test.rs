@@ -64,7 +64,7 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
     };
     match args.as_slice() {
         [op, seconds, mode, rest @ ..] if op == "fixture-process" => fixture_process(mode, seconds, rest),
-        [op] if op == "native-idle" => Ok(serde_json::json!({"idle": ctl()?.is_none_or(|(_, w)| w.sessions == 0)})),
+        [op] if op == "stop-native-idle" => stop_native_idle(),
         [op, id] if op == "stop-idle" => {
             Driver::new()?.test_stop_idle(&EnvironmentId::try_from(id.clone())?)?;
             Ok(serde_json::json!({"stopped": true}))
@@ -121,6 +121,35 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
 }
 
 #[cfg(windows)]
+fn stop_native_idle() -> Result<serde_json::Value, String> {
+    use crate::{endpoint::Timeouts, ipc};
+    use std::time::{Duration, Instant};
+
+    crate::paths::set_data_dir(crate::paths::exe_dir().ok_or("native fixture executable has no directory")?);
+    let Some((mut stream, welcome)) = ctl()? else { return Ok(serde_json::json!({"stopped": true})) };
+    if welcome.guest.is_some() || welcome.fingerprint != env!("LUNA_CORE_FP") || welcome.sessions != 0 {
+        return Err(format!("cannot prove fixture core {} is idle and of this build", welcome.pid));
+    }
+    let describe = |e: std::io::Error| format!("fixture core {}: {e}", welcome.pid);
+    stream.set_read_timeout(Some(Duration::from_secs(8))).map_err(describe)?;
+    stream.set_write_timeout(Some(Duration::from_secs(8))).map_err(describe)?;
+    ipc::send(&mut stream, ipc::REQ, &ipc::Req { id: 2, cmd: "fixture_idle_shutdown".into(), args: serde_json::Value::Null })
+        .map_err(describe)?;
+    let reply: ipc::Res = ipc::recv(&mut stream, ipc::RES).map_err(describe)?;
+    if reply.id != 2 || reply.err.is_some() || reply.ok.is_none() {
+        return Err(format!("fixture core {} refused the idle stop: {}", welcome.pid, reply.err.as_deref().unwrap_or("unverified reply")));
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while crate::procs::alive(welcome.pid) {
+        if Instant::now() >= deadline {
+            return Err(format!("fixture core {} did not exit after idle admission", welcome.pid));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(serde_json::json!({"stopped": true}))
+}
+
+#[cfg(windows)]
 fn fixture_process(mode: &str, seconds: &str, args: &[String]) -> Result<serde_json::Value, String> {
     use super::process::{capture, Docker, Input};
     use std::{process::Command, time::Duration};
@@ -133,7 +162,7 @@ fn fixture_process(mode: &str, seconds: &str, args: &[String]) -> Result<serde_j
             let mut command = Command::new(&exe);
             if mode == "driver" {
                 command.arg("--environment-provision-test").arg(stage.join("report.json"));
-            } else if !matches!(args.first().map(String::as_str), Some("fake-cli-provision" | "--stop-core")) {
+            } else if !matches!(args.first().map(String::as_str), Some("fake-cli-provision")) {
                 return Err("unsupported window fixture tool".into());
             }
             command.args(args);

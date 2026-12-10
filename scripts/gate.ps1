@@ -82,6 +82,7 @@ $steps = @(
         Run   = {
             Invoke-Checked 'release-lib tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/release-lib.test.ps1') }
             Invoke-Checked 'environment image release tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/env-image-verify.test.ps1') }
+            Invoke-Checked 'environment cleanup and Compose approval tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/environment-cleanup.test.ps1') }
         }
     }
     @{

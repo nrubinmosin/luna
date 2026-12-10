@@ -19,10 +19,11 @@ struct Keeper {
 }
 
 impl Keeper {
-    fn watch(mut child: Child, input: ChildStdin, on_exit: impl FnOnce() + Send + 'static) -> Self {
+    fn watch(mut child: Child, input: ChildStdin, on_exit: impl FnOnce(Instant) + Send + 'static) -> Self {
         #[cfg(target_os = "linux")]
         let (done, reaped) = std::sync::mpsc::channel();
         if let Err(e) = std::thread::Builder::new().name("luna-keeper".into()).spawn(move || {
+            let since = Instant::now();
             let result = child.wait();
             #[cfg(target_os = "linux")]
             if result.is_ok() {
@@ -30,7 +31,7 @@ impl Keeper {
             }
             #[cfg(not(target_os = "linux"))]
             let _ = result;
-            on_exit();
+            on_exit(since);
         }) {
             crate::log::warn("tie", &format!("nothing to watch the keeper with: {e}"));
         }
@@ -145,8 +146,7 @@ fn start_keeper(ties: &mut Ties) -> bool {
     }
     ties.generation += 1;
     let generation = ties.generation;
-    let since = Instant::now();
-    ties.keeper = Some(Keeper::watch(child, pipe, move || see_out(generation, since)));
+    ties.keeper = Some(Keeper::watch(child, pipe, move |since| see_out(generation, since)));
     true
 }
 
@@ -561,17 +561,55 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn finished_helpers_let_maintenance_retire_and_reap_the_keeper() {
-        let (child, mut input) = own_keeper();
-        let job = record_of(&child, "finished");
-        let mut state = Ties { records: BTreeMap::from([(job.mark.clone(), job.clone())]), keeper: None, generation: 1 };
-        say(&mut input, &Word::Tie(job.clone())).unwrap();
-        say(&mut input, &Word::LetGo(job.mark.clone())).unwrap();
-        state.records.remove(&job.mark);
-        state.keeper = Some(Keeper::watch(child, input, || {}));
+        // The global keeper here must be this test's alone.
+        assert!(Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "keeper::ties::tests::guest_keeper_maintenance_child", "--ignored", "--nocapture"])
+            .env("LUNA_KEEPER_MAINTENANCE_TEST", "1")
+            .status()
+            .unwrap()
+            .success());
+    }
 
-        assert!(finish_retiring_keeper(state.take_idle_keeper(), Duration::from_secs(2)));
-        assert!(state.keeper.is_none());
-        assert_eq!(state.generation, 2);
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "spawned by the keeper maintenance test"]
+    fn guest_keeper_maintenance_child() {
+        if std::env::var_os("LUNA_KEEPER_MAINTENANCE_TEST").is_none() {
+            return;
+        }
+        struct TestProcess(Child);
+        impl Drop for TestProcess {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        crate::paths::set_data_dir(crate::paths::exe_dir().unwrap().join(format!("keeper-maintenance-{}", std::process::id())));
+        let id = "finished-helper";
+        let mut helper = TestProcess(Command::new("/usr/bin/sleep").arg("60").env(MARK, mark_of(id)).process_group(0).spawn().unwrap());
+        let pid = helper.0.id();
+        await_environment(pid);
+        let job = adopt(pid).unwrap();
+        assert!(tie(&job, id));
+        let original = ties().generation;
+        let_go(&job);
+        assert!(retire_idle_keeper(Duration::from_secs(2)));
+        assert!(helper.0.try_wait().unwrap().is_none(), "the released helper lives after keeper retirement");
+        assert!(ties().keeper.is_none());
+
+        let mut unrelated = TestProcess(Command::new("/usr/bin/sleep").arg("60").process_group(0).spawn().unwrap());
+        let other = unrelated.0.id();
+        let path = PathBuf::from(format!("/proc/{other}"));
+        let core = std::env::current_exe().unwrap();
+        let refusal = crate::environments::update::inspect_guest_process(other, &path, &core, "", &mut None).unwrap_err();
+        assert!(refusal.contains("still has work running"));
+        assert!(unrelated.0.try_wait().unwrap().is_none(), "admission refuses without stopping the unrelated process");
+
+        assert!(tie(&job, id), "a new tie after the aborted maintenance is admitted");
+        assert!(ties().keeper.is_some());
+        assert_eq!(ties().generation, original + 2, "retirement and a fresh keeper each advance generation");
+        let_go(&job);
+        assert!(retire_idle_keeper(Duration::from_secs(2)));
     }
 
     #[cfg(target_os = "linux")]
@@ -580,7 +618,7 @@ mod tests {
         let (child, input) = own_keeper();
         let job = record_of(&child, "active");
         let mut state =
-            Ties { records: BTreeMap::from([(job.mark.clone(), job)]), keeper: Some(Keeper::watch(child, input, || {})), generation: 1 };
+            Ties { records: BTreeMap::from([(job.mark.clone(), job)]), keeper: Some(Keeper::watch(child, input, |_| {})), generation: 1 };
         assert!(!finish_retiring_keeper(state.take_idle_keeper(), Duration::ZERO));
         assert_eq!(state.records.len(), 1);
         assert!(state.keeper.is_some());

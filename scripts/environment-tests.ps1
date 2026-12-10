@@ -391,9 +391,6 @@ function Invoke-Switch {
             if ($Case -ceq 'EndToEnd') { Record-Acceptance 'cleanReplacementAttachment' }
             Drive @('quit')
             if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
-            if ($Case -ceq 'EndToEnd' -and $evidence.assertions.Contains('composeGuardRefused')) {
-                throw "Compose bind readback does not clear a guard refusal: $($evidence.assertions.composeGuardRefused)"
-            }
             $kernel = Docker-Checked @('info', '--format', '{{.KernelVersion}}')
             Write-Host "Update passed on $kernel using $after (evidence in $stage)"
             return
@@ -432,10 +429,6 @@ function Invoke-Switch {
         # opened Settings panel with no cached rows.
         $registryBytes = [IO.File]::ReadAllBytes($registry)
         try {
-            if ($Case -in 'EndToEnd', 'ProviderProbe') {
-                $idle = Driver @('native-idle')
-                if (!$idle.idle) { throw 'Native fixture core still has active work; left running' }
-            }
             [IO.File]::WriteAllText($registry, 'unreadable registry fixture')
             Drive @('panel close', 'panel settings')
             Expect-Drive 'environment state' 'active_id: Some.*registry_error: Some.* Up'
@@ -479,12 +472,11 @@ function Invoke-Switch {
             if (-not $window.WaitForExit(15000)) { $window.Kill(); $null = $window.WaitForExit(3000) }
         }
         $window.Dispose()
-        # This command addresses only the core next to the newly staged
-        # fixture exe, including a fake that did not reach its normal exit.
+        # Address only this fixture's core. The core seals starts and checks
+        # idleness again before accepting the stop. There is no forced stop.
         try {
-            $stop = Invoke-ProvisionProcess 'window-tool' @('--stop-core') 45
-            if ($stop.Code -or @(Native-Fakes).Count) { $cleanup.Add("Could not stop the native fixture core under $stage") }
-        } catch { $cleanup.Add("Native fixture core under ${stage}: $_") }
+            Stop-NativeFixture
+        } catch { $cleanup.Add("Native fixture core under ${stage}: $_ (left running if present)") }
     }
 }
 
@@ -524,10 +516,15 @@ $partialId = $null
 $fixtureName = "partial-$nonce$suffix"
 $cleanup = [Collections.Generic.List[string]]::new()
 $retainedVolumes = [Collections.Generic.List[string]]::new()
+$retainedImages = [Collections.Generic.List[string]]::new()
 $registryContainer = $null
 $registryImage = $null
 $registryName = "registry-$nonce$suffix"
+$registryTag = $null
+$fixtureTag = $null
+$updateTag = $null
 $updateImageId = $null
+. "$PSScriptRoot/environment-cleanup.ps1"
 if ($Case -in 'Image', 'Update', 'EndToEnd') {
     . "$PSScriptRoot/env-image-verify.ps1"
 }
@@ -814,117 +811,5 @@ http:
     Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec', $checkGuest) | Out-Host
     Write-Host "Provision passed for $name using $id (evidence in $stage)"
 } finally {
-    # Never remove by name. Docker has no immutable volume ID and no
-    # compare-and-delete, so even these disposable named volumes stay.
-    try {
-        Assert-Engine
-        if ($Case -ceq 'EndToEnd') {
-            try { Remove-AcceptanceWorkload } catch { $cleanup.Add("Compose $($evidence.composeProject): $_") }
-        }
-        if ($partialId -cmatch '^[0-9a-f]{64}$') {
-            try {
-                $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $partialId) | ConvertFrom-Json
-                if ($c.Id -cne $partialId -or $c.Name -cne "/$fixtureName" -or $c.Config.Labels.$testLabel -cne $nonce -or
-                    $c.Image -cne $imageId) { throw 'Partial fixture ownership changed' }
-                Docker-Checked @('container', 'rm', '-f', $partialId) | Out-Null
-            } catch { $cleanup.Add("${fixtureName}: $_") }
-        }
-        if (Test-Path -LiteralPath $registry) {
-            $entry = Checkpoint
-            $managementName = if ($entry.Contains('slot')) { "luna-env-$($entry.slot)$suffix" } else { $volume }
-            $renamingId = $null
-            $items = @(
-                @{ Name = $managementName; Role = 'container'; Id = $entry.record.containerId; Published = $true; Image = $entry.image_id },
-                @{ Name = "luna-seed-$($entry.record.id)$suffix"; Role = 'seed'; Id = $entry.seed_id; Published = $false; Image = $imageId }
-            )
-            if ($entry.Contains('update')) {
-                $candidateName = "luna-env-$($entry.update.nonce)$suffix"
-                if ($entry.update.phase -ceq 'Renaming' -and $entry.update.candidate -cmatch '^[0-9a-f]{64}$') {
-                    $renamingId = $entry.update.candidate
-                }
-                $items += @{ Name = $candidateName; Role = 'container'; Id = $entry.update.candidate;
-                    Published = $false; Image = $entry.update.image_id }
-            }
-            foreach ($item in $items) {
-                try {
-                    $renamingCandidate = $renamingId -and !$item.Published -and $item.Id -ceq $renamingId
-                    $filter = if ($renamingCandidate) { "id=$renamingId" } else { "name=^/$($item.Name)$" }
-                    $seen = Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', $filter)
-                    if (-not $seen) { continue }
-                    # The canonical name can now point at the candidate. It
-                    # is checked separately against its own receipt and image.
-                    if ($item.Published -and $item.Name -ceq $volume -and $renamingId -and $seen -ceq $renamingId) { continue }
-                    Assert-RemovalReceipt $item.Id $seen
-                    $c = Assert-Container $item.Id $entry.record.id $item.Role $item.Image
-                    if ($c.Name -cne "/$($item.Name)" -and !($renamingCandidate -and $c.Name -ceq "/$volume")) {
-                        throw 'Container name changed'
-                    }
-                    if ($Case -in 'EndToEnd', 'ProviderProbe' -and $c.State.Running) {
-                        if (-not $item.Published -or !$entry.ready -or (Driver @('status', $entry.record.id)).welcome.sessions -ne 0) {
-                            throw 'Fixture left running because idle state was not proved'
-                        }
-                        Driver @('stop-idle', $entry.record.id) | Out-Null
-                        if ((Assert-Container $item.Id $entry.record.id $item.Role $item.Image).State.Running) {
-                            throw 'Fixture did not stop through idle maintenance'
-                        }
-                    } elseif ($item.Role -ceq 'container' -and $entry.ready -and $c.State.Running) {
-                        if (-not $item.Published -or (Driver @('status', $entry.record.id)).welcome.sessions -ne 0) {
-                            throw "Fixture container $($item.Id) was left running: active sessions or idle state not proved"
-                        }
-                    }
-                    Assert-Engine
-                    $remove = @('container', 'rm')
-                    if ($Case -notin 'EndToEnd', 'ProviderProbe') { $remove += '-f' }
-                    Docker-Checked ($remove + $item.Id) | Out-Null
-                } catch { $cleanup.Add("$($item.Name) ($($item.Id)): $_") }
-            }
-        }
-        foreach ($candidate in $volume, $foreign) {
-            if (Docker-Checked @('volume', 'ls', '-q', '--filter', "name=^${candidate}$")) {
-                $retainedVolumes.Add($candidate)
-                Write-Warning "Named volume left in place (Docker has no ID-conditional removal): $candidate"
-            }
-        }
-        foreach ($fixtureImage in $imageId, $updateImageId) {
-            try {
-                if ($fixtureImage -cmatch '^sha256:[0-9a-f]{64}$') {
-                    $observed = Docker-Checked @('image', 'inspect', '--format', '{{json .}}', $fixtureImage) -AllowFailure
-                    if (!$observed.Code) {
-                        $im = $observed.Out | ConvertFrom-Json
-                        if ($im.Id -cne $fixtureImage -or $im.Config.Labels.$testLabel -cne $nonce) { throw 'Image ownership changed' }
-                        Assert-Engine
-                        Docker-Checked @('image', 'rm', '--no-prune', $fixtureImage) | Out-Null
-                    }
-                } elseif (-not (Docker-Checked @('image', 'inspect', $image) -AllowFailure).Code) {
-                    throw 'No image ID was recorded; image left in place'
-                }
-            } catch { $cleanup.Add("${fixtureImage}: $_") }
-        }
-        if ($registryContainer -cmatch '^[0-9a-f]{64}$') {
-            try {
-                $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $registryContainer) | ConvertFrom-Json
-                if ($c.Id -cne $registryContainer -or $c.Name -cne "/$registryName" -or $c.Config.Labels.$testLabel -cne $nonce -or
-                    $c.Image -cne $registryImage) { throw 'Registry fixture identity changed' }
-                if ($Case -ceq 'EndToEnd') {
-                    foreach ($mount in $c.Mounts | Where-Object Type -ceq 'volume') { $retainedVolumes.Add($mount.Name) }
-                }
-                Assert-Engine
-                $remove = if ($Case -in 'Update', 'EndToEnd') { '-f' } else { '-fv' }
-                Docker-Checked @('container', 'rm', $remove, $registryContainer) | Out-Null
-            } catch { $cleanup.Add("${registryName}: $_") }
-        }
-        if ($registryImage -cmatch '^sha256:[0-9a-f]{64}$') {
-            try {
-                $im = Docker-Checked @('image', 'inspect', '--format', '{{json .}}', $registryImage) | ConvertFrom-Json
-                if ($im.Id -cne $registryImage -or $im.Config.Labels.$testLabel -cne $nonce) { throw 'Registry image identity changed' }
-                Assert-Engine
-                Docker-Checked @('image', 'rm', '--no-prune', $registryImage) | Out-Null
-            } catch { $cleanup.Add("${registryImage}: $_") }
-        }
-    } catch { $cleanup.Add("engine: $_") }
-    if ($Case -in 'EndToEnd', 'ProviderProbe') {
-        Record-Acceptance 'cleanup' @{ failures = @($cleanup | ForEach-Object { "$_".Substring(0, [Math]::Min("$_".Length, 360)) }); retainedVolumes = @($retainedVolumes) }
-        Write-Host "Acceptance evidence: $stage/acceptance.json ($($evidence.backend), $($evidence.kernel))"
-    }
-    if ($cleanup.Count) { throw "$Case cleanup was incomplete: $($cleanup -join '; ')" }
+    Invoke-FixtureCleanup
 }

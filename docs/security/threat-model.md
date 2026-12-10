@@ -919,14 +919,15 @@ proxy is planned in [#171](https://github.com/nrubinmosin/luna/issues/171).
 The [acceptance case](../testing.md#docker-environment-acceptance) uses one
 throwaway test window, signed test fixtures on a loopback registry, and a
 networkless Compose service. It matches run labels and immutable Docker
-create receipts again at cleanup. It prefers sealed idle maintenance on its
-published guest. Cleanup of a failed fake run can instead stop a guest after
-an idle core report and a process check leaves only the verified entrypoint,
-core and its keeper. This is not a successful Update assertion. It does not
-pass `--force` for workload or management removal. It retains named volumes
-because the engine supplies no ID-based
-conditional removal. This is not a defense against a concurrent engine
-client or a way to trust guest-writable volume contents.
+create receipts again at cleanup. It stops its published guest only through
+sealed idle maintenance. A guest that cannot be proven idle is left running
+and reported. The staged native core also rechecks idleness with starts
+sealed and is left running and reported if the check cannot be verified.
+The case does not pass `--force` for workload or management removal. It
+retains named volumes because the engine supplies no ID-based conditional
+removal. A run-specific image tag without a recorded ID is reported and
+never removed by tag. These checks do not protect against a concurrent
+engine client or make guest-writable volume contents trustworthy.
 
 ### B9. Host image selector to the environment channel and registry
 

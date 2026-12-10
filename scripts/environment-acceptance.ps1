@@ -73,6 +73,28 @@ function Assert-FakeInput($Chat, [int]$Row, [string]$Marker) {
     Guest @('/usr/bin/rg', '-l', '-F', $Marker, "$($Chat.account)/$files") | Out-Null
 }
 
+function Require-AcceptanceComposeApproval($Chat) {
+    Until 'authenticated Compose decision' {
+        $decision = Observe @{ op = 'inspect'; id = $Chat.id; marker = '' }
+        $decision.compose -or $decision.composeError
+    }
+    $receipt = Observe @{ op = 'inspect'; id = $Chat.id; marker = '' }
+    if (!$receipt.compose -or $receipt.composeError) {
+        throw "Compose fixture rejected by the guard: $($receipt.composeError)"
+    }
+    $conversation = $receipt.conversation
+    if ($conversation -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { throw 'Missing verified Claude conversation for Compose' }
+    # The receipt is written before the hook reply reaches Claude. Verify the
+    # fake's own literal verdict in its transcript before acting on the reply.
+    Until 'fake Claude to receive the Compose allow reply' {
+        $reply = Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/rg', '-q', '-F', '--glob', "$conversation.jsonl", '--',
+            'LUNA-FAKE-GUARD pass acceptance-compose', "$($Chat.account)/projects") 10 -AllowFailure
+        if ($reply.Code -notin 0, 1) { throw "Could not read the Compose verdict from fake Claude: $($reply.Err)" }
+        $reply.Code -eq 0
+    }
+    Record-Acceptance 'guardAllowedCompose'
+}
+
 function Invoke-AcceptanceBind {
     # The management image is already loaded by the signed descriptor. The
     # workload uses that exact local image ID and does not pull or tag it.
@@ -111,22 +133,12 @@ services:
     if ($rendered.Length -gt 16KB) { throw 'Normalized Compose fixture is unexpectedly large' }
     [IO.File]::WriteAllText((Join-Path $stage 'compose-config.json'), $rendered)
     Type-Chat 1 'acceptance-compose'
-    Until 'authenticated Compose decision' {
-        $decision = Observe @{ op = 'inspect'; id = $chats[0].id; marker = '' }
-        $decision.compose -or $decision.composeError
-    }
-    $receipt = Observe @{ op = 'inspect'; id = $chats[0].id; marker = '' }
-    if ($receipt.composeError) {
-        Record-Acceptance 'composeGuardRefused' $receipt.composeError
-        Write-Warning "Compose fixture rejected by the guard: $($receipt.composeError)"
-    } else { Record-Acceptance 'guardAllowedCompose' }
+    Require-AcceptanceComposeApproval $chats[0]
     # Record the daemon's create event, never infer an ID from a container
     # name. The project creates no network, image or volume of its own.
     $evidence.composeSince = [DateTimeOffset]::UtcNow.AddSeconds(-5).ToUnixTimeSeconds()
     $evidence.composeProject = $composeProject
     Assert-Engine
-    # The driver is independently authorized to run this fixed fixture. A
-    # guard refusal still fails acceptance, even if bind readback succeeds.
     Guest @('/usr/bin/docker', 'compose', '-f', 'acceptance.yml', 'up', '--no-build', '--pull', 'never') 60 | Out-Null
     Save-AcceptanceWorkloadReceipt -Required
     if ((Guest @('/usr/bin/cat', "$root/work/acceptance-bind/result")) -cne $nonce) { throw 'Compose child did not copy the bind nonce' }
