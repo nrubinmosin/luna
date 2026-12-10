@@ -691,7 +691,7 @@ http:
             $renamingId = $null
             $items = @(
                 @{ Name = $managementName; Role = 'container'; Id = $entry.record.containerId; Published = $true; Image = $entry.image_id },
-                @{ Name = "luna-seed-$($entry.record.id)$suffix"; Role = 'seed'; Id = $entry.seed_id; Image = $imageId }
+                @{ Name = "luna-seed-$($entry.record.id)$suffix"; Role = 'seed'; Id = $entry.seed_id; Published = $false; Image = $imageId }
             )
             if ($entry.Contains('update')) {
                 $candidateName = "luna-env-$($entry.update.nonce)$suffix"
