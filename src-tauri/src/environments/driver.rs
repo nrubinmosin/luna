@@ -70,6 +70,19 @@ impl Driver {
         Ok(Self { root, docker })
     }
 
+    pub(crate) fn supported_engine() -> Result<(), String> {
+        let root = crate::paths::data_dir();
+        let dir = root.join(DIRECTORY);
+        let config = dir.join("docker-config");
+        let docker = Docker::new(config.clone())?;
+        // A probe does not take the registry lock or read its records.
+        crate::held::Dir::open_itself(&root).map_err(|e| e.to_string())?;
+        for path in [&dir, &config] {
+            crate::secret::private_dir(path).map_err(|e| e.to_string())?;
+        }
+        Engine::identify(&docker).map(drop)
+    }
+
     /// The host registry can be listed even with Docker shut down.
     pub(crate) fn list(&self) -> Result<Vec<EnvironmentRecord>, String> {
         Ok(Store::open(&self.root)?.entries.into_iter().map(|e| e.record).collect())
@@ -112,7 +125,10 @@ impl Driver {
         let i = match found {
             Some(i) => {
                 if store.entries[i].core_hash != core_hash {
-                    return Err("the Linux executable differs from the interrupted creation".into());
+                    return Err(
+                        "The Linux executable differs from the interrupted creation. Create a new environment with a different name."
+                            .into(),
+                    );
                 }
                 i
             }
@@ -836,6 +852,11 @@ fn record_image_reference(e: &Entry, reference: &Value) -> bool {
 fn environment(list: &Value, key: &str, value: &str) -> bool {
     let mut matched = list.as_array().into_iter().flatten().filter_map(|s| s.as_str()?.split_once('=')).filter(|(k, _)| *k == key);
     matched.next() == Some((key, value)) && matched.next().is_none()
+}
+
+#[cfg(test)]
+pub(super) fn test_creation_entry(name: &str) -> Entry {
+    tests::entry(name)
 }
 
 #[cfg(test)]

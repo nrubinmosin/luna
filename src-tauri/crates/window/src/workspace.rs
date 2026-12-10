@@ -2371,12 +2371,14 @@ impl Workspace {
             return;
         }
         self.names_told = Some(key.clone());
-        let answer = self.host.call(cmd::CHAT_NAMES, args);
+        let scope = crate::host::Attachment::capture(&self.host);
+        let epoch = self.names_epoch;
+        let answer = scope.call(cmd::CHAT_NAMES, args);
         cx.spawn(async move |this, cx| {
             if let Err(e) = answer.await {
                 log::warn!("chat_names: {e}");
                 let _ = this.update(cx, |this, _| {
-                    if this.names_told.as_ref() == Some(&key) {
+                    if this.names_epoch == epoch && this.names_told.as_ref() == Some(&key) {
                         this.names_told = None;
                     }
                 });

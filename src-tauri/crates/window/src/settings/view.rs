@@ -5,7 +5,7 @@ use crate::desktop::{Pick, PickKind};
 use crate::dto::LinkState;
 use crate::host::Attachment;
 use crate::kit::{self as ui, Confirm, OnClick, Tipped, Tone};
-use crate::models::Models;
+use crate::models::{Models, NewEpoch};
 use crate::motion;
 use crate::panels::{NewChatStart, PanelLayer, Prefs, Provider, ask, cmd};
 use crate::scale::{self, u};
@@ -87,6 +87,12 @@ impl SettingsPanel {
         let subs = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.observe(&models.core, |_, _, cx| cx.notify()),
+            cx.subscribe(&models.core, |v, _, _: &NewEpoch, cx| {
+                if v.version.is_none() || v.models.workspace.read(cx).settled_prefs().is_none() {
+                    v.load_host(cx);
+                }
+                v.load_core(cx);
+            }),
             // Luna's update is the status bar's (`Vitals`): the page shows it
             // as it stands there.
             cx.observe(&models.status, |_, _, cx| cx.notify()),
@@ -157,15 +163,19 @@ impl SettingsPanel {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
-        let answer = if command == cmd::ENVIRONMENT_LIST {
+        let scope = if command == cmd::ENVIRONMENT_LIST {
             // The target selector must remain usable without a core link.
-            ask::<T>(&self.models.host, command, args)
+            Attachment::for_target(&self.models.host)
         } else {
-            ask::<T>(scope, command, args)
+            scope.clone()
         };
+        let answer = ask::<T>(&scope, command, args);
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
+                if scope.ensure_current().is_err() {
+                    return;
+                }
                 match got {
                     Ok(t) => {
                         if v.error.as_ref().is_some_and(|(p, _)| *p == page) {
@@ -203,18 +213,36 @@ impl SettingsPanel {
             })
             .detach();
         }
+        self.load_host(cx);
+        if self.models.core.read(cx).link().state == LinkState::Up {
+            self.load_core(cx);
+        }
+    }
+
+    fn load_host(&mut self, cx: &mut Context<Self>) {
+        let scope = Attachment::for_target(&self.models.host);
         // Shown and changed from the workspace's (`settled_prefs`); the
         // host's are offered to it, for a start whose own ask failed.
-        self.call(Page::General, cmd::WINDOW_PREFS, json!({}), cx, |v, p: Prefs, cx| {
+        self.call_on(&scope, Page::General, cmd::WINDOW_PREFS, json!({}), cx, |v, p: Prefs, cx| {
             v.models.workspace.update(cx, |w, cx| w.offer_prefs(p, cx))
         });
-        self.call(Page::Updates, cmd::APP_VERSION, json!({}), cx, |v, version: String, _| v.version = Some(version));
-        self.call(Page::Agents, cmd::HELPER_SETTINGS, json!({}), cx, |v, h: HelperSettings, _| v.helpers = Some(h));
-        self.call(Page::Agents, cmd::CODEX_TRUSTED_ROOTS, json!({}), cx, |v, r: Vec<String>, _| v.trusted = Some(r));
-        self.call(Page::Chats, cmd::COPY_ON_SELECT, json!({}), cx, |v, c: String, _| v.copy_on_select = Some(c));
+        self.call_on(&scope, Page::Updates, cmd::APP_VERSION, json!({}), cx, |v, version: String, _| v.version = Some(version));
+    }
+
+    /// Do not bind initial reads to the missing connection before hello.
+    /// Re-read on each new epoch; writes and confirmations keep their own scope.
+    fn load_core(&mut self, cx: &mut Context<Self>) {
+        let scope = Attachment::capture(&self.models.host);
+        self.helpers = None;
+        self.trusted = None;
+        self.copy_on_select = None;
+        self.call_on(&scope, Page::Agents, cmd::HELPER_SETTINGS, json!({}), cx, |v, h: HelperSettings, _| v.helpers = Some(h));
+        self.call_on(&scope, Page::Agents, cmd::CODEX_TRUSTED_ROOTS, json!({}), cx, |v, r: Vec<String>, _| v.trusted = Some(r));
+        self.call_on(&scope, Page::Chats, cmd::COPY_ON_SELECT, json!({}), cx, |v, c: String, _| v.copy_on_select = Some(c));
         for p in Provider::ALL {
-            self.refresh_cli(p, cx);
+            self.refresh_cli_on(&scope, p, cx);
         }
+        cx.notify();
     }
 
     fn change_environment(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
@@ -228,10 +256,16 @@ impl SettingsPanel {
     fn ask_environment(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
         self.error = None;
         let answer = ask::<Environments>(&self.models.host, command, args);
+        let scope = Attachment::for_target(&self.models.host);
         let workspace = self.models.workspace.downgrade();
         let switching = command == cmd::ENVIRONMENT_SELECT;
         cx.spawn(async move |this, cx| {
             let reply = answer.await;
+            let refreshed = if command == cmd::ENVIRONMENT_CREATE && reply.is_err() {
+                ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({})).await.ok()
+            } else {
+                None
+            };
             if switching && reply.is_err() {
                 let _ = workspace.update(cx, |w, cx| w.thaw(cx));
             }
@@ -239,7 +273,12 @@ impl SettingsPanel {
                 v.changing_environment = false;
                 match reply {
                     Ok(rows) => v.environments = Some(rows),
-                    Err(why) => v.error = Some((Page::General, why)),
+                    Err(why) => {
+                        if let Some(rows) = refreshed {
+                            v.environments = Some(rows);
+                        }
+                        v.error = Some((Page::General, why));
+                    }
                 }
                 cx.notify();
             });
@@ -313,6 +352,11 @@ impl SettingsPanel {
     fn select_environment(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         let Some(rows) = &self.environments else { return };
         if self.changing_environment || self.models.workspace.read(cx).frozen() || (id.is_none() && rows.active_id.is_none()) {
+            return;
+        }
+        if let Some(id) = &id
+            && (!rows.available || !rows.environments.iter().any(|row| row.id == *id && row.can_attach()))
+        {
             return;
         }
         let revision = rows.revision;
@@ -833,7 +877,12 @@ impl SettingsPanel {
         div()
             .flex()
             .flex_col()
-            .children(self.models.host.offers_environments().then(|| self.environment_rows(p, tips, width, cx)))
+            .children(
+                self.environments
+                    .as_ref()
+                    .filter(|rows| rows.available || rows.active_id.is_some())
+                    .map(|_| self.environment_rows(p, tips, width, cx)),
+            )
             .child(group(p, "Window"))
             .child(ui::setting_row(
                 "settings-editor-row",
@@ -936,6 +985,12 @@ impl SettingsPanel {
             if let Some(error) = &rows.registry_error {
                 group_rows = group_rows.child(ui::alert(p, Tone::Trouble, error.clone()));
             }
+            if let Some(error) = &rows.update_error {
+                group_rows = group_rows.child(
+                    ui::alert(p, Tone::Trouble, format!("Could not check for image updates: {error}"))
+                        .selector(|| "environment-update-error".into()),
+                );
+            }
             for (i, row) in rows.environments.iter().enumerate() {
                 let chosen = active == Some(row.id.as_str());
                 let id = row.id.clone();
@@ -947,6 +1002,8 @@ impl SettingsPanel {
                 let progress = self.image_update.as_ref().filter(|(id, _)| *id == row.id);
                 let detail = if let Some((_, phase)) = progress {
                     phase.map_or("Checking the update…", UpdateProgress::label)
+                } else if let Some(provisioning) = row.provisioning {
+                    provisioning.label()
                 } else if row.recreate {
                     "Recreate to support updates"
                 } else if recovering {
@@ -983,7 +1040,8 @@ impl SettingsPanel {
                         p,
                         "Attach",
                         !self.changing_environment
-                            && !recovering
+                            && rows.available
+                            && row.can_attach()
                             && (!chosen || !matches!(link.state, LinkState::Starting | LinkState::Up)),
                         self.act(cx, move |v, _, cx| v.select_environment(Some(id.clone()), cx)),
                     ));

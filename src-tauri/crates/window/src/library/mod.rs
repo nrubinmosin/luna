@@ -590,10 +590,12 @@ pub struct Library {
 }
 
 impl Library {
-    /// Asks for the overview at once.
-    pub(crate) fn new(host: Attachment, cx: &mut Context<Self>) -> Library {
-        let mut library = Library { host, overview: None, error: None, pending: 0, sync: SyncState::Idle, asked: 0, shown: 0 };
-        let read = library.run(cmd::LIBRARY_OVERVIEW, json!({}), cx);
+    pub(crate) fn new(host: Attachment) -> Library {
+        Library { host, overview: None, error: None, pending: 0, sync: SyncState::Idle, asked: 0, shown: 0 }
+    }
+
+    pub(crate) fn load(&mut self, cx: &mut Context<Self>) {
+        let read = self.run(cmd::LIBRARY_OVERVIEW, json!({}), cx);
         cx.spawn(async move |this, cx| {
             if read.await {
                 let _ = this.update(cx, |l, cx| {
@@ -611,7 +613,6 @@ impl Library {
             }
         })
         .detach();
-        library
     }
 
     pub fn busy(&self) -> bool {

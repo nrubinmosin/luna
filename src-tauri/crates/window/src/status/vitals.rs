@@ -24,7 +24,7 @@ use crate::desktop::{self, CORE_CHANGED, CoreId, UpdateCheck, UpdateProgress};
 use crate::dialogs::rows::HelperCounts;
 use crate::dto::LinkState;
 use crate::host::{Attachment, Host};
-use crate::models::CoreLink;
+use crate::models::{CoreLink, NewEpoch};
 use crate::state::Status;
 use crate::term::TermPane;
 use crate::term::paste::Provider;
@@ -273,6 +273,7 @@ pub struct Vitals {
     listed_once: bool,
     /// The core's epoch the window last refreshed itself in.
     epoch: u64,
+    ready_scope: Option<Attachment>,
     ticking: bool,
     /// The panes open (models.rs), and those whose sessions an update's stop
     /// ended: started again if the update is called off.
@@ -315,6 +316,7 @@ impl Vitals {
     ) -> Vitals {
         cx.observe(&workspace, |this, _, cx| this.on_workspace(cx)).detach();
         cx.observe(&core, |this, _, cx| this.on_core(cx)).detach();
+        cx.subscribe(&core, |this, _, _: &NewEpoch, cx| this.on_core(cx)).detach();
         cx.observe_global::<UpdateProgress>(|this, cx| this.on_progress(cx)).detach();
         // Hidden to the tray the orphan line is not seen: no look until it
         // is shown again, and one then.
@@ -362,6 +364,7 @@ impl Vitals {
             usage_gen: HashMap::new(),
             listed_once: false,
             epoch: 0,
+            ready_scope: None,
             ticking: false,
             panes,
             stopped_panes: Vec::new(),
@@ -660,6 +663,9 @@ impl Vitals {
             // Nothing is looked for while it is not there, and nothing is
             // known to run.
             self._scan = None;
+            self.ready_scope = None;
+            self._poll = None;
+            self.blocked_lookup = None;
             let mut changed = false;
             if !self.orphans.is_empty() || self.confirm.is_some() || self.kill_one.is_some() {
                 self.orphans.clear();
@@ -688,6 +694,8 @@ impl Vitals {
         let epoch = self.core.read(cx).epoch();
         if epoch != self.epoch {
             self.epoch = epoch;
+            self.ready_scope = Some(Attachment::capture(&self.host));
+            self.start_polling(cx);
             // A core that is new knows nothing the window told the old one,
             // and the power rule is its own, its states counted from 1.
             self.usage_told = None;
@@ -762,21 +770,29 @@ impl Vitals {
         self._poll = None;
         self.blocked_lookup = None;
         self.cadence = Cadence::default();
-        if self.accounts.is_empty() {
+        if self.accounts.is_empty() || !self.core_up(cx) {
             return;
         }
+        let scope = Attachment::capture(&self.host);
         let gap = self.gap;
         self._poll = Some(cx.spawn(async move |this, cx| {
             loop {
-                let Ok((todo, scope)) = this.update(cx, |this, cx| {
-                    let scope = Attachment::capture(&this.host);
+                if scope.ensure_current().is_err() {
+                    return;
+                }
+                let Ok(todo) = this.update(cx, |this, cx| {
+                    let scope = scope.clone();
                     let answer = scope.call(cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
                     this.blocked_lookup = Some(cx.spawn(async move |this, cx| {
                         if let Some(blocked) = answer.await.ok().and_then(|list| serde_json::from_value(list).ok()) {
-                            let _ = this.update(cx, |this, cx| this.take_blocked(blocked, cx));
+                            let _ = this.update(cx, |this, cx| {
+                                if scope.ensure_current().is_ok() {
+                                    this.take_blocked(blocked, cx);
+                                }
+                            });
                         }
                     }));
-                    (this.accounts.iter().map(|a| (a.provider, a.path.clone())).collect::<Vec<_>>(), scope)
+                    this.accounts.iter().map(|a| (a.provider, a.path.clone())).collect::<Vec<_>>()
                 }) else {
                     return;
                 };
@@ -947,7 +963,8 @@ impl Vitals {
 
     /// A failed update pass's chip: check again and install what is newer.
     pub fn retry_cli(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        let answer = self.host.call(cmd::CLI_UPDATE_NOW, json!({ "provider": provider_key(provider) }));
+        let Some(scope) = &self.ready_scope else { return };
+        let answer = scope.call(cmd::CLI_UPDATE_NOW, json!({ "provider": provider_key(provider) }));
         cx.background_spawn(async move {
             if let Err(e) = answer.await {
                 log::warn!("cli_update_now: {e}");
@@ -1081,11 +1098,13 @@ impl Vitals {
     }
 
     fn power_call(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
-        let answer = self.host.call(command, args);
+        let Some(scope) = self.ready_scope.clone() else { return };
+        let answer = scope.call(command, args);
         let epoch = self.epoch;
         cx.spawn(async move |this, cx| {
             let done = answer.await;
             let _ = this.update(cx, |this, cx| match done {
+                _ if scope.ensure_current().is_err() => {}
                 Ok(v) => {
                     this.take_power(v, Some(epoch), cx);
                 }
@@ -1529,7 +1548,8 @@ impl Vitals {
     fn resume(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.update_stopped) {
             // The call is made as it is asked; what it answers changes nothing.
-            drop(self.host.call(cmd::UPDATE_CALLED_OFF, json!({})));
+            let core = self.stopped_core.clone().or_else(|| self.confirmed.as_ref().and_then(|confirmed| confirmed.core.clone()));
+            drop(self.host.call(cmd::UPDATE_CALLED_OFF, json!({"core": core})));
             // Every pane the stop asked to end, its exit come or not: the
             // stop can return before the exits do. A late exit of the
             // session before is told from the new one's by its generation

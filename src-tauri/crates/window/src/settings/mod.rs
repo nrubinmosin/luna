@@ -20,8 +20,10 @@ use serde::Deserialize;
 pub(super) struct Environments {
     pub revision: u64,
     pub active_id: Option<String>,
+    pub available: bool,
     pub can_create: bool,
     pub registry_error: Option<String>,
+    pub update_error: Option<String>,
     pub environments: Vec<Environment>,
 }
 
@@ -34,8 +36,27 @@ pub(super) struct Environment {
     pub digest: Option<String>,
     pub offered_digest: Option<String>,
     pub recovery: Option<RecoveryOffer>,
+    pub provisioning: Option<Provisioning>,
     #[serde(default)]
     pub recreate: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Provisioning {
+    RetryCreation,
+    MissingReceipt,
+    ImageUnavailable,
+}
+
+impl Provisioning {
+    fn label(self) -> &'static str {
+        match self {
+            Self::RetryCreation => "Creation incomplete. Retry with the same name.",
+            Self::MissingReceipt => "Ownership receipt missing. Luna cannot resume creation.",
+            Self::ImageUnavailable => "The original signed image can no longer be used. Create a new environment with a different name.",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -46,10 +67,14 @@ pub(super) struct RecoveryOffer {
 }
 
 impl Environment {
+    fn can_attach(&self) -> bool {
+        self.recovery.is_none() && self.provisioning.is_none()
+    }
+
     fn intent(&self, revision: u64) -> Option<(&'static str, serde_json::Value)> {
         use crate::panels::cmd;
         use serde_json::json;
-        if self.recreate {
+        if self.recreate || self.provisioning.is_some() {
             return None;
         }
         if let Some(recovery) = &self.recovery {
@@ -81,6 +106,7 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
         digest: Some("A".into()),
         offered_digest: Some("B".into()),
         recovery: None,
+        provisioning: None,
         recreate: false,
     };
     let (shown_update, captured) = row.intent(3).unwrap();
@@ -95,6 +121,27 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
     assert_eq!(current["nonce"], "different attempt");
     row.recreate = true;
     assert!(row.intent(4).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn a_channel_error_does_not_disable_attachment_but_provisioning_does() {
+    let rows: Environments = serde_json::from_value(serde_json::json!({
+        "revision":1, "available":true, "canCreate":true, "updateError":"image signature invalid",
+        "environments":[
+            {"id":"ready","name":"ready"},
+            {"id":"retry","name":"retry","provisioning":"retryCreation"},
+            {"id":"receipt","name":"receipt","provisioning":"missingReceipt"},
+            {"id":"old","name":"old","provisioning":"imageUnavailable"},
+        ],
+    }))
+    .unwrap();
+    assert_eq!(rows.update_error.as_deref(), Some("image signature invalid"));
+    assert!(rows.environments[0].can_attach());
+    assert!(rows.environments[1..].iter().all(|row| !row.can_attach()));
+    assert_eq!(rows.environments[1].provisioning.unwrap().label(), "Creation incomplete. Retry with the same name.");
+    assert_eq!(rows.environments[2].provisioning.unwrap().label(), "Ownership receipt missing. Luna cannot resume creation.");
+    assert!(rows.environments[3].provisioning.unwrap().label().contains("with a different name"));
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]

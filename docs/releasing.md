@@ -462,9 +462,13 @@ For the first app build that offers environments, copy the prepared
 `test-build/image-verify/image-baseline.json` into
 `src-tauri/src/environments/image-baseline.json` after verification. The
 file embeds the public key and whole signed descriptor, preserving all
-claims. Commit it with the app release. Without one, this checkout does not
-choose an unofficial image. Subsequent app releases keep a compiled
-known-good baseline at or above the floor. If discovery is unavailable,
+claims. Commit it with the app release. A verified baseline with installer
+contract 1 and its image key turns on Environments in Settings on Windows x64
+with a supported Docker Desktop Linux engine (VMM or WSL 2). Without it,
+release builds hide the section and do not choose an unofficial image.
+Include the user-facing Environments note in the release that enables it,
+covering creation, switching, and image updates. Subsequent app releases keep
+a compiled known-good baseline at or above the floor. If discovery is unavailable,
 Luna uses its baseline or, if a newer version was already accepted, the
 cached compatible descriptor. Selecting the baseline also advances the
 local high-water mark. Offline creation still needs the selected image in

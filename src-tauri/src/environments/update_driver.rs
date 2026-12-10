@@ -1,15 +1,47 @@
 use super::*;
-use crate::environments::update::{self as logic, Journal, Phase, Progress, Recover, RecoveryOffer, Request, Row};
+use crate::environments::update::{self as logic, Journal, Phase, Progress, Provisioning, Recover, RecoveryOffer, Request, Row};
 use crate::ipc::GuestIdentity;
+
+fn settings_row(e: Entry, image_usable: bool) -> Row {
+    let supported = e.maintenance == logic::MAINTENANCE_VERSION;
+    let recovery = e.update.map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
+    let provisioning = if e.recovery {
+        Some(Provisioning::MissingReceipt)
+    } else if !e.ready {
+        Some(if image_usable { Provisioning::RetryCreation } else { Provisioning::ImageUnavailable })
+    } else {
+        None
+    };
+    Row { record: e.record, supported, recovery, provisioning }
+}
+
+#[cfg(test)]
+#[test]
+fn settings_rows_distinguish_incomplete_creation_from_a_missing_receipt() {
+    let mut entry = super::tests::entry("work");
+    entry.ready = false;
+    assert_eq!(settings_row(entry.clone(), true).provisioning, Some(Provisioning::RetryCreation));
+    assert_eq!(settings_row(entry.clone(), false).provisioning, Some(Provisioning::ImageUnavailable));
+    entry.recovery = true;
+    assert_eq!(settings_row(entry.clone(), true).provisioning, Some(Provisioning::MissingReceipt));
+    entry.ready = true;
+    assert_eq!(settings_row(entry.clone(), false).provisioning, Some(Provisioning::MissingReceipt));
+    entry.recovery = false;
+    assert_eq!(settings_row(entry, true).provisioning, None);
+}
 
 impl Driver {
     pub(crate) fn update_rows() -> Result<Vec<Row>, String> {
-        Ok(Store::snapshot(&crate::paths::data_dir())?
+        let root = crate::paths::data_dir();
+        let entries = Store::snapshot(&root)?;
+        let resume = (!cfg!(luna_test) && entries.iter().any(|e| !e.ready && !e.recovery))
+            .then(|| image::ResumeImages::compiled(&root).ok())
+            .flatten();
+        Ok(entries
             .into_iter()
             .map(|e| {
-                let supported = e.maintenance == logic::MAINTENANCE_VERSION;
-                let recovery = e.update.map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
-                Row { record: e.record, supported, recovery }
+                let image_usable = cfg!(luna_test) || resume.as_ref().is_some_and(|images| images.recorded(&e.record).is_ok());
+                settings_row(e, image_usable)
             })
             .collect())
     }

@@ -3,7 +3,7 @@
 
 use super::{panels, state_file, NativeHost, Outputs, Writer};
 use crate::corelink::{self, GuestLink, ATTACHING, GUEST_PREPARE};
-use crate::environments::{driver::Driver, image, update as maintenance, EnvironmentId, EnvironmentName, ImageDescriptor};
+use crate::environments::{artifact, driver::Driver, image, update as maintenance, EnvironmentId, EnvironmentName, ImageDescriptor};
 use luna_window::{event, Mailbox};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -54,41 +54,105 @@ pub(super) fn notification_click(inbox: &Mailbox, click: luna_window::desktop::T
 }
 
 pub(super) fn enabled() -> bool {
-    // The fixture uses an immutable local image ID and the staged test core.
-    // Release creation waits for the authenticated image and update path.
-    cfg!(all(luna_test, windows, target_arch = "x86_64"))
+    image::environments_enabled()
 }
 
-pub(super) fn list(args: Value) -> Result<Value, String> {
-    let rows = Driver::update_rows();
+type Command = fn(u64, Value) -> Result<Value, String>;
+pub(super) const COMMANDS: &[(&str, Command)] = &[
+    ("environment_list", |_, args| list(args)),
+    ("environment_create", create_for),
+    ("environment_select", select_for),
+    ("environment_update", update_for),
+    ("environment_recover", recover_for),
+    ("environment_update_progress", progress_for),
+];
+
+pub(super) fn handles(name: &str) -> bool {
+    COMMANDS.iter().any(|(command, _)| *command == name)
+}
+
+pub(super) fn dispatch(generation: u64, name: &str, args: Value) -> Option<Result<Value, String>> {
+    dispatch_with(enabled, generation, name, args)
+}
+
+pub(super) fn dispatch_selected(name: &str, args: Value) -> Option<Result<Value, String>> {
+    let generation = selected().generation;
+    dispatch(generation, name, args)
+}
+
+const DISABLED: &str = "Docker environments are unavailable in this build";
+
+fn dispatch_with(available: impl FnOnce() -> bool, generation: u64, name: &str, args: Value) -> Option<Result<Value, String>> {
+    let (_, command) = COMMANDS.iter().find(|(command, _)| *command == name)?;
+    Some(if available() { command(generation, args) } else { Err(DISABLED.into()) })
+}
+
+#[test]
+fn keyless_environment_dispatch_refuses_every_command_before_admission() {
+    // Neither malformed arguments nor a stale generation can reach the
+    // handlers. Listing would otherwise try the registry or platform probe.
+    for (name, _) in COMMANDS {
+        assert_eq!(dispatch_with(|| false, u64::MAX, name, Value::Null), Some(Err(DISABLED.into())), "{name}");
+    }
+    let id = "a".repeat(32);
+    let digest = format!("sha256:{}", "b".repeat(64));
+    let generation = selected().generation;
+    for (name, args) in [
+        ("environment_list", json!({"checkUpdates":true})),
+        ("environment_create", json!({"name":"work"})),
+        ("environment_select", json!({"id":id,"expectedRevision":generation})),
+        ("environment_select", json!({"id":null,"expectedRevision":generation})),
+        (
+            "environment_update",
+            json!({
+                "id":id,"expectedRevision":generation,"expectedContainerId":"c".repeat(64),"expectedDigest":digest,"offeredDigest":digest,
+            }),
+        ),
+        ("environment_recover", json!({"id":id,"expectedRevision":generation,"nonce":"d".repeat(32),"candidateDigest":digest})),
+        ("environment_update_progress", json!({"id":id,"expectedRevision":generation})),
+    ] {
+        assert_eq!(dispatch_with(|| false, generation, name, args), Some(Err(DISABLED.into())), "{name}");
+    }
+}
+
+fn list(args: Value) -> Result<Value, String> {
+    // Docker detection runs on the request worker, never the UI thread.
+    let available = cfg!(luna_test) || Driver::supported_engine().is_ok();
+    let mut rows = if available || !native_selected() { Driver::update_rows() } else { Ok(Vec::new()) };
     let offer =
-        (args["checkUpdates"] == true && rows.as_ref().is_ok_and(|rows| !rows.is_empty())).then(|| image::update_offer().ok()).flatten();
-    Ok(list_with_offer(rows, offer.as_ref()))
+        (available && args["checkUpdates"] == true && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_none())))
+            .then(image::update_offer);
+    if offer.is_some() && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_some())) {
+        // An accepted offer may have raised the floor for an interrupted creation.
+        rows = Driver::update_rows();
+    }
+    Ok(list_with_offer(available, rows, offer.as_ref().map(Result::as_ref).transpose().map_err(String::as_str)))
 }
 
-fn list_with_offer(rows: Result<Vec<maintenance::Row>, String>, offer: Option<&ImageDescriptor>) -> Value {
+fn list_with_offer(available: bool, rows: Result<Vec<maintenance::Row>, String>, offer: Result<Option<&ImageDescriptor>, &str>) -> Value {
     let s = selected();
     let id = match &s.target {
         CoreTarget::ThisPc => None,
         CoreTarget::Docker(id) => Some(id),
     };
     json!({
-        "revision": s.generation, "activeId": id, "canCreate": enabled() && rows.is_ok(),
+        "revision": s.generation, "activeId": id, "available": available, "canCreate": available && rows.is_ok(),
         "registryError": rows.as_ref().err(),
+        "updateError": offer.err(),
         "environments": rows.unwrap_or_default().iter().map(|row| {
             let rec = &row.record;
             let refresh = id == Some(&rec.id) && s.guest.as_ref().is_some_and(|link| link.state().state == "mismatch");
-            let offered = offered_update(row, offer, refresh);
+            let offered = offered_update(row, offer.ok().flatten(), refresh);
             json!({
                 "id":rec.id,"name":rec.name,"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
-                "recovery":row.recovery,"recreate":!row.supported,
+                "recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
             })
         }).collect::<Vec<_>>(),
     })
 }
 
 fn offered_update<'a>(row: &maintenance::Row, offer: Option<&'a ImageDescriptor>, refresh: bool) -> Option<&'a str> {
-    if !row.supported || row.recovery.is_some() {
+    if !row.supported || row.recovery.is_some() || row.provisioning.is_some() {
         return None;
     }
     let image = offer?;
@@ -118,30 +182,24 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
     for (installed, offer, recreate, available) in
         [(false, &compatible, true, false), (true, &incompatible, false, false), (true, &compatible, false, true)]
     {
-        let rows = vec![maintenance::Row { record: record.clone(), supported: installed, recovery: None }];
-        let value = list_with_offer(Ok(rows), Some(offer));
+        let rows = vec![maintenance::Row { record: record.clone(), supported: installed, recovery: None, provisioning: None }];
+        let value = list_with_offer(true, Ok(rows), Ok(Some(offer)));
         let row = &value["environments"][0];
         assert_eq!(row["recreate"], recreate);
         assert_eq!(row["offeredDigest"].as_str().is_some(), available);
     }
+    let rows = vec![maintenance::Row { record, supported: true, recovery: None, provisioning: None }];
+    let failed = list_with_offer(true, Ok(rows), Err("fixture channel signature failed"));
+    assert_eq!(failed["updateError"], "fixture channel signature failed");
+    assert!(failed["environments"][0]["offeredDigest"].is_null());
 }
 
-pub(super) fn update(args: Value) -> Result<Value, String> {
-    let generation = selected().generation;
-    update_for(generation, args)
-}
-
-pub(super) fn update_for(generation: u64, args: Value) -> Result<Value, String> {
+fn update_for(generation: u64, args: Value) -> Result<Value, String> {
     let request: maintenance::Request = serde_json::from_value(args).map_err(|e| format!("Invalid environment update: {e}"))?;
     maintain(generation, request.expected_revision, &request.id, |driver, progress| driver.update(&request, progress))
 }
 
-pub(super) fn recover(args: Value) -> Result<Value, String> {
-    let generation = selected().generation;
-    recover_for(generation, args)
-}
-
-pub(super) fn recover_for(generation: u64, args: Value) -> Result<Value, String> {
+fn recover_for(generation: u64, args: Value) -> Result<Value, String> {
     let request: maintenance::Recover = serde_json::from_value(args).map_err(|e| format!("Invalid environment recovery: {e}"))?;
     maintain(generation, request.expected_revision, &request.id, |driver, progress| driver.recover_update(&request, progress))
 }
@@ -176,12 +234,7 @@ fn maintain(
     }
 }
 
-pub(super) fn update_progress(args: Value) -> Result<Value, String> {
-    let generation = selected().generation;
-    progress_for(generation, args)
-}
-
-pub(super) fn progress_for(generation: u64, args: Value) -> Result<Value, String> {
+fn progress_for(generation: u64, args: Value) -> Result<Value, String> {
     if args["expectedRevision"].as_u64() != Some(generation) || !current(generation) {
         return Err("The selected environment changed.".into());
     }
@@ -191,33 +244,58 @@ pub(super) fn progress_for(generation: u64, args: Value) -> Result<Value, String
 }
 
 #[cfg(luna_test)]
-fn create_fixture(name: EnvironmentName) -> Result<(), String> {
-    use crate::environments::{artifact, ImageDescriptor};
+fn fixture_image() -> Result<ImageDescriptor, String> {
     let local_image = || {
         let image = std::env::var("LUNA_TEST_ENVIRONMENT_IMAGE").map_err(|_| "Set LUNA_TEST_ENVIRONMENT_IMAGE to the test image ID")?;
         ImageDescriptor::local_test_image(&image)
     };
     #[cfg(windows)]
-    let image = match std::env::var("LUNA_TEST_SIGNED_CREATION") {
-        Ok(port) => crate::environments::provision_test::creation_fixture(port.parse().map_err(|_| "Invalid fixture registry port")?, 1)?,
-        Err(_) => local_image()?,
-    };
-    #[cfg(not(windows))]
-    let image = local_image()?;
-    let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), "linux-x86_64")?;
-    Driver::new()?.create(name, &image, &core)?;
-    Ok(())
-}
-
-pub(super) fn create(args: Value) -> Result<Value, String> {
-    let generation = selected().generation;
-    create_for(generation, args)
-}
-
-pub(super) fn create_for(generation: u64, args: Value) -> Result<Value, String> {
-    if !enabled() {
-        return Err("Docker environment creation is unavailable in this build".into());
+    {
+        match std::env::var("LUNA_TEST_SIGNED_CREATION") {
+            Ok(port) => {
+                crate::environments::provision_test::creation_fixture(port.parse().map_err(|_| "Invalid fixture registry port")?, 1)
+            }
+            Err(_) => local_image(),
+        }
     }
+    #[cfg(not(windows))]
+    local_image()
+}
+
+fn create_with<T>(
+    name: EnvironmentName,
+    select: impl FnOnce(&EnvironmentName) -> Result<ImageDescriptor, String>,
+    create: impl FnOnce(EnvironmentName, &ImageDescriptor) -> Result<T, String>,
+) -> Result<T, String> {
+    let image = select(&name)?;
+    create(name, &image)
+}
+
+#[cfg(test)]
+#[test]
+fn creation_passes_only_the_selectors_image_to_the_driver() {
+    let name = || EnvironmentName::try_from("work".to_owned()).unwrap();
+    let selected = ImageDescriptor::update_test_offer(1);
+    let expected = format!("{selected:?}");
+    assert_eq!(
+        create_with(
+            name(),
+            |_| Ok(selected),
+            |name, image| {
+                assert_eq!(name.as_str(), "work");
+                Ok(format!("{image:?}"))
+            }
+        )
+        .unwrap(),
+        expected
+    );
+    assert_eq!(
+        create_with::<()>(name(), |_| Err("selector refused the image".into()), |_, _| panic!("unverified image reached the driver")),
+        Err("selector refused the image".into()),
+    );
+}
+
+fn create_for(generation: u64, args: Value) -> Result<Value, String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Args {
@@ -229,19 +307,28 @@ pub(super) fn create_for(generation: u64, args: Value) -> Result<Value, String> 
     if !current(generation) {
         return Err("the core attachment changed".into());
     }
-    #[cfg(luna_test)]
-    create_fixture(name)?;
-    #[cfg(not(luna_test))]
-    drop(name);
+    create_with(
+        name,
+        |_name| {
+            #[cfg(luna_test)]
+            {
+                fixture_image()
+            }
+            #[cfg(not(luna_test))]
+            {
+                Driver::supported_engine()?;
+                image::for_creation(_name)
+            }
+        },
+        |name, image| {
+            let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?;
+            Driver::new()?.create(name, image, &core)
+        },
+    )?;
     list(Value::Null)
 }
 
-pub(super) fn select(args: Value) -> Result<Value, String> {
-    let generation = selected().generation;
-    select_for(generation, args)
-}
-
-pub(super) fn select_for(generation: u64, args: Value) -> Result<Value, String> {
+fn select_for(generation: u64, args: Value) -> Result<Value, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Args {
@@ -249,12 +336,11 @@ pub(super) fn select_for(generation: u64, args: Value) -> Result<Value, String> 
         expected_revision: u64,
     }
     let Args { id, expected_revision } = serde_json::from_value(args).map_err(|e| format!("Invalid environment selection: {e}"))?;
-    if id.is_some() && !enabled() {
-        return Err("Docker environments are unavailable in this build".into());
-    }
     let _action = ACTION.lock().unwrap_or_else(|e| e.into_inner());
     let inbox = INBOX.get().ok_or("the Luna window is closed")?;
     if let Some(id) = &id {
+        #[cfg(not(luna_test))]
+        Driver::supported_engine()?;
         if !Driver::registered()?.iter().any(|row| row.id == *id) {
             return Err("This Docker environment is not registered on This PC".into());
         }
