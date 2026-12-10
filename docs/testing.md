@@ -163,8 +163,11 @@ receipts, and a denied shell fixture that must leave no sentinel. A real
 Compose service with a labeled container and a relative own-work bind copies
 a nonce from one file to another. The project creates no network, image or
 named volume. Loss of the selected relay and a separate switch to This PC
-exercise the window's backlog, target isolation, unchanged guest identities
-and further input. Both headless helpers finish once. Active work prevents an
+exercise the repainted CLI screen, target isolation, unchanged guest identities
+and further input. Reattach wipes the replayed screen before asking the CLI
+to paint again, as on This PC. The case records what happened to the seeded
+history markers without requiring them to survive. Both headless helpers
+finish once. Active work prevents an
 image update. After clean exits, update preserves the volume, both account
 sentinels, the repository and bind result, and allows a clean attachment.
 

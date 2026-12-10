@@ -41,12 +41,21 @@ function Check-Marker([int]$Row, [string]$Marker) {
     Expect-Drive "term-marker $Marker" "term-marker $([regex]::Escape($Marker)) present true"
 }
 
-function Test-ReplayedMarker([int]$Row, [string]$Marker, [string]$Assertion) {
-    try { Check-Marker $Row $Marker } catch {
-        $missing = @($evidence.assertions[$Assertion] | Where-Object { $_ }) + $Marker
-        Record-Acceptance $Assertion $missing
-        Write-Warning "Pane $Row did not replay $Marker"
+function Observe-Scrollback([int]$Row, [string]$Marker, [string]$After) {
+    Drive @("put 1 $Row")
+    $pattern = "term-marker $([regex]::Escape($Marker)) present (true|false)"
+    Expect-Drive "term-marker $Marker" $pattern
+    $last = Select-String -LiteralPath $log -Pattern $pattern | Select-Object -Last 1
+    $observed = @($evidence.observations[$After] | Where-Object { $_ }) + @{
+        marker = $Marker; present = $last.Matches[0].Groups[1].Value -eq 'true'
     }
+    Record-Observation $After $observed
+}
+
+function Check-Repaint([int]$Row, [string]$ChatId) {
+    Drive @("put 1 $Row")
+    $marker = "LUNA-FAKE-REPAINT $ChatId"
+    Expect-Drive "term-visible $marker" "term-visible $([regex]::Escape($marker)) present true"
 }
 
 function New-AcceptanceMarker {
@@ -179,14 +188,18 @@ function Invoke-AcceptanceChats {
     Record-Acceptance 'uniqueGuestConversations' $fingerprints
     Invoke-AcceptanceBind
 
-    # Reattach intentionally repaints the previous visible screen. Put the
-    # startup marker in actual scrollback before testing backlog replay.
+    # Keep a marker in history for observation. Reattach wipes the replayed
+    # screen by design, then asks the CLI to paint again via a PTY resize.
     for ($i = 0; $i -lt 2; $i++) {
         $row = $i + 1
         Drive @("put 1 $row", 'focus 1')
         [IO.File]::AppendAllText($drive, ("text size`nkeys enter`n" * 64))
         Assert-FakeInput $chats[$i] $row (New-AcceptanceMarker)
         Check-Marker $row $markers[$i]
+        Type-Chat $row 'acceptance-repaint'
+        Until 'fake to arm repaint on resize' {
+            (Observe @{ op = 'inspect'; id = $chats[$i].id; marker = 'LUNA-FAKE-REPAINT-ARMED' }).screen
+        }
     }
 
     Drive @('panel settings')
@@ -210,17 +223,21 @@ function Invoke-AcceptanceChats {
     }
     Record-Acceptance 'relayDropAndSameIdentities' @{ pid = $reconnected.pid; started = $reconnected.started }
     for ($i = 0; $i -lt 2; $i++) {
-        Test-ReplayedMarker ($i + 1) $markers[$i] 'relayScrollbackMissing'
+        Check-Repaint ($i + 1) $chats[$i].id
+        Observe-Scrollback ($i + 1) $markers[$i] 'scrollbackAfterRelay'
         Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
     }
-    Record-Acceptance 'relayReconnectedInput'
-    if (!$evidence.assertions.Contains('relayScrollbackMissing')) { Record-Acceptance 'relayReplayedScrollback' }
+    Record-Acceptance 'relayRepaintedAndAcceptedInput'
 
     Drive @('panel settings', 'environment attach this-pc')
     Expect-Drive 'environment state' 'active_id: None.* Up'
     Expect-Drive 'dump' 'chats 0 folders 0'
     foreach ($marker in $markers) {
         Expect-Drive "term-marker $marker" "term-marker $([regex]::Escape($marker)) present false"
+    }
+    foreach ($chat in $chats) {
+        $marker = "LUNA-FAKE-REPAINT $($chat.id)"
+        Expect-Drive "term-visible $marker" "term-visible $([regex]::Escape($marker)) present false"
     }
     Drive @("environment attach $name")
     Expect-Drive 'environment state' 'active_id: Some.* Up'
@@ -234,10 +251,11 @@ function Invoke-AcceptanceChats {
             (Observe @{ op = 'inspect'; id = $chats[$i].id; marker = '' }).conversation -cne $conversations[$i]) {
             throw 'A PTY process or conversation changed during reattachment'
         }
-        Test-ReplayedMarker ($i + 1) $markers[$i] 'reattachedScrollbackMissing'
+        Check-Repaint ($i + 1) $chats[$i].id
+        Observe-Scrollback ($i + 1) $markers[$i] 'scrollbackAfterTargetSwitch'
         Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
     }
-    Record-Acceptance 'isolatedTargetAndSameLiveSessions' @{ pid = $again.pid; started = $again.started }
+    Record-Acceptance 'isolatedTargetAndRepaintedLiveSessions' @{ pid = $again.pid; started = $again.started }
     $chats
 }
 

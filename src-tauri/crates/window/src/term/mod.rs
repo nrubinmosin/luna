@@ -329,11 +329,11 @@ pub struct TermPane {
 
 impl TermPane {
     #[cfg(luna_test)]
-    pub(crate) fn fixture_contains(&self, marker: &str) -> bool {
+    pub(crate) fn fixture_contains(&self, marker: &str, include_history: bool) -> bool {
         use alacritty_terminal::grid::Dimensions;
         let term = self.parser.term.lock();
         let grid = term.grid();
-        let history = grid.history_size().min(512) as i32;
+        let history = if include_history { grid.history_size().min(512) as i32 } else { 0 };
         (-history..grid.screen_lines() as i32)
             .any(|line| (0..grid.columns()).map(|col| grid[Line(line)][Column(col)].c).collect::<String>().contains(marker))
     }
