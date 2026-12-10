@@ -15,7 +15,7 @@ use super::create::{self, FolderCheck, Make, key};
 use super::{DialogLayer, cmd};
 use crate::desktop::{Pick, PickKind};
 use crate::dto::{CodexFolderTrust, ProjectTrust};
-use crate::host::Host;
+use crate::host::Attachment;
 use crate::kit::{self as ui, DropItem, Dropdown, OnClick, Tone};
 use crate::models::Models;
 use crate::panels::ask;
@@ -32,7 +32,6 @@ use gpui::{
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// The settings a new chat will open on, for one CLI: what the files say
 /// (`resolved`, with `origins` naming the file per field) and what the dialog
@@ -65,7 +64,7 @@ struct Resolved {
 /// The settings `account` opens on in `folder`, as a start that cannot wait
 /// on the CLI takes them: from the models as far as they are known, without
 /// asking the CLI (the quick chat's, a helper's).
-pub async fn defaults_of(host: &Arc<dyn Host>, account: &Account, folder: &str) -> Settings {
+pub(crate) async fn defaults_of(host: &Attachment, account: &Account, folder: &str) -> Settings {
     let args = json!({ "accountPath": account.path, "folder": folder });
     match account.provider {
         Provider::Claude => {
@@ -122,7 +121,7 @@ pub struct NewChat {
     /// The trust lookup belongs to one folder and account. A tick also
     /// names the Codex project the dialog showed at that moment.
     trust: Option<(String, CodexFolderTrust)>,
-    ticked: Option<(String, Option<ProjectTrust>)>,
+    ticked: Option<(String, Option<ProjectTrust>, Attachment)>,
     check: Option<(String, Check)>,
     pub creating: bool,
     pub error: Option<String>,
@@ -255,7 +254,7 @@ impl NewChat {
             cx.notify();
             return;
         };
-        let host = self.models.host.clone();
+        let host = Attachment::capture(&self.models.host);
         let key = self.key();
         let draft = self.draft_key();
         let models_asked = self.models_for != account.path;
@@ -269,7 +268,9 @@ impl NewChat {
             let (host, account, folder, draft) = (host.clone(), account.clone(), folder.clone(), draft.clone());
             cx.spawn(async move |this, cx| {
                 let got = resolve(&host, &account, &folder).await;
-                let _ = this.update(cx, |v, cx| v.resolved(draft, got, cx));
+                if host.ensure_current().is_ok() {
+                    let _ = this.update(cx, |v, cx| v.resolved(draft, got, cx));
+                }
             })
             .detach();
         }
@@ -278,7 +279,7 @@ impl NewChat {
             cx.spawn(async move |this, cx| {
                 let (claude, codex) = fetch_models(&host, &account).await;
                 let _ = this.update(cx, |v, cx| {
-                    if v.models_for == account.path {
+                    if host.ensure_current().is_ok() && v.models_for == account.path {
                         v.claude_models = claude.or(v.claude_models.take());
                         v.codex_models = codex.or(v.codex_models.take());
                         v.settle_claude();
@@ -296,7 +297,7 @@ impl NewChat {
                     .await
                     .unwrap_or(CodexFolderTrust { trusted: true, project: None });
                 let _ = this.update(cx, |v, cx| {
-                    if v.key() == key {
+                    if host.ensure_current().is_ok() && v.key() == key {
                         v.trust = Some((key, trusted));
                         cx.notify();
                     }
@@ -317,7 +318,7 @@ impl NewChat {
                     Err(e) => Check { refusal: Some(e), worktree_ok: false },
                 };
                 let _ = this.update(cx, |v, cx| {
-                    if v.key() == key {
+                    if host.ensure_current().is_ok() && v.key() == key {
                         v.check = Some((key, check));
                         cx.notify();
                     }
@@ -589,13 +590,13 @@ impl NewChat {
     }
 
     pub fn tick_trust(&mut self, cx: &mut Context<Self>) {
-        self.ticked = (!self.trust_it()).then(|| (self.key(), self.trust_project().cloned()));
+        self.ticked = (!self.trust_it()).then(|| (self.key(), self.trust_project().cloned(), Attachment::capture(&self.models.host)));
         cx.notify();
     }
 
     pub(super) fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.models.host.session_paths();
-        if target.is_guest() {
+        let target = Attachment::capture(&self.models.host);
+        if target.session_paths().is_guest() {
             if self.browser.take().is_none() {
                 let browser = cx.new(|cx| crate::guest_folders::Browser::new(self.models.clone(), &self.folder, window, cx));
                 let sub = cx.subscribe(&browser, |v, _, picked: &crate::guest_folders::Picked, cx| {
@@ -612,7 +613,7 @@ impl NewChat {
         cx.spawn_in(window, async move |this, cx| match picked.await {
             Ok(Some(path)) => {
                 let _ = this.update(cx, |v, cx| {
-                    if v.models.host.session_paths() == target {
+                    if target.ensure_current().is_ok() {
                         v.picked(&path.to_string_lossy(), cx);
                     }
                 });
@@ -655,7 +656,9 @@ impl NewChat {
 
     fn trust_it(&self) -> bool {
         self.trusted() == Some(false)
-            && self.ticked.as_ref().is_some_and(|(key, project)| *key == self.key() && project.as_ref() == self.trust_project())
+            && self.ticked.as_ref().is_some_and(|(key, project, scope)| {
+                scope.ensure_current().is_ok() && *key == self.key() && project.as_ref() == self.trust_project()
+            })
     }
 
     /// Claude Code cannot show its trust prompt in a worktree it makes: such
@@ -739,7 +742,8 @@ impl NewChat {
         make.default_mode = self.uses_default_mode();
         make.worktree = self.worktree_on();
         make.tools = self.tools;
-        if self.trust_it() {
+        let host = Attachment::capture(&self.models.host);
+        if self.trust_it() && self.ticked.as_ref().is_some_and(|(_, _, consent)| consent.same(&host)) {
             make.trust = make.account.provider == Provider::Claude;
             make.codex_trust = self.trust_project().cloned();
         }
@@ -750,7 +754,7 @@ impl NewChat {
         let handle = window.window_handle();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let made = create::create(&models, make, cx).await;
+            let made = create::create(&models, &host, make, cx).await;
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |v, cx| {
                     v.creating = false;
@@ -773,7 +777,7 @@ impl NewChat {
 }
 
 /// The files' answer for an account in a folder, and the account's models.
-async fn resolve(host: &Arc<dyn Host>, account: &Account, folder: &str) -> Resolved {
+async fn resolve(host: &Attachment, account: &Account, folder: &str) -> Resolved {
     let args = json!({ "accountPath": account.path, "folder": folder });
     match account.provider {
         Provider::Claude => {
@@ -792,7 +796,7 @@ async fn resolve(host: &Arc<dyn Host>, account: &Account, folder: &str) -> Resol
 
 /// The account's models: asked of the CLI where its catalog does not say,
 /// which takes seconds, so the dialog is usable on the four aliases meanwhile.
-async fn fetch_models(host: &Arc<dyn Host>, account: &Account) -> (Option<Vec<ClaudeModel>>, Option<Vec<CodexModel>>) {
+async fn fetch_models(host: &Attachment, account: &Account) -> (Option<Vec<ClaudeModel>>, Option<Vec<CodexModel>>) {
     match account.provider {
         Provider::Claude => {
             let m = ask::<Vec<ClaudeModel>>(host, cmd::CLAUDE_MODELS, json!({ "accountPath": account.path, "ask": true })).await;

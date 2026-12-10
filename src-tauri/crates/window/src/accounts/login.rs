@@ -15,7 +15,7 @@
 //! killed: it waits for the end (`Ending`) before it starts its own.
 
 use super::{Account, badge, label};
-use crate::host::{Host, cmd};
+use crate::host::{Attachment, cmd};
 use crate::kit::{self as ui, OnClick};
 use crate::models::Models;
 use crate::panels::Provider;
@@ -28,7 +28,6 @@ use gpui::{
 use serde_json::json;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// How often a closed window's pane is looked at while its start is still
@@ -98,6 +97,7 @@ pub struct Closed;
 
 pub struct LoginWindow {
     models: Models,
+    scope: Attachment,
     account: Account,
     /// The identity the account's folder must still have, for a new
     /// account's first sign-in.
@@ -110,7 +110,14 @@ pub struct LoginWindow {
 impl EventEmitter<Closed> for LoginWindow {}
 
 impl LoginWindow {
-    pub fn new(models: Models, account: Account, bound: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> LoginWindow {
+    pub(super) fn new(
+        models: Models,
+        scope: Attachment,
+        account: Account,
+        bound: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> LoginWindow {
         let subs = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.observe_global_in::<Ending>(window, |this, window, cx| this.begin(window, cx)),
@@ -118,9 +125,13 @@ impl LoginWindow {
             // closed): the session still ends.
             cx.on_release(|this, cx| this.end(cx)),
         ];
-        let mut login = LoginWindow { models, account, bound, pane: None, _subs: subs };
+        let mut login = LoginWindow { models, scope, account, bound, pane: None, _subs: subs };
         login.begin(window, cx);
         login
+    }
+
+    pub(super) fn scope(&self) -> Attachment {
+        self.scope.clone()
     }
 
     pub fn account(&self) -> &Account {
@@ -130,7 +141,7 @@ impl LoginWindow {
     /// Starts the session, unless the last one of this account is still
     /// ending: then it is asked again when one ends.
     fn begin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pane.is_some() {
+        if self.pane.is_some() || self.scope.ensure_current().is_err() {
             return;
         }
         if cx.try_global::<Ending>().is_some_and(|e| e.0.contains(&session_id(&self.account))) {
@@ -138,7 +149,8 @@ impl LoginWindow {
             return;
         }
         let (models, spec) = (self.models.clone(), spec(&self.account, self.bound.as_deref()));
-        let pane = cx.new(|cx| TermPane::new(models, spec, window, cx));
+        let scope = self.scope.clone();
+        let pane = cx.new(|cx| TermPane::new_bound(models, spec, scope, window, cx));
         cx.subscribe(&pane, |this, _, exit: &Exited, cx| {
             if exit.code.is_none_or(|c| c == 0) {
                 this.close(cx);
@@ -181,14 +193,17 @@ impl LoginWindow {
         pane.update(cx, |p, _| p.shown = false);
         let id = session_id(&self.account);
         cx.default_global::<Ending>().0.insert(id.clone());
-        end_session(self.models.host.clone(), id, pane, cx);
+        end_session(self.scope.clone(), id, pane, cx);
     }
 }
 
 /// Kills the session once it is known to run, and takes `id` off `Ending`.
-fn end_session(host: Arc<dyn Host>, id: String, pane: Entity<TermPane>, cx: &mut App) {
+fn end_session(host: Attachment, id: String, pane: Entity<TermPane>, cx: &mut App) {
     cx.spawn(async move |cx| {
         let phase = loop {
+            if host.ensure_current().is_err() {
+                break Phase::Ended;
+            }
             let phase = pane.read_with(cx, |p, _| p.phase());
             if phase != Phase::Starting {
                 break phase;

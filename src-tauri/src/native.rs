@@ -135,41 +135,30 @@ pub(crate) struct NativeHost {
 
 impl Host for NativeHost {
     fn call(&self, cmd: &str, args: Value) -> Answer {
-        self.call_at(self.relay_revision(), cmd, args)
+        let revision = self.attachment_revision();
+        // These commands address the selected target, not its connection.
+        // In particular This PC must cancel an attach even during hello.
+        let target_local = matches!(
+            cmd,
+            "environment_list" | "environment_create" | "environment_select" | "core_state" | "window_state" | "flush_window_state"
+        );
+        // An update's stop is independently held to its confirmed CoreId.
+        // It intentionally rejoins that core if its connection goes away.
+        let binds = !target_local
+            && (self.guest.is_some()
+                || (revision.is_some() && corecmd::lane(cmd).is_some() && !matches!(cmd, "stop_all_sessions" | "update_called_off")));
+        self.call_on(revision, binds, cmd, args)
     }
 
-    fn call_at(&self, revision: Option<u64>, cmd: &str, args: Value) -> Answer {
-        let what = cmd.to_owned();
-        let host = self.clone();
-        off_thread(cmd, move || {
-            host.check_current()?;
-            match what.as_str() {
-                "environment_list" => return environments::list(args),
-                "environment_create" => return environments::create_for(host.generation, args),
-                "environment_select" => return environments::select_for(host.generation, args),
-                _ => {}
-            }
-            if let Some(guest) = &host.guest {
-                return match what.as_str() {
-                    "core_state" => environments::guest_state(host.generation),
-                    _ => match environments::workspace_call(&guest.id, host.generation, &what) {
-                        Some(answer) => answer,
-                        None => guest.call(revision.ok_or("no originating relay")?, &what, args, dispatch),
-                    },
-                };
-            }
-            if what == "flush_window_state" {
-                return flush_window_state_for(host.generation);
-            }
-            // While a desktop command admits or starts a native action, the
-            // attachment cannot change underneath its admission.
-            if target::guard(&what).is_err() && corecmd::lane(&what).is_none() {
-                let _action = environments::ACTION.lock().unwrap_or_else(|e| e.into_inner());
-                host.check_current()?;
-                return crate::corelink::for_native(host.epoch, || dispatch(&what, args));
-            }
-            crate::corelink::for_native(host.epoch, || dispatch(&what, args))
-        })
+    fn call_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Answer {
+        self.call_on(revision, true, cmd, args)
+    }
+
+    fn attachment_revision(&self) -> Option<u64> {
+        match &self.guest {
+            Some(guest) => Some((guest.revision)()),
+            None => crate::corelink::native_connection(),
+        }
     }
 
     fn read_text_file(self: Arc<Self>, path: String) -> Answer<luna_window::FileRead> {
@@ -194,32 +183,12 @@ impl Host for NativeHost {
     }
 
     fn send(&self, cmd: &str, args: Value) -> Result<(), String> {
-        self.send_at(self.relay_revision(), cmd, args)
+        let revision = self.attachment_revision();
+        self.send_on(revision, cmd != "save_window_state" && (self.guest.is_some() || corecmd::lane(cmd).is_some()), cmd, args)
     }
 
-    fn relay_revision(&self) -> Option<u64> {
-        self.guest.as_ref().map(|guest| (guest.revision)())
-    }
-
-    fn send_at(&self, revision: Option<u64>, cmd: &str, args: Value) -> Result<(), String> {
-        let _writes = matches!(cmd, "save_window_state" | "set_library_draft" | "set_account_config_draft")
-            .then(|| environments::WRITES.lock().unwrap_or_else(|e| e.into_inner()));
-        self.check_current()?;
-        if let Some(guest) = &self.guest {
-            if cmd == "save_window_state" {
-                return environments::workspace_save(&guest.id, self.generation, args);
-            }
-            return guest.send(revision.ok_or("no originating relay")?, cmd, args, |cmd| {
-                OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd).map(|(_, f)| *f)
-            });
-        }
-        if cmd == "save_window_state" {
-            return save_window_state_for(self.generation, args).map(drop);
-        }
-        match OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd) {
-            Some((_, f)) => f(args).map(drop),
-            None => crate::corelink::for_native(self.epoch, || crate::corelink::core_send(cmd.to_owned(), args)),
-        }
+    fn send_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Result<(), String> {
+        self.send_on(revision, true, cmd, args)
     }
 
     fn session_paths(&self) -> luna_window::SessionPaths {
@@ -250,6 +219,72 @@ impl Host for NativeHost {
 }
 
 impl NativeHost {
+    fn call_on(&self, revision: Option<u64>, bound: bool, cmd: &str, args: Value) -> Answer {
+        let what = cmd.to_owned();
+        let host = self.clone();
+        off_thread(cmd, move || {
+            host.check_current()?;
+            if bound && host.attachment_revision() != revision {
+                return Err("the core attachment changed".into());
+            }
+            match what.as_str() {
+                "environment_list" => return environments::list(args),
+                "environment_create" => return environments::create_for(host.generation, args),
+                "environment_select" => return environments::select_for(host.generation, args),
+                _ => {}
+            }
+            if let Some(guest) = &host.guest {
+                return match what.as_str() {
+                    "core_state" => environments::guest_state(host.generation),
+                    _ => match environments::workspace_call(&guest.id, host.generation, &what) {
+                        Some(answer) => answer,
+                        None => guest.call(revision.ok_or("no originating relay")?, &what, args, dispatch),
+                    },
+                };
+            }
+            if what == "flush_window_state" {
+                return flush_window_state_for(host.generation);
+            }
+            // While a desktop command admits or starts a native action, the
+            // attachment cannot change underneath its admission.
+            if target::guard(&what).is_err() && corecmd::lane(&what).is_none() {
+                let _action = environments::ACTION.lock().unwrap_or_else(|e| e.into_inner());
+                host.check_current()?;
+                if bound && host.attachment_revision() != revision {
+                    return Err("the core attachment changed".into());
+                }
+                return crate::corelink::for_native_attachment(host.epoch, bound.then_some(revision), || dispatch(&what, args));
+            }
+            crate::corelink::for_native_attachment(host.epoch, bound.then_some(revision), || dispatch(&what, args))
+        })
+    }
+
+    fn send_on(&self, revision: Option<u64>, bound: bool, cmd: &str, args: Value) -> Result<(), String> {
+        let _writes = matches!(cmd, "save_window_state" | "set_library_draft" | "set_account_config_draft")
+            .then(|| environments::WRITES.lock().unwrap_or_else(|e| e.into_inner()));
+        self.check_current()?;
+        if bound && self.attachment_revision() != revision {
+            return Err("the core attachment changed".into());
+        }
+        if let Some(guest) = &self.guest {
+            if cmd == "save_window_state" {
+                return environments::workspace_save(&guest.id, self.generation, args);
+            }
+            return guest.send(revision.ok_or("no originating relay")?, cmd, args, |cmd| {
+                OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd).map(|(_, f)| *f)
+            });
+        }
+        if cmd == "save_window_state" {
+            return save_window_state_for(self.generation, args).map(drop);
+        }
+        match OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd) {
+            Some((_, f)) => f(args).map(drop),
+            None => crate::corelink::for_native_attachment(self.epoch, bound.then_some(revision), || {
+                crate::corelink::core_send(cmd.to_owned(), args)
+            }),
+        }
+    }
+
     fn check_current(&self) -> Result<(), String> {
         if self.attachment_current() {
             Ok(())
@@ -296,6 +331,7 @@ impl Outputs {
     /// One `pty://output` payload, `{ id, data, offset }`, to its session's
     /// sink. A sink that says it is gone is let go of, unless another was
     /// routed in its place meanwhile.
+    #[cfg(test)]
     fn feed(&self, payload: &Value) {
         self.feed_at(payload, None);
     }
@@ -316,8 +352,8 @@ impl Outputs {
     }
 }
 
-pub(crate) fn native_core_event(revision: u64, event: &str, payload: Value) {
-    environments::native_event(revision, event, payload);
+pub(crate) fn native_core_event(revision: u64, connection: Option<u64>, event: &str, payload: Value) {
+    environments::native_event(revision, connection, event, payload);
 }
 
 /// What the native window keeps of its own between runs, in
@@ -953,9 +989,8 @@ fn start(mailbox: Mailbox) {
     let events = mailbox.clone();
     environments::set_mailbox(mailbox.clone());
     crate::emit::install_for(luna_window::event::wants, move |event, payload| {
-        if event == luna_window::desktop::event::OPEN_CHAT {
-            environments::notification_click(&events, payload);
-        } else {
+        // OPEN_CHAT is admitted only by a display-time toast token.
+        if event != luna_window::desktop::event::OPEN_CHAT {
             events.event(event, payload);
         }
     });
@@ -1122,13 +1157,13 @@ mod tests {
         // The desktop's, by their names in the window crate.
         let desktop = include_str!("native/desktop.rs");
         for (name, event) in [
-            ("OPEN_CHAT", luna_window::desktop::event::OPEN_CHAT),
             ("UPDATE_PROGRESS", luna_window::desktop::event::UPDATE_PROGRESS),
             ("GPU_HINT", luna_window::desktop::event::GPU_HINT),
             ("GSYNC_OFFER", luna_window::desktop::event::GSYNC_OFFER),
         ] {
             assert!(desktop.contains(&format!("emit::to_ui(event::{name},")), "{event} is sent nowhere");
         }
+        assert!(include_str!("native/environments.rs").contains("click.open_chat(inbox,"));
         assert_eq!(luna_window::desktop::event::ALL.len(), 4);
         // The status bar's: the core's power state reaches it through the
         // core's events, the CLI status from this process.

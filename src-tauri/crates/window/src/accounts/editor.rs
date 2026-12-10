@@ -1,7 +1,7 @@
 //! Edit a CLI's settings with every operation bound to the selected folder.
 
 use super::{Account, Identity, badge, label};
-use crate::host::Host;
+use crate::host::Attachment;
 use crate::kit::{self as ui, Button, Confirm, OnClick, Tone};
 use crate::panels::{Provider, Save, ask, cmd};
 use crate::scale::u;
@@ -14,7 +14,6 @@ use gpui_component::input::{Editor, EditorState, InputEvent, Position};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::rc::Rc;
-use std::sync::Arc;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,7 +112,7 @@ enum Question {
 }
 
 pub(super) struct ConfigEditor {
-    host: Arc<dyn Host>,
+    host: Attachment,
     account: Account,
     id: Option<String>,
     state: Entity<EditorState>,
@@ -139,8 +138,8 @@ pub(super) struct ConfigEditor {
 }
 
 impl ConfigEditor {
-    pub fn new(
-        host: Arc<dyn Host>,
+    pub(super) fn new(
+        host: Attachment,
         account: Account,
         close: OnClick,
         palette: Palette,
@@ -214,21 +213,17 @@ impl ConfigEditor {
         self.busy = Some("Reading settings...");
         self.error = None;
         let (host, account, id) = (self.host.clone(), self.account.clone(), self.id.clone());
-        let target = host.session_paths();
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 let identity =
                     ask::<Identity>(&host, cmd::EDIT_ACCOUNT_IDENTITY, json!({ "provider": account.provider, "name": account.name }))
                         .await?;
-                if host.session_paths() != target {
-                    return Err("The session core has changed. Open the account again.".into());
-                }
                 if identity.path != account.path || id.is_some_and(|id| id != identity.id) {
                     return Err("The account folder has changed. Open the account again.".into());
                 }
                 let id = identity.id;
                 let file = ask::<File>(&host, cmd::READ_ACCOUNT_CONFIG, Self::args(&account, &id)).await;
-                let draft = if restore && host.session_paths() == target {
+                let draft = if restore {
                     ask::<Option<Draft>>(&host, cmd::ACCOUNT_CONFIG_DRAFT, json!({ "accountId": Self::draft_key(&account, &id) })).await
                 } else {
                     Ok(None)
@@ -238,7 +233,7 @@ impl ConfigEditor {
             .await;
             let _ = this.update_in(cx, |v, window, cx| {
                 v.busy = None;
-                if v.host.session_paths() != target {
+                if v.host.ensure_current().is_err() {
                     v.read_failed("The session core has changed. Open the account again.".into(), cx);
                     return;
                 }

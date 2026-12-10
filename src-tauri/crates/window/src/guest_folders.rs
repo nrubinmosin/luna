@@ -1,7 +1,7 @@
 //! A folder picker for a Linux core. Names stay as guest strings: never
 //! turn a guest pathname into a native PathBuf or ask the desktop to open it.
 
-use crate::host::{SessionPaths, cmd};
+use crate::host::{Attachment, cmd};
 use crate::kit::{self as ui, OnClick};
 use crate::models::Models;
 use crate::panels::ask;
@@ -52,7 +52,7 @@ impl gpui::EventEmitter<Picked> for Browser {}
 
 pub(crate) struct Browser {
     models: Models,
-    target: SessionPaths,
+    target: Attachment,
     field: Entity<InputState>,
     page: Option<Page>,
     error: Option<String>,
@@ -62,7 +62,7 @@ pub(crate) struct Browser {
 
 impl Browser {
     pub fn new(models: Models, initial: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let target = models.host.session_paths();
+        let target = Attachment::capture(&models.host);
         let field = cx.new(|cx| InputState::new(window, cx).placeholder("/absolute/path").default_value(initial.to_owned()));
         let mut picker = Self { models, target, field, page: None, error: None, ask: 0, waiting: false };
         picker.browse(initial.to_owned(), None, cx);
@@ -70,18 +70,18 @@ impl Browser {
     }
 
     fn browse(&mut self, path: String, cursor: Option<String>, cx: &mut Context<Self>) {
-        if self.target != self.models.host.session_paths() {
+        if self.target.ensure_current().is_err() {
             return;
         }
         self.ask += 1;
         self.waiting = true;
         self.error = None;
         cx.notify();
-        let (host, epoch, ask_id) = (self.models.host.clone(), self.target, self.ask);
+        let (host, ask_id) = (self.target.clone(), self.ask);
         cx.spawn(async move |this, cx| {
             let reply = ask::<Page>(&host, cmd::FOLDER_CHILDREN, json!({"path": path, "cursor": cursor})).await.and_then(Page::checked);
             let _ = this.update(cx, |v, cx| {
-                if v.models.host.session_paths() != epoch || v.ask != ask_id {
+                if host.ensure_current().is_err() || v.ask != ask_id {
                     return;
                 }
                 v.waiting = false;
@@ -96,7 +96,7 @@ impl Browser {
     }
 
     fn choose(&mut self, path: String, cx: &mut Context<Self>) {
-        if self.target != self.models.host.session_paths() {
+        if self.target.ensure_current().is_err() {
             return;
         }
         if absolute(&path) {
@@ -149,7 +149,7 @@ impl Render for Browser {
             let current = page.path.clone();
             let mut rows = div().flex().flex_col().max_h(u(112.));
             for name in &page.entries {
-                let path = self.target.child(&page.path, name);
+                let path = self.target.session_paths().child(&page.path, name);
                 let browse = alt(path.clone(), None);
                 let use_path = self.act(cx, move |v, cx| v.choose(path.clone(), cx));
                 rows = rows.child(

@@ -226,9 +226,14 @@ events by bytes and count, and checks their attachment again at delivery.
 PTY sinks belong to their attachment. Replies must correspond to pending
 requests, whose count is bounded and whose original transport is closed
 on switch. Native and guest dispatch do not fall back to each other's
-connection. Checks cover wrong-version hello, a stalled or dead relay,
-a queued request on an old attachment, forged desktop events and reuse
-of a session ID in another workspace.
+connection. A window workflow keeps the attachment that supplied its
+inputs through checks, writes, confirmations and delayed retries. An
+explicit recovery can act on durable rows read from a new attachment,
+but a delayed action cannot inherit that attachment. Native desktop
+toasts carry the target generation they were shown for, checked on
+activation and again on delivery. Checks cover wrong-version hello, a
+stalled or dead relay, a queued request on an old attachment, forged
+desktop events and reuse of a session ID in another workspace.
 
 The Linux guest's `luna relay` is a stdio transport for an already authorized
 guest exec. It opens no listener and uses no discovery credential. Its
@@ -880,7 +885,7 @@ process operation.
 | T, E | A replacement container grants additional mounts, user privileges or host namespaces | mitigated: exact selected image ID, named volume path and socket source, two mounts only, expected user and groups, all capabilities dropped, no-new-privileges and private namespaces, checked against daemon inspection before use |
 | T, D | A volume is swapped between lookup and allocation, or a crash leaves a partial tree or executable | mitigated: create a stopped holder with copy-up disabled, verify the volume through the holder, and start the socketless initializer by ID. Its verified mount stays pinned through management-container creation. The initializer adds only missing directories, and the executable installer hash-checks before a no-replace rename. Tests cover a replacement after lookup, a partial tree, and retries after recording the container ID, after seed removal, and after installing the executable. Residual: before pinning there is no Docker volume ID, so a replacement indistinguishable by name, labels, creation stamp and mount metadata is not detectable. |
 | I, E | Host account or Docker configuration leaks into the guest, or a CLI launch chooses someone else's Docker | mitigated: B4's guest identity is unprivileged, and the host CLI uses absolute argv, protected Program Files, a known working directory and no inherited environment or user Docker configuration. B5's accounts for both providers stay under the guest volume's own `luna/accounts`, without a configurable override or a host account mount |
-| D | A Docker CLI operation hangs or floods host pipes | mitigated: short operations bound both pipes and share a deadline. The long-lived relay bounds its hello and stderr and is canceled on detach. The Windows job contains the local relay and its descendants before any can run, including descendants retaining pipes after the leader exits. |
+| D | A Docker CLI operation hangs or floods host pipes | mitigated: short operations bound both pipes and share a deadline. A canceled attach cannot start the container after inspection. The long-lived relay bounds its hello and stderr and is canceled on detach. The Windows job contains the local relay and its descendants before any can run, including descendants retaining pipes after the leader exits. |
 | T, I, E | A guest with the socket behaves as an independent Docker client | accepted design limit: the socket authorizes more than the management container can do by itself, including access to other resources and Docker-shared host files. The engine is trusted. The driver cannot serialize external Docker clients or treat guest volume files as host authority. B2 filters guest-to-window events and binds guard approval answers to their originating relay. |
 
 On Windows with WSL 2, Docker Desktop has no File sharing list. A client

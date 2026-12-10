@@ -21,6 +21,75 @@ use std::sync::{Arc, Mutex};
 /// A command's answer, or why there is none.
 pub type Answer<T = Value> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 
+/// Authority for one action, captured before it can yield. Follow-up work
+/// never looks up a newer connection, even if the same IDs exist there.
+#[derive(Clone)]
+pub(crate) struct Attachment {
+    host: Arc<dyn Host>,
+    revision: Option<u64>,
+    paths: SessionPaths,
+}
+
+impl Attachment {
+    pub(crate) const CHANGED: &str = "the core attachment changed; try again";
+
+    pub(crate) fn capture(host: &Arc<dyn Host>) -> Self {
+        Self { revision: host.attachment_revision(), paths: host.session_paths(), host: host.clone() }
+    }
+
+    pub(crate) fn ensure_current(&self) -> Result<(), String> {
+        if self.host.attachment_current() && self.host.attachment_revision() == self.revision && self.host.session_paths() == self.paths {
+            Ok(())
+        } else {
+            Err(Self::CHANGED.into())
+        }
+    }
+
+    pub(crate) fn call(&self, cmd: &str, args: Value) -> Answer {
+        let answer = self.ensure_current().map(|()| self.host.call_bound(self.revision, cmd, args));
+        let scope = self.clone();
+        Box::pin(async move {
+            let result = answer?.await;
+            scope.ensure_current()?;
+            result
+        })
+    }
+
+    pub(crate) fn send(&self, cmd: &str, args: Value) -> Result<(), String> {
+        self.ensure_current()?;
+        self.host.send_bound(self.revision, cmd, args)
+    }
+
+    pub(crate) fn read_text_file(&self, path: String) -> Answer<FileRead> {
+        let read = self.ensure_current().map(|()| self.host.clone().read_text_file(path));
+        let scope = self.clone();
+        Box::pin(async move {
+            let result = read?.await;
+            scope.ensure_current()?;
+            result
+        })
+    }
+
+    pub(crate) fn write_clipboard_text(&self, text: String) -> crate::desktop::Pending<()> {
+        match self.ensure_current() {
+            Ok(()) => self.host.write_clipboard_text(text),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.host, &other.host) && self.revision == other.revision && self.paths == other.paths
+    }
+
+    pub(crate) fn revision(&self) -> Option<u64> {
+        self.revision
+    }
+
+    pub(crate) fn session_paths(&self) -> SessionPaths {
+        self.paths
+    }
+}
+
 /// A viewer snapshot and a check tied to its admitted folder and file name.
 pub struct FileRead {
     pub contents: Value,
@@ -86,7 +155,11 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
     /// its thread.
     fn call(&self, cmd: &str, args: Value) -> Answer;
 
-    fn call_at(&self, _: Option<u64>, cmd: &str, args: Value) -> Answer {
+    fn attachment_revision(&self) -> Option<u64> {
+        None
+    }
+
+    fn call_bound(&self, _: Option<u64>, cmd: &str, args: Value) -> Answer {
         self.call(cmd, args)
     }
 
@@ -100,17 +173,29 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
     /// the command could not be handed over at all.
     fn send(&self, cmd: &str, args: Value) -> Result<(), String>;
 
-    fn relay_revision(&self) -> Option<u64> {
-        None
-    }
-
-    fn send_at(&self, _: Option<u64>, cmd: &str, args: Value) -> Result<(), String> {
+    fn send_bound(&self, _: Option<u64>, cmd: &str, args: Value) -> Result<(), String> {
         self.send(cmd, args)
     }
 
     /// Hands `session`'s output (`event::PTY_OUTPUT`) to `sink` from now on,
     /// in place of any sink before; None lets it go.
     fn route_output(&self, session: &str, sink: Option<Arc<dyn OutputSink>>);
+}
+
+pub(crate) trait CommandSource {
+    fn command(&self, name: &str, args: Value) -> Answer;
+}
+
+impl CommandSource for Arc<dyn Host> {
+    fn command(&self, name: &str, args: Value) -> Answer {
+        self.call(name, args)
+    }
+}
+
+impl CommandSource for Attachment {
+    fn command(&self, name: &str, args: Value) -> Answer {
+        self.call(name, args)
+    }
 }
 
 /// Where a session's output goes: a terminal pane's parser, on a thread of

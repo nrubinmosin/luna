@@ -9,6 +9,7 @@
 
 use super::rows::{self, AtStake, Choices, Helper, Line};
 use super::{DialogLayer, cmd};
+use crate::host::Attachment;
 use crate::kit::{self as ui, OnClick, Tone};
 use crate::models::Models;
 use crate::panels::ask;
@@ -21,6 +22,7 @@ use std::rc::Rc;
 
 pub struct DeleteChat {
     models: Models,
+    scope: Attachment,
     layer: WeakEntity<DialogLayer>,
     chat: Chat,
     /// The helpers its agent runs, once listed, and what each has at stake as
@@ -48,8 +50,10 @@ impl DeleteChat {
             cx.notify();
         })
         .detach();
+        let scope = Attachment::capture(&models.host);
         let mut dialog = DeleteChat {
             models,
+            scope,
             layer,
             chat,
             helpers: Vec::new(),
@@ -68,8 +72,8 @@ impl DeleteChat {
 
     /// The chat's helpers, then what each has at stake.
     fn look(&mut self, cx: &mut Context<Self>) {
-        let all = ask::<Vec<Helper>>(&self.models.host, cmd::BACKGROUND_HELPERS, json!({}));
-        let host = self.models.host.clone();
+        let all = ask::<Vec<Helper>>(&self.scope, cmd::BACKGROUND_HELPERS, json!({}));
+        let host = self.scope.clone();
         let chat = self.chat.id.clone();
         self._looking = Some(cx.spawn(async move |this, cx| {
             let mine = all.await.map(|all| rows::helpers_under(&all, &chat)).unwrap_or_default();
@@ -127,11 +131,12 @@ impl DeleteChat {
                     .into(),
             );
         }
+        self.scope.ensure_current()?;
         let chat = self.chat.id.clone();
-        self.models.workspace.update(cx, |w, cx| w.begin_delete(&chat, cx))?;
+        self.models.workspace.update(cx, |w, cx| w.begin_delete(&self.scope, &chat, cx))?;
         let lines = self.lines();
         let shown: Vec<String> = lines.iter().map(|l| l.id.clone()).collect();
-        let host = self.models.host.clone();
+        let host = self.scope.clone();
         let deletions = rows::deletions(&lines, self.choices, &shown);
         let helpers: Vec<_> = deletions
             .into_iter()

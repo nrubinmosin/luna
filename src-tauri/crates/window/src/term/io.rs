@@ -17,11 +17,10 @@
 //! divider is let go: every size makes the CLI paint its whole screen again
 //! (0.19's sizing.ts did the same).
 
-use crate::host::{Host, cmd};
+use crate::host::{Attachment, cmd};
 use futures::channel::mpsc::UnboundedSender;
 use serde_json::json;
-use std::cell::Cell;
-use std::sync::Arc;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 /// How often a size goes at most while the pane's size is held.
@@ -37,29 +36,27 @@ pub struct PtySize {
 }
 
 pub struct Io {
-    host: Arc<dyn Host>,
+    host: RefCell<Attachment>,
     id: String,
     live: Cell<bool>,
-    relay: Cell<Option<u64>>,
     /// Input goes, while live (`set_typing`).
     typing: Cell<bool>,
     /// The size the pane last laid out at, and the last one the host took.
     size: Cell<Option<PtySize>>,
     sent: Cell<Option<PtySize>>,
     /// Told when a size was refused: the pane calls `flush_size` a moment later.
-    retry: UnboundedSender<()>,
+    retry: UnboundedSender<Option<u64>>,
     /// A divider is being dragged (`hold`), and when a size last went since.
     held: Cell<bool>,
     held_sent: Cell<Option<Instant>>,
 }
 
 impl Io {
-    pub fn new(host: Arc<dyn Host>, id: String, retry: UnboundedSender<()>) -> Io {
+    pub fn new(host: Attachment, id: String, retry: UnboundedSender<Option<u64>>) -> Io {
         Io {
-            host,
+            host: RefCell::new(host),
             id,
             live: Cell::new(false),
-            relay: Cell::new(None),
             typing: Cell::new(false),
             size: Cell::new(None),
             sent: Cell::new(None),
@@ -69,12 +66,12 @@ impl Io {
         }
     }
 
-    pub fn bind_relay(&self, relay: Option<u64>) {
-        self.relay.set(relay);
+    pub fn bind(&self, host: Attachment) {
+        *self.host.borrow_mut() = host;
     }
 
     pub fn relay(&self) -> Option<u64> {
-        self.relay.get()
+        self.host.borrow().revision()
     }
 
     /// The session runs (or no longer does). Coming alive sends the size the
@@ -100,7 +97,7 @@ impl Io {
     /// Whether input goes now: anything typed meanwhile is dropped, not
     /// encoded against modes not known yet.
     pub fn takes_input(&self) -> bool {
-        self.live.get() && self.typing.get()
+        self.live.get() && self.typing.get() && self.host.borrow().ensure_current().is_ok()
     }
 
     /// Input for the session: dropped while it takes none.
@@ -115,7 +112,7 @@ impl Io {
     /// person typing (pty/control.rs `write_session`); while the session
     /// runs, input or not.
     pub fn reply(&self, relay: Option<u64>, data: &str) {
-        if self.relay.get() == relay {
+        if self.relay() == relay {
             self.write_as(data, true);
         }
     }
@@ -125,7 +122,7 @@ impl Io {
             return;
         }
         let args = if reply { json!({ "id": self.id, "data": data, "reply": true }) } else { json!({ "id": self.id, "data": data }) };
-        if let Err(e) = self.host.send_at(self.relay.get(), cmd::WRITE_SESSION, args) {
+        if let Err(e) = self.host.borrow().send(cmd::WRITE_SESSION, args) {
             log::warn!("write_session: {e}");
         }
     }
@@ -191,14 +188,14 @@ impl Io {
             "pixelWidth": size.width,
             "pixelHeight": size.height,
         });
-        match self.host.send_at(self.relay.get(), cmd::RESIZE_SESSION, args) {
+        match self.host.borrow().send(cmd::RESIZE_SESSION, args) {
             Ok(()) => self.sent.set(Some(size)),
             Err(e) => {
                 log::warn!("resize_session: {e}");
                 // Whatever went before, the host does not have this one.
                 self.sent.set(None);
-                if self.relay.get() == self.host.relay_revision() {
-                    let _ = self.retry.unbounded_send(());
+                if self.host.borrow().ensure_current().is_ok() {
+                    let _ = self.retry.unbounded_send(self.relay());
                 }
             }
         }
@@ -216,7 +213,8 @@ mod tests {
     fn a_held_size_and_its_retry_go_at_most_once_a_gap() {
         let host = FakeHost::new();
         let (retry, mut asked) = futures::channel::mpsc::unbounded();
-        let io = Io::new(host.clone(), "c".into(), retry);
+        let h: std::sync::Arc<dyn crate::host::Host> = host.clone();
+        let io = Io::new(Attachment::capture(&h), "c".into(), retry);
         io.set_live(true);
         let sent = || host.sends_of(cmd::RESIZE_SESSION).iter().map(|a| a["cols"].as_u64().unwrap()).collect::<Vec<_>>();
         let size = |cols: u16| PtySize { cols, rows: 24, width: cols * 8, height: 24 * 16 };

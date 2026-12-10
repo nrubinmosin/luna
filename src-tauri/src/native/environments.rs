@@ -45,14 +45,11 @@ pub(super) fn native_selected() -> bool {
     selected().target == CoreTarget::ThisPc
 }
 
-pub(super) fn notification_click(inbox: &Mailbox, payload: Value) {
-    let s = selected();
-    if s.target != CoreTarget::ThisPc {
-        return;
-    }
-    let generation = s.generation;
-    drop(s);
-    inbox.trusted_scoped_event(luna_window::desktop::event::OPEN_CHAT, payload, move || current(generation));
+pub(super) fn notification_click(inbox: &Mailbox, click: luna_window::desktop::ToastClick) {
+    click.open_chat(inbox, |generation| {
+        let s = selected();
+        s.target == CoreTarget::ThisPc && s.generation == generation
+    });
 }
 
 pub(super) fn enabled() -> bool {
@@ -229,7 +226,7 @@ pub(super) fn native_outputs(generation: u64) -> Option<Arc<Outputs>> {
     (s.generation == generation && s.target == CoreTarget::ThisPc).then(|| s.outputs.get_or_insert_with(Default::default).clone())
 }
 
-pub(super) fn native_event(revision: u64, name: &str, payload: Value) {
+pub(super) fn native_event(revision: u64, connection: Option<u64>, name: &str, payload: Value) {
     let s = selected();
     if s.target != CoreTarget::ThisPc || corelink::core_state().revision != revision {
         return;
@@ -239,7 +236,7 @@ pub(super) fn native_event(revision: u64, name: &str, payload: Value) {
     let Some(inbox) = INBOX.get() else { return };
     if name == event::PTY_OUTPUT {
         if let Some(outputs) = &s.outputs {
-            outputs.feed(&payload);
+            outputs.feed_at(&payload, connection);
         }
     } else if event::wants(name) {
         let generation = s.generation;

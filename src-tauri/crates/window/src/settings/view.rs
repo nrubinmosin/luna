@@ -3,6 +3,7 @@
 use super::{COPY_ON_SELECT, CliState, CliStatus, CliVersions, Environments, HelperSettings, Page, RolledBack};
 use crate::desktop::{Pick, PickKind};
 use crate::dto::LinkState;
+use crate::host::Attachment;
 use crate::kit::{self as ui, Confirm, OnClick, Tipped, Tone};
 use crate::models::Models;
 use crate::motion;
@@ -23,11 +24,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// A question the window waits on.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 enum Ask {
     /// A CLI's rollback, from the version the person saw current to the one
     /// the record keeps: made only while `from` still is the current one.
-    RollBack { provider: Provider, from: String, to: String },
+    RollBack { provider: Provider, from: String, to: String, scope: Attachment },
 }
 
 pub struct SettingsPanel {
@@ -142,7 +143,24 @@ impl SettingsPanel {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
-        let answer = ask::<T>(&self.models.host, command, args);
+        self.call_on(&Attachment::capture(&self.models.host), page, command, args, cx, then);
+    }
+
+    fn call_on<T: DeserializeOwned + 'static>(
+        &self,
+        scope: &Attachment,
+        page: Page,
+        command: &str,
+        args: Value,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        let answer = if command == cmd::ENVIRONMENT_LIST {
+            // The target selector must remain usable without a core link.
+            ask::<T>(&self.models.host, command, args)
+        } else {
+            ask::<T>(scope, command, args)
+        };
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
@@ -284,21 +302,25 @@ impl SettingsPanel {
     /// A CLI's status and versions read again (as Settings opens, after Check
     /// now, on `cli://canary`).
     pub(crate) fn refresh_cli(&mut self, p: Provider, cx: &mut Context<Self>) {
+        self.refresh_cli_on(&Attachment::capture(&self.models.host), p, cx);
+    }
+
+    fn refresh_cli_on(&mut self, scope: &Attachment, p: Provider, cx: &mut Context<Self>) {
         let n = self.clis[slot(p)].status_read.ask();
-        self.call(Page::Updates, cmd::CLI_STATUS, json!({ "provider": p }), cx, move |v, s: Option<CliStatus>, _| {
+        self.call_on(scope, Page::Updates, cmd::CLI_STATUS, json!({ "provider": p }), cx, move |v, s: Option<CliStatus>, _| {
             let c = &mut v.clis[slot(p)];
             if c.status_read.take(n) {
                 c.status = s;
             }
         });
-        self.read_versions(p, cx);
+        self.read_versions(scope, p, cx);
     }
 
     /// A CLI's versions read again; an answer to an earlier read that comes
     /// back after a later one's is dropped (`Fresh`).
-    fn read_versions(&mut self, p: Provider, cx: &mut Context<Self>) {
+    fn read_versions(&mut self, scope: &Attachment, p: Provider, cx: &mut Context<Self>) {
         let n = self.clis[slot(p)].versions_read.ask();
-        self.call(Page::Updates, cmd::CLI_VERSIONS, json!({ "provider": p }), cx, move |v, s: Option<CliVersions>, _| {
+        self.call_on(scope, Page::Updates, cmd::CLI_VERSIONS, json!({ "provider": p }), cx, move |v, s: Option<CliVersions>, _| {
             let c = &mut v.clis[slot(p)];
             if c.versions_read.take(n) {
                 c.versions = s;
@@ -316,7 +338,7 @@ impl SettingsPanel {
         self.clis[slot(p)].status = Some(status);
         self.clis[slot(p)].status_read.overtake();
         if done {
-            self.read_versions(p, cx);
+            self.read_versions(&Attachment::capture(&self.models.host), p, cx);
         }
         cx.notify();
     }
@@ -420,7 +442,13 @@ impl SettingsPanel {
     }
 
     pub fn set_trusted(&mut self, roots: Vec<String>, cx: &mut Context<Self>) {
-        self.call(Page::Agents, cmd::SET_CODEX_TRUSTED_ROOTS, json!({ "roots": roots }), cx, |v, r: Vec<String>, _| v.trusted = Some(r));
+        self.set_trusted_on(&Attachment::capture(&self.models.host), roots, cx);
+    }
+
+    fn set_trusted_on(&self, scope: &Attachment, roots: Vec<String>, cx: &mut Context<Self>) {
+        self.call_on(scope, Page::Agents, cmd::SET_CODEX_TRUSTED_ROOTS, json!({ "roots": roots }), cx, |v, r: Vec<String>, _| {
+            v.trusted = Some(r)
+        });
     }
 
     pub fn set_copy_on_select(&mut self, value: &str, cx: &mut Context<Self>) {
@@ -431,12 +459,13 @@ impl SettingsPanel {
     /// What it does next comes as `cli://status`.
     pub fn check_cli(&mut self, p: Provider, cx: &mut Context<Self>) {
         self.clis[slot(p)].error = None;
-        let answer = self.models.host.call(cmd::CLI_UPDATE_NOW, json!({ "provider": p }));
+        let scope = Attachment::capture(&self.models.host);
+        let answer = scope.call(cmd::CLI_UPDATE_NOW, json!({ "provider": p }));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
                 match got {
-                    Ok(_) => v.refresh_cli(p, cx),
+                    Ok(_) => v.refresh_cli_on(&scope, p, cx),
                     Err(e) => v.clis[slot(p)].error = Some(e),
                 }
                 cx.notify();
@@ -451,7 +480,12 @@ impl SettingsPanel {
     pub fn ask_roll_back(&mut self, p: Provider, cx: &mut Context<Self>) {
         let Some(versions) = self.clis[slot(p)].versions.as_ref().filter(|v| v.roll_back_offer().2) else { return };
         let (Some(from), Some(back)) = (versions.current(), versions.way_back.as_ref()) else { return };
-        self.ask = Some(Ask::RollBack { provider: p, from: from.version.clone(), to: back.version.clone() });
+        self.ask = Some(Ask::RollBack {
+            provider: p,
+            from: from.version.clone(),
+            to: back.version.clone(),
+            scope: Attachment::capture(&self.models.host),
+        });
         cx.notify();
     }
 
@@ -459,10 +493,10 @@ impl SettingsPanel {
     /// it was asked for. The core makes it only while that still is, and says
     /// so when it is not: the versions are read again then, and again after
     /// it went through.
-    fn roll_back(&mut self, p: Provider, from: String, cx: &mut Context<Self>) {
+    fn roll_back(&mut self, scope: Attachment, p: Provider, from: String, cx: &mut Context<Self>) {
         self.clis[slot(p)].rolled = None;
         self.clis[slot(p)].rolling = true;
-        let answer = ask::<RolledBack>(&self.models.host, cmd::CLI_ROLL_BACK, json!({ "provider": p, "from": from }));
+        let answer = ask::<RolledBack>(&scope, cmd::CLI_ROLL_BACK, json!({ "provider": p, "from": from }));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
@@ -473,7 +507,7 @@ impl SettingsPanel {
                 v.clis[slot(p)].rolling = false;
                 v.clis[slot(p)].rolled = Some(got);
                 if moved {
-                    v.refresh_cli(p, cx);
+                    v.refresh_cli_on(&scope, p, cx);
                 }
                 cx.notify();
             });
@@ -503,6 +537,7 @@ impl SettingsPanel {
     }
 
     fn pick_trusted_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let scope = Attachment::capture(&self.models.host);
         let pick =
             Pick { kind: PickKind::Folder, title: Some("A folder whose projects Codex trusts".into()), start: None, filters: Vec::new() };
         let picked = self.models.host.pick(pick, Some(window));
@@ -513,7 +548,7 @@ impl SettingsPanel {
                     let mut roots = v.trusted.clone().unwrap_or_default();
                     if !roots.contains(&path) {
                         roots.push(path);
-                        v.set_trusted(roots, cx);
+                        v.set_trusted_on(&scope, roots, cx);
                     }
                 });
             }
@@ -525,7 +560,7 @@ impl SettingsPanel {
 
     fn yes(&mut self, cx: &mut Context<Self>) {
         match self.ask.take() {
-            Some(Ask::RollBack { provider, from, .. }) => self.roll_back(provider, from, cx),
+            Some(Ask::RollBack { provider, from, scope, .. }) => self.roll_back(scope, provider, from, cx),
             None => {}
         }
         cx.notify();
@@ -1236,7 +1271,7 @@ impl SettingsPanel {
 
     fn question(&self, ask: Ask, _p: &Palette, cx: &Context<Self>) -> Confirm {
         let (title, body, yes): (String, String, String) = match &ask {
-            Ask::RollBack { provider, from, to } => (
+            Ask::RollBack { provider, from, to, .. } => (
                 roll_back_title(*provider, from, to),
                 format!(
                     "Luna goes back to {to}, the version it kept before {from}. {from} is not installed again while it is the newest \
@@ -1287,7 +1322,7 @@ fn roll_back_title(provider: Provider, from: &str, to: &str) -> String {
 #[cfg(test)]
 pub fn roll_back_asked(panel: &SettingsPanel) -> Option<String> {
     match &panel.ask {
-        Some(Ask::RollBack { provider, from, to }) => Some(roll_back_title(*provider, from, to)),
+        Some(Ask::RollBack { provider, from, to, .. }) => Some(roll_back_title(*provider, from, to)),
         _ => None,
     }
 }

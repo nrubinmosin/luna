@@ -9,6 +9,7 @@ use super::{
     shown_system,
 };
 use crate::desktop::{Pick, PickKind};
+use crate::host::Attachment;
 use crate::kit::{self as ui, Confirm, OnClick, Tipped, Tone};
 use crate::models::Models;
 use crate::panels::{PanelLayer, Save, ask, cmd};
@@ -118,6 +119,7 @@ pub enum Next {
 
 pub struct LibraryPanel {
     models: Models,
+    scope_host: Attachment,
     layer: WeakEntity<PanelLayer>,
     pub library: Entity<Library>,
     pub selected: Option<Sel>,
@@ -154,7 +156,8 @@ pub struct LibraryPanel {
 
 impl LibraryPanel {
     pub fn new(models: Models, layer: WeakEntity<PanelLayer>, window: &mut Window, cx: &mut Context<Self>) -> LibraryPanel {
-        let host = models.host.clone();
+        let scope_host = Attachment::capture(&models.host);
+        let host = scope_host.clone();
         let library = cx.new(|cx| Library::new(host, cx));
         let new_instructions = cx.new(|cx| InputState::new(window, cx).placeholder("new-instructions-name"));
         let new_skill = cx.new(|cx| InputState::new(window, cx).placeholder("new-skill-name"));
@@ -174,12 +177,11 @@ impl LibraryPanel {
                 cx.notify();
             }),
         ];
-        let draft_target = models.host.session_paths();
-        let kept = ask::<Option<Draft>>(&models.host, cmd::LIBRARY_DRAFT, json!({}));
+        let kept = ask::<Option<Draft>>(&scope_host, cmd::LIBRARY_DRAFT, json!({}));
         cx.spawn(async move |this, cx| {
             if let Ok(Some(draft)) = kept.await {
                 let _ = this.update(cx, |v, cx| {
-                    if v.models.host.session_paths() == draft_target {
+                    if v.scope_host.ensure_current().is_ok() {
                         v.offer = Some(draft);
                         cx.notify();
                     }
@@ -189,6 +191,7 @@ impl LibraryPanel {
         .detach();
         LibraryPanel {
             models,
+            scope_host,
             layer,
             library,
             selected: None,
@@ -365,7 +368,7 @@ impl LibraryPanel {
         self.menu = None;
         self.compare = None;
         self.editor = sel.entry().map(|entry| {
-            let (host, library) = (self.models.host.clone(), self.library.clone());
+            let (host, library) = (self.scope_host.clone(), self.library.clone());
             cx.new(|cx| EditorDoc::new(host, library, entry, draft, window, cx))
         });
         if let Some(e) = &self.editor {
@@ -551,7 +554,7 @@ impl LibraryPanel {
         cx.spawn_in(window, async move |this, cx| match picked.await {
             Ok(Some(path)) => {
                 let _ = this.update_in(cx, |v, window, cx| {
-                    if v.models.host.session_paths() == target {
+                    if v.scope_host.ensure_current().is_ok() {
                         v.guard(then(path.to_string_lossy().into_owned()), window, cx);
                     }
                 });
@@ -566,7 +569,7 @@ impl LibraryPanel {
     pub(crate) fn drop_offer(&mut self, cx: &mut Context<Self>) {
         // That draft alone: one an editor has kept since stays.
         if let Some(d) = self.offer.take() {
-            forget(&self.models.host, &d.id);
+            forget(&self.scope_host, &d.id);
         }
         cx.notify();
     }
@@ -590,7 +593,7 @@ impl LibraryPanel {
             cx.notify();
             return;
         }
-        let answer = ask::<SystemCompare>(&self.models.host, cmd::LIBRARY_SYSTEM_COMPARE, json!({ "name": name }));
+        let answer = ask::<SystemCompare>(&self.scope_host, cmd::LIBRARY_SYSTEM_COMPARE, json!({ "name": name }));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {

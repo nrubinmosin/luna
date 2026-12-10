@@ -201,6 +201,39 @@ fn stale_queued_events_do_not_open_a_chat_on_the_next_attachment(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn a_toast_callback_cannot_open_an_identically_named_chat_after_a_round_trip(cx: &mut TestAppContext) {
+    use crate::desktop::ToastClick;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mut w = chats(cx, 1);
+    let before = w.state().active.clone();
+    let id = w.state().chats().find(|c| before.as_deref() != Some(c.id.as_str())).unwrap().id.clone();
+    let attachment = Arc::new(AtomicU64::new(8));
+    let inbox = w.mailbox.clone();
+    let display = |generation| {
+        let attachment = attachment.clone();
+        let inbox = inbox.clone();
+        ToastClick { generation, chat_id: Some(id.clone()) }.activation(move |click| {
+            let attachment = attachment.clone();
+            click.open_chat(&inbox, move |origin| {
+                let selected = attachment.load(Ordering::Acquire);
+                selected % 2 == 0 && selected == origin
+            });
+        })
+    };
+    let old_toast = display(8);
+    old_toast(None); // A click admitted just before the switch.
+    attachment.store(9, Ordering::Release);
+    old_toast(None);
+    attachment.store(10, Ordering::Release);
+    old_toast(None); // A click on a toast left in the notification center.
+    w.cx.run_until_parked();
+    assert_eq!(w.state().active, before);
+    display(10)(None);
+    w.cx.run_until_parked();
+    assert_eq!(w.state().active.as_deref(), Some(id.as_str()));
+}
+
+#[gpui::test]
 fn settings_returns_to_this_pc_when_its_registry_cannot_be_read(cx: &mut TestAppContext) {
     let w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
         host.answer(cmd::FLUSH_WINDOW_STATE, json!({"seq":999}));

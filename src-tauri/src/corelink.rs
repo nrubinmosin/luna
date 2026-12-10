@@ -91,6 +91,7 @@ type Close = Box<dyn FnOnce() + Send>;
 /// writer has caught up with all of them, so the frames that do go out keep
 /// the order they were handed over in with no gap between them.
 struct Conn {
+    serial: u64,
     out: std::sync::mpsc::SyncSender<Vec<u8>>,
     backlog: Arc<Backlog>,
     /// Bytes past which frames are refused (`OUT_MAX`).
@@ -116,6 +117,7 @@ impl Conn {
 
     /// `over`, refusing past `max` bytes waiting.
     fn over_bounded(stream: impl Write + Send + 'static, max: usize, core: Option<CoreId>) -> Arc<Conn> {
+        static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
         Arc::new_cyclic(|conn| {
             let (out, frames) = std::sync::mpsc::sync_channel(1024);
             let backlog = Arc::new(Backlog::default());
@@ -126,7 +128,15 @@ impl Conn {
                 // core that cannot be reached.
                 crate::log::error("core", &format!("cannot start the connection's writer: {e}"));
             }
-            Conn { out, backlog, pending: Mutex::new(Some(HashMap::new())), max, core, close: Mutex::new(None) }
+            Conn {
+                serial: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
+                out,
+                backlog,
+                pending: Mutex::new(Some(HashMap::new())),
+                max,
+                core,
+                close: Mutex::new(None),
+            }
         })
     }
 
@@ -214,6 +224,30 @@ pub(crate) static ATTACHING: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static REQUESTED_NATIVE_EPOCH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static REQUESTED_CONNECTION: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn native_connection() -> Option<u64> {
+    CURRENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| c.serial)
+}
+
+pub(crate) fn for_native_attachment<T>(
+    epoch: u64,
+    connection: Option<Option<u64>>,
+    call: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let old = REQUESTED_CONNECTION.replace(connection);
+    let result = for_native(epoch, call);
+    REQUESTED_CONNECTION.set(old);
+    result
+}
+
+fn check_connection(conn: Option<&Conn>) -> Result<(), String> {
+    if REQUESTED_CONNECTION.get().is_none_or(|expected| expected == conn.map(|c| c.serial)) {
+        Ok(())
+    } else {
+        Err("the core attachment changed".into())
+    }
 }
 
 pub(crate) fn native_epoch() -> u64 {
@@ -279,7 +313,7 @@ fn set(mut state: LinkState) -> u64 {
         *link = state.clone();
         state.revision
     };
-    crate::native::native_core_event(revision, luna_window::event::CORE_STATE, serde_json::to_value(state).unwrap_or_default());
+    crate::native::native_core_event(revision, None, luna_window::event::CORE_STATE, serde_json::to_value(state).unwrap_or_default());
     revision
 }
 
@@ -430,7 +464,7 @@ fn hold(mut stream: Stream, conn: Arc<Conn>, up: u64) {
             ipc::EVENT => {
                 if let Ok(mut ev) = serde_json::from_slice::<Event>(&payload) {
                     luna_window::status::event::stamp(&ev.event, &mut ev.payload, up);
-                    crate::native::native_core_event(up, &ev.event, ev.payload);
+                    crate::native::native_core_event(up, Some(conn.serial), &ev.event, ev.payload);
                 }
             }
             ipc::RES => {
@@ -808,8 +842,13 @@ fn current_by(deadline: std::time::Instant) -> Result<Arc<Conn>, String> {
         if !native_current(epoch) {
             return Err("the core target changed".into());
         }
-        if let Some(conn) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let current = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        check_connection(current.as_deref())?;
+        if let Some(conn) = current {
             return Ok(conn);
+        }
+        if REQUESTED_CONNECTION.get().is_some() {
+            return Err("the core is not running".into());
         }
         drop(taking);
         let starting = link().lock().unwrap_or_else(|e| e.into_inner()).state == "starting";
@@ -1249,6 +1288,7 @@ pub fn core_send(cmd: String, args: Value) -> Result<(), String> {
         return Err("the core target changed".into());
     }
     let conn = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("the core is not running")?;
+    check_connection(Some(&conn))?;
     let frame = ipc::encode(ipc::SEND, &Req { id: 0, cmd, args }).map_err(|e| e.to_string())?;
     conn.send(frame)
 }
@@ -1337,6 +1377,18 @@ pub(crate) mod test_link {
 mod tests {
     use super::test_link::{core_id, TestLink};
     use super::*;
+
+    #[test]
+    fn native_attachment_does_not_send_to_a_replacement_connection_of_the_same_core() {
+        let link = TestLink::new();
+        let core = core_id(897);
+        link.connect(Some(core.clone()));
+        let originating = native_connection();
+        link.connect(Some(core));
+        let send = || core_send("write_session".into(), serde_json::json!({"id":"same-chat","data":"input"}));
+        assert_eq!(for_native_attachment(native_epoch(), Some(originating), send).unwrap_err(), "the core attachment changed");
+        assert!(for_native_attachment(native_epoch(), Some(native_connection()), send).is_ok());
+    }
 
     /// Every state set is numbered after the one before it, and a restart
     /// asked for a state the link has moved on from starts nothing.

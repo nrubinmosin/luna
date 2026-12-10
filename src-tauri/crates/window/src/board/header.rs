@@ -202,8 +202,9 @@ impl Board {
             return;
         }
         slot.opening = true;
+        let scope = crate::host::Attachment::capture(&self.models.host);
         self.workspace().update(cx, crate::workspace::Workspace::flush_now);
-        let answer = self.models.host.call(cmd::OPEN_PANE_FOLDER, json!({ "id": key.id }));
+        let answer = scope.call(cmd::OPEN_PANE_FOLDER, json!({ "id": key.id }));
         cx.spawn(async move |board, cx| {
             let result = answer.await.and_then(|v| serde_json::from_value::<OpenedFolder>(v).map_err(|why| why.to_string()));
             let _ = board.update(cx, |this, cx| {

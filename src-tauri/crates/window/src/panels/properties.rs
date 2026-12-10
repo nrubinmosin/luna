@@ -5,6 +5,7 @@ use crate::dto::{
     AppliedGroup, LibraryReceiptEntry, LibraryReceiptKind, RelatedSession, SessionProperties, custom_property_value, property_identifier,
     property_text,
 };
+use crate::host::Attachment;
 use crate::kit::{self as ui, Button, Tipped};
 use crate::library::Sel;
 use crate::models::Models;
@@ -29,6 +30,7 @@ const SECTIONS: [&str; 5] = ["Identity", "Launch", "State", "MCP", "Library"];
 pub(crate) struct PropertiesPanel {
     id: String,
     models: Models,
+    scope: Attachment,
     layer: WeakEntity<PanelLayer>,
     chat: Option<Chat>,
     folder: Option<String>,
@@ -50,7 +52,8 @@ impl PropertiesPanel {
         let workspace = models.workspace.read(cx);
         let chat = workspace.state.find(id).cloned();
         let folder = workspace.state.folder_of(id).map(|f| f.path.clone());
-        let answer = ask::<Option<SessionProperties>>(&models.host, crate::cmd::SESSION_PROPERTIES, json!({ "id": id }));
+        let scope = Attachment::capture(&models.host);
+        let answer = ask::<Option<SessionProperties>>(&scope, crate::cmd::SESSION_PROPERTIES, json!({ "id": id }));
         cx.spawn(async move |panel, cx| {
             let result = answer.await;
             let _ = panel.update(cx, |panel, cx| {
@@ -67,6 +70,7 @@ impl PropertiesPanel {
         Self {
             id: id.into(),
             models,
+            scope,
             layer,
             chat,
             folder,
@@ -104,7 +108,7 @@ impl PropertiesPanel {
     }
 
     fn copy(&mut self, id: String, text: String, cx: &mut Context<Self>) {
-        let answer = self.models.host.write_clipboard_text(text);
+        let answer = self.scope.write_clipboard_text(text);
         self.copy_task = Some(cx.spawn(async move |panel, cx| {
             let result = answer.await;
             let _ = panel.update(cx, |panel, cx| {
@@ -126,7 +130,7 @@ impl PropertiesPanel {
     }
 
     fn reveal_folder(&self, path: String, cx: &mut Context<Self>) {
-        let answer = self.models.host.call(crate::cmd::OPEN_SESSION_FOLDER, json!({ "path": path }));
+        let answer = self.scope.call(crate::cmd::OPEN_SESSION_FOLDER, json!({ "path": path }));
         cx.spawn(async move |panel, cx| {
             if answer.await.is_err() {
                 let _ = panel.update(cx, |panel, cx| {
@@ -141,7 +145,7 @@ impl PropertiesPanel {
     fn open_transcript(&self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.layer.update(cx, |layer, cx| layer.close(cx));
         window.focus(&self.models.home, cx);
-        self.models.viewer.update(cx, |viewer, cx| viewer.open(path, None, window, cx));
+        self.models.viewer.update(cx, |viewer, cx| viewer.open_on(self.scope.clone(), path, None, window, cx));
     }
 
     fn title(&self) -> &str {

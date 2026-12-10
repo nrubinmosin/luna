@@ -16,6 +16,7 @@ use super::choice::{
 use super::create::{self, Make};
 use super::rows::{self, Helper, Names, Tab};
 use super::{DialogLayer, cmd};
+use crate::host::Attachment;
 use crate::kit::{self as ui, Confirm, OnClick, Tone};
 use crate::models::Models;
 use crate::panels::{ask, now_ms};
@@ -144,7 +145,8 @@ pub struct HelpersView {
     pub error: Option<String>,
     watching: Option<Watch>,
     /// The helper whose opening as a chat waits on a yes.
-    handing: Option<Helper>,
+    handing: Option<(Helper, Attachment)>,
+    listed_on: Option<Attachment>,
     _look: Task<()>,
     /// The workspace's openings end without a word here (`settle_openings`):
     /// redrawn as it changes, Open as chat comes back at once.
@@ -164,18 +166,21 @@ impl HelpersView {
         let look = cx.spawn(async move |this, cx| {
             loop {
                 let Ok(asked_of) = this.update(cx, |v, cx| v.models.workspace.read(cx).this_core(cx)) else { return };
-                let rows = ask::<Vec<Helper>>(&host, cmd::BACKGROUND_HELPERS, json!({})).await;
+                let scope = Attachment::capture(&host);
+                let rows = ask::<Vec<Helper>>(&scope, cmd::BACKGROUND_HELPERS, json!({})).await;
                 let alive = this
                     .update(cx, |v, cx| {
                         match rows {
-                            Ok(rows) => {
+                            Ok(rows) if scope.ensure_current().is_ok() => {
                                 // The workspace's list too, which settles what is
                                 // left of an opening: a core with nothing to say
                                 // sends no list of its own.
                                 v.models.workspace.update(cx, |w, cx| w.on_polled_helpers(rows.clone(), asked_of, cx));
                                 v.all = rows;
+                                v.listed_on = Some(scope);
                                 v.loaded = true;
                             }
+                            Ok(_) => {}
                             Err(e) => {
                                 v.loaded = true;
                                 v.error = Some(e);
@@ -203,6 +208,7 @@ impl HelpersView {
             error: None,
             watching: None,
             handing: None,
+            listed_on: None,
             _look: look,
             _openings: openings,
         }
@@ -250,13 +256,11 @@ impl HelpersView {
             ("stop", _) => self.stop(id, cx),
             ("delete", _) => self.delete(id, cx),
             ("open", Some(h)) => {
-                self.handing = Some(h);
+                self.ask_to_open(h);
                 cx.notify();
             }
             ("yes", _) => {
-                if let Some(h) = self.handing.take() {
-                    self.open_as_chat(&h.id, cx);
-                }
+                self.confirm_open(cx);
                 cx.notify();
             }
             _ => log::warn!("drive: helpers {what} {id}: not understood"),
@@ -289,14 +293,16 @@ impl HelpersView {
     /// the conversation stays.
     pub fn stop(&mut self, id: &str, cx: &mut Context<Self>) {
         self.error = None;
-        let call = ask::<Value>(&self.models.host, cmd::BACKGROUND_KILL, json!({ "id": id }));
+        let Some(scope) = &self.listed_on else { return };
+        let call = ask::<Value>(scope, cmd::BACKGROUND_KILL, json!({ "id": id }));
         self.finish(call, "stopping a helper", cx);
     }
 
     /// Deletes it; a worktree its CLI made stays on disk (ADR-0030).
     pub fn delete(&mut self, id: &str, cx: &mut Context<Self>) {
         self.error = None;
-        let call = ask::<Value>(&self.models.host, cmd::BACKGROUND_DELETE, json!({ "id": id, "stopWorking": false, "ofChat": null }));
+        let Some(scope) = &self.listed_on else { return };
+        let call = ask::<Value>(scope, cmd::BACKGROUND_DELETE, json!({ "id": id, "stopWorking": false, "ofChat": null }));
         let id = id.to_owned();
         cx.spawn(async move |this, cx| {
             let done = call.await;
@@ -329,7 +335,7 @@ impl HelpersView {
     /// Watches helper `id` as plain text, read-only.
     pub fn watch(&mut self, id: &str, cx: &mut Context<Self>) {
         let name = self.all.iter().find(|h| h.id == id).map_or_else(|| id.to_owned(), |h| h.label().to_owned());
-        let host = self.models.host.clone();
+        let Some(host) = self.listed_on.clone() else { return };
         let helper = id.to_owned();
         let tail = cx.spawn(async move |this, cx| {
             loop {
@@ -425,14 +431,29 @@ impl HelpersView {
     /// A second click while the first is on its way makes one row, once, and
     /// the settling of openings as a core comes up meanwhile leaves it be
     /// (`Workspace::begin_opening`).
-    pub fn open_as_chat(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn ask_to_open(&mut self, helper: Helper) {
+        self.handing = self.listed_on.clone().map(|scope| (helper, scope));
+    }
+
+    fn confirm_open(&mut self, cx: &mut Context<Self>) {
+        if let Some((helper, scope)) = self.handing.take() {
+            self.open_as_chat(scope, &helper.id, cx);
+        }
+    }
+
+    fn open_as_chat(&mut self, host: Attachment, id: &str, cx: &mut Context<Self>) {
+        if let Err(why) = host.ensure_current() {
+            self.error = Some(why);
+            cx.notify();
+            return;
+        }
         if !self.models.workspace.update(cx, |w, _| w.begin_opening(id)) {
             return;
         }
         self.error = None;
         let (models, id) = (self.models.clone(), id.to_owned());
         cx.spawn(async move |this, cx| {
-            let done = promote(&models, &id, cx).await;
+            let done = promote(&models, &host, &id, cx).await;
             let ws = models.workspace.clone();
             cx.update(|cx| ws.update(cx, |w, cx| w.end_opening(&id, cx)));
             let _ = this.update(cx, |v, cx| {
@@ -543,10 +564,10 @@ pub fn promoted_settings(provider: Provider, flags: &serde_json::Map<String, Val
 /// update installs, and one begun before the list froze is waited for by
 /// the update's last write of the list, its row kept or let go by then
 /// (`Workspace::admit`).
-async fn promote(models: &Models, id: &str, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+async fn promote(models: &Models, host: &Attachment, id: &str, cx: &mut gpui::AsyncApp) -> Result<(), String> {
     let ws = models.workspace.clone();
     cx.update(|cx| ws.update(cx, |w, _| w.admit()))?;
-    let promoted = promote_admitted(models, id, cx).await;
+    let promoted = promote_admitted(models, host, id, cx).await;
     cx.update(|cx| ws.update(cx, |w, cx| w.release(cx)));
     if promoted? {
         return Ok(());
@@ -554,18 +575,19 @@ async fn promote(models: &Models, id: &str, cx: &mut gpui::AsyncApp) -> Result<(
     // Its row listed, the core not yet told: tried on, the list's last write
     // no longer waiting for it.
     cx.background_executor().timer(SETTLE_RETRY[SETTLE_HELD]).await;
-    let handed = settle(&models.host, &ws, id, &SETTLE_RETRY[SETTLE_HELD + 1..], None, cx).await;
+    let handed = settle(host, &ws, id, &SETTLE_RETRY[SETTLE_HELD + 1..], None, cx).await;
     if handed.is_none() {
         log::warn!("helper {id}'s opening is not settled; its row stays listed, and the next core to come up is told");
     }
-    cx.update(|cx| ws.update(cx, |w, cx| w.opening_settled(id, handed, cx)));
+    if host.ensure_current().is_ok() {
+        cx.update(|cx| ws.update(cx, |w, cx| w.opening_settled(id, handed, cx)));
+    }
     Ok(())
 }
 
 /// True once the core has said how the opening came out, the row seated or
 /// let go of by it; false while it has not.
-async fn promote_admitted(models: &Models, id: &str, cx: &mut gpui::AsyncApp) -> Result<bool, String> {
-    let host = &models.host;
+async fn promote_admitted(models: &Models, host: &Attachment, id: &str, cx: &mut gpui::AsyncApp) -> Result<bool, String> {
     let until = cx.background_executor().now() + OPENING_HELD;
     // What comes before the word that it failed leaves that word its time.
     let made_by = until - SETTLE_CALL;
@@ -616,7 +638,7 @@ async fn promote_admitted(models: &Models, id: &str, cx: &mut gpui::AsyncApp) ->
         make.read_only = p.settings.get("readOnly").and_then(Value::as_bool) == Some(true);
         make.agent = p.settings.get("agent").and_then(Value::as_str).filter(|a| !a.is_empty()).map(str::to_owned);
         make.session_id = p.session_id.clone();
-        bounded_until(&clock, made_by, create::create(models, make, cx)).await
+        bounded_until(&clock, made_by, create::create(models, host, make, cx)).await
     }
     .await;
     let ws = models.workspace.clone();
@@ -626,10 +648,12 @@ async fn promote_admitted(models: &Models, id: &str, cx: &mut gpui::AsyncApp) ->
     // and the helper stays its agent's.
     let made = match made {
         Ok(_) => {
-            let wrote = cx.update(|cx| ws.update(cx, |w, cx| w.written(cx)));
+            let wrote = cx.update(|cx| ws.update(cx, |w, cx| w.written(host.clone(), cx)));
             let wrote = bounded_until(&clock, made_by, async { wrote.await.unwrap_or_else(|_| Err("the window went away".into())) }).await;
             wrote.map_err(|why| {
-                cx.update(|cx| ws.update(cx, |w, cx| w.unlist_promoted(id, cx)));
+                if host.ensure_current().is_ok() {
+                    cx.update(|cx| ws.update(cx, |w, cx| w.unlist_promoted(id, cx)));
+                }
                 format!("its row was not saved: {why}")
             })
         }
@@ -642,7 +666,9 @@ async fn promote_admitted(models: &Models, id: &str, cx: &mut gpui::AsyncApp) ->
     }
     made?;
     let handed = settle(host, &ws, id, &SETTLE_RETRY[..SETTLE_HELD], Some(until), cx).await;
-    cx.update(|cx| ws.update(cx, |w, cx| w.opening_settled(id, handed, cx)));
+    if host.ensure_current().is_ok() {
+        cx.update(|cx| ws.update(cx, |w, cx| w.opening_settled(id, handed, cx)));
+    }
     Ok(handed.is_some())
 }
 
@@ -652,7 +678,7 @@ async fn promote_admitted(models: &Models, id: &str, cx: &mut gpui::AsyncApp) ->
 /// said made, and the core is told it was not. With `until`, no word goes
 /// that could not be answered by then: what is left is tried later.
 pub(crate) async fn settle(
-    host: &std::sync::Arc<dyn crate::host::Host>,
+    host: &Attachment,
     ws: &gpui::Entity<crate::workspace::Workspace>,
     id: &str,
     waits: &[Duration],
@@ -662,6 +688,7 @@ pub(crate) async fn settle(
     // A wait, then a word, both within `until`.
     let fits = |cx: &gpui::AsyncApp, wait: Duration| until.is_none_or(|u| cx.background_executor().now() + wait + SETTLE_CALL <= u);
     for i in 0.. {
+        host.ensure_current().ok()?;
         if cx.update(|cx| ws.read(cx).state.find(id).is_none()) {
             let why = "its row was taken off the list before it opened";
             if let Err(e) = bounded(cx, ask::<Value>(host, cmd::BACKGROUND_PROMOTED, json!({ "id": id, "error": why }))).await {
@@ -808,16 +835,14 @@ impl HelpersView {
             None => format!("Background helpers ({})", helpers.len()),
         };
         let mut frame = ui::frame(p, "helpers", title, u(LIST_W), close, body).relative();
-        if let Some(h) = self.handing.clone() {
-            let id = h.id.clone();
+        if let Some((h, _)) = &self.handing {
             frame = frame.child(
                 Confirm {
                     title: format!("Open \"{}\" as your chat?", h.label()).into(),
                     body: "It becomes a chat of your own, for good: its agent can no longer send to it, wait on it, stop or delete it, and is told so once. Anything still queued for it is not delivered; whoever sent it hears where it is.".into(),
                     yes: "Open as chat".into(),
-                    on_yes: self.act(cx, move |v, _, cx| {
-                        v.handing = None;
-                        v.open_as_chat(&id, cx);
+                    on_yes: self.act(cx, |v, _, cx| {
+                        v.confirm_open(cx);
                         cx.notify();
                     }),
                     on_no: self.act(cx, |v, _, cx| {
@@ -909,7 +934,7 @@ impl HelpersView {
                         "Open as chat",
                         !busy && !left && !opening,
                         Rc::new(move |v, cx| {
-                            v.handing = Some(open.clone());
+                            v.ask_to_open(open.clone());
                             cx.notify();
                         }),
                     )

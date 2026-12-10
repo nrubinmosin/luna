@@ -1004,10 +1004,15 @@ impl Workspace {
     /// (`flush_acked`): what an opening waits for before it tells the core
     /// its row is made, so a window gone after that word leaves the row on
     /// disk for the next to find.
-    pub fn written(&mut self, cx: &mut Context<Self>) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    pub(crate) fn written(
+        &mut self,
+        scope: crate::host::Attachment,
+        cx: &mut Context<Self>,
+    ) -> futures::channel::oneshot::Receiver<Result<(), String>> {
         let (tx, rx) = futures::channel::oneshot::channel();
         self.flush_acked(
             QUIT_FLUSHES,
+            Some(scope),
             Box::new(move |_: &mut Workspace, wrote: Result<(), String>, _: &mut Context<Workspace>| {
                 let _ = tx.send(wrote);
             }),
@@ -1046,7 +1051,7 @@ impl Workspace {
             // bounded as a click's held tries are; what is still unsettled then
             // is left to a later list.
             self.admitted += 1;
-            let (host, ws) = (self.host.clone(), ws.clone());
+            let (host, ws) = (crate::host::Attachment::capture(&self.host), ws.clone());
             cx.spawn(async move |this, cx| {
                 use crate::dialogs::helpers::{OPENING_HELD, SETTLE_HELD, SETTLE_RETRY, bounded, settle};
                 let until = cx.background_executor().now() + OPENING_HELD;
@@ -1062,7 +1067,9 @@ impl Workspace {
                 };
                 let _ = this.update(cx, |this, cx| {
                     this.end_opening(&h.id, cx);
-                    this.opening_settled(&h.id, handed, cx);
+                    if host.ensure_current().is_ok() {
+                        this.opening_settled(&h.id, handed, cx);
+                    }
                     this.release(cx);
                 });
             })
@@ -1400,8 +1407,22 @@ impl Workspace {
     /// the chats on it could not follow. One let through before the list
     /// froze still has them follow, and the list's last write waits for it
     /// (`settle`).
-    pub fn rename_account_on_host(
+    #[cfg(test)]
+    pub(crate) fn rename_account_on_host(
         &mut self,
+        provider: Provider,
+        from: &str,
+        to: &str,
+        identity: &crate::accounts::Identity,
+        cx: &mut Context<Self>,
+    ) -> Answer {
+        let scope = crate::host::Attachment::capture(&self.host);
+        self.rename_account_on_attachment(scope, provider, from, to, identity, cx)
+    }
+
+    pub(crate) fn rename_account_on_attachment(
+        &mut self,
+        scope: crate::host::Attachment,
         provider: Provider,
         from: &str,
         to: &str,
@@ -1413,7 +1434,7 @@ impl Workspace {
         }
         self.admitted += 1;
         let (from, to) = (from.to_owned(), to.to_owned());
-        let answer = self.host.call(
+        let answer = scope.call(
             panels_cmd::RENAME_ACCOUNT,
             json!({ "provider": provider, "name": from, "to": to, "path": identity.path, "id": identity.id }),
         );
@@ -1603,6 +1624,7 @@ impl Workspace {
         self.notices.quit_error = None;
         self.flush_acked(
             QUIT_FLUSHES,
+            None,
             Box::new(|this: &mut Workspace, wrote: Result<(), String>, cx: &mut Context<Workspace>| match wrote {
                 Ok(()) => cx.quit(),
                 Err(why) => this.quit_failed(why, cx),
@@ -1618,12 +1640,20 @@ impl Workspace {
     /// meanwhile is a later state the answer does not cover (and the exit
     /// hook's own write, which can fail, would be the only one left): the
     /// flush is asked again, `left` more times at most.
-    fn flush_acked(&mut self, left: usize, then: Then, cx: &mut Context<Self>) {
+    fn flush_acked(&mut self, left: usize, scope: Option<crate::host::Attachment>, then: Then, cx: &mut Context<Self>) {
+        if let Some(scope) = &scope
+            && let Err(why) = scope.ensure_current()
+        {
+            return then(self, Err(why), cx);
+        }
         self.flush_now(cx);
         if self.saver.waiting.is_some() {
             return then(self, Err("the host did not take the last change".into()), cx);
         }
-        let answer = self.host.call(cmd::FLUSH_WINDOW_STATE, json!({}));
+        let answer = match &scope {
+            Some(scope) => scope.call(cmd::FLUSH_WINDOW_STATE, json!({})),
+            None => self.host.call(cmd::FLUSH_WINDOW_STATE, json!({})),
+        };
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| match answer {
@@ -1640,7 +1670,7 @@ impl Workspace {
                     if wrote >= this.saver.seq {
                         then(this, Ok(()), cx);
                     } else if left > 0 {
-                        this.flush_acked(left - 1, then, cx);
+                        this.flush_acked(left - 1, scope, then, cx);
                     } else {
                         then(this, Err("the chat list kept changing".into()), cx);
                     }
@@ -1735,6 +1765,7 @@ impl Workspace {
                 }
                 w.flush_acked(
                     QUIT_FLUSHES,
+                    None,
                     Box::new(move |w: &mut Workspace, wrote, cx: &mut Context<Workspace>| {
                         w.sealed = wrote.is_ok();
                         then(wrote, cx)
@@ -2071,7 +2102,7 @@ impl Workspace {
     }
 
     /// Unlist at once, but hold the update's last write until the core replies.
-    pub(crate) fn begin_delete(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), String> {
+    pub(crate) fn begin_delete(&mut self, scope: &crate::host::Attachment, id: &str, cx: &mut Context<Self>) -> Result<(), String> {
         if self.deleting.contains_key(id) {
             return Err("This chat is already being deleted.".into());
         }
@@ -2087,7 +2118,7 @@ impl Workspace {
         self.deleting.insert(id.to_owned(), deleting);
         self.remove_chat(id, cx);
         let id = id.to_owned();
-        let answer = self.host.call(dialogs_cmd::DELETE_SESSION, json!({ "id": id }));
+        let answer = scope.call(dialogs_cmd::DELETE_SESSION, json!({ "id": id }));
         cx.spawn(async move |this, cx| {
             let error = answer.await.err();
             let _ = this.update(cx, |w, cx| w.finish_delete(id, error, cx));
@@ -2381,7 +2412,8 @@ impl Workspace {
         self.polling = true;
         let fence = Fence { epoch: self.core.read(cx).epoch(), exits: self.exits.clone() };
         let chats: Vec<Value> = asked.iter().map(|(id, path)| json!({ "id": id, "accountPath": path })).collect();
-        let answer = self.host.call(cmd::SESSIONS_META, json!({ "chats": chats }));
+        let scope = crate::host::Attachment::capture(&self.host);
+        let answer = scope.call(cmd::SESSIONS_META, json!({ "chats": chats }));
         cx.spawn(async move |this, cx| {
             let timeout = cx.background_executor().timer(POLL_TIMEOUT);
             let answer = match futures::future::select(answer, timeout).await {
@@ -2412,14 +2444,13 @@ impl Workspace {
                 return;
             }
             for (id, ask) in titles {
-                let answer = this.update(cx, |this, _| this.host.call(cmd::SAVED_TITLE, ask));
-                let Ok(answer) = answer else { return };
+                let answer = scope.call(cmd::SAVED_TITLE, ask);
                 if let Ok(Ok(saved)) = answer.await.map(serde_json::from_value::<Option<SavedTitle>>)
                     && let Some(saved) = saved
                 {
                     let source = if saved.renamed { NameSource::Rename } else { NameSource::Cli };
                     let _ = this.update(cx, |this, cx| {
-                        if this.state.set_name(&id, &saved.title, source) {
+                        if scope.ensure_current().is_ok() && this.state.set_name(&id, &saved.title, source) {
                             this.changed(cx);
                         }
                     });

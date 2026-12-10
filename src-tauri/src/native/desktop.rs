@@ -122,10 +122,10 @@ pub(super) fn start(mailbox: Mailbox) {
     });
     // A click on a notification brings the window up, from the tray if need
     // be, and one about a chat opens that chat in it.
-    notify::on_click(|chat| {
+    notify::on_click(|click| {
         request(Request::Show);
-        if let Some(chat_id) = chat {
-            crate::emit::to_ui(event::OPEN_CHAT, json!({ "chatId": chat_id }));
+        if let Some(inbox) = WINDOW.get() {
+            super::environments::notification_click(inbox, click);
         }
     });
     let actions = tray::Actions {
@@ -349,7 +349,12 @@ impl luna_window::Desktop for NativeHost {
         if self.guest.is_some() || self.check_current().is_err() {
             return Ok(());
         }
-        let notice = notify::Notice { title: n.title, body: n.body, chat_id: n.chat_id, sound: n.sound };
+        let notice = notify::Notice {
+            title: n.title,
+            body: n.body,
+            click: luna_window::desktop::ToastClick { generation: self.generation, chat_id: n.chat_id },
+            sound: n.sound,
+        };
         // Elsewhere the call stays as it was: macOS wants its notifications
         // from the main run loop, and the re-entry seen is Windows COM's.
         #[cfg(windows)]
