@@ -141,7 +141,7 @@ impl GuestLink {
             return Err(AttachError::Unavailable("the environment was detached".into()));
         }
         let driver = Driver::new().map_err(AttachError::Unavailable)?;
-        driver.ensure_running(&self.id).map_err(AttachError::Unavailable)?;
+        driver.ensure_running(&self.id, || self.admit_start()).map_err(AttachError::Unavailable)?;
         #[cfg(all(luna_test, windows))]
         let wait = if matches!(fault.as_str(), "slow" | "eof") { Duration::from_secs(2) } else { HELLO_WAIT };
         #[cfg(not(all(luna_test, windows)))]
@@ -168,6 +168,15 @@ impl GuestLink {
         drop(prepare);
         let (reader, writer, welcome) = owner.hello(reader, writer, GuestIdentity::expected(self.id.clone().into()), wait)?;
         Ok((owner, reader, writer, welcome))
+    }
+
+    pub(crate) fn admit_start(&self) -> Result<impl Sized + '_, String> {
+        let slot = self.lock();
+        if slot.active {
+            Ok(slot)
+        } else {
+            Err("the environment was detached".into())
+        }
     }
 
     fn publish(&self, mut state: LinkState, conn: Option<&Arc<Conn>>, deliver: &Deliver) -> bool {

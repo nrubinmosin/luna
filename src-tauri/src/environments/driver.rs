@@ -248,10 +248,10 @@ impl Driver {
         Ok(Inspection { record: e.record.clone(), state })
     }
 
-    pub(crate) fn ensure_running(&self, id: &EnvironmentId) -> Result<(), String> {
+    pub(crate) fn ensure_running<G>(&self, id: &EnvironmentId, admit: impl FnOnce() -> Result<G, String>) -> Result<(), String> {
         let store = Store::open(&self.root)?;
         let e = ready(&store, id)?;
-        Engine::new(&self.docker)?.start(e)
+        Engine::new(&self.docker)?.start_admitted(e, admit)
     }
 
     /// The caller owns the long-lived relay child's streams, deadline and
@@ -483,8 +483,13 @@ impl<'a> Engine<'a> {
     }
 
     fn start(&self, e: &Entry) -> Result<(), String> {
+        self.start_admitted(e, || Ok(()))
+    }
+
+    fn start_admitted<G>(&self, e: &Entry, admit: impl FnOnce() -> Result<G, String>) -> Result<(), String> {
         if self.existing(e)? == State::Stopped {
-            self.run(&["container", "start", e.record.container_id.as_deref().unwrap()])?;
+            self.check_current()?;
+            self.docker.run_admitted(&["container", "start", e.record.container_id.as_deref().unwrap()], Input::None, SHORT, admit)?;
             if self.existing(e)? != State::Running {
                 return Err("the Docker environment did not stay running".into());
             }
@@ -933,6 +938,34 @@ mod tests {
         store.entries.push(e.clone());
         store.save().unwrap();
         ImageDescriptor::from_verified_manifest(super::super::REPOSITORY, &e.record.image_digest, 1, super::super::PLATFORM).unwrap()
+    }
+
+    #[test]
+    fn cancellation_during_inspection_never_starts_the_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = entry("work");
+        let id = "e".repeat(64);
+        e.record.container_id = Some(id.clone());
+        e.seed_id = Some("d".repeat(64));
+        e.seeded = true;
+        e.seed_removed = true;
+        e.ready = true;
+        resume_volume(&mut e, tmp.path());
+        let guest = crate::corelink::GuestLink::new(e.record.id.clone());
+        let inspecting = guest.clone();
+        let fixture = e.clone();
+        let docker = Docker::scripted(move |args| match args {
+            ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
+            ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
+            ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
+            ["container", "inspect", ..] => {
+                inspecting.close();
+                Ok(container_fixture(&fixture, &id, false, false).to_string().into_bytes())
+            }
+            _ => panic!("a canceled inspection must not send {args:?}"),
+        });
+        let driver = Driver { root: tmp.path().to_owned(), docker };
+        assert_eq!(driver.ensure_running(&e.record.id, || guest.admit_start()).unwrap_err(), "the environment was detached");
     }
 
     #[test]
