@@ -313,3 +313,142 @@ Assert-ReleaseSignature <folder> 1.2.3            # -Pubkey <old key> for a brid
 Run this from the checkout of the release being verified. It verifies both
 signatures. The optional old bridge key applies only to the installer, while
 the Linux signature is always checked against that checkout's embedded key.
+## Releasing the Docker environment image
+
+The `env-v<N>` series is separate from Luna's app releases. `N` is a
+positive decimal `u32` without leading zeroes. The workflow pins the Debian
+base and signed package snapshot. It publishes and tests a **single
+`linux/amd64` platform manifest**, not a manifest index or a Docker config ID.
+The same GHCR digest identifies the provenance subject, the signed
+descriptor, and the engine pull and create reference. GHCR retention must
+keep the per-run tags for every digest still used by a supported app.
+
+### Bootstrap once
+
+1. In GitHub's repository settings, create the `env-release` environment.
+   Require a reviewer, prevent self-review and administrator bypass, and set
+   deployment to **selected tags** matching `env-v*`, with no branches.
+   Restrict creation of those tags to release operators with a tag ruleset
+   and block their updates and deletion. The workflow validates the entire
+   tag and checks that its commit is on `master` before any privileged job.
+2. With OpenSSL 3, in a private operator-controlled directory on Linux or
+   another POSIX shell, make a **new** Ed25519 key. Never reuse the updater
+   or Linux core key.
+
+   ```sh
+   umask 077
+   openssl genpkey -algorithm ED25519 -out env-image.pem
+   openssl pkey -in env-image.pem -pubout -outform DER |
+     tail -c 32 | openssl base64 -A > env-image-public.b64
+   gh secret set LUNA_ENV_IMAGE_SIGNING_PEM --repo nrubinmosin/luna --env env-release < env-image.pem
+   gh variable set LUNA_ENV_IMAGE_PUBLIC_KEY --repo nrubinmosin/luna --env env-release < env-image-public.b64
+   ```
+
+   Back up the private key in the operator's key store. Do not define either
+   value as a repository secret or variable. The public file is the raw
+   32-byte public key in base64, not a PEM.
+3. Initialize the distinct locator from a current `master`, once. The empty
+   file is one LF byte. Only the publisher and maintainer recovery should
+   write this branch. Keep branch and repository rules compatible with the
+   publish job's Contents write token.
+
+   ```sh
+   gh api --method POST repos/nrubinmosin/luna/git/refs \
+     -f ref=refs/heads/environment-image-channel -f sha="$(git rev-parse origin/master)"
+   gh api --method PUT repos/nrubinmosin/luna/contents/env-image.txt \
+     -f branch=environment-image-channel -f message="Initialize environment image channel" -f content=Cg==
+   ```
+
+4. The build job uses the repository's `GITHUB_TOKEN` to create the linked
+   GHCR package on its first push. If the package already exists, grant
+   `nrubinmosin/luna` Actions access in the package settings. Make the
+   package public before enabling Luna clients. Confirm a fresh Docker
+   configuration can pull by digest without credentials. Enable GitHub
+   immutable releases for the repository to prevent changes to published
+   numbered assets. The publisher itself never replaces or clobbers one.
+
+### Publish and verify
+
+Review `docker/env-luna/min-luna.txt` and the recipe pins before tagging.
+Once the workflow is on the default branch, a branch dispatch of
+`env-image.yml` uses only a throwaway signing key and
+makes no package, GitHub attestation, environment deployment, or release.
+Local rehearsal uses `./scripts/env-image-dry-run.ps1 -Out test-build`.
+
+```sh
+git tag -a env-v1 origin/master -m "Luna environment image 1"
+git push origin refs/tags/env-v1
+gh run list --workflow env-image.yml --branch env-v1
+```
+
+The build job has Contents read and Packages write. Attest has Contents
+read, Attestations write, and OIDC. Sign has Contents, Packages and
+Attestations read, plus the protected key only after approval. Before
+approving, inspect the tag/commit, the pinned recipe, and the digest from the
+build job. The signer uses only runner tools and the sparse-checked-out
+signing scripts. It checks the registry digest, platform, and verified
+provenance bound to this repository, workflow, tag and commit before signing.
+Publish has Contents write alone. It never uses the private key, and
+publishes a numbered prerelease with `--latest=false`. A stale run that
+finishes after the pointer has advanced does not publish. The app's
+`releases/latest/download/latest.json` channel is unchanged.
+
+Use the signed asset from the numbered release and the operator's public key
+to verify it. This PowerShell 7 example runs from the repo in a fresh
+`test-build` verification directory and uses OpenSSL 3. Set `$number` to the
+image release number.
+
+```powershell
+$number = 1
+$tag = "env-v$number"
+New-Item -ItemType Directory test-build/image-verify | Out-Null
+gh release download $tag --repo nrubinmosin/luna --pattern environment-image.json --dir test-build/image-verify
+$pub = [Convert]::FromBase64String((Get-Content /private/env-image-public.b64 -Raw).Trim())
+$dir = (Resolve-Path test-build/image-verify).Path
+$envelope = Get-Content "$dir/environment-image.json" -Raw | ConvertFrom-Json
+$body = [Convert]::FromBase64String($envelope.payload)
+[IO.File]::WriteAllBytes("$dir/message", [byte[]]([Text.Encoding]::ASCII.GetBytes("Luna environment-image v1`n") + $body))
+[IO.File]::WriteAllBytes("$dir/signature", [Convert]::FromBase64String($envelope.signature))
+[IO.File]::WriteAllBytes("$dir/public.der", [byte[]]([Convert]::FromHexString('302A300506032B6570032100') + $pub))
+openssl pkeyutl -verify -pubin -keyform DER -inkey "$dir/public.der" -rawin -in "$dir/message" -sigfile "$dir/signature"
+if ($LASTEXITCODE) { throw 'Descriptor signature failed' }
+$claims = [Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json
+if ($claims.schema -ne 1 -or $claims.purpose -cne 'environment-image' -or $claims.version -ne $number -or
+    $claims.repository -cne 'ghcr.io/nrubinmosin/env-luna' -or $claims.platform -cne 'linux/amd64') { throw 'Wrong descriptor' }
+. ./scripts/env-image-verify.ps1
+$commit = git rev-parse "$tag^{commit}"
+Assert-EnvImageProvenance $tag $commit $claims.digest
+$claims
+```
+
+The locator branch's `env-image.txt` must name the published tag. If release
+upload succeeds but the pointer write fails, verify the existing signed
+asset and its provenance as above. Read the current pointer and its blob
+SHA with `gh api 'repos/nrubinmosin/luna/contents/env-image.txt?ref=environment-image-channel'`.
+Only if `Test-EnvImageAdvance $current $tag` is true, use the bootstrap
+Contents PUT with the current `-f sha=<blob SHA>` and
+`-f content=<base64 of the tag plus LF>`. Do not delete the numbered release,
+rerun it with different bytes, or move the pointer backwards. A read or
+write conflict calls for a fresh read and comparison.
+
+For the first app build that offers environments, set `IMAGE_KEY` to the
+verified public key and `BASELINE` to `Some((N, "sha256:..."))` in
+`src-tauri/src/environments/image.rs`. Check the image version is at least
+`MIN_ENV_IMAGE_VERSION`. Without a published baseline and a key, this
+checkout does not choose an unofficial image. Subsequent app releases keep
+a compiled known-good baseline at or above the floor. If discovery is
+unavailable, Luna uses that baseline or, if a newer version was already
+accepted, its cached signed descriptor. Offline creation still needs that
+image to be present in the engine.
+
+### Rotate or recover the image key
+
+Generate a replacement with the same bootstrap commands. Change only the
+`env-release` secret and public variable. Publish a **higher** image tag
+under the replacement key with `min_luna` set to the upcoming app version.
+Verify it, then ship that Luna app version through the normal app updater
+with its new `IMAGE_KEY` and verified `BASELINE`. Older apps refuse the new
+signature and stay on their baseline or verified cache. The newer app
+never deletes its anti-rollback state to force a downgrade. If the old key
+was stolen, revoke it promptly and investigate affected installations before
+recovery. A forged higher accepted version can prevent automatic recovery.

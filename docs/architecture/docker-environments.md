@@ -68,10 +68,23 @@ the resolved source. The entrypoint does not change permissions or
 prepare a volume that no longer has the expected tree. A restart is a
 start of the inspected container, not a recreation, migration or install.
 
-The provisioner selects an immutable image ID from the authenticated
-repository digest. The image-manifest source is a later slice, so there is
-no production image picker yet. A test build can instead take the ID of
-a local test image. This route is not compiled into release builds.
+The host image selector authenticates the numbered descriptor before it
+reads the image claims. A separate locator names candidate releases only.
+Under the provisioner's lock, Luna atomically records the highest accepted
+version and its signed descriptor in `docker-environments/image-selection.json`.
+New creation can use the compiled baseline offline unless that would roll
+back an accepted image. In that case it needs the last verified compatible
+descriptor or a valid newer one.
+
+The provisioner pulls and creates from the exact authenticated
+`repository@digest`, with no implicit pull at create time. The daemon must
+report that digest for the inspected Linux amd64 image. Before starting a
+container Luna checks the immutable engine image ID and requested reference.
+A test build can instead take the ID of a local test image, or use a signed
+fixture via a loopback registry. Neither override is compiled into release
+builds. See [Releasing](../releasing.md#releasing-the-docker-environment-image)
+for the bootstrap and verification steps.
+
 The provisioner streams the verified Linux core bytes to a fixed guest
 installer, checks the staged hash and atomically renames the executable.
 It refuses to overwrite a different executable. Interrupted operations

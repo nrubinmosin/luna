@@ -12,3 +12,15 @@ pub(crate) fn verify(data: &[u8], signature: &str, pubkey: &str, allow_legacy: b
     key.verify(data, &sig, allow_legacy).map_err(|e| format!("the signature does not check out: {e}"))?;
     Ok(sig)
 }
+
+/// Environment images use their own key and sign an exact, domain-prefixed
+/// descriptor. This format cannot be used as an updater signature.
+pub(crate) fn verify_environment_image(body: &[u8], signature: &[u8], public: &str) -> Result<(), String> {
+    use base64::Engine;
+    let public = base64::engine::general_purpose::STANDARD.decode(public).map_err(|_| "invalid environment image public key")?;
+    let mut signed = b"Luna environment-image v1\n".to_vec();
+    signed.extend_from_slice(body);
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public)
+        .verify(&signed, signature)
+        .map_err(|_| "the environment image signature does not check out".into())
+}

@@ -1,0 +1,180 @@
+name: Environment image
+
+on:
+  push:
+    tags: ['env-v*']
+  workflow_dispatch:
+
+permissions: {}
+defaults:
+  run:
+    shell: pwsh
+
+# Protect a tag from competing builds. The channel writer also serializes
+# across tags and never trusts execution order to be version order.
+concurrency:
+  group: env-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/nrubinmosin/env-luna
+
+jobs:
+  verify:
+    if: github.repository == 'nrubinmosin/luna'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      min-luna: ${{ steps.meta.outputs.min-luna }}
+      commit: ${{ steps.meta.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: meta
+        run: |
+          . ./scripts/env-image-verify.ps1
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $null = Get-EnvImageVersion $env:GITHUB_REF_NAME
+            git merge-base --is-ancestor HEAD origin/master
+            if ($LASTEXITCODE) { throw 'Environment image tags must point to a commit on master' }
+          } elseif ($env:GITHUB_REF_TYPE -ne 'branch') {
+            throw 'Run the dry run on a branch'
+          }
+          $min = (Get-Content docker/env-luna/min-luna.txt -Raw).Trim()
+          if ($min -cnotmatch '\A(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}\z') { throw 'Invalid minimum Luna version' }
+          "min-luna=$min" >> $env:GITHUB_OUTPUT
+          "commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+      - run: ./scripts/env-image-verify.test.ps1
+
+  dry-run:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          MIN_LUNA: ${{ needs.verify.outputs.min-luna }}
+        run: ./scripts/env-image-dry-run.ps1 -Out $env:RUNNER_TEMP -MinLuna $env:MIN_LUNA
+
+  build:
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          MIN_LUNA: ${{ needs.verify.outputs.min-luna }}
+        run: ./scripts/env-image-dry-run.ps1 -Out $env:RUNNER_TEMP -MinLuna $env:MIN_LUNA
+      - env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          $env:REGISTRY_TOKEN | docker login ghcr.io --username $env:GITHUB_ACTOR --password-stdin
+          if ($LASTEXITCODE) { throw 'GHCR login failed' }
+      - id: push
+        run: |
+          . ./scripts/env-image-verify.ps1
+          $metadata = "$env:RUNNER_TEMP/registry-image.json"
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false --push `
+            --label "org.opencontainers.image.source=https://github.com/$EnvImageSource" `
+            --metadata-file $metadata --tag "${env:IMAGE}:${env:GITHUB_REF_NAME}-${env:GITHUB_RUN_ID}-$env:GITHUB_RUN_ATTEMPT" docker/env-luna
+          if ($LASTEXITCODE) { throw 'GHCR image build/push failed' }
+          $digest = Get-EnvImageDigest $metadata
+          "digest=$digest" >> $env:GITHUB_OUTPUT
+          docker pull --platform linux/amd64 "$env:IMAGE@$digest"
+          if ($LASTEXITCODE) { throw 'Could not pull the pushed manifest by digest' }
+          Test-EnvImageRecipe "$env:IMAGE@$digest" "env-image-$env:GITHUB_RUN_ID-luna-test"
+
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/nrubinmosin/env-luna
+          subject-digest: ${{ needs.build.outputs.digest }}
+
+  sign:
+    needs: [verify, build, attest]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    environment: env-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/env-image-verify.ps1
+            /scripts/env-image-manifest.ps1
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $env:GH_TOKEN | docker login ghcr.io --username $env:GITHUB_ACTOR --password-stdin
+          if ($LASTEXITCODE) { throw 'GHCR login failed' }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          MIN_LUNA: ${{ needs.verify.outputs.min-luna }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          LUNA_ENV_IMAGE_SIGNING_PEM: ${{ secrets.LUNA_ENV_IMAGE_SIGNING_PEM }}
+          LUNA_ENV_IMAGE_PUBLIC_KEY: ${{ vars.LUNA_ENV_IMAGE_PUBLIC_KEY }}
+        run: |
+          ./scripts/env-image-manifest.ps1 -Tag $env:GITHUB_REF_NAME -Digest $env:DIGEST -MinLuna $env:MIN_LUNA `
+            -Commit $env:COMMIT -Out "$env:RUNNER_TEMP/environment-image.json" -OpenSsl /usr/bin/openssl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-environment-image
+          path: ${{ runner.temp }}/environment-image.json
+          if-no-files-found: error
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: environment-image-channel
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/env-image-verify.ps1
+            /scripts/env-image-publish.ps1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-environment-image
+          path: ${{ runner.temp }}/signed
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/env-image-publish.ps1 -Tag $env:GITHUB_REF_NAME -Asset "$env:RUNNER_TEMP/signed/environment-image.json"

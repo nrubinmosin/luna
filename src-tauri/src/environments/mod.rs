@@ -1,5 +1,6 @@
 pub(crate) mod artifact;
 pub(crate) mod driver;
+pub(crate) mod image;
 mod process;
 #[cfg(luna_test)]
 pub(crate) mod provision_test;
@@ -111,6 +112,7 @@ impl EnvironmentRecord {
 }
 
 /// A capability from the image verifier, not a deserializable window argument.
+#[derive(Debug)]
 pub(crate) struct ImageDescriptor {
     repository: String,
     digest: String,
