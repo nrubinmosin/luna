@@ -4,9 +4,9 @@ use super::editor::ConfigEditor;
 use super::login::{Closed, LoginWindow};
 use super::{Account, AccountsRoot, Identity, Limits, SyncReport, SyncState, badge, label};
 use crate::desktop::{Pick, PickKind};
-use crate::host::Answer;
+use crate::host::{Answer, Attachment};
 use crate::kit::{self as ui, Button, Confirm, DropItem, Dropdown, OnClick, Tone};
-use crate::models::Models;
+use crate::models::{Models, NewEpoch};
 use crate::panels::{PanelLayer, Provider, ask, cmd};
 use crate::scale::u;
 use crate::theme::Palette;
@@ -31,6 +31,7 @@ struct Rename {
     account: Account,
     field: Entity<InputState>,
     identity: Option<Identity>,
+    scope: Attachment,
 }
 
 /// An account's limits, as far as they came.
@@ -44,6 +45,7 @@ pub enum LimitsState {
 pub struct AccountsPanel {
     models: Models,
     layer: WeakEntity<PanelLayer>,
+    displayed_on: Option<Attachment>,
     pub accounts: Option<Vec<Account>>,
     accounts_request: u64,
     /// The accounts agents may not spawn on, as `provider/name`, once read.
@@ -73,7 +75,7 @@ pub struct AccountsPanel {
     mutating_account: bool,
     /// The account whose deletion waits on a yes, with the folder the
     /// question names (`account_identity`), to which the yes is bound.
-    deleting: Option<(Account, Identity)>,
+    deleting: Option<(Account, Identity, Attachment)>,
     /// The sign-in window over this one, and its end told.
     login: Option<(Entity<LoginWindow>, Subscription)>,
     editor: Option<Entity<ConfigEditor>>,
@@ -92,6 +94,7 @@ impl AccountsPanel {
                 }
                 cx.notify();
             }),
+            cx.subscribe(&models.core, |v, _, _: &NewEpoch, cx| v.load_initial(cx)),
             cx.subscribe_in(&add_name, window, |this, _, e: &InputEvent, window, cx| match e {
                 InputEvent::PressEnter { .. } => this.create(window, cx),
                 InputEvent::Change => cx.notify(),
@@ -101,6 +104,7 @@ impl AccountsPanel {
         let mut panel = AccountsPanel {
             models,
             layer,
+            displayed_on: None,
             accounts: None,
             accounts_request: 0,
             blocked: None,
@@ -127,13 +131,34 @@ impl AccountsPanel {
             error: None,
             _subs: subs,
         };
-        panel.load(cx);
-        panel.load_sync(cx);
-        let root = ask::<AccountsRoot>(&panel.models.host, cmd::GET_ACCOUNTS_ROOT, json!({}));
+        if panel.models.core.read(cx).link().state == crate::dto::LinkState::Up {
+            panel.load_initial(cx);
+        }
+        panel
+    }
+
+    fn load_initial(&mut self, cx: &mut Context<Self>) {
+        self.displayed_on = Some(Attachment::capture(&self.models.host));
+        self.accounts = None;
+        self.blocked = None;
+        self.sync = None;
+        self.syncing = None;
+        self.sync_note.clear();
+        self.limits.clear();
+        self.refreshing.clear();
+        self.root = None;
+        self.root_error = None;
+        self.error = None;
+        self.menu = None;
+        self.load(cx);
+        self.load_sync(cx);
+        let scope = Attachment::capture(&self.models.host);
+        let root = ask::<AccountsRoot>(&scope, cmd::GET_ACCOUNTS_ROOT, json!({}));
+        let request = self.root_request;
         cx.spawn(async move |this, cx| {
             let result = root.await;
             let _ = this.update(cx, |v, cx| {
-                if v.root_request == 0 {
+                if v.root_request == request && scope.ensure_current().is_ok() {
                     match result {
                         Ok(root) => v.root = Some(root),
                         Err(e) => v.root_error = Some(e),
@@ -143,13 +168,22 @@ impl AccountsPanel {
             });
         })
         .detach();
-        panel
+        cx.notify();
     }
 
     fn act(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> OnClick {
         let this = cx.weak_entity();
         Rc::new(move |window, cx| {
             let _ = this.update(cx, |v, cx| f(v, window, cx));
+        })
+    }
+
+    fn act_on_display(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> OnClick {
+        let shown = self.displayed_on.clone();
+        self.act(cx, move |v, window, cx| {
+            if shown.as_ref().is_some_and(|scope| v.still_displayed_on(scope)) {
+                f(v, window, cx);
+            }
         })
     }
 
@@ -162,11 +196,12 @@ impl AccountsPanel {
     pub(crate) fn reload_accounts(&mut self, cx: &mut Context<Self>) {
         self.accounts_request += 1;
         let request = self.accounts_request;
-        let answer = ask::<Vec<Account>>(&self.models.host, cmd::LIST_ACCOUNTS, json!({}));
+        let scope = Attachment::capture(&self.models.host);
+        let answer = ask::<Vec<Account>>(&scope, cmd::LIST_ACCOUNTS, json!({}));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
-                if v.accounts_request != request {
+                if v.accounts_request != request || scope.ensure_current().is_err() {
                     return;
                 }
                 match got {
@@ -175,7 +210,7 @@ impl AccountsPanel {
                         v.limits.retain(|path, _| accounts.iter().any(|a| a.path == *path));
                         v.accounts = Some(accounts);
                         for a in fresh {
-                            v.ask_limits(&a, false, cx);
+                            v.ask_limits_on(scope.clone(), &a, false, cx);
                         }
                     }
                     Err(e) => v.error = Some(e),
@@ -188,10 +223,14 @@ impl AccountsPanel {
 
     /// The accounts agents may not spawn on (`agent_blocked_accounts`).
     fn load_blocked(&mut self, cx: &mut Context<Self>) {
-        let answer = ask::<Vec<String>>(&self.models.host, cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
+        let scope = Attachment::capture(&self.models.host);
+        let answer = ask::<Vec<String>>(&scope, cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
+                if scope.ensure_current().is_err() {
+                    return;
+                }
                 match got {
                     Ok(list) => v.blocked = Some(list),
                     Err(e) => v.error = Some(e),
@@ -227,10 +266,14 @@ impl AccountsPanel {
     }
 
     fn load_sync(&mut self, cx: &mut Context<Self>) {
-        let answer = ask::<SyncState>(&self.models.host, cmd::SETTINGS_SYNC_STATE, json!({}));
+        let scope = Attachment::capture(&self.models.host);
+        let answer = ask::<SyncState>(&scope, cmd::SETTINGS_SYNC_STATE, json!({}));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
+                if scope.ensure_current().is_err() {
+                    return;
+                }
                 match got {
                     Ok(s) => v.sync = Some(s),
                     Err(e) => v.error = Some(e),
@@ -247,11 +290,15 @@ impl AccountsPanel {
     /// (`Vitals::took_limits`): a Refresh or a sign-in reaches the bar and the
     /// agents' usage at once, not at the bar's next poll.
     pub fn ask_limits(&mut self, a: &Account, force: bool, cx: &mut Context<Self>) {
+        self.ask_limits_on(Attachment::capture(&self.models.host), a, force, cx);
+    }
+
+    fn ask_limits_on(&mut self, scope: Attachment, a: &Account, force: bool, cx: &mut Context<Self>) {
         let command = match a.provider {
             Provider::Claude => cmd::ACCOUNT_LIMITS,
             Provider::Codex => cmd::CODEX_LIMITS,
         };
-        let answer = self.models.host.call(command, json!({ "accountPath": a.path, "force": force }));
+        let answer = scope.call(command, json!({ "accountPath": a.path, "force": force }));
         let (path, provider) = (a.path.clone(), a.provider);
         let status = self.models.status.clone();
         // The path's generation as it is asked: an answer that comes after the
@@ -264,7 +311,7 @@ impl AccountsPanel {
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             if let Ok(value) = &answer {
-                status.update(cx, |s, cx| s.took_limits(provider.into(), &path, generation, value.clone(), cx));
+                status.update(cx, |s, cx| s.took_limits_on(&scope, provider.into(), &path, generation, value.clone(), cx));
             }
             let got = answer.and_then(|v: Value| Limits::read(provider, v));
             let _ = this.update(cx, |v, cx| {
@@ -310,15 +357,14 @@ impl AccountsPanel {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Value, &mut Context<Self>) + 'static,
     ) {
-        let answer = self.models.host.call(command, args);
-        self.show(answer, cx, then);
-    }
-
-    /// Answers `then` once `answer` has come; a failure is said at the top.
-    fn show(&mut self, answer: Answer, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, Value, &mut Context<Self>) + 'static) {
+        let Some(scope) = self.edit_scope(cx) else { return };
+        let answer = scope.call(command, args);
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
+                if !v.still_displayed_on(&scope) {
+                    return;
+                }
                 match got {
                     Ok(value) => {
                         v.error = None;
@@ -330,6 +376,21 @@ impl AccountsPanel {
             });
         })
         .detach();
+    }
+
+    fn still_displayed_on(&self, scope: &Attachment) -> bool {
+        self.displayed_on.as_ref().is_some_and(|shown| shown.same(scope)) && scope.ensure_current().is_ok()
+    }
+
+    fn edit_scope(&mut self, cx: &mut Context<Self>) -> Option<Attachment> {
+        if self.models.core.read(cx).link().state == crate::dto::LinkState::Up
+            && let Some(scope) = self.displayed_on.as_ref().filter(|scope| self.still_displayed_on(scope))
+        {
+            return Some(scope.clone());
+        }
+        self.error = Some(Attachment::CHANGED.into());
+        cx.notify();
+        None
     }
 
     /// The name typed, made an account of the CLI chosen, and its sign-in
@@ -347,7 +408,8 @@ impl AccountsPanel {
         cx.notify();
         let field = self.add_name.clone();
         let provider = self.add_provider;
-        let answer = self.models.host.call(cmd::CREATE_ACCOUNT, json!({ "provider": provider, "name": name }));
+        let scope = Attachment::capture(&self.models.host);
+        let answer = scope.call(cmd::CREATE_ACCOUNT, json!({ "provider": provider, "name": name }));
         // The workspace lists the accounts again itself, this window open or not.
         let answer = self.models.workspace.update(cx, |w, cx| w.accounts_changed_by(answer, cx));
         cx.spawn_in(window, async move |this, cx| {
@@ -364,7 +426,7 @@ impl AccountsPanel {
                                 // A new account's numbers are its own: none
                                 // kept of one that had its name before.
                                 v.models.status.update(cx, |s, cx| s.forget_usage(&account.path, cx));
-                                v.open_login(account, Some(id), window, cx);
+                                v.open_login(scope, account, Some(id), window, cx);
                             }
                             Err(e) => log::warn!("accounts: the new account's answer is not one: {e}"),
                         }
@@ -386,7 +448,8 @@ impl AccountsPanel {
             cx.notify();
             return;
         }
-        let named = ask::<Identity>(&self.models.host, cmd::ACCOUNT_IDENTITY, json!({ "provider": a.provider, "name": a.name }));
+        let scope = Attachment::capture(&self.models.host);
+        let named = ask::<Identity>(&scope, cmd::ACCOUNT_IDENTITY, json!({ "provider": a.provider, "name": a.name }));
         let field = cx.new(|cx| InputState::new(window, cx).default_value(a.name.clone()));
         cx.subscribe_in(&field, window, |this, _, e: &InputEvent, _, cx| {
             if matches!(e, InputEvent::PressEnter { .. }) {
@@ -395,7 +458,7 @@ impl AccountsPanel {
         })
         .detach();
         field.update(cx, |f, cx| f.focus(window, cx));
-        self.renaming = Some(Rename { account: a, field: field.clone(), identity: None });
+        self.renaming = Some(Rename { account: a, field: field.clone(), identity: None, scope });
         cx.spawn(async move |this, cx| {
             let result = named.await;
             let _ = this.update(cx, |v, cx| {
@@ -423,13 +486,13 @@ impl AccountsPanel {
         if self.renaming.as_ref().is_none_or(|rename| rename.identity.is_none()) {
             return;
         }
-        let Some(Rename { account, field, identity: Some(id) }) = self.renaming.take() else { return };
+        let Some(Rename { account, field, identity: Some(id), scope }) = self.renaming.take() else { return };
         let to = field.read(cx).value().trim().to_string();
         cx.notify();
         if to.is_empty() || to == account.name {
             return;
         }
-        self.rename(&account, &to, &id, cx);
+        self.rename_on(scope, &account, &to, &id, cx);
     }
 
     /// The chats on it follow, as the page's store does: the workspace
@@ -437,11 +500,17 @@ impl AccountsPanel {
     /// even when this window is closed before the answer; here only what
     /// it said is shown. Not before the chat list has come, which would
     /// put the old name back.
+    #[cfg(test)]
     pub(crate) fn rename(&mut self, a: &Account, to: &str, id: &Identity, cx: &mut Context<Self>) {
+        self.rename_on(Attachment::capture(&self.models.host), a, to, id, cx);
+    }
+
+    fn rename_on(&mut self, scope: Attachment, a: &Account, to: &str, id: &Identity, cx: &mut Context<Self>) {
         if self.changing_root || self.mutating_account {
             return;
         }
-        let renamed = self.models.workspace.update(cx, |w, cx| w.rename_account_on_host(a.provider.into(), &a.name, to, id, cx));
+        let renamed =
+            self.models.workspace.update(cx, |w, cx| w.rename_account_on_attachment(scope, a.provider.into(), &a.name, to, id, cx));
         self.mutation(renamed, cx);
     }
 
@@ -457,7 +526,8 @@ impl AccountsPanel {
             cx.notify();
             return;
         }
-        let named = ask::<Identity>(&self.models.host, cmd::ACCOUNT_IDENTITY, json!({ "provider": a.provider, "name": a.name }));
+        let scope = Attachment::capture(&self.models.host);
+        let named = ask::<Identity>(&scope, cmd::ACCOUNT_IDENTITY, json!({ "provider": a.provider, "name": a.name }));
         let request = self.root_request;
         cx.spawn(async move |this, cx| {
             let got = named.await;
@@ -466,7 +536,7 @@ impl AccountsPanel {
                     return;
                 }
                 match got {
-                    Ok(id) if id.path == a.path => v.deleting = Some((a, id)),
+                    Ok(id) if id.path == a.path => v.deleting = Some((a, id, scope)),
                     Ok(_) => v.error = Some("The account folder has changed. Open the account again.".into()),
                     Err(e) => v.error = Some(e),
                 }
@@ -478,7 +548,12 @@ impl AccountsPanel {
 
     /// The yes: deleted only while the folder is still the one the question
     /// named (`delete_account_checked`).
-    pub fn delete(&mut self, a: &Account, id: &Identity, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub(crate) fn delete(&mut self, a: &Account, id: &Identity, cx: &mut Context<Self>) {
+        self.delete_on(&Attachment::capture(&self.models.host), a, id, cx);
+    }
+
+    fn delete_on(&mut self, scope: &Attachment, a: &Account, id: &Identity, cx: &mut Context<Self>) {
         if self.changing_root || self.mutating_account {
             return;
         }
@@ -488,7 +563,7 @@ impl AccountsPanel {
             return;
         }
         let args = json!({ "provider": a.provider, "name": a.name, "path": id.path, "id": id.id });
-        let answer = self.models.host.call(cmd::DELETE_ACCOUNT_CHECKED, args);
+        let answer = scope.call(cmd::DELETE_ACCOUNT_CHECKED, args);
         let answer = self.models.workspace.update(cx, |w, cx| w.accounts_changed_by(answer, cx));
         self.mutation(answer, cx);
     }
@@ -528,11 +603,15 @@ impl AccountsPanel {
         if self.syncing.is_some() {
             return;
         }
+        let Some(scope) = self.edit_scope(cx) else { return };
         self.syncing = Some(p);
-        let answer = ask::<SyncReport>(&self.models.host, cmd::SYNC_SETTINGS_NOW, json!({ "provider": p }));
+        let answer = ask::<SyncReport>(&scope, cmd::SYNC_SETTINGS_NOW, json!({ "provider": p }));
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
+                if !v.still_displayed_on(&scope) {
+                    return;
+                }
                 v.syncing = None;
                 v.sync_note.insert(p, got.map_or_else(|e| e, |r| r.said()));
                 cx.notify();
@@ -544,17 +623,17 @@ impl AccountsPanel {
 
     /// Sign in: the account's CLI login in a terminal over this window.
     pub fn sign_in(&mut self, a: Account, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_login(a, None, window, cx);
+        self.open_login(Attachment::capture(&self.models.host), a, None, window, cx);
     }
 
     /// The login of `a`; `bound`, the identity its folder must still have
     /// where it is the one just made.
-    fn open_login(&mut self, a: Account, bound: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.login.is_some() {
+    fn open_login(&mut self, scope: Attachment, a: Account, bound: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.login.is_some() || scope.ensure_current().is_err() {
             return;
         }
         let models = self.models.clone();
-        let login = cx.new(|cx| LoginWindow::new(models, a, bound, window, cx));
+        let login = cx.new(|cx| LoginWindow::new(models, scope, a, bound, window, cx));
         let sub = cx.subscribe(&login, |this, _, _: &Closed, cx| this.login_closed(cx));
         self.login = Some((login, sub));
         cx.notify();
@@ -565,10 +644,10 @@ impl AccountsPanel {
     /// cache, as its sign-in state may have changed.
     fn login_closed(&mut self, cx: &mut Context<Self>) {
         let Some((login, _)) = self.login.take() else { return };
-        let account = login.read(cx).account().clone();
+        let (account, scope) = (login.read(cx).account().clone(), login.read(cx).scope());
         login.update(cx, |l, cx| l.end(cx));
         self.load(cx);
-        self.ask_limits(&account, true, cx);
+        self.ask_limits_on(scope, &account, true, cx);
         cx.notify();
     }
 
@@ -582,7 +661,7 @@ impl AccountsPanel {
         if self.editor.is_some() || self.changing_root || self.mutating_account {
             return;
         }
-        let host = self.models.host.clone();
+        let host = Attachment::capture(&self.models.host);
         let p = self.models.shell.read(cx).palette();
         let close = self.act(cx, Self::close_editor);
         self.editor = Some(cx.new(|cx| ConfigEditor::new(host, account, close, p, window, cx)));
@@ -598,7 +677,8 @@ impl AccountsPanel {
     }
 
     fn change_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_change_root(cx) {
+        let scope = Attachment::capture(&self.models.host);
+        if scope.session_paths().is_guest() || !self.can_change_root(cx) {
             return;
         }
         let pick = Pick { kind: PickKind::Folder, title: Some("The accounts folder".into()), start: None, filters: Vec::new() };
@@ -606,7 +686,8 @@ impl AccountsPanel {
         cx.spawn_in(window, async move |this, cx| {
             let result = picked.await;
             let _ = this.update(cx, |v, cx| match result {
-                Ok(Some(path)) => v.set_root(path.to_string_lossy().into_owned(), cx),
+                _ if scope.ensure_current().is_err() => {}
+                Ok(Some(path)) => v.set_root_on(&scope, path.to_string_lossy().into_owned(), cx),
                 Ok(None) => {}
                 Err(e) => {
                     v.root_error = Some(e);
@@ -625,6 +706,10 @@ impl AccountsPanel {
     }
 
     pub(crate) fn set_root(&mut self, path: String, cx: &mut Context<Self>) {
+        self.set_root_on(&Attachment::capture(&self.models.host), path, cx);
+    }
+
+    fn set_root_on(&mut self, scope: &Attachment, path: String, cx: &mut Context<Self>) {
         if !self.can_change_root(cx) {
             return;
         }
@@ -634,7 +719,7 @@ impl AccountsPanel {
         self.editor = None;
         self.menu = None;
         self.changing_root = true;
-        let answer = self.models.host.call(cmd::SET_ACCOUNTS_ROOT, json!({ "path": path }));
+        let answer = scope.call(cmd::SET_ACCOUNTS_ROOT, json!({ "path": path }));
         let answer = self.models.workspace.update(cx, |w, cx| w.accounts_changed_by(answer, cx));
         cx.spawn(async move |this, cx| {
             let result = answer.await.and_then(|value| serde_json::from_value::<AccountsRoot>(value).map_err(|e| e.to_string()));
@@ -718,7 +803,7 @@ impl Render for AccountsPanel {
             .child(ui::scroll("accounts-scroll", &p, area).tracked(&scroll));
         let frame = ui::frame(&p, "accounts", "Accounts", u(1100.), close, scroll_area).h(u(900.)).relative().track_focus(&self.focus);
         frame
-            .children(self.deleting.clone().map(|(a, id)| self.question(a, id, cx).render(&p, "accounts-ask")))
+            .children(self.deleting.clone().map(|(a, id, scope)| self.question(a, id, scope, cx).render(&p, "accounts-ask")))
             .children(self.login.as_ref().map(|(login, _)| login.clone()))
             .children(self.editor.clone())
     }
@@ -913,7 +998,7 @@ impl AccountsPanel {
                     "",
                     may && !signed_out,
                     enabled && self.blocked.is_some() && !signed_out && a.blocked.is_none(),
-                    self.act(cx, move |v, _, cx| {
+                    self.act_on_display(cx, move |v, _, cx| {
                         let now = v.agents_may(&toggle);
                         v.set_agents_may(&toggle, !now, cx);
                     }),
@@ -932,7 +1017,7 @@ impl AccountsPanel {
             chosen: parent.is_none(),
             enabled: true,
             group: None,
-            pick: self.act(cx, move |v, _, cx| v.set_parent(prov, None, cx)),
+            pick: self.act_on_display(cx, move |v, _, cx| v.set_parent(prov, None, cx)),
         }];
         items.extend(self.accounts.iter().flatten().filter(|a| a.provider == prov).map(|a| {
             let name = a.name.clone();
@@ -941,7 +1026,7 @@ impl AccountsPanel {
                 chosen: parent.as_deref() == Some(name.as_str()),
                 enabled: true,
                 group: None,
-                pick: self.act(cx, move |v, _, cx| v.set_parent(prov, Some(name.clone()), cx)),
+                pick: self.act_on_display(cx, move |v, _, cx| v.set_parent(prov, Some(name.clone()), cx)),
             }
         }));
         let face = parent.as_deref().unwrap_or("No parent");
@@ -984,7 +1069,7 @@ impl AccountsPanel {
                     p,
                     if syncing { "Syncing..." } else { "Sync now" },
                     ready && parent.is_some(),
-                    self.act(cx, move |v, _, cx| v.sync_now(prov, cx)),
+                    self.act_on_display(cx, move |v, _, cx| v.sync_now(prov, cx)),
                 )),
             ))
             .child(ui::fade(p))
@@ -998,7 +1083,7 @@ impl AccountsPanel {
                     "",
                     on,
                     ready && parent.is_some(),
-                    self.act(cx, move |v, _, cx| v.set_sync_on_start(!on, cx)),
+                    self.act_on_display(cx, move |v, _, cx| v.set_sync_on_start(!on, cx)),
                 ),
             ));
         ui::card(p)
@@ -1016,7 +1101,7 @@ impl AccountsPanel {
     }
 
     fn folder(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let ready = self.can_change_root(cx);
+        let ready = self.can_change_root(cx) && !self.models.host.session_paths().is_guest();
         let path = self.root.as_ref().map_or_else(
             || if self.root_error.is_some() { "Accounts folder unavailable" } else { "Reading the accounts folder..." },
             |r| r.path.as_str(),
@@ -1046,14 +1131,14 @@ impl AccountsPanel {
                 )),
         )
     }
-    fn question(&self, a: Account, id: Identity, cx: &Context<Self>) -> Confirm {
+    fn question(&self, a: Account, id: Identity, scope: Attachment, cx: &Context<Self>) -> Confirm {
         Confirm {
             title: "Delete account".into(),
             body: self.question_text(&a, &id, cx).into(),
             yes: "Delete".into(),
             on_yes: self.act(cx, move |v, _, cx| {
                 v.deleting = None;
-                v.delete(&a, &id, cx);
+                v.delete_on(&scope, &a, &id, cx);
             }),
             on_no: self.act(cx, |v, _, cx| {
                 v.deleting = None;
@@ -1104,7 +1189,7 @@ impl AccountsPanel {
     /// For the tests: the account whose deletion asks.
     #[cfg(test)]
     pub fn asking_delete(&self) -> Option<&Account> {
-        self.deleting.as_ref().map(|(a, _)| a)
+        self.deleting.as_ref().map(|(a, _, _)| a)
     }
 
     /// Delete... on the `i`th account: its deletion asks first.
@@ -1183,7 +1268,7 @@ impl AccountsPanel {
     /// What the Delete question says, while one is up.
     #[cfg(test)]
     pub fn asking_text(&self, cx: &gpui::App) -> Option<String> {
-        self.deleting.as_ref().map(|(a, id)| self.question_text(a, id, cx))
+        self.deleting.as_ref().map(|(a, id, _)| self.question_text(a, id, cx))
     }
 
     /// The sign-in window's session and its phase, for the driver's `panels`.
@@ -1201,8 +1286,8 @@ impl AccountsPanel {
     /// The question up answered yes, as its button does (the driver's).
     #[cfg(any(test, luna_test, feature = "shots"))]
     pub fn answer_yes(&mut self, cx: &mut Context<Self>) {
-        if let Some((a, id)) = self.deleting.take() {
-            self.delete(&a, &id, cx);
+        if let Some((a, id, scope)) = self.deleting.take() {
+            self.delete_on(&scope, &a, &id, cx);
         }
     }
 }

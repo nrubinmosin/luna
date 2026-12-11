@@ -218,7 +218,7 @@ pub(crate) struct Fence {
 
 /// `CliTitleDto`.
 #[derive(Deserialize)]
-struct SavedTitle {
+pub(crate) struct SavedTitle {
     title: String,
     #[serde(default)]
     renamed: bool,
@@ -486,10 +486,11 @@ impl Workspace {
             this.set_hidden(hidden, cx);
         })
         .detach();
+        let state = WindowState { session_paths: host.session_paths(), ..WindowState::default() };
         Workspace {
             host,
             core,
-            state: WindowState::default(),
+            state,
             loaded: false,
             live: HashMap::new(),
             accounts: None,
@@ -682,6 +683,7 @@ impl Workspace {
         }
         // What was done before the state came (a board chosen) gives way to
         // it: nothing of it was kept.
+        state.session_paths = self.host.session_paths();
         self.state = state;
         // The host keeps the move's mark beside the list too, where 0.20.0,
         // which rewrites the list without it, does not reach.
@@ -1002,10 +1004,15 @@ impl Workspace {
     /// (`flush_acked`): what an opening waits for before it tells the core
     /// its row is made, so a window gone after that word leaves the row on
     /// disk for the next to find.
-    pub fn written(&mut self, cx: &mut Context<Self>) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    pub(crate) fn written(
+        &mut self,
+        scope: crate::host::Attachment,
+        cx: &mut Context<Self>,
+    ) -> futures::channel::oneshot::Receiver<Result<(), String>> {
         let (tx, rx) = futures::channel::oneshot::channel();
         self.flush_acked(
             QUIT_FLUSHES,
+            Some(scope),
             Box::new(move |_: &mut Workspace, wrote: Result<(), String>, _: &mut Context<Workspace>| {
                 let _ = tx.send(wrote);
             }),
@@ -1044,7 +1051,7 @@ impl Workspace {
             // bounded as a click's held tries are; what is still unsettled then
             // is left to a later list.
             self.admitted += 1;
-            let (host, ws) = (self.host.clone(), ws.clone());
+            let (host, ws) = (crate::host::Attachment::capture(&self.host), ws.clone());
             cx.spawn(async move |this, cx| {
                 use crate::dialogs::helpers::{OPENING_HELD, SETTLE_HELD, SETTLE_RETRY, bounded, settle};
                 let until = cx.background_executor().now() + OPENING_HELD;
@@ -1060,7 +1067,9 @@ impl Workspace {
                 };
                 let _ = this.update(cx, |this, cx| {
                     this.end_opening(&h.id, cx);
-                    this.opening_settled(&h.id, handed, cx);
+                    if host.ensure_current().is_ok() {
+                        this.opening_settled(&h.id, handed, cx);
+                    }
                     this.release(cx);
                 });
             })
@@ -1162,7 +1171,7 @@ impl Workspace {
     /// is, or the list has not come.
     pub fn orphan_account(&self, o: &crate::status::dto::Orphan) -> Option<&Account> {
         let provider = o.provider?;
-        self.accounts()?.iter().find(|a| a.provider == provider && crate::state::same_path(&a.path, &o.account_path))
+        self.accounts()?.iter().find(|a| a.provider == provider && self.state.session_paths.same(&a.path, &o.account_path))
     }
 
     /// The host's G-SYNC hint (`desktop::event::GPU_HINT`): a line among the
@@ -1398,8 +1407,22 @@ impl Workspace {
     /// the chats on it could not follow. One let through before the list
     /// froze still has them follow, and the list's last write waits for it
     /// (`settle`).
-    pub fn rename_account_on_host(
+    #[cfg(test)]
+    pub(crate) fn rename_account_on_host(
         &mut self,
+        provider: Provider,
+        from: &str,
+        to: &str,
+        identity: &crate::accounts::Identity,
+        cx: &mut Context<Self>,
+    ) -> Answer {
+        let scope = crate::host::Attachment::capture(&self.host);
+        self.rename_account_on_attachment(scope, provider, from, to, identity, cx)
+    }
+
+    pub(crate) fn rename_account_on_attachment(
+        &mut self,
+        scope: crate::host::Attachment,
         provider: Provider,
         from: &str,
         to: &str,
@@ -1411,7 +1434,7 @@ impl Workspace {
         }
         self.admitted += 1;
         let (from, to) = (from.to_owned(), to.to_owned());
-        let answer = self.host.call(
+        let answer = scope.call(
             panels_cmd::RENAME_ACCOUNT,
             json!({ "provider": provider, "name": from, "to": to, "path": identity.path, "id": identity.id }),
         );
@@ -1601,6 +1624,7 @@ impl Workspace {
         self.notices.quit_error = None;
         self.flush_acked(
             QUIT_FLUSHES,
+            None,
             Box::new(|this: &mut Workspace, wrote: Result<(), String>, cx: &mut Context<Workspace>| match wrote {
                 Ok(()) => cx.quit(),
                 Err(why) => this.quit_failed(why, cx),
@@ -1616,12 +1640,20 @@ impl Workspace {
     /// meanwhile is a later state the answer does not cover (and the exit
     /// hook's own write, which can fail, would be the only one left): the
     /// flush is asked again, `left` more times at most.
-    fn flush_acked(&mut self, left: usize, then: Then, cx: &mut Context<Self>) {
+    fn flush_acked(&mut self, left: usize, scope: Option<crate::host::Attachment>, then: Then, cx: &mut Context<Self>) {
+        if let Some(scope) = &scope
+            && let Err(why) = scope.ensure_current()
+        {
+            return then(self, Err(why), cx);
+        }
         self.flush_now(cx);
         if self.saver.waiting.is_some() {
             return then(self, Err("the host did not take the last change".into()), cx);
         }
-        let answer = self.host.call(cmd::FLUSH_WINDOW_STATE, json!({}));
+        let answer = match &scope {
+            Some(scope) => scope.call(cmd::FLUSH_WINDOW_STATE, json!({})),
+            None => self.host.call(cmd::FLUSH_WINDOW_STATE, json!({})),
+        };
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| match answer {
@@ -1638,7 +1670,7 @@ impl Workspace {
                     if wrote >= this.saver.seq {
                         then(this, Ok(()), cx);
                     } else if left > 0 {
-                        this.flush_acked(left - 1, then, cx);
+                        this.flush_acked(left - 1, scope, then, cx);
                     } else {
                         then(this, Err("the chat list kept changing".into()), cx);
                     }
@@ -1707,6 +1739,20 @@ impl Workspace {
     /// last; the others are sent as they change.
     pub fn save_for_install(&mut self, then: impl FnOnce(Result<(), String>, &mut App) + 'static, cx: &mut Context<Self>) {
         crate::desktop::seal_places(cx);
+        self.save_and_seal(then, cx);
+    }
+
+    /// Finish admitted chat mutations before the target loses its transport.
+    /// This does not hold the native window's placement or stop its sessions.
+    pub(crate) fn save_for_switch(&mut self, then: impl FnOnce(Result<(), String>, &mut App) + 'static, cx: &mut Context<Self>) {
+        if let Err(why) = self.unfrozen() {
+            return then(Err(why), cx);
+        }
+        self.freeze(cx);
+        self.save_and_seal(then, cx);
+    }
+
+    fn save_and_seal(&mut self, then: impl FnOnce(Result<(), String>, &mut App) + 'static, cx: &mut Context<Self>) {
         // Asked again (Retry, Install anyway): written anew.
         self.sealed = false;
         if !self.loaded {
@@ -1719,6 +1765,7 @@ impl Workspace {
                 }
                 w.flush_acked(
                     QUIT_FLUSHES,
+                    None,
                     Box::new(move |w: &mut Workspace, wrote, cx: &mut Context<Workspace>| {
                         w.sealed = wrote.is_ok();
                         then(wrote, cx)
@@ -2055,7 +2102,7 @@ impl Workspace {
     }
 
     /// Unlist at once, but hold the update's last write until the core replies.
-    pub(crate) fn begin_delete(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), String> {
+    pub(crate) fn begin_delete(&mut self, scope: &crate::host::Attachment, id: &str, cx: &mut Context<Self>) -> Result<(), String> {
         if self.deleting.contains_key(id) {
             return Err("This chat is already being deleted.".into());
         }
@@ -2071,7 +2118,7 @@ impl Workspace {
         self.deleting.insert(id.to_owned(), deleting);
         self.remove_chat(id, cx);
         let id = id.to_owned();
-        let answer = self.host.call(dialogs_cmd::DELETE_SESSION, json!({ "id": id }));
+        let answer = scope.call(dialogs_cmd::DELETE_SESSION, json!({ "id": id }));
         cx.spawn(async move |this, cx| {
             let error = answer.await.err();
             let _ = this.update(cx, |w, cx| w.finish_delete(id, error, cx));
@@ -2171,7 +2218,7 @@ impl Workspace {
                 chat.account
             ));
         };
-        let mut spec = spec(chat, &folder, &account.path);
+        let mut spec = spec_for(self.state.session_paths, chat, &folder, &account.path);
         // An adopted orphan's first start attaches to the session it was
         // adopted for, or starts nothing: one gone since, or another under
         // its id, is not started in its place.
@@ -2324,12 +2371,14 @@ impl Workspace {
             return;
         }
         self.names_told = Some(key.clone());
-        let answer = self.host.call(cmd::CHAT_NAMES, args);
+        let scope = crate::host::Attachment::capture(&self.host);
+        let epoch = self.names_epoch;
+        let answer = scope.call(cmd::CHAT_NAMES, args);
         cx.spawn(async move |this, cx| {
             if let Err(e) = answer.await {
                 log::warn!("chat_names: {e}");
                 let _ = this.update(cx, |this, _| {
-                    if this.names_told.as_ref() == Some(&key) {
+                    if this.names_epoch == epoch && this.names_told.as_ref() == Some(&key) {
                         this.names_told = None;
                     }
                 });
@@ -2365,7 +2414,8 @@ impl Workspace {
         self.polling = true;
         let fence = Fence { epoch: self.core.read(cx).epoch(), exits: self.exits.clone() };
         let chats: Vec<Value> = asked.iter().map(|(id, path)| json!({ "id": id, "accountPath": path })).collect();
-        let answer = self.host.call(cmd::SESSIONS_META, json!({ "chats": chats }));
+        let scope = crate::host::Attachment::capture(&self.host);
+        let answer = scope.call(cmd::SESSIONS_META, json!({ "chats": chats }));
         cx.spawn(async move |this, cx| {
             let timeout = cx.background_executor().timer(POLL_TIMEOUT);
             let answer = match futures::future::select(answer, timeout).await {
@@ -2396,14 +2446,13 @@ impl Workspace {
                 return;
             }
             for (id, ask) in titles {
-                let answer = this.update(cx, |this, _| this.host.call(cmd::SAVED_TITLE, ask));
-                let Ok(answer) = answer else { return };
+                let answer = scope.call(cmd::SAVED_TITLE, ask);
                 if let Ok(Ok(saved)) = answer.await.map(serde_json::from_value::<Option<SavedTitle>>)
                     && let Some(saved) = saved
                 {
                     let source = if saved.renamed { NameSource::Rename } else { NameSource::Cli };
                     let _ = this.update(cx, |this, cx| {
-                        if this.state.set_name(&id, &saved.title, source) {
+                        if scope.ensure_current().is_ok() && this.state.set_name(&id, &saved.title, source) {
                             this.changed(cx);
                         }
                     });
@@ -2485,13 +2534,14 @@ impl Workspace {
                     sound: self.prefs.sound,
                 });
             }
+            let paths = self.state.session_paths;
             let c = self.state.find_mut(id).expect("found");
             if next != c.status {
                 c.status = next;
                 changed = true;
             }
             // Where the CLI's own worktree is, to resume in.
-            if let Some(cwd) = meta.cwd.filter(|cwd| is_worktree(chat.provider, cwd) && c.worktree_path.as_ref() != Some(cwd)) {
+            if let Some(cwd) = meta.cwd.filter(|cwd| is_worktree(paths, chat.provider, cwd) && c.worktree_path.as_ref() != Some(cwd)) {
                 c.worktree_path = Some(cwd);
                 changed = true;
             }
@@ -2557,8 +2607,12 @@ pub fn provider_label(p: Provider) -> &'static str {
 
 /// `cwd` is a worktree the chat's CLI made: Claude Code's under
 /// `.claude/worktrees/`, Codex's `worktrees/<4 hex>/<name>`.
-pub(crate) fn is_worktree(provider: Provider, cwd: &str) -> bool {
-    let parts: Vec<String> = cwd.split(['/', '\\']).filter(|p| !p.is_empty()).map(str::to_lowercase).collect();
+pub(crate) fn is_worktree(paths: crate::SessionPaths, provider: Provider, cwd: &str) -> bool {
+    let parts: Vec<String> = cwd
+        .split(|c| paths.separator(c))
+        .filter(|p| !p.is_empty())
+        .map(|part| if paths.is_guest() { part.to_owned() } else { part.to_lowercase() })
+        .collect();
     match provider {
         Provider::Claude => {
             parts.windows(2).any(|w| w[0] == ".claude" && w[1] == "worktrees") && parts.last().is_some_and(|l| l != "worktrees")
@@ -2572,24 +2626,30 @@ pub(crate) fn is_worktree(provider: Provider, cwd: &str) -> bool {
 
 /// The name `claude --worktree <name>` knows `path` by, when it is a
 /// worktree Claude Code made right in `folder`.
-fn claude_worktree_name(folder: &str, path: Option<&str>) -> Option<String> {
-    let path = path?.trim_end_matches(['/', '\\']);
-    let (root, name) = path.rsplit_once(['/', '\\'])?;
-    let root = root.strip_suffix("worktrees")?.trim_end_matches(['/', '\\']);
-    let root = root.strip_suffix(".claude")?.trim_end_matches(['/', '\\']);
+fn claude_worktree_name(paths: crate::SessionPaths, folder: &str, path: Option<&str>) -> Option<String> {
+    let sep = |c| paths.separator(c);
+    let path = path?.trim_end_matches(sep);
+    let (root, name) = path.rsplit_once(sep)?;
     let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if paths.is_guest() {
+        let project = root.strip_suffix("/.claude/worktrees")?;
+        return (ok && paths.same(project, folder)).then(|| name.to_owned());
+    }
+    let root = root.strip_suffix("worktrees")?.trim_end_matches(sep);
+    let root = root.strip_suffix(".claude")?.trim_end_matches(sep);
     let norm = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_lowercase();
     (ok && norm(root) == norm(folder)).then(|| name.to_owned())
 }
 
 /// The folder a Claude Code worktree at `cwd` was made in
 /// (`<folder>/.claude/worktrees/<name>`): its chat's, which resumes it there.
-pub(crate) fn claude_worktree_folder(cwd: &str) -> Option<String> {
-    let path = cwd.trim_end_matches(['/', '\\']);
-    let (root, _) = path.rsplit_once(['/', '\\'])?;
-    let root = root.strip_suffix("worktrees")?.trim_end_matches(['/', '\\']);
-    let root = root.strip_suffix(".claude")?.trim_end_matches(['/', '\\']);
-    (!root.is_empty() && claude_worktree_name(root, Some(path)).is_some()).then(|| root.to_owned())
+pub(crate) fn claude_worktree_folder(paths: crate::SessionPaths, cwd: &str) -> Option<String> {
+    let sep = |c| paths.separator(c);
+    let path = cwd.trim_end_matches(sep);
+    let (root, _) = path.rsplit_once(sep)?;
+    let root = root.strip_suffix("worktrees")?.trim_end_matches(sep);
+    let root = root.strip_suffix(".claude")?.trim_end_matches(sep);
+    (!root.is_empty() && claude_worktree_name(paths, root, Some(path)).is_some()).then(|| root.to_owned())
 }
 
 /// Luna's label for a Claude Code permission mode as the CLI takes it
@@ -2619,12 +2679,16 @@ fn perm_cli(perm: Option<&str>) -> &'static str {
 /// The session spec of a chat in `folder` on the account at `account`: the
 /// page's `startSession`, without the handoff 0.20 cut.
 pub fn spec(chat: &Chat, folder: &str, account: &str) -> SessionSpec {
+    spec_for(crate::SessionPaths::ThisPc, chat, folder, account)
+}
+
+fn spec_for(paths: crate::SessionPaths, chat: &Chat, folder: &str, account: &str) -> SessionSpec {
     use crate::dto::PermissionFlags;
 
     let wt_path = chat.worktree_path.as_deref().filter(|p| !p.is_empty());
     let mut spec = match chat.provider {
         Provider::Claude => {
-            let name = if chat.worktree { claude_worktree_name(folder, wt_path) } else { None };
+            let name = if chat.worktree { claude_worktree_name(paths, folder, wt_path) } else { None };
             let model = chat.model.as_deref().unwrap_or("").to_lowercase().split(' ').next().unwrap_or("").to_owned();
             SessionSpec {
                 id: chat.id.clone(),
@@ -2686,18 +2750,21 @@ mod tests {
 
     #[test]
     fn worktrees_are_told_by_each_clis_own_layout() {
-        assert!(is_worktree(Provider::Claude, "C:\\repo\\.claude\\worktrees\\fix"));
-        assert!(is_worktree(Provider::Claude, "/repo/.Claude/worktrees/fix/"));
-        assert!(!is_worktree(Provider::Claude, "/repo/src"));
-        assert!(is_worktree(Provider::Codex, "C:\\acct\\worktrees\\1a2b\\repo"));
-        assert!(!is_worktree(Provider::Codex, "C:\\acct\\worktrees\\zzzz\\repo"));
-        assert_eq!(claude_worktree_name("C:\\repo", Some("C:/repo/.claude/worktrees/fix-1")).as_deref(), Some("fix-1"));
-        assert_eq!(claude_worktree_name("C:\\other", Some("C:/repo/.claude/worktrees/fix-1")), None);
-        assert_eq!(claude_worktree_folder("C:\\repo\\.claude\\worktrees\\fix-1\\").as_deref(), Some("C:\\repo"));
-        assert_eq!(claude_worktree_folder("/repo/.claude/worktrees/fix-1").as_deref(), Some("/repo"));
-        assert_eq!(claude_worktree_folder("C:\\repo\\src"), None);
-        assert_eq!(claude_worktree_folder("C:\\repo\\.claude\\worktrees"), None);
-        assert_eq!(claude_worktree_name("C:\\repo", Some("C:/repo/src")), None);
+        use crate::SessionPaths::{GuestLinux, ThisPc};
+        assert!(is_worktree(ThisPc, Provider::Claude, "C:\\repo\\.claude\\worktrees\\fix"));
+        assert!(is_worktree(ThisPc, Provider::Claude, "/repo/.Claude/worktrees/fix/"));
+        assert!(!is_worktree(ThisPc, Provider::Claude, "/repo/src"));
+        assert!(is_worktree(ThisPc, Provider::Codex, "C:\\acct\\worktrees\\1a2b\\repo"));
+        assert!(!is_worktree(ThisPc, Provider::Codex, "C:\\acct\\worktrees\\zzzz\\repo"));
+        assert_eq!(claude_worktree_name(ThisPc, "C:\\repo", Some("C:/repo/.claude/worktrees/fix-1")).as_deref(), Some("fix-1"));
+        assert_eq!(claude_worktree_name(ThisPc, "C:\\other", Some("C:/repo/.claude/worktrees/fix-1")), None);
+        assert_eq!(claude_worktree_folder(ThisPc, "C:\\repo\\.claude\\worktrees\\fix-1\\").as_deref(), Some("C:\\repo"));
+        assert_eq!(claude_worktree_folder(ThisPc, "/repo/.claude/worktrees/fix-1").as_deref(), Some("/repo"));
+        assert_eq!(claude_worktree_folder(ThisPc, "C:\\repo\\src"), None);
+        assert_eq!(claude_worktree_folder(ThisPc, "C:\\repo\\.claude\\worktrees"), None);
+        assert_eq!(claude_worktree_name(ThisPc, "C:\\repo", Some("C:/repo/src")), None);
+        assert_eq!(claude_worktree_name(GuestLinux(1), "/Repo", Some("/repo/.claude/worktrees/fix-1")), None);
+        assert!(!is_worktree(GuestLinux(1), Provider::Claude, r"/repo/.claude\worktrees\fix-1"));
     }
 
     #[test]

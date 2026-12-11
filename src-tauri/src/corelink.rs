@@ -16,7 +16,10 @@
 //! for a restart. A window that is itself elevated starts the core with the
 //! desktop shell's ordinary token, and where there is none starts no core.
 
+mod guest;
+mod transport;
 mod v1;
+pub(crate) use guest::{GuestLink, GUEST_PREPARE};
 
 use crate::backlog::Backlog;
 use crate::corecmd;
@@ -71,6 +74,8 @@ pub struct LinkState {
     pub revision: u64,
 }
 
+type Close = Box<dyn FnOnce() + Send>;
+
 /// The connection in use: its writing end and the requests waiting on it.
 /// `pending` is None once the connection has ended: a request let in after
 /// the last of them heard so would wait for an answer nothing can bring.
@@ -86,7 +91,8 @@ pub struct LinkState {
 /// writer has caught up with all of them, so the frames that do go out keep
 /// the order they were handed over in with no gap between them.
 struct Conn {
-    out: Sender<Vec<u8>>,
+    serial: u64,
+    out: std::sync::mpsc::SyncSender<Vec<u8>>,
     backlog: Arc<Backlog>,
     /// Bytes past which frames are refused (`OUT_MAX`).
     max: usize,
@@ -95,6 +101,7 @@ struct Conn {
     /// answers with and its install is held to (`stop_all_sessions`,
     /// `hold_for_install`).
     core: Option<CoreId>,
+    close: Mutex<Option<Close>>,
 }
 
 /// How many bytes of frames may wait for the writer: keystrokes and a paste
@@ -110,8 +117,9 @@ impl Conn {
 
     /// `over`, refusing past `max` bytes waiting.
     fn over_bounded(stream: impl Write + Send + 'static, max: usize, core: Option<CoreId>) -> Arc<Conn> {
+        static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
         Arc::new_cyclic(|conn| {
-            let (out, frames) = channel();
+            let (out, frames) = std::sync::mpsc::sync_channel(1024);
             let backlog = Arc::new(Backlog::default());
             let (conn, written) = (std::sync::Weak::clone(conn), Arc::clone(&backlog));
             let spawned = std::thread::Builder::new().name("luna-core-writer".into()).spawn(move || writer(stream, frames, conn, &written));
@@ -120,7 +128,15 @@ impl Conn {
                 // core that cannot be reached.
                 crate::log::error("core", &format!("cannot start the connection's writer: {e}"));
             }
-            Conn { out, backlog, pending: Mutex::new(Some(HashMap::new())), max, core }
+            Conn {
+                serial: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
+                out,
+                backlog,
+                pending: Mutex::new(Some(HashMap::new())),
+                max,
+                core,
+                close: Mutex::new(None),
+            }
         })
     }
 
@@ -136,10 +152,27 @@ impl Conn {
             }
             return Err(format!("the core is not taking input: {kb} KB waiting to be written"));
         }
-        self.out.send(frame).map_err(|_| {
+        self.out.try_send(frame).map_err(|e| {
             self.backlog.release(len);
-            "the core is not reachable".to_string()
+            match e {
+                std::sync::mpsc::TrySendError::Full(_) => "too many frames waiting for the core".into(),
+                std::sync::mpsc::TrySendError::Disconnected(_) => "the core is not reachable".into(),
+            }
         })
+    }
+
+    fn close(&self) {
+        self.fail_pending("the core attachment ended");
+        if let Some(close) = self.close.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            close();
+        }
+    }
+
+    fn fail_pending(&self, why: &str) {
+        let waiting = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for (_, tx) in waiting.into_iter().flatten() {
+            let _ = tx.send(Err(why.into()));
+        }
     }
 
     /// The connection has ended (`pending` let go): a request on it that
@@ -161,11 +194,10 @@ fn identity(core: &Welcome) -> CoreId {
 fn writer(mut stream: impl Write, frames: std::sync::mpsc::Receiver<Vec<u8>>, conn: std::sync::Weak<Conn>, backlog: &Backlog) {
     for frame in frames {
         if let Err(e) = stream.write_all(&frame).and_then(|_| stream.flush()) {
-            let waiting = conn.upgrade().and_then(|c| c.pending.lock().unwrap_or_else(|e| e.into_inner()).take());
-            let waiting: Vec<_> = waiting.into_iter().flatten().collect();
-            crate::log::warn("core", &format!("writing to the core failed: {e}; {} request(s) told so", waiting.len()));
-            for (_, tx) in waiting {
-                let _ = tx.send(Err(format!("the core is not reachable: {e}")));
+            crate::log::warn("core", &format!("writing to the core failed: {e}"));
+            if let Some(conn) = conn.upgrade() {
+                conn.fail_pending(&format!("the core is not reachable: {e}"));
+                conn.close();
             }
             return;
         }
@@ -186,6 +218,85 @@ static RESTARTING: AtomicBool = AtomicBool::new(false);
 /// a core that let the window go (`rejoin`) checks there that no restart has
 /// begun since, and a restart's own link waits for it to be done.
 static TAKING: Mutex<()> = Mutex::new(());
+static NATIVE_ENABLED: AtomicBool = AtomicBool::new(true);
+static NATIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
+pub(crate) static ATTACHING: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static REQUESTED_NATIVE_EPOCH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static REQUESTED_CONNECTION: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn native_connection() -> Option<u64> {
+    CURRENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| c.serial)
+}
+
+pub(crate) fn for_native_attachment<T>(
+    epoch: u64,
+    connection: Option<Option<u64>>,
+    call: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let old = REQUESTED_CONNECTION.replace(connection);
+    let result = for_native(epoch, call);
+    REQUESTED_CONNECTION.set(old);
+    result
+}
+
+fn check_connection(conn: Option<&Conn>) -> Result<(), String> {
+    if REQUESTED_CONNECTION.get().is_none_or(|expected| expected == conn.map(|c| c.serial)) {
+        Ok(())
+    } else {
+        Err("the core attachment changed".into())
+    }
+}
+
+pub(crate) fn native_epoch() -> u64 {
+    NATIVE_EPOCH.load(Ordering::Acquire)
+}
+
+pub(crate) fn native_current(epoch: u64) -> bool {
+    NATIVE_ENABLED.load(Ordering::Acquire) && native_epoch() == epoch
+}
+
+pub(crate) fn for_native<T>(epoch: u64, call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if !native_current(epoch) {
+        return Err("the core target changed".into());
+    }
+    let old = REQUESTED_NATIVE_EPOCH.replace(Some(epoch));
+    let answer = call();
+    REQUESTED_NATIVE_EPOCH.set(old);
+    if native_current(epoch) {
+        answer
+    } else {
+        Err("the core target changed".into())
+    }
+}
+
+/// Called only under ATTACHING, before a guest transport is opened.
+pub(crate) fn detach_native() -> Result<(), String> {
+    let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+    let held = HELD.try_lock().map_err(|_| "Finish the app installation before switching")?;
+    if held.is_some() || RESTARTING.load(Ordering::SeqCst) {
+        return Err("Finish the core restart or app installation before switching".into());
+    }
+    NATIVE_ENABLED.store(false, Ordering::Release);
+    NATIVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    let conn = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(conn) = conn {
+        conn.close();
+    }
+    // On the next selection of This PC, calls may arrive before the new
+    // connector thread acquires ATTACHING. They should wait for it.
+    let mut state = link().lock().unwrap_or_else(|e| e.into_inner());
+    *state = LinkState { state: "starting", revision: state.revision + 1, ..Default::default() };
+    Ok(())
+}
+
+pub(crate) fn resume_native() {
+    NATIVE_ENABLED.store(true, Ordering::Release);
+    start();
+}
 
 fn link() -> &'static Mutex<LinkState> {
     static L: std::sync::OnceLock<Mutex<LinkState>> = std::sync::OnceLock::new();
@@ -202,31 +313,38 @@ fn set(mut state: LinkState) -> u64 {
         *link = state.clone();
         state.revision
     };
-    crate::emit::to_ui("core://state", state);
+    crate::native::native_core_event(revision, None, luna_window::event::CORE_STATE, serde_json::to_value(state).unwrap_or_default());
     revision
 }
 
 /// From setup, off the main thread: starting a core takes a moment.
 pub fn start() {
-    std::thread::spawn(connect);
+    let epoch = native_epoch();
+    std::thread::spawn(move || connect(epoch));
 }
 
-fn connect() {
+fn connect(epoch: u64) {
+    let attaching = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
+    if !native_current(epoch) {
+        return;
+    }
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     set(LinkState { state: "starting", ..Default::default() });
     let attached = attach();
     // Set up, whichever way it went: a restart may be asked again. What
     // follows holds the connection for the core's whole life.
     RESTARTING.store(false, Ordering::SeqCst);
+    drop(attaching);
     match attached {
         Ok(Attached::Ours(stream, core)) => {
             let (mut link, mut rejoined) = (Some((stream, core)), false);
             while let Some((stream, core)) = link.take() {
-                let Ok(writer) = stream.try_clone() else {
+                let Ok((writer, closer)) = stream.try_clone().and_then(|w| Ok((w, stream.try_clone()?))) else {
                     set(LinkState { state: "down", core: None, error: Some("cannot use the connection".into()), ..Default::default() });
                     return;
                 };
                 let conn = Conn::over(writer, Some(identity(&core)));
+                *conn.close.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || closer.shutdown()));
                 // A restart has taken over from here, or is stopping this core
                 // to start the next: no core for this connection to stand for.
                 // Looked at under the lock every taking of the line holds, so a
@@ -258,7 +376,7 @@ fn connect() {
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
-                    link = rejoin();
+                    link = rejoin(generation);
                     continue;
                 };
                 hold(stream, conn, up);
@@ -269,7 +387,7 @@ fn connect() {
                     }
                     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
-                link = rejoin();
+                link = rejoin(generation);
                 rejoined = true;
             }
             // Not over a restart that began while the way back was tried.
@@ -319,7 +437,11 @@ fn make_current(conn: &Arc<Conn>, rejoined: bool) -> bool {
 /// gone stays gone until the user restarts it (CoreBanner), never behind their
 /// back. Going back, the window says it is starting, so its panes start over
 /// and each reattaches from the scrollback (core.store.ts).
-fn rejoin() -> Option<(Stream, Welcome)> {
+fn rejoin(generation: u64) -> Option<(Stream, Welcome)> {
+    let _attaching = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
+    if !NATIVE_ENABLED.load(Ordering::Acquire) || GENERATION.load(Ordering::Acquire) != generation {
+        return None;
+    }
     let Found::Current(found) = discover().filter(Found::running)? else { return None };
     match hello(&found, "ui") {
         Ok((stream, core)) if core.fingerprint == env!("LUNA_CORE_FP") => {
@@ -342,7 +464,7 @@ fn hold(mut stream: Stream, conn: Arc<Conn>, up: u64) {
             ipc::EVENT => {
                 if let Ok(mut ev) = serde_json::from_slice::<Event>(&payload) {
                     luna_window::status::event::stamp(&ev.event, &mut ev.payload, up);
-                    crate::emit::to_ui(&ev.event, ev.payload);
+                    crate::native::native_core_event(up, Some(conn.serial), &ev.event, ev.payload);
                 }
             }
             ipc::RES => {
@@ -596,12 +718,12 @@ fn discover() -> Option<Found> {
     Found::parse(&std::fs::read(ipc::discovery_file()).ok()?)
 }
 
-/// Connects to the core `found` names and says hello. The endpoint's server
+/// Connects to the core `found` names without saying hello. The endpoint's server
 /// must be the process the file names, or nothing is said: a name served by
 /// anyone else (one who took it while it was free) learns nothing, and the
 /// window opens it for identification only, so it can act as nobody.
-fn hello(found: &Discovery, role: &str) -> io::Result<(Stream, Welcome)> {
-    let mut stream = Stream::connect(&found.endpoint, CONNECT_WAIT)?;
+pub(crate) fn connect_verified(found: &Discovery, within: Duration) -> io::Result<Stream> {
+    let stream = Stream::connect(&found.endpoint, within)?;
     let server = stream.server_pid()?;
     if server != found.pid {
         return Err(io::Error::new(
@@ -609,12 +731,18 @@ fn hello(found: &Discovery, role: &str) -> io::Result<(Stream, Welcome)> {
             format!("the core's endpoint is served by pid {server}, not by the core's pid {}", found.pid),
         ));
     }
+    Ok(stream)
+}
+
+pub(crate) fn hello(found: &Discovery, role: &str) -> io::Result<(Stream, Welcome)> {
+    let mut stream = connect_verified(found, CONNECT_WAIT)?;
     stream.set_read_timeout(Some(HELLO_WAIT))?;
     let args = serde_json::to_value(Hello {
         proto: ipc::PROTO,
         role: role.into(),
         fingerprint: Some(env!("LUNA_CORE_FP").into()),
         version: Some(env!("CARGO_PKG_VERSION").into()),
+        guest: None,
     })?;
     ipc::send(&mut stream, ipc::REQ, &Req { id: 1, cmd: "hello".into(), args })?;
     let res: Res = ipc::recv(&mut stream, ipc::RES)?;
@@ -708,10 +836,21 @@ pub(crate) fn request_within(cmd: String, args: Value, within: Option<Duration>)
 /// page is up, which can be before the core is: while it is being found,
 /// started or replaced, they wait rather than fail, until `deadline`.
 fn current_by(deadline: std::time::Instant) -> Result<Arc<Conn>, String> {
+    let epoch = REQUESTED_NATIVE_EPOCH.get().unwrap_or_else(native_epoch);
     loop {
-        if let Some(conn) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+        if !native_current(epoch) {
+            return Err("the core target changed".into());
+        }
+        let current = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        check_connection(current.as_deref())?;
+        if let Some(conn) = current {
             return Ok(conn);
         }
+        if REQUESTED_CONNECTION.get().is_some() {
+            return Err("the core is not running".into());
+        }
+        drop(taking);
         let starting = link().lock().unwrap_or_else(|e| e.into_inner()).state == "starting";
         if !starting || std::time::Instant::now() >= deadline {
             return Err("the core is not running".into());
@@ -731,6 +870,23 @@ static STOPS_CALLED_OFF: Mutex<u64> = Mutex::new(0);
 /// asks no more.
 pub(crate) fn update_called_off() {
     *STOPS_CALLED_OFF.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+}
+
+/// Cancel the host's pending stop, and release only the core named by it.
+/// A new connection can serve the call only if it leads to that same core.
+pub(crate) fn call_off_update(cmd: String, args: Value) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    struct CallOff {
+        core: Option<CoreId>,
+    }
+    let CallOff { core } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
+    update_called_off();
+    let Some(core) = core else { return Ok(Value::Null) };
+    let conn = current_by(std::time::Instant::now() + LINK_WAIT)?;
+    if conn.core.as_ref() != Some(&core) {
+        return Err(CORE_CHANGED.to_owned());
+    }
+    ask(&conn, cmd, json!({}), None)
 }
 
 /// The native window's stop of the sessions before an update
@@ -813,8 +969,14 @@ fn stop_since(cmd: String, args: Value, called_off: u64) -> Result<Value, String
 /// the same core (`rejoin`), by `deadline`; None for another core's, or once
 /// there is none to wait for.
 fn back_to(old: &Arc<Conn>, deadline: std::time::Instant) -> Option<Arc<Conn>> {
+    let epoch = REQUESTED_NATIVE_EPOCH.get().unwrap_or_else(native_epoch);
     while std::time::Instant::now() < deadline {
+        let taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+        if !native_current(epoch) {
+            return None;
+        }
         let now = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|c| !Arc::ptr_eq(c, old));
+        drop(taking);
         if let Some(conn) = now {
             return (conn.core.is_some() && conn.core == old.core).then_some(conn);
         }
@@ -845,7 +1007,8 @@ fn submit(conn: &Conn, cmd: String, args: Value) -> Result<Asked, String> {
     let frame = ipc::encode(ipc::REQ, &Req { id, cmd, args }).map_err(|e| e.to_string())?;
     let (tx, rx) = channel();
     match conn.pending.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        Some(pending) => pending.insert(id, tx),
+        Some(pending) if pending.len() < 128 => pending.insert(id, tx),
+        Some(_) => return Err("too many requests waiting for the core".into()),
         None => return Err("the core stopped".into()),
     };
     if let Err(e) = conn.send(frame) {
@@ -893,12 +1056,27 @@ fn launch(how: &crate::elevation::Launch) -> Result<(), String> {
     started.map_err(|e| format!("cannot start {}: {e}", exe.display()))
 }
 
+/// Exercise the real native launcher from a test process without a window.
+#[cfg(all(luna_test, target_os = "linux"))]
+pub(crate) fn test_start_from_args() -> bool {
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--test-start-native-core")) {
+        return false;
+    }
+    if let Err(e) = launch(&crate::elevation::Launch::Directly) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+    true
+}
+
 /// The core's command line: where its data and log are, and the window's exe.
 /// Nothing that lets anyone in, as there is nothing of the kind to pass.
 fn core_command(exe: &std::path::Path) -> std::process::Command {
     let data = crate::paths::data_dir();
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg(crate::coreproc::FLAG)
+    cmd.env_remove(crate::environments::GUEST_ENV)
+        .env_remove(crate::environments::GUEST_VOLUME)
+        .arg(crate::coreproc::FLAG)
         .arg("--data-dir")
         .arg(&data)
         .arg("--log")
@@ -998,7 +1176,7 @@ pub fn core_restart(revision: Option<u64>) {
         // The page's calls wait for the new core rather than fail meanwhile.
         set(LinkState { state: "starting", ..Default::default() });
         shut_down();
-        connect();
+        connect(native_epoch());
     });
 }
 
@@ -1008,6 +1186,10 @@ pub fn core_restart(revision: Option<u64>) {
 /// under too, and the hold's: a restart admitted first is seen by the
 /// install's check (`CoreHold::check`), one asked after the hold is refused.
 fn admit_restart(revision: Option<u64>) -> bool {
+    let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if !NATIVE_ENABLED.load(Ordering::Acquire) {
+        return false;
+    }
     let link = link().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(asked) = revision.filter(|&r| r != link.revision) {
         crate::log::info("core", &format!("a restart asked for state {asked} is not done: the link is at state {} now", link.revision));
@@ -1117,7 +1299,13 @@ fn passes(cmd: &str, on: corecmd::Lane) -> Result<(), String> {
 /// sends keep their order; the write is the writer's (`Conn`).
 pub fn core_send(cmd: String, args: Value) -> Result<(), String> {
     passes(&cmd, corecmd::Lane::Send)?;
+    let epoch = REQUESTED_NATIVE_EPOCH.get().unwrap_or_else(native_epoch);
+    let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if !native_current(epoch) {
+        return Err("the core target changed".into());
+    }
     let conn = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("the core is not running")?;
+    check_connection(Some(&conn))?;
     let frame = ipc::encode(ipc::SEND, &Req { id: 0, cmd, args }).map_err(|e| e.to_string())?;
     conn.send(frame)
 }
@@ -1206,6 +1394,18 @@ pub(crate) mod test_link {
 mod tests {
     use super::test_link::{core_id, TestLink};
     use super::*;
+
+    #[test]
+    fn native_attachment_does_not_send_to_a_replacement_connection_of_the_same_core() {
+        let link = TestLink::new();
+        let core = core_id(897);
+        link.connect(Some(core.clone()));
+        let originating = native_connection();
+        link.connect(Some(core));
+        let send = || core_send("write_session".into(), serde_json::json!({"id":"same-chat","data":"input"}));
+        assert_eq!(for_native_attachment(native_epoch(), Some(originating), send).unwrap_err(), "the core attachment changed");
+        assert!(for_native_attachment(native_epoch(), Some(native_connection()), send).is_ok());
+    }
 
     /// Every state set is numbered after the one before it, and a restart
     /// asked for a state the link has moved on from starts nothing.
@@ -1465,6 +1665,17 @@ mod tests {
         assert!(stop_for(json!({ "core": core_id(1) })).unwrap_err().starts_with("bad arguments"), "none said is no consent");
     }
 
+    #[test]
+    fn update_call_off_does_not_release_a_replacement_core() {
+        let link = TestLink::new();
+        link.connect(Some(core_id(2)));
+        assert_eq!(call_off_update("update_called_off".into(), json!({"core":core_id(1)})), Err(CORE_CHANGED.to_owned()));
+        assert!(current().pending.lock().unwrap().as_ref().unwrap().is_empty(), "replacement was not asked");
+        let call = std::thread::spawn(|| call_off_update("update_called_off".into(), json!({"core":core_id(2)})));
+        answer(&current(), Value::Null);
+        assert_eq!(call.join().unwrap(), Ok(Value::Null));
+    }
+
     /// A stop whose connection ended before its answer is asked again of the
     /// same core found again, and of no other, nor once the update was called
     /// off.
@@ -1577,6 +1788,8 @@ mod tests {
             left_only: 0,
             stopped_for_update: false,
             refused: refused.map(String::from),
+            guest: None,
+            maintenance: 0,
         }
     }
 
@@ -1732,7 +1945,11 @@ mod tests {
         let flags: Vec<&str> = args.iter().map(String::as_str).filter(|a| a.starts_with("--")).collect();
         assert_eq!(flags, ["--core", "--data-dir", "--log", "--window-exe"]);
         assert_eq!(args.len(), 7, "{args:?}");
-        assert_eq!(cmd.get_envs().count(), 0, "no variable set for it");
+        assert_eq!(
+            cmd.get_envs().collect::<Vec<_>>(),
+            [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME].map(|key| (std::ffi::OsStr::new(key), None)),
+            "only the guest startup markers are removed"
+        );
     }
 
     /// The window speaks to the endpoint only if the core `core.json` names
@@ -1753,7 +1970,16 @@ mod tests {
         // came and went before it was waited for is no client at all.
         std::thread::sleep(Duration::from_millis(300));
         // This process serves it; the file names another.
-        let found = Discovery { pid: std::process::id() + 1, created_ms: 0, proto: ipc::PROTO, endpoint: name };
+        let found = Discovery {
+            pid: std::process::id() + 1,
+            created_ms: 0,
+            #[cfg(target_os = "linux")]
+            start_ticks: None,
+            #[cfg(target_os = "linux")]
+            boot_id: None,
+            proto: ipc::PROTO,
+            endpoint: name,
+        };
         let err = hello(&found, "ui").err().expect("refused");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
         let got = heard.recv_timeout(Duration::from_secs(10)).expect("the server saw the connection");

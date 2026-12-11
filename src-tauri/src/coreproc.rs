@@ -107,14 +107,24 @@ pub fn from_args() -> bool {
     let (Some(data), Some(log)) = (value("--data-dir"), value("--log")) else {
         return true;
     };
+    crate::log::set_path(log);
+    crate::log::set_role("core");
+    if let Err(why) = crate::core_volume::init(&data) {
+        crate::log::error("core", &why);
+        eprintln!("luna: {why}");
+        return true;
+    }
     crate::paths::set_data_dir(data);
     if let Some(exe) = value("--window-exe") {
         crate::power::set_window_exe(exe);
     }
-    crate::log::set_path(log);
-    crate::log::set_role("core");
     crate::log::install_panic_hook();
-    run();
+    if let Err(why) = crate::environments::guard::configure() {
+        crate::log::error("core", why);
+        return true;
+    }
+    let probe = args.iter().any(|arg| arg == "--environment-probe") && crate::core_volume::root().is_some();
+    run(probe);
     true
 }
 
@@ -158,7 +168,7 @@ pub fn stop_from_args() -> bool {
 /// `--stop-core`'s exit code where a core still runs (windows/hooks.nsh).
 const STILL_RUNNING: i32 = 3;
 
-fn run() {
+fn run(probe: bool) {
     // Before anything is written there. A failure is logged and shown in
     // Settings' checks; the token folders below are made private regardless.
     let _ = crate::paths::protect_data_dir();
@@ -217,7 +227,7 @@ fn run() {
 
     // What the sessions send the page goes to every window there is.
     crate::emit::install(broadcast);
-    if refused.is_none() {
+    if refused.is_none() && !probe {
         // A CLI rollback the last core went away in the middle of, finished
         // before any session starts on the version it was rolling back from.
         crate::cli::finish_rollbacks();
@@ -243,11 +253,16 @@ fn run() {
         crate::activity::start();
         crate::pty::prune_session_files_periodically();
         crate::media::prune_periodically();
+        start_settings_services();
     }
 
     let found = Discovery {
         pid: std::process::id(),
         created_ms: crate::procs::created_ms(std::process::id()).unwrap_or(0),
+        #[cfg(target_os = "linux")]
+        start_ticks: crate::procs::started_of(std::process::id()),
+        #[cfg(target_os = "linux")]
+        boot_id: crate::keeper::kernel_boot_id(),
         proto: ipc::PROTO,
         endpoint: endpoint.clone(),
     };
@@ -259,7 +274,9 @@ fn run() {
     let _ = ENDPOINT.set(crate::endpoint::socket_path(&endpoint));
 
     ALONE_SINCE.store(started, Ordering::SeqCst);
-    std::thread::spawn(leave_when_alone);
+    if !probe {
+        std::thread::spawn(leave_when_alone);
+    }
     let strangers = Slots::new(STRANGERS);
     loop {
         let stream = match listener.accept() {
@@ -275,11 +292,19 @@ fn run() {
         // Past the cap the connection is closed at once, with nothing said.
         let Some(slot) = strangers.take() else { continue };
         std::thread::spawn(move || {
-            if let Err(e) = serve(stream, slot, started) {
+            if let Err(e) = serve_mode(stream, slot, started, probe) {
                 crate::log::info("core", &format!("connection ended: {e}"));
             }
         });
     }
+}
+
+// Only the process holding the core lock starts these services. Reattaching
+// or restarting a window does not start another pass.
+fn start_settings_services() {
+    crate::log::info("core", "starting CLI refresh and account settings sync services");
+    crate::cli::refresh_periodically();
+    crate::account_settings::sync_on_start();
 }
 
 /// The socket file to take along on the way out, off Windows, where a pipe
@@ -315,8 +340,13 @@ fn leave_telling(reason: &str, tell: &dyn Fn(usize)) -> ! {
     if let Some(socket) = ENDPOINT.get() {
         let _ = std::fs::remove_file(socket);
     }
-    wind_down(crate::agents::Stop::Leaving);
-    see_removals_out(tell);
+    std::thread::scope(|s| {
+        // Model lookups now borrow their account on the core. Give the CLI
+        // its cleanup grace before ending the process, alongside PTY shutdown.
+        s.spawn(crate::claude::models::wait_for_asks);
+        wind_down(crate::agents::Stop::Leaving);
+        see_removals_out(tell);
+    });
     crate::lifecycle::end_process()
 }
 
@@ -489,7 +519,7 @@ fn hello(stream: &Stream, _slot: Slot, within: Duration) -> io::Result<(u64, Hel
 
 /// One connection: who opened it, the hello, then requests until the other
 /// end goes.
-fn serve(mut stream: Stream, slot: Slot, started: u64) -> io::Result<()> {
+fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::Result<()> {
     // Who opened the endpoint decides, before anything is read: this user's
     // own processes, unconfined, at the core's integrity (peer.rs, threat
     // model F3). Fail closed, and say nothing back. A core run as
@@ -510,18 +540,44 @@ fn serve(mut stream: Stream, slot: Slot, started: u64) -> io::Result<()> {
         ipc::send(&mut stream, ipc::RES, &Res { id: first_id, ok: None, err: Some(err) })?;
         return Ok(());
     }
+    if probe {
+        if hello.role == "environment-probe" {
+            let welcome = serde_json::to_value(Welcome::of_this_process(started))?;
+            ipc::send(&mut stream, ipc::RES, &Res { id: first_id, ok: Some(welcome), err: None })?;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if hello.role == "environment-maintenance"
+        && !stop_only
+        && crate::core_volume::root().is_some()
+        && crate::elevation::refusal().is_none()
+    {
+        let err = crate::environments::update::stop_idle_guest().err();
+        return ipc::send(&mut stream, ipc::RES, &Res { id: first_id, ok: err.is_none().then_some(serde_json::Value::Bool(true)), err });
+    }
     // The caller, by its process: an update's stop stands against a
     // `shutdown` from any but the window that asked for it (`requests`).
     let caller = (peer != 0).then(|| crate::agents::Window::of(peer));
     // The window: what it says of its build may call off an update's stop
     // that no install followed (agents `window_came`), and its asking for
     // that stop is noted (`requests`).
-    let window = caller.filter(|_| hello.role == "ui" && !stop_only);
+    let welcome = Welcome::of_this_process(started);
+    let guest_ui = hello.role == "guest-ui"
+        && !stop_only
+        && hello.guest.as_ref().is_some_and(|id| id.accepts(&welcome))
+        && hello.version.as_deref() == Some(welcome.version.as_str())
+        && hello.fingerprint.as_deref() == Some(welcome.fingerprint.as_str());
+    let is_window = hello.role == "ui" || guest_ui;
+    let window = caller.filter(|_| is_window && !stop_only);
     if let Some(window) = window {
         crate::agents::window_came(window, hello.fingerprint.as_deref());
     }
-    let welcome = serde_json::to_value(Welcome::of_this_process(started)).ok();
+    let welcome = serde_json::to_value(welcome).ok();
     ipc::send(&mut stream, ipc::RES, &Res { id: first_id, ok: welcome, err: None })?;
+    if hello.role == "guest-ui" && !guest_ui {
+        return Ok(());
+    }
 
     // Everything this connection is sent from here on goes through its queue
     // and one writer thread, so answers and events never interleave mid-frame.
@@ -541,7 +597,7 @@ fn serve(mut stream: Stream, slot: Slot, started: u64) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     // One let in only to stop the core hears none of its events either.
-    if hello.role == "ui" && !stop_only {
+    if is_window && !stop_only {
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
         // Under the windows' lock, so nothing held can slip past in between.
         for frame in HELD.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
@@ -564,7 +620,7 @@ fn serve(mut stream: Stream, slot: Slot, started: u64) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) fn serve_for_test(stream: Stream) -> io::Result<()> {
     let slots = Slots::new(STRANGERS);
-    serve(stream, slots.take().expect("a slot"), now_ms())
+    serve_mode(stream, slots.take().expect("a slot"), now_ms(), false)
 }
 
 /// Where a connection's answers go: its queue, and its end of the connection,
@@ -641,11 +697,15 @@ fn frame_lane(kind: u8) -> Option<Lane> {
 /// The lane `cmd` comes on, the protocol's `info` and `shutdown` being
 /// calls; None for a name the core does not have.
 fn command_lane(cmd: &str) -> Option<Lane> {
-    if matches!(cmd, "info" | "shutdown") {
+    if matches!(cmd, "info" | "shutdown") || fixture_idle_shutdown(cmd) {
         Some(Lane::Call)
     } else {
         crate::corecmd::lane(cmd)
     }
+}
+
+fn fixture_idle_shutdown(cmd: &str) -> bool {
+    cfg!(all(windows, luna_test)) && cmd == "fixture_idle_shutdown"
 }
 
 /// Why `cmd` is not taken on the lane `on`, if it is not: every command
@@ -702,7 +762,7 @@ fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: boo
         }
         match req.cmd.as_str() {
             "info" => answer(replies, req.id, serde_json::to_value(Welcome::of_this_process(started)).map_err(|e| e.to_string())),
-            "shutdown" => {
+            cmd if cmd == "shutdown" || fixture_idle_shutdown(cmd) => {
                 // Answered, as anything refused is, and the connection kept:
                 // a window's Quit hears it at once and goes on without the
                 // core (corelink.rs `stop_as`). Admitted, it is held until the
@@ -715,7 +775,15 @@ fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: boo
                         continue;
                     }
                 };
-                if req.args.get("ifLeftOnly").and_then(serde_json::Value::as_bool) == Some(true) {
+                #[cfg(all(windows, luna_test))]
+                if fixture_idle_shutdown(cmd) {
+                    if let Err(why) = crate::environments::update::seal_fixture_shutdown() {
+                        drop(leaving);
+                        answer(replies, req.id, Err(why));
+                        continue;
+                    }
+                }
+                if !fixture_idle_shutdown(cmd) && req.args.get("ifLeftOnly").and_then(serde_json::Value::as_bool) == Some(true) {
                     if let Err(why) = left_only_now() {
                         drop(leaving);
                         answer(replies, req.id, Err(why));
@@ -977,6 +1045,8 @@ mod tests {
             assert_eq!(off_lane(cmd, lane), None, "{cmd} on its lane");
             assert!(off_lane(cmd, other(lane)).is_some(), "{cmd} on the other lane");
         }
+        assert_eq!(command_lane("fixture_idle_shutdown"), cfg!(all(windows, luna_test)).then_some(Lane::Call));
+        assert!(off_lane("fixture_idle_shutdown", Lane::Send).is_some());
         for k in [ipc::REQ, ipc::SEND] {
             let on = frame_lane(k).unwrap();
             assert!(off_lane("nope", on).is_some_and(|why| why.contains("no command")));

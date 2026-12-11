@@ -100,6 +100,8 @@ const OWN_NAMES: &[&str] = &[
     "claude-models.json",
     "codex-cli",
     "core",
+    crate::environments::artifact::CACHE,
+    crate::environments::DIRECTORY,
     // Kept by 0.19 and no longer written: still Luna's, so a data folder an
     // update leaves it in is Luna's alone as before.
     "handoffs",
@@ -166,7 +168,19 @@ fn lunas_own(name: &str, exe: &str) -> bool {
     lower == exe.to_ascii_lowercase()
         || lower == "uninstall.exe"
         || lower.starts_with(".luna-write-probe-")
+        || target_editor_draft(&lower)
         || OWN_NAMES.iter().any(|own| lower == *own || (lower.starts_with(&format!("{own}.")) && lower.ends_with(".tmp")))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn target_editor_draft(lower: &str) -> bool {
+    ["library-draft-", "account-settings-draft-"].iter().any(|&prefix| {
+        lower.strip_prefix(prefix).and_then(|tail| tail.split_once(".json")).is_some_and(|(digest, suffix)| {
+            digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                && (suffix.is_empty() || (suffix.starts_with('.') && suffix.ends_with(".tmp")))
+        })
+    })
 }
 
 /// What `protect_data_dir` makes private: the data dir as a whole where it is
@@ -191,7 +205,12 @@ fn scope(dir: &Path) -> Scope {
         let entries = std::fs::read_dir(dir).map(|r| r.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
         let items = entries
             .into_iter()
-            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| OWN_NAMES.iter().any(|own| n.eq_ignore_ascii_case(own))))
+            .filter(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    OWN_NAMES.iter().any(|own| n.eq_ignore_ascii_case(own))
+                        || (n.to_ascii_lowercase().ends_with(".json") && target_editor_draft(&n.to_ascii_lowercase()))
+                })
+            })
             .collect();
         Scope::Own(items, why)
     };
@@ -647,6 +666,8 @@ mod tests {
         for other in ["notes.txt", "other.exe", "webview2", "settings.json.bak", "agents.jsonl.old", "rm-luna-test.exe"] {
             assert!(!lunas_own(other, "luna.exe"), "{other}");
         }
+        assert!(lunas_own(&format!("library-draft-{}.json", "a".repeat(64)), "luna.exe"));
+        assert!(!lunas_own("library-draft-office.json", "luna.exe"));
     }
 
     #[cfg(windows)]
@@ -717,6 +738,8 @@ mod tests {
             std::fs::write(install.join(f), "").unwrap();
         }
         assert!(matches!(scope(&install), Scope::Whole));
+        std::fs::create_dir(install.join(crate::environments::artifact::CACHE)).unwrap();
+        assert!(matches!(scope(&install), Scope::Whole), "the environment core cache belongs to the portable install");
         std::fs::write(install.join("notes.txt"), "").unwrap();
         match scope(&install) {
             Scope::Own(items, why) => {

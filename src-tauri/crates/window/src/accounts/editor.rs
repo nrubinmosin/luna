@@ -1,7 +1,7 @@
 //! Edit a CLI's settings with every operation bound to the selected folder.
 
 use super::{Account, Identity, badge, label};
-use crate::host::Host;
+use crate::host::Attachment;
 use crate::kit::{self as ui, Button, Confirm, OnClick, Tone};
 use crate::panels::{Provider, Save, ask, cmd};
 use crate::scale::u;
@@ -14,11 +14,10 @@ use gpui_component::input::{Editor, EditorState, InputEvent, Position};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::rc::Rc;
-use std::sync::Arc;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct File {
+pub(crate) struct File {
     text: String,
     revision: Option<String>,
     will_overwrite_on_sync: bool,
@@ -66,7 +65,7 @@ impl LineEnding {
 }
 
 #[derive(Clone, Deserialize)]
-struct Problem {
+pub(crate) struct Problem {
     message: String,
     line: usize,
     column: usize,
@@ -100,7 +99,7 @@ impl Problem {
 
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
-enum Written {
+pub(crate) enum Written {
     Saved { revision: String, will_overwrite_on_sync: bool, durability_error: Option<String> },
     Conflict { revision: Option<String> },
     Invalid { problem: Problem },
@@ -113,7 +112,7 @@ enum Question {
 }
 
 pub(super) struct ConfigEditor {
-    host: Arc<dyn Host>,
+    host: Attachment,
     account: Account,
     id: Option<String>,
     state: Entity<EditorState>,
@@ -139,8 +138,8 @@ pub(super) struct ConfigEditor {
 }
 
 impl ConfigEditor {
-    pub fn new(
-        host: Arc<dyn Host>,
+    pub(super) fn new(
+        host: Attachment,
         account: Account,
         close: OnClick,
         palette: Palette,
@@ -234,6 +233,10 @@ impl ConfigEditor {
             .await;
             let _ = this.update_in(cx, |v, window, cx| {
                 v.busy = None;
+                if v.host.ensure_current().is_err() {
+                    v.read_failed("The session core has changed. Open the account again.".into(), cx);
+                    return;
+                }
                 match result {
                     Ok((id, file, draft)) => {
                         v.id = Some(id);
@@ -694,7 +697,7 @@ impl Render for ConfigEditor {
         let tips = ui::tips_on(window);
         let ready = self.ready();
         let dirty = self.dirty(cx);
-        let path = std::path::Path::new(&self.account.path).join(self.file_name()).to_string_lossy().into_owned();
+        let path = self.host.session_paths().child(&self.account.path, self.file_name());
         let head = div()
             .flex()
             .items_center()

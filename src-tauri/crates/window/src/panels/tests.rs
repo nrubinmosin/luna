@@ -30,8 +30,31 @@ fn open(cx: &mut TestAppContext) -> Fixture<'_> {
     open_as(cx, |_| {})
 }
 
+#[gpui::test]
+fn a_deferred_library_draft_is_not_offered_on_another_target(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        host.defer(cmd::LIBRARY_DRAFT);
+    });
+    let library = f.library();
+    f.host.session_paths_as(crate::SessionPaths::GuestLinux(2));
+    let reply = |text| json!({"id":"same", "entry":{"skill":"review"}, "root":"/library", "rootId":"ab", "revision":null, "text":text});
+    assert!(f.host.resolve(cmd::LIBRARY_DRAFT, Ok(reply("draft one"))));
+    f.cx.run_until_parked();
+    assert!(library.read_with(f.cx, |v, _| v.offer.is_none()));
+    f.escape();
+    let library = f.library();
+    assert!(f.host.resolve(cmd::LIBRARY_DRAFT, Ok(reply("draft two"))));
+    f.cx.run_until_parked();
+    assert_eq!(library.read_with(f.cx, |v, _| v.offer.as_ref().unwrap().text.clone()), "draft two");
+}
+
 /// `open`, the host told `first` before the window starts.
 fn open_as(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost)) -> Fixture<'_> {
+    open_with_core(cx, first, LinkState::Up)
+}
+
+fn open_with_core(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost), state: LinkState) -> Fixture<'_> {
     // A sign-in terminal's parser has a thread of its own.
     cx.executor().allow_parking();
     let host = FakeHost::new();
@@ -41,8 +64,8 @@ fn open_as(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost)) -> Fixture<'_
     // As a core answers: none would have the window ask again.
     host.answer(crate::dialogs::cmd::BACKGROUND_HELPERS, serde_json::json!([]));
     first(&host);
-    let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 1 };
-    host.answer(crate::cmd::CORE_STATE, serde_json::to_value(up).unwrap());
+    let state = CoreState { state, core: (state == LinkState::Up).then(crate::demo::core), error: None, revision: 1 };
+    host.answer(crate::cmd::CORE_STATE, serde_json::to_value(state).unwrap());
     let (mailbox, inbox) = mailbox();
     let models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
     let (view, cx) = cx.add_window_view(move |window, cx| LunaWindow::new(models, window, cx));
@@ -52,6 +75,13 @@ fn open_as(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost)) -> Fixture<'_
 }
 
 impl Fixture<'_> {
+    fn connect(&mut self, revision: u64) {
+        self.host.reconnect(revision);
+        let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision };
+        assert!(self.mailbox.event(crate::event::CORE_STATE, serde_json::to_value(up).unwrap()));
+        self.cx.run_until_parked();
+    }
+
     fn show(&mut self, panel: Panel) -> Open {
         self.cx.update(|window, cx| super::open(panel, window, cx));
         self.cx.run_until_parked();
@@ -346,7 +376,7 @@ fn the_editor_loads_tracks_its_changes_checks_and_saves(cx: &mut TestAppContext)
     f.cx.dispatch_action(super::Save);
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::LIBRARY_WRITE_CHECKED).len(), 1);
-    assert!(f.calls(cmd::LIBRARY_WRITE).is_empty(), "never the unbound save");
+    assert!(f.calls("library_write").is_empty(), "never the unbound save");
 
     // A failed save keeps the text unsaved and says why.
     f.type_in_editor(&lib, "y");
@@ -541,7 +571,7 @@ fn unsaved_text_asks_before_it_goes(cx: &mut TestAppContext) {
     lib.update_in(f.cx, |v, window, cx| v.answer_yes(window, cx));
     f.cx.run_until_parked();
     assert!(f.open().is_none());
-    assert!(f.calls(cmd::LIBRARY_WRITE).is_empty());
+    assert!(f.calls("library_write").is_empty());
 }
 
 #[gpui::test]
@@ -858,6 +888,83 @@ fn editor_settings_save_the_typed_command(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn settings_open_before_native_hello_loads_and_refreshes_in_place(cx: &mut TestAppContext) {
+    let mut f = open_with_core(cx, |_| {}, LinkState::Starting);
+    let settings = f.settings();
+    let reads = [cmd::HELPER_SETTINGS, cmd::CODEX_TRUSTED_ROOTS, cmd::COPY_ON_SELECT];
+    for cmd in reads {
+        assert!(f.calls(cmd).is_empty(), "{cmd} was bound before hello");
+    }
+    assert!(settings.read_with(f.cx, |v, _| v.helpers.is_none() && v.trusted.is_none() && v.copy_on_select.is_none()));
+    f.connect(2);
+    assert!(settings.read_with(f.cx, |v, _| v.helpers.is_some() && v.trusted.is_some() && v.copy_on_select.as_deref() == Some("off")));
+
+    f.host.defer(cmd::SET_COPY_ON_SELECT);
+    settings.update(f.cx, |v, cx| v.set_copy_on_select("on", cx));
+    f.cx.run_until_parked();
+    f.host.answer(cmd::COPY_ON_SELECT, json!("account"));
+    f.connect(3);
+    assert!(f.host.resolve(cmd::SET_COPY_ON_SELECT, Ok(json!("on"))));
+    f.cx.run_until_parked();
+    for cmd in reads {
+        assert_eq!(f.calls(cmd).len(), 2, "{cmd}");
+    }
+    assert_eq!(f.calls(cmd::SET_COPY_ON_SELECT), [json!({"value":"on"})]);
+    assert_eq!(settings.read_with(f.cx, |v, _| v.copy_on_select.clone()).as_deref(), Some("account"));
+}
+
+#[gpui::test]
+fn accounts_open_before_native_hello_load_in_place(cx: &mut TestAppContext) {
+    let mut f = open_with_core(cx, |_| {}, LinkState::Starting);
+    let accounts = f.accounts();
+    assert!(accounts.read_with(f.cx, |v, _| v.accounts.is_none()));
+    f.connect(2);
+    assert!(accounts.read_with(f.cx, |v, _| v.accounts.is_some() && v.sync.is_some() && v.blocked.is_some()));
+}
+
+#[gpui::test]
+fn accounts_edits_do_not_follow_the_next_native_hello(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| host.reconnect(1));
+    let accounts = f.accounts();
+    let account = accounts.read_with(f.cx, |v, _| v.accounts.as_ref().unwrap()[0].clone());
+    // The transport went away, but the old controls are still on screen.
+    f.host.disconnect();
+    accounts.update(f.cx, |v, cx| {
+        v.set_agents_may(&account, false, cx);
+        v.set_parent(Provider::Claude, None, cx);
+        v.set_sync_on_start(true, cx);
+        v.sync_now(Provider::Claude, cx);
+    });
+    f.connect(2);
+    for cmd in [cmd::SET_AGENT_ACCOUNT, cmd::SET_SETTINGS_PARENT, cmd::SET_SETTINGS_SYNC_ON_START, cmd::SYNC_SETTINGS_NOW] {
+        assert!(f.host.calls_of(cmd).is_empty(), "{cmd} followed the next hello");
+    }
+    f.host.defer(cmd::SET_AGENT_ACCOUNT);
+    f.host.defer(cmd::SYNC_SETTINGS_NOW);
+    accounts.update(f.cx, |v, cx| {
+        v.set_agents_may(&account, false, cx);
+        v.sync_now(Provider::Claude, cx);
+    });
+    f.cx.run_until_parked();
+    f.connect(3);
+    assert!(f.host.resolve(cmd::SET_AGENT_ACCOUNT, Ok(json!(["stale"]))));
+    assert!(f.host.resolve(cmd::SYNC_SETTINGS_NOW, Err("stale sync reply".into())));
+    f.cx.run_until_parked();
+    assert!(accounts.read_with(f.cx, |v, _| v.sync_note.is_empty() && !v.blocked.as_ref().unwrap().iter().any(|key| key == "stale")));
+}
+
+#[gpui::test]
+fn library_open_before_native_hello_loads_in_place(cx: &mut TestAppContext) {
+    let mut f = open_with_core(cx, |_| {}, LinkState::Starting);
+    let library = f.library();
+    assert!(f.calls(cmd::LIBRARY_OVERVIEW).is_empty());
+    f.connect(2);
+    assert_eq!(f.calls(cmd::LIBRARY_OVERVIEW).len(), 1);
+    assert_eq!(f.calls(cmd::LIBRARY_DRAFT).len(), 1);
+    assert!(library.read_with(f.cx, |v, cx| v.library.read(cx).overview.is_some()));
+}
+
+#[gpui::test]
 fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let s = f.settings();
@@ -1119,7 +1226,7 @@ fn accounts_list_with_their_limits_and_add_rename_delete_and_sync(cx: &mut TestA
         f.calls(cmd::DELETE_ACCOUNT_CHECKED),
         vec![json!({ "provider": "claude", "name": "home", "path": home.path, "id": "f00d:12" })]
     );
-    assert!(f.calls(cmd::DELETE_ACCOUNT).is_empty(), "never the unbound one");
+    assert!(f.calls("delete_account").is_empty(), "never the unbound one");
     // A folder that cannot be named: no question, the reason said.
     f.host.fail(cmd::ACCOUNT_IDENTITY, Some("not an account folder of Luna's (a link)"));
     a.update(f.cx, |v, cx| v.ask_delete(0, cx));

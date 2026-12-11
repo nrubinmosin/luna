@@ -8,10 +8,10 @@
 FROM rust:1.100.0-slim-trixie@sha256:e9d95b74296f7126a83ae3d041aeaba1ff4c478f13abc5cc034fcf7c131c3d4a
 
 # What the crate links on Linux: webkit2gtk brings GTK and libsoup along, tao
-# needs libdbus. git, sh, sleep and kill are what the tests themselves run.
+# needs libdbus. The fake CLI smoke runs the production curl status hooks.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config libwebkit2gtk-4.1-dev libdbus-1-dev \
-    git procps \
+    git procps curl \
     && rm -rf /var/lib/apt/lists/*
 
 # The formatter and lint gates (cargo fmt --check, cargo clippy) run here too,

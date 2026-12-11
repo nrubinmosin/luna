@@ -23,8 +23,8 @@ use super::{cmd, power};
 use crate::desktop::{self, CORE_CHANGED, CoreId, UpdateCheck, UpdateProgress};
 use crate::dialogs::rows::HelperCounts;
 use crate::dto::LinkState;
-use crate::host::Host;
-use crate::models::CoreLink;
+use crate::host::{Attachment, Host};
+use crate::models::{CoreLink, NewEpoch};
 use crate::state::Status;
 use crate::term::TermPane;
 use crate::term::paste::Provider;
@@ -221,6 +221,7 @@ pub struct Vitals {
     /// Settings' Updates page.
     current_at: Option<u64>,
     orphans: Vec<Orphan>,
+    orphan_scope: Option<Attachment>,
     /// The chats the last look for orphans was told of.
     scanned_for: Option<Vec<String>>,
     /// A look for orphans is under way, and another was asked meanwhile.
@@ -272,6 +273,7 @@ pub struct Vitals {
     listed_once: bool,
     /// The core's epoch the window last refreshed itself in.
     epoch: u64,
+    ready_scope: Option<Attachment>,
     ticking: bool,
     /// The panes open (models.rs), and those whose sessions an update's stop
     /// ended: started again if the update is called off.
@@ -314,6 +316,7 @@ impl Vitals {
     ) -> Vitals {
         cx.observe(&workspace, |this, _, cx| this.on_workspace(cx)).detach();
         cx.observe(&core, |this, _, cx| this.on_core(cx)).detach();
+        cx.subscribe(&core, |this, _, _: &NewEpoch, cx| this.on_core(cx)).detach();
         cx.observe_global::<UpdateProgress>(|this, cx| this.on_progress(cx)).detach();
         // Hidden to the tray the orphan line is not seen: no look until it
         // is shown again, and one then.
@@ -341,6 +344,7 @@ impl Vitals {
             checking: false,
             current_at: None,
             orphans: Vec::new(),
+            orphan_scope: None,
             scanned_for: None,
             scanning: false,
             rescan: false,
@@ -360,6 +364,7 @@ impl Vitals {
             usage_gen: HashMap::new(),
             listed_once: false,
             epoch: 0,
+            ready_scope: None,
             ticking: false,
             panes,
             stopped_panes: Vec::new(),
@@ -512,6 +517,10 @@ impl Vitals {
         self.power_known
     }
 
+    pub(super) fn desktop_actions(&self) -> bool {
+        !self.host.session_paths().is_guest()
+    }
+
     /// Why the last Cancel failed, while the rule is still armed.
     pub fn cancel_failed(&self) -> Option<&str> {
         self.cancel_failed.as_deref()
@@ -520,6 +529,9 @@ impl Vitals {
     /// The power chip as the bar draws it: the rule's own words, or that it
     /// is not known while the core is not reachable, and a failed Cancel.
     pub fn power_chip(&self) -> power::Chip {
+        if !self.desktop_actions() {
+            return power::Chip { kind: power::Kind::Unknown, text: "Power · This PC".into() };
+        }
         if !self.power_known {
             return power::Chip { kind: power::Kind::Unknown, text: "power: no core".into() };
         }
@@ -651,9 +663,13 @@ impl Vitals {
             // Nothing is looked for while it is not there, and nothing is
             // known to run.
             self._scan = None;
+            self.ready_scope = None;
+            self._poll = None;
+            self.blocked_lookup = None;
             let mut changed = false;
             if !self.orphans.is_empty() || self.confirm.is_some() || self.kill_one.is_some() {
                 self.orphans.clear();
+                self.orphan_scope = None;
                 self.confirm = None;
                 self.kill_one = None;
                 self.listed_open = false;
@@ -678,6 +694,8 @@ impl Vitals {
         let epoch = self.core.read(cx).epoch();
         if epoch != self.epoch {
             self.epoch = epoch;
+            self.ready_scope = Some(Attachment::capture(&self.host));
+            self.start_polling(cx);
             // A core that is new knows nothing the window told the old one,
             // and the power rule is its own, its states counted from 1.
             self.usage_told = None;
@@ -700,14 +718,16 @@ impl Vitals {
         }
         // Up, in a new core or the same one found again: its power rule is
         // asked for, and the orphans looked for now and every `ORPHANS_EVERY`.
-        let answer = self.host.call(cmd::POWER_STATE, json!({}));
-        cx.spawn(async move |this, cx| match answer.await {
-            Ok(v) => {
-                let _ = this.update(cx, |this, cx| this.take_power(v, Some(epoch), cx));
-            }
-            Err(e) => log::warn!("power_state: {e}"),
-        })
-        .detach();
+        if self.desktop_actions() {
+            let answer = self.host.call(cmd::POWER_STATE, json!({}));
+            cx.spawn(async move |this, cx| match answer.await {
+                Ok(v) => {
+                    let _ = this.update(cx, |this, cx| this.take_power(v, Some(epoch), cx));
+                }
+                Err(e) => log::warn!("power_state: {e}"),
+            })
+            .detach();
+        }
         self._scan = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(ORPHANS_EVERY).await;
@@ -750,17 +770,26 @@ impl Vitals {
         self._poll = None;
         self.blocked_lookup = None;
         self.cadence = Cadence::default();
-        if self.accounts.is_empty() {
+        if self.accounts.is_empty() || !self.core_up(cx) {
             return;
         }
+        let scope = Attachment::capture(&self.host);
         let gap = self.gap;
         self._poll = Some(cx.spawn(async move |this, cx| {
             loop {
+                if scope.ensure_current().is_err() {
+                    return;
+                }
                 let Ok(todo) = this.update(cx, |this, cx| {
-                    let answer = this.host.call(cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
+                    let scope = scope.clone();
+                    let answer = scope.call(cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
                     this.blocked_lookup = Some(cx.spawn(async move |this, cx| {
                         if let Some(blocked) = answer.await.ok().and_then(|list| serde_json::from_value(list).ok()) {
-                            let _ = this.update(cx, |this, cx| this.take_blocked(blocked, cx));
+                            let _ = this.update(cx, |this, cx| {
+                                if scope.ensure_current().is_ok() {
+                                    this.take_blocked(blocked, cx);
+                                }
+                            });
                         }
                     }));
                     this.accounts.iter().map(|a| (a.provider, a.path.clone())).collect::<Vec<_>>()
@@ -773,13 +802,13 @@ impl Vitals {
                         cx.background_executor().timer(gap).await;
                     }
                     let command = if *provider == Provider::Codex { cmd::CODEX_LIMITS } else { cmd::ACCOUNT_LIMITS };
-                    let Ok((answer, generation)) = this.update(cx, |this, _| {
-                        (this.host.call(command, json!({ "accountPath": path, "force": false })), this.usage_gen(path))
-                    }) else {
+                    let Ok((answer, generation)) = this
+                        .update(cx, |this, _| (scope.call(command, json!({ "accountPath": path, "force": false })), this.usage_gen(path)))
+                    else {
                         return;
                     };
                     let round = answer.await.ok().and_then(|v| Round::read(*provider, v));
-                    let Ok(wait) = this.update(cx, |this, cx| this.take_usage(path, generation, round, cx)) else { return };
+                    let Ok(wait) = this.update(cx, |this, cx| this.take_usage(&scope, path, generation, round, cx)) else { return };
                     server_wait = server_wait.max(wait);
                 }
                 let Ok(wait) = this.update(cx, |this, _| this.cadence.next(&this.accounts, server_wait)) else { return };
@@ -793,8 +822,21 @@ impl Vitals {
     /// `luna_account_list` have the reading now, not at the next poll, as the
     /// page's shared store had it.
     /// `generation`, the path's as the window asked (`usage_gen`).
-    pub fn took_limits(&mut self, provider: Provider, path: &str, generation: u64, answer: Value, cx: &mut Context<Self>) {
-        self.take_usage(path, generation, Round::read(provider, answer), cx);
+    #[cfg(test)]
+    pub(crate) fn took_limits(&mut self, provider: Provider, path: &str, generation: u64, answer: Value, cx: &mut Context<Self>) {
+        self.took_limits_on(&Attachment::capture(&self.host), provider, path, generation, answer, cx);
+    }
+
+    pub(crate) fn took_limits_on(
+        &mut self,
+        scope: &Attachment,
+        provider: Provider,
+        path: &str,
+        generation: u64,
+        answer: Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.take_usage(scope, path, generation, Round::read(provider, answer), cx);
     }
 
     /// The generation of `path` now, which an answer asked now is taken
@@ -817,8 +859,8 @@ impl Vitals {
     /// One account's answer, asked under the path's `generation`; the
     /// endpoint's own wait after a 429, in seconds. One asked before the
     /// account went from the path or was made at it again is dropped.
-    fn take_usage(&mut self, path: &str, generation: u64, round: Option<Round>, cx: &mut Context<Self>) -> u64 {
-        if generation != self.usage_gen(path) {
+    fn take_usage(&mut self, scope: &Attachment, path: &str, generation: u64, round: Option<Round>, cx: &mut Context<Self>) -> u64 {
+        if generation != self.usage_gen(path) || scope.ensure_current().is_err() {
             return 0;
         }
         let wait = round.as_ref().and_then(|r| r.rate_limited).unwrap_or(0);
@@ -833,7 +875,7 @@ impl Vitals {
         }
         // That time is the agents' to see: sent when it moved, as a reading
         // that changed is (`push_usage` sends only what is new).
-        self.push_usage(cx);
+        self.push_usage_on(scope, cx);
         wait
     }
 
@@ -850,6 +892,10 @@ impl Vitals {
     /// Each account's usage to the core, as `luna_account_list` hands it to
     /// agents (the page's bridge): when it changed, and again for a new core.
     fn push_usage(&mut self, cx: &mut Context<Self>) {
+        self.push_usage_on(&Attachment::capture(&self.host), cx);
+    }
+
+    fn push_usage_on(&mut self, scope: &Attachment, cx: &mut Context<Self>) {
         if !self.core_up(cx) || self.accounts.is_empty() {
             return;
         }
@@ -879,7 +925,7 @@ impl Vitals {
         }
         self.usage_told = Some(key.clone());
         self.usage_seq += 1;
-        let answer = self.host.call(cmd::ACCOUNT_USAGE, json!({ "usage": told, "sender": self.usage_sender, "seq": self.usage_seq }));
+        let answer = scope.call(cmd::ACCOUNT_USAGE, json!({ "usage": told, "sender": self.usage_sender, "seq": self.usage_seq }));
         cx.spawn(async move |this, cx| {
             if answer.await.is_err() {
                 // Tried again at the next change.
@@ -917,7 +963,8 @@ impl Vitals {
 
     /// A failed update pass's chip: check again and install what is newer.
     pub fn retry_cli(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        let answer = self.host.call(cmd::CLI_UPDATE_NOW, json!({ "provider": provider_key(provider) }));
+        let Some(scope) = &self.ready_scope else { return };
+        let answer = scope.call(cmd::CLI_UPDATE_NOW, json!({ "provider": provider_key(provider) }));
         cx.background_spawn(async move {
             if let Err(e) = answer.await {
                 log::warn!("cli_update_now: {e}");
@@ -1037,6 +1084,9 @@ impl Vitals {
     /// The tray's awake dot and the hold in its tooltip: told when it
     /// changes, the plain icon the first time.
     fn tell_tray(&mut self) {
+        if !self.desktop_actions() {
+            return;
+        }
         let held = power::awake(&self.power);
         if self.tray_told.as_ref() == Some(&held) {
             return;
@@ -1048,11 +1098,13 @@ impl Vitals {
     }
 
     fn power_call(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
-        let answer = self.host.call(command, args);
+        let Some(scope) = self.ready_scope.clone() else { return };
+        let answer = scope.call(command, args);
         let epoch = self.epoch;
         cx.spawn(async move |this, cx| {
             let done = answer.await;
             let _ = this.update(cx, |this, cx| match done {
+                _ if scope.ensure_current().is_err() => {}
                 Ok(v) => {
                     this.take_power(v, Some(epoch), cx);
                 }
@@ -1101,6 +1153,9 @@ impl Vitals {
     // --------------------------------------------------------------- popovers
 
     pub fn open_popover(&mut self, which: Popover, cx: &mut Context<Self>) {
+        if matches!(which, Popover::Power | Popover::Update) && !self.desktop_actions() {
+            return;
+        }
         // A rule not known is not set from here: the panel would show, and
         // arm, against a state that may be gone.
         if which == Popover::Power && !self.power_known {
@@ -1131,7 +1186,7 @@ impl Vitals {
     pub fn check(&mut self, manual: bool, cx: &mut Context<Self>) {
         // A second check on top of a download, or one with an install
         // pending a choice, would change the offer under it.
-        if self.checking || self.update.busy() || matches!(self.update, Update::Unsaved { .. }) {
+        if !self.desktop_actions() || self.checking || self.update.busy() || matches!(self.update, Update::Unsaved { .. }) {
             return;
         }
         self.checking = true;
@@ -1493,7 +1548,8 @@ impl Vitals {
     fn resume(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.update_stopped) {
             // The call is made as it is asked; what it answers changes nothing.
-            drop(self.host.call(cmd::UPDATE_CALLED_OFF, json!({})));
+            let core = self.stopped_core.clone().or_else(|| self.confirmed.as_ref().and_then(|confirmed| confirmed.core.clone()));
+            drop(self.host.call(cmd::UPDATE_CALLED_OFF, json!({"core": core})));
             // Every pane the stop asked to end, its exit come or not: the
             // stop can return before the exits do. A late exit of the
             // session before is told from the new one's by its generation
@@ -1543,7 +1599,8 @@ impl Vitals {
         self.scan_id += 1;
         let (id, epoch) = (self.scan_id, self.epoch);
         let known = self.known_chats(cx);
-        let answer = self.ask_orphans(&known, cx);
+        let scope = Attachment::capture(&self.host);
+        let answer = Self::ask_orphans(&scope, &known, cx);
         self.scanned_for = Some(known);
         cx.spawn(async move |this, cx| {
             let rows = answer.await;
@@ -1560,7 +1617,8 @@ impl Vitals {
                     return;
                 }
                 match rows {
-                    Ok(rows) => this.take_orphans(rows, id, cx),
+                    Ok(rows) if scope.ensure_current().is_ok() => this.take_orphans(rows, id, scope, cx),
+                    Ok(_) => {}
                     Err(e) => log::warn!("orphan_sessions: {e}"),
                 }
             });
@@ -1569,8 +1627,12 @@ impl Vitals {
     }
 
     /// `orphan_sessions` for the chats `known`, given up after `SCAN_TIMEOUT`.
-    fn ask_orphans(&self, known: &[String], cx: &mut Context<Self>) -> impl Future<Output = Result<Vec<Orphan>, String>> + use<> {
-        let answer = self.host.call(cmd::ORPHAN_SESSIONS, json!({ "known": known }));
+    fn ask_orphans(
+        scope: &Attachment,
+        known: &[String],
+        cx: &mut Context<Self>,
+    ) -> impl Future<Output = Result<Vec<Orphan>, String>> + use<> {
+        let answer = scope.call(cmd::ORPHAN_SESSIONS, json!({ "known": known }));
         let timeout = cx.background_executor().timer(SCAN_TIMEOUT);
         async move {
             match futures::future::select(answer, timeout).await {
@@ -1596,8 +1658,13 @@ impl Vitals {
 
     /// The orphans as look `asked` found them. A Kill all asked for sessions
     /// that are no longer the ones there is asked again.
-    fn take_orphans(&mut self, rows: Vec<Orphan>, asked: u64, cx: &mut Context<Self>) {
+    fn take_orphans(&mut self, rows: Vec<Orphan>, asked: u64, scope: Attachment, cx: &mut Context<Self>) {
         let rows = self.visible(rows, asked);
+        if self.orphan_scope.as_ref().is_none_or(|old| !old.same(&scope)) {
+            self.confirm = None;
+            self.kill_one = None;
+        }
+        self.orphan_scope = Some(scope);
         if rows == self.orphans {
             return;
         }
@@ -1622,7 +1689,8 @@ impl Vitals {
     /// of (its answer is not taken) and none starts beside the recheck, so
     /// the recheck is the one look that speaks for the line.
     pub fn kill_all(&mut self, cx: &mut Context<Self>) {
-        if self.orphans.is_empty() || self.killing {
+        let Some(scope) = self.orphan_scope.clone() else { return };
+        if scope.ensure_current().is_err() || self.orphans.is_empty() || self.killing {
             return;
         }
         let Some(Confirm { id, shown: confirmed }) = self.confirm.clone() else {
@@ -1638,28 +1706,42 @@ impl Vitals {
         self.rescan = false;
         let asked = self.scan_id;
         let known = self.known_chats(cx);
-        let answer = self.ask_orphans(&known, cx);
+        let answer = Self::ask_orphans(&scope, &known, cx);
         cx.spawn(async move |this, cx| {
             let rows = answer.await;
-            let _ = this.update(cx, |this, cx| this.kill_confirmed(id, confirmed, rows.map(|rows| (rows, asked)), cx));
+            let _ = this.update(cx, |this, cx| this.kill_confirmed(scope, id, confirmed, rows.map(|rows| (rows, asked)), cx));
         })
         .detach();
     }
 
     /// The recheck's answer for confirmation `id`. Looks that came while it
     /// was under way waited (`scan`) and go now.
-    fn kill_confirmed(&mut self, id: u64, confirmed: Shown, rows: Result<(Vec<Orphan>, u64), String>, cx: &mut Context<Self>) {
+    fn kill_confirmed(
+        &mut self,
+        scope: Attachment,
+        id: u64,
+        confirmed: Shown,
+        rows: Result<(Vec<Orphan>, u64), String>,
+        cx: &mut Context<Self>,
+    ) {
         self.killing = false;
-        self.settle_kill(id, confirmed, rows, cx);
+        self.settle_kill(&scope, id, confirmed, rows, cx);
         if std::mem::take(&mut self.rescan) {
             self.scan(cx);
         }
     }
 
-    fn settle_kill(&mut self, id: u64, confirmed: Shown, rows: Result<(Vec<Orphan>, u64), String>, cx: &mut Context<Self>) {
+    fn settle_kill(
+        &mut self,
+        scope: &Attachment,
+        id: u64,
+        confirmed: Shown,
+        rows: Result<(Vec<Orphan>, u64), String>,
+        cx: &mut Context<Self>,
+    ) {
         // The question is gone (the core went, say): the person's yes was
         // to a question that no longer stands.
-        if self.confirm.as_ref().map(|c| c.id) != Some(id) {
+        if self.confirm.as_ref().map(|c| c.id) != Some(id) || scope.ensure_current().is_err() {
             return;
         }
         let rows = match rows {
@@ -1693,7 +1775,7 @@ impl Vitals {
                 log::warn!("orphan {id} not killed: the core did not say which start of it this is");
                 continue;
             };
-            answers.push(self.host.call(cmd::KILL_ORPHAN, json!({ "id": id, "start": start })));
+            answers.push(scope.call(cmd::KILL_ORPHAN, json!({ "id": id, "start": start })));
             dying.push(id.clone());
         }
         self.hold(&dying);
@@ -1747,6 +1829,10 @@ impl Vitals {
     /// is let go of for the one the new chat sets off (`scan`). A Kill all
     /// asked for a set with it in goes.
     pub fn adopt(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(scope) = self.orphan_scope.clone() else { return };
+        if scope.ensure_current().is_err() {
+            return;
+        }
         let Some(o) = self.orphans.iter().find(|o| o.id == id).cloned() else { return };
         let Some(start) = o.start.clone().filter(|_| self.adoptable(&o, cx)) else {
             return log::warn!("orphan {id} not adopted: no start of it known, or no account Luna lists runs it");
@@ -1759,13 +1845,13 @@ impl Vitals {
         }
         self.notify(cx);
         let epoch = self.epoch;
-        let answer = self.host.call(cmd::ORPHAN_LIVE, json!({ "id": o.id, "start": start }));
+        let answer = scope.call(cmd::ORPHAN_LIVE, json!({ "id": o.id, "start": start }));
         cx.spawn(async move |this, cx| {
             let live = answer.await;
             let _ = this.update(cx, |this, cx| {
                 this.let_go(&held);
                 let why = match live {
-                    Ok(v) if v == Value::Bool(true) && epoch == this.epoch && this.core_up(cx) => {
+                    Ok(v) if v == Value::Bool(true) && epoch == this.epoch && this.core_up(cx) && scope.ensure_current().is_ok() => {
                         match this.workspace.update(cx, |w, cx| w.adopt_orphan(&o, cx)) {
                             Some(_) => None,
                             None => Some("the chat list takes no changes while an update installs".to_owned()),
@@ -1790,6 +1876,10 @@ impl Vitals {
     /// no start of is not killed. A look that finds it gone or changed
     /// meanwhile ends the question (`take_orphans`).
     pub fn kill_one(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(scope) = self.orphan_scope.clone() else { return };
+        if scope.ensure_current().is_err() {
+            return;
+        }
         let Some(row) = self.orphans.iter().find(|o| o.id == id).map(|o| (o.id.clone(), o.start.clone())) else { return };
         if self.kill_one.as_ref() != Some(&row) {
             self.kill_one = Some(row);
@@ -1806,7 +1896,7 @@ impl Vitals {
         let dying = [id.clone()];
         self.hold(&dying);
         self.notify(cx);
-        let answer = self.host.call(cmd::KILL_ORPHAN, json!({ "id": id, "start": start }));
+        let answer = scope.call(cmd::KILL_ORPHAN, json!({ "id": id, "start": start }));
         cx.spawn(async move |this, cx| {
             // One that beat us to exiting is the case the rescan handles.
             if let Err(e) = answer.await {

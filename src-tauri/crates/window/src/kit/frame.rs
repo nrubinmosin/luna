@@ -295,12 +295,6 @@ pub fn path_text(p: &Palette, path: impl Into<SharedString>) -> Div {
     div().min_w_0().text_color(p.text_dim).text_ellipsis_start().whitespace_nowrap().overflow_hidden().child(path.into())
 }
 
-/// A folder's last part, as its column or row is named.
-pub fn base_name(path: &str) -> String {
-    let trimmed = path.trim_end_matches(['/', '\\']);
-    trimmed.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or(path).to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,8 +347,10 @@ mod tests {
 
     #[test]
     fn a_folder_is_named_by_its_last_part() {
-        assert_eq!(base_name("C:\\work\\luna\\"), "luna");
-        assert_eq!(base_name("/home/me/repo"), "repo");
-        assert_eq!(base_name("/"), "/");
+        use crate::SessionPaths::{GuestLinux, ThisPc};
+        assert_eq!(ThisPc.leaf("C:\\work\\luna\\"), "luna");
+        assert_eq!(ThisPc.leaf("/home/me/repo"), "repo");
+        assert_eq!(ThisPc.leaf("/"), "/");
+        assert_eq!(GuestLinux(1).leaf(r"/work/a\b"), r"a\b");
     }
 }

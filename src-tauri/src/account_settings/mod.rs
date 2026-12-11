@@ -17,7 +17,9 @@
 
 use crate::provider::Provider;
 use serde::Serialize;
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
 

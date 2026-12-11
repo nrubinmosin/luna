@@ -154,7 +154,7 @@ function Invoke-LinuxCargo([string]$What, [string]$Build, [string]$Image, [strin
     $cmd = ConvertTo-BashScript @"
 set -e
 exec 9>/target/.linux-check.lock
-flock -n 9 || { echo 'another Linux check is using these volumes; waiting for it'; flock 9; }
+flock -n 9 || { echo 'another Linux check is using these volumes; waiting for it' >&2; flock 9; }
 cd /app/src-tauri
 $Script
 "@

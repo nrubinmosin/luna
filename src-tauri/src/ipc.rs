@@ -19,7 +19,7 @@ use std::path::PathBuf;
 /// loopback TCP and a token in `core.json` (corelink/v1.rs).
 pub const PROTO: u32 = 2;
 /// Room for a session's whole scrollback in one frame, and no more.
-const MAX_FRAME: usize = 8 << 20;
+pub(crate) const MAX_FRAME: usize = 8 << 20;
 
 /// Window → core, answered by a RES with the same id.
 pub const REQ: u8 = 1;
@@ -71,6 +71,35 @@ pub struct Hello {
     /// None from a window older than the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<GuestIdentity>,
+}
+
+/// Separate negotiation for an inspected Docker target. Native v2 and legacy
+/// windows do not send or require this extension.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GuestIdentity {
+    pub revision: u32,
+    pub environment_id: String,
+    pub flavor: String,
+    pub platform: String,
+}
+
+impl GuestIdentity {
+    pub fn expected(environment_id: String) -> Self {
+        Self { revision: 1, environment_id, flavor: crate::environments::FLAVOR.into(), platform: crate::environments::PLATFORM.into() }
+    }
+
+    fn of_this_process() -> Option<Self> {
+        crate::core_volume::root()?;
+        let id = crate::environments::EnvironmentId::try_from(std::env::var(crate::environments::GUEST_ENV).ok()?).ok()?;
+        Some(Self::expected(id.into()))
+    }
+
+    pub fn accepts(&self, welcome: &Welcome) -> bool {
+        welcome.guest.as_ref() == Some(self) && welcome.version == env!("CARGO_PKG_VERSION") && welcome.fingerprint == env!("LUNA_CORE_FP")
+    }
 }
 
 /// Who the core is: the answer to `hello` and to `info`.
@@ -108,6 +137,10 @@ pub struct Welcome {
     /// the check, whose elevation the window reads from its token instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<GuestIdentity>,
+    #[serde(default)]
+    pub maintenance: u32,
 }
 
 impl Welcome {
@@ -123,6 +156,8 @@ impl Welcome {
             left_only,
             stopped_for_update: crate::agents::stopped_for_update(),
             refused: crate::elevation::refusal().map(String::from),
+            guest: GuestIdentity::of_this_process(),
+            maintenance: crate::core_volume::root().map_or(0, |_| crate::environments::update::MAINTENANCE_VERSION),
         }
     }
 }
@@ -138,6 +173,14 @@ pub struct Discovery {
     /// often some other program's, and only this tells the two apart without
     /// a connect that has to time out.
     pub created_ms: u64,
+    /// The relay requires a boot-scoped Linux process start count for a live
+    /// endpoint. Older discovery is still readable by the native window.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ticks: Option<u64>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     pub proto: u32,
     /// The endpoint's name (endpoint.rs `fresh_name`).
     pub endpoint: String,
@@ -285,7 +328,16 @@ mod tests {
     /// and where it listens. A field added here is a decision, not a detail.
     #[test]
     fn discovery_carries_no_credential() {
-        let d = Discovery { pid: 42, created_ms: 7, proto: PROTO, endpoint: crate::endpoint::fresh_name() };
+        let d = Discovery {
+            pid: 42,
+            created_ms: 7,
+            #[cfg(target_os = "linux")]
+            start_ticks: None,
+            #[cfg(target_os = "linux")]
+            boot_id: None,
+            proto: PROTO,
+            endpoint: crate::endpoint::fresh_name(),
+        };
         let written: serde_json::Value = serde_json::to_value(&d).unwrap();
         let keys: Vec<&str> = written.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(keys, ["pid", "createdMs", "proto", "endpoint"]);

@@ -72,6 +72,7 @@ full gates run one after another there, while CI runs them in parallel.
 | `./scripts/test-build.ps1` | the test build, `test-build/rm-luna-test.exe` (below); `-Test` is the Windows tests |
 | `./scripts/build-windows.ps1` | the release exe, `src-tauri/target/x86_64-pc-windows-msvc/release/luna.exe` (self-contained), built with `cargo xwin build`; `-Source <folder>` builds another tree and writes the same paths there (the local release builds a git export that way) |
 | `./scripts/build-windows.ps1 -Installer` | and the unsigned NSIS setup, made by makensis from `src-tauri/windows/installer.nsi`: `…/release/bundle/nsis/rm-luna_*_x64-setup.exe` ([below](#installer)) |
+| `./scripts/build-linux-core.ps1 -Out <directory>` | the Linux x86-64 release core and its build fingerprint, from the pinned Debian 13 Rust image. Its output path must have no links or junctions. Release builds get a fresh anonymous target volume, removed with the build container. A separate Debian 13 runtime container loads the exe as an unprivileged user with no network or capabilities and checks its fingerprint |
 | `sh scripts/macos-app.sh <exe> <version> <out-dir>` | `Luna.app` from a macOS build of the exe, with an ad-hoc seal (`codesign -s -`, no identity) where `codesign` is there; on a Mac (`LUNA_APP_DRY_RUN=1` elsewhere, as `scripts/macos-app.test.sh` in the gate does). No workflow runs it yet |
 | `./scripts/gpui-shots.ps1` | the native window's demo scenes as PNGs in `test-build/shots/gpui/` ([below](#native-window-shots)); `-Scenes <part of a name>`, `-NoBuild`; `-Scale 100,125,175` shoots each at those window scales; `-Fit` runs the fit check ([below](#fit-on-small-screens)) and shoots each scene at its sizes into `fit/` under the output folder; `-Out` names another output folder |
 | `./scripts/fuzz.ps1` | the fuzz targets over the transcript readers, built and run in `docker/fuzz.Dockerfile`'s image; `-Seconds`, `-Reproduce <file>`, `-Minimize` (see [testing.md](testing.md#fuzzing)) |
@@ -79,6 +80,34 @@ full gates run one after another there, while CI runs them in parallel.
 | `./scripts/release.ps1` | bump the version and collect changelog fragments, or tag a release for the workflow (see [releasing.md](releasing.md)) |
 | `./scripts/supply-chain.ps1` | the supply-chain checks: cargo-deny and gitleaks ([below](#supply-chain)) |
 | `./scripts/third-party-notices.ps1 -Out <file>` | the license texts and source for each crate linked into the Windows exe, the Rust standard library inventory, and the components listed in `third-party-licenses/components.json`. The installer ships the notices and the release publishes them. The script fails when a shipped crate has no license text |
+
+For a test window provisioning an environment, build the local guest with
+`./scripts/build-linux-core.ps1 -Test -Out test-build/environment-test`.
+Set `LUNA_TEST_LINUX_CORE` for the test window process to the absolute path of
+`rm-luna-test-linux-x86_64` in that directory. Use the same checkout as the
+Windows test build. The guest handshake must report the window's version
+and fingerprint, which includes the test flavor. A release build cannot
+use this override.
+
+To exercise the internal [Docker environment driver](architecture/docker-environments.md)
+on ordinary-token Windows x64 with local Docker Desktop in Linux mode:
+
+```powershell
+./scripts/test-build.ps1
+./scripts/build-linux-core.ps1 -Test -Out test-build/provision-artifacts
+./scripts/environment-tests.ps1 -Case Provision
+```
+
+The last command stages the matching test executables in a new directory
+under `test-build` and builds the Debian 13 image from `docker/env-luna`.
+It does not launch a window or sign a CLI in. It provisions the longest
+supported test name, checks the real socket, runtime, mounts and guest
+accounts for both providers, and checks that the partial tree, executable
+and management container survive interrupted checkpoints and restart. The
+runner removes fixture containers and the image only by their recorded IDs.
+Docker has no ID-conditional volume removal, so it reports and leaves the
+disposable named volumes in place. Its host evidence stays in
+`test-build/provision-*`.
 
 Write release notes in `changes/<slug>.md` with a lowercase slug and a
 `###` heading such as `### Fixed`, followed by bullets. Use `### None` with
@@ -133,6 +162,13 @@ Test only on the test build, never on the Luna in use
 - Drive its UI only with the [test driver file](#native-window-shots) or messages
   to its own window handles. No global input and no `SetForegroundWindow`.
 - Before stopping a core or the PC, check `luna_session_list` for work in progress.
+
+The Docker environment acceptance case builds matching test artifacts with
+those same pinned scripts. Run `./scripts/environment-tests.ps1 -Case EndToEnd -Build`
+on either Docker Desktop Linux backend. It stages a separate background
+window and writes its evidence under `test-build/`. See
+[Testing](testing.md#docker-environment-acceptance) for its scope and the
+separate operator-driven provider probe.
 
 ## Screenshots
 

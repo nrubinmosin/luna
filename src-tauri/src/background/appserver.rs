@@ -1300,7 +1300,7 @@ mod tests {
                 codex: None,
             });
             e.session = thread.map(|_| "abc21135-25c7-484f-8cb3-32c4cff0ab29".to_owned());
-            let (_, open) = build_command(&e, &id, &crate::library::role_texts(role_of(&e.spec)), None).unwrap();
+            let (_, open) = build_command(&e, &id, &crate::library::role_texts(role_of(&e.spec)), None, None).unwrap();
             let rpc = Rpc::starting(open.unwrap(), "task".into(), "low".into(), "client".into());
             e.run = Some(Run { feed: Some(feed), rpc: Some(rpc), ..Run::claimed(Some(1), 0) });
             lock().entries.insert(id.clone(), e);
@@ -1337,7 +1337,7 @@ mod tests {
         let id = "appserver-config-refusal";
         let (feed, lines) = std::sync::mpsc::channel();
         let mut e = entry(Provider::Codex);
-        let (_, open) = build_command(&e, id, &crate::library::role_texts(role_of(&e.spec)), None).unwrap();
+        let (_, open) = build_command(&e, id, &crate::library::role_texts(role_of(&e.spec)), None, None).unwrap();
         let rpc = Rpc::starting(open.unwrap(), "task".into(), "low".into(), "client".into());
         e.run = Some(Run { feed: Some(feed), rpc: Some(rpc), ..Run::claimed(Some(1), 0) });
         lock().entries.insert(id.into(), e);
@@ -1368,7 +1368,7 @@ mod tests {
             let id = format!("appserver-config-{case}");
             let (feed, lines) = std::sync::mpsc::channel();
             let mut e = entry(Provider::Codex);
-            let (_, open) = build_command(&e, &id, &crate::library::role_texts(role_of(&e.spec)), None).unwrap();
+            let (_, open) = build_command(&e, &id, &crate::library::role_texts(role_of(&e.spec)), None, None).unwrap();
             let rpc = Rpc::starting(open.unwrap(), "task".into(), "low".into(), "client".into());
             let deadline = rpc.start_deadline;
             e.run = Some(Run { feed: Some(feed), rpc: Some(rpc), ..Run::claimed(Some(1), 0) });

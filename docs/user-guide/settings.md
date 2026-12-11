@@ -9,7 +9,42 @@ rollback question first, then close Settings.
 Each setting is a row: its name and a line on what it does on the left, its
 control on the right.
 
+The core that runs your chats also owns their CLI installs, trusted folders
+and helper settings. The title bar, sound and editor preference stay with
+the desktop. App installation and power actions are available only on
+**This PC**.
+
+On Windows x64, Docker environments require Docker Desktop installed for
+all users in Program Files, with Linux containers on Docker VMM or WSL 2.
+Luna does not use a per-user Docker Desktop installation.
+
 ## Sections
+
+### Environments
+
+On supported builds for Windows x64, **Settings → General → Environments**
+selects where Luna runs sessions. **This PC** is always available as a
+selection, including when Docker Desktop is down. To add an environment,
+enter a name and choose **Create**, then choose **Attach** on its row.
+Each environment keeps its own accounts and projects in a Docker volume.
+It does not share Windows account credentials or synchronize the host
+library. Release builds do not offer environments until Luna ships a
+verified baseline for the production image channel.
+
+The window shows one target at a time. Switching does not stop sessions
+on the old target. To return to them, select that target again. If Luna
+reports a version mismatch after an app upgrade, it leaves the guest core
+and its sessions alone. **Attach** never upgrades a guest core.
+
+When Luna verifies a newer image, that row shows **Image update
+available**. Choose **Update** to replace the environment's container
+without changing its accounts, projects, or volume. Let its chats, sign-ins,
+helpers, and pending removals finish first. An update does not close them
+for you. If an interruption leaves **Update needs recovery** on the row,
+choose **Recover** before attaching again.
+
+Switch to **This PC** to install an app update or use the PC's power
+controls. The guest's own Claude Code and Codex updates remain separate.
 
 | Section | Settings |
 | --- | --- |
@@ -115,3 +150,27 @@ complete. Once the repair succeeds, start Luna normally. Its downloads
 create new provider directories that inherit the protected root ACL.
 Check the dated backups before removing them yourself.
 They keep their original permissions and may remain exposed.
+
+## Docker commands in an environment
+
+When a session runs in a Docker environment, Luna checks visible shell
+commands that use Docker. Binds inside that environment's workspace and
+actions on its labeled workload resources can proceed normally. Commands
+that reach outside that scope can ask for confirmation. If Luna cannot
+interpret a shell command, it asks only when the text still mentions Docker,
+Podman, nerdctl, or a Docker socket or context setting. This does not change
+how sessions running on This PC use Docker.
+
+In a Claude Code chat or sign-in pane, answer its native prompt. For Codex
+and background helpers, review the exact command and working directory
+in Luna's confirmation dialog. **Allow once** gives that session 30 seconds
+to retry. If a helper finished normally after being blocked, ask the same
+helper to retry in its next turn. Approval does not run the command or
+approve a modified command or another chat.
+
+This guard is not a Docker sandbox. Programs using the socket directly,
+including scripts, are not checked command by command. The engine can reach
+other containers and host services. On WSL 2 it can mount files from every
+Windows drive, and on Docker VMM it can mount the configured shares.
+Luna supports both backends. Filtering access at the engine API is planned
+in [#171](https://github.com/nrubinmosin/luna/issues/171).

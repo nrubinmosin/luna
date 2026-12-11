@@ -53,7 +53,7 @@ mod tests;
 
 use crate::desktop::Clip;
 use crate::dto::LinkState;
-use crate::host::cmd;
+use crate::host::{Attachment, cmd};
 use crate::models::Models;
 use crate::scale::u;
 use crate::selector::Selector;
@@ -175,6 +175,17 @@ struct Attached {
     skills_unhidden: usize,
 }
 
+pub(crate) fn valid_guest_attachment(value: &Value) -> bool {
+    Attached::deserialize(value).is_ok_and(|a| {
+        a.generation > 0
+            // The core trims at 2 MiB plus slack, and lossy UTF-8 conversion
+            // may expand an individual scrollback byte into three.
+            && a.backlog.len() <= 7 * 1024 * 1024
+            && a.backlog_end.is_some_and(|end| end >= a.backlog.len() as u64)
+            && a.modes.is_none_or(|m| m.len() <= 64 * 1024)
+    })
+}
+
 /// Where the pane's session stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -237,6 +248,8 @@ struct Marked {
 pub struct TermPane {
     models: Models,
     spec: SessionSpec,
+    login_scope: Option<Attachment>,
+    scope: Attachment,
     focus: FocusHandle,
     parser: Parser,
     io: Rc<Io>,
@@ -315,7 +328,31 @@ pub struct TermPane {
 }
 
 impl TermPane {
+    #[cfg(luna_test)]
+    pub(crate) fn fixture_contains(&self, marker: &str, include_history: bool) -> bool {
+        use alacritty_terminal::grid::Dimensions;
+        let term = self.parser.term.lock();
+        let grid = term.grid();
+        let history = if include_history { grid.history_size().min(512) as i32 } else { 0 };
+        (-history..grid.screen_lines() as i32)
+            .any(|line| (0..grid.columns()).map(|col| grid[Line(line)][Column(col)].c).collect::<String>().contains(marker))
+    }
+
     pub fn new(models: Models, spec: SessionSpec, window: &mut Window, cx: &mut Context<Self>) -> TermPane {
+        Self::with_scope(models, spec, None, window, cx)
+    }
+
+    pub(crate) fn new_bound(models: Models, spec: SessionSpec, scope: Attachment, window: &mut Window, cx: &mut Context<Self>) -> TermPane {
+        Self::with_scope(models, spec, Some(scope), window, cx)
+    }
+
+    fn with_scope(
+        models: Models,
+        spec: SessionSpec,
+        login_scope: Option<Attachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TermPane {
         let (parser, rx) = Parser::start(80, 24);
         let focus = cx.focus_handle();
         let subscriptions = vec![
@@ -331,11 +368,14 @@ impl TermPane {
         let events = cx.spawn(async move |this, cx| pump(this, rx, cx).await);
         let (retry_tx, retry_rx) = futures::channel::mpsc::unbounded();
         cx.spawn(async move |this, cx| retry_sizes(this, retry_rx, cx).await).detach();
-        let io = Rc::new(Io::new(models.host.clone(), spec.id.clone(), retry_tx));
+        let scope = login_scope.clone().unwrap_or_else(|| Attachment::capture(&models.host));
+        let io = Rc::new(Io::new(scope.clone(), spec.id.clone(), retry_tx));
         let link_start_folder = Self::start_folder(&models, &spec, cx);
         let mut pane = TermPane {
             models,
             spec,
+            login_scope,
+            scope,
             focus,
             parser,
             io,
@@ -458,7 +498,7 @@ impl TermPane {
     /// Whether start `asked` is still the pane's, in the core it was asked
     /// in: an answer or a completion of anything older is dropped.
     fn current(&self, asked: u64, cx: &App) -> bool {
-        asked == self.asked && self.epoch == self.models.core.read(cx).epoch()
+        asked == self.asked && self.epoch == self.models.core.read(cx).epoch() && self.scope.ensure_current().is_ok()
     }
 
     /// Asks the core for the session: started, or reattached if it runs. Its
@@ -468,6 +508,14 @@ impl TermPane {
     /// may have come or changed since the pane was made, and a start with
     /// the old ones could begin a new conversation in place of resuming.
     fn start(&mut self, cx: &mut Context<Self>) {
+        self.scope = self.login_scope.clone().unwrap_or_else(|| Attachment::capture(&self.models.host));
+        if self.scope.ensure_current().is_err() {
+            self.io.set_live(false);
+            self.phase = Phase::Ended;
+            self.queue.clear();
+            cx.notify();
+            return;
+        }
         if let Ok(spec) = self.models.workspace.read(cx).spec_of(&self.spec.id) {
             self.spec = spec;
         }
@@ -486,9 +534,11 @@ impl TermPane {
             // does without it.
             self.parser.notice("\x1bc");
         }
-        self.round = self.parser.hold();
+        let relay = self.scope.revision();
+        self.io.bind(self.scope.clone());
+        self.round = self.parser.hold_at(relay);
         self.models.host.route_output(&self.spec.id, Some(self.parser.sink()));
-        let answer = self.models.host.call(self.spec.start, self.spec.args.clone());
+        let answer = self.scope.call(self.spec.start, self.spec.args.clone());
         let asked = self.asked;
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
@@ -582,7 +632,7 @@ impl TermPane {
     /// starts it again; otherwise, or with no status to go by, the start
     /// failed and the pane says why.
     fn refused(&mut self, asked: u64, why: String, cx: &mut Context<Self>) {
-        let status = self.models.host.call(crate::status::cmd::CLI_STATUS, json!({ "provider": provider_key(self.spec.provider) }));
+        let status = self.scope.call(crate::status::cmd::CLI_STATUS, json!({ "provider": provider_key(self.spec.provider) }));
         cx.spawn(async move |this, cx| {
             let status = status.await.ok().and_then(|v| serde_json::from_value::<CliStatus>(v).ok());
             let _ = this.update(cx, |this, cx| {
@@ -722,7 +772,7 @@ impl TermPane {
     /// screen whole.
     fn replay(&mut self, asked: u64, backlog: String, cx: &mut Context<Self>) {
         self.begin_attach(asked, cx);
-        let modes = self.models.host.call(cmd::SESSION_MODES, json!({ "id": self.spec.id }));
+        let modes = self.scope.call(cmd::SESSION_MODES, json!({ "id": self.spec.id }));
         cx.spawn(async move |this, cx| {
             let modes = modes.await;
             let _ = this.update(cx, |this, cx| {
@@ -798,9 +848,12 @@ impl TermPane {
         let Some(size) = self.io.size() else { return };
         self.io.send_size(io::PtySize { rows: size.rows.saturating_sub(1).max(1), ..size });
         let io = self.io.clone();
+        let relay = io.relay();
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(NUDGE).await;
-            if let Some(size) = io.size() {
+            if io.relay() == relay
+                && let Some(size) = io.size()
+            {
                 io.send_size(size);
             }
         })
@@ -857,10 +910,10 @@ impl TermPane {
                 // Answers to the program's queries: device attributes, modes,
                 // the colors it paints over, the text area's size. The cursor
                 // position query never gets here: the core answers it.
-                UiMsg::Reply(event, cost) => {
+                UiMsg::Reply(event, cost, relay) => {
                     self.parser.took_reply(cost);
                     match event {
-                        Event::PtyWrite(text) => self.io.reply(&text),
+                        Event::PtyWrite(text) => self.io.reply(relay, &text),
                         Event::TextAreaSizeRequest(reply) => {
                             let g = self.geom.get();
                             let s = g.pty_size();
@@ -870,11 +923,11 @@ impl TermPane {
                                 cell_width: s.width / s.cols.max(1),
                                 cell_height: s.height / s.rows.max(1),
                             };
-                            self.io.reply(&reply(ws));
+                            self.io.reply(relay, &reply(ws));
                         }
                         Event::ColorRequest(index, reply) => {
                             let palette = self.palette(cx);
-                            self.io.reply(&reply(parser::answer_color(palette, &self.parser.term, index)));
+                            self.io.reply(relay, &reply(parser::answer_color(palette, &self.parser.term, index)));
                         }
                         _ => {}
                     }
@@ -1028,7 +1081,7 @@ impl TermPane {
 
     /// `text` onto the host's clipboard, off the window's thread.
     fn write_clipboard(&self, text: String, cx: &mut Context<Self>) {
-        let written = self.models.host.write_clipboard_text(text);
+        let written = self.scope.write_clipboard_text(text);
         cx.background_spawn(async move {
             if let Err(e) = written.await {
                 log::warn!("copy: {e}");
@@ -1118,10 +1171,14 @@ impl TermPane {
     /// clipboard itself: the page presses it with no text and no file on the
     /// clipboard.
     fn clip_text(&self, clip: Clip) -> Option<String> {
+        let target = self.models.host.session_paths();
         match clip {
             Clip::Text(text) => Some(self.paste_framed(&text)),
-            Clip::Files(paths) => paste::paths_text(&paths, Quoting::HERE).map(|t| self.paste_framed(&t)),
-            Clip::Image | Clip::Empty => Some(self.spec.provider.image_key().to_owned()),
+            Clip::Files(paths) if !target.is_guest() => {
+                paste::paths_text(&paths, Quoting::for_target(target)).map(|t| self.paste_framed(&t))
+            }
+            Clip::Image | Clip::Empty if !target.is_guest() => Some(self.spec.provider.image_key().to_owned()),
+            _ => None,
         }
     }
 
@@ -1132,7 +1189,10 @@ impl TermPane {
     /// Files dropped: their paths, quoted, as a paste, after any paste still
     /// reading the clipboard.
     fn paste_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
-        if let Some(text) = paste::paths_text(paths, Quoting::HERE) {
+        let target = self.models.host.session_paths();
+        if !target.is_guest()
+            && let Some(text) = paste::paths_text(paths, Quoting::for_target(target))
+        {
             let framed = self.paste_framed(&text);
             self.send_input(&framed, cx);
         }
@@ -1192,7 +1252,9 @@ impl TermPane {
     }
 
     pub(crate) fn link_pointer_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let cell = links::modifier(window.modifiers()).then(|| self.geom.get().link_cell(window.mouse_position())).flatten();
+        let cell = (!self.models.host.session_paths().is_guest() && links::modifier(window.modifiers()))
+            .then(|| self.geom.get().link_cell(window.mouse_position()))
+            .flatten();
         if self.link_cell != cell {
             self.link_cell = cell;
             self.link_preview_scroll = None;
@@ -1201,7 +1263,7 @@ impl TermPane {
     }
 
     fn file_at(&self, pos: Point<Pixels>, mods: gpui::Modifiers) -> Option<links::Link> {
-        if !links::modifier(mods) {
+        if self.models.host.session_paths().is_guest() || !links::modifier(mods) {
             return None;
         }
         let (col, row) = self.geom.get().link_cell(pos)?;
@@ -1420,11 +1482,20 @@ async fn pump(this: gpui::WeakEntity<TermPane>, mut rx: UnboundedReceiver<UiMsg>
 
 /// A size the host refused (io.rs), sent again `RESIZE_RETRY` later, as long
 /// as the session runs and the host still lacks it.
-async fn retry_sizes(this: gpui::WeakEntity<TermPane>, mut rx: UnboundedReceiver<()>, cx: &mut gpui::AsyncApp) {
-    while rx.next().await.is_some() {
+async fn retry_sizes(this: gpui::WeakEntity<TermPane>, mut rx: UnboundedReceiver<Option<u64>>, cx: &mut gpui::AsyncApp) {
+    while let Some(mut relay) = rx.next().await {
         cx.background_executor().timer(RESIZE_RETRY).await;
-        while rx.try_recv().is_ok() {}
-        if this.update(cx, |view, cx| view.io.retry_size(cx.background_executor().now())).is_err() {
+        while let Ok(next) = rx.try_recv() {
+            relay = next;
+        }
+        if this
+            .update(cx, |view, cx| {
+                if view.io.relay() == relay {
+                    view.io.retry_size(cx.background_executor().now());
+                }
+            })
+            .is_err()
+        {
             break;
         }
     }

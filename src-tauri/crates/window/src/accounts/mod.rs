@@ -9,7 +9,7 @@
 //! timer: their reset times are said as the clock time they fall on, which
 //! stays true while the window is up.
 
-mod editor;
+pub(crate) mod editor;
 mod login;
 mod view;
 

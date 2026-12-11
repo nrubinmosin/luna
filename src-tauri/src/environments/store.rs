@@ -1,0 +1,234 @@
+use super::{digest, hex, EnvironmentRecord, FLAVOR};
+use crate::held::Dir;
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+pub(crate) const DIRECTORY: &str = "docker-environments";
+const REGISTRY: &str = "registry.json";
+const LOCK: &str = "registry.lock";
+const MAX: u64 = 1 << 20;
+// Older journals could have recorded IDs recovered by name. Do not trust
+// those receipts under the create-output-only rule.
+const SCHEMA: u32 = 3;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Entry {
+    pub record: EnvironmentRecord,
+    pub image_id: String,
+    pub core_hash: String,
+    pub volume_created: Option<String>,
+    pub seed_id: Option<String>,
+    pub seeded: bool,
+    pub seed_removed: bool,
+    pub ready: bool,
+    #[serde(default)]
+    pub maintenance: u32,
+    pub recovery: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named_core: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<super::update::Journal>,
+}
+
+pub(super) struct Store {
+    pub(super) dir: Dir,
+    _lock: StoreLock,
+    pub entries: Vec<Entry>,
+}
+
+pub(super) struct StoreLock(File);
+
+impl StoreLock {
+    fn take(path: &Path) -> Result<Self, String> {
+        let lock = crate::secret::open_private(path).map_err(|e| e.to_string())?;
+        lock.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => "another Docker environment operation is in progress".into(),
+            std::fs::TryLockError::Error(e) => e.to_string(),
+        })?;
+        Ok(Self(lock))
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // On Unix a child briefly inherits the file description between
+        // fork and close-on-exec. End the lock here, not when that last
+        // description closes, so a finished operation cannot look busy.
+        let _ = self.0.unlock();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registry {
+    schema: u32,
+    flavor: String,
+    entries: Vec<Entry>,
+}
+
+impl Store {
+    /// Settings only needs the last committed registry. The writer renames
+    /// whole files into place, so an attach holding the lock cannot hide
+    /// either the selected target or the route back to This PC.
+    pub fn snapshot(root: &Path) -> Result<Vec<Entry>, String> {
+        let root = Dir::open_itself(root).map_err(|e| e.to_string())?;
+        let Some(dir) = root.read_child(DIRECTORY).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
+        Self::load(&dir)
+    }
+
+    pub fn open(root: &Path) -> Result<Self, String> {
+        Dir::open_itself(root).map_err(|e| e.to_string())?;
+        let path = root.join(DIRECTORY);
+        crate::secret::private_dir(&path).map_err(|e| e.to_string())?;
+        let dir = Dir::open_itself(&path).map_err(|e| e.to_string())?;
+        // Never block the window on another process's pull or provisioning.
+        let lock = StoreLock::take(&path.join(LOCK))?;
+        let entries = Self::load(&dir)?;
+        // Only this registry's interrupted writes, and only while locked.
+        dir.sweep_temps(REGISTRY).map_err(|e| e.to_string())?;
+        Ok(Self { dir, _lock: lock, entries })
+    }
+
+    pub(super) fn maintenance(root: &Path, id: &super::EnvironmentId) -> Result<StoreLock, String> {
+        StoreLock::take(&root.join(DIRECTORY).join(format!("maintenance-{}.lock", id.as_str())))
+    }
+
+    fn load(dir: &Dir) -> Result<Vec<Entry>, String> {
+        let Some(file) = dir.open_file(REGISTRY).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
+        crate::secret::private_file(&file).map_err(|e| e.to_string())??;
+        let mut bytes = Vec::new();
+        file.take(MAX + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX {
+            return Err("Docker environment registry exceeds its size limit".into());
+        }
+        let registry: Registry = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if registry.schema != SCHEMA || registry.flavor != FLAVOR {
+            return Err("wrong Docker environment registry schema or build flavor".into());
+        }
+        for (i, entry) in registry.entries.iter().enumerate() {
+            let r = &entry.record;
+            if r.volume != r.name.volume()
+                || !digest(&r.image_digest)
+                || (!cfg!(luna_test) && r.image_version == 0)
+                || !digest(&entry.image_id)
+                || !hex(&entry.core_hash, 64)
+                || r.engine_id.is_empty()
+                || r.container_id.as_ref().is_some_and(|id| !hex(id, 64) || !entry.seeded)
+                || entry.seed_id.as_ref().is_some_and(|id| !hex(id, 64) || entry.volume_created.is_none())
+                || (entry.seeded && entry.seed_id.is_none())
+                || (entry.seed_removed && r.container_id.is_none())
+                || (entry.ready && !entry.seed_removed)
+                || entry.slot.as_ref().is_some_and(|slot| !hex(slot, 32) || !entry.ready)
+                || entry.update.as_ref().is_some_and(|update| {
+                    !entry.ready
+                        || entry.volume_created.is_none()
+                        || !update.valid()
+                        || entry.slot.as_ref() == Some(&update.nonce)
+                        || (update.candidate.is_some() && update.candidate == r.container_id)
+                })
+                || registry.entries[..i].iter().any(|e| e.record.id == r.id || e.record.name == r.name)
+            {
+                return Err("invalid Docker environment registry entry".into());
+            }
+        }
+        Ok(registry.entries)
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let bytes = serde_json::to_vec(&Registry { schema: SCHEMA, flavor: FLAVOR.into(), entries: self.entries.clone() })
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX {
+            return Err("Docker environment registry is full".into());
+        }
+        self.replace(REGISTRY, &bytes)
+    }
+
+    // Both journals use the same cross-process lock and publish complete records.
+    pub(super) fn replace(&self, destination: &str, bytes: &[u8]) -> Result<(), String> {
+        self.dir.sweep_temps(destination).map_err(|e| e.to_string())?;
+        let name = format!("{destination}.{}.tmp", crate::secret::random_hex(16));
+        let mut file = self.dir.create_new(&name, true).map_err(|e| e.to_string())?;
+        let result = (|| -> io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            self.dir.rename(&self.dir, &file, &name, destination, true)?;
+            #[cfg(unix)]
+            self.dir.sync()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.dir.remove_file(&file, &name);
+        }
+        result.map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_can_read_the_committed_registry_while_attach_holds_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(Store::snapshot(root.path()).unwrap().is_empty());
+        let mut writer = Store::open(root.path()).unwrap();
+        let name = super::super::EnvironmentName::try_from("work".to_owned()).unwrap();
+        let id = super::super::EnvironmentId::fresh();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        writer.entries.push(Entry {
+            record: EnvironmentRecord {
+                id: id.clone(),
+                volume: name.volume(),
+                name,
+                engine_id: "engine".into(),
+                image_digest: digest.clone(),
+                image_version: 1,
+                container_id: None,
+            },
+            image_id: digest,
+            core_hash: "b".repeat(64),
+            volume_created: None,
+            seed_id: None,
+            seeded: false,
+            seed_removed: false,
+            ready: false,
+            recovery: false,
+            slot: None,
+            named_core: false,
+            maintenance: 0,
+            update: None,
+        });
+        assert!(Store::snapshot(root.path()).unwrap().is_empty());
+        writer.save().unwrap();
+        assert_eq!(Store::snapshot(root.path()).unwrap()[0].record.id, id);
+        assert!(Store::open(root.path()).is_err());
+    }
+
+    #[test]
+    fn a_registry_from_the_name_recovery_schema_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let mut file = store.dir.create_new(REGISTRY, true).unwrap();
+        serde_json::to_writer(&mut file, &Registry { schema: 2, flavor: FLAVOR.into(), entries: Vec::new() }).unwrap();
+        drop(file);
+        drop(store);
+        assert_eq!(Store::open(root.path()).err().unwrap(), "wrong Docker environment registry schema or build flavor");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_operation_releases_the_lock_even_with_an_inherited_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let inherited = store._lock.0.try_clone().unwrap();
+        assert!(Store::open(root.path()).is_err());
+        drop(store);
+        assert!(Store::open(root.path()).is_ok());
+        drop(inherited);
+    }
+}

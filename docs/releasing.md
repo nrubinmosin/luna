@@ -47,7 +47,11 @@ signing job and publishes the draft the workflow leaves.
      minutes, and one still going up to 45 minutes in all, so the tag can go out with
      its commit.
    - **build** builds the NSIS installer with `scripts/build-windows.ps1` in the same
-     Docker image as a local build, and writes `latest.json` without a signature
+     Docker image as a local build. It also builds the Linux x86-64 environment
+     core with `scripts/build-linux-core.ps1` using the pinned Rust toolchain on
+     Debian 13, and loads it in a Debian 13 guest with only the runtime
+     dependencies. The bundle checks that both builds report the same
+     fingerprint and writes `latest.json` without a signature
      (`scripts/release-bundle.ps1`). It holds no secret and names no environment:
      the build runs every dependency's build scripts and proc-macros, any of which
      could read a key in reach. It hands the next job the SHA-256 of each file as a
@@ -74,18 +78,29 @@ signing job and publishes the draft the workflow leaves.
      (`UPDATER_TRUSTED_PUBKEY`: `embedded` for the one in `src-tauri/updater.json`,
      the old key for a rotation's bridge release, [below](#the-signing-key-rotation-and-recovery)) (BLAKE2b-512 of the installer, Ed25519); and the bundle
      must be file for file what it was. Only then does `latest.json` take it, so a
-     wrong key stops the release here, before anything is signed. Nothing of the
-     build's runs in this job.
-   - **sbom**: a CycloneDX SBOM of the Rust crates in the Windows build
+     wrong key stops the release here, before anything is signed. The Linux
+     core is signed over the ASCII domain `Luna environment-core v1` with a
+     trailing LF followed by the executable's binary SHA-256 digest. Its
+     trusted comment strictly binds `purpose:environment-core`,
+     `luna_version:`, `target:linux-x86_64` and `file:`, with no installer
+     `version:` field. The different signed bytes also prevent 0.19 from
+     taking this signature on a raw executable despite its optional version
+     check. Nothing of the build's runs in this job.
+   - **sbom**: a CycloneDX SBOM of the Rust crates in each target build
      (`scripts/sbom.ps1`), checked to be a file the attest step takes (`bomFormat`,
      `serialNumber` and `specVersion` all set), so a bad SBOM stops the run here rather
      than after the signed build; and the third-party notices
-     (`scripts/third-party-notices.ps1`), the same file the installer carries.
+     (`scripts/third-party-notices.ps1`) for each target: the Windows
+     installer carries its own copy. Linux notices cover the executable's
+     Rust dependencies and embedded Cascadia Mono. Debian's shared libraries
+     are installed by the image and not distributed in the executable.
    - **attest**: `SHA256SUMS` over every asset, a build provenance attestation of each
-     file it lists (not of `SHA256SUMS` itself), and the SBOM attested against the
-     installer.
-   - **publish** creates a **draft** release with the installer, `.sig`, `latest.json`,
-     the SBOM, the third-party notices and `SHA256SUMS`. Its notes are made from `CHANGELOG.md`
+     file it lists (not of `SHA256SUMS` itself), and each SBOM attested against
+     its own executable.
+   - **publish** creates a **draft** release with the installer,
+     `rm-luna-<version>-linux-x86_64`, their two `.sig` files, Windows-only
+     `latest.json`, both SBOMs and notices, and `SHA256SUMS`.
+     Its notes are made from `CHANGELOG.md`
      (`scripts/release-notes.ps1`): the version's section as written; under a heading
      each, the sections of every version newer than the latest *published* release, so a
      version that was tagged but never published ships its changes here; a link to the
@@ -117,12 +132,12 @@ its OpenSSL, as it trusts it with the secret in its environment.
 
 **Dry runs.** Actions → Release → Run workflow, with `dry-run` checked (the default),
 runs everything short of the attestations and the release; the assets are kept as the
-run's `release-v<version>` artifact. Run on a tag, it signs as the release would (and
-waits for the approval); run on a branch, the sign job signs a copy of the bundle with a
-key made for the run with OpenSSL, kept in memory and thrown away
-(`release-sign.ps1 -Throwaway`), so the signing itself is tried, and passes the
-installer on unsigned, with an empty signature in
-`latest.json`, as the key is only handed to `v*` tags. Unchecking `dry-run` on a tag releases that tag, e.g. after a run that
+run's `release-v<version>` artifact. On a `v*` tag the protected sign job still
+needs approval and signs with the configured keys, which checks that both keys
+for a rotation bridge are present and correct. On a branch, the sign job
+signs a copy with a throwaway key (`release-sign.ps1 -Throwaway`) and leaves
+the passed-on bundle unsigned, with an empty signature in `latest.json`.
+Unchecking `dry-run` on a tag releases that tag, e.g. after a run that
 failed once the tag was out. A manual run uses the workflow and scripts as the chosen
 ref has them: a fix to those reaches a tag only through a commit that carries it, so a
 tag whose run failed on the workflow itself is released as a new version (or re-tagged
@@ -132,7 +147,9 @@ on the fixed commit, which the tag ruleset lets only the maintainer do).
 was done before the workflow: it builds on this machine, signs with the key that
 `-UpdaterKey` or `LUNA_UPDATER_KEY` names, and uploads a published release with `gh`
 (no SBOMs or attestations; the notes from `CHANGELOG.md` as above, without the Verify
-section). The signing is the workflow's: `release-sign.ps1` signs on this machine with
+section). The Windows installer contains its notices. The Linux notices are
+generated from the same exported source as the Linux core and are a required
+separate upload. The signing is the workflow's: `release-sign.ps1` signs on this machine with
 the OpenSSL 3 Git for Windows carries (`/usr/bin/openssl` elsewhere) and the release
 scripts, nothing else holding the key, and checks the signature with OpenSSL. That
 OpenSSL is found under the folder Git for Windows' installer registered in
@@ -144,13 +161,24 @@ runs in Docker on an
 export of the commit (`git archive` into `src-tauri/target/release-source`, with no
 `.git`), never on this checkout, so the code it runs cannot change the scripts that sign
 afterwards; the commit the export holds is written beside it, for `-SkipBuild` to check.
+The host creates a fresh sibling directory, `src-tauri/target/release-linux-core`,
+for the Linux executable and its fingerprint. No Windows build receives that
+directory, and the Linux builder checks the full path for links or junctions
+before mounting it. It reads the clean export before the Windows build uses it.
+Linux notices go into `src-tauri/target/release-linux-notices`, which the
+builds never mount. A notices file left in the Linux build output is ignored.
+The host refuses links in the path to the executable and its fingerprint and
+copies only the executable into the bundle.
 Nothing the build made is run on this machine: `release-bundle.ps1` takes the core
 fingerprint from the `core-fingerprint.txt` build.rs leaves, reads the installer and that
 file only as plain files (a link anywhere below the export is refused), and the key is
 read by `release-sign.ps1` alone, never by a container. The export is deleted from inside a
 container, where `rm -rf` cannot follow a junction out of it. A `-Local` build starts
-from a cold target folder, so it takes as long as a first build. `-Local -DryRun`
-builds, signs and composes without uploading; `-Local -SkipBuild` signs and uploads what
+from cold targets, so it takes as long as a first build. The Linux release
+build uses a fresh anonymous Docker target volume that Docker removes with
+the build container. `-Local -DryRun` builds, signs with the configured
+release keys and composes without uploading;
+`-Local -SkipBuild` signs and uploads what
 the last build of the same commit left.
 
 What remains on this path: the Docker volumes the builds share (the cargo registry and
@@ -177,7 +205,11 @@ build made. The workflow, whose runners start empty, has no such carry-over.
        minisign makes has (N = 2^15, r = 8, p = 1), or at least within N 2^20 and p 64:
        a key made with others is refused on purpose.
 
-   Keep both out of the repository secrets, which reach every job of every workflow.
+     - For a rotation bridge only, `LUNA_CORE_SIGNING_PRIVATE_KEY` and
+       `LUNA_CORE_SIGNING_PRIVATE_KEY_PASSWORD` hold the key the bridge itself
+       embeds and its optional password.
+
+   Keep signing keys out of repository secrets, which reach every job of every workflow.
    - *Environment variables*: `UPDATER_TRUSTED_PUBKEY`, always defined: `embedded`, except
      for the bridge release of a key rotation (see
      [the signing key](#the-signing-key-rotation-and-recovery)). The sign step reads it
@@ -221,12 +253,16 @@ never shows a secret again.
   from its folder, that lets in you, SYSTEM and Administrators only, as Luna's own
   private files have. A folder on a volume that keeps no file permissions (FAT or
   exFAT, a USB stick say) is refused, as the DACL would be dropped there. Release N with the **new** public key in
-  `src-tauri/updater.json`, still signed with the **old** key. The sign step
+  `src-tauri/updater.json`, its Windows installer still signed with the **old** key. The sign step
   checks a signature against the public key the release embeds, which for N is the new
   one, so for N give it the old one installed copies hold: set the `release`
   environment's variable `UPDATER_TRUSTED_PUBKEY` to the old `pubkey`
   (or pass `-TrustedPubkey`, or set `LUNA_UPDATER_TRUSTED_PUBKEY`, for `-Local`), and
-  set it back to `embedded` once N is out. Copy it from the `updater.json` of the last
+  set it back to `embedded` once N is out. The Linux core is for copies of N
+  itself, so sign it with the **new** key using the bridge-only secrets above
+  (or `-LinuxCoreKey <file>` and the optional password variable for `-Local`).
+  Remove the bridge-only secrets after the rotation. Copy the old public key
+  from the `updater.json` of the last
   published release, never from the build. Once installed copies have taken N, replace the
   environment secrets with the new key; N+1 onward is signed with it. A copy that skipped N cannot verify N+1: its update fails on the
   signature, and its user installs N+1 by hand from the release page, over the existing
@@ -248,9 +284,13 @@ With the assets of a release downloaded into one folder:
 # Built by this repository's release workflow, from the tagged commit.
 gh attestation verify rm-luna_1.2.3_x64-setup.exe --repo nrubinmosin/luna \
   --signer-workflow nrubinmosin/luna/.github/workflows/release.yml
+gh attestation verify rm-luna-1.2.3-linux-x86_64 --repo nrubinmosin/luna \
+  --signer-workflow nrubinmosin/luna/.github/workflows/release.yml
 
 # The SBOM attested against the installer.
 gh attestation verify rm-luna_1.2.3_x64-setup.exe --repo nrubinmosin/luna \
+  --predicate-type https://cyclonedx.org/bom
+gh attestation verify rm-luna-1.2.3-linux-x86_64 --repo nrubinmosin/luna \
   --predicate-type https://cyclonedx.org/bom
 
 # Every asset against the checksums.
@@ -269,3 +309,179 @@ holds the `.sig` to its form and `latest.json` to the `.sig`:
 . ./scripts/lib.ps1; . ./scripts/release-lib.ps1
 Assert-ReleaseSignature <folder> 1.2.3            # -Pubkey <old key> for a bridge release
 ```
+
+Run this from the checkout of the release being verified. It verifies both
+signatures. The optional old bridge key applies only to the installer, while
+the Linux signature is always checked against that checkout's embedded key.
+
+## Releasing the Docker environment image
+
+Production image signing and publishing are release-time setup. Until the
+image key, protected `env-release` environment, GHCR publication, and
+verified baseline are in place, release builds fail closed on environments.
+The loopback acceptance fixtures and the local signing dry run do not
+exercise production signing or publication.
+
+The `env-v<N>` series is separate from Luna's app releases. `N` is a
+positive decimal `u32` without leading zeroes. The workflow pins the Debian
+base and the exact HTTPS snapshot `InRelease` hashes for all three suites.
+APT still verifies their signatures and the package checksums. The build
+checks the pinned hashes before installing any package. It publishes and tests a **single
+`linux/amd64` platform manifest**, not a manifest index or a Docker config ID.
+The same GHCR digest identifies the provenance subject, the signed
+descriptor, and the engine pull and create reference. GHCR retention must
+keep the per-run tags for every digest still used by a supported app.
+
+### Bootstrap once
+
+1. In GitHub's repository settings, create the `env-release` environment.
+   Require a reviewer, prevent self-review and administrator bypass, and set
+   deployment to **selected tags** matching `env-v*`, with no branches.
+   Restrict creation of those tags to release operators with a tag ruleset
+   and block their updates and deletion. The workflow validates the entire
+   tag and checks that its commit is on `master` before any privileged job.
+2. With OpenSSL 3, in a private operator-controlled directory on Linux or
+   another POSIX shell, make a **new** Ed25519 key. Never reuse the updater
+   or Linux core key.
+
+   ```sh
+   umask 077
+   openssl genpkey -algorithm ED25519 -out env-image.pem
+   openssl pkey -in env-image.pem -pubout -outform DER |
+     tail -c 32 | openssl base64 -A > env-image-public.b64
+   gh secret set LUNA_ENV_IMAGE_SIGNING_PEM --repo nrubinmosin/luna --env env-release < env-image.pem
+   gh variable set LUNA_ENV_IMAGE_PUBLIC_KEY --repo nrubinmosin/luna --env env-release < env-image-public.b64
+   ```
+
+   Back up the private key in the operator's key store. Do not define either
+   value as a repository secret or variable. The public file is the raw
+   32-byte public key in base64, not a PEM.
+3. Initialize the distinct locator from a current `master`, once. The empty
+   file is one LF byte. Only the publisher and maintainer recovery should
+   write this branch. Keep branch and repository rules compatible with the
+   publish job's Contents write token.
+
+   ```sh
+   gh api --method POST repos/nrubinmosin/luna/git/refs \
+     -f ref=refs/heads/environment-image-channel -f sha="$(git rev-parse origin/master)"
+   gh api --method PUT repos/nrubinmosin/luna/contents/env-image.txt \
+     -f branch=environment-image-channel -f message="Initialize environment image channel" -f content=Cg==
+   ```
+
+4. The build job uses the repository's `GITHUB_TOKEN` to create the linked
+   GHCR package on its first push. If the package already exists, grant
+   `nrubinmosin/luna` Actions access in the package settings. Make the
+   package public before enabling Luna clients. Confirm a fresh Docker
+   configuration can pull by digest without credentials. Enable GitHub
+   immutable releases for the repository to prevent changes to published
+   numbered assets. The publisher itself never replaces or clobbers one.
+
+### Publish and verify
+
+Review `docker/env-luna/min-luna.txt` and the recipe pins before tagging.
+Once the workflow is on the default branch, a branch dispatch of
+`env-image.yml` uses only a throwaway signing key and
+makes no package, GitHub attestation, environment deployment, or release.
+Local rehearsal uses `./scripts/env-image-dry-run.ps1 -Out test-build`.
+It verifies an independently published OCI provenance fixture with `gh`
+and proves that a mismatched Debian index pin prevents package installation.
+It never executes or publishes the external OCI fixture.
+
+```sh
+git tag -a env-v1 origin/master -m "Luna environment image 1"
+git push origin refs/tags/env-v1
+gh run list --workflow env-image.yml --branch env-v1
+```
+
+The build job has Contents read and Packages write. Attest has Contents
+read, Attestations write, and OIDC. Sign has Contents, Packages and
+Attestations read, plus the protected key only after approval. Before
+approving, fetch `master` and the tag, resolve the tag to the same commit
+printed by the verify job, and confirm it is on reviewed `master` history.
+Open the **exact workflow and both signing scripts at that SHA**. Do not
+approve code only reviewed on a moving branch. Also review the recipe,
+snapshot pins, and the digest printed by the build job.
+
+```powershell
+git fetch origin master --tags
+if ($LASTEXITCODE) { throw 'Could not fetch release source' }
+$commit = git rev-parse "$tag^{commit}"
+if ($LASTEXITCODE -or $commit -cne $reviewedSha) { throw 'Tag does not match the reviewed run' }
+git merge-base --is-ancestor $commit origin/master
+if ($LASTEXITCODE) { throw 'The tagged commit is not on reviewed master history' }
+foreach ($file in @('.github/workflows/env-image.yml', 'scripts/env-image-manifest.ps1', 'scripts/env-image-verify.ps1')) {
+    git show "${commit}:$file"
+    if ($LASTEXITCODE) { throw "Cannot inspect $file at the tagged commit" }
+}
+```
+
+Set `$tag` to the image tag and `$reviewedSha` to the verify job's full
+commit SHA. The signer uses only runner tools and the sparse-checked-out
+signing scripts. It checks the registry digest, platform, and verified
+provenance bound to this repository, workflow, tag and commit before signing.
+Publish has Contents write alone. It never uses the private key, and
+publishes each numbered prerelease with `--latest=false`, even if a newer
+run completed first. A stale run cannot move the pointer backward. The app's
+`releases/latest/download/latest.json` channel is unchanged.
+
+Use the signed asset from the numbered release and the operator's public key
+to verify it. Run the PowerShell 7 example from the **target app version's
+checkout**, with that app's final version set in Cargo. The preparation
+script uses the same Rust claim checks as that app, including its image
+floor, `min_luna`, and the required signing time.
+
+```powershell
+$number = 1
+$tag = "env-v$number"
+New-Item -ItemType Directory test-build/image-verify | Out-Null
+gh release download $tag --repo nrubinmosin/luna --pattern environment-image.json --dir test-build/image-verify
+if ($LASTEXITCODE) { throw 'Could not download the numbered descriptor' }
+./scripts/env-image-baseline.ps1 -Tag $tag -Asset test-build/image-verify/environment-image.json `
+    -PublicKey /private/env-image-public.b64 -Out test-build/image-verify/image-baseline.json
+$prepared = Get-Content test-build/image-verify/image-baseline.json -Raw | ConvertFrom-Json
+$envelope = $prepared.envelope | ConvertFrom-Json
+$claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($envelope.payload)) | ConvertFrom-Json
+. ./scripts/env-image-verify.ps1
+$commit = git rev-parse "$tag^{commit}"
+Assert-EnvImageProvenance $tag $commit $claims.digest
+$claims
+```
+
+The locator branch's `env-image.txt` must name the highest published tag
+that has advanced the channel. If release
+upload succeeds but the pointer write fails, verify the existing signed
+asset and its provenance as above. Read the current pointer and its blob
+SHA with `gh api 'repos/nrubinmosin/luna/contents/env-image.txt?ref=environment-image-channel'`.
+Only if `Test-EnvImageAdvance $current $tag` is true, use the bootstrap
+Contents PUT with the current `-f sha=<blob SHA>` and
+`-f content=<base64 of the tag plus LF>`. Do not delete the numbered release,
+rerun it with different bytes, or move the pointer backwards. A read or
+write conflict calls for a fresh read and comparison.
+
+For the first app build that offers environments, copy the prepared
+`test-build/image-verify/image-baseline.json` into
+`src-tauri/src/environments/image-baseline.json` after verification. The
+file embeds the public key and whole signed descriptor, preserving all
+claims. Commit it with the app release. A verified baseline with installer
+contract 1 and its image key turns on Environments in Settings on Windows x64
+with a supported Docker Desktop Linux engine (VMM or WSL 2). Without it,
+release builds hide the section and do not choose an unofficial image.
+Include the user-facing Environments note in the release that enables it,
+covering creation, switching, and image updates. Subsequent app releases keep
+a compiled known-good baseline at or above the floor. If discovery is unavailable,
+Luna uses its baseline or, if a newer version was already accepted, the
+cached compatible descriptor. Selecting the baseline also advances the
+local high-water mark. Offline creation still needs the selected image in
+the engine.
+
+### Rotate or recover the image key
+
+Generate a replacement with the same bootstrap commands. Change only the
+`env-release` secret and public variable. Publish a **higher** image tag
+under the replacement key with `min_luna` set to the upcoming app version.
+Verify and prepare it as above, then ship that Luna app version through the
+normal app updater with the new prepared baseline file. Older apps refuse the new
+signature and stay on their baseline or verified cache. The newer app
+never deletes its anti-rollback state to force a downgrade. If the old key
+was stolen, revoke it promptly and investigate affected installations before
+recovery. A forged higher accepted version can prevent automatic recovery.

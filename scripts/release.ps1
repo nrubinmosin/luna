@@ -39,6 +39,7 @@ param(
     [Parameter(ParameterSetName = 'Local', Mandatory)][switch]$Local,
     [Parameter(ParameterSetName = 'Tag')][Parameter(ParameterSetName = 'Local')][switch]$DryRun,
     [Parameter(ParameterSetName = 'Local')][string]$UpdaterKey = $env:LUNA_UPDATER_KEY,
+    [Parameter(ParameterSetName = 'Local')][string]$LinuxCoreKey,
     [Parameter(ParameterSetName = 'Local')][string]$TrustedPubkey = $env:LUNA_UPDATER_TRUSTED_PUBKEY,
     [Parameter(ParameterSetName = 'Local')][switch]$SkipBuild
 )
@@ -108,6 +109,13 @@ try {
         # whose scripts sign with the key afterwards. Which commit an export
         # holds is written beside it, from here, for -SkipBuild to check.
         $source = Join-Path $RepoRoot 'src-tauri/target/release-source'
+        $linuxCoreDir = Get-LocalLinuxCoreStage $source
+        # Host-only output, never a build mount. A builder can leave anything
+        # at the notices name under $linuxCoreDir, so do not write there.
+        $linuxNoticesDir = Join-Path $RepoRoot 'src-tauri/target/release-linux-notices'
+        Assert-PlainReleasePath $source -AllowMissing
+        Assert-PlainReleasePath $linuxCoreDir -AllowMissing
+        Assert-PlainReleasePath $linuxNoticesDir -AllowMissing
         $sourceCommit = "$source.commit"
         $commit = git rev-parse HEAD
         if ($LASTEXITCODE) { throw "git rev-parse failed (exit $LASTEXITCODE)" }
@@ -117,19 +125,26 @@ try {
         } else {
             Remove-Item -LiteralPath $sourceCommit -ErrorAction SilentlyContinue
             Remove-BuiltTree $source
+            Remove-BuiltTree $linuxCoreDir
+            New-Item -ItemType Directory $linuxCoreDir | Out-Null
             Export-ReleaseSource $commit $source
+            # The Linux build and notices read the clean export. Its output
+            # is outside that tree and is never mounted into the Windows build.
+            & "$PSScriptRoot/build-linux-core.ps1" -Source $source -Out $linuxCoreDir
+            & "$PSScriptRoot/third-party-notices.ps1" -LinuxCore -Source $source -Out (Join-Path $linuxNoticesDir (Get-LinuxCoreNoticesName $version))
             # build-windows.ps1 checks its own native commands: a failed build would
             # otherwise go on to upload whatever the previous build left behind.
             & "$PSScriptRoot/build-windows.ps1" -Installer -Source $source
             Set-Content -LiteralPath $sourceCommit $commit -NoNewline
         }
-        # The bare exe goes up no more: the updater installs the setup into the
-        # folder Luna was installed in, so a copy run from anywhere else updated
-        # into a second Luna with none of its data.
+        # Windows still updates only through setup.exe. The bare Linux exe
+        # belongs in the Docker environment and is signed for that purpose.
         $bundle = Join-Path $RepoRoot 'src-tauri/target/release-bundle'
+        Assert-PlainReleasePath $bundle -AllowMissing
         Remove-Item -LiteralPath $bundle -Recurse -Force -ErrorAction SilentlyContinue
-        & "$PSScriptRoot/release-bundle.ps1" -Out $bundle -Notes $changelog.Intro -Source $source
-        & "$PSScriptRoot/release-sign.ps1" -Dir $bundle -Version $version -UpdaterKey $UpdaterKey -TrustedPubkey $TrustedPubkey
+        & "$PSScriptRoot/release-bundle.ps1" -Out $bundle -Notes $changelog.Intro -Source $source -LinuxCoreDir $linuxCoreDir
+        & "$PSScriptRoot/release-sign.ps1" -Dir $bundle -Version $version -UpdaterKey $UpdaterKey -TrustedPubkey $TrustedPubkey -LinuxCoreKey $LinuxCoreKey
+        Add-LocalLinuxCoreNotices $linuxNoticesDir $bundle $version
         # Beside the bundle, not in it: everything in the bundle is uploaded.
         $notesFile = Join-Path $RepoRoot 'src-tauri/target/release-notes.md'
         [IO.File]::WriteAllText($notesFile, $notes, [Text.UTF8Encoding]::new($false))

@@ -11,9 +11,8 @@
 # and the release scripts sign.
 #
 # A manual run is a dry run unless told otherwise: everything short of the
-# attestations and the release. Off a tag it signs, as the release would; off
-# a branch it leaves the installer unsigned, as the key is only ever handed to
-# a v* tag.
+# attestations and the release. A v* tag rehearses with the protected keys
+# after approval. A branch dry run rehearses only with a throwaway key.
 name: Release
 
 on:
@@ -72,7 +71,7 @@ jobs:
           -Repo $env:GITHUB_REPOSITORY -DefaultBranch $env:DEFAULT_BRANCH
           -DryRun:($env:DRY_RUN -eq 'true')
 
-  # The installer and latest.json, built by the same script and Docker image as
+  # The installer, Linux core and latest.json, built by the same scripts as
   # on the maintainer's machine, unsigned: the build runs every dependency's
   # build scripts and proc-macros, so this job gets no secret and no
   # environment, and signs nothing.
@@ -90,10 +89,12 @@ jobs:
           persist-credentials: false
       - name: Build the installer
         run: ./scripts/build-windows.ps1 -Installer
-      - name: Gather the installer and latest.json
+      - name: Build and load the Linux core on Debian 13
+        run: ./scripts/build-linux-core.ps1 -Out "$env:RUNNER_TEMP/linux-core"
+      - name: Gather the installer, Linux core and latest.json
         env:
           NOTES: ${{ needs.verify.outputs.notes }}
-        run: ./scripts/release-bundle.ps1 -Out "$env:RUNNER_TEMP/unsigned" -Notes $env:NOTES
+        run: ./scripts/release-bundle.ps1 -Out "$env:RUNNER_TEMP/unsigned" -LinuxCoreDir "$env:RUNNER_TEMP/linux-core" -Notes $env:NOTES
       # What sign has to find in the artifact, handed over as a job output,
       # which no later job can change.
       - id: sums
@@ -112,10 +113,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The installer's updater signature, and latest.json carrying it. The signing
+  # Signatures for the installer and Linux core, and latest.json carrying the
+  # installer signature alone. The signing
   # key is a secret of the `release` environment alone, which hands it to v*
   # tags only and only once a reviewer has approved the run: the one approval
-  # of a release, given with the build done. A dry run off a branch names no
+  # of a release, given with the build done. A branch dry run names no
   # environment, gets no key and passes the bundle on unsigned.
   #
   # Nothing of the build's runs here, nor any dependency's code. The checkout
@@ -163,13 +165,15 @@ jobs:
       # collaborator can write, where the environment's only its owner can;
       # so the environment always defines it, its value wins, and an empty
       # one, which would mean it does not, stops the step.
-      - name: Sign the installer
+      - name: Sign the installer and Linux core
         if: needs.verify.outputs.signed == 'true'
         env:
           VERSION: ${{ needs.verify.outputs.version }}
           LUNA_UPDATER_TRUSTED_PUBKEY: ${{ vars.UPDATER_TRUSTED_PUBKEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          LUNA_CORE_SIGNING_PRIVATE_KEY: ${{ secrets.LUNA_CORE_SIGNING_PRIVATE_KEY }}
+          LUNA_CORE_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.LUNA_CORE_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: ./scripts/release-sign.ps1 -Dir "$env:RUNNER_TEMP/assets" -Version $env:VERSION -RequireTrustedPubkey
       # A run without the key goes through the same signing on a copy of the
       # bundle, with a key made for it and thrown away, so a dry run fails
@@ -189,7 +193,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # CycloneDX SBOM of the crates that go into the Windows build.
+  # CycloneDX SBOMs and notices of the crates that go into each build.
   sbom:
     needs: verify
     runs-on: ubuntu-24.04
@@ -201,11 +205,15 @@ jobs:
         with:
           persist-credentials: false
       - run: ./scripts/sbom.ps1 -Out "$env:RUNNER_TEMP/sbom"
+      - run: ./scripts/sbom.ps1 -Out "$env:RUNNER_TEMP/sbom" -LinuxCore
       # The third-party notices the installer carries, made by the same script
       # from the same lockfile as in the build, published beside it.
       - env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: ./scripts/third-party-notices.ps1 -Out "$env:RUNNER_TEMP/sbom/luna-$env:VERSION-third-party-notices.txt"
+      - env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: ./scripts/third-party-notices.ps1 -Out "$env:RUNNER_TEMP/sbom/luna-$env:VERSION-linux-x86_64-third-party-notices.txt" -LinuxCore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
@@ -256,6 +264,11 @@ jobs:
         with:
           subject-path: assets/*-setup.exe
           sbom-path: assets/luna-${{ needs.verify.outputs.version }}-cargo.cdx.json
+      - if: needs.verify.outputs.publish == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/rm-luna-${{ needs.verify.outputs.version }}-linux-x86_64
+          sbom-path: assets/luna-${{ needs.verify.outputs.version }}-linux-x86_64-cargo.cdx.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ needs.verify.outputs.tag }}

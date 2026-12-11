@@ -15,6 +15,157 @@ pub(crate) use view::{cli_line, roll_back_asked};
 use crate::panels::Provider;
 use serde::Deserialize;
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Environments {
+    pub revision: u64,
+    pub active_id: Option<String>,
+    pub available: bool,
+    pub can_create: bool,
+    pub registry_error: Option<String>,
+    pub update_error: Option<String>,
+    pub environments: Vec<Environment>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Environment {
+    pub id: String,
+    pub name: String,
+    pub container_id: Option<String>,
+    pub digest: Option<String>,
+    pub offered_digest: Option<String>,
+    pub recovery: Option<RecoveryOffer>,
+    pub provisioning: Option<Provisioning>,
+    #[serde(default)]
+    pub recreate: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Provisioning {
+    RetryCreation,
+    MissingReceipt,
+    ImageUnavailable,
+}
+
+impl Provisioning {
+    fn label(self) -> &'static str {
+        match self {
+            Self::RetryCreation => "Creation incomplete. Retry with the same name.",
+            Self::MissingReceipt => "Ownership receipt missing. Luna cannot resume creation.",
+            Self::ImageUnavailable => "The original signed image can no longer be used. Create a new environment with a different name.",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RecoveryOffer {
+    pub nonce: String,
+    pub candidate_digest: String,
+}
+
+impl Environment {
+    fn can_attach(&self) -> bool {
+        self.recovery.is_none() && self.provisioning.is_none()
+    }
+
+    fn intent(&self, revision: u64) -> Option<(&'static str, serde_json::Value)> {
+        use crate::panels::cmd;
+        use serde_json::json;
+        if self.recreate || self.provisioning.is_some() {
+            return None;
+        }
+        if let Some(recovery) = &self.recovery {
+            return Some((
+                cmd::ENVIRONMENT_RECOVER,
+                json!({
+                    "id":self.id,"nonce":recovery.nonce,"candidateDigest":recovery.candidate_digest,"expectedRevision":revision,
+                }),
+            ));
+        }
+        Some((
+            cmd::ENVIRONMENT_UPDATE,
+            json!({
+                "id":self.id,"expectedContainerId":self.container_id.as_ref()?,"expectedDigest":self.digest.as_ref()?,
+                "offeredDigest":self.offered_digest.as_ref()?,"expectedRevision":revision,
+            }),
+        ))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
+    use crate::panels::cmd;
+    let mut row = Environment {
+        id: "env".into(),
+        name: "work".into(),
+        container_id: Some("original".into()),
+        digest: Some("A".into()),
+        offered_digest: Some("B".into()),
+        recovery: None,
+        provisioning: None,
+        recreate: false,
+    };
+    let (shown_update, captured) = row.intent(3).unwrap();
+    row.offered_digest = None;
+    row.recovery = Some(RecoveryOffer { nonce: "different attempt".into(), candidate_digest: "C".into() });
+    let (shown_recover, current) = row.intent(4).unwrap();
+    assert_eq!(shown_update, cmd::ENVIRONMENT_UPDATE);
+    assert_eq!(captured["offeredDigest"], "B");
+    assert_eq!(captured["expectedRevision"], 3);
+    assert_eq!(shown_recover, cmd::ENVIRONMENT_RECOVER);
+    assert_eq!(current["candidateDigest"], "C");
+    assert_eq!(current["nonce"], "different attempt");
+    row.recreate = true;
+    assert!(row.intent(4).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn a_channel_error_does_not_disable_attachment_but_provisioning_does() {
+    let rows: Environments = serde_json::from_value(serde_json::json!({
+        "revision":1, "available":true, "canCreate":true, "updateError":"image signature invalid",
+        "environments":[
+            {"id":"ready","name":"ready"},
+            {"id":"retry","name":"retry","provisioning":"retryCreation"},
+            {"id":"receipt","name":"receipt","provisioning":"missingReceipt"},
+            {"id":"old","name":"old","provisioning":"imageUnavailable"},
+        ],
+    }))
+    .unwrap();
+    assert_eq!(rows.update_error.as_deref(), Some("image signature invalid"));
+    assert!(rows.environments[0].can_attach());
+    assert!(rows.environments[1..].iter().all(|row| !row.can_attach()));
+    assert_eq!(rows.environments[1].provisioning.unwrap().label(), "Creation incomplete. Retry with the same name.");
+    assert_eq!(rows.environments[2].provisioning.unwrap().label(), "Ownership receipt missing. Luna cannot resume creation.");
+    assert!(rows.environments[3].provisioning.unwrap().label().contains("with a different name"));
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum UpdateProgress {
+    Downloading,
+    CheckingActivity,
+    Replacing,
+    CheckingReplacement,
+    Restoring,
+}
+
+impl UpdateProgress {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Downloading => "Preparing the verified image…",
+            Self::CheckingActivity => "Checking for active work…",
+            Self::Replacing => "Replacing the container…",
+            Self::CheckingReplacement => "Checking the replacement…",
+            Self::Restoring => "Recovering the environment…",
+        }
+    }
+}
+
 /// The sections in scroll order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {

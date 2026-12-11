@@ -67,6 +67,10 @@ $steps = @(
             }
             Invoke-Checked 'check-commit-msg tests' { & $shell (Join-Path $RepoRoot 'scripts/check-commit-msg.test.sh') }
             Invoke-Checked 'docker-msys tests' { & $shell (Join-Path $RepoRoot '.agents/hooks/docker-msys.test.sh') }
+            Invoke-Checked 'fake CLI exclusion tests' { & $shell (Join-Path $RepoRoot 'scripts/fake-cli-exclusion.test.sh') }
+            Invoke-Checked 'Linux Cargo lock-wait stream test' {
+                pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/linux-cargo.test.ps1') -Shell $shell
+            }
         }
     }
     @{
@@ -77,6 +81,8 @@ $steps = @(
         Group = 'scripts'
         Run   = {
             Invoke-Checked 'release-lib tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/release-lib.test.ps1') }
+            Invoke-Checked 'environment image release tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/env-image-verify.test.ps1') }
+            Invoke-Checked 'environment cleanup and Compose approval tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/environment-cleanup.test.ps1') }
         }
     }
     @{
@@ -104,6 +110,20 @@ $steps = @(
         Group = 'scripts'
         Run   = {
             Invoke-Checked 'live-tests-lib tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/live-tests-lib.test.ps1') }
+        }
+    }
+    @{
+        Name  = 'fake CLI build isolation tests'
+        Group = 'scripts'
+        Run   = {
+            Invoke-Checked 'fake CLI build isolation tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/fake-cli-build.test.ps1') }
+        }
+    }
+    @{
+        Name  = 'Docker guard native argv fixture'
+        Group = 'scripts'
+        Run   = {
+            Invoke-Checked 'Docker guard native argv fixture' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/docker-guard-argv.test.ps1') }
         }
     }
     @{
@@ -156,7 +176,7 @@ cargo clippy --locked -p luna-window --features shots --all-targets -- -D warnin
         Run   = {
             Invoke-LinuxCargo 'cargo test' $build $images.linux @'
 cargo clean --locked -p luna -p luna-window
-cargo test --locked --workspace --lib --bins
+cargo test --locked --workspace --lib --bins --tests
 '@
         }
     }

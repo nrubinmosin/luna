@@ -43,6 +43,13 @@ pub struct Dir {
     file: File,
 }
 
+#[cfg(target_os = "linux")]
+impl std::os::fd::AsFd for Dir {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryKind {
     Directory,
@@ -179,6 +186,36 @@ impl Dir {
         self.walk_child(name, true)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn browser_child(&self, name: &str) -> io::Result<Dir> {
+        if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\0']) {
+            return Err(not_plain(name));
+        }
+        self.walk_child(name, true)
+    }
+
+    /// Enumerate the admitted Linux directory, not its former pathname.
+    /// Cap the scan even when no entry makes it into the folder picker.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn browser_children(&self, max_scan: usize) -> io::Result<Vec<String>> {
+        use std::os::fd::AsRawFd;
+        let mut names = Vec::new();
+        for (index, entry) in std::fs::read_dir(format!("/proc/self/fd/{}", self.file.as_raw_fd()))?.enumerate() {
+            if index == max_scan {
+                return Err(io::Error::other("too many entries to browse; enter the folder path instead"));
+            }
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if let Some(name) =
+                    entry.file_name().into_string().ok().filter(|name| name.len() <= 255 && !name.chars().any(char::is_control))
+                {
+                    names.push(name);
+                }
+            }
+        }
+        Ok(names)
+    }
+
     fn walk_child(&self, name: &str, viewing: bool) -> io::Result<Dir> {
         let file = sys::comparison_child(&self.file, name, viewing)?;
         sys::plain_dir(&file).map_err(|_| not_plain(name))?;
@@ -233,7 +270,13 @@ impl Dir {
     }
 
     pub(crate) fn sweep_temps(&self, prefix: &str) -> io::Result<()> {
-        sys::sweep_temps(&self.file, prefix)
+        sys::sweep_temps(&self.file, |name| settings_temp(name, prefix), false)
+    }
+
+    /// Like the settings sweep, but Linux core writers hold an exclusive
+    /// file lock on Unix. On Windows the creating handle denies deletion.
+    pub(crate) fn sweep_locked_temps(&self, matches_name: impl Fn(&str) -> bool) -> io::Result<()> {
+        sys::sweep_temps(&self.file, matches_name, true)
     }
 
     /// Whether `other` lies on the same volume or device as this folder.
@@ -269,6 +312,13 @@ impl Dir {
 
     pub(crate) fn entries(&self) -> io::Result<Vec<(String, EntryKind)>> {
         sys::entries(&self.file)
+    }
+
+    /// Only candidate names are checked, and a name gone since enumeration
+    /// is absent. Other inspection errors still belong to the caller.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn named_directories(&self, accepts: impl Fn(&str) -> bool) -> io::Result<Vec<String>> {
+        sys::named_directories(&self.file, accepts)
     }
 
     /// The file `name` in this folder, opened as itself for reading and
@@ -787,10 +837,10 @@ mod sys {
             .collect()
     }
 
-    pub fn sweep_temps(dir: &File, prefix: &str) -> io::Result<()> {
+    pub fn sweep_temps(dir: &File, matches_name: impl Fn(&str) -> bool, _locked: bool) -> io::Result<()> {
         for (wide, _) in list(dir)? {
             let Ok(name) = String::from_utf16(&wide) else { continue };
-            if !super::settings_temp(&name, prefix) {
+            if !matches_name(&name) {
                 continue;
             }
             let Ok(file) = create(
@@ -1130,14 +1180,14 @@ mod sys {
         }
     }
 
-    pub fn sweep_temps(dir: &File, prefix: &str) -> io::Result<()> {
+    pub fn sweep_temps(dir: &File, matches_name: impl Fn(&str) -> bool, locked: bool) -> io::Result<()> {
         for name in list(dir)? {
             let Ok(text) = name.to_str() else { continue };
-            if !super::settings_temp(text, prefix) {
+            if !matches_name(text) {
                 continue;
             }
             let Ok(file) = open_file(dir, text, super::FileAccess::Read) else { continue };
-            if plain_file(&file)? && super::stale_temp(&file)? {
+            if plain_file(&file)? && (!locked || (single_link(&file)? && file.try_lock().is_ok())) && super::stale_temp(&file)? {
                 remove_staged(dir, &file, text);
             }
         }
@@ -1233,6 +1283,24 @@ mod sys {
             .collect()
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn named_directories(dir: &File, accepts: impl Fn(&str) -> bool) -> io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        for name in list(dir)? {
+            let Ok(text) = name.to_str() else { continue };
+            if !accepts(text) {
+                continue;
+            }
+            match lstat_at(dir, &name) {
+                Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFDIR => out.push(text.to_owned()),
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
     /// Walks the tree `dir` is open on, each folder opened as itself and on
     /// `top`'s device; removes what it walks where `remove`. Only a mount on
     /// another device is refused: a bind mount on the same device looks like
@@ -1323,7 +1391,7 @@ mod sys {
         none()
     }
 
-    pub fn sweep_temps(_: &File, _: &str) -> io::Result<()> {
+    pub fn sweep_temps(_: &File, _: impl Fn(&str) -> bool, _: bool) -> io::Result<()> {
         none()
     }
     pub fn id(_: &File) -> io::Result<String> {
@@ -1358,6 +1426,31 @@ mod sys {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_disappearing_entry_does_not_abort_account_enumeration() {
+        use std::fs;
+        let root = base("vanishing-account-entry");
+        fs::create_dir(root.join("work")).unwrap();
+        fs::create_dir(root.join("gone")).unwrap();
+        fs::write(root.join("work.lock"), []).unwrap();
+        let held = Dir::open_itself(&root).unwrap();
+        let names = held
+            .named_directories(|name| {
+                if name == "work.lock" {
+                    fs::remove_file(root.join(name)).unwrap();
+                    return false;
+                }
+                if name == "gone" {
+                    fs::remove_dir(root.join(name)).unwrap();
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(names, ["work"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn file_viewer_refuses_autofs_and_network_filesystem_types() {

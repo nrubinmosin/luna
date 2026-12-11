@@ -38,6 +38,7 @@ use std::time::{Instant, SystemTime};
 /// (threat model F3), so the caller refuses the launch rather than run without
 /// it. With the file, what it holds as applied (claude/launch.rs
 /// `settings_applied`), and the hooks' URL.
+#[cfg(test)]
 pub(crate) fn claude_settings_file(
     chat_id: &str,
     hooks: bool,
@@ -45,10 +46,26 @@ pub(crate) fn claude_settings_file(
     helper: Option<HelperSettings>,
     notes: Option<&std::path::Path>,
 ) -> Result<(std::path::PathBuf, Vec<crate::applied::Applied>, Option<String>), String> {
+    claude_settings_file_with_guard(chat_id, hooks, library, helper, notes, None)
+}
+
+pub(crate) fn claude_settings_file_with_guard(
+    chat_id: &str,
+    hooks: bool,
+    library: &crate::library::SessionSkills,
+    helper: Option<HelperSettings>,
+    notes: Option<&std::path::Path>,
+    guard: Option<&crate::environments::guard::Launch>,
+) -> Result<(std::path::PathBuf, Vec<crate::applied::Applied>, Option<String>), String> {
     let core = crate::ipc::core_dir().to_string_lossy().into_owned();
     let hook = hooks.then(|| crate::hub::hook_url(chat_id).zip(codex_hook_curl())).flatten();
     let notes = notes.map(|n| n.to_string_lossy().into_owned());
     let mut settings = claude_settings(hook.as_ref().map(|(_, curl)| curl.as_str()), library, &core, helper);
+    if let Some(guard) = guard {
+        let mode =
+            if helper.is_some() { crate::environments::guard::Mode::ClaudeHelper } else { crate::environments::guard::Mode::ClaudeChat };
+        claude_launch::add_docker_guard(&mut settings, &guard.command, mode);
+    }
     if let Some(notes) = &notes {
         claude_launch::notes_allow(&mut settings, notes);
     }
@@ -72,10 +89,14 @@ pub(crate) fn claude_settings_file(
 /// `login:<provider>:<name>`, once named one (`hooks/login:claude:<name>.json`),
 /// which Windows refuses (os error 123), and the login never started. With
 /// what it holds as applied.
-pub(crate) fn claude_login_settings() -> (String, Vec<crate::applied::Applied>) {
+fn claude_login_settings(guard: Option<&crate::environments::guard::Launch>) -> (String, Vec<crate::applied::Applied>) {
     let core = crate::ipc::core_dir().to_string_lossy().into_owned();
     let none = crate::library::SessionSkills::default();
-    let json = serde_json::Value::Object(claude_settings(None, &none, &core, None)).to_string();
+    let mut settings = claude_settings(None, &none, &core, None);
+    if let Some(guard) = guard {
+        claude_launch::add_docker_guard(&mut settings, &guard.command, crate::environments::guard::Mode::ClaudeChat);
+    }
+    let json = serde_json::Value::Object(settings).to_string();
     let applied = claude_launch::settings_applied(&json, false, &none, &core, None);
     (json, applied)
 }
@@ -720,6 +741,8 @@ pub async fn ensure_claude_session(
     // Built only if no process is running (see `spawn`).
     let bound = account_id.clone();
     spawn(id.clone(), &on, bound.as_deref(), attach, move || {
+        #[cfg(luna_test)]
+        crate::fake_cli::prefix(Provider::Claude, &account_path)?;
         if let Some(account_id) = &account_id {
             crate::accounts::still_the_account(&account_path, account_id)?;
         }
@@ -780,11 +803,12 @@ pub async fn ensure_claude_session(
         // Mandatory: it carries the core-folder deny (threat model F3). If it
         // cannot be written, the session does not start rather than run
         // without it. A login session's goes inline (`claude_login_settings`).
+        let guard = crate::environments::guard::Launch::for_session(&id, crate::environments::guard::Mode::ClaudeChat)?;
         let (settings_given, settings_applied, hook_url) = if login {
-            let (json, applied) = claude_login_settings();
+            let (json, applied) = claude_login_settings(guard.as_ref());
             (json, applied, None)
         } else {
-            let (file, applied, hook_url) = claude_settings_file(&id, true, &skills, None, notes.as_deref())?;
+            let (file, applied, hook_url) = claude_settings_file_with_guard(&id, true, &skills, None, notes.as_deref(), guard.as_ref())?;
             (file.to_string_lossy().into_owned(), applied, hook_url)
         };
         let read_only = read_only.unwrap_or(false);
@@ -837,7 +861,7 @@ pub async fn ensure_claude_session(
         // account's first start, before the CLI has made its `.claude.json`;
         // the chats after it get the setting.
         let copy_on_select = (!login).then(|| crate::claude::config::copy_on_select_before_chat(&account_path)).flatten();
-        let (args, envs, mut applied) = claude_launch::chat_args(&claude_launch::ChatStart {
+        let (args, mut envs, mut applied) = claude_launch::chat_args(&claude_launch::ChatStart {
             id: &id,
             account_path: &account_path,
             model: &model,
@@ -854,6 +878,9 @@ pub async fn ensure_claude_session(
             fresh_prompt,
             skill_args: &skills.args,
         });
+        if let Some(guard) = &guard {
+            envs.push((crate::environments::guard::URL_ENV, guard.url.clone()));
+        }
         if let (Some(t), Some(file)) = (&role, &instructions_file) {
             applied.extend(crate::library::layers_applied(t, &skills, &[], &file.display().to_string()));
         }
@@ -878,6 +905,7 @@ pub async fn ensure_claude_session(
             applied,
             skills_unhidden: 0,
             reserved,
+            guard,
         })
     })
     .await
@@ -911,6 +939,8 @@ pub async fn ensure_codex_session(
     // Built only if no process is running (see `spawn`).
     let bound = account_id.clone();
     spawn(id.clone(), &on, bound.as_deref(), attach, move || {
+        #[cfg(luna_test)]
+        crate::fake_cli::prefix(Provider::Codex, &account_path)?;
         if let Some(account_id) = &account_id {
             crate::accounts::still_the_account(&account_path, account_id)?;
         }
@@ -920,6 +950,7 @@ pub async fn ensure_codex_session(
             let applied = vec![crate::applied::Item::Account.with(format!("CODEX_HOME={account_path}"))];
             let describe = "login".into();
             return Ok(Launch {
+                guard: None,
                 provider: Provider::Codex,
                 account_sign_in: true,
                 cwd: folder,
@@ -1008,30 +1039,34 @@ pub async fn ensure_codex_session(
         }
         let copy_on_select = codex_launch::copy_on_select_as_read(read);
         let launch_folder = project_hooks.grants.launch_cwd().unwrap_or(&folder);
-        let (args, envs, mut applied) = codex_launch::chat_args(&codex_launch::ChatStart {
-            id: &id,
-            folder: launch_folder,
-            account_path: &account_path,
-            resume: resume.as_deref(),
-            trust,
-            project_hooks: project_hooks.grants.launch_state(),
-            own_windows_sandbox: crate::codex::config::windows_sandbox_set(&account_path),
-            worktree: worktree.unwrap_or(false),
-            model: chosen_model,
-            effort: &effort,
-            approval,
-            sandbox,
-            profile: modes.profile.as_deref(),
-            deny: modes.deny.as_deref(),
-            sandbox_path: modes.sandbox_path.as_deref(),
-            git_envs: &modes.git_envs,
-            mcp: mcp.as_ref().map(|(url, token)| (url.as_str(), token.as_str())),
-            prompt_for_spawn: mcp.is_some() && crate::codex::defaults::prompt_for_spawn(Some(approval), &account_path, &folder),
-            // Its status hooks post where a Claude Code chat's do.
-            hooks: hook_url.as_deref().zip(hook_curl.as_deref()),
-            skill_args: &skills.args,
-            copy_on_select,
-        });
+        let guard = crate::environments::guard::Launch::for_session(&id, crate::environments::guard::Mode::Codex)?;
+        let (args, envs, mut applied) = codex_launch::chat_args_with_guard(
+            &codex_launch::ChatStart {
+                id: &id,
+                folder: launch_folder,
+                account_path: &account_path,
+                resume: resume.as_deref(),
+                trust,
+                project_hooks: project_hooks.grants.launch_state(),
+                own_windows_sandbox: crate::codex::config::windows_sandbox_set(&account_path),
+                worktree: worktree.unwrap_or(false),
+                model: chosen_model,
+                effort: &effort,
+                approval,
+                sandbox,
+                profile: modes.profile.as_deref(),
+                deny: modes.deny.as_deref(),
+                sandbox_path: modes.sandbox_path.as_deref(),
+                git_envs: &modes.git_envs,
+                mcp: mcp.as_ref().map(|(url, token)| (url.as_str(), token.as_str())),
+                prompt_for_spawn: mcp.is_some() && crate::codex::defaults::prompt_for_spawn(Some(approval), &account_path, &folder),
+                // Its status hooks post where a Claude Code chat's do.
+                hooks: hook_url.as_deref().zip(hook_curl.as_deref()),
+                skill_args: &skills.args,
+                copy_on_select,
+            },
+            guard.as_ref(),
+        );
         applied.extend(crate::library::audience_applied(&skills));
         applied.extend(account_instructions);
         applied.extend(crate::library::skills_receipt(&skills, false));
@@ -1058,6 +1093,7 @@ pub async fn ensure_codex_session(
         }
         let describe = format!("model {} effort {effort} approval {approval} sandbox {sandbox}", model.as_deref().unwrap_or("default"));
         Ok(Launch {
+            guard,
             provider: Provider::Codex,
             account_sign_in: false,
             cwd: launch_folder.to_owned(),

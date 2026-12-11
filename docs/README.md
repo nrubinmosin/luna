@@ -19,6 +19,8 @@
 - [Power and shutdown-when-done](user-guide/power.md)
 - [Updates](user-guide/updates.md): Luna and the CLIs
 - [Settings](user-guide/settings.md): what each page holds and where it went
+- [Docker environments](user-guide/settings.md#environments): choosing a
+  target, updates, and [the Docker guard](user-guide/settings.md#docker-commands-in-an-environment)
 
 ## Architecture
 

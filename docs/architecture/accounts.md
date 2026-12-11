@@ -27,6 +27,20 @@
 
 ## An account is a folder
 
+Guest enumeration inspects candidate names under a held provider directory,
+skips unrelated or vanished entries, and records account identities without
+keeping their descriptors. Guest settings sync holds the parent and reopens
+one destination at a time under the usage hold and settings edit lock.
+It checks the device, inode and birth time and drains a provider-directory
+watch after reopening. Any removal, move-out, or move-in invalidates the
+snapshot, regardless of the reported spelling. Luna's account mutations
+invalidate earlier snapshots under the edit lock. A copy whose source or destination
+continuity cannot be proven through admission is skipped and logged.
+File reads and replacement use the held account directories without
+following links. An external rename after admission can change the name
+of the directory the copy writes to. The native sync path retains its
+existing link behavior.
+
 `<accounts root>/anthropic/<name>` (Claude Code, `CLAUDE_CONFIG_DIR`) or
 `<accounts root>/openai/<name>` (Codex, `CODEX_HOME`); default root
 `Documents/luna-accounts`, kept in Rust settings. A deletion holds the
@@ -34,6 +48,14 @@ folder to `boundary::account_in` first (neither the provider's folder nor
 the account's a link or junction, and inside the root once resolved), and
 the native window's is bound to the folder its question named, by path and
 identity on the drive (`account_identity`, `delete_account_checked`).
+
+The selected core lists, validates and changes its own accounts. A Docker
+core uses `<volume>/luna/accounts` regardless of any saved native override.
+Direct absolute paths for an account still have to name an account listed
+under that core's root. The settings editor checks and formats text on that
+core, and sign-in is an ordinary PTY start on the same core. The two
+providers keep their account layouts, login commands and identity checks.
+
 Create makes the account's folder through the provider's, opened as itself,
 and answers its identity with it (`CreatedAccount`): the first sign-in that
 follows is started only while the folder at that path, under the root in use,
@@ -334,7 +356,7 @@ at its next write.
 ## Shared settings (`account_settings/sync.rs`)
 
 A parent account per CLI; its settings file is copied onto the others (now,
-or at every launch). Claude Code's `settings.json` goes as it is written.
+or once at each core start). Claude Code's `settings.json` goes as it is written.
 Codex's `config.toml` keeps the receiving account's own `projects` (its
 trusted folders) and `hooks.state` (the hooks it trusted), and the merged
 file is parsed before it is written. Logins stay each account's own. A blank Codex parent is valid. A sync waits for processes only,

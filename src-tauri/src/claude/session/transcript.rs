@@ -6,7 +6,7 @@ use super::*;
 
 // Claude Code encodes a project cwd into a transcript folder name by replacing
 // every non-alphanumeric character with '-'.
-fn encode_project_dir(p: &str) -> String {
+pub(crate) fn encode_project_dir(p: &str) -> String {
     p.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 

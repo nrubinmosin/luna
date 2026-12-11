@@ -15,6 +15,8 @@ type Responder = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 
 #[derive(Default)]
 pub struct FakeHost {
+    session_paths: Mutex<crate::SessionPaths>,
+    revision: Mutex<Option<u64>>,
     answers: Mutex<HashMap<String, Value>>,
     failures: Mutex<HashMap<String, String>>,
     calls: Mutex<Vec<(String, Value)>>,
@@ -35,6 +37,20 @@ pub struct FakeHost {
 impl FakeHost {
     pub fn new() -> Arc<FakeHost> {
         Arc::new(FakeHost::default())
+    }
+
+    pub fn session_paths_as(&self, paths: crate::SessionPaths) {
+        *self.session_paths.lock().unwrap() = paths;
+    }
+
+    #[cfg(test)]
+    pub fn reconnect(&self, revision: u64) {
+        *self.revision.lock().unwrap() = Some(revision);
+    }
+
+    #[cfg(test)]
+    pub fn disconnect(&self) {
+        *self.revision.lock().unwrap() = None;
     }
 
     /// What `cmd` answers from now on; null when nothing was set.
@@ -111,11 +127,35 @@ impl FakeHost {
     /// at `offset`.
     pub fn output_at(&self, session: &str, data: &[u8], offset: Option<u64>) -> bool {
         let sink = self.outputs.lock().unwrap().get(session).cloned();
-        sink.is_some_and(|s| s.bytes(data, offset))
+        sink.is_some_and(|s| s.bytes_at(data, offset, self.attachment_revision()))
     }
 }
 
 impl Host for FakeHost {
+    fn attachment_revision(&self) -> Option<u64> {
+        *self.revision.lock().unwrap()
+    }
+
+    fn call_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Answer {
+        if self.attachment_revision() != revision {
+            return Box::pin(async { Err(crate::host::Attachment::CHANGED.into()) });
+        }
+        self.call(cmd, args)
+    }
+
+    fn send_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Result<(), String> {
+        if self.attachment_revision() != revision {
+            return Err(crate::host::Attachment::CHANGED.into());
+        }
+        self.send(cmd, args)
+    }
+    fn offers_environments(&self) -> bool {
+        self.answers.lock().unwrap().contains_key(crate::panels::cmd::ENVIRONMENT_LIST)
+    }
+
+    fn session_paths(&self) -> crate::SessionPaths {
+        *self.session_paths.lock().unwrap()
+    }
     fn read_text_file(self: Arc<Self>, path: String) -> Answer<crate::FileRead> {
         let answer = self.call(cmd::READ_TEXT_FILE, json!({ "path": path }));
         Box::pin(async move {
@@ -235,10 +275,45 @@ impl Scene {
         let host = FakeHost::new();
         host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::panels::demo::answer_all(&host);
+        if self.name == "settings-environments" {
+            host.answer(
+                crate::panels::cmd::ENVIRONMENT_LIST,
+                json!({
+                    "revision": 0, "activeId": null, "available": true, "canCreate": true,
+                    "environments": [{
+                        "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),
+                        "digest":format!("sha256:{}", "a".repeat(64)), "offeredDigest":format!("sha256:{}", "b".repeat(64))
+                    }],
+                }),
+            );
+        }
+        if self.name == "settings-environments-trouble" {
+            host.answer(
+                crate::panels::cmd::ENVIRONMENT_LIST,
+                json!({
+                    "revision": 0, "activeId": null, "available": true, "canCreate": true,
+                    "updateError":"The environment image signature is invalid.",
+                    "environments":[
+                        {"id":"ready","name":"work"},
+                        {"id":"retry","name":"sandbox","provisioning":"retryCreation"},
+                        {"id":"receipt","name":"archive","provisioning":"missingReceipt"},
+                    ],
+                }),
+            );
+        }
         if self.name.starts_with("accounts-editor-") {
             crate::panels::demo::account_editor(&host, self.name);
         }
         crate::dialogs::demo::answer_all(&host);
+        if self.name == "dialog-new-chat-guest-folder" {
+            host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+            host.answer(
+                cmd::FOLDER_CHILDREN,
+                json!({
+                    "path": "/work", "parent": "/", "entries": ["Project", "project"], "next": null
+                }),
+            );
+        }
         crate::viewer::demo::answer(&host, self.name);
         if matches!(self.name, "viewer-editor" | "viewer-binary-editor" | "settings-editor") {
             host.answer(crate::panels::cmd::WINDOW_PREFS, json!({ "editor": "code --reuse-window" }));

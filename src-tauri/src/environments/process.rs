@@ -1,0 +1,386 @@
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+pub(super) const SHORT: Duration = Duration::from_secs(15);
+const PIPE_MAX: usize = 1 << 20;
+const STDERR_MAX: usize = 16384;
+pub(super) const WELCOME_MAX: usize = 16384;
+#[cfg(all(windows, target_arch = "x86_64"))]
+// Docker Desktop uses this local endpoint for both VMM and WSL 2. Selecting
+// it directly keeps user contexts and DOCKER_HOST out of the trust decision.
+const PIPE: &str = "npipe:////./pipe/dockerDesktopLinuxEngine";
+
+pub(super) struct Docker {
+    exe: PathBuf,
+    config: PathBuf,
+    #[cfg(test)]
+    script: Option<Box<Script>>,
+}
+
+#[cfg(test)]
+type Script = dyn Fn(&[&str]) -> Result<Vec<u8>, String> + Send + Sync;
+
+pub(super) enum Input {
+    None,
+    Copy(Vec<u8>),
+    Hello(Vec<u8>),
+}
+
+impl Docker {
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    pub fn new(_config: PathBuf) -> Result<Self, String> {
+        Err("Docker environments need a Windows x64 host with Docker Desktop".into())
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn new(config: PathBuf) -> Result<Self, String> {
+        if let Some(why) = crate::elevation::refusal() {
+            return Err(why.into());
+        }
+        let exe = docker_exe()?;
+        Ok(Self {
+            exe,
+            config,
+            #[cfg(test)]
+            script: None,
+        })
+    }
+
+    pub fn command(&self, args: &[&str]) -> Result<Command, String> {
+        // Never load a CLI context, credentials, proxy settings or plugins
+        // from the user's Docker profile or the working project.
+        if !crate::held::Dir::open_itself(&self.config).and_then(|d| d.entries()).map_err(|e| e.to_string())?.is_empty() {
+            return Err("Luna's Docker configuration directory must be empty".into());
+        }
+        Ok(self.command_with_config(args))
+    }
+
+    fn command_with_config(&self, args: &[&str]) -> Command {
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let pipe = "unsupported";
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let pipe = PIPE;
+        let mut cmd = Command::new(&self.exe);
+        cmd.env_clear()
+            .current_dir(self.exe.parent().expect("installed Docker has a parent directory"))
+            .arg("--config")
+            .arg(&self.config)
+            .args(["--host", pipe])
+            .args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        cmd
+    }
+
+    #[cfg(all(windows, luna_test))]
+    pub fn fixture_command(&self, args: &[&str]) -> Command {
+        // Buildx needs the standard installation folders. The fixture
+        // runner supplies only these and its private scratch/profile paths.
+        let mut cmd = self.command_with_config(args);
+        for key in ["SystemRoot", "ProgramData", "ProgramFiles", "USERPROFILE", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd
+    }
+
+    #[cfg(test)]
+    pub fn scripted(script: impl Fn(&[&str]) -> Result<Vec<u8>, String> + Send + Sync + 'static) -> Self {
+        Self { exe: PathBuf::new(), config: PathBuf::new(), script: Some(Box::new(script)) }
+    }
+
+    pub fn run(&self, args: &[&str], input: Input, within: Duration) -> Result<Vec<u8>, String> {
+        self.run_admitted(args, input, within, || Ok(()))
+    }
+
+    pub fn run_admitted<G>(
+        &self,
+        args: &[&str],
+        input: Input,
+        within: Duration,
+        admit: impl FnOnce() -> Result<G, String>,
+    ) -> Result<Vec<u8>, String> {
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            drop(admit()?);
+            return script(args);
+        }
+        let mut cmd = self.command(args)?;
+        let (status, out, err) = capture_admitted(&mut cmd, input, within, admit)?;
+        if status.success() {
+            return Ok(out);
+        }
+        let message = String::from_utf8_lossy(&err);
+        let message: String = message.trim().chars().take(500).map(|c| if c.is_control() { ' ' } else { c }).collect();
+        Err(format!("docker {} failed ({status}): {message}", args[0]))
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn docker_exe() -> Result<PathBuf, String> {
+    use std::{os::windows::ffi::OsStringExt, sync::OnceLock};
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT_PATH},
+    };
+
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(exe) = EXE.get() {
+        return Ok(exe.clone());
+    }
+    // SAFETY: the OS allocates a terminated string on success. Free the
+    // allocation after copying it; do not honor a caller's ProgramFiles.
+    let path = unsafe {
+        let ptr = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT_PATH, None)
+            .map_err(|e| format!("cannot locate Program Files: {e}"))?;
+        let path = PathBuf::from(std::ffi::OsString::from_wide(ptr.as_wide()));
+        CoTaskMemFree(Some(ptr.0.cast()));
+        path
+    };
+    let path = installed_cli(path)?;
+    Ok(EXE.get_or_init(|| path).clone())
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn installed_cli(mut path: PathBuf) -> Result<PathBuf, String> {
+    use std::os::windows::fs::MetadataExt;
+    for part in ["Docker", "Docker", "resources", "bin", "docker.exe"] {
+        path.push(part);
+        let meta = path
+            .symlink_metadata()
+            .map_err(|_| "Luna requires the all-users Docker Desktop installation in Program Files (not the per-user installation)")?;
+        if meta.file_attributes() & 0x400 != 0 || (part == "docker.exe" && !meta.is_file()) {
+            return Err("Docker Desktop's CLI path contains a reparse point or is not a file".into());
+        }
+    }
+    Ok(path)
+}
+
+fn bounded(pipe: impl Read, max: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![];
+    pipe.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(io::Error::other("Docker output exceeded its limit"));
+    }
+    Ok(bytes)
+}
+
+fn first_response(mut pipe: impl Read, consumed: mpsc::Sender<()>) -> io::Result<Vec<u8>> {
+    let (kind, body) = match crate::ipc::read_frame_within(&mut pipe, WELCOME_MAX) {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(Vec::new()),
+        other => other?,
+    };
+    // EOF on the relay's stdin can close it while the core is still deciding
+    // whether to answer. Close only after the whole response has arrived.
+    let _ = consumed.send(());
+    let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+    bytes.push(kind);
+    bytes.extend(body);
+    bounded(pipe, 0)?;
+    Ok(bytes)
+}
+
+/// Drain both pipes concurrently. A short write, oversized output or
+/// deadline aborts and reaps this CLI child, never a guest/core PID.
+#[cfg(any(test, all(luna_test, windows)))]
+pub(super) fn capture(cmd: &mut Command, input: Input, within: Duration) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    capture_admitted(cmd, input, within, || Ok(()))
+}
+
+fn capture_admitted<G>(
+    cmd: &mut Command,
+    input: Input,
+    within: Duration,
+    admit: impl FnOnce() -> Result<G, String>,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    let start = Instant::now();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
+    }
+    cmd.stdin(if matches!(input, Input::None) { Stdio::null() } else { Stdio::piped() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Hold admission through spawn, never while waiting on Docker.
+    let admission = admit()?;
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let job = {
+        let assigned = crate::procs::KillJob::new().and_then(|job| {
+            job.assign(child.id())?;
+            Ok(job)
+        });
+        match assigned {
+            Ok(job) if crate::procs::resume(child.id()) => job,
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("cannot run Docker in a bounded Windows job".into());
+            }
+        }
+    };
+    drop(admission);
+    let (tx, rx) = mpsc::channel();
+    let out = child.stdout.take().unwrap();
+    let err = child.stderr.take().unwrap();
+    let stderr_tx = tx.clone();
+    std::thread::spawn(move || {
+        let _ = stderr_tx.send((1, bounded(err, STDERR_MAX)));
+    });
+    let stdout_tx = tx.clone();
+    let (consumed, first_output) = mpsc::channel();
+    let handshake = matches!(input, Input::Hello(_));
+    std::thread::spawn(move || {
+        let result = if handshake { first_response(out, consumed) } else { bounded(out, PIPE_MAX) };
+        let _ = stdout_tx.send((0, result));
+    });
+    let mut left = 2;
+    if let Input::Copy(bytes) | Input::Hello(bytes) = input {
+        let mut stdin = child.stdin.take().unwrap();
+        left += 1;
+        std::thread::spawn(move || {
+            let result = stdin.write_all(&bytes).map(|()| Vec::new());
+            if handshake && result.is_ok() {
+                let _ = first_output.recv_timeout(within.saturating_sub(start.elapsed()));
+            }
+            drop(stdin);
+            let _ = tx.send((2, result));
+        });
+    }
+    let result = (|| {
+        let mut pipes = [Vec::new(), Vec::new()];
+        let mut write_error = None;
+        for _ in 0..left {
+            let remaining = within.saturating_sub(start.elapsed());
+            let (idx, data) = rx.recv_timeout(remaining).map_err(|_| "Docker command did not finish in time".to_string())?;
+            if idx == 2 {
+                write_error = data.err();
+            } else {
+                pipes[idx] = data.map_err(|e| e.to_string())?;
+            }
+        }
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            if start.elapsed() >= within {
+                return Err("Docker command did not exit in time".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        if let Some(e) = write_error.filter(|_| status.success()) {
+            return Err(format!("Docker did not consume its complete input: {e}"));
+        }
+        let [out, err] = pipes;
+        Ok((status, out, err))
+    })();
+    #[cfg(windows)]
+    drop(job);
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn missing_program_files_cli_names_the_all_users_requirement() {
+        let program_files = tempfile::tempdir().unwrap();
+        let why = installed_cli(program_files.path().to_owned()).unwrap_err();
+        assert!(why.contains("all-users Docker Desktop installation in Program Files"));
+        assert!(why.contains("not the per-user installation"));
+    }
+
+    use super::*;
+
+    #[test]
+    fn welcome_is_bounded_and_only_one_frame_is_allowed() {
+        let frame = crate::ipc::encode(crate::ipc::RES, &serde_json::json!({ "id": 1 })).unwrap();
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(first_response(frame.as_slice(), tx).unwrap(), frame);
+        assert!(rx.try_recv().is_ok());
+
+        let (tx, _) = mpsc::channel();
+        assert!(first_response([frame.as_slice(), frame.as_slice()].concat().as_slice(), tx).is_err());
+        let (tx, _) = mpsc::channel();
+        let mut too_long = ((WELCOME_MAX + 1) as u32).to_le_bytes().to_vec();
+        too_long.push(crate::ipc::RES);
+        assert!(first_response(too_long.as_slice(), tx).is_err());
+        assert!(bounded(&b"abc"[..], 2).is_err());
+    }
+
+    #[cfg(windows)]
+    fn fixture_child(mode: &str, pid_file: &std::path::Path) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "--ignored", "--nocapture", "environments::process::tests::capture_child"])
+            .env("LUNA_CAPTURE_FIXTURE", mode)
+            .env("LUNA_CAPTURE_PID", pid_file);
+        cmd
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "spawned by the Windows bounded capture test"]
+    #[allow(clippy::zombie_processes)] // The supervisor must reap the descendant, not this exiting fixture.
+    fn capture_child() {
+        let Some(mode) = std::env::var_os("LUNA_CAPTURE_FIXTURE") else { return };
+        let file = PathBuf::from(std::env::var_os("LUNA_CAPTURE_PID").unwrap());
+        match mode.to_str().unwrap() {
+            "stdout" => {
+                let _ = io::stdout().write_all(&vec![b'A'; PIPE_MAX + 1]);
+            }
+            "stderr" => {
+                let _ = io::stderr().write_all(&vec![b'A'; STDERR_MAX + 1]);
+            }
+            "hold" => {
+                let _ = fixture_child("sleep", &file).spawn().unwrap();
+            }
+            "sleep" => {
+                std::fs::write(file, std::process::id().to_string()).unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            _ => panic!("unknown subprocess case"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fixture_caps_both_pipes_and_reaps_descendants_after_leader_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pipe-owner");
+        let deadline = Duration::from_secs(5);
+        for mode in ["stdout", "stderr"] {
+            let err = capture(&mut fixture_child(mode, &pid_file), Input::None, deadline).unwrap_err();
+            assert!(err.contains("exceeded its limit"), "{mode}: {err}");
+        }
+        let began = Instant::now();
+        let err = capture(&mut fixture_child("hold", &pid_file), Input::None, deadline).unwrap_err();
+        assert!(err.contains("did not finish in time"), "{err}");
+        assert!(began.elapsed() < deadline + Duration::from_secs(3));
+        let pid: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while crate::procs::alive(pid) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!crate::procs::alive(pid), "the descendant retaining the pipe outlived its job");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_docker_command_is_reaped_on_deadline() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("10");
+        let start = Instant::now();
+        assert!(capture(&mut command, Input::None, Duration::from_millis(100)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}

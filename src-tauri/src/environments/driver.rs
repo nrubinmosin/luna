@@ -1,0 +1,1365 @@
+use super::{
+    artifact::{self, VerifiedCore},
+    digest, hex, image,
+    process::{Docker, Input, SHORT, WELCOME_MAX},
+    store::{Entry, Store, DIRECTORY},
+    EnvironmentId, EnvironmentName, EnvironmentRecord, ImageDescriptor, FLAVOR, GUEST_ENV, GUEST_VOLUME, SUFFIX, VOLUME_PARENT,
+};
+use crate::ipc::{self, Hello, Req, Res, Welcome};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+#[path = "update_driver.rs"]
+mod update;
+
+const SOCKET: &str = "/var/run/docker.sock";
+const SEED: &str = "/luna-seed";
+const INITIALIZER: &str = "/usr/local/bin/init-volume.sh";
+const RECOVERY: &str = "Docker environment needs recovery: resource origin could not be proved; no automatic adoption";
+const WRONG_VOLUME: &str = "the Docker volume is not Luna's local environment volume";
+const REPLACED_VOLUME: &str = "the Docker environment volume was replaced";
+const OWNER: &str = "io.github.nrubinmosin.luna.environment";
+const FLAVOR_LABEL: &str = "io.github.nrubinmosin.luna.flavor";
+const ROLE: &str = "io.github.nrubinmosin.luna.role";
+const GUARD: &str = "no-new-privileges=true";
+const ENTRYPOINT: [&str; 3] = ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"];
+const TRANSFER: Duration = Duration::from_secs(120);
+
+pub(crate) struct Driver {
+    root: PathBuf,
+    docker: Docker,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum State {
+    Provisioning,
+    Recovery,
+    Stopped,
+    Running,
+}
+
+pub(crate) struct Inspection {
+    pub record: EnvironmentRecord,
+    pub state: State,
+}
+
+pub(crate) struct RelayCommand<'a> {
+    driver: &'a Driver,
+    id: EnvironmentId,
+}
+
+impl RelayCommand<'_> {
+    /// Do not expose a raw, deferred Command whose admission cannot be checked
+    /// again. The transport owns the returned child's pipes and lifetime.
+    pub(crate) fn start<T>(self, launch: impl FnOnce(Command) -> Result<T, String>) -> Result<T, String> {
+        launch(self.driver.relay_at_launch(&self.id)?)
+    }
+}
+
+impl Driver {
+    pub(crate) fn new() -> Result<Self, String> {
+        let root = crate::paths::data_dir();
+        let config = root.join(DIRECTORY).join("docker-config");
+        let docker = Docker::new(config.clone())?;
+        let _store = Store::open(&root)?;
+        crate::secret::private_dir(&config).map_err(|e| e.to_string())?;
+        Ok(Self { root, docker })
+    }
+
+    pub(crate) fn supported_engine() -> Result<(), String> {
+        let root = crate::paths::data_dir();
+        let dir = root.join(DIRECTORY);
+        let config = dir.join("docker-config");
+        let docker = Docker::new(config.clone())?;
+        // A probe does not take the registry lock or read its records.
+        crate::held::Dir::open_itself(&root).map_err(|e| e.to_string())?;
+        for path in [&dir, &config] {
+            crate::secret::private_dir(path).map_err(|e| e.to_string())?;
+        }
+        Engine::identify(&docker).map(drop)
+    }
+
+    /// The host registry can be listed even with Docker shut down.
+    pub(crate) fn list(&self) -> Result<Vec<EnvironmentRecord>, String> {
+        Ok(Store::open(&self.root)?.entries.into_iter().map(|e| e.record).collect())
+    }
+
+    pub(crate) fn registered() -> Result<Vec<EnvironmentRecord>, String> {
+        Ok(Store::snapshot(&crate::paths::data_dir())?.into_iter().map(|e| e.record).collect())
+    }
+
+    pub(crate) fn create(&self, name: EnvironmentName, image: &ImageDescriptor, core: &VerifiedCore) -> Result<EnvironmentRecord, String> {
+        self.provision(name, image, || core.bytes_for_copy())
+    }
+
+    fn provision(
+        &self,
+        name: EnvironmentName,
+        image: &ImageDescriptor,
+        bytes_for_copy: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<EnvironmentRecord, String> {
+        let mut store = Store::open(&self.root)?;
+        image::check_for_create(&store, image)?;
+        let engine = Engine::new(&self.docker)?;
+        let found = store.entries.iter().position(|e| e.record.name == name);
+        if let Some(i) = found {
+            let e = &store.entries[i];
+            engine.check_entry(e)?;
+            if e.recovery || e.update.is_some() {
+                return Err(RECOVERY.into());
+            }
+            if e.record.image_digest != image.digest || e.record.image_version != image.image_version {
+                return Err("this environment already has a different image; creation does not update it".into());
+            }
+            if e.ready {
+                engine.existing(e)?;
+                return Ok(e.record.clone());
+            }
+        }
+        let bytes = bytes_for_copy()?;
+        let core_hash = format!("{:x}", Sha256::digest(&bytes));
+        let i = match found {
+            Some(i) => {
+                if store.entries[i].core_hash != core_hash {
+                    return Err(
+                        "The Linux executable differs from the interrupted creation. Create a new environment with a different name."
+                            .into(),
+                    );
+                }
+                i
+            }
+            None => {
+                let volume = name.volume();
+                if engine.volume(&volume)?.is_some() || engine.container_named(&volume)?.is_some() {
+                    return Err(format!("Docker name {volume} is already in use"));
+                }
+                let image_id = engine.select_image(image)?;
+                let record = EnvironmentRecord {
+                    id: EnvironmentId::fresh(),
+                    name,
+                    engine_id: engine.id.clone(),
+                    volume,
+                    container_id: None,
+                    image_digest: image.digest.clone(),
+                    image_version: image.image_version,
+                };
+                store.entries.push(Entry {
+                    record,
+                    image_id,
+                    core_hash,
+                    volume_created: None,
+                    seed_id: None,
+                    seeded: false,
+                    seed_removed: false,
+                    ready: false,
+                    recovery: false,
+                    slot: None,
+                    named_core: false,
+                    maintenance: 0,
+                    update: None,
+                });
+                store.save()?;
+                store.entries.len() - 1
+            }
+        };
+        let mut e = store.entries[i].clone();
+        if e.volume_created.is_none() {
+            // Docker's create can return an existing volume's name. If the
+            // previous attempt left us without a receipt, labels prove nothing.
+            if engine.volume(&e.record.volume)?.is_some() {
+                return needs_recovery(&mut store, i);
+            }
+            let labels = labels(&e, "volume");
+            engine.run(&[
+                "volume",
+                "create",
+                "--driver",
+                "local",
+                "--label",
+                &labels[0],
+                "--label",
+                &labels[1],
+                "--label",
+                &labels[2],
+                &e.record.volume,
+            ])?;
+            e.volume_created = Some(engine.owned_volume(&e)?);
+            checkpoint(&mut store, i, &e)?;
+            interrupt("after-volume")?;
+        }
+        if e.seed_id.is_none() {
+            engine.owned_volume(&e)?;
+            let Some(holder) = engine.create_unclaimed(&e, image, true)? else {
+                return needs_recovery(&mut store, i);
+            };
+            e.seed_id = Some(holder);
+            checkpoint(&mut store, i, &e)?;
+        }
+        let holder = e.seed_id.clone().expect("a seed holder creation receipt was recorded");
+        if !e.seeded {
+            match engine.initialize(&e, &holder) {
+                Err(error) if matches!(error.as_str(), WRONG_VOLUME | REPLACED_VOLUME) => return needs_recovery(&mut store, i),
+                result => result?,
+            }
+            e.seeded = true;
+            checkpoint(&mut store, i, &e)?;
+        }
+        if e.record.container_id.is_none() {
+            match engine.pinned_volume(&e, &holder, true) {
+                Err(error) if matches!(error.as_str(), WRONG_VOLUME | REPLACED_VOLUME) => return needs_recovery(&mut store, i),
+                result => result?,
+            };
+            let Some(id) = engine.create_unclaimed(&e, image, false)? else {
+                return needs_recovery(&mut store, i);
+            };
+            e.record.container_id = Some(id);
+            checkpoint(&mut store, i, &e)?;
+            interrupt("after-create")?;
+        }
+        let id = e.record.container_id.as_deref().expect("a management container creation receipt was recorded");
+        // The management container now holds the mount. Never rediscover a
+        // cleanup target by name, even if a crash happened after removal.
+        match engine.pinned_volume(&e, id, false) {
+            Err(error) if matches!(error.as_str(), WRONG_VOLUME | REPLACED_VOLUME) => return needs_recovery(&mut store, i),
+            result => result?,
+        };
+        if !e.seed_removed {
+            if engine.has_container(&holder)? {
+                engine.pinned_volume(&e, &holder, true)?;
+                engine.run(&["container", "rm", &holder])?;
+            }
+            interrupt("after-seed-removal")?;
+            e.seed_removed = true;
+            checkpoint(&mut store, i, &e)?;
+        }
+        engine.start(&e)?;
+        let id = e.record.container_id.as_deref().unwrap();
+        engine.existing(&e)?;
+        engine.call(&["exec", "-i", "-u", "agent", id, "/usr/local/bin/install-core.sh", &e.core_hash], Input::Copy(bytes), TRANSFER)?;
+        interrupt("after-exe-install")?;
+        let welcome = engine.welcome(&e)?;
+        artifact::check_guest(&welcome)?;
+        if super::update::guest_supports(&e.record.id, &welcome) && engine.installer_supported(&e.image_id)? {
+            e.maintenance = welcome.maintenance;
+        }
+        e.ready = true;
+        store.entries[i] = e.clone();
+        store.save()?;
+        Ok(e.record)
+    }
+
+    pub(crate) fn inspect(&self, id: &EnvironmentId) -> Result<Inspection, String> {
+        let store = Store::open(&self.root)?;
+        let e = by_id(&store, id)?;
+        if e.recovery || e.update.is_some() {
+            return Ok(Inspection { record: e.record.clone(), state: State::Recovery });
+        }
+        let engine = Engine::new(&self.docker)?;
+        engine.check_entry(e)?;
+        let state = if e.ready {
+            engine.existing(e)?
+        } else {
+            if e.volume_created.is_some() {
+                engine.owned_volume(e)?;
+            }
+            if e.record.container_id.is_some() {
+                engine.existing(e)?;
+            }
+            State::Provisioning
+        };
+        Ok(Inspection { record: e.record.clone(), state })
+    }
+
+    pub(crate) fn ensure_running<G>(&self, id: &EnvironmentId, admit: impl FnOnce() -> Result<G, String>) -> Result<(), String> {
+        let store = Store::open(&self.root)?;
+        let e = ready(&store, id)?;
+        Engine::new(&self.docker)?.start_admitted(e, admit)
+    }
+
+    /// The caller owns the long-lived relay child's streams, deadline and
+    /// reaping. Creating a command does not start, install or replace a core.
+    pub(crate) fn relay_command(&self, id: &EnvironmentId) -> RelayCommand<'_> {
+        RelayCommand { driver: self, id: id.clone() }
+    }
+
+    #[cfg(all(luna_test, windows))]
+    pub(crate) fn fixture_relay(&self, id: &EnvironmentId, slow: bool) -> Result<Command, String> {
+        let inspected = self.inspect(id)?;
+        let id = inspected
+            .record
+            .container_id
+            .as_deref()
+            .filter(|_| inspected.state == State::Running)
+            .ok_or("The fixture container is not running")?;
+        let mut args = vec!["exec", "-i", "-u", "agent", id];
+        args.extend(if slow { &["/usr/bin/sleep", "12"][..] } else { &["/usr/bin/true"][..] });
+        self.docker.command(&args)
+    }
+
+    fn relay_at_launch(&self, id: &EnvironmentId) -> Result<Command, String> {
+        let store = Store::open(&self.root)?;
+        let e = ready(&store, id)?;
+        let engine = Engine::new(&self.docker)?;
+        if engine.existing(e)? != State::Running {
+            return Err("the Docker environment is stopped".into());
+        }
+        let (id, exe) = relay_target(e)?;
+        engine.check_current()?;
+        self.docker.command(&relay_args(id, &exe))
+    }
+
+    #[cfg(all(luna_test, windows))]
+    pub(super) fn test_welcome(&self, id: &EnvironmentId) -> Result<Welcome, String> {
+        // Exercise the same admission path as a deferred relay launch.
+        self.relay_at_launch(id)?;
+        let store = Store::open(&self.root)?;
+        Engine::new(&self.docker)?.welcome(ready(&store, id)?)
+    }
+
+    #[cfg(all(luna_test, windows))]
+    pub(super) fn test_stop_idle(&self, id: &EnvironmentId) -> Result<(), String> {
+        let store = Store::open(&self.root)?;
+        update::stop_old(&Engine::new(&self.docker)?, ready(&store, id)?)
+    }
+}
+
+fn interrupt(_point: &str) -> Result<(), String> {
+    #[cfg(luna_test)]
+    if std::env::var("LUNA_TEST_PROVISION_INTERRUPT").as_deref() == Ok(_point) {
+        return Err(format!("interrupted at {_point} checkpoint"));
+    }
+    Ok(())
+}
+
+fn checkpoint(store: &mut Store, i: usize, entry: &Entry) -> Result<(), String> {
+    store.entries[i] = entry.clone();
+    store.save()
+}
+
+fn needs_recovery<T>(store: &mut Store, i: usize) -> Result<T, String> {
+    store.entries[i].recovery = true;
+    store.save()?;
+    Err(RECOVERY.into())
+}
+
+fn by_id<'a>(store: &'a Store, id: &EnvironmentId) -> Result<&'a Entry, String> {
+    store.entries.iter().find(|e| e.record.id == *id).ok_or_else(|| "unknown Docker environment".into())
+}
+
+fn ready<'a>(store: &'a Store, id: &EnvironmentId) -> Result<&'a Entry, String> {
+    let entry = by_id(store, id)?;
+    if entry.recovery || entry.update.is_some() {
+        return Err(RECOVERY.into());
+    }
+    if !entry.ready {
+        return Err("Docker environment creation is incomplete".into());
+    }
+    Ok(entry)
+}
+
+struct Engine<'a> {
+    docker: &'a Docker,
+    id: String,
+}
+
+impl<'a> Engine<'a> {
+    fn new(docker: &'a Docker) -> Result<Self, String> {
+        Ok(Self { docker, id: Self::identify(docker)? })
+    }
+
+    fn identify(docker: &Docker) -> Result<String, String> {
+        let data = docker
+            .run(&["info", "--format", "{{json .}}"], Input::None, SHORT)
+            .map_err(|e| format!("Docker Desktop Linux engine unavailable: {e}"))?;
+        let info: Value = parse(&data)?;
+        let id = string(&info["ID"])?.to_owned();
+        // Validate the Desktop engine and volume layout shared by VMM and
+        // WSL 2. The daemon name and Linux kernel version are not identities.
+        if id.len() > 128
+            || info["OperatingSystem"] != "Docker Desktop"
+            || info["OSType"] != "linux"
+            || info["Architecture"] != "x86_64"
+            || info["DockerRootDir"] != VOLUME_PARENT.trim_end_matches("/volumes/")
+        {
+            return Err("unsupported Docker engine; use local Docker Desktop Linux x86-64 with /var/lib/docker".into());
+        }
+        Ok(id)
+    }
+
+    fn check_entry(&self, e: &Entry) -> Result<(), String> {
+        same_engine(&self.id, &e.record.engine_id)
+    }
+
+    fn check_current(&self) -> Result<(), String> {
+        same_engine(&Self::identify(self.docker)?, &self.id)
+    }
+
+    fn call(&self, args: &[&str], input: Input, within: Duration) -> Result<Vec<u8>, String> {
+        self.check_current()?;
+        self.docker.run(args, input, within)
+    }
+
+    fn run(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        self.call(args, Input::None, SHORT)
+    }
+
+    fn inspect(&self, kind: &str, id: &str) -> Result<Value, String> {
+        parse(&self.run(&[kind, "inspect", "--format", "{{json .}}", id])?)
+    }
+
+    fn select_image(&self, image: &ImageDescriptor) -> Result<String, String> {
+        let reference = image.reference();
+        #[cfg(luna_test)]
+        let local = image.local;
+        #[cfg(not(luna_test))]
+        let local = false;
+        let found = self.inspect("image", &reference);
+        let info = match found {
+            Err(_) if !local => {
+                self.call(&["image", "pull", "--platform", image.platform, &reference], Input::None, Duration::from_secs(300))
+                    .map_err(|error| format!("could not pull the authenticated environment image {reference}: {error}"))?;
+                self.inspect("image", &reference)?
+            }
+            other => other?,
+        };
+        let id = string(&info["Id"])?;
+        if !digest(id)
+            || info["Os"] != "linux"
+            || info["Architecture"] != "amd64"
+            || !empty(&info["Config"]["Volumes"])
+            || if local { id != reference } else { !has(&info["RepoDigests"], &reference) }
+        {
+            return Err("Docker did not resolve the expected Linux environment image".into());
+        }
+        Ok(id.to_owned())
+    }
+
+    fn installer_supported(&self, image_id: &str) -> Result<bool, String> {
+        let info = self.inspect("image", image_id)?;
+        Ok(info["Id"] == image_id && info["Config"]["Labels"][super::update::INSTALLER_LABEL] == super::update::INSTALLER_VERSION)
+    }
+
+    fn volume(&self, name: &str) -> Result<Option<Value>, String> {
+        let found = self.run(&["volume", "ls", "--filter", &format!("name=^{name}$"), "--format", "{{.Name}}"])?;
+        let found = std::str::from_utf8(&found).map_err(|e| e.to_string())?.trim();
+        if found.is_empty() {
+            Ok(None)
+        } else if found == name {
+            self.inspect("volume", name).map(Some)
+        } else {
+            Err("unexpected volume list from Docker".into())
+        }
+    }
+
+    fn owned_volume(&self, e: &Entry) -> Result<String, String> {
+        self.check_entry(e)?;
+        let volume = self.volume(&e.record.volume)?.ok_or("the Docker environment volume is absent")?;
+        verify_volume(e, &volume)
+    }
+
+    fn container_named(&self, name: &str) -> Result<Option<String>, String> {
+        let found = self.run(&["container", "ls", "--all", "--no-trunc", "--filter", &format!("name=^/{name}$"), "--format", "{{.ID}}"])?;
+        let found = std::str::from_utf8(&found).map_err(|e| e.to_string())?.trim();
+        if found.is_empty() {
+            Ok(None)
+        } else if hex(found, 64) {
+            Ok(Some(found.into()))
+        } else {
+            Err("unexpected container list from Docker".into())
+        }
+    }
+
+    fn container(&self, e: &Entry, id: &str, seed: bool) -> Result<State, String> {
+        let c = self.inspect("container", id)?;
+        verify_container(e, id, seed, &c)
+    }
+
+    fn has_container(&self, id: &str) -> Result<bool, String> {
+        let out = self.run(&["container", "ls", "--all", "--no-trunc", "--filter", &format!("id={id}"), "--format", "{{.ID}}"])?;
+        match std::str::from_utf8(&out).map_err(|e| e.to_string())?.trim() {
+            "" => Ok(false),
+            found if found == id => Ok(true),
+            _ => Err("unexpected container ID from Docker".into()),
+        }
+    }
+
+    // The only proof of origin is the full ID returned by our create call.
+    // A name lookup may veto creation, but never supplies a receipt.
+    fn create_unclaimed(&self, e: &Entry, image: &ImageDescriptor, seed: bool) -> Result<Option<String>, String> {
+        let name = container_name(e, seed);
+        if self.container_named(&name)?.is_some() {
+            return Ok(None);
+        }
+        match self.create_container(e, image, seed) {
+            Ok(id) => Ok(Some(id)),
+            // A name may have appeared after lookup, or create may have
+            // succeeded without returning a receipt (for example on timeout).
+            Err(error) => match self.container_named(&name) {
+                Ok(Some(_)) => Ok(None),
+                _ => Err(error),
+            },
+        }
+    }
+
+    fn pinned_volume(&self, e: &Entry, id: &str, seed: bool) -> Result<State, String> {
+        self.check_entry(e)?;
+        self.container(e, id, seed)?;
+        self.owned_volume(e)?;
+        // A stopped container keeps a volume reference too. If it was removed
+        // during inspection, do not act on what a new name now points to.
+        self.container(e, id, seed)
+    }
+
+    fn existing(&self, e: &Entry) -> Result<State, String> {
+        let id = e.record.container_id.as_deref().ok_or("the Docker environment container has not been created")?;
+        self.pinned_volume(e, id, false)
+    }
+
+    fn start(&self, e: &Entry) -> Result<(), String> {
+        self.start_admitted(e, || Ok(()))
+    }
+
+    fn start_admitted<G>(&self, e: &Entry, admit: impl FnOnce() -> Result<G, String>) -> Result<(), String> {
+        if self.existing(e)? == State::Stopped {
+            self.check_current()?;
+            self.docker.run_admitted(&["container", "start", e.record.container_id.as_deref().unwrap()], Input::None, SHORT, admit)?;
+            if self.existing(e)? != State::Running {
+                return Err("the Docker environment did not stay running".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn create_container(&self, e: &Entry, image: &ImageDescriptor, seed: bool) -> Result<String, String> {
+        let name = container_name(e, seed);
+        let labels = labels(e, if seed { "seed" } else { "container" });
+        let root = e.record.root();
+        let volume = format!("type=volume,source={},target={},volume-nocopy", e.record.volume, if seed { SEED } else { &root });
+        let mut args = vec![
+            "container",
+            "create",
+            "--pull",
+            "never",
+            "--platform",
+            super::PLATFORM,
+            "--name",
+            &name,
+            "--label",
+            &labels[0],
+            "--label",
+            &labels[1],
+            "--label",
+            &labels[2],
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            GUARD,
+            "--ipc",
+            "private",
+            "--cgroupns",
+            "private",
+            "--runtime",
+            "runc",
+            "--mount",
+            &volume,
+        ];
+        let home = format!("HOME={root}/home");
+        let work = format!("{root}/work");
+        let guest = format!("{GUEST_ENV}={}", e.record.id.as_str());
+        let guest_volume = format!("{GUEST_VOLUME}={root}");
+        let socket = format!("type=bind,source={SOCKET},target={SOCKET}");
+        if seed {
+            args.extend([
+                "--network",
+                "none",
+                "--read-only",
+                "--entrypoint",
+                INITIALIZER,
+                "--user",
+                "0:0",
+                "--cap-add",
+                "CHOWN",
+                "--cap-add",
+                "DAC_OVERRIDE",
+            ]);
+        } else {
+            args.extend([
+                "--network",
+                "bridge",
+                "--user",
+                "agent",
+                "--group-add",
+                "0",
+                "--env",
+                &home,
+                "--env",
+                &guest,
+                "--env",
+                &guest_volume,
+                "--workdir",
+                &work,
+                "--mount",
+                &socket,
+            ]);
+            // The test harness keeps the core's startup CLI refresh offline.
+            #[cfg(luna_test)]
+            if crate::fake_cli::offline_requested() {
+                args.extend(["--env", "LUNA_FAKE_CLI=1"]);
+            }
+        }
+        let reference = image.reference();
+        args.push(&reference);
+        let bytes = self.run(&args)?;
+        let id = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?.trim();
+        if !hex(id, 64) {
+            return Err("Docker did not return a container ID".into());
+        }
+        Ok(id.into())
+    }
+
+    fn initialize(&self, e: &Entry, id: &str) -> Result<(), String> {
+        let state = self.pinned_volume(e, id, true)?;
+        let before = self.inspect("container", id)?;
+        if before["State"]["Status"] == "exited" && before["State"]["ExitCode"] == 0 {
+            return Ok(());
+        }
+        let args: &[&str] = if state == State::Running { &["container", "wait", id] } else { &["container", "start", "-a", id] };
+        self.call(args, Input::None, TRANSFER)?;
+        self.pinned_volume(e, id, true)?;
+        let after = self.inspect("container", id)?;
+        if after["State"]["Status"] != "exited" || after["State"]["ExitCode"] != 0 {
+            return Err("the Docker environment volume initializer failed".into());
+        }
+        Ok(())
+    }
+
+    fn welcome(&self, e: &Entry) -> Result<Welcome, String> {
+        self.welcome_mode(e, false)
+    }
+
+    fn welcome_mode(&self, e: &Entry, probe: bool) -> Result<Welcome, String> {
+        if self.existing(e)? != State::Running {
+            return Err("the Docker environment is not running".into());
+        }
+        let (id, exe) = relay_target(e)?;
+        let mut bytes = vec![];
+        let hello = Hello {
+            proto: ipc::PROTO,
+            role: if probe { "environment-probe" } else { "ctl" }.into(),
+            fingerprint: None,
+            version: None,
+            guest: None,
+        };
+        let req = Req { id: 1, cmd: "hello".into(), args: serde_json::to_value(hello).map_err(|e| e.to_string())? };
+        ipc::send(&mut bytes, ipc::REQ, &req).map_err(|e| e.to_string())?;
+        let mut args = relay_args(id, &exe);
+        if probe {
+            args[6] = "relay-check";
+        }
+        let response = self.call(&args, Input::Hello(bytes), Duration::from_secs(25))?;
+        let mut input = response.as_slice();
+        let (kind, body) = ipc::read_frame_within(&mut input, WELCOME_MAX).map_err(|e| e.to_string())?;
+        let res: Res = parse(&body)?;
+        if kind != ipc::RES || res.id != req.id || res.err.is_some() || !input.is_empty() {
+            return Err("the guest relay did not return a valid Welcome".into());
+        }
+        let welcome: Welcome =
+            serde_json::from_value(res.ok.ok_or("the guest relay did not return a Welcome")?).map_err(|e| e.to_string())?;
+        if welcome.refused.is_some() {
+            return Err("the guest core refused to run as the environment user".into());
+        }
+        Ok(welcome)
+    }
+}
+
+fn same_engine(actual: &str, expected: &str) -> Result<(), String> {
+    if actual != expected {
+        return Err("the Docker Desktop engine changed; refusing to use this environment".into());
+    }
+    Ok(())
+}
+
+fn relay_target(e: &Entry) -> Result<(&str, String), String> {
+    let exe = if e.named_core { format!("luna-{}", e.core_hash) } else { "luna".into() };
+    Ok((e.record.container_id.as_deref().ok_or("missing Docker container ID")?, format!("{}/luna/{exe}", e.record.root())))
+}
+
+fn relay_args<'a>(id: &'a str, exe: &'a str) -> [&'a str; 7] {
+    ["exec", "-i", "-u", "agent", id, exe, "relay"]
+}
+
+fn parse<T: DeserializeOwned>(data: &[u8]) -> Result<T, String> {
+    serde_json::from_slice(data).map_err(|e| format!("invalid Docker response: {e}"))
+}
+
+fn string(value: &Value) -> Result<&str, String> {
+    value.as_str().filter(|s| !s.is_empty()).ok_or_else(|| "missing Docker metadata".into())
+}
+
+fn empty(v: &Value) -> bool {
+    v.is_null() || v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(serde_json::Map::is_empty)
+}
+
+fn has(v: &Value, expected: &str) -> bool {
+    v.as_array().is_some_and(|values| values.iter().any(|x| x == expected))
+}
+
+fn labels(e: &Entry, role: &str) -> [String; 3] {
+    [format!("{OWNER}={}", e.record.id.as_str()), format!("{FLAVOR_LABEL}={FLAVOR}"), format!("{ROLE}={role}")]
+}
+
+fn owned(e: &Entry, labels: &Value, role: &str) -> bool {
+    labels[OWNER] == e.record.id.as_str() && labels[FLAVOR_LABEL] == FLAVOR && labels[ROLE] == role
+}
+
+fn verify_volume(e: &Entry, v: &Value) -> Result<String, String> {
+    if v["Name"] != e.record.volume
+        || !owned(e, &v["Labels"], "volume")
+        || v["Driver"] != "local"
+        || v["Scope"] != "local"
+        || !empty(&v["Options"])
+        || v["Mountpoint"] != e.record.root()
+    {
+        return Err(WRONG_VOLUME.into());
+    }
+    let created = string(&v["CreatedAt"])?;
+    if e.volume_created.as_deref().is_some_and(|expected| created != expected) {
+        return Err(REPLACED_VOLUME.into());
+    }
+    Ok(created.into())
+}
+
+fn container_name(e: &Entry, seed: bool) -> String {
+    if seed {
+        format!("luna-seed-{}{SUFFIX}", e.record.id.as_str())
+    } else if let Some(slot) = &e.slot {
+        format!("luna-env-{}{SUFFIX}", slot)
+    } else {
+        e.record.volume.clone()
+    }
+}
+
+fn initializer_caps(value: &Value) -> bool {
+    let Some(caps) = value.as_array().filter(|caps| caps.len() == 2) else { return false };
+    ["CHOWN", "DAC_OVERRIDE"]
+        .into_iter()
+        .all(|need| caps.iter().any(|cap| cap.as_str().is_some_and(|cap| cap.strip_prefix("CAP_").unwrap_or(cap) == need)))
+}
+
+fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State, String> {
+    let cfg = &c["Config"];
+    let host = &c["HostConfig"];
+    let root = e.record.root();
+    let role = if seed { "seed" } else { "container" };
+    let network = if seed { "none" } else { "bridge" };
+    let user = if seed { "0:0" } else { "agent" };
+    let entry = if seed { serde_json::json!([INITIALIZER]) } else { serde_json::json!(ENTRYPOINT) };
+    let caps_and_groups = if seed {
+        initializer_caps(&host["CapAdd"]) && empty(&host["GroupAdd"])
+    } else {
+        empty(&host["CapAdd"]) && host["GroupAdd"] == serde_json::json!(["0"])
+    };
+    if c["Id"] != id
+        || c["Name"] != format!("/{}", container_name(e, seed))
+        || c["Image"] != e.image_id
+        || !owned(e, &cfg["Labels"], role)
+        || cfg["User"] != user
+        || !record_image_reference(e, &cfg["Image"])
+        || cfg["Entrypoint"] != entry
+        || !empty(&cfg["Cmd"])
+        || !empty(&cfg["Volumes"])
+        || cfg["Tty"] != false
+        || cfg["OpenStdin"] != false
+        || host["Privileged"] != false
+        || host["CapDrop"] != serde_json::json!(["ALL"])
+        || host["SecurityOpt"] != serde_json::json!([GUARD])
+        || !caps_and_groups
+        || host["ReadonlyRootfs"] != seed
+        || host["NetworkMode"] != network
+        || host["IpcMode"] != "private"
+        || host["CgroupnsMode"] != "private"
+        || host["Runtime"] != "runc"
+        || !["PidMode", "UTSMode", "UsernsMode"].into_iter().all(|k| host[k] == "")
+        || !["Binds", "VolumesFrom", "Devices", "DeviceRequests", "DeviceCgroupRules", "PortBindings", "Tmpfs", "Sysctls"]
+            .into_iter()
+            .all(|k| empty(&host[k]))
+        || host["PublishAllPorts"] != false
+        || host["AutoRemove"] != false
+        || host["RestartPolicy"]["Name"] != "no"
+    {
+        return Err("Docker container identity, image or confinement differs from Luna's configuration".into());
+    }
+    if !seed
+        && (cfg["WorkingDir"] != format!("{root}/work")
+            || !environment(&cfg["Env"], "HOME", &format!("{root}/home"))
+            || !environment(&cfg["Env"], GUEST_ENV, e.record.id.as_str())
+            || !environment(&cfg["Env"], GUEST_VOLUME, &root))
+    {
+        return Err("the Docker container's guest workspace differs from Luna's configuration".into());
+    }
+    let mounts = c["Mounts"].as_array().ok_or("Docker returned no mount list")?;
+    let destination = if seed { SEED } else { &root };
+    let no_copy = host["Mounts"].as_array().is_some_and(|mounts| {
+        mounts.iter().any(|m| {
+            m["Type"] == "volume" && m["Source"] == e.record.volume && m["Target"] == destination && m["VolumeOptions"]["NoCopy"] == true
+        })
+    });
+    let volume = |m: &Value| {
+        m["Type"] == "volume"
+            && m["Name"] == e.record.volume
+            && m["Driver"] == "local"
+            && m["Source"] == root
+            && m["Destination"] == destination
+            && m["RW"] == true
+    };
+    let socket = |m: &Value| {
+        m["Type"] == "bind"
+            && matches!(m["Source"].as_str(), Some(SOCKET | "/run/host-services/docker.proxy.sock"))
+            && m["Destination"] == SOCKET
+            && m["RW"] == true
+            && m["Propagation"] == "rprivate"
+    };
+    if !no_copy || mounts.len() != if seed { 1 } else { 2 } || !mounts.iter().any(volume) || (!seed && !mounts.iter().any(socket)) {
+        return Err("Docker container mounts differ from Luna's configuration".into());
+    }
+    match (c["State"]["Status"].as_str(), c["State"]["Running"].as_bool()) {
+        (Some("created" | "exited"), Some(false)) => Ok(State::Stopped),
+        (Some("running"), Some(true)) => Ok(State::Running),
+        _ => Err("the Docker environment is not in a startable or running state".into()),
+    }
+}
+
+fn record_image_reference(e: &Entry, reference: &Value) -> bool {
+    let Some(reference) = reference.as_str() else { return false };
+    #[cfg(luna_test)]
+    {
+        if e.record.image_version == 0 {
+            return reference == e.image_id;
+        }
+        if let Some((repo, hash)) = reference.split_once('@') {
+            if repo.strip_prefix("127.0.0.1:").and_then(|s| s.strip_suffix("/env-luna")).and_then(|s| s.parse::<u16>().ok()).is_some() {
+                return hash == e.record.image_digest;
+            }
+        }
+    }
+    reference == format!("{}@{}", super::REPOSITORY, e.record.image_digest)
+}
+
+fn environment(list: &Value, key: &str, value: &str) -> bool {
+    let mut matched = list.as_array().into_iter().flatten().filter_map(|s| s.as_str()?.split_once('=')).filter(|(k, _)| *k == key);
+    matched.next() == Some((key, value)) && matched.next().is_none()
+}
+
+#[cfg(test)]
+pub(super) fn test_creation_entry(name: &str) -> Entry {
+    tests::entry(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    pub(super) fn entry(name: &str) -> Entry {
+        let name = EnvironmentName::try_from(name.to_owned()).unwrap();
+        Entry {
+            record: EnvironmentRecord {
+                id: EnvironmentId::fresh(),
+                volume: name.volume(),
+                name,
+                engine_id: "desktop-1".into(),
+                container_id: None,
+                image_digest: format!("sha256:{}", "a".repeat(64)),
+                image_version: 1,
+            },
+            volume_created: None,
+            seed_id: None,
+            seeded: false,
+            seed_removed: false,
+            ready: false,
+            recovery: false,
+            slot: None,
+            named_core: false,
+            maintenance: 0,
+            update: None,
+            image_id: format!("sha256:{}", "b".repeat(64)),
+            core_hash: "c".repeat(64),
+        }
+    }
+
+    fn label_values(e: &Entry, role: &str) -> Value {
+        json!({ (OWNER): e.record.id.as_str(), (FLAVOR_LABEL): FLAVOR, (ROLE): role })
+    }
+
+    pub(super) fn volume(e: &Entry) -> Value {
+        json!({
+            "Name": e.record.volume, "Labels": label_values(e, "volume"), "Driver": "local", "Scope": "local",
+            "Options": null, "Mountpoint": e.record.root(), "CreatedAt": "2026-12-10T00:00:00Z",
+        })
+    }
+
+    pub(super) fn container_fixture(e: &Entry, id: &str, seed: bool, running: bool) -> Value {
+        let root = e.record.root();
+        let destination = if seed { SEED } else { &root };
+        let mut c = json!({
+            "Id": id, "Image": e.image_id, "Name": format!("/{}", container_name(e, seed)),
+            "Config": { "Image": format!("{}@{}", super::super::REPOSITORY, e.record.image_digest), "Labels": label_values(e, if seed {"seed"} else {"container"}),
+                "User": "agent", "Entrypoint": ENTRYPOINT, "Tty": false, "OpenStdin": false,
+                "WorkingDir": format!("{root}/work"),
+                "Env": [format!("HOME={root}/home"), format!("{GUEST_ENV}={}", e.record.id.as_str()), format!("{GUEST_VOLUME}={root}")] },
+            "HostConfig": { "Privileged": false, "CapDrop": ["ALL"], "SecurityOpt": [GUARD], "GroupAdd": ["0"], "NetworkMode": "bridge",
+                "IpcMode": "private", "CgroupnsMode": "private", "Runtime": "runc", "PidMode": "", "UTSMode": "", "UsernsMode": "",
+                "PublishAllPorts": false, "AutoRemove": false, "RestartPolicy": {"Name": "no"}, "ReadonlyRootfs": seed,
+                "Mounts": [{"Type":"volume","Source":e.record.volume,"Target":destination,"VolumeOptions":{"NoCopy":true}}] },
+            "Mounts": [
+                { "Type": "volume", "Name": e.record.volume, "Driver": "local", "Source": root, "Destination": destination, "RW": true },
+            ],
+            "State": { "Status": if running {"running"} else {"created"}, "Running": running },
+        });
+        if seed {
+            c["Config"]["User"] = json!("0:0");
+            c["Config"]["Entrypoint"] = json!([INITIALIZER]);
+            c["HostConfig"]["NetworkMode"] = json!("none");
+            c["HostConfig"]["GroupAdd"] = Value::Null;
+            c["HostConfig"]["CapAdd"] = json!(["CAP_CHOWN", "CAP_DAC_OVERRIDE"]);
+        } else {
+            c["Mounts"].as_array_mut().unwrap().push(json!({
+                "Type": "bind", "Source": "/run/host-services/docker.proxy.sock", "Destination": SOCKET,
+                "RW": true, "Propagation": "rprivate",
+            }));
+        }
+        c
+    }
+
+    pub(super) fn engine_fixture(id: &str) -> Value {
+        json!({"ID": id, "OperatingSystem": "Docker Desktop", "OSType": "linux", "Architecture": "x86_64", "DockerRootDir": "/var/lib/docker"})
+    }
+
+    #[test]
+    fn desktop_linux_engine_pin_is_independent_of_the_backend_kernel_and_hostname() {
+        fn identify(info: Value) -> Result<String, String> {
+            let docker = Docker::scripted(move |args| {
+                assert_eq!(args, ["info", "--format", "{{json .}}"]);
+                Ok(info.to_string().into_bytes())
+            });
+            Engine::new(&docker).map(|engine| engine.id)
+        }
+
+        for (id, kernel) in [("vmm-engine", "7.0.14-linuxkit"), ("wsl-engine", "6.18.33.2-microsoft-standard-WSL2")] {
+            let mut info = engine_fixture(id);
+            info["KernelVersion"] = json!(kernel);
+            info["Name"] = json!("docker-desktop");
+            assert_eq!(identify(info.clone()).unwrap(), id);
+            info["Name"] = json!("different-hostname");
+            assert_eq!(identify(info).unwrap(), id);
+        }
+        for (key, wrong) in [
+            ("OperatingSystem", "Debian GNU/Linux"),
+            ("OSType", "windows"),
+            ("Architecture", "aarch64"),
+            ("DockerRootDir", "/other/var/lib/docker"),
+            ("ID", ""),
+        ] {
+            let mut info = engine_fixture("desktop");
+            info[key] = json!(wrong);
+            assert!(identify(info).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn seed_capabilities_match_the_daemons_canonical_names() {
+        assert!(initializer_caps(&json!(["CAP_DAC_OVERRIDE", "CAP_CHOWN"])));
+        assert!(initializer_caps(&json!(["CHOWN", "DAC_OVERRIDE"])));
+        assert!(!initializer_caps(&json!(["CAP_CHOWN", "CAP_SYS_ADMIN"])));
+        assert!(!initializer_caps(&json!(["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_SYS_ADMIN"])));
+    }
+
+    #[test]
+    fn management_container_requires_both_startup_markers_for_the_same_volume() {
+        let e = entry("work");
+        let id = "d".repeat(64);
+        let config = container_fixture(&e, &id, false, false);
+        assert_eq!(verify_container(&e, &id, false, &config), Ok(State::Stopped));
+        for key in [GUEST_ENV, GUEST_VOLUME] {
+            let mut bad = config.clone();
+            let env = bad["Config"]["Env"].as_array_mut().unwrap();
+            env.retain(|v| !v.as_str().unwrap().starts_with(&format!("{key}=")));
+            assert!(verify_container(&e, &id, false, &bad).is_err());
+            bad["Config"]["Env"].as_array_mut().unwrap().push(json!(format!("{key}=/elsewhere")));
+            assert!(verify_container(&e, &id, false, &bad).is_err());
+        }
+    }
+
+    fn resume_volume(e: &mut Entry, root: &std::path::Path) -> ImageDescriptor {
+        e.volume_created = Some(verify_volume(e, &volume(e)).unwrap());
+        e.core_hash = format!("{:x}", Sha256::digest(b"core"));
+        let mut store = Store::open(root).unwrap();
+        store.entries.push(e.clone());
+        store.save().unwrap();
+        ImageDescriptor::from_verified_manifest(super::super::REPOSITORY, &e.record.image_digest, 1, super::super::PLATFORM).unwrap()
+    }
+
+    #[test]
+    fn cancellation_during_inspection_never_starts_the_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = entry("work");
+        let id = "e".repeat(64);
+        e.record.container_id = Some(id.clone());
+        e.seed_id = Some("d".repeat(64));
+        e.seeded = true;
+        e.seed_removed = true;
+        e.ready = true;
+        resume_volume(&mut e, tmp.path());
+        let guest = crate::corelink::GuestLink::new(e.record.id.clone());
+        let inspecting = guest.clone();
+        let fixture = e.clone();
+        let docker = Docker::scripted(move |args| match args {
+            ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
+            ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
+            ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
+            ["container", "inspect", ..] => {
+                inspecting.close();
+                Ok(container_fixture(&fixture, &id, false, false).to_string().into_bytes())
+            }
+            _ => panic!("a canceled inspection must not send {args:?}"),
+        });
+        let driver = Driver { root: tmp.path().to_owned(), docker };
+        assert_eq!(driver.ensure_running(&e.record.id, || guest.admit_start()).unwrap_err(), "the environment was detached");
+    }
+
+    #[test]
+    fn replacement_between_lookup_and_pin_is_never_written() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = entry("work");
+        let image = resume_volume(&mut e, tmp.path());
+        let holder = "d".repeat(64);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&probes);
+        let fixture = e.clone();
+        let registry = tmp.path().join(DIRECTORY).join("registry.json");
+        let docker = Docker::scripted(move |args| match args {
+            ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
+            ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
+            ["volume", "inspect", ..] => {
+                let mut v = volume(&fixture);
+                if count.fetch_add(1, Ordering::Relaxed) != 0 {
+                    v["CreatedAt"] = json!("2026-12-10T00:01:00Z");
+                }
+                Ok(v.to_string().into_bytes())
+            }
+            ["container", "ls", ..] => Ok(Vec::new()),
+            ["container", "create", ..] => {
+                assert!(args.contains(&format!("type=volume,source={},target={SEED},volume-nocopy", fixture.record.volume).as_str()));
+                assert!(!args.iter().any(|arg| arg.contains(SOCKET)));
+                assert!(!args.iter().any(|arg| arg.starts_with("LUNA_CONTAINER_CREATION")));
+                Ok(holder.as_bytes().to_vec())
+            }
+            ["container", "inspect", ..] => {
+                let saved: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+                assert_eq!(saved["entries"][0]["seed_id"], holder);
+                Ok(container_fixture(&fixture, &holder, true, false).to_string().into_bytes())
+            }
+            _ => panic!("unexpected Docker call, replacement must not be changed: {args:?}"),
+        });
+        let d = Driver { root: tmp.path().to_owned(), docker };
+        assert_eq!(d.provision(e.record.name.clone(), &image, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+        assert_eq!(d.inspect(&e.record.id).unwrap().state, State::Recovery);
+    }
+
+    #[test]
+    fn a_lookalike_with_the_replayed_legacy_nonce_is_never_adopted() {
+        for seed in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut e = entry("work");
+            let holder = "d".repeat(64);
+            if !seed {
+                e.seed_id = Some(holder.clone());
+                e.seeded = true;
+            }
+            let image = resume_volume(&mut e, tmp.path());
+            let fixture = e.clone();
+            let lookalike = "e".repeat(64);
+            let mut matching = container_fixture(&fixture, &lookalike, seed, false);
+            let legacy_nonce = if seed { "1" } else { "2" }.repeat(32);
+            matching["Config"]["Env"].as_array_mut().unwrap().push(json!(format!("LUNA_CONTAINER_CREATION={legacy_nonce}")));
+            assert_eq!(verify_container(&fixture, &lookalike, seed, &matching).unwrap(), State::Stopped);
+            let docker = Docker::scripted(move |args| match args {
+                ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
+                ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
+                ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
+                ["container", "ls", ..] => Ok(lookalike.as_bytes().to_vec()),
+                ["container", "inspect", .., id] if *id == holder => {
+                    Ok(container_fixture(&fixture, &holder, true, false).to_string().into_bytes())
+                }
+                _ => panic!("lookalike must not be inspected, started or removed: {args:?}"),
+            });
+            let d = Driver { root: tmp.path().to_owned(), docker };
+            assert_eq!(d.provision(e.record.name.clone(), &image, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
+            assert_eq!(d.inspect(&e.record.id).unwrap().state, State::Recovery);
+            let store = Store::open(tmp.path()).unwrap();
+            assert_eq!(store.entries[0].seed_id, e.seed_id);
+            assert!(store.entries[0].record.container_id.is_none());
+        }
+    }
+
+    #[test]
+    fn create_receipt_is_durable_before_the_management_container_is_inspected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = entry("work");
+        let holder = "d".repeat(64);
+        let new_id = "e".repeat(64);
+        e.seed_id = Some(holder.clone());
+        e.seeded = true;
+        let image = resume_volume(&mut e, tmp.path());
+        let fixture = e.clone();
+        let receipt = new_id.clone();
+        let registry = tmp.path().join(DIRECTORY).join("registry.json");
+        let docker = Docker::scripted(move |args| match args {
+            ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
+            ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
+            ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
+            ["container", "ls", ..] => Ok(Vec::new()),
+            ["container", "create", ..] => Ok(receipt.as_bytes().to_vec()),
+            ["container", "inspect", .., id] if *id == holder => {
+                Ok(container_fixture(&fixture, &holder, true, false).to_string().into_bytes())
+            }
+            ["container", "inspect", .., id] if *id == receipt => {
+                let saved: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+                assert_eq!(saved["entries"][0]["record"]["containerId"], receipt);
+                Err("stop after verifying the checkpoint order".into())
+            }
+            _ => panic!("unexpected Docker call: {args:?}"),
+        });
+        let d = Driver { root: tmp.path().to_owned(), docker };
+        assert_eq!(d.provision(e.record.name, &image, || Ok(b"core".to_vec())).unwrap_err(), "stop after verifying the checkpoint order");
+        assert_eq!(Store::open(tmp.path()).unwrap().entries[0].record.container_id.as_deref(), Some(new_id.as_str()));
+    }
+
+    #[test]
+    fn a_named_volume_without_a_creation_receipt_requires_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = entry("work");
+        e.core_hash = format!("{:x}", Sha256::digest(b"core"));
+        let mut store = Store::open(tmp.path()).unwrap();
+        store.entries.push(e.clone());
+        store.save().unwrap();
+        drop(store);
+        let image =
+            ImageDescriptor::from_verified_manifest(super::super::REPOSITORY, &e.record.image_digest, 1, super::super::PLATFORM).unwrap();
+        let fixture = e.clone();
+        let docker = Docker::scripted(move |args| match args {
+            ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
+            ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
+            ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
+            _ => panic!("a volume without a receipt must not be used: {args:?}"),
+        });
+        let d = Driver { root: tmp.path().to_owned(), docker };
+        assert_eq!(d.provision(e.record.name.clone(), &image, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
+        assert_eq!(d.inspect(&e.record.id).unwrap().state, State::Recovery);
+    }
+
+    #[test]
+    fn relay_checks_engine_when_spawned_not_when_requested() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = entry("work");
+        e.seed_id = Some("d".repeat(64));
+        e.seeded = true;
+        e.seed_removed = true;
+        e.record.container_id = Some("e".repeat(64));
+        e.ready = true;
+        resume_volume(&mut e, tmp.path());
+        let docker = Docker::scripted(|args| match args {
+            ["info", ..] => Ok(engine_fixture("different-engine").to_string().into_bytes()),
+            _ => panic!("a different engine must not receive relay commands"),
+        });
+        let d = Driver { root: tmp.path().to_owned(), docker };
+        let pending = d.relay_command(&e.record.id);
+        assert!(pending.start::<()>(|_| panic!("foreign engine reached spawn")).unwrap_err().contains("engine changed"));
+    }
+
+    #[test]
+    fn name_fits_socket_path() {
+        let name = "a".repeat(EnvironmentName::MAX);
+        let e = entry(&name);
+        assert_eq!(format!("{}{tail}", e.record.root().trim_end_matches("/_data"), tail = super::super::SOCKET_TAIL).len(), 107);
+        for bad in [format!("{name}a"), "-foo".into(), "8foo".into(), "OTHER".into(), "x.y".into(), "x/y".into(), "".into()] {
+            assert!(EnvironmentName::try_from(bad).is_err());
+        }
+        assert!(EnvironmentId::try_from("--host".to_owned()).is_err());
+    }
+
+    #[test]
+    fn foreign_volume_is_never_adopted() {
+        let mut e = entry("work");
+        let v = volume(&e);
+        e.volume_created = Some(verify_volume(&e, &v).unwrap());
+        for (field, wrong) in [
+            ("Labels", json!({})),
+            ("Driver", json!("foreign")),
+            ("Mountpoint", json!("/elsewhere")),
+            ("CreatedAt", json!("2026-12-11T00:00:00Z")),
+            ("Options", json!({"device": "another mount"})),
+        ] {
+            let mut bad = v.clone();
+            bad[field] = wrong;
+            assert!(verify_volume(&e, &bad).is_err(), "{field}");
+        }
+        for label in [FLAVOR_LABEL, OWNER, ROLE] {
+            let mut bad = v.clone();
+            bad["Labels"][label] = json!("foreign");
+            assert!(verify_volume(&e, &bad).is_err(), "{label}");
+        }
+    }
+
+    #[test]
+    fn engine_change_aborts() {
+        let e = entry("work");
+        assert!(same_engine("desktop-1", &e.record.engine_id).is_ok());
+        assert!(same_engine("desktop-2", &e.record.engine_id).is_err());
+    }
+
+    #[test]
+    fn descriptor_rejects_another_repository_tag_version_or_platform() {
+        let descriptor = |repo, hash, version, platform| ImageDescriptor::from_verified_manifest(repo, hash, version, platform);
+        let hash = format!("sha256:{}", "a".repeat(64));
+        let repo = super::super::REPOSITORY;
+        let platform = super::super::PLATFORM;
+        assert!(descriptor(repo, &hash, 1, platform).is_ok());
+        assert!(descriptor("foreign/image", &hash, 1, platform).is_err());
+        assert!(descriptor(repo, "latest", 1, platform).is_err());
+        assert!(descriptor(repo, &hash, 0, platform).is_err());
+        assert!(descriptor(repo, &hash, 1, "linux/arm64").is_err());
+    }
+
+    #[test]
+    fn image_inspect_requires_the_qualified_digest_even_with_the_right_platform() {
+        let e = entry("work");
+        let image =
+            ImageDescriptor::from_verified_manifest(super::super::REPOSITORY, &e.record.image_digest, 1, super::super::PLATFORM).unwrap();
+        let wrong = format!("ghcr.io/other/env-luna@{}", e.record.image_digest);
+        let expected = image.reference();
+        let info = json!({"ID": "desktop-1", "OperatingSystem": "Docker Desktop", "OSType": "linux",
+            "Architecture": "x86_64", "DockerRootDir": "/var/lib/docker"});
+        let docker = Docker::scripted(move |argv| match argv {
+            ["info", ..] => Ok(serde_json::to_vec(&info).unwrap()),
+            ["image", "inspect", "--format", _, reference] if *reference == expected => Ok(serde_json::to_vec(&json!({
+                "Id": e.image_id, "Os": "linux", "Architecture": "amd64", "RepoDigests": [wrong],
+            }))
+            .unwrap()),
+            _ => panic!("unexpected Docker command {argv:?}"),
+        });
+        assert!(Engine::new(&docker).unwrap().select_image(&image).unwrap_err().contains("expected Linux environment image"));
+    }
+
+    #[test]
+    fn duplicate_create_converges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = Store::open(tmp.path()).unwrap();
+        let e = entry("work");
+        a.entries.push(e.clone());
+        a.save().unwrap();
+        assert!(Store::open(tmp.path()).is_err(), "a second writer must not race the first");
+        drop(a);
+        let b = Store::open(tmp.path()).unwrap();
+        assert_eq!(b.entries.iter().find(|other| other.record.name == e.record.name).unwrap().record.id, e.record.id);
+        assert_eq!(b.entries.len(), 1);
+    }
+
+    #[test]
+    fn partial_create_resumes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = entry("work");
+        let v = volume(&e);
+        let mut a = Store::open(tmp.path()).unwrap();
+        a.entries.push(e.clone());
+        a.save().unwrap();
+        drop(a);
+        let mut b = Store::open(tmp.path()).unwrap();
+        let resumed = by_id(&b, &e.record.id).unwrap();
+        assert_eq!(resumed.record, e.record);
+        assert!(ready(&b, &e.record.id).is_err());
+        b.entries[0].volume_created = Some(verify_volume(resumed, &v).unwrap());
+        b.save().unwrap();
+        drop(b);
+        e.volume_created = verify_volume(&e, &v).ok();
+        let c = Store::open(tmp.path()).unwrap();
+        assert_eq!(by_id(&c, &e.record.id).unwrap().volume_created, e.volume_created);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_copy_preserves_previous_exe() {
+        use std::{io::Write, process::Stdio};
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("luna");
+        std::fs::create_dir(&data).unwrap();
+        let exe = data.join("luna");
+        let install = |bytes: &[u8], hash: &str| {
+            let mut child = Command::new("/bin/sh")
+                .env("HOME", tmp.path().join("home"))
+                .args(["-c", include_str!("../../../docker/env-luna/install-core.sh"), "install-core", hash])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _ = child.stdin.take().unwrap().write_all(bytes);
+            child.wait().unwrap().success()
+        };
+        let good = b"good";
+        let hash = format!("{:x}", Sha256::digest(good));
+        assert!(!install(b"short", &hash));
+        assert!(!exe.exists());
+        assert!(install(good, &hash));
+        assert!(install(good, &hash));
+        assert!(!install(b"short", &hash));
+        assert_eq!(std::fs::read(exe).unwrap(), good);
+        assert_eq!(std::fs::read_dir(data).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn relay_argv_has_no_tty() {
+        let mut e = entry("work");
+        let container = "a".repeat(64);
+        e.record.container_id = Some(container.clone());
+        let (id, exe) = relay_target(&e).unwrap();
+        assert_eq!(id, container);
+        assert_eq!(relay_args(id, &exe), ["exec", "-i", "-u", "agent", id, &exe, "relay"]);
+        assert_eq!(exe, format!("{}/luna/luna", e.record.root()));
+    }
+
+    #[test]
+    fn foreign_container_and_unexpected_host_mounts_are_refused() {
+        let e = entry("work");
+        let id = "d".repeat(64);
+        let c = container_fixture(&e, &id, false, true);
+        assert_eq!(verify_container(&e, &id, false, &c), Ok(State::Running));
+        assert!(verify_container(&e, &"e".repeat(64), false, &c).is_err());
+        assert!(verify_container(&e, &id, true, &c).is_err());
+        for (field, wrong) in [
+            ("Image", json!("other")),
+            ("Config/Image", json!(e.image_id)),
+            ("HostConfig/Privileged", json!(true)),
+            ("HostConfig/NetworkMode", json!("host")),
+            ("Config/User", json!("root")),
+            ("Config/Labels", json!({})),
+            ("Mounts/1/Source", json!("/host/home/user")),
+            ("Mounts/1/Propagation", json!("shared")),
+            ("Mounts/0/Destination", json!("/work")),
+        ] {
+            let mut bad = c.clone();
+            *bad.pointer_mut(&format!("/{field}")).unwrap() = wrong;
+            assert!(verify_container(&e, &id, false, &bad).is_err(), "{field}");
+        }
+        let mut bad = c.clone();
+        bad["Mounts"].as_array_mut().unwrap().push(json!({"Type": "bind", "Source": "/another"}));
+        assert!(verify_container(&e, &id, false, &bad).is_err());
+    }
+}

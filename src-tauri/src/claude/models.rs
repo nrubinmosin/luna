@@ -641,7 +641,7 @@ pub(crate) fn from_cli(account_path: &str) -> Option<(Vec<ClaudeModel>, bool)> {
         return None;
     }
     // Held while it runs, so the sweep does not take its directory meanwhile.
-    let (exe, on_version) = crate::cli::launch(Provider::Claude, None).ok()?;
+    let (exe, on_version, prefix) = crate::cli::for_account(Provider::Claude, account_path, None).ok()?;
     let cwd = crate::paths::data_dir().join(ASK_CWD);
     if let Err(e) = crate::secret::private_dir(&cwd) {
         crate::log::warn("claude-models", &format!("not asking Claude Code for its models: {}: {e}", cwd.display()));
@@ -653,8 +653,7 @@ pub(crate) fn from_cli(account_path: &str) -> Option<(Vec<ClaudeModel>, bool)> {
     // the ask holds it until the CLI is gone, and a write waits out its few
     // seconds. Per account, and not `editing`: settings.json and other
     // accounts' files are not the CLI's to touch here and never wait. The
-    // core's account-in-use table is not the gate: this runs in the window,
-    // which does not see it.
+    // narrow rewrite lock, not the table of interactive sessions, is the gate.
     let rewriting = match crate::account_settings::rewriting_claude_config(account_path, ASK_WAIT) {
         Ok(held) => held,
         Err(e) => {
@@ -663,7 +662,8 @@ pub(crate) fn from_cli(account_path: &str) -> Option<(Vec<ClaudeModel>, bool)> {
         }
     };
     let mut cmd = Command::new(exe);
-    cmd.args(ASK_ARGS)
+    cmd.args(prefix)
+        .args(ASK_ARGS)
         .current_dir(&cwd)
         .env("CLAUDE_CONFIG_DIR", account_path)
         .stdin(Stdio::piped())
@@ -902,8 +902,7 @@ fn surprise(account_path: &str, source: &str, what: &str) {
     }
 }
 
-/// Async and off to a blocking thread: asking the CLI takes seconds, and a
-/// sync command would run it on the window's own thread. `ask: false` lists
+/// Async and off to a blocking thread: asking the CLI takes seconds. `ask: false` lists
 /// only what is known without running the CLI (`models_known`), for a start
 /// that cannot wait on it, a quick chat's.
 ///

@@ -363,6 +363,20 @@ pub(super) struct RoleProblem {
 }
 
 pub(super) fn codex_overflows(dirs: &Dirs, lib: &LibrarySettings, accounts: &[AccountInfo]) -> Vec<RoleProblem> {
+    let guest = crate::core_volume::root().is_some();
+    let instructions = guest.then(|| dirs.open_root().ok()?.read_child("instructions").ok()?).flatten();
+    let instruction_text = |name: &str| {
+        if !guest {
+            return std::fs::read_to_string(dirs.instructions_file(name)).ok();
+        }
+        use std::io::Read;
+        check_name(name).ok()?;
+        let file = instructions.as_ref()?.open_file(&format!("{name}.md")).ok()??;
+        let mut bytes = Vec::new();
+        let max = crate::boundary::SETTINGS_MAX;
+        file.take(max + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= max).then(|| String::from_utf8(bytes).ok()).flatten()
+    };
     let mut out = Vec::new();
     for a in accounts.iter().filter(|a| a.provider == Provider::Codex) {
         let stack = crate::codex::config::developer_instructions_in(&a.path, &a.path, None).value;
@@ -371,7 +385,7 @@ pub(super) fn codex_overflows(dirs: &Dirs, lib: &LibrarySettings, accounts: &[Ac
                 .instructions
                 .iter()
                 .filter(|(n, r)| !laid_into_accounts(lib, n) && instructions_audience(lib, n).takes(role) && reaches(r, a))
-                .filter_map(|(n, _)| Some((n.clone(), std::fs::read_to_string(dirs.instructions_file(n)).ok()?)))
+                .filter_map(|(n, _)| Some((n.clone(), instruction_text(n)?)))
                 .filter(|(_, text)| !text.trim().is_empty())
                 .collect();
             if entries.is_empty() {

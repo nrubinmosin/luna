@@ -3,6 +3,13 @@
 
 use super::*;
 
+/// The real app-server driver's active RPC identity, for the fake smoke's
+/// interrupt. A rollout alone cannot say that the driver got turn/start.
+#[cfg(luna_test)]
+pub(crate) fn fake_smoke_active_turn(id: &str) -> Option<String> {
+    lock().entries.get(id)?.run.as_ref()?.rpc.as_ref()?.turn.clone()
+}
+
 /// The last lines of what it did, in place of a screen.
 pub fn screen(id: &str, lines: usize) -> Option<String> {
     let r = lock();

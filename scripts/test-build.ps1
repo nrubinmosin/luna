@@ -71,9 +71,9 @@ if (-not $NoBuild) {
 cd src-tauri
 cargo xwin build --locked --release --target x86_64-pc-windows-msvc
 '@ $TestBuildEnv
+        Copy-Item -Force (Join-Path $out 'target/x86_64-pc-windows-msvc/release/luna.exe') (Join-Path $out 'rm-luna-test.exe')
     }
 
-    Copy-Item -Force (Join-Path $out 'target/x86_64-pc-windows-msvc/release/luna.exe') (Join-Path $out 'rm-luna-test.exe')
     Write-Host "built $out\rm-luna-test.exe"
 }
 
@@ -165,5 +165,11 @@ public static class AppIdShortcut {
     $appId = 'rm.luna.test'
     $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Luna Test.lnk'
     [AppIdShortcut]::Save($lnk, $exe, $appId)
-    Start-Process -FilePath $exe -WorkingDirectory $out
+    # The test exe also runs as a fake provider in ConPTY, so its Windows
+    # subsystem is console. The window launch does not need a console.
+    $start = [Diagnostics.ProcessStartInfo]::new($exe)
+    $start.WorkingDirectory = $out
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    ([Diagnostics.Process]::Start($start)).Dispose()
 }

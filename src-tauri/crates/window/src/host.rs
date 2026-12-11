@@ -21,19 +21,157 @@ use std::sync::{Arc, Mutex};
 /// A command's answer, or why there is none.
 pub type Answer<T = Value> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 
+/// Authority for one action, captured before it can yield. Follow-up work
+/// never looks up a newer connection, even if the same IDs exist there.
+#[derive(Clone)]
+pub(crate) struct Attachment {
+    host: Arc<dyn Host>,
+    revision: Option<u64>,
+    paths: SessionPaths,
+    target_only: bool,
+}
+
+impl Attachment {
+    pub(crate) const CHANGED: &str = "the core attachment changed; try again";
+
+    pub(crate) fn capture(host: &Arc<dyn Host>) -> Self {
+        Self { revision: host.attachment_revision(), paths: host.session_paths(), host: host.clone(), target_only: false }
+    }
+
+    /// Host-owned maintenance survives the relay loss it causes, but never
+    /// follows the window to another selected target.
+    pub(crate) fn for_target(host: &Arc<dyn Host>) -> Self {
+        Self { target_only: true, ..Self::capture(host) }
+    }
+
+    pub(crate) fn ensure_current(&self) -> Result<(), String> {
+        if self.host.attachment_current()
+            && (self.target_only || self.host.attachment_revision() == self.revision)
+            && self.host.session_paths() == self.paths
+        {
+            Ok(())
+        } else {
+            Err(Self::CHANGED.into())
+        }
+    }
+
+    pub(crate) fn call(&self, cmd: &str, args: Value) -> Answer {
+        let answer = self.ensure_current().map(|()| self.host.call_bound(self.revision, cmd, args));
+        let scope = self.clone();
+        Box::pin(async move {
+            let result = answer?.await;
+            scope.ensure_current()?;
+            result
+        })
+    }
+
+    pub(crate) fn send(&self, cmd: &str, args: Value) -> Result<(), String> {
+        self.ensure_current()?;
+        self.host.send_bound(self.revision, cmd, args)
+    }
+
+    pub(crate) fn read_text_file(&self, path: String) -> Answer<FileRead> {
+        let read = self.ensure_current().map(|()| self.host.clone().read_text_file(path));
+        let scope = self.clone();
+        Box::pin(async move {
+            let result = read?.await;
+            scope.ensure_current()?;
+            result
+        })
+    }
+
+    pub(crate) fn write_clipboard_text(&self, text: String) -> crate::desktop::Pending<()> {
+        match self.ensure_current() {
+            Ok(()) => self.host.write_clipboard_text(text),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.host, &other.host) && self.revision == other.revision && self.paths == other.paths
+    }
+
+    pub(crate) fn revision(&self) -> Option<u64> {
+        self.revision
+    }
+
+    pub(crate) fn session_paths(&self) -> SessionPaths {
+        self.paths
+    }
+}
+
 /// A viewer snapshot and a check tied to its admitted folder and file name.
 pub struct FileRead {
     pub contents: Value,
     pub modified: Option<Box<dyn Fn() -> Answer + Send + Sync>>,
 }
 
+/// Path rules come from the selected attachment, not from the machine
+/// running GPUI. An asynchronous picker captures this before it asks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SessionPaths {
+    #[default]
+    ThisPc,
+    GuestLinux(u64),
+}
+
+impl SessionPaths {
+    pub fn is_guest(self) -> bool {
+        matches!(self, Self::GuestLinux(_))
+    }
+
+    pub fn windows(self) -> bool {
+        !self.is_guest() && cfg!(windows)
+    }
+
+    pub fn same(self, a: &str, b: &str) -> bool {
+        crate::state::same_path_on(a, b, self.windows())
+    }
+
+    pub fn separator(self, ch: char) -> bool {
+        ch == '/' || (!self.is_guest() && ch == '\\')
+    }
+
+    pub fn child(self, parent: &str, name: &str) -> String {
+        if self.is_guest() {
+            format!("{}/{name}", parent.trim_end_matches('/'))
+        } else {
+            std::path::Path::new(parent).join(name).to_string_lossy().into_owned()
+        }
+    }
+
+    pub fn leaf(self, path: &str) -> &str {
+        path.trim_end_matches(|c| self.separator(c)).rsplit(|c| self.separator(c)).next().filter(|s| !s.is_empty()).unwrap_or(path)
+    }
+}
+
 /// What the window asks of the app: its commands, and the desktop's
 /// services (desktop.rs).
 pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
+    fn session_paths(&self) -> SessionPaths {
+        SessionPaths::ThisPc
+    }
+
+    fn attachment_current(&self) -> bool {
+        true
+    }
+
+    fn offers_environments(&self) -> bool {
+        false
+    }
+
     /// A command answered off the window's thread: the future resolves when
     /// the answer is there, and the window waits for it on a task, never on
     /// its thread.
     fn call(&self, cmd: &str, args: Value) -> Answer;
+
+    fn attachment_revision(&self) -> Option<u64> {
+        None
+    }
+
+    fn call_bound(&self, _: Option<u64>, cmd: &str, args: Value) -> Answer {
+        self.call(cmd, args)
+    }
 
     fn read_text_file(self: Arc<Self>, path: String) -> Answer<FileRead> {
         let answer = self.call(cmd::READ_TEXT_FILE, serde_json::json!({ "path": path }));
@@ -45,9 +183,29 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
     /// the command could not be handed over at all.
     fn send(&self, cmd: &str, args: Value) -> Result<(), String>;
 
+    fn send_bound(&self, _: Option<u64>, cmd: &str, args: Value) -> Result<(), String> {
+        self.send(cmd, args)
+    }
+
     /// Hands `session`'s output (`event::PTY_OUTPUT`) to `sink` from now on,
     /// in place of any sink before; None lets it go.
     fn route_output(&self, session: &str, sink: Option<Arc<dyn OutputSink>>);
+}
+
+pub(crate) trait CommandSource {
+    fn command(&self, name: &str, args: Value) -> Answer;
+}
+
+impl CommandSource for Arc<dyn Host> {
+    fn command(&self, name: &str, args: Value) -> Answer {
+        self.call(name, args)
+    }
+}
+
+impl CommandSource for Attachment {
+    fn command(&self, name: &str, args: Value) -> Answer {
+        self.call(name, args)
+    }
 }
 
 /// Where a session's output goes: a terminal pane's parser, on a thread of
@@ -61,6 +219,10 @@ pub trait OutputSink: Send + Sync + 'static {
     /// when the core says. False once the pane is gone: the host lets go of
     /// the sink.
     fn bytes(&self, data: &[u8], offset: Option<u64>) -> bool;
+
+    fn bytes_at(&self, data: &[u8], offset: Option<u64>, _: Option<u64>) -> bool {
+        self.bytes(data, offset)
+    }
 }
 
 /// The commands the window names.
@@ -88,6 +250,8 @@ pub mod cmd {
     pub const SESSION_PROPERTIES: &str = "session_properties";
     /// Open an existing local directory in the desktop file manager.
     pub const OPEN_SESSION_FOLDER: &str = "open_session_folder";
+    /// One page of guest directory names. An empty path starts in guest work.
+    pub const FOLDER_CHILDREN: &str = "folder_children";
     /// Input for a session: `{ id, data }`.
     pub const WRITE_SESSION: &str = "write_session";
     /// A session's PTY size: `{ id, cols, rows, pixelWidth, pixelHeight }`,
@@ -154,6 +318,7 @@ pub mod cmd {
         SESSION_MODES,
         SESSION_PROPERTIES,
         OPEN_SESSION_FOLDER,
+        FOLDER_CHILDREN,
         WINDOW_STATE,
         FLUSH_WINDOW_STATE,
         LIST_ACCOUNTS,
@@ -199,11 +364,13 @@ pub mod event {
     /// finish by the core: `[{ id, name }]`, every time it changes (pty/mod.rs
     /// `publish_removals`), stamped with the core that sent it.
     pub const PTY_REMOVING: &str = "pty://removing";
+    pub const DOCKER_GUARD_ASK: &str = "docker-guard://ask";
 
     /// Every event the inbox takes beside the desktop's and the status bar's
     /// (`desktop::event`, `status::event`); any other is dropped before it is
     /// queued (`wants`). A view that listens to a new event adds it here.
-    pub const ALL: &[&str] = &[CORE_STATE, PTY_EXIT, PTY_INPUT_REFUSED, START_OVER, NOTIFY, STATE_SAVED, HELPERS, PTY_REMOVING];
+    pub const ALL: &[&str] =
+        &[CORE_STATE, PTY_EXIT, PTY_INPUT_REFUSED, START_OVER, NOTIFY, STATE_SAVED, HELPERS, PTY_REMOVING, DOCKER_GUARD_ASK];
     /// Of those, the ones where only the latest counts: one waits in the
     /// inbox at most, a newer replacing it, and where the payload carries a
     /// `revision`, an older one never replacing a newer (`Mailbox::event`).
@@ -227,12 +394,22 @@ pub(crate) enum Message {
     },
     /// The latest payload of an `event::LATEST` event waits in `Latest`.
     Latest(&'static str),
+    TrustedLatest(TrustedKey),
+    Scoped {
+        name: String,
+        payload: Value,
+        current: Box<dyn FnOnce() -> bool + Send>,
+        _reservation: Option<Reservation>,
+    },
+    Attachment(Arc<dyn Host>),
     Run(Box<dyn FnOnce() + Send>),
     Request(crate::desktop::Request),
 }
 
 /// The latest payload of each `event::LATEST` event not taken yet.
 type Latest = Arc<Mutex<HashMap<&'static str, Value>>>;
+type TrustedKey = (&'static str, u64);
+type TrustedLatest = Arc<Mutex<HashMap<TrustedKey, (u64, Message)>>>;
 
 /// The host's end of the window's inbox: cheap to clone, usable from any
 /// thread. Each send says whether the window is still there to take it.
@@ -240,9 +417,78 @@ type Latest = Arc<Mutex<HashMap<&'static str, Value>>>;
 pub struct Mailbox {
     tx: mpsc::UnboundedSender<Message>,
     latest: Latest,
+    trusted_latest: TrustedLatest,
+    scoped: Arc<Mutex<(usize, usize)>>,
+}
+
+pub(crate) struct Reservation(Arc<Mutex<(usize, usize)>>, usize);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut budget = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        budget.0 -= 1;
+        budget.1 -= self.1;
+    }
 }
 
 impl Mailbox {
+    /// Bounds what a relay can leave with the UI, including the batch it is
+    /// about to deliver. Recheck the attachment on delivery, not on dequeue.
+    pub fn scoped_event(&self, name: &str, payload: Value, bytes: usize, current: impl FnOnce() -> bool + Send + 'static) -> bool {
+        let mut budget = self.scoped.lock().unwrap_or_else(|e| e.into_inner());
+        if budget.0 >= 256 || bytes > (4 << 20) - budget.1 {
+            return false;
+        }
+        budget.0 += 1;
+        budget.1 += bytes;
+        drop(budget);
+        self.tx
+            .unbounded_send(Message::Scoped {
+                name: name.into(),
+                payload,
+                current: Box::new(current),
+                _reservation: Some(Reservation(self.scoped.clone(), bytes)),
+            })
+            .is_ok()
+    }
+
+    pub fn attachment(&self, host: Arc<dyn Host>) -> bool {
+        self.tx.unbounded_send(Message::Attachment(host)).is_ok()
+    }
+
+    /// Connection state is generated by the host. A full guest event
+    /// queue must not suppress the host's report that it closed the link.
+    pub fn attachment_state(&self, payload: Value, current: impl FnOnce() -> bool + Send + 'static) -> bool {
+        self.trusted_scoped_event(event::CORE_STATE, payload, current)
+    }
+
+    /// Host and native-core events retain their original reliable delivery.
+    /// Untrusted guest input must use the separately budgeted queue.
+    pub fn trusted_scoped_event(&self, name: &str, payload: Value, current: impl FnOnce() -> bool + Send + 'static) -> bool {
+        self.tx.unbounded_send(Message::Scoped { name: name.into(), payload, current: Box::new(current), _reservation: None }).is_ok()
+    }
+
+    /// Coalesce native state without charging exits or questions to the guest budget.
+    pub fn native_event(&self, scope: (u64, u64), name: &str, payload: Value, current: impl FnOnce() -> bool + Send + 'static) -> bool {
+        let Some(&key) = event::LATEST.iter().chain(crate::status::event::LATEST).find(|&&e| e == name) else {
+            return self.trusted_scoped_event(name, payload, current);
+        };
+        // A newly selected target must not replace a note already ahead of
+        // its own Attachment in the inbox.
+        let key = (key, scope.0);
+        let mut waiting = self.trusted_latest.lock().unwrap_or_else(|e| e.into_inner());
+        let new_order = (scope.1, revision(&payload));
+        let message = || Message::Scoped { name: name.into(), payload, current: Box::new(current), _reservation: None };
+        if let Some((older_scope, Message::Scoped { payload: older, .. })) = waiting.get(&key) {
+            if (*older_scope, revision(older)) <= new_order {
+                waiting.insert(key, (scope.1, message()));
+            }
+            return !self.tx.is_closed();
+        }
+        waiting.insert(key, (scope.1, message()));
+        self.tx.unbounded_send(Message::TrustedLatest(key)).is_ok()
+    }
+
     /// An event for the window, as the page would hear it. One the window
     /// does not take (`event::wants`) is dropped here; one of `event::LATEST`
     /// replaces the one still waiting, unless that one's `revision` is newer.
@@ -294,6 +540,7 @@ fn revision(payload: &Value) -> (Option<u64>, Option<u64>) {
 pub struct Inbox {
     rx: mpsc::UnboundedReceiver<Message>,
     latest: Latest,
+    trusted_latest: TrustedLatest,
 }
 
 impl Inbox {
@@ -320,6 +567,11 @@ impl Inbox {
                     batch.push(Message::Event { name: name.to_owned(), payload });
                 }
             }
+            Message::TrustedLatest(name) => {
+                if let Some((_, event)) = self.trusted_latest.lock().unwrap_or_else(|e| e.into_inner()).remove(&name) {
+                    batch.push(event);
+                }
+            }
             message => batch.push(message),
         }
     }
@@ -333,7 +585,11 @@ impl Inbox {
 pub fn mailbox() -> (Mailbox, Inbox) {
     let (tx, rx) = mpsc::unbounded();
     let latest = Latest::default();
-    (Mailbox { tx, latest: latest.clone() }, Inbox { rx, latest })
+    let trusted_latest = TrustedLatest::default();
+    (
+        Mailbox { tx, latest: latest.clone(), trusted_latest: trusted_latest.clone(), scoped: Arc::default() },
+        Inbox { rx, latest, trusted_latest },
+    )
 }
 
 #[cfg(test)]
@@ -346,9 +602,10 @@ mod tests {
             .into_iter()
             .map(|m| match m {
                 Message::Event { name, payload } => (name, payload),
-                Message::Latest(_) => panic!("a note is never handed out"),
+                Message::Latest(_) | Message::TrustedLatest(_) => panic!("a note is never handed out"),
                 Message::Run(_) => ("run".into(), Value::Null),
                 Message::Request(_) => ("request".into(), Value::Null),
+                Message::Scoped { .. } | Message::Attachment(_) => panic!("not an ordinary event"),
             })
             .collect()
     }

@@ -49,7 +49,7 @@ pub fn to_ui<S: Serialize>(event: &str, payload: S) {
     }
     #[cfg(test)]
     if let Ok(value) = serde_json::to_value(&payload) {
-        SENT.lock().unwrap_or_else(|e| e.into_inner()).push((event.to_string(), value));
+        record_for_test(event, value);
     }
     let Some((_, sink)) = SINK.get().filter(|(wants, _)| wants(event)) else { return };
     let Ok(payload) = serde_json::to_value(payload) else { return };
@@ -59,6 +59,11 @@ pub fn to_ui<S: Serialize>(event: &str, payload: S) {
 /// Every event a test's code sent, sink or not.
 #[cfg(test)]
 static SENT: std::sync::Mutex<Vec<(String, serde_json::Value)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn record_for_test(event: &str, value: serde_json::Value) {
+    SENT.lock().unwrap_or_else(|e| e.into_inner()).push((event.to_string(), value));
+}
 
 /// The payloads of `event` sent so far in this test run.
 #[cfg(test)]

@@ -18,7 +18,7 @@
 //! - `resolve_text`: what is served now, `Resolved`, with where the override
 //!   is or would go (`path`) and why one there is not used.
 //! - `Resolved::state`: the same as the window is shown it, `SystemSkillState`.
-//! - `read_system`, `write_system`, `reset_system`: what the window's System
+//! - `read_system`, `system_place`, `reset_system`: what the window's System
 //!   texts section does with an override (commands.rs), nowhere but
 //!   `system/<name>` and Luna's backups, and never through a link anywhere
 //!   below the library's folder (`inside`). A replaced override goes to the
@@ -215,7 +215,7 @@ pub(super) fn inside(root: &Path, rel: &[&str]) -> Result<PathBuf, String> {
     let mut there = None;
     let mut gone = false;
     let path = crate::boundary::walk_down(root, rel, |p, depth| {
-        if depth == 0 || gone {
+        if (depth == 0 && crate::core_volume::root().is_none()) || gone {
             return Ok(());
         }
         match std::fs::symlink_metadata(p) {
@@ -669,7 +669,7 @@ pub(super) fn read_system(dirs: &Dirs, name: &str) -> Result<LibraryFile, String
 /// Where the override of `name` lies under the library's root, its folders
 /// and then its file, for a save that walks there by handle
 /// (`library_write_checked`); `text` more than Luna would ever serve of it
-/// is refused, as `write_system` refuses it.
+/// is refused.
 pub(super) fn system_place(name: &str, text: &str) -> Result<(Vec<String>, &'static str), String> {
     let t = text_of(name)?;
     if text.len() > t.kind.max_bytes() {
@@ -682,6 +682,7 @@ pub(super) fn system_place(name: &str, text: &str) -> Result<(Vec<String>, &'sta
 /// (`check_override`) is still saved, as a library skill's draft is: Luna
 /// serves its own meanwhile and says why. More than Luna would ever serve is
 /// refused, and so is a link or a file in the way.
+#[cfg(test)]
 pub(super) fn write_system(dirs: &Dirs, name: &str, text: &str) -> Result<PathBuf, String> {
     write_entry(dirs, &Entry::System(name.into()), text)?;
     Ok(dirs.root.join(SYSTEM_DIR).join(name).join(TEXT_FILE))

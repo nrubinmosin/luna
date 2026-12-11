@@ -1,16 +1,17 @@
 #Requires -Version 7.4
 # The third-party notices the installer ships beside luna.exe and the release
 # publishes as an asset: the license and source for each component compiled
-# into the Windows exe or carried by the installer. Made in Docker using the
+# into the executable or carried by the installer. Made in Docker using the
 # Cargo lockfile, with the source mounted read-only.
 #
 #   ./scripts/third-party-notices.ps1 -Out <file>
 #   ... -Source <tree>      of another tree than this checkout (build-windows.ps1 -Source)
+#   ... -LinuxCore          the Linux executable instead of the Windows installer
 #
 #   - the Rust standard library, with the inventory of its own sources and the
 #     crates it is built from that the pinned toolchain carries
 #     (share/doc/rust/COPYRIGHT-library.html) and the license texts it names;
-#   - the crates the Windows build links (cargo metadata for its target, normal
+#   - the crates the build links (cargo metadata for its target, normal
 #     dependencies only: no build script, proc macro or test dependency);
 #   - what the installer carries outside the crate graph (NSIS, the adapted
 #     installer template, the font and the VC runtime).
@@ -19,13 +20,16 @@
 # third-party-licenses/; one with neither fails the script (notices-lib.ps1).
 param(
     [Parameter(Mandatory)][string]$Out,
-    [string]$Source
+    [string]$Source,
+    [switch]$LinuxCore
 )
 . "$PSScriptRoot/lib.ps1"
 . "$PSScriptRoot/release-lib.ps1"
 . "$PSScriptRoot/notices-lib.ps1"
 
 $version = Get-ReleaseVersion
+$target = if ($LinuxCore) { 'x86_64-unknown-linux-gnu' } else { 'x86_64-pc-windows-msvc' }
+$exe = if ($LinuxCore) { "rm-luna-$version-linux-x86_64" } else { 'luna.exe' }
 $Out = [IO.Path]::GetFullPath($Out, (Get-Location).Path)
 $Source = if ($Source) { [IO.Path]::GetFullPath($Source, (Get-Location).Path) } else { $RepoRoot }
 $rust = Get-BaseImages | Where-Object { $_.File -eq 'docker/windows-build.Dockerfile' -and $_.Repo -eq 'rust' }
@@ -57,6 +61,7 @@ try {
         Invoke-Checked 'crate licenses' {
             docker run --rm `
               -e RUSTUP_TOOLCHAIN=$toolchain `
+              -e LUNA_NOTICES_TARGET=$target `
               @owner `
               -v "${Source}:/app:ro" `
               -v "${stage}:/out" `
@@ -65,7 +70,7 @@ try {
               $rust.Ref `
               bash -c (ConvertTo-BashScript ($handBack + @'
 set -e
-cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc > /out/metadata.json
+cargo metadata --locked --format-version 1 --filter-platform "$LUNA_NOTICES_TARGET" > /out/metadata.json
 grep -o '"manifest_path":"[^"]*"' /out/metadata.json | cut -d'"' -f4 | while read -r manifest; do
   dir=$(dirname "$manifest")
   case "$dir" in
@@ -119,20 +124,24 @@ cp -r "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$(rustc 
 
     $components = @((Get-Content (Join-Path $supplied 'components.json') -Raw | ConvertFrom-Json).components)
     Assert-ComponentTies $components (Get-Content (Join-Path $Source 'src-tauri/Cargo.lock') -Raw)
-    $installer = @($components | ForEach-Object { ConvertTo-ComponentItem $_ $supplied })
     $sections = @(
-        [pscustomobject]@{ Title = 'Rust standard library, compiled into luna.exe'; Items = @(Add-LicenseTexts @($std)) }
-        [pscustomobject]@{ Title = 'Rust crates compiled into luna.exe'; Items = @(Add-LicenseTexts @($crates)) }
-        [pscustomobject]@{ Title = 'Components carried outside the crate graph'; Items = @(Add-LicenseTexts $installer) }
+        [pscustomobject]@{ Title = "Rust standard library, compiled into $exe"; Items = @(Add-LicenseTexts @($std)) }
+        [pscustomobject]@{ Title = "Rust crates compiled into $exe"; Items = @(Add-LicenseTexts @($crates)) }
     )
+    $external = @(if ($LinuxCore) { $components | Where-Object { $_.texts -eq 'installer/cascadia-mono' } } else { $components })
+    if ($LinuxCore -and $external.Count -ne 1) { throw 'the Linux core embeds Cascadia Mono and needs its notices' }
+    $items = @($external | ForEach-Object { ConvertTo-ComponentItem $_ $supplied })
+    if ($LinuxCore) { $items[0].Note = $items[0].Note.Replace('luna.exe', $exe) }
+    $sections += [pscustomobject]@{ Title = 'Components carried outside the crate graph'; Items = @(Add-LicenseTexts $items) }
 
-    # Surface license folders left behind by dependencies that no longer ship.
+    # A fallback unused by this target can still be needed by the other.
     $names = @($crates | ForEach-Object { $_.Name })
     $base = Join-Path $supplied 'crates'
     foreach ($folder in Get-ChildItem -LiteralPath $base -Directory) {
-        if ($folder.Name -notin $names) { Write-Warning "third-party-licenses/crates/$($folder.Name) is for a crate that no longer ships: drop it" }
+        if ($folder.Name -notin $names) { Write-Warning "third-party-licenses/crates/$($folder.Name) is not used by $target" }
     }
 
+    Assert-PlainReleasePath $Out -AllowMissing
     New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
     [IO.File]::WriteAllText($Out, (New-NoticesText $version $sections), [Text.UTF8Encoding]::new($false))
     Write-Host "third-party notices ($(@($crates).Count) crates) -> $Out"

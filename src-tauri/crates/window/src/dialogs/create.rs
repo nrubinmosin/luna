@@ -6,10 +6,10 @@
 //! Luna creates no worktree, the CLI makes its own from the flag the chat
 //! keeps.
 
-use super::choice::{ClaudeSettings, CodexSettings, Settings, claude_stock, codex_stock, model_label_of, same_path};
+use super::choice::{ClaudeSettings, CodexSettings, Settings, claude_stock, codex_stock, model_label_of};
 use super::cmd;
 use crate::dto::{CodexFolderTrust, ProjectTrust};
-use crate::host::Host;
+use crate::host::Attachment;
 use crate::models::Models;
 use crate::panels::ask;
 use crate::state::{Chat, Folder, NameSource, Placed, Status};
@@ -19,7 +19,6 @@ use crate::workspace::{Account, Workspace, claude_worktree_folder, is_worktree, 
 use gpui::{App, AsyncApp, Context};
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::Arc;
 
 /// `chat_folder_check`'s answer (pty/folder.rs `FolderCheck`): what keeps a
 /// chat from starting in a folder, and whether the folder is in git, the
@@ -48,11 +47,11 @@ pub fn trusted_cmd(p: Provider) -> &'static str {
 
 /// Whether the account has accepted the CLI's trust prompt for the folder;
 /// true when it cannot be told.
-pub async fn folder_trusted(host: &Arc<dyn Host>, p: Provider, account: &str, folder: &str) -> Result<bool, String> {
+pub(crate) async fn folder_trusted(host: &Attachment, p: Provider, account: &str, folder: &str) -> Result<bool, String> {
     Ok(folder_trust(host, p, account, folder).await?.trusted)
 }
 
-pub async fn folder_trust(host: &Arc<dyn Host>, p: Provider, account: &str, folder: &str) -> Result<CodexFolderTrust, String> {
+pub(crate) async fn folder_trust(host: &Attachment, p: Provider, account: &str, folder: &str) -> Result<CodexFolderTrust, String> {
     let args = json!({ "accountPath": account, "folder": folder });
     match p {
         Provider::Claude => Ok(CodexFolderTrust { trusted: ask(host, trusted_cmd(p), args).await?, project: None }),
@@ -112,7 +111,7 @@ impl Make {
 
 /// What the start would refuse, and the trust the person ticked, written
 /// before the session spawns. Nothing is written for a refused folder.
-async fn prepare(host: &Arc<dyn Host>, make: &Make) -> Result<(), String> {
+async fn prepare(host: &Attachment, make: &Make) -> Result<(), String> {
     let (p, account) = (make.account.provider, make.account.path.as_str());
     if !make.from_helper && !account.is_empty() {
         let worktree = make.worktree && make.in_worktree.is_none();
@@ -186,7 +185,7 @@ fn build(make: &Make, ws: &Workspace) -> Chat {
 /// (`Workspace::list_wait`) and while an update installs
 /// (`Workspace::unfrozen`), asked as it starts and again as the chat is
 /// listed: the list read after would replace a chat made before it.
-pub async fn create(models: &Models, make: Make, cx: &mut AsyncApp) -> Result<String, String> {
+pub(crate) async fn create(models: &Models, host: &Attachment, make: Make, cx: &mut AsyncApp) -> Result<String, String> {
     // Refused while the list has not come or an update installs, before
     // anything is asked of the host, and again once the checks are done.
     let ws = models.workspace.clone();
@@ -194,9 +193,10 @@ pub async fn create(models: &Models, make: Make, cx: &mut AsyncApp) -> Result<St
         return Err(why);
     }
     cx.update(|cx| ws.read(cx).unfrozen())?;
-    prepare(&models.host, &make).await?;
+    prepare(host, &make).await?;
     cx.update(|cx| {
         ws.update(cx, |w, cx| {
+            host.ensure_current()?;
             if let Some(why) = w.list_wait() {
                 return Err(why);
             }
@@ -245,9 +245,10 @@ impl Workspace {
     pub fn adopt_orphan(&mut self, o: &Orphan, cx: &mut Context<Self>) -> Option<Placed> {
         let provider = o.provider?;
         let account = self.orphan_account(o)?.name.clone();
-        let project = (provider == Provider::Claude).then(|| claude_worktree_folder(&o.cwd)).flatten();
+        let paths = self.state.session_paths;
+        let project = (provider == Provider::Claude).then(|| claude_worktree_folder(paths, &o.cwd)).flatten();
         let folder = project.clone().unwrap_or_else(|| o.cwd.clone());
-        let codex_worktree = provider == Provider::Codex && is_worktree(provider, &o.cwd);
+        let codex_worktree = provider == Provider::Codex && is_worktree(paths, provider, &o.cwd);
         let title = o.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
         let in_worktree = project.is_some() || codex_worktree;
         let modes = o.modes.clone();
@@ -357,7 +358,9 @@ impl Workspace {
         if self.frozen() {
             return false;
         }
-        let Some(at) = self.state.folders.iter().position(|f| same_path(&f.path, path) && f.chats.is_empty()) else { return false };
+        let Some(at) = self.state.folders.iter().position(|f| self.state.session_paths.same(&f.path, path) && f.chats.is_empty()) else {
+            return false;
+        };
         self.state.folders.remove(at);
         self.changed(cx);
         true
@@ -424,7 +427,12 @@ impl Workspace {
     /// The folders the dialog offers: those a person launched in, and
     /// `also`, where it was opened.
     pub fn offered_folders(&self, also: Option<&str>) -> Vec<String> {
-        self.state.folders.iter().filter(|f| f.picked || also.is_some_and(|a| same_path(a, &f.path))).map(|f| f.path.clone()).collect()
+        self.state
+            .folders
+            .iter()
+            .filter(|f| f.picked || also.is_some_and(|a| self.state.session_paths.same(a, &f.path)))
+            .map(|f| f.path.clone())
+            .collect()
     }
 }
 
@@ -459,9 +467,12 @@ pub fn quick_chat(models: &Models, window: &mut gpui::Window, cx: &mut App) {
         super::open_new_chat((!folder.is_empty()).then_some(folder), window, cx);
         return;
     };
+    let host = Attachment::capture(&models.host);
     cx.spawn(async move |cx| {
-        let made = quick(&models, &folder, account, worktree, tools, cx).await;
-        if let Err(why) = made {
+        let made = quick(&models, &host, &folder, account, worktree, tools, cx).await;
+        if let Err(why) = made
+            && host.ensure_current().is_ok()
+        {
             log::info!("quick chat: the dialog takes it from here: {why}");
             let _ = handle.update(cx, |_, window, cx| super::open_new_chat(Some(folder), window, cx));
         }
@@ -469,8 +480,15 @@ pub fn quick_chat(models: &Models, window: &mut gpui::Window, cx: &mut App) {
     .detach();
 }
 
-async fn quick(models: &Models, folder: &str, account: Account, worktree: bool, tools: bool, cx: &mut AsyncApp) -> Result<String, String> {
-    let host = &models.host;
+async fn quick(
+    models: &Models,
+    host: &Attachment,
+    folder: &str,
+    account: Account,
+    worktree: bool,
+    tools: bool,
+    cx: &mut AsyncApp,
+) -> Result<String, String> {
     if !folder_trusted(host, account.provider, &account.path, folder).await.unwrap_or(false) {
         return Err("the folder is not trusted in the account".into());
     }
@@ -485,5 +503,5 @@ async fn quick(models: &Models, folder: &str, account: Account, worktree: bool, 
     make.default_mode = true;
     make.worktree = worktree && in_git;
     make.tools = tools;
-    create(models, make, cx).await
+    create(models, host, make, cx).await
 }

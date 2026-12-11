@@ -5,7 +5,7 @@
 #
 # Every run: the version files agree, and CI (ci.yml) has passed on this very
 # commit, as a push; a run still going is waited for, up to -WaitMinutes, so
-# the tag can be pushed straight after the commit. A signed run, from a v* tag,
+# the tag can be pushed straight after the commit. A run from a v* tag,
 # also needs the tag to name that version, to be annotated, to point at a
 # commit on the default branch, and CHANGELOG.md to have the version's section,
 # which the release notes are made from.
@@ -56,11 +56,11 @@ try {
     if ($section.Intro) { $notes = $section.Intro }
     New-ReleaseNotes -Version $version -Previous $previous | Out-Null
 } catch {
-    if ($plan.Signed) { throw }
+    if ($plan.Tagged) { throw }
     Write-Warning "$_; fine for a dry run"
 }
 
-if ($plan.Signed) {
+if ($plan.Tagged) {
     # The tag as GitHub has it, not as the checkout made it: checking out a tag
     # can leave a lightweight copy of an annotated one.
     $tagRef = Get-Api "repos/$Repo/git/ref/tags/$($plan.Tag)"

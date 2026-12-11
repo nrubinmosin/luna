@@ -72,6 +72,8 @@ flowchart LR
 | Prompts, transcripts, agent history | CLI transcript dirs; `agents.jsonl` (`agentlog.rs`) | may hold pasted secrets |
 | Integrity of the Luna binary | install dir, updater | code execution as the user |
 | Availability of the PC and sessions | `power/`, `agents/` kill/delete | lost work, forced shutdown |
+| Docker environment identity and data | private host `docker-environments/registry.json` and the selected engine's named volume | starting foreign workloads or losing access to guest code, settings and accounts |
+| Docker Desktop engine access | its host named pipe and guest Unix socket | control over engine workloads and host files shared with Docker |
 
 ## 3. Actors
 
@@ -85,6 +87,8 @@ flowchart LR
 | Network attacker | on-path for HTTPS; can host content agents fetch | no |
 | Release-signing key holder | signs updates | yes (single maintainer key, R7) |
 | CLI vendors' release infrastructure | publishes the Claude Code and Codex binaries Luna downloads | Claude Code: its release key, pinned in Luna, not the bucket that serves it. Codex: yes off Windows; on Windows its program files must also carry the publisher's Authenticode signature (F10) |
+| Docker Desktop Linux engine | resolves local resource identities, reports mount and container configuration, starts containers | yes, its CLI comes from Program Files (B8) |
+| Guest process or other Docker client | can use the engine socket or modify guest-writable volume contents | not trusted to tell the host what to execute, open or delete (B8) |
 
 ### Trust contract for Luna's tools
 
@@ -185,6 +189,93 @@ B1 is not reused.
 
 ### B2. Window process to core process (the core's endpoint, `endpoint/`, `ipc.rs`), and the window's own commands (`native.rs`)
 
+Account, Library and CLI management, including settings reads and writes, are
+available to admitted same-user peers. They use the Call lane only. Requests
+are bounded by the endpoint frame limit and deserialized in `corecmd.rs`.
+The endpoint has no unbound `library_write` or `delete_account` command.
+Settings editor text has a separate decoded 4 MiB limit. Account arguments
+are checked against the receiving core's listed accounts or bound to the
+named account and its held identity by the operation. Desktop launchers and
+the private window drafts are not endpoint commands. There is no MCP access
+to these commands. The lane, malformed argument and path refusal tests cover
+both the old and new names.
+
+A window attached to a guest refuses local file reads, local openers,
+native pickers, app updates and power actions before calling a desktop
+handler. Guest output does not share the native output sinks. Explicit text
+paste is allowed, but file and image paste and file drops are unavailable.
+The host chooses this policy from the inspected attachment, not from an
+event or a path sent by the guest. An old NVIDIA sync offer cannot turn
+off the host's setting while a guest is selected.
+
+The host checks ownership against the registry and local engine before
+starting the relay. The guest hello's environment ID, revision, platform,
+flavor, version and fingerprint are consistency checks, not authorization.
+The two sides refuse work on mismatch. The host can close and reap only
+its own Docker CLI child. No reported guest PID reaches a host process
+lookup, termination, or native installer hold.
+
+The window accepts only typed terminal, helper, removal, CLI, account
+health and Docker approval question events from a guest. It accepts a
+question only for the selected environment and stamps the relay revision
+itself. An answer cannot go to a different or reconnected relay and never
+runs the command on the host. Notifications, file opens, update events,
+power events and lifecycle events are not accepted. The reader bounds the
+frame, the event and terminal output sizes. The mailbox bounds queued
+events by bytes and count, and checks their attachment again at delivery.
+PTY sinks belong to their attachment. Replies must correspond to pending
+requests, whose count is bounded and whose original transport is closed
+on switch. Native and guest dispatch do not fall back to each other's
+connection. A window workflow keeps the attachment that supplied its
+inputs through checks, writes, confirmations and delayed retries. An
+explicit recovery can act on durable rows read from a new attachment,
+but a delayed action cannot inherit that attachment. Account permission
+and shared-settings controls use the attachment that supplied their rows.
+An app update can stop or release only the core named by its confirmation,
+even when that core reconnects. Native desktop
+toasts carry the target generation they were shown for, checked on
+activation and again on delivery. Checks cover wrong-version hello, a
+stalled or dead relay, a queued request on an old attachment, forged
+desktop events and reuse of a session ID in another workspace.
+
+The Linux guest's `luna relay` is a stdio transport for an already authorized
+guest exec. It opens no listener and uses no discovery credential. Its
+guest-local socket is held to the same server PID check as the native window
+(`corelink::connect_verified`). Before connecting, the relay validates the
+endpoint name and matches the live process's kernel boot ID and start ticks
+against private, bounded discovery. Readable evidence of a reused PID
+counts as stale even if signaling that process would be refused. A missing
+or unreadable live identity or a wrong server PID sends no bytes and does
+not trigger a replacement. A stale record or no record allows
+a core start under the existing singleton lock. The server still checks the
+connecting process's OS facts before reading the hello. That process is the
+relay, not the host client. A process confined inside the guest does not
+become less confined by invoking the relay directly. An actor already able
+to launch an admitted guest exec with its own stdio can speak the core
+protocol through the relay, just as an admitted local peer can (R3). Host-side
+selection and handling of guest data are outside this entry point.
+
+The host provisioner (B8) chooses the installed relay path from the
+volume and checks the engine and container first. Its probe keeps relay
+stdin open until one bounded Welcome arrives. It does not process guest
+events or dispatch any other request.
+
+The core's existing first-frame bound and admission deadline still apply.
+The relay adds bounded startup and first-response deadlines and fixed-size
+buffers in both directions. It refuses an invalid first response header
+without writing any of it. On EOF it drains readable bytes in both
+directions with a deadline and checks for unfinished frame boundaries,
+even when only one side closed. A failed write stops reads only in that
+direction and reports the error after draining the other direction within
+the same deadline. An unfinished drain or incomplete frame reports
+truncation on stderr and exits unsuccessfully. Tests cover invalid
+discovery and endpoint names, missing
+identity, PID reuse across UIDs, wrong server PID, invalid and partial
+hello headers, and drain success and truncation under backpressure. The
+Linux process test holds two contenders before startup, checks one core
+and EOF on both detached stdout pipes, and reattaches to the same live
+session.
+
 The pane header's `pane_repository` and `open_pane_folder` are window-owned
 calls (`native/pane_folder.rs`). A call supplies a chat ID. The host resolves
 the saved launch folder and any CLI-reported worktree from that chat's
@@ -215,9 +306,9 @@ the check, so a process able to replace a component can race that open
 | D | Connection floods, slow-loris hello, large first frame | fixed (H2): 32 connections at once before their hello, hello within 5 s and 4 KiB against one deadline, on the endpoint's own overlapped deadlines on Windows (`coreproc.rs` `STRANGERS`, `HELLO_DEADLINE`, `HELLO_MAX`; `admit.rs` `Deadline`); the rest are closed unread. Tests: `coreproc.rs` `a_silent_or_trickling_stranger_is_let_go_at_the_deadline`, `an_oversized_or_truncated_hello_is_refused`, `admit.rs` `a_trickling_peer_on_the_endpoint_is_cut_off_at_the_deadline` |
 | T | A window of Luna 0.11 (protocol 1) meets a 0.12 core, or the reverse | the 0.12 window reads a `core.json` with a token as a protocol-1 core's and uses the token for a hello and, when the core has no session, a shutdown, nothing else; with sessions it shows the mismatch banner (`corelink/v1.rs`; test `a_protocol_1_core_hears_a_hello_and_a_shutdown_and_nothing_else`). A 0.11 window cannot read the new `core.json` and shows the core down until the newer core is stopped |
 
-The account settings editor uses `native/panels.rs`. Read, Check, and Format
-stay in the window. Save goes to the core's `save_account_config` call lane
-and uses the standard endpoint admission. A same-user admitted peer can
+The account settings editor uses `native/panels.rs` to adapt Read, Check,
+Format and Save to the core's Call lane and standard endpoint admission.
+A same-user admitted peer can
 make the same bounded save, consistent with R3. No MCP route exposes it.
 The core bounds the decoded text to 4 MiB, checks the provider, account
 name and folder identity, and reports syntax errors without excerpts.
@@ -246,8 +337,9 @@ shown. These config table keys are treated as labels. A secret put into a
 name can be displayed or copied. Credential values and provider error
 details remain subject to redaction.
 
-The window's account settings draft commands stay in the window. They operate on
-the single fixed `<data>/account-settings-draft.json` path. The file is
+The window's account settings draft commands stay in the window. This PC uses
+`<data>/account-settings-draft.json` and each guest attachment uses its own
+file named by the SHA-256 of the stable target ID. Each file is
 read as a bounded private regular file and replaced with the private
 writer. Automatic restoration binds the draft's original revision to
 the same provider, account folder identity, and path. An explicit review
@@ -256,7 +348,33 @@ Discard is bound to the reviewed draft contents. Save still checks file
 identity, revision, and syntax.
 The draft may hold the config's secrets and is private like the file it copies.
 
+Image maintenance adds a host-only Settings request tied to the selected
+target generation, original container ID and the authenticated digest.
+It is not a guest command, event, or MCP operation. The existing guest
+peer check runs before the dedicated maintenance hello is read. An idle
+maintenance request closes guest command admission, drains starts, and
+holds the singleton until the container exits. The probe hello accepts
+no session commands and restores no work. Progress is a host reply bound
+to the originating target. A Welcome's session count does not authorize
+container replacement.
+
 ### B3. Agent sessions to the hub (`hub.rs`, `mcp/`)
+
+The Docker guard has a separate loopback route and eight inspection slots.
+Before the hub reads its bounded hook body, it checks the chat's current
+launch token. The guard checks it again after reading and only acts on the
+same launch after inspection. Its separate command hook returns a blocking
+decision when the core cannot verify an action. The existing status hook
+and MCP authorization matrix are unchanged. The guard is not an MCP tool.
+
+The window's `docker_guard_answer` call is on the ordinary B2 request lane.
+It can change only an existing, unexpired pending ask matching the nonce,
+environment, session, launch, working directory, and exact shell command.
+An affirmative answer expires after 30 seconds and is consumed atomically
+on the first matching retry that can proceed. A normally completed helper
+can carry an ask or grant only to its next turn in the same chat. The retry
+must use the same reported shell and recognized execution context.
+Failed inspection does not consume a grant or let the command run.
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |
@@ -285,6 +403,70 @@ handing over a helper clears the old time. The MCP authorization matrix
 continues to use the existing token, caller, and subtree checks.
 
 ### B4. Core to CLI child processes (`pty/`, `background/`)
+
+A provisioned Linux guest sets the Docker environment identity on core
+startup. The core validates the engine-visible work tree and strips the
+startup marker and inherited guard credentials before launching a CLI.
+Each environment chat and helper gets its own guard hook credential in
+the process environment. Native sessions get no guard. Claude's shell
+matcher is separate from its status hooks. Codex receives the exact hook
+hash in the same `hooks.state` table as its other trusted hooks.
+
+Model lookups requested over the endpoint use the same managed binaries and
+validated account paths as the window's launch flow. Sign-in still starts
+through the PTY, with the account path and the identity of a newly created
+account checked by the core.
+
+The native core launcher removes both guest startup markers. On Windows,
+where guest guard startup is disabled, the desktop shell token path removes
+the guest volume marker from the merged profile environment.
+Only the process that holds the core singleton lock starts CLI refresh and
+account settings sync. Relaying or reattaching cannot start another pass.
+
+Guest core startup from `relay.rs` uses the running executable and fixed
+arguments, with no shell or privilege change. It strips inherited session
+variables, separates the core process group, and sends core stdin, stdout,
+and stderr to the null device. The relay does not hold a session job, transfer
+CLI credentials, or change either provider's launch rules. Losing the relay
+does not stop the core or its sessions.
+
+For a provisioned container, B8 fixes the user, group and capabilities.
+The relay passes the driver identity marker to its core, and both
+providers' CLI launches strip it. It is not a token or an IPC credential.
+
+The test flavor alone accepts `luna-test-fake-cli.json` under the executable's
+own accounts tree, provisioned explicitly by `luna-test-fake-root`. A
+different core data directory, any custom accounts root, or a linked
+ancestor cannot be used for fake selection. Parent and child derive the
+same root from the executable's location. The harness must create the
+account directory and record its filesystem identity outside the account
+tree. It refuses to adopt existing folders and refuses both providers'
+credential filenames without reading their content. The marker names a
+fixed provider and scenario, never an executable or arguments. The fake
+retains the normal launcher, elevation check, environment and arguments.
+Interactive launches, helpers and
+model probes use the same test-only selector. The child checks the account
+again before opening its transcript or registry (B5), and refuses linked
+account roots, provider folders, accounts and transcript directories. The
+marker and those checks are for disposable test data, not protection against
+a concurrent same-user replacement of the tree. On Unix the recorded
+identity is the device and inode, which a filesystem may reuse after a
+deletion: a recreated directory holding a copied marker and no credential
+file could then qualify. That is accepted, since such a directory holds no
+credentials. Release binaries contain neither the selector nor the fake
+entry point.
+
+The fake's status hook and MCP call use only the session's configured Luna
+loopback endpoints and existing session credentials (B3). It does not execute
+project hook commands, log credentials or grant any new MCP reach. The smoke
+checks the authenticated caller, rejects another live chat's token despite
+that token's visibility into the requested listing, and checks HTTP 401
+for an unknown token. It observes hook delivery after the hub authenticates
+the chat and checks refusal of a corrupted secret. The status hook's
+fail-open continuation is not evidence that the hub received it.
+An explicit offline request stops managed downloads even if the provision
+fails validation. Such a failure refuses launch visibly instead of trying an
+installed provider CLI. This behavior is test-flavor only (B7).
 
 Provider account admission uses structured Claude Code evidence from the
 bound session's transcript or assistant stream. A hook alone cannot change
@@ -339,6 +521,34 @@ content, including the command text.
 | T, D | A process running as the same Windows user, including the helper's own CLI, interferes with a keeper | Residual (R3). With `PROCESS_DUP_HANDLE` it can take or close the keeper's handles or signal the release event. A handoff that loses the job handle without a verified empty receipt or a boot or logon change falls back to unknown activity. The core can retry while the recorded keeper process is still alive. A same-user copy can delay kill-on-close, and the successor cannot prove it is the only remaining handle owner. |
 
 ### B5. Core and window to account folders and project folders
+
+The guest core derives its private `luna/accounts` tree and Library source
+from the engine-visible volume the driver supplies. It ignores saved
+overrides in overview, editing, sync, and session launch.
+The Library's held root open does not follow a link at the source. Guest
+account enumeration holds the provider and account directories on the
+volume without following links, ignoring unrelated names and vanished entries
+without treating an inaccessible account as absent. Guest settings sync
+records account identities, then reopens and checks the destination under
+the usage hold and edit lock. Guest sync checks device, inode and Linux
+`STATX_BTIME`. The provider-directory watch invalidates the snapshot on any
+removal, move-out, or move-in, regardless of the event's spelling, even if a
+replacement reused the inode within the same birth-time tick. Luna's create,
+rename and delete invalidate outstanding snapshots under the edit lock.
+Copies without verifiable continuity through admission are skipped and
+logged, including if the edit lock cannot be taken, birth time is
+unavailable, the filesystem's notifications are not known to be local, or
+the watch loses events. Only the source and one destination are held for the
+bounded, no-follow file reads and replacement. An external rename after
+admission can leave the admitted directory at a new name when the write
+commits. Sync rejects multiply linked settings files. The native sync still
+uses its existing path and link policy. Direct
+project paths are checked on that core's OS. The folder browser lists
+directories through a held Linux directory within the volume and refuses
+parent traversal, symlinks along the walk and filesystem crossings. Each
+call scans at most 16,385 entries and returns at most 128 names and 32 KiB.
+This is not protection from competing writes by the volume owner, who can
+already change that core's files (R6).
 
 The pane's Git lookup walks through held directories and reads `.git`,
 `commondir`, and the registration's `gitdir` relative to held directories.
@@ -446,7 +656,7 @@ also exercises 8.3 names on volumes that assign them.
 | --- | --- | --- |
 | T | Library sync follows a planted symlink or junction out of the account folder | mitigated: links are refused on read and write at a copy and below it (`library/files.rs` `read_at`, `read_dir_files`; `library/folders.rs:251`), and above it: every folder between the account's folder (for a Claude Code folder copy an earlier Luna left in its own `library-folders/`, Luna's data folder, so `library-folders/` too; for a copy an earlier Luna laid into a listed folder outside every account's and the data folder, that folder, never one inside them, and none, so no removal, for one in a folder no longer listed) and the copy is looked at before the pass backs it up, writes it or takes it out (a copy no longer wanted, as Luna wrote it or changed there: the note stays for a later pass), and the folders those leftovers leave empty are pruned through no link (`library/folders.rs` `prune_folder_dirs`, the copies' own layout alone), a link or junction there refused before anything is read through it, a link to nothing included, and a path with a `..` below its top refused too, a note in `library-folders/` of any other shape than a copy's place kept and never followed (`library/pass.rs` `folder_copy_place`) and named in the place's problem or the log (`library/files.rs` `no_link_between`, `top_of`; tests `library::pass::tests::a_linked_folder_above_a_copy_is_neither_written_nor_emptied`, `library::pass::tests::nothing_is_taken_out_through_a_link_on_the_way`, `library::pass::tests::a_leftover_behind_a_linked_library_folders_is_not_taken_out`, `library::folders::tests::a_linked_library_folders_is_not_pruned_through`, `library::pass::tests::a_link_to_nothing_above_a_copy_keeps_its_note`, `library::pass::tests::a_note_in_library_folders_that_leads_elsewhere_is_refused`, each a symlink on Unix and a junction on Windows). The account folder itself may be the person's link. Account names reject `.` and `..` (`accounts.rs:49`). Check-then-use remains (R6) |
 | T, S | A new account's first sign-in runs on another folder: the accounts root (a link) retargeted, or another folder put at the account's name, between the create and the login, or a live login of the same name on another folder attached to | mitigated: `create_account` makes the folder through the provider's held handle and answers its identity on the drive (`CreatedAccount`); the login carries it (`accountId`), the core starts the CLI only while the folder at that path is still that one (`still_the_account`), and attaches only to a live session whose own folder had that identity as it started (`pty::spawn` `same_account`, `accounts::folder_identity`). Residual, accepted (R10): the CLI opens the folder by path after the check, and a same-user process can retarget the root in that window; it already reaches every account folder (R3). |
-| T, D | An account's deletion is led elsewhere: its provider's folder or its own planted as a link or junction, a mount inside it, or the folder swapped between the question and the yes | mitigated: the folder is held to `boundary::account_in` first (neither the provider's folder nor the account's a link or junction, and the account inside the accounts root once both are resolved). Then, under the library's lock, the accounts root in Settings is checked to be the one the deletion started from, and the folder is removed through handles (`held::Dir::remove_tree`, `accounts.rs` `remove_account_dir`): the root opened as it leads (a link of the person's choosing), the provider's folder and the account's opened relative to it as themselves (on Windows any reparse point, not only a link, is refused; on Unix `O_NOFOLLOW`, and both on the root's device), the account's emptied relative to its own handle (a link or junction inside removed as itself, never followed; on Unix the whole tree is looked over first and a folder on another device, a mount, refuses the removal before anything goes) and then removed. The native window's Delete... names the folder by path and identity on its drive (`account_identity`: volume serial and file id, or device and inode, reached through the same handles), and its yes removes only the folder whose handle has that identity (`delete_account_checked`): one made again at the name is refused with nothing deleted. On Windows the account's folder is held without delete sharing, so it is neither renamed nor deleted by anyone else while it is emptied. Tests: `a_deletion_goes_through_no_link`, `a_deletion_takes_only_the_folder_asked_about` (a folder made again between question and yes; a junction or symlink and a read-only file inside), `held::tests::a_tree_goes_as_held_and_no_further`, `held::tests::another_device_is_not_removed_into` (the device decision; no mount is made in a test), `a_root_changed_under_the_lock_deletes_nothing` (the root looked up again under the lock). Residuals: on Unix a mount is found by its device (`st_dev`) alone, so a bind mount of another tree on the same device (Linux, which Luna does not ship, or a rare one on macOS) is not seen and the deletion descends into it, removing what is under that mount (no mount table is read; a link there is still removed as itself); on Unix, between the last look at the emptied folder's name and its `rmdir`, another empty folder put at the name goes instead and the emptied one stays (R6); a change of the accounts root in Settings is not itself under the library's lock, so one made after the recheck changes the settings but not which folder goes; the window's `delete_account` is bound to no question |
+| T, D | An account's deletion is led elsewhere: its provider's folder or its own planted as a link or junction, a mount inside it, or the folder swapped between the question and the yes | mitigated: the folder is held to `boundary::account_in` first (neither the provider's folder nor the account's a link or junction, and the account inside the accounts root once both are resolved). Then, under the library's lock, the accounts root in Settings is checked to be the one the deletion started from, and the folder is removed through handles (`held::Dir::remove_tree`, `accounts.rs` `remove_account_dir`): the root opened as it leads (a link of the person's choosing), the provider's folder and the account's opened relative to it as themselves (on Windows any reparse point, not only a link, is refused; on Unix `O_NOFOLLOW`, and both on the root's device), the account's emptied relative to its own handle (a link or junction inside removed as itself, never followed; on Unix the whole tree is looked over first and a folder on another device, a mount, refuses the removal before anything goes) and then removed. The native window's Delete... names the folder by path and identity on its drive (`account_identity`: volume serial and file id, or device and inode, reached through the same handles), and its yes removes only the folder whose handle has that identity (`delete_account_checked`): one made again at the name is refused with nothing deleted. On Windows the account's folder is held without delete sharing, so it is neither renamed nor deleted by anyone else while it is emptied. Tests: `a_deletion_goes_through_no_link`, `a_deletion_takes_only_the_folder_asked_about` (a folder made again between question and yes; a junction or symlink and a read-only file inside), `held::tests::a_tree_goes_as_held_and_no_further`, `held::tests::another_device_is_not_removed_into` (the device decision; no mount is made in a test), `a_root_changed_under_the_lock_deletes_nothing` (the root looked up again under the lock). Residuals: on Unix a mount is found by its device (`st_dev`) alone, so a bind mount of another tree on the same device (Linux, which Luna does not ship, or a rare one on macOS) is not seen and the deletion descends into it, removing what is under that mount (no mount table is read; a link there is still removed as itself); on Unix, between the last look at the emptied folder's name and its `rmdir`, another empty folder put at the name goes instead and the emptied one stays (R6); a change of the accounts root in Settings is not itself under the library's lock, so one made after the recheck changes the settings but not which folder goes |
 | T, E | A Claude Code session's folder-skills plugin — a folder Luna writes and hands the CLI with `--plugin-dir`, whose skills the model then follows — is changed by another user of a shared data folder, or a link or junction planted where it goes leads Luna's writes or removals out of the data folder | mitigated: it lies in `<data>/session-skills/<session>/` (`library/session_plugin.rs`), a name of Luna's own (`paths.rs` `OWN_NAMES`, so the data folder's protection covers it), made through `boundary::private_chain` from `session-skills` down (each folder a folder, no link or junction, this user's, private; the data folder itself is never reapplied an ACL, so a shared one keeps the person's, test `the_data_folders_own_access_is_not_touched`) and every file through `secret::write_private_as`, so another user can neither add to it nor change it. Writes and every removal (a start, a start with none, a chat's or a helper's delete, the sweep) look first at `session-skills` and the session's folder and do nothing, logged, where either is a link or junction (`plain_chain`; tests `a_link_at_session_skills_is_left_alone_by_every_path` and `a_link_at_the_session_folder_is_left_alone_by_every_path`). It is made afresh at every start and turn and never read back; a refusal starts the session without its folder skills and says so (`library.skills-off`, to a helper's parent too). It holds only copies of library skills the session is given (read with no link followed: `skill_files`, `read_dir_files`), and is taken away with the session (`drop_plugins`). A leftover of a core that died or a refused launch is swept once its session is neither running nor a helper and the folder is ten minutes old (`pty/probe.rs`). Residual, accepted: the folder is read by the CLI as the same user, so a process running as that user can change it, as it can the library itself |
 | T | The library's pass writes over or takes out a file that is not Luna's copy, or loses a person's edit of one without a trace | mitigated ([ADR-0030](../adr/0030-scope-of-0-20.md): the library overwrites what Luna manages and leaves foreign files alone): only a destination the ledger names (`<data>/library-state.json`, written owner-only: a copy Luna wrote, one it adopted as byte for byte the library's, the whole folder so) is written over, put back or taken out; anything else where a copy goes is `taken` and left as it is, and a place Luna marked as the person's (`disowned`) is never adopted, whatever it comes to hold. In a skill's folder only the files Luna wrote and the library's are looked at (`luna_part`): what a person or a tool adds beside them is never compared, backed up or removed, and the folder goes only if that leaves it empty. A copy an earlier Luna laid into a listed folder itself loses its note once changed there, and the file stays as it is. A note of a place in no account listed now, nor a listed folder, nor `library-folders/`, is kept and nothing there touched; one in `library-folders/`, a Claude Code folder copy an earlier Luna left, is taken out whatever account it was for, changed there or not, a listed folder around it notwithstanding (backed up first), and only the folders of its layout that this leaves empty go. What a change there had made is written to `library-backups/` (owner-only files; refused where that folder is a link or junction, `backups_are_lunas`) before the library's goes over it or it is taken out, a backup that will not write leaving it as it is; each file of Luna's part is looked at again right before its own write, rename or removal, and the copy put back as it was and left for the next pass where one changed meanwhile or a step failed (`write_over`, `take_out`); a link inside a copy is read past, never followed or removed; each is logged with its path and its backup. A write that stops partway notes as Luna's only what is now the library's (`noted_after_failure`). The 30-day sweep takes out only folders of Luna's own slot naming, never a link (`sweep_backups`); 0.19's `library-blobs/` goes only at the first save of 0.19's ledger, a link there as itself (`drop_old_blobs`); a Codex plugin manifest goes only where the ledger notes Luna wrote it, and neither it nor a copy is touched through a link anywhere below the account's folder (`codex_manifests`, `no_link_between`); nothing under 0.20's marketplace folder `plugins/cache/luna/` is touched but the skill copies the ledger notes there, which go as copies no longer wanted: its manifests and folders stay, inert, for the switch to 0.21 to remove by hand; a skill is deleted from the library only where neither `skills` nor its folder is a link (`library_delete_skill`). (`library/pass.rs` `pass`, `library/files.rs`; tests `library::pass::tests::what_luna_did_not_write_is_left_alone`, `a_copy_changed_or_deleted_there_is_the_librarys_again`, `unwanted_skills_go_and_edited_account_instructions_stay`, `a_changed_copy_is_not_written_over_without_its_backup`, `what_others_put_in_a_skill_folder_is_left_alone`, `a_copy_saved_while_the_pass_writes_it_is_left_for_the_next`, `a_refused_rename_leaves_the_copy_as_it_was` (Windows), `a_write_left_partway_notes_only_what_it_wrote`, `a_link_inside_a_copy_is_read_past_and_left`, `an_account_not_listed_keeps_its_notes`, `an_old_copy_changed_in_a_listed_folder_is_left_to_the_folder`, `a_listed_folder_inside_an_account_keeps_a_changed_copy`, `a_folders_changed_copies_are_written_over_and_taken_out`, `library::folders::tests::copies_an_earlier_luna_left_for_claude_sessions_go`, `only_the_copies_own_folders_are_pruned`, `library::pass::tests::a_changed_leftover_under_a_listed_folder_is_backed_up_and_taken_out`, `a_ledger_with_0_19_s_kept_copies_loads_and_leaves_them_be`, `library::files::tests::backups_are_kept_and_swept_in_luna_s_own_folder_alone`, `the_old_blobs_go_with_0_19_s_ledger_alone`, `library::folders::tests::only_a_manifest_luna_wrote_is_taken_out`, `a_manifest_behind_a_link_is_left_alone`, `library::reach::tests::a_rename_on_0_19_s_ledger_keeps_its_kept_copies_the_persons`, `library::commands::tests::a_skill_is_deleted_only_from_the_librarys_own_folder`, `library::audience::tests::chats_copies_laid_out_before_go_once_as_luna_wrote_them`, `a_chats_copy_edited_there_is_the_person_s_and_said_once`, `an_edited_chats_copy_is_not_written_over_by_every_session_s_instructions`, `a_chats_copy_in_an_account_not_listed_waits_for_it`, `a_chats_copy_goes_with_a_session_on_its_account_and_one_saved_meanwhile_is_left`, `a_chats_copy_held_open_goes_at_the_pass_after_it_is_let_go` (Windows), `a_link_in_a_chats_copy_s_place_is_left_alone`). Account instructions no longer wanted are removed only when their bytes match the ledger's hash. An edited copy stays, including a copy of a deleted entry or while the instructions folder fails to list. The pass drops its ownership note and records its path as the person's (`disowned`), so later syncs leave it there even if its bytes match what the library wants. The log records the change once (tests `a_chats_copy_rewritten_without_the_line_is_the_person_s_while_its_note_tells`, `old_chats_copies_use_the_hash_when_the_library_listing_fails`, `old_chats_copies_use_the_hash_when_the_library_entry_is_deleted`). When an every-session entry wants the same path, `audience.rs` `edited_chats_copy` recognizes an edited old chats-only copy by its opening line or the hash of that line plus the matching library text. With the line removed, recognition can fail if the matching text changed, was deleted, cannot be read, or the instructions folder cannot be listed. If recognition fails and the pass has a usable every-session replacement, it backs up and replaces the edited copy. Residual, accepted: some editors briefly leave a path empty during an atomic save. If a pass sees that gap at a wanted path, it clears the disowned mark and records ownership when it lays down the library copy. If the editor then saves its version, the next pass backs it up and replaces it. An edit of a copy still managed by Luna in an account lasts until the next pass (before every session start: Claude Code's `/memory` on the account's `CLAUDE.md` and skill-creator's edits of a laid-out skill are undone so), kept in the backups for 30 days; a file put in the place of Luna's copy while its note stands is written over as Luna's, backed up too; the look again before each file narrows a CLI's save racing the pass to the instant between it and that file's rename, not to none (R6); a file a person adds byte for byte what the library later adds is taken for Luna's; foreign content placed in Luna's own data folder under `library-blobs/` or named as a backup is taken for Luna's; ownership goes by the path, so a different account registered later at an account's old path is managed as that one; the backups have no size cap; a same-user process that can write the ledger can make Luna claim a file (R3) |
 | T | Luna deletes a worktree it should not, or one a session or helper is in | **closed by removal** (0.20, [ADR-0030](../adr/0030-scope-of-0-20.md)): Luna creates, inspects and removes no worktree; no chat's delete, helper's delete or sweep touches one, and `luna_session_spawn` and `luna_session_delete` refuse the `worktree` and `dropWorktree` arguments (`mcp/args.rs` `worktree_instead`). What Claude Code makes under `<folder>/.claude/worktrees` and Codex under `<CODEX_HOME>/worktrees` is the user's, 0.19's included. What stays is a read: `checkout::project_of` and `root_of` read a `.git` file and run `git check-ignore` to tell which project a session's folder belongs to (no write, nothing deleted), and a chat's Git worktree box is a flag to the CLI (`--worktree`), for a folder in a git repository only. An existing worktree is classified only after bounded, no-follow reads verify its Git registration and check each path component on a plain absolute path (`checkout.rs` `registered_repo_of_linked`, B5). The Git subprocess and its residual are covered below (R13). Was F6 and the sweep's `Hold`/`Look`/`entering` machinery of 0.19 |
@@ -454,7 +664,7 @@ also exercises 8.3 names on volumes that assign them.
 | T, E | The settings sync copies one Codex account's hook trust (`hooks.state`: each reviewed hook's source and hash, 0.169.0) into every other, so hooks nobody there reviewed run there, and drops the account's own | **fixed** (F16): the sync keeps the child's `hooks.state` and never writes the parent's, as it keeps its trusted `projects`; the hooks themselves, taste, still travel; the child's kept tables go under headers of their own whatever form it wrote them in, and the copy is parsed before it is written (`account_settings/sync.rs` `CODEX_KEEP_UNDER`, `headed`; test `a_sync_keeps_each_accounts_own_hook_trust`) |
 | T, D | A refused refresh wipes a login that still works: the tokens blanked over a newer one a CLI or a login saved meanwhile, over a refusal that was no verdict on the token, or after the locks went stale mid-exchange and a CLI rotated the token; or a sign-out leaves the file half written | mitigated: Luna blanks `.credentials.json`'s tokens, as Claude Code does, only on a 400 or 401 `invalid_grant` not marked `account_on_hold` (as a string or an object `error`, `claude/oauth.rs` `refusal`), under the CLI's two locks, only if the refusal came back within 30 s of reaching for them (half their 60 s stale window; the exchange's own deadline is 20 s, `SIGN_OUT_WITHIN`, `EXCHANGE_DEADLINE`), and only if the file re-read there still holds the refused token; every other field is kept, and the file is replaced through a private temp file and a rename only, never written in place (`sign_out`): a rename refused leaves the file as it was. Tests: `a_refusal_through_refresh_signs_out_only_while_sure` (the production refusal arm: blanked; a newer token left alone; a refused rename leaves the file and posts the token no more; a late refusal touches nothing), `a_refused_token_still_on_disk_is_blanked_and_nothing_else`, `only_a_bad_grant_is_a_sign_out`. Residual: a writer that ignores the locks between the re-read and the rename is overwritten, as with a renewal |
 | T, E | Another OS user who can write an account folder steers its CLI: its config (`settings.json`, `config.toml`), its credentials, its hooks and skills, or Codex's `cap_sid`, which names the capability SIDs its Windows sandbox grants itself on each writable folder and is reused unchecked (0.167.0, [cli-compatibility](../cli-compatibility.md)), so a SID of theirs written there is granted Modify on what the chat's sandbox may write | **precondition, not mitigated by Luna**: the account folders, and the accounts root above them, must be writable by this user alone. They are the CLIs' own, not Luna's data folder: Luna neither makes them private nor checks their ACL, and reads no `cap_sid`. Where another user can write them, they hold that CLI whatever Luna does |
-| T, D | The library panel's edits (the system texts' overrides, which tell every lead, helper and chat Luna starts its role, [ADR-0026](../adr/0026-session-roles-at-memory-level.md); a skill's SKILL.md; an instructions file) are led out of the library's folder through a link, a junction or a FIFO planted in it, or lose a save to a change made meanwhile | mitigated: The window's commands for them (`library_check_system`, `library_system_compare`, `library_system_reset`, and `library_read`/`library_write` with `{"system": name}`) take only a system text's name (`library/system.rs` `text_of`), reach only `<library>/system/<name>` and Luna's backups, refuse a link or junction anywhere below the library's folder on the way (`system/`, the override's folder, anything in it) or at `library-backups/` (checked a private folder of this user's, `boundary::private_chain`, before anything moves), check that what is there resolves inside the library (`inside`, on `boundary::walk_down`), refuse anything but plain files and folders in a folder they move (a FIFO there would hold the library's lock) and a save over its kind's cap (8 KB a role's text, 4,000 bytes a note); Back to Luna's moves the folder whole into the backups by a rename (across volumes: renamed aside within its own volume, copied, removed only once the copy has the same files and hashes, else kept aside and named in the window). The library's folder itself may be a link of the person's choosing. A skill's SKILL.md and an instructions file, read and saved by `library_read`/`library_write` (and `library_write_checked`) and made by `library_new_skill`/`library_new_instructions`, are walked down from the library's folder the same way (`inside`), opened relative to held folders without following a link or waiting on a FIFO (`held::Dir::open_file`) and written over nothing but a plain file, so a `skills/` or a skill's folder planted as a junction to an account's leads no save there (`the_editor_reads_and_writes_nothing_through_a_link`, `a_fifo_in_the_editor_s_place_holds_nothing_up`). `library_write_checked`, the editor's save, goes further: it is bound to the library's folder by its identity on its drive as read and writes through a handle held to it, the folders below opened or made relative to that handle as themselves, the file's revision checked through the handle before the temp file is written and again right before it is renamed onto the name (made only where nothing is, where nothing was read), so a library folder that is a link retargeted, or a folder made again at its path, between the read and the save gets nothing, Overwrite included (`held.rs`; `a_save_holds_to_the_file_and_the_library_it_was_read_from`, `a_save_goes_into_no_folder_but_the_one_read_from`, `a_library_not_there_when_read_is_made_by_the_save_alone`, `held::tests::a_held_folder_is_the_one_opened_whatever_the_link_does_after`). The exception is Overwrite, offered once a save found the file changed: it skips both revision checks and replaces whatever plain file is at the name, or makes the file where nothing was read, still through the held folder and refusing anything but a plain file (`library/commands.rs`, `force`). Residual: a program that writes the file without Luna's lock can change it between that last check and the rename and lose its change (R6). The skill rename (`library_rename_skill`) refuses a link, a junction or anything but plain files and folders in the skill, and moves it without replacing what is at the new name (`rename_no_replace`; `a_skill_is_renamed_whole_or_put_back`, `a_move_never_replaces_what_is_there`). Tested by `no_name_but_a_system_text_s_reaches_anywhere`, `a_link_on_the_way_is_neither_read_nor_written_through_nor_taken_out`, `a_link_above_what_is_changed_is_refused`, `a_fifo_in_the_way_is_refused_without_waiting` (Unix), `an_oversized_override_is_not_saved_and_one_too_large_to_edit_not_opened`, `back_to_luna_s_keeps_all_of_the_folder`, `a_reset_across_volumes_loses_no_save_made_while_it_copies`. Residual: across volumes, a write through a handle already open on a file of the override's folder that lands after its copy is checked is lost when the folder is taken out (a same-user program's, as in R6). `library_open` hands the file manager the library's folder or a skill's, by a checked skill name, and nothing else. Moved from B1 with 0.20 |
+| T, D | The library panel's edits (the system texts' overrides, which tell every lead, helper and chat Luna starts its role, [ADR-0026](../adr/0026-session-roles-at-memory-level.md); a skill's SKILL.md; an instructions file) are led out of the library's folder through a link, a junction or a FIFO planted in it, or lose a save to a change made meanwhile | mitigated: The window's commands for them (`library_check_system`, `library_system_compare`, `library_system_reset`, and `library_read`/`library_write_checked` with `{"system": name}`) take only a system text's name (`library/system.rs` `text_of`), reach only `<library>/system/<name>` and Luna's backups, refuse a link or junction anywhere below the library's folder on the way (`system/`, the override's folder, anything in it) or at `library-backups/` (checked a private folder of this user's, `boundary::private_chain`, before anything moves), check that what is there resolves inside the library (`inside`, on `boundary::walk_down`), refuse anything but plain files and folders in a folder they move (a FIFO there would hold the library's lock) and a save over its kind's cap (8 KB a role's text, 4,000 bytes a note); Back to Luna's moves the folder whole into the backups by a rename (across volumes: renamed aside within its own volume, copied, removed only once the copy has the same files and hashes, else kept aside and named in the window). The library's folder itself may be a link of the person's choosing. A skill's SKILL.md and an instructions file, read and saved by `library_read`/`library_write_checked` and made by `library_new_skill`/`library_new_instructions`, are walked down from the library's folder the same way (`inside`), opened relative to held folders without following a link or waiting on a FIFO (`held::Dir::open_file`) and written over nothing but a plain file, so a `skills/` or a skill's folder planted as a junction to an account's leads no save there (`the_editor_reads_and_writes_nothing_through_a_link`, `a_fifo_in_the_editor_s_place_holds_nothing_up`). `library_write_checked`, the editor's save, goes further: it is bound to the library's folder by its identity on its drive as read and writes through a handle held to it, the folders below opened or made relative to that handle as themselves, the file's revision checked through the handle before the temp file is written and again right before it is renamed onto the name (made only where nothing is, where nothing was read), so a library folder that is a link retargeted, or a folder made again at its path, between the read and the save gets nothing, Overwrite included (`held.rs`; `a_save_holds_to_the_file_and_the_library_it_was_read_from`, `a_save_goes_into_no_folder_but_the_one_read_from`, `a_library_not_there_when_read_is_made_by_the_save_alone`, `held::tests::a_held_folder_is_the_one_opened_whatever_the_link_does_after`). The exception is Overwrite, offered once a save found the file changed: it skips both revision checks and replaces whatever plain file is at the name, or makes the file where nothing was read, still through the held folder and refusing anything but a plain file (`library/commands.rs`, `force`). Residual: a program that writes the file without Luna's lock can change it between that last check and the rename and lose its change (R6). The skill rename (`library_rename_skill`) refuses a link, a junction or anything but plain files and folders in the skill, and moves it without replacing what is at the new name (`rename_no_replace`; `a_skill_is_renamed_whole_or_put_back`, `a_move_never_replaces_what_is_there`). Tested by `no_name_but_a_system_text_s_reaches_anywhere`, `a_link_on_the_way_is_neither_read_nor_written_through_nor_taken_out`, `a_link_above_what_is_changed_is_refused`, `a_fifo_in_the_way_is_refused_without_waiting` (Unix), `an_oversized_override_is_not_saved_and_one_too_large_to_edit_not_opened`, `back_to_luna_s_keeps_all_of_the_folder`, `a_reset_across_volumes_loses_no_save_made_while_it_copies`. Residual: across volumes, a write through a handle already open on a file of the override's folder that lands after its copy is checked is lost when the folder is taken out (a same-user program's, as in R6). `library_open` hands the file manager the library's folder or a skill's, by a checked skill name, and nothing else. Moved from B1 with 0.20 |
 | I, D | A folder check reads files a project controls or is held up by the folder: the new-chat dialog's look ahead of Create (`chat_folder_check`), every chat start and every spawn (`pty/folder.rs`) | mitigated: the folder must be an absolute plain path (`AbsPath`, boundary.rs) before anything is looked at, a spawn's named one at the MCP edge before its arguments are read, where one whose text names a network share is refused too (`mcp/dispatch.rs` `folder_arg`, `boundary.rs` `agent_folder`, B5); the check opens no file and runs no git, it only asks whether the folder is one and whether it or a folder above it has a `.git` (`folder_check`, `in_git_repository`); the dialog's look runs off the window's thread; what goes back is a refusal or whether the folder is in git, no file content. Tests: `mcp/dispatch.rs` `a_spawn_s_folder_is_typed_before_anything_is_made`, `an_omitted_folder_is_held_as_a_named_one`, `pty/folder.rs` `a_folder_that_is_not_there_is_refused`, `a_worktree_needs_a_git_repository_and_is_offered_only_in_one`. **Residual**: a folder on a network share that does not answer (the person's, or a drive letter mapped to one) holds the look with no deadline; off the window's thread, it holds only that dialog's answer (Create waits), that start or that spawn. Moved from B1 with 0.20 |
 | D | Reading what an account's and a project's Claude Code settings say holds a start up: the new-chat dialog's defaults (`claude_defaults`, `claude/defaults.rs` `resolve`, `read_settings`), a helper's spawn and `luna_account_get` (`claude/defaults.rs` `flags`), and every Claude Code chat's and helper's start (`pty/start.rs` `claude_settings_dirs`, for `permissions.additionalDirectories`) read the account's `settings.json` and the project's `.claude/settings.json` and `settings.local.json` | mitigated: each, and the managed settings file, its managed permission-mode drop-ins, the account's `settings.json` for the model restrictions (`claude/models.rs` `restrictions_in`) an account's settings file the settings sync copies (`account_settings/sync.rs`), and every Codex `config.toml` read through `codex/config.rs` `read` (the sync's child, the new-chat defaults' and a session's server layers, the project's among them), is read by `boundary::read_settings_file`: opened without waiting (`O_NONBLOCK` on Unix), read only where the opened handle is a plain file, so a FIFO or a device at the name, or one a link leads to, is refused at once, and no further than `SETTINGS_MAX` (4 MiB, a real file being a few KB), a larger file refused whole; for model and effort, a refused file says nothing. For permission mode, a refused file or non-string `permissions.defaultMode` prevents Luna from applying Auto (`claude/defaults.rs` `read_layers`). A link at the name is followed to a plain file, as Claude Code follows it (a settings file kept with dotfiles is a link): it leads to nothing the folder's writer could not put there as a file. The account and folder are typed first: the window's as `AccountPath` and `AbsPath` (B2); `luna_account_get`'s account is one Luna lists, picked by its name, and a `folder` it names is an `AbsPath` checked at the MCP edge (a blank one is none named); that folder, or the caller's own where none is named, is refused in or above Luna's data folder as a spawn's is, before any account or settings file is read, though a link in the folder is still resolved as it is looked at (`mcp/dispatch.rs` `folder_arg`, `agents/admission.rs` `refuse_luna`). On Windows a folder either tool is named whose text names a network share, in any spelling (`\\server\share`, `//server/share`, `\\?\UNC\…`, `\\.\UNC\…`; `boundary.rs` `agent_folder`, `share_host`), is refused, with word to map it to a drive letter: looking at it, Luna would connect, as the user, to an SMB host the caller named, and Windows would offer that host the user's NTLM credentials. A spawn naming no folder can look for a worktree at its caller's shell folder (`agents/spawn/folder.rs` `caller_worktree`). The shell folder is looked at only as a plain absolute path on a share its caller's folder is already on, or on a local path, and is taken for none otherwise (`boundary.rs` `derived_ok`: no device or verbatim form, `\\?\GLOBALROOT\…`, `\\.\…` and `\??\…` among them, no relative path or `..` part, then `foreign_share`); so are a helper's saved cwd as it is taken back after a restart (`background/persist.rs` `home_of`, which then takes the helper's folder) and a Codex rollout's cwd (`codex/session/rollouts.rs` `in_folder`); a caller's shell folder in Luna's own folder is none too, before its `.git` is read; a spawn refuses Luna's folder before it reads the folder's `.git`, and the project that file leads to after; a spawn started afresh after a restart holds a kept folder other than the caller's own to `agent_folder` again, its caller told why (`agents/spawn/settle.rs` `named_folder_holds`). An existing linked worktree must also pass registration checks, which refuse UNC paths before opening any marker. A drive letter mapped to a share is taken: the person mapped it. The window's own folders, the person's choice, are not held to this. **Residual**: the check is of the text; a link inside an accepted folder (a symlink or junction such as `sub`, `.claude\settings.json` or `.codex` leading to `\\host\…`) is followed by `refuse_luna`'s resolve and by the settings reads. That is within the project writer's reach, which is the project's (ADR-0030), and the CLI started there follows the same link. What it and a spawn take of a Codex config's `model` (`codex/defaults.rs` `flags`) goes on only as a model id, at most 256 ASCII letters, digits and `-._:/@+` (`model_id`), else as none, so a project's file does not come back as text. Tests: `mcp/dispatch.rs` `an_account_s_folder_is_typed_before_anything_is_read`, `a_folder_on_a_network_share_is_refused_by_both_tools` (Windows), `an_omitted_folder_is_held_as_a_named_one`, `boundary.rs` `a_share_and_its_host_are_told_by_the_text`, `checkout.rs` `a_worktree_pointing_at_a_share_leads_to_no_repository` (Windows), `a_worktree_s_repository_is_taken_only_as_a_plain_path`, `boundary.rs` `a_derived_path_is_looked_at_only_as_a_plain_one`, `background/events.rs` `where_a_helper_works_does_not_follow_its_shell`, `agents/spawn/settle.rs` `a_kept_folder_no_agent_may_name_is_refused_on_the_restart`, `codex/defaults.rs` `flags_pass_on_a_model_only_as_a_model_id`, `boundary.rs` `a_settings_file_is_read_only_as_a_plain_file_within_its_cap`, `a_fifo_in_a_settings_file_s_place_holds_nothing_up` (Unix), `claude/defaults.rs` `a_project_settings_file_too_large_or_no_file_says_nothing`, `pty/start.rs` `a_settings_file_too_large_or_no_file_adds_nothing_and_holds_no_start`, `codex/config.rs` `a_config_too_large_or_no_file_does_not_read_and_holds_nothing_up`. Residual: Claude Code's own state files in the account (`.claude.json`, `.credentials.json`, the model catalog) and the Codex lookup files read by `read_or_empty` or the new-worktree role mirror are still read whole with `read_to_string`, a link followed and, on Unix, a FIFO waited on; each holds only the thread it runs on and writes nothing |
 | I, D | A Codex project steers the core's auto-compaction estimate to a catalog at a relative path, share or device | mitigated: the chat mirror reads catalog settings from the system, account, trusted project and managed layers (`codex/config.rs` `compaction`). The helper takes the app-server's merged config (`codex/snapshot.rs` `compaction`). It refuses relative paths, share and device spellings before opening the catalog (`codex/compact.rs` `local_catalog_path`). The bounded settings reader supplies catalog data, and the pane's context meter tooltip shows only a derived estimate. Tests: `the_project_catalog_needs_codex_trust`, `catalog_paths_refuse_share_and_device_prefixes_before_a_read`, `the_config_stack_and_the_catalog_are_read_where_codex_reads_them`. A local filename can still lead through a link, as for settings above |
@@ -481,7 +691,46 @@ update and again before starting Setup. A refusal at download leaves the
 workspace and its sessions alone. An update-mode Setup refusal tells the
 person to start Luna again if an earlier version already stopped sessions.
 
+The Linux environment executable crosses B6 independently of the Windows
+installer and does not change `latest.json` or installer admission. For
+local releases its fresh host-created output is a sibling of the Windows
+export, not a path inside it that build code can redirect. The output's
+whole path is checked for links before Docker mounts it. An anonymous target
+volume isolates compiled dependencies from previous releases and test builds.
+The Cargo registry still has the shared-cache residual described above.
+The local release writes Linux notices in a separate directory never mounted
+by the builders. It takes only the checked executable from the Linux build
+output into the bundle, with links refused even on `-SkipBuild`. Tests in
+`release-lib.test.ps1` leave links at both names and check that the host
+targets are unchanged.
+
+| STRIDE | Threat | Status |
+| --- | --- | --- |
+| S, T | Replay a different release, architecture or artifact purpose | The host constructs the GitHub release URL from its compiled version and the only supported target, Linux x86-64. The ELF header, public key, framed digest and exact trusted-comment fields must pass (`environments/artifact.rs`). The signed bytes are a fixed purpose domain followed by SHA-256 of the file, not raw executable bytes. Even 0.19's check with signed versions optional rejects a core signature on a raw file. Installer and image-purpose claims cannot authenticate a core, and `latest.json` is never consulted. Tests: `exact_release_only`, `rejects_installer_signature`, `rejects_wrong_target`, `refuses_wrong_key_bad_claims_and_truncated_bodies`, `a_linux_core_signature_is_not_an_installer_signature_even_in_0_19`. |
+| T, I, D | Replace or redirect the cache, race a second download, or make the host read an unbounded asset | Downloaded signature and body are bounded, with connect, read and total deadlines. A held directory rejects links at the data root and cache folder, and names are opened relative to its handle. A private regular file of one name holds signature and bytes, replaced as one record after verification. A failed transfer cannot replace a verified record. Both cache reads and the exact byte snapshot returned for copying are checked. Test-only staging accepts a plain, owned file immediately beneath the held staging folder, and the guest Welcome must match the host version and fingerprint, which includes test flavor. Tests: `rechecks_cached_bytes`, `failed_download_preserves_verified_copy`, `cannot_read_a_hard_link_as_cache` and `test_override_stays_in_its_staging_directory_and_guest_must_match`. A process of the same OS identity remains outside this guarantee (R3). |
+| T, E | Leak the updater key or create an unusable key rotation | The Linux loader check stays in the no-secret build. Only the protected sign job on GitHub checks and signs the bundle with system OpenSSL, without running any artifact. It deterministically signs and verifies both purposes. A bridge signs the installer with the old trusted key and the core with the newly embedded key. Tag dry runs still require the protected sign job, and local dry runs use their configured keys. Branch dry runs use only a throwaway key. The B6 build-code and R7 key-compromise residuals apply to the core too. |
+
+Luna reclaims stale Linux cache partials on acquire, even on a cache hit.
+It recognizes only the generated partial names and works through held
+handles. On Windows deletion cannot open a partial the writer still holds
+without delete sharing. On Unix both writing and cleanup use an exclusive
+file lock. The verified record is not a partial. The cache is also a known
+Luna-owned path for whole-install ACL repair. On Luna 0.19 the cryptographic
+check would accept the small framed digest itself, but the Windows installer
+parser rejects it as neither an EXE, MSI, nor ZIP.
+
+Environment image maintenance cannot choose the Linux core's version,
+source, or signature key. A core refresh uses the same B6 artifact
+verification as provisioning, stages by verified hash, and leaves the
+previous executable in place. The candidate's B2 relay must return the
+matching version, fingerprint, flavor, and environment ID before commit.
+
 ### B7. Core to vendor CLI releases (managed CLI downloads)
+
+Automatic CLI refresh starts once in the process holding the core lock.
+Manual refresh and rollback accept a provider, not a URL, executable path
+or download destination. They use the same verification and version floor
+as automatic refresh.
 
 Luna downloads and runs its own copy of each CLI (`cli.rs`): Claude Code from
 `downloads.claude.ai` (`claude/cli.rs`), Codex from `github.com/openai/codex`
@@ -636,6 +885,81 @@ inherit the data root's ACL (`cli.rs` `clean_staging`, `promote`, and
 and owners stay as they were in the backup. Residual: until this repair
 is run, a legacy installation can keep downloading into exposed storage
 as it did previously. The warning does not block downloads.
+
+### B8. Host provisioner and guest to the Docker Desktop engine
+
+The [Docker driver](../architecture/docker-environments.md) owns the
+management container and volume. Settings lists owned environments and can
+create or select one in the Windows x64 test flavor. No MCP tool exposes
+these operations. The B2 relay is long-lived, keeps the guest's OS peer
+checks, and validates identity before session calls. Its bounded event
+and reply paths are scoped to one attachment. The host can return to
+This PC even if the registry is unreadable.
+The host neither opens a guest Unix socket nor uses a guest PID in a local
+process operation.
+
+| STRIDE | Threat | Status |
+| --- | --- | --- |
+| S, T | A foreign or opposite-flavor resource shares a Luna name or the daemon changes | mitigated for accidental collisions and stale state: fixed local Linux named pipe, verified Docker Desktop Linux x64 and root layout, rechecked engine ID, private registry and full container IDs recorded from Luna's own create responses. A named candidate without an ID receipt, or a volume without a creation stamp, results in Recovery. Accepted residual: the checks and operations run on separate CLI connections. Moby looks up a full container ID first, then falls back to an exact name when no container has that ID. A full ID is a valid name, so if the verified container disappears after the check, a later operation can act on a different container named with that ID. This includes Update's maintenance `exec` on the original, rollback `stop` and `rm` on the candidate, `rm` on the original, and the final candidate `rename`, as well as ordinary start and exec. The ownership checks do not protect against a concurrent engine client, which already has full control of the engine and can act on Luna's containers and volumes directly. |
+| T, E | A replacement container grants additional mounts, user privileges or host namespaces | mitigated: exact selected image ID, named volume path and socket source, two mounts only, expected user and groups, all capabilities dropped, no-new-privileges and private namespaces, checked against daemon inspection before use |
+| T, D | A volume is swapped between lookup and allocation, or a crash leaves a partial tree or executable | mitigated: create a stopped holder with copy-up disabled, verify the volume through the holder, and start the socketless initializer by ID. Its verified mount stays pinned through management-container creation. The initializer adds only missing directories, and the executable installer hash-checks before a no-replace rename. Tests cover a replacement after lookup, a partial tree, and retries after recording the container ID, after seed removal, and after installing the executable. Residual: before pinning there is no Docker volume ID, so a replacement indistinguishable by name, labels, creation stamp and mount metadata is not detectable. |
+| I, E | Host account or Docker configuration leaks into the guest, or a CLI launch chooses someone else's Docker | mitigated: B4's guest identity is unprivileged, and the host CLI uses absolute argv, protected Program Files, a known working directory and no inherited environment or user Docker configuration. B5's accounts for both providers stay under the guest volume's own `luna/accounts`, without a configurable override or a host account mount |
+| D | A Docker CLI operation hangs or floods host pipes | mitigated: short operations bound both pipes and share a deadline. A canceled attach cannot start the container after inspection. The long-lived relay bounds its hello and stderr and is canceled on detach. The Windows job contains the local relay and its descendants before any can run, including descendants retaining pipes after the leader exits. |
+| T, D | Updating races a session start, misidentifies a rollback target, or discards the data volume | mitigated within Luna: guest admission and PID namespace verification precede the old container's exit. With starts sealed, the core refuses active keeper ties and reaps only its own empty keeper by closing its pipe. The process scan still refuses unexpected processes, including unverified keepers. The host journals full IDs and phases before operating on the replacement and requires a verified stopped container at the check before removal. A rollback first verifies the unpublished candidate has only its expected probe processes before stopping it. Recovery is bound to the displayed journal, and a canonical name lookup can veto a rename but cannot confer a receipt. A missing receipt never authorizes adoption or cleanup. No volume is created or removed by update. The concurrent Docker-client residual above applies to every check followed by a destructive call. |
+| T, I, E | A guest with the socket behaves as an independent Docker client | accepted design limit: the socket authorizes more than the management container can do by itself, including access to other resources and Docker-shared host files. The engine is trusted. The driver cannot serialize external Docker clients or treat guest volume files as host authority. B2 filters guest-to-window events and binds guard approval answers to their originating relay. |
+
+On Windows with WSL 2, Docker Desktop has no File sharing list. A client
+holding the socket can bind-mount from any Windows drive and from WSL
+distribution files available to the engine. On Docker VMM only configured
+Windows shares are reachable. The guest's pre-tool guard asks for
+confirmation before an outside-work bind on either backend.
+That protection depends on the provider's CLI hook
+coverage. It does not cover direct socket use or Docker commands hidden
+inside scripts the guard does not see. Host services reachable through
+`host.docker.internal` are also outside this guard. A filtering Docker API
+proxy is planned in [#171](https://github.com/nrubinmosin/luna/issues/171).
+
+The [acceptance case](../testing.md#docker-environment-acceptance) uses one
+throwaway test window, signed test fixtures on a loopback registry, and a
+networkless Compose service. It matches run labels and immutable Docker
+create receipts again at cleanup. It stops its published guest only through
+sealed idle maintenance. A guest that cannot be proven idle is left running
+and reported. The staged native core also rechecks idleness with starts
+sealed and is left running and reported if the check cannot be verified.
+The case does not pass `--force` for workload or management removal. It
+retains named volumes because the engine supplies no ID-based conditional
+removal. A run-specific image tag without a recorded ID is reported and
+never removed by tag. These checks do not protect against a concurrent
+engine client or make guest-writable volume contents trustworthy.
+
+### B9. Host image selector to the environment channel and registry
+
+The host refuses every environment command before registry or engine access
+in a keyless release. Release Settings also requires a supported local
+Docker Desktop Linux engine on Windows x64. Creation uses the host image
+selector. An interrupted creation can resume only with its recorded image
+descriptor, verified again under the signing key and rollback floor. It
+does not consult the channel first or substitute a new image. Settings
+reports a failed authenticated update check without blocking attachment.
+Neither that selector nor the installation path is exposed to guests or MCP.
+Its signing key cannot sign an app update or Linux core. This boundary is
+independent of B6's app-latest endpoint and precedes B8's engine checks.
+
+| STRIDE | Threat | Status |
+| --- | --- | --- |
+| S, T, E | A registry, locator, or app signature substitutes image code | mitigated: bounded envelope, separate compiled Ed25519 key and signing domain, signature checked before claims, one exact repository/platform, schema and Luna floor. Pull and create by the signed platform manifest digest. Check the registry-qualified digest and OS/architecture on image inspect, and the engine's immutable image ID and requested reference before starting the container. Release builds with no authenticated baseline fail closed. The separate Linux core asset also binds purpose, exact app version, filename and target under B6. |
+| T, R | Build output or an unrelated attestation reaches the signing key | mitigated: package-write build and OIDC provenance jobs have no signing key. The protected tag-only sign job runs no build code. It checks out the reviewed source SHA, reads the registry manifest/config, and checks verified SLSA provenance against the exact subject, repository, workflow, tag and commit before it signs. Publish has contents write alone. |
+| T | The package mirror replays an older signed Debian index during the image build | mitigated: HTTPS, APT's Debian signature checks, and exact snapshot `InRelease` hashes verified for all suites before package installation. |
+| T, D | A stale publish, replay, interrupted update, or concurrent Luna process rolls back the image | mitigated: the publisher retains numbered releases independently of order. The pointer advances only to larger tags and compares the previous blob SHA. The whole baseline descriptor uses the same target-version claim checks as downloaded descriptors. Selecting it offline and accepting remote candidates both advance the private version and digest floor atomically under the same lock used at create time. Equal version with a different digest and invalid state fail closed. |
+| I | Image discovery discloses a token or account path | mitigated: fixed public endpoints, no request credentials, no account/project paths. The Docker guest makes no discovery request on the host's behalf. |
+| D | The service withholds new descriptors or registry content | accepted: no hard expiry for offline use. The locator can be frozen or unavailable, and a new installation cannot infer the latest release number. The bundled floor/baseline bounds replay, and existing installations retain the last verified compatible descriptor. This does not make registry content available offline. |
+
+Key theft remains a separate image supply-chain risk, including the risk of
+an arbitrary accepted version preventing recovery on an affected host. The
+receipt is not a defense against tampering by the same OS user who owns
+Luna's files or an independent client that controls the entire Docker engine.
+See the bootstrap and rotation procedure in
+[Releasing](../releasing.md#releasing-the-docker-environment-image).
 
 ## 5. MCP authorization matrix
 
@@ -893,6 +1217,32 @@ removes a predefined profile or touches another setting.
   points to the manual setting; the uninstaller says the profile stays.
 
 ## 8. Accepted risks
+
+**Docker socket in a Linux environment (ADR-0039).** The hook prevents
+accidental visible shell operations, not hostile code running beside the
+socket. A script or other indirect command can call Docker without the
+hook seeing the operation. When the shell classifier cannot read a command,
+Luna asks only if the text contains `docker`, `podman`, `nerdctl`,
+`docker.sock`, `DOCKER_HOST`, or `DOCKER_CONTEXT`, ignoring case after
+removing quotes, escape markers, and line continuations. Recognized Docker
+commands are still checked, and an inspection failure still denies. A
+deliberately obfuscated call built from fragments at runtime belongs to
+the same accepted class as a call made inside a script.
+
+An environment-owned shell profile or rc file
+can change the working directory, `DOCKER_HOST`, or the Docker context
+before a classified command runs. Examples include `pwsh -Command`
+without `-NoProfile` and Claude's shell snapshot. Luna classifies the
+command as seen from the hook's working directory and environment.
+A same-UID guest process can also connect to the
+guest core endpoint, self-declare the window role (`Hello.role = "ui"`), and
+send a forged or replayed `docker_guard_answer` against a matching pending
+ask. The core admits that role after its same-UID peer check, not by a
+separate window identity. These are accepted residuals of
+the same design. A stale, already consumed, or different-command
+approval still does not match. Checks use current engine data and paths,
+not leases on Docker names or files. A separate actor can replace a
+resource or change a Compose file after inspection and before execution.
 
 - **R1. Broad agent read/send access (by design), from a person's chat.** A
   person's chat with Luna's tools may read and wait on every session, and send

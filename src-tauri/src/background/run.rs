@@ -739,27 +739,38 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     // it, and goes off if it is stopped or the gate closes meanwhile; a
     // download that fails, or is still under way past `FIRST_INSTALL_WAIT`,
     // is said to whoever asked.
-    let provider = lock().entries.get(id).map(|e| e.spec.provider).ok_or("no such helper")?;
-    crate::cli::await_install(provider, FIRST_INSTALL_WAIT, &|| {
+    let (provider, account_path, role) =
+        lock().entries.get(id).map(|e| (e.spec.provider, e.spec.account_path.clone(), role_of(&e.spec))).ok_or("no such helper")?;
+    #[cfg(luna_test)]
+    let fake = crate::fake_cli::prefix(provider, &account_path)?.is_some();
+    #[cfg(not(luna_test))]
+    let fake = false;
+    let keep_waiting = || {
         crate::starts::open_or_refuse(id)?;
         match lock().entries.get(id) {
             None => Err("no such helper".into()),
             Some(e) if e.run.as_ref().is_some_and(|run| run.stopped) => Err(STOPPED.into()),
             Some(_) => Ok(()),
         }
-    })?;
+    };
+    if fake {
+        keep_waiting()?;
+    } else {
+        crate::cli::await_install(provider, FIRST_INSTALL_WAIT, &keep_waiting)?;
+    }
     // Before the registry is locked for the command line: a pass reads and
     // writes every account's copies, and every helper's events wait on that
     // lock (library/folders.rs `session_args`).
     // The helper's account counted as in use from here, as a chat's start
     // counts its own (`library::lay_out_for`).
-    let (account_path, role) = lock().entries.get(id).map(|e| (e.spec.account_path.clone(), role_of(&e.spec))).ok_or("no such helper")?;
     let (reserved, account_instructions) = crate::library::lay_out_for("before a helper's turn", &account_path)?;
     // Its role's texts, also off the lock: an override is a file of the
     // person's, read from disk.
     let texts = crate::library::role_texts(role);
     let compact_tokens = crate::settings::delegate_auto_compact_tokens(crate::settings::get().delegate_auto_compact_tokens);
-    let (mut args, mut dir, envs, provider, on_stdin, line, account, mut open, effort, mut applied, folder, project_hook_grants) = {
+    use crate::environments::guard::{Launch, Mode, URL_ENV};
+    let guard = Launch::for_session(id, if provider == Provider::Claude { Mode::ClaudeHelper } else { Mode::CodexHelper })?;
+    let (mut args, mut dir, mut envs, provider, on_stdin, line, account, mut open, effort, mut applied, folder, project_hook_grants) = {
         let r = lock();
         if r.closed {
             return Err("Luna is stopping".into());
@@ -768,7 +779,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
         if e.run.as_ref().is_some_and(|run| run.stopped) {
             return Err(STOPPED.into());
         }
-        let ((args, dir, envs, applied), open) = build_command(e, id, &texts, compact_tokens)?;
+        let ((args, dir, envs, applied), open) = build_command(e, id, &texts, compact_tokens, guard.as_ref())?;
         // A batch's own, on disk by now; what no batch carries needs only to be a uuid.
         let line = e.in_flight.first().map_or_else(new_id, |q| q.id.clone());
         (
@@ -811,18 +822,26 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
                 }
             }
         }
-        crate::codex::hooks::append_trust(&mut args, &hooks.grants.launch_state());
+        args.extend(crate::codex::hooks::args_with_guard(
+            None,
+            cfg!(windows),
+            hooks.grants.launch_state(),
+            guard.as_ref().map(|g| g.command.as_str()),
+        ));
+        if let Some(guard) = &guard {
+            envs.push((URL_ENV, guard.url.clone()));
+        }
         crate::agents::project_hook_skips(id, &hooks.skipped);
         if let Some(skipped) = skipped {
             *skipped = hooks.skipped;
         }
     }
     // Its version directory held until the process has exited (cli.rs `launch`).
-    let (exe, on_version) = crate::cli::launch(provider, Some(id))?;
+    let (exe, on_version, prefix) = crate::cli::for_account(provider, &account, Some(id))?;
     let properties_scrub = crate::applied::PropertyScrub::for_launch(provider, &account_path, &envs);
     let properties = crate::applied::record_launch(provider, &args, &applied, id, &properties_scrub);
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(&args).current_dir(&dir);
+    cmd.args(prefix).args(&args).current_dir(&dir);
     crate::pty::clean_env(&mut cmd);
     for (k, v) in &envs {
         cmd.env(k, v);
@@ -854,6 +873,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
         Option<std::process::ChildStdout>,
         Option<std::process::ChildStderr>,
         (crate::account_use::Running, Option<crate::cli::InUse>),
+        Option<Launch>,
     );
     let (hand, take) = std::sync::mpsc::channel::<Pipes>();
     {
@@ -862,7 +882,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
         std::thread::Builder::new()
             .name(format!("luna-bg-{id}"))
             .spawn(move || {
-                let Ok((mut child, stdout, stderr, _on_account)) = take.recv() else { return };
+                let Ok((mut child, stdout, stderr, _on_account, guard)) = take.recv() else { return };
                 // Each pipe on a thread of its own (see `OutReader`). Both are
                 // read to their end as bytes: `lines()` stops at the first line
                 // that is not UTF-8 — a hook's output in the console's code page
@@ -898,9 +918,11 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
                 }
                 let pid = child.id();
                 let code = child.wait().ok().and_then(|s| s.code());
-                if let Some(run) = lock().entries.get_mut(&id).and_then(|e| e.run.as_mut()).filter(|run| run.pid == Some(pid)) {
-                    run.exited = true;
-                }
+                let finished_run =
+                    lock().entries.get_mut(&id).and_then(|e| e.run.as_mut()).filter(|run| run.pid == Some(pid)).is_some_and(|run| {
+                        run.exited = true;
+                        !run.stopped
+                    });
                 crate::cli::session_exited(&id);
                 reader.await_last_words(&read_out, DRAINED_AFTER, DRAIN_AT_MOST);
                 err_reader.await_last_words(&err_out, DRAINED_AFTER, DRAIN_AT_MOST);
@@ -914,6 +936,9 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
                 // code (a signal's end on Unix) is an error, and so is a Codex
                 // server that broke the protocol, whatever it exited with.
                 let broken = went_wrong(&id).is_some();
+                if let Some(guard) = guard {
+                    guard.finished(finished_run && code == Some(0) && !broken);
+                }
                 crate::cli::session_ended(&id, code != Some(0) || broken, || {
                     let received = *reader.account_received.lock().unwrap_or_else(|e| e.into_inner());
                     let stderr = said.lock().unwrap_or_else(|e| e.into_inner());
@@ -1061,7 +1086,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     );
     // The reader waits on the other end; should it be gone, the turn still
     // ends here rather than with nobody to say so.
-    if let Err(std::sync::mpsc::SendError((child, _, _, _))) = hand.send((child, stdout, stderr, (on_account, on_version))) {
+    if let Err(std::sync::mpsc::SendError((child, _, _, _, _))) = hand.send((child, stdout, stderr, (on_account, on_version), guard)) {
         abandon(child, pid);
         turn_over(id, None);
     }

@@ -21,6 +21,7 @@ use crate::selector::Selector;
 use crate::state::Status;
 use crate::theme::Palette;
 use crate::title_bar::NARROW_BELOW;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, deferred, div,
@@ -332,7 +333,7 @@ impl Render for StatusBar {
                 .id("status-power")
                 .selector(|| "status-power".into())
                 .flex_none()
-                .on_click(move |_, _, cx| vitals.update(cx, |v, cx| v.open_popover(Popover::Power, cx)))
+                .when(v.desktop_actions(), |d| d.on_click(move |_, _, cx| vitals.update(cx, |v, cx| v.open_popover(Popover::Power, cx))))
                 .tip(tips && chip_w(&chip.text) > power_width, &p, vec![chip.text.clone().into()])
                 .child(field(&p, true, power_fill, div().max_w(u(power_label_max)).truncate().child(chip.text.clone())))
         });

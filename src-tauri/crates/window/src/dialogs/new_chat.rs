@@ -15,7 +15,7 @@ use super::create::{self, FolderCheck, Make, key};
 use super::{DialogLayer, cmd};
 use crate::desktop::{Pick, PickKind};
 use crate::dto::{CodexFolderTrust, ProjectTrust};
-use crate::host::Host;
+use crate::host::Attachment;
 use crate::kit::{self as ui, DropItem, Dropdown, OnClick, Tone};
 use crate::models::Models;
 use crate::panels::ask;
@@ -26,13 +26,12 @@ use crate::term::paste::Provider;
 use crate::theme::Palette;
 use crate::workspace::{Account, provider_label};
 use gpui::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, WeakEntity, Window, div,
+    AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// The settings a new chat will open on, for one CLI: what the files say
 /// (`resolved`, with `origins` naming the file per field) and what the dialog
@@ -65,7 +64,7 @@ struct Resolved {
 /// The settings `account` opens on in `folder`, as a start that cannot wait
 /// on the CLI takes them: from the models as far as they are known, without
 /// asking the CLI (the quick chat's, a helper's).
-pub async fn defaults_of(host: &Arc<dyn Host>, account: &Account, folder: &str) -> Settings {
+pub(crate) async fn defaults_of(host: &Attachment, account: &Account, folder: &str) -> Settings {
     let args = json!({ "accountPath": account.path, "folder": folder });
     match account.provider {
         Provider::Claude => {
@@ -83,8 +82,8 @@ pub async fn defaults_of(host: &Arc<dyn Host>, account: &Account, folder: &str) 
 }
 
 /// A folder's last two parts, "parent / leaf".
-pub fn tail2(path: &str) -> (String, String) {
-    let parts: Vec<&str> = path.trim_end_matches(['/', '\\']).split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+fn tail2(paths: crate::SessionPaths, path: &str) -> (String, String) {
+    let parts: Vec<&str> = path.trim_end_matches(|c| paths.separator(c)).split(|c| paths.separator(c)).filter(|p| !p.is_empty()).collect();
     match parts.as_slice() {
         [] => (String::new(), path.to_owned()),
         [leaf] => (String::new(), (*leaf).to_owned()),
@@ -122,7 +121,7 @@ pub struct NewChat {
     /// The trust lookup belongs to one folder and account. A tick also
     /// names the Codex project the dialog showed at that moment.
     trust: Option<(String, CodexFolderTrust)>,
-    ticked: Option<(String, Option<ProjectTrust>)>,
+    ticked: Option<(String, Option<ProjectTrust>, Attachment)>,
     check: Option<(String, Check)>,
     pub creating: bool,
     pub error: Option<String>,
@@ -133,6 +132,7 @@ pub struct NewChat {
     /// Why no chat can be made yet: the chat list has not come
     /// (`Workspace::list_wait`).
     pub list_wait: Option<String>,
+    browser: Option<(Entity<crate::guest_folders::Browser>, Subscription)>,
     _subs: Vec<Subscription>,
 }
 
@@ -175,6 +175,7 @@ impl NewChat {
             menu: None,
             account_picked: false,
             list_wait: None,
+            browser: None,
             _subs: subs,
         };
         dialog.list_wait = dialog.models.workspace.read(cx).list_wait();
@@ -253,7 +254,7 @@ impl NewChat {
             cx.notify();
             return;
         };
-        let host = self.models.host.clone();
+        let host = Attachment::capture(&self.models.host);
         let key = self.key();
         let draft = self.draft_key();
         let models_asked = self.models_for != account.path;
@@ -267,7 +268,9 @@ impl NewChat {
             let (host, account, folder, draft) = (host.clone(), account.clone(), folder.clone(), draft.clone());
             cx.spawn(async move |this, cx| {
                 let got = resolve(&host, &account, &folder).await;
-                let _ = this.update(cx, |v, cx| v.resolved(draft, got, cx));
+                if host.ensure_current().is_ok() {
+                    let _ = this.update(cx, |v, cx| v.resolved(draft, got, cx));
+                }
             })
             .detach();
         }
@@ -276,7 +279,7 @@ impl NewChat {
             cx.spawn(async move |this, cx| {
                 let (claude, codex) = fetch_models(&host, &account).await;
                 let _ = this.update(cx, |v, cx| {
-                    if v.models_for == account.path {
+                    if host.ensure_current().is_ok() && v.models_for == account.path {
                         v.claude_models = claude.or(v.claude_models.take());
                         v.codex_models = codex.or(v.codex_models.take());
                         v.settle_claude();
@@ -294,7 +297,7 @@ impl NewChat {
                     .await
                     .unwrap_or(CodexFolderTrust { trusted: true, project: None });
                 let _ = this.update(cx, |v, cx| {
-                    if v.key() == key {
+                    if host.ensure_current().is_ok() && v.key() == key {
                         v.trust = Some((key, trusted));
                         cx.notify();
                     }
@@ -315,7 +318,7 @@ impl NewChat {
                     Err(e) => Check { refusal: Some(e), worktree_ok: false },
                 };
                 let _ = this.update(cx, |v, cx| {
-                    if v.key() == key {
+                    if host.ensure_current().is_ok() && v.key() == key {
                         v.check = Some((key, check));
                         cx.notify();
                     }
@@ -587,16 +590,33 @@ impl NewChat {
     }
 
     pub fn tick_trust(&mut self, cx: &mut Context<Self>) {
-        self.ticked = (!self.trust_it()).then(|| (self.key(), self.trust_project().cloned()));
+        self.ticked = (!self.trust_it()).then(|| (self.key(), self.trust_project().cloned(), Attachment::capture(&self.models.host)));
         cx.notify();
     }
 
-    fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = Attachment::capture(&self.models.host);
+        if target.session_paths().is_guest() {
+            if self.browser.take().is_none() {
+                let browser = cx.new(|cx| crate::guest_folders::Browser::new(self.models.clone(), &self.folder, window, cx));
+                let sub = cx.subscribe(&browser, |v, _, picked: &crate::guest_folders::Picked, cx| {
+                    v.browser = None;
+                    v.picked(&picked.0, cx);
+                });
+                self.browser = Some((browser, sub));
+            }
+            cx.notify();
+            return;
+        }
         let pick = Pick { kind: PickKind::Folder, title: Some("Folder for the new chat".to_owned()), start: None, filters: Vec::new() };
         let picked = self.models.host.pick(pick, Some(window));
         cx.spawn_in(window, async move |this, cx| match picked.await {
             Ok(Some(path)) => {
-                let _ = this.update(cx, |v, cx| v.picked(&path.to_string_lossy(), cx));
+                let _ = this.update(cx, |v, cx| {
+                    if target.ensure_current().is_ok() {
+                        v.picked(&path.to_string_lossy(), cx);
+                    }
+                });
             }
             Ok(None) => {}
             Err(e) => log::warn!("folder picker: {e}"),
@@ -613,7 +633,7 @@ impl NewChat {
 
     fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
         let gone = self.models.workspace.update(cx, |w, cx| w.forget_folder(path, cx));
-        if gone && choice::same_path(&self.folder, path) {
+        if gone && self.models.host.session_paths().same(&self.folder, path) {
             self.folder.clear();
             self.refresh(cx);
         }
@@ -636,7 +656,9 @@ impl NewChat {
 
     fn trust_it(&self) -> bool {
         self.trusted() == Some(false)
-            && self.ticked.as_ref().is_some_and(|(key, project)| *key == self.key() && project.as_ref() == self.trust_project())
+            && self.ticked.as_ref().is_some_and(|(key, project, scope)| {
+                scope.ensure_current().is_ok() && *key == self.key() && project.as_ref() == self.trust_project()
+            })
     }
 
     /// Claude Code cannot show its trust prompt in a worktree it makes: such
@@ -720,7 +742,8 @@ impl NewChat {
         make.default_mode = self.uses_default_mode();
         make.worktree = self.worktree_on();
         make.tools = self.tools;
-        if self.trust_it() {
+        let host = Attachment::capture(&self.models.host);
+        if self.trust_it() && self.ticked.as_ref().is_some_and(|(_, _, consent)| consent.same(&host)) {
             make.trust = make.account.provider == Provider::Claude;
             make.codex_trust = self.trust_project().cloned();
         }
@@ -731,7 +754,7 @@ impl NewChat {
         let handle = window.window_handle();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let made = create::create(&models, make, cx).await;
+            let made = create::create(&models, &host, make, cx).await;
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |v, cx| {
                     v.creating = false;
@@ -754,7 +777,7 @@ impl NewChat {
 }
 
 /// The files' answer for an account in a folder, and the account's models.
-async fn resolve(host: &Arc<dyn Host>, account: &Account, folder: &str) -> Resolved {
+async fn resolve(host: &Attachment, account: &Account, folder: &str) -> Resolved {
     let args = json!({ "accountPath": account.path, "folder": folder });
     match account.provider {
         Provider::Claude => {
@@ -773,7 +796,7 @@ async fn resolve(host: &Arc<dyn Host>, account: &Account, folder: &str) -> Resol
 
 /// The account's models: asked of the CLI where its catalog does not say,
 /// which takes seconds, so the dialog is usable on the four aliases meanwhile.
-async fn fetch_models(host: &Arc<dyn Host>, account: &Account) -> (Option<Vec<ClaudeModel>>, Option<Vec<CodexModel>>) {
+async fn fetch_models(host: &Attachment, account: &Account) -> (Option<Vec<ClaudeModel>>, Option<Vec<CodexModel>>) {
     match account.provider {
         Provider::Claude => {
             let m = ask::<Vec<ClaudeModel>>(host, cmd::CLAUDE_MODELS, json!({ "accountPath": account.path, "ask": true })).await;
@@ -838,13 +861,14 @@ impl Render for NewChat {
 impl NewChat {
     fn folders(&self, p: &Palette, cx: &Context<Self>) -> Div {
         let offered = self.models.workspace.read(cx).offered_folders(self.also.as_deref());
+        let paths = self.models.host.session_paths();
         let mut list = div().flex().flex_col().max_h(u(132.)).bg(p.well).py(u(2.)).rounded(u(ui::R_WELL)).shadow(ui::sunk(p));
         if offered.is_empty() {
             list = list.child(div().px(u(6.)).py(u(4.)).text_color(p.text_dim).child("Nothing here yet: browse for a folder."));
         }
         for (i, path) in offered.into_iter().enumerate() {
-            let on = choice::same_path(&path, &self.folder);
-            let (parent, leaf) = tail2(&path);
+            let on = paths.same(&path, &self.folder);
+            let (parent, leaf) = tail2(paths, &path);
             let (pick, forget) = (path.clone(), path.clone());
             let id = format!("newchat-folder-{i}");
             let sel = id.clone();
@@ -886,11 +910,18 @@ impl NewChat {
                     .flex()
                     .items_center()
                     .gap(u(8.))
-                    .child(ui::button("newchat-browse", p, "Browse...", true, self.act(cx, |v, window, cx| v.pick_folder(window, cx))))
+                    .child(ui::button(
+                        "newchat-browse",
+                        p,
+                        if self.browser.is_some() { "Close browser" } else { "Browse..." },
+                        true,
+                        self.act(cx, Self::pick_folder),
+                    ))
                     .child(
                         ui::path_text(p, if self.folder.is_empty() { "no folder chosen".to_owned() } else { self.folder.clone() }).flex_1(),
                     ),
-            );
+            )
+            .children(self.browser.as_ref().map(|(browser, _)| browser.clone()));
         if let (Some(account), false, Some(false)) = (&self.account, self.folder.is_empty(), self.trusted())
             && (account.provider == Provider::Claude || self.trust_project().is_some())
         {
@@ -915,7 +946,7 @@ impl NewChat {
                 .border_color(p.attention)
                 .child(ui::check("newchat-trust", p, label, ticked, true, self.act(cx, |v, _, cx| v.tick_trust(cx))))
                 .child(ui::note(p, note));
-            if let Some(project) = self.trust_project().filter(|project| !choice::same_path(&project.key, &self.folder)) {
+            if let Some(project) = self.trust_project().filter(|project| !paths.same(&project.key, &self.folder)) {
                 trust = trust.child(ui::note(p, format!("Project folder: {}", project.key)));
             }
             if self.trust_needed() {
@@ -1345,8 +1376,10 @@ mod tests {
 
     #[test]
     fn a_folder_is_named_by_its_last_two_parts() {
-        assert_eq!(tail2("E:\\Projects\\luna\\"), ("Projects".into(), "luna".into()));
-        assert_eq!(tail2("/home/me/repo"), ("me".into(), "repo".into()));
-        assert_eq!(tail2("repo"), (String::new(), "repo".into()));
+        use crate::SessionPaths;
+        assert_eq!(tail2(SessionPaths::ThisPc, "E:\\Projects\\luna\\"), ("Projects".into(), "luna".into()));
+        assert_eq!(tail2(SessionPaths::ThisPc, "/home/me/repo"), ("me".into(), "repo".into()));
+        assert_eq!(tail2(SessionPaths::ThisPc, "repo"), (String::new(), "repo".into()));
+        assert_eq!(tail2(SessionPaths::GuestLinux(1), r"/work/Foo\Bar"), ("work".into(), r"Foo\Bar".into()));
     }
 }

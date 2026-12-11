@@ -551,7 +551,14 @@ impl Sidebar {
             .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.toggle_folder(&folder_id, cx)))
             .tip(self.tips, p, vec![SharedString::from(folder.path.clone())])
             .child(div().w(u(10.)).flex_none().child(if folder.open { "▾" } else { "▸" }))
-            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(SharedString::from(folder.leaf().to_owned())))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::BOLD)
+                    .child(self.models.host.session_paths().leaf(&folder.path).to_owned()),
+            )
             .child(div().flex_none().child(chats.len().to_string()))
             .child(new_here);
         let rows: Vec<AnyElement> = if folder.open {

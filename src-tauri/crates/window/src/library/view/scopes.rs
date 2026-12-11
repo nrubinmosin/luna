@@ -237,12 +237,13 @@ impl LibraryPanel {
                         "Remove folder",
                         !page.busy,
                         self.act(cx, move |v, _, cx| {
+                            let scope = v.scope_host.clone();
                             let task = v.library.update(cx, |l, cx| l.set_folder(&path, false, cx));
                             let path = path.clone();
                             cx.spawn(async move |this, cx| {
                                 if task.await {
                                     let _ = this.update(cx, |v, cx| {
-                                        if v.folder.as_ref() == Some(&path) {
+                                        if v.on_scope(&scope) && v.folder.as_ref() == Some(&path) {
                                             v.folder = None;
                                             cx.notify();
                                         }
@@ -442,7 +443,7 @@ impl LibraryPanel {
         let path = page.folder.map(|f| f.path.clone());
         let summary = match (page.folder, decides, &from) {
             (Some(current), Some(source), _) if current.path != source.path => {
-                format!("As {} says · {}", ui::base_name(&source.path), folder_summary(reach, &self.scope, o))
+                format!("As {} says · {}", self.models.host.session_paths().leaf(&source.path), folder_summary(reach, &self.scope, o))
             }
             (Some(_), None, _) => format!("As outside · {}", folder_summary(reach, &self.scope, o)),
             (Some(_), Some(_), _) => folder_summary(reach, &self.scope, o),
@@ -816,7 +817,7 @@ impl LibraryPanel {
         };
         let (verdict, origin) = verdict(placed.audience, self.preview_role, scope, reach, folder.is_some(), problem.as_deref());
         let source = if let Some(folder) = folder {
-            let label = ui::base_name(&folder.path);
+            let label = self.models.host.session_paths().leaf(&folder.path).to_owned();
             if page.folder.is_some_and(|current| current.path != folder.path) {
                 format!("outer folder {label}")
             } else {

@@ -193,12 +193,16 @@ impl Models {
     /// `theme` is the one the person chose last time; `system_dark` the
     /// system's appearance as the window starts.
     pub fn new(host: Arc<dyn Host>, theme: ThemePref, system_dark: bool, cx: &mut App) -> Models {
+        let shell = cx.new(|_| Shell { pref: theme, system_dark, cycled: false, active: true });
+        Self::with_shell(host, shell, cx)
+    }
+
+    pub(crate) fn with_shell(host: Arc<dyn Host>, shell: Entity<Shell>, cx: &mut App) -> Models {
         let core = cx.new(|_| CoreLink { link: CoreState::default(), was_up: false, epoch: 0, last_up: None, left: false });
         let workspace = cx.new(|cx| Workspace::new(host.clone(), core.clone(), cx));
         let panes: Rc<RefCell<Vec<WeakEntity<TermPane>>>> = Rc::default();
         let status = cx.new(|cx| Vitals::new(host.clone(), workspace.clone(), core.clone(), panes.clone(), cx));
         let home = cx.focus_handle();
-        let shell = cx.new(|_| Shell { pref: theme, system_dark, cycled: false, active: true });
         let viewer = cx.new(|cx| crate::viewer::Viewer::new(host.clone(), shell.clone(), workspace.clone(), home.clone(), cx));
         let to = shell.clone();
         cx.subscribe(&workspace, move |_, ThemeTaken(theme), cx| to.update(cx, |s, cx| s.take_imported(*theme, cx))).detach();
@@ -266,16 +270,21 @@ pub(crate) fn deliver(models: &Models, message: Message, cx: &mut App) {
     match message {
         Message::Run(f) => f(),
         Message::Event { name, payload } => on_event(models, &name, payload, cx),
+        Message::Scoped { name, payload, current, _reservation } => {
+            if models.host.attachment_current() && current() {
+                on_event(models, &name, payload, cx);
+            }
+        }
         Message::Request(request) => crate::desktop::on_request(request, &*models.host, cx),
         // The inbox hands these out as the event they stand for.
-        Message::Latest(_) => {}
+        Message::Latest(_) | Message::TrustedLatest(_) | Message::Attachment(_) => {}
     }
 }
 
 /// `pty://exit`'s payload, as the window reads it.
 #[derive(Deserialize)]
-struct PtyExit {
-    id: String,
+pub(crate) struct PtyExit {
+    pub(crate) id: String,
     #[serde(default)]
     generation: u64,
     /// The CLI's exit code; none when the host could not read it.
@@ -305,8 +314,8 @@ struct CoreNotice {
 /// `pty://input-refused`'s.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct InputRefused {
-    id: String,
+pub(crate) struct InputRefused {
+    pub(crate) id: String,
     #[serde(default)]
     waiting_kb: u64,
 }
@@ -315,6 +324,7 @@ struct InputRefused {
 /// the desktop's side of the window (desktop.rs).
 pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
     match name {
+        event::DOCKER_GUARD_ASK => crate::dialogs::docker_ask(payload, cx),
         event::CORE_STATE => match serde_json::from_value::<CoreState>(payload) {
             Ok(link) => models.core.update(cx, |c, cx| c.take(link, cx)),
             Err(e) => log::warn!("{name}: {e}"),

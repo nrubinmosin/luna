@@ -35,6 +35,7 @@ const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 pub(super) const INHERITED_SESSION_VARS: &[&str] = &[
     "LUNA_MCP_TOKEN",
     "LUNA_HOOK_URL",
+    crate::environments::guard::URL_ENV,
     "LUNA_SESSION_ID",
     "LUNA_PARENT_ID",
     "CLAUDECODE",
@@ -86,6 +87,27 @@ struct PtyOutput<'a> {
     offset: u64,
 }
 
+fn emit_pieces<'a>(id: &'a str, mut text: &'a str, mut offset: u64, mut emit: impl FnMut(PtyOutput<'a>)) {
+    while !text.is_empty() {
+        let end = text.floor_char_boundary(text.len().min(luna_window::guest_wire::PTY_PIECE_MAX));
+        let (piece, rest) = text.split_at(end);
+        emit(PtyOutput { id, data: piece, offset });
+        offset += end as u64;
+        text = rest;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_output_wire(text: &str, offset: u64) -> Vec<u8> {
+    let mut wire = Vec::new();
+    emit_pieces("same", text, offset, |piece| {
+        let payload = serde_json::to_value(piece).unwrap();
+        let event = crate::ipc::Event { event: luna_window::event::PTY_OUTPUT.into(), payload };
+        wire.extend(crate::ipc::encode(crate::ipc::EVENT, &event).unwrap());
+    });
+    wire
+}
+
 /// A session's exit, with its spawn's number (`Session::generation`): the
 /// window applies it to the session its start answered with that number
 /// (`Attached`), not to one started under the chat's id since.
@@ -135,6 +157,7 @@ fn resolved_permission(id: &str) -> Option<luna_window::dto::ResolvedPermission>
 
 /// Everything a spawn needs that is not the provider's business to work out.
 pub(super) struct Launch {
+    pub(super) guard: Option<crate::environments::guard::Launch>,
     pub(super) provider: Provider,
     pub(super) account_sign_in: bool,
     /// Where the process starts: the project folder, `--worktree` and all, or
@@ -417,7 +440,7 @@ pub(super) async fn spawn(
     let Some(launch) = capture::keep(&id, launch) else {
         return Ok(Attached::fresh(generation, permission, skills_unhidden));
     };
-    let Launch { provider, account_sign_in, cwd, account_path, args, envs, resume, describe, reserved, mut applied, .. } = launch;
+    let Launch { provider, account_sign_in, cwd, account_path, args, envs, resume, describe, reserved, mut applied, guard, .. } = launch;
 
     // portable-pty starts a process whose cwd is not there in the user
     // profile instead, without a word: a chat whose worktree had been removed
@@ -450,13 +473,14 @@ pub(super) async fn spawn(
     // Luna's own copy of the CLI (see cli.rs), nothing else; its version
     // directory held, like the account, until the process has exited.
     let is_fixture = fixture.is_some();
-    let (mut cmd, on_version) = if let Some(cmd) = fixture {
-        (cmd, None)
+    let (mut cmd, on_version, prefix_len) = if let Some(cmd) = fixture {
+        (cmd, None, 0)
     } else {
-        let (exe, on_version) = crate::cli::launch(provider, Some(&id))?;
+        let (exe, on_version, prefix) = crate::cli::for_account(provider, &account_path, Some(&id))?;
         let mut cmd = CommandBuilder::new(exe);
+        cmd.args(prefix);
         cmd.args(&args);
-        (cmd, on_version)
+        (cmd, on_version, prefix.len())
     };
     // Claude Code at a version seen to say so is watched for its worktree's
     // removal on its way out (removal.rs).
@@ -478,7 +502,7 @@ pub(super) async fn spawn(
     // A throwaway account of the test build's may ask for a stand-in instead
     // of its CLI (stand_in.rs).
     #[cfg(luna_test)]
-    if let Some((program, stand_in_args)) = super::stand_in::read(&account_path) {
+    if let Some((program, stand_in_args)) = (prefix_len == 0).then(|| super::stand_in::read(&account_path)).flatten() {
         crate::log::info("pty", &format!("{id} runs the test stand-in {program} instead of its CLI"));
         cmd = CommandBuilder::new(program);
         cmd.args(&stand_in_args);
@@ -498,6 +522,10 @@ pub(super) async fn spawn(
     for (k, v) in &envs {
         cmd.env(k, v);
     }
+    #[cfg(luna_test)]
+    if prefix_len != 0 {
+        crate::fake_cli::verify::capture_token(&id, &envs);
+    }
     // The chat's mark, as a helper's turn has its own: off Windows its job is
     // what carries it too, so a shell that leaves the CLI's tree, group and
     // session is still the chat's (keeper/ `marked`). A delayed sweep of an
@@ -510,7 +538,7 @@ pub(super) async fn spawn(
     cmd.env(crate::keeper::MARK, crate::keeper::mark_of(&job_id));
     let launch_record = (!is_fixture && !account_sign_in).then(|| {
         let scrub = crate::applied::PropertyScrub::for_launch(provider, &account_path, &envs);
-        crate::applied::record_launch(provider, cmd.get_argv().iter().skip(1), &applied, &id, &scrub)
+        crate::applied::record_launch(provider, cmd.get_argv().iter().skip(1 + prefix_len), &applied, &id, &scrub)
     });
 
     // Codex 0.171 loads a new worktree's config after creating the checkout
@@ -563,7 +591,9 @@ pub(super) async fn spawn(
             return Err(e.to_string());
         }
     };
-    let child = Arc::new(Mutex::new(ChatExit::new(child, &id, job.clone(), account_sign_in)));
+    let mut exit = ChatExit::new(child, &id, job.clone(), account_sign_in);
+    exit.guard = guard;
+    let child = Arc::new(Mutex::new(exit));
 
     // A respawn is a new process and, for Codex, a new rollout file.
     if provider == Provider::Codex {
@@ -667,15 +697,16 @@ pub(super) async fn spawn(
                         Ok(more) => carry.extend_from_slice(&more),
                         Err(_) => break,
                     }
+                    if carry.len() >= luna_window::guest_wire::PTY_PIECE_MAX {
+                        break;
+                    }
                 }
 
                 let (text, used) = text_of(&carry);
                 // Counted before it goes out: a backlog taken in between
                 // has it, and the pane drops the event by its offset.
                 let offset = sent.lock().unwrap_or_else(|e| e.into_inner()).took(&carry[..used], text.len());
-                if !text.is_empty() {
-                    crate::emit::to_ui("pty://output", PtyOutput { id: &id, data: &text, offset });
-                }
+                emit_pieces(&id, &text, offset, |piece| crate::emit::to_ui("pty://output", piece));
                 carry.drain(..used);
             }
             id
@@ -943,6 +974,8 @@ pub(super) fn exit_word(id: &str, generation: u64, code: Option<u32>) {
 pub(super) fn say_exit(generations: &mut std::collections::HashMap<String, u64>, id: &str, generation: u64, code: Option<u32>) {
     generations.remove(id);
     crate::agents::session_exited(id, code);
+    #[cfg(all(luna_test, target_os = "linux"))]
+    crate::environments::acceptance_test::exit(id, code);
     crate::emit::to_ui("pty://exit", PtyExit { id, code, generation });
     #[cfg(test)]
     said::note(&format!("exit {id}"));
@@ -952,6 +985,7 @@ pub(super) fn say_exit(generations: &mut std::collections::HashMap<String, u64>,
 /// explicit stops all poll it under the same lock. Until it has reaped the
 /// CLI its PID cannot belong to another child of the core.
 pub(super) struct ChatExit {
+    guard: Option<crate::environments::guard::Launch>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     job: Option<Arc<crate::procs::Job>>,
     id: String,
@@ -969,6 +1003,7 @@ impl ChatExit {
         login: bool,
     ) -> Self {
         Self {
+            guard: None,
             child,
             job,
             id: id.to_string(),
@@ -996,15 +1031,23 @@ impl ChatExit {
                 Ok(true) => self.sweep(Some(pid)),
                 Err(err) => {
                     self.lost_child = err.raw_os_error() == Some(libc::ECHILD);
+                    if self.lost_child {
+                        self.guard.take();
+                    }
                     return Err(err);
                 }
             }
-            let status = self.child.wait().inspect_err(|_| self.lost_child = true)?;
+            let status = self.child.wait().inspect_err(|_| {
+                self.lost_child = true;
+                self.guard.take();
+            })?;
+            self.guard.take();
             self.status = Some(status.clone());
             return Ok(Some(status));
         }
         let status = self.child.try_wait()?;
         if status.is_some() {
+            self.guard.take();
             self.sweep(self.child.process_id());
         }
         self.status = status.clone();
@@ -1122,6 +1165,11 @@ pub(crate) fn removed_env() -> Vec<&'static str> {
         out.push("NO_COLOR");
     }
     out.push(crate::claude::launch::NO_FLICKER_ENV);
+    for key in [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME] {
+        if std::env::var_os(key).is_some() {
+            out.push(key);
+        }
+    }
     out
 }
 

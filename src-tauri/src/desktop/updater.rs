@@ -242,16 +242,9 @@ pub fn parse(manifest: &[u8], current: &semver::Version, targets: &[String]) -> 
 /// for. Its fields are read as the plugin reads `version:`, the first of a
 /// name taken and any other passed over.
 pub fn verify(data: &[u8], signature: &str, pubkey: &str, version: &semver::Version) -> Result<Signed, String> {
-    use base64::Engine;
-    let decode = |what: &str, b64: &str| {
-        let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|e| format!("{what} is not base64: {e}"))?;
-        String::from_utf8(bytes).map_err(|_| format!("{what} is not text"))
-    };
-    let key = minisign_verify::PublicKey::decode(&decode("the public key", pubkey)?).map_err(|e| format!("the public key: {e}"))?;
-    let sig = minisign_verify::Signature::decode(&decode("the signature", signature)?).map_err(|e| format!("the signature: {e}"))?;
     // Legacy signatures (over the file, not its hash) allowed, as the plugin
     // allows them.
-    key.verify(data, &sig, true).map_err(|e| format!("the signature does not check out: {e}"))?;
+    let sig = crate::release_signature::verify(data, signature, pubkey, true)?;
     // Only now is the trusted comment the signer's: the global signature,
     // checked above, covers it.
     let field = |name: &str| sig.trusted_comment().split('\t').find_map(|f| f.strip_prefix(name)?.strip_prefix(':'));
@@ -1660,8 +1653,16 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn sign_with_comment(&self, data: &[u8], trusted: &str) -> String {
+            self.sign_bytes(b"Ed", data, trusted)
+        }
+
+        pub(crate) fn sign_prehashed(&self, hash: &[u8; 64], trusted: &str) -> String {
+            self.sign_bytes(b"ED", hash, trusted)
+        }
+
+        fn sign_bytes(&self, algorithm: &[u8; 2], data: &[u8], trusted: &str) -> String {
             let sig = self.pair.sign(data);
-            let mut bin = b"Ed".to_vec();
+            let mut bin = algorithm.to_vec();
             bin.extend(self.id);
             bin.extend(sig.as_ref());
             let mut global = sig.as_ref().to_vec();
@@ -1713,6 +1714,36 @@ pub(crate) mod tests {
     }
 
     pub(crate) const SETUP: &[u8] = &stub(0x014C);
+
+    #[test]
+    fn a_linux_core_signature_is_not_an_installer_signature_even_in_0_19() {
+        let key = Key::new(*b"luna-key");
+        let (body, signature) = crate::environments::artifact::tests::signed_core(&key);
+        assert!(verify(&body, &signature, &key.public(), &v("0.20.0")).is_err());
+        assert!(verify(SETUP, &signature, &key.public(), &v("0.20.0")).is_err());
+        assert!(as_0_19_checks(&body, &signature, &key.public(), "0.20.0", false).is_err());
+        assert!(as_0_19_checks(SETUP, &signature, &key.public(), "0.20.0", false).is_err());
+    }
+
+    #[test]
+    fn the_signed_frame_is_not_a_0_19_installer() {
+        use crate::environments::artifact::tests::{signed_core, signed_core_frame};
+        let key = Key::new(*b"luna-key");
+        let (body, signature) = signed_core(&key);
+        let frame = signed_core_frame(&body);
+        // The cryptographic check by itself accepts the frame, not the ELF.
+        assert_eq!(as_0_19_checks(&frame, &signature, &key.public(), "0.20.0", false), Ok(()));
+        assert!(verify(&frame, &signature, &key.public(), &v("0.20.0")).is_err());
+
+        // The next check in tauri-plugin-updater 2.14.1 is Update::extract.
+        // These are the magic bytes it recognizes from infer 0.22.0, as
+        // pinned in v0.19.0's Cargo.lock. ZIP would need to unpack an EXE
+        // or MSI, but the frame cannot even enter that branch.
+        let prefixes: &[&[u8]] =
+            &[b"MZ", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"PK00PK\x03\x04"];
+        assert!(prefixes.iter().any(|magic| SETUP.starts_with(magic)));
+        assert!(!prefixes.iter().any(|magic| frame.starts_with(magic)));
+    }
 
     /// What a signature without a core fingerprint vouches for.
     const NO_CORE: Signed = Signed { core_fingerprint: None };
@@ -2114,7 +2145,7 @@ pub(crate) mod tests {
 
     /// A link to the folder `target` at `link`: a junction on Windows, which
     /// takes no privilege, a symlink elsewhere.
-    fn link_dir(link: &Path, target: &Path) {
+    pub(crate) fn link_dir(link: &Path, target: &Path) {
         #[cfg(windows)]
         {
             let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
@@ -2125,7 +2156,7 @@ pub(crate) mod tests {
     }
 
     /// The link `link_dir` made taken away, what it led to left as it is.
-    fn unlink_dir(link: &Path) {
+    pub(crate) fn unlink_dir(link: &Path) {
         #[cfg(windows)]
         std::fs::remove_dir(link).unwrap();
         #[cfg(unix)]

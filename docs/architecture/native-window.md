@@ -27,7 +27,8 @@ window)") and the panic hook first; then, once the window is open
 (native/desktop.rs `start`: what a second launch and a notification's click
 do, the tray, the session-end hook), the run record and its heartbeat
 (lifecycle.rs, which pings whichever event loop it is handed), the core link
-(`corelink::start`), the CLI refresh and the settings sync at start.
+(`corelink::start`). The core starts CLI refresh and account settings sync
+once, after it claims its singleton lock.
 
 Closing the window hides it to the tray (below); the tray's Quit ends the
 window, then the sessions and the core, its Restart window starts a new
@@ -42,6 +43,62 @@ A window that cannot open at all (no usable Direct3D device, shaders that do
 not compile at startup) has started nothing: `luna_window::run` returns why,
 and lib.rs `run` logs it and ends the launch; a core already running runs on
 with its sessions. On macOS gpui ends the process as it quits.
+
+### Linux guest relay
+
+`docker exec -i -u agent <container> <absolute exe> relay` runs the Linux
+executable without opening a window. The directory containing that executable
+is the guest data directory, with `luna.log` beside it. The relay reads private
+`core/core.json` there. It validates the endpoint name and matches a live
+process's boot ID and start ticks, then checks the socket's OS-reported
+server PID before forwarding any bytes. Missing or demonstrably stale
+discovery allows a start. Missing or unreadable identity for a live PID,
+or an invalid, unreachable, or mismatched endpoint, is an error, not a
+reason to replace the core. Concurrent starts use the
+same core singleton lock. The relay neither speaks protocol 1 nor retires
+a core.
+
+The new core inherits the guest identity and confinement. Its process group
+is separate, and all three standard streams go to the null device, so the
+core cannot hold the Docker exec pipes open. Relay stdout carries only the
+existing framed protocol, and errors go to stderr. The core applies its
+normal OS peer admission to the relay before reading the host's hello.
+Startup and the first response have finite deadlines, and the relay
+validates the first response header before writing it to stdout. The relay
+uses bounded buffers in both directions. On EOF it drains readable bytes
+from both sides, including queued output from a core that is still open.
+It waits for an already-started frame only within the drain deadline.
+Bytes that cannot drain or a frame that ends partway are reported as
+truncation on stderr and the relay exits unsuccessfully.
+If a destination closes before taking its pending bytes, the relay records
+that failure but still drains the other direction within the same deadline.
+Closing the relay does not ask the core to stop. Active sessions remain on
+the guest core and can be reattached using the usual session backlog.
+Quit while attached to a guest closes the relay and leaves both cores alone.
+
+### Selecting the core
+
+The window owns the selection and only attaches to one core at a time.
+Before switching, it flushes the old target's chat list and editor drafts.
+This PC keeps the existing native files and legacy import. Guest workspace
+files and drafts use the registry's stable environment ID. On a target
+change the window rebuilds the session models in place, retaining its
+theme and placement. Old callbacks retain their original host binding.
+Settings reads the last committed registry even while the driver holds
+its writer lock, so the route back to This PC does not disappear during
+an inspection.
+
+For a guest the driver checks the local Docker engine and the owned
+container, then supplies a piped Docker exec child without a terminal.
+The host drains bounded stderr concurrently and closes and reaps this
+child on a failed hello, lost link, or switch. Guest PIDs do not take part
+in the host's discovery, elevation or replacement decisions. The guest
+hello checks its revision, exact app version, core fingerprint, flavor,
+platform and environment ID before either side sends session work.
+Reconnection repeats the same checks, then uses the existing pane
+attachment and backlog. It does not install or replace the guest core.
+Docker guard questions belong to the selected environment and their
+answers go back only on the relay that delivered them.
 
 ## The crate and its host
 
@@ -81,13 +138,26 @@ sink is routed, `pty://output` is not even serialized.
 
 luna_lib is the host (`src/native.rs`):
 
-| What the window asks | How it is answered |
-| --- | --- |
-| a command in `corecmd::COMMANDS` (lane Call) | `corelink::request` |
-| `send` | `OWN_SENT` for the window's own (`set_window_theme`), else `corelink::core_send` |
-| one of the window's own | `OWN`: a name to a function over the functions that do the work (`core_state`, `core_restart`) |
-| events | `emit::install_for` puts those the window takes (`event::ALL`: `core://state`, `pty://exit`, `pty://input-refused`) into the inbox |
-| a session's output | `Outputs`: to the sink routed for its session, if any |
+| Operation | Owner and lane | Guest behavior |
+| --- | --- | --- |
+| PTYs, login, helper operations, saved titles and folder checks | Core Call, with PTY input and resize on Send | Uses the selected core, including Linux path rules |
+| Account listing, mutations, defaults, models, limits, trust, helper settings, CLI install, refresh and rollback | Core Call | Reads and writes only on the receiving core |
+| Account settings editor and sync, Library data and layout | Core Call | Core-local files. Settings editor text has a bounded wire encoding |
+| `folder_children` | Core Call | Starts in guest `work` if no path is given. Returns a bounded page, parent and continuation cursor. Typed absolute paths go through normal core validation |
+| Account and Library drafts | Window Call and Send | Keyed by stable target identity. Window clears matching account drafts only after a successful core mutation |
+| Theme, preferences, tray, chrome and window recovery | Window Call and Send, or desktop service | Regular chrome stays local. Guest power and updater events cannot invoke it |
+| File viewer, editor, Open folder, Library Open folder, and system file and folder pickers | Window Call or desktop service | Unavailable. No guest path reaches a native opener |
+| Clipboard and drops | Desktop service | Explicit text paste only. Attachment paths, file drops and image paste are unavailable |
+| App update and machine power | Window and This PC core, no guest lane | Unavailable until the window returns to This PC |
+| Turn off NVIDIA sync from a recovery offer | Window Call, This PC only | A stale native offer is refused while attached to a guest |
+| Session output and UI events | `Outputs` and the window inbox | Attachment-specific output sinks. The transport must screen guest events |
+
+The Docker driver supplies `LUNA_ENVIRONMENT_VOLUME` to the guest relay
+when it starts the core. The value is the engine-visible named volume path,
+not a client argument. The core expects its data at `<volume>/luna` and
+does not pass the marker to the CLIs. The transport binds the window's
+guest request and send functions and output sinks to one attachment.
+The target selector and per-target workspace persistence are separate.
 
 Each call runs on a thread of its own. Tests in native.rs hold the dispatch to
 `cmd::ALL` and `cmd::SENT` and to no name of the core's, the events to what
@@ -860,10 +930,9 @@ The commands are in `status::cmd` and the events in `status::event`
 (`power://state`, taken as a `LATEST` event, and `cli://status`), beside the
 desktop's: `Mailbox` takes them (`event::wants`), and luna_lib's dispatch test
 holds `status::cmd::CALLED` to what native.rs answers. `account_limits`,
-`codex_limits`, `cli_status` and `cli_update_now` are the window process's
-own, so native/panels.rs lists them in `OWN` (the first two over each
-provider's `fetch_limits`, on the call's own thread, their path checked as an
-account's); the rest go to the core.
+`codex_limits`, `cli_status` and `cli_update_now` go to the selected core.
+The limits calls check the receiving core's account path and run the
+provider's `fetch_limits` off the connection thread.
 
 The status bar puts whole accounts under **+N** as space runs out. The
 helper pills keep their full labels. A long power label can shrink with an
@@ -1533,10 +1602,10 @@ hovered rows in both themes.
 The updates preserve the existing install and rollback confirmations, and
 the core restart uses the same direct action as the core banner.
 
-The host answers them in native/panels.rs over the functions that do the
-work, each path argument read through boundary.rs's `AbsPath`,
-`AccountPath` or `OrEmpty` (stricter than the function where that takes a
-plain string).
+The host forwards data commands to `corecmd.rs`. Its typed dispatch reads
+each path argument through boundary.rs's `AbsPath`, `AccountPath` or
+`OrEmpty`. The desktop preferences, drafts and local openers stay in
+`native/panels.rs`.
 
 Library placement uses the backend's selectors directly. Account files
 accept positive selectors and resolve conflicts at the chosen scope through
@@ -1580,7 +1649,7 @@ window displays configured placement before and after the move using the host's 
 selection and refusal rules. The backend keeps the whole reach on a
 successful role change.
 
-The window-local commands include the following.
+The panel commands include the following. Their owners are listed above.
 
 - `app_version`, Luna's version (the window crate has its own).
 - `window_prefs` and `set_window_prefs`, its own preferences (the
@@ -1679,9 +1748,8 @@ is asked as the window opens and on every load and Refresh, and the box stays
 disabled until it has come. Flipping it sends `set_agent_account` (`{ provider,
 name, allowed }`, the page's command) and takes the list the core answers. It
 is refused with the update freeze's reason before the core is asked
-(`Workspace::unfrozen`), as a rename is. Both commands are the panels' own in
-the host's dispatch (`native/panels.rs`); the account is named by provider and
-name, as the core's command takes it, so no path is read.
+(`Workspace::unfrozen`), as a rename is. Both commands go to the selected
+core, and the account is named by provider and name, so no path is read.
 
 **Accounts layout.** The panel scrolls through the add form, each
 provider's account cards and Shared settings, then the accounts folder.
@@ -1942,11 +2010,10 @@ it closes, the keyboard goes back to the terminal it belongs in.
   `crash_report`. A person killing Luna in Task Manager shows the same screen,
   with the watcher's words for it.
 
-The host answers the dialogs' commands as the panels' (`dialogs::cmd::CALLED`,
-native/dialogs.rs): the defaults, models, trust read and folder check are the
-page's own functions with their paths held to boundary.rs, the sessions' and
-helpers' commands are the core's, and `crash_report` and `restart_window` are
-the native window's alone. The test build's driver takes lines for them
+The defaults, models, trust read and folder check go to the selected core
+alongside the sessions' and helpers' commands. The recovery dialog's
+`crash_report` and `restart_window` stay in `native/dialogs.rs`. The test
+build's driver takes lines for them
 (`dialog new-chat`, `newchat folder <path>`, `newchat account <n>`, `newchat
 create`, `dialog quick`, `dialog delete <n or id>`, `deletechat yes`, `dialog
 helpers <n or id>`, `helpers watch|stop|delete|open <id>`, `dialog crash`,

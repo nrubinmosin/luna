@@ -30,12 +30,12 @@ mod imp;
 
 #[cfg(unix)]
 pub(crate) use imp::connect_within;
-#[cfg(target_os = "linux")]
-pub(crate) use imp::peer_cred;
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) use imp::peer_pid;
 #[cfg(unix)]
 pub(crate) use imp::sweep_stale;
+#[cfg(target_os = "linux")]
+pub(crate) use imp::{peer_cred, valid_name as valid_guest_name};
 pub use imp::{Listener, Stream};
 
 /// What a core listens on, new for each core: a pipe name on Windows, a file

@@ -244,11 +244,24 @@ struct Dirs {
 }
 
 impl Dirs {
+    fn open_root(&self) -> std::io::Result<crate::held::Dir> {
+        if crate::core_volume::root().is_some() {
+            let parent = crate::held::Dir::open_itself(&self.data)?;
+            let library = parent.child_dir("library", false)?.ok_or(std::io::ErrorKind::NotFound)?;
+            if !parent.same_device(&library)? {
+                return Err(std::io::Error::other("The library is on another filesystem"));
+            }
+            return Ok(library);
+        }
+        crate::held::Dir::open_followed(&self.root)
+    }
+
     fn current() -> Dirs {
         Self::for_source(crate::settings::get().library.source.as_deref())
     }
     fn for_source(source: Option<&str>) -> Dirs {
         let data = crate::paths::data_dir();
+        let source = if crate::core_volume::root().is_some() { None } else { source };
         let root = source.map(PathBuf::from).unwrap_or_else(|| data.join("library"));
         Dirs { root, data, is_default: source.is_none() }
     }

@@ -111,6 +111,46 @@ fn chat_ids(state: &WindowState) -> Vec<String> {
     state.chats().map(|c| c.id.clone()).collect()
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_deferred_picker_result_cannot_cross_to_another_target(cx: &mut TestAppContext) {
+    use crate::{SessionPaths, cmd::FOLDER_CHILDREN};
+    let mut d = open_as(cx, |host| {
+        host.session_paths_as(SessionPaths::GuestLinux(1));
+        host.defer(FOLDER_CHILDREN);
+    });
+    d.drive("dialog", "new-chat /first");
+    d.drive("newchat", "browse");
+    assert_eq!(d.calls(FOLDER_CHILDREN), vec![json!({"path": "/first", "cursor": null})]);
+    d.host.session_paths_as(SessionPaths::GuestLinux(2));
+    assert!(d.host.resolve(FOLDER_CHILDREN, Ok(json!({"path":"/first", "parent":null, "entries":["secret"],"next":null}))));
+    d.settle();
+    assert!(!d.drawn("guest-folder-current"));
+    d.drive("newchat", "browse");
+    d.drive("newchat", "browse");
+    assert!(d.host.resolve(FOLDER_CHILDREN, Ok(json!({"path":"/second", "parent":null, "entries":["repo"],"next":null}))));
+    d.settle();
+    assert!(d.drawn("guest-folder-current"));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn docker_approval_needs_an_explicit_click_for_the_displayed_command(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));
+    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
+    d.settle();
+    assert_eq!(d.name(), Some("docker-guard"));
+    d.cx.dispatch_action(super::Confirm);
+    d.settle();
+    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
+    d.click("docker-guard-allow");
+    let called = d.calls(cmd::DOCKER_GUARD_ANSWER);
+    assert_eq!(called.len(), 1);
+    assert_eq!(called[0]["command"], "docker stop shared-db");
+    assert_eq!(called[0]["session"], "c-parser");
+    assert_eq!(called[0]["allow"], true);
+}
+
 #[gpui::test]
 fn ctrl_n_opens_the_dialog_on_what_the_accounts_settings_say(cx: &mut TestAppContext) {
     let mut d = open(cx);
@@ -257,6 +297,25 @@ fn a_ticked_trust_is_written_before_the_chat_exists(cx: &mut TestAppContext) {
     assert!(at(cmd::CHAT_FOLDER_CHECK) < at(cmd::CLAUDE_TRUST_FOLDER));
     assert_eq!(d.name(), None);
     assert!(d.state().chats().any(|c| c.id.starts_with('c') && !c.id.starts_with("c-")));
+}
+
+#[gpui::test]
+fn create_does_not_write_trust_to_a_replacement_relay(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.reconnect(1);
+        host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false));
+    });
+    let before = chat_ids(&d.state());
+    d.new_chat();
+    d.drive("newchat", "trust");
+    d.host.defer(cmd::CLAUDE_FOLDER_TRUSTED);
+    d.drive("newchat", "create");
+    d.host.reconnect(2);
+    assert!(d.host.resolve(cmd::CLAUDE_FOLDER_TRUSTED, Ok(json!(false))), "Create is waiting on its own check");
+    d.settle();
+    assert!(d.calls(cmd::CLAUDE_TRUST_FOLDER).is_empty());
+    assert_eq!(chat_ids(&d.state()), before);
+    assert_eq!(d.name(), Some("new-chat"));
 }
 
 #[gpui::test]
@@ -857,7 +916,8 @@ fn no_chat_is_made_before_the_chat_list_comes(cx: &mut TestAppContext) {
     let (models, out) = (d.models.clone(), made.clone());
     d.cx.update(|_, cx| {
         cx.spawn(async move |cx| {
-            let got = super::create::create(&models, make, cx).await;
+            let scope = crate::host::Attachment::capture(&models.host);
+            let got = super::create::create(&models, &scope, make, cx).await;
             *out.borrow_mut() = Some(got);
         })
         .detach()
@@ -1663,6 +1723,61 @@ fn open_h_done(d: &mut D) {
     d.settle();
     d.drive("helpers", "open h-done");
     d.drive("helpers", "yes");
+}
+
+#[gpui::test]
+fn promotion_does_not_begin_when_its_queued_worker_runs_after_reconnect(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.reconnect(1);
+        promote_h_done(host);
+    });
+    d.drive("dialog", "helpers c-parser");
+    d.drive("helpers", "open h-done");
+    d.cx.update(|window, cx| {
+        assert!(super::drive("helpers", "yes", window, cx));
+        d.host.reconnect(2);
+    });
+    d.settle();
+    assert!(d.calls(cmd::BACKGROUND_PROMOTE).is_empty());
+    assert!(d.state().find("h-done").is_none());
+}
+
+#[gpui::test]
+fn promotion_does_not_settle_on_the_replacement_relay_after_its_write(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.reconnect(1);
+        promote_h_done(host);
+        host.answer(cmd::BACKGROUND_PROMOTED, json!(true));
+        host.defer(crate::cmd::FLUSH_WINDOW_STATE);
+    });
+    open_h_done(&mut d);
+    assert_eq!(d.calls(cmd::BACKGROUND_PROMOTE).len(), 1);
+    assert!(d.state().find("h-done").is_some(), "listed before the write");
+    let seq = d.host.sends_of(crate::cmd::SAVE_WINDOW_STATE).iter().filter_map(|a| a["seq"].as_u64()).max().unwrap();
+    d.host.reconnect(2);
+    assert!(d.host.resolve(crate::cmd::FLUSH_WINDOW_STATE, Ok(json!({ "seq": seq }))));
+    d.settle();
+    assert!(d.calls(cmd::BACKGROUND_PROMOTED).is_empty());
+    assert!(!d.state().shown().contains(&"h-done".to_owned()));
+}
+
+#[gpui::test]
+fn promotion_does_not_retry_settlement_on_the_replacement_relay(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.reconnect(1);
+        promote_h_done(host);
+        host.fail(cmd::BACKGROUND_PROMOTED, Some("busy"));
+    });
+    open_h_done(&mut d);
+    d.escape(); // No independent popover refresh while the old retry wakes.
+    assert_eq!(d.calls(cmd::BACKGROUND_PROMOTED).len(), 1);
+    d.host.reconnect(2);
+    d.host.fail(cmd::BACKGROUND_PROMOTED, None);
+    d.host.answer(cmd::BACKGROUND_PROMOTED, json!(true));
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(30));
+    d.settle();
+    assert_eq!(d.calls(cmd::BACKGROUND_PROMOTED).len(), 1);
+    assert!(!d.state().shown().contains(&"h-done".to_owned()));
 }
 
 /// The core hears the row is made only once the host says the list holding

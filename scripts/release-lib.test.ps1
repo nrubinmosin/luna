@@ -159,13 +159,15 @@ Assert-AssetChecksums "$env:RUNNER_TEMP/assets" $env:SUMS
 '@
     }
     [ordered]@{
-        name = 'Sign the installer'
+        name = 'Sign the installer and Linux core'
         if   = 'needs.verify.outputs.signed == ''true'''
         env  = @'
 VERSION: ${{ needs.verify.outputs.version }}
 LUNA_UPDATER_TRUSTED_PUBKEY: ${{ vars.UPDATER_TRUSTED_PUBKEY }}
 TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
 TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+LUNA_CORE_SIGNING_PRIVATE_KEY: ${{ secrets.LUNA_CORE_SIGNING_PRIVATE_KEY }}
+LUNA_CORE_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.LUNA_CORE_SIGNING_PRIVATE_KEY_PASSWORD }}
 '@
         run  = './scripts/release-sign.ps1 -Dir "$env:RUNNER_TEMP/assets" -Version $env:VERSION -RequireTrustedPubkey'
     }
@@ -201,10 +203,10 @@ function Assert-ReleaseWorkflow([string]$Text) {
     $plain = @($Text -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
     if ($plain -match '(?m)(^\s*-\s+|:\s+)[&*][A-Za-z0-9_-]+|^\s*<<\s*:') { throw 'release.yml uses a YAML anchor, alias or merge key' }
     $workflow = Read-WorkflowJobs $Text
-    if (($workflow.Header -join "`n") -match 'secrets\.|vars\.|environment:|TAURI_SIGNING') { throw 'the workflow''s header reaches for a secret' }
+    if (($workflow.Header -join "`n") -match 'secrets\.|vars\.|environment:|TAURI_SIGNING|LUNA_CORE_SIGNING') { throw 'the workflow''s header reaches for a secret' }
     foreach ($name in $workflow.Jobs.Keys) {
         if ($name -eq 'sign') { continue }
-        if (($workflow.Jobs[$name].Lines -join "`n") -match 'secrets\.|vars\.|environment:|TAURI_SIGNING') {
+        if (($workflow.Jobs[$name].Lines -join "`n") -match 'secrets\.|vars\.|environment:|TAURI_SIGNING|LUNA_CORE_SIGNING') {
             throw "the $name job references a secret, a variable, an environment or the signing key"
         }
     }
@@ -292,11 +294,11 @@ try {
         Assert-Equal (Get-ReleaseVersion $root) $current
     }
 
-    Check 'a v* tag is a signed release, published unless a dry run' {
+    Check 'a v* tag rehearses with the protected release key without publishing in a dry run' {
         $plan = Get-ReleasePlan 'refs/tags/v1.2.3' '1.2.3' $false
         Assert-Equal "$($plan.Tag) $($plan.Signed) $($plan.Publish)" 'v1.2.3 True True'
         $plan = Get-ReleasePlan 'refs/tags/v1.2.3' '1.2.3' $true
-        Assert-Equal "$($plan.Signed) $($plan.Publish)" 'True False'
+        Assert-Equal "$($plan.Tagged) $($plan.Signed) $($plan.Publish)" 'True True False'
         Assert-Throws { Get-ReleasePlan 'refs/tags/v1.2.4' '1.2.3' $false } 'does not name the version'
         Assert-Throws { Get-ReleasePlan 'refs/tags/V1.2.3' '1.2.3' $true } 'does not name the version'
     }
@@ -701,7 +703,8 @@ still inside the tilde fence
         if ($notes -match '\[unused\]|second-definition|\[0\.10\.[12]\]: |\[0\.9\.10\]: https') { throw "a definition nothing refers to was appended:`n$notes" }
         Assert-Equal ([regex]::Matches($notes, '\[details\]: ').Count) 1
         # Definitions go after the verify block too, and still once across several sections.
-        $notes = New-ReleaseNotes -Version '0.10.2' -Previous 'v0.9.11' -Checksums "ff84  Luna_0.10.2_x64-setup.exe`n" -Root $tree
+        $sums = "ff84  Luna_0.10.2_x64-setup.exe`ne7fd  rm-luna-0.10.2-linux-x86_64`nab83  rm-luna-0.10.2-linux-x86_64.sig`n"
+        $notes = New-ReleaseNotes -Version '0.10.2' -Previous 'v0.9.11' -Checksums $sums -Root $tree
         if (-not $notes.EndsWith("``````" + "`n`n$definitions")) { throw "no definitions after the verify block:`n$notes" }
         Assert-Equal ([regex]::Matches($notes, '\[details\]: ').Count) 1
         # Notes without references get none.
@@ -774,6 +777,8 @@ Full changes: [v0.9.11...v0.10.1](https://github.com/nrubinmosin/luna/compare/v0
 ff84  Luna_0.10.1_x64-setup.exe
 ddb7  Luna_0.10.1_x64-setup.exe.sig
 d8e1  latest.json
+e7fd  rm-luna-0.10.1-linux-x86_64
+ab83  rm-luna-0.10.1-linux-x86_64.sig
 '@ -replace "`r`n", "`n"
         $notes = New-ReleaseNotes -Version '0.10.1' -Previous 'v0.10.0' -Checksums $sums -Root $tree
         $expected = @'
@@ -784,8 +789,14 @@ d8e1  latest.json
 gh attestation verify Luna_0.10.1_x64-setup.exe --repo nrubinmosin/luna \
   --signer-workflow nrubinmosin/luna/.github/workflows/release.yml
 
-# The SBOM attested against the installer.
+# The Linux environment core, built by the same workflow.
+gh attestation verify rm-luna-0.10.1-linux-x86_64 --repo nrubinmosin/luna \
+  --signer-workflow nrubinmosin/luna/.github/workflows/release.yml
+
+# The target SBOMs attested against the corresponding executables.
 gh attestation verify Luna_0.10.1_x64-setup.exe --repo nrubinmosin/luna \
+  --predicate-type https://cyclonedx.org/bom
+gh attestation verify rm-luna-0.10.1-linux-x86_64 --repo nrubinmosin/luna \
   --predicate-type https://cyclonedx.org/bom
 
 # Every asset against the checksums.
@@ -798,11 +809,14 @@ SHA256SUMS:
 ff84  Luna_0.10.1_x64-setup.exe
 ddb7  Luna_0.10.1_x64-setup.exe.sig
 d8e1  latest.json
+e7fd  rm-luna-0.10.1-linux-x86_64
+ab83  rm-luna-0.10.1-linux-x86_64.sig
 ```
 
 '@ -replace "`r`n", "`n"
         if (-not $notes.EndsWith($expected)) { throw "the notes do not end on the verify block:`n$notes" }
         Assert-Throws { New-ReleaseNotes -Version '0.10.1' -Previous 'v0.10.0' -Checksums "d8e1  latest.json`n" -Root $tree } 'no *-setup.exe'
+        Assert-Throws { New-ReleaseNotes -Version '0.10.1' -Previous 'v0.10.0' -Checksums ($sums -replace '(?m)^ab83 .+$', '') -Root $tree } 'and its signature'
         $without = New-ReleaseNotes -Version '0.10.1' -Previous 'v0.10.0' -Root $tree
         if ($without -match 'Verify|SHA256SUMS') { throw 'a verify block without checksums' }
     }
@@ -903,6 +917,173 @@ d8e1  latest.json
         & $unlink (Join-Path $root 'elsewhere')
         & $unlink (Join-Path $dir 'core-fingerprint.txt')
         Assert-Equal (Test-Path -LiteralPath (Join-Path $outside 'secret.txt')) $true
+    }
+
+    Check 'the Linux release build refuses a linked output ancestor before mounting or creating anything' {
+        $root = Join-Path $work 'linux-output-ancestor'
+        $real = Join-Path $root 'real'
+        New-Item -ItemType Directory -Force $real | Out-Null
+        $via = Join-Path $root 'via'
+        $kind = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+        New-Item -ItemType $kind -Path $via -Target $real | Out-Null
+        if (-not (Test-Link $via)) { throw 'the test did not make its link' }
+        function docker { throw 'Docker was reached through a linked output ancestor' }
+        try {
+            Assert-Throws { & "$RepoRoot/scripts/build-linux-core.ps1" -Out (Join-Path $via 'new/stage') } 'through a link'
+            Assert-Equal @(Get-ChildItem -LiteralPath $real -Force).Count 0
+        } finally {
+            if ($IsWindows) { [IO.Directory]::Delete($via) } else { [IO.File]::Delete($via) }
+        }
+        $export = Join-Path $root 'release-source'
+        $stage = Get-LocalLinuxCoreStage $export
+        Assert-Equal (Split-Path -Parent $stage) (Split-Path -Parent $export)
+        if ($stage -eq $export) { throw 'the Linux output is the Windows export' }
+    }
+
+    Check 'Linux release and test builds mount different target volumes' {
+        $capture = [Collections.Generic.List[object]]::new()
+        $root = Join-Path $work 'linux-target-mount'
+        function docker {
+            $global:LASTEXITCODE = 0
+            if ($args[0] -ne 'run' -or ($args -contains '--network')) { return }
+            $capture.Add(@($args))
+            $asset = ($args | Where-Object { $_ -like 'LUNA_CORE_ASSET=*' }) -replace '^LUNA_CORE_ASSET=', ''
+            $elf = [byte[]]::new(64)
+            [array]::Copy([byte[]](127, 69, 76, 70, 2, 1, 1), $elf, 7)
+            $elf[16] = 3
+            $elf[18] = 62
+            [IO.File]::WriteAllBytes((Join-Path $captureOut $asset), $elf)
+            Set-Content -LiteralPath (Join-Path $captureOut 'core-fingerprint.txt') '0123456789abcdef'
+        }
+        $captureOut = Join-Path $root 'release'
+        & "$RepoRoot/scripts/build-linux-core.ps1" -Out $captureOut
+        $captureOut = Join-Path $root 'test'
+        & "$RepoRoot/scripts/build-linux-core.ps1" -Out $captureOut -Test
+        Assert-Equal $capture.Count 2
+        Assert-Equal ($capture[0] -contains '--rm') $true
+        Assert-Equal (@($capture[0] | Where-Object { $_ -eq '/target' -or $_ -like '*:/target' }) -join ',') '/target'
+        Assert-Equal (@($capture[1] | Where-Object { $_ -eq '/target' -or $_ -like '*:/target' }) -join ',') 'luna-linux-target:/target'
+    }
+
+    Check 'the local release requires and copies the Linux target notices' {
+        $core = New-Item -ItemType Directory -Force (Join-Path $work 'local-notices-source')
+        $bundle = New-Item -ItemType Directory -Force (Join-Path $work 'local-notices-bundle')
+        $name = Get-LinuxCoreNoticesName '0.20.0'
+        Assert-Throws { Add-LocalLinuxCoreNotices $core $bundle '0.20.0' } 'missing Linux core notices'
+        $file = Join-Path $core $name
+        Set-Content -LiteralPath $file 'Third-party notices for Luna 0.21.0'
+        Assert-Throws { Add-LocalLinuxCoreNotices $core $bundle '0.20.0' } 'do not match'
+        Set-Content -LiteralPath $file @('Third-party notices for Luna 0.20.0', 'Linux dependency notices')
+        Add-LocalLinuxCoreNotices $core $bundle '0.20.0'
+        Assert-Equal (Get-Content -LiteralPath (Join-Path $bundle $name) -Raw) (Get-Content -LiteralPath $file -Raw)
+    }
+
+    Check 'the local release ignores a builder notices link and refuses a builder executable link' {
+        $version = '1.2.3'
+        $coreName = Get-LinuxCoreName $version
+        $noticesName = Get-LinuxCoreNoticesName $version
+        $outside = New-Item -ItemType Directory (Join-Path $work 'local-linux-outside')
+        $target = Join-Path $outside 'keep.txt'
+        [IO.File]::WriteAllText($target, 'leave this host file alone')
+        function New-BuilderLink($Path) {
+            if ($IsWindows) { New-Item -ItemType Junction -Path $Path -Target $outside | Out-Null }
+            else { New-Item -ItemType SymbolicLink -Path $Path -Target $target | Out-Null }
+            Assert-Equal (Test-Link $Path) $true
+        }
+        function git {
+            $global:LASTEXITCODE = 0
+            switch ($args[0]) {
+                status { }
+                'rev-list' { '0' }
+                'rev-parse' { 'test-commit' }
+                '-C' {
+                    Assert-Equal $args[2] 'archive'
+                    [System.Formats.Tar.TarFile]::CreateFromDirectory($archiveSource, $args[5], $false)
+                }
+                default { throw "Unexpected git command: $args" }
+            }
+        }
+        function gh {
+            if ($args[0] -eq 'api') { $global:LASTEXITCODE = 0; return 'v1.2.2' }
+            if ($args[0] -eq 'release' -and $args[1] -eq 'view') { $global:LASTEXITCODE = 1; return 'release not found' }
+            throw "Unexpected gh command: $args"
+        }
+        function docker { throw 'the release fixture must not run Docker' }
+
+        $archiveSource = New-Tree 'local-linux-archive'
+        $signed = [Collections.Generic.List[string]]::new()
+        foreach ($linkExe in $false, $true) {
+            $root = New-Tree "local-linux-links-$linkExe"
+            Set-ReleaseVersion $version $root
+            $scripts = New-Item -ItemType Directory (Join-Path $root 'scripts')
+            foreach ($file in 'lib.ps1', 'release-lib.ps1', 'release.ps1', 'release-bundle.ps1') {
+                Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts/$file") -Destination $scripts
+            }
+            Set-Content -LiteralPath (Join-Path $root 'CHANGELOG.md') "# Changelog`n`n## [1.2.3] - 2026-11-08`n`nThe new release."
+            $fixtureKey = Join-Path $root 'placeholder.key'
+            Set-Content -LiteralPath $fixtureKey 'not a signing key'
+            $export = Join-Path $root 'src-tauri/target/release-source'
+            $coreStage = Get-LocalLinuxCoreStage $export
+            $noticesStage = Join-Path $root 'src-tauri/target/release-linux-notices'
+            Set-Content -LiteralPath (Join-Path $scripts 'build-linux-core.ps1') @'
+param($Source, $Out)
+Assert-Equal $Source $export
+Assert-Equal $Out $coreStage
+New-BuilderLink (Join-Path $Out $noticesName)
+$exe = Join-Path $Out $coreName
+if ($linkExe) { New-BuilderLink $exe }
+else {
+    $elf = [byte[]]::new(64)
+    [array]::Copy([byte[]](127, 69, 76, 70, 2, 1, 1), $elf, 7)
+    $elf[16] = 3
+    $elf[18] = 62
+    [IO.File]::WriteAllBytes($exe, $elf)
+}
+Set-Content -LiteralPath (Join-Path $Out 'core-fingerprint.txt') '0123456789abcdef'
+'@
+            Set-Content -LiteralPath (Join-Path $scripts 'third-party-notices.ps1') @'
+param([switch]$LinuxCore, $Source, $Out)
+Assert-Equal ([bool]$LinuxCore) $true
+Assert-Equal $Source $export
+Assert-Equal (Test-Link (Join-Path $coreStage $noticesName)) $true
+Assert-Equal $Out (Join-Path $noticesStage $noticesName)
+New-Item -ItemType Directory -Force (Split-Path -Parent $Out) | Out-Null
+[IO.File]::WriteAllText($Out, 'Third-party notices for Luna 1.2.3')
+'@
+            Set-Content -LiteralPath (Join-Path $scripts 'build-windows.ps1') @'
+param([switch]$Installer, $Source)
+$out = Join-Path $Source 'src-tauri/target/x86_64-pc-windows-msvc/release'
+$nsis = New-Item -ItemType Directory -Force (Join-Path $out 'bundle/nsis')
+Set-Content -LiteralPath (Join-Path $nsis 'rm-luna_1.2.3_x64-setup.exe') 'test setup'
+Set-Content -LiteralPath (Join-Path $out 'core-fingerprint.txt') '0123456789abcdef'
+'@
+            Set-Content -LiteralPath (Join-Path $scripts 'release-sign.ps1') @'
+param($Dir, $Version, $UpdaterKey, $TrustedPubkey, $LinuxCoreKey)
+$signed.Add($Dir)
+'@
+            $release = Join-Path $scripts 'release.ps1'
+            $bundle = Join-Path $root 'src-tauri/target/release-bundle'
+            try {
+                if ($linkExe) {
+                    Assert-Throws { & $release -Local -DryRun -UpdaterKey $fixtureKey } "$coreName is reached through a link"
+                    Assert-Throws { & $release -Local -DryRun -SkipBuild -UpdaterKey $fixtureKey } "$coreName is reached through a link"
+                    Assert-Equal (Test-Path -LiteralPath $bundle) $false
+                } else {
+                    & $release -Local -DryRun -UpdaterKey $fixtureKey 6>$null
+                    Assert-LinuxCoreFile (Join-Path $bundle $coreName)
+                    Assert-Equal ([IO.File]::ReadAllText((Join-Path $bundle $noticesName))) 'Third-party notices for Luna 1.2.3'
+                }
+                Assert-Equal ([IO.File]::ReadAllText($target)) 'leave this host file alone'
+                Assert-Equal $signed.Count 1
+            } finally {
+                foreach ($name in $noticesName, $coreName) {
+                    $path = Join-Path $coreStage $name
+                    if (Test-Link $path) {
+                        if ($IsWindows) { [IO.Directory]::Delete($path) } else { [IO.File]::Delete($path) }
+                    }
+                }
+            }
+        }
     }
 
     Check 'the signature goes into latest.json only as the build wrote it for the version' {
@@ -1240,6 +1421,12 @@ d8e1  latest.json
         [ordered]@{ endpoint = $source.Endpoint; pubkey = $Pubkey } | ConvertTo-Json | Set-Content (Join-Path $root $UpdaterSource)
         $bundle = New-Item -ItemType Directory -Force (Join-Path $root 'bundle')
         Copy-Item -LiteralPath (Join-Path $fixtures 'setup.bin') -Destination (Join-Path $bundle 'Luna_0.20.0_x64-setup.exe')
+        # Same fixed x86-64 ELF header as artifact.rs's signature tests.
+        $elf = [byte[]]::new(64)
+        [array]::Copy([byte[]](127, 69, 76, 70, 2, 1, 1), $elf, 7)
+        $elf[16] = 3
+        $elf[18] = 62
+        [IO.File]::WriteAllBytes((Join-Path $bundle (Get-LinuxCoreName '0.20.0')), $elf)
         New-UpdaterManifest -Version '0.20.0' -CoreFingerprint '0123456789abcdef' -Signature '' -SetupName 'Luna_0.20.0_x64-setup.exe' `
             -Endpoint (Get-UpdaterEndpoint $root) | Set-Content (Join-Path $bundle 'latest.json') -Encoding utf8
         [pscustomobject]@{ Root = $root; Bundle = $bundle.FullName }
@@ -1255,6 +1442,7 @@ d8e1  latest.json
     $unsigned = {
         param($f)
         Assert-Equal (Test-Path -LiteralPath (Join-Path $f.Bundle 'Luna_0.20.0_x64-setup.exe.sig')) $false
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $f.Bundle "$(Get-LinuxCoreName '0.20.0').sig")) $false
         Assert-Equal ((Get-Content -LiteralPath (Join-Path $f.Bundle 'latest.json') -Raw | ConvertFrom-Json).platforms.'windows-x86_64'.signature) ''
         Assert-Equal (& $signingWork $f).Count 0
     }
@@ -1279,6 +1467,16 @@ d8e1  latest.json
         # The draft check makes the same checks from the published files.
         Assert-ReleaseSignature $f.Bundle '0.20.0' -Root $f.Root
         Assert-Throws { Assert-ReleaseSignature $f.Bundle '0.20.0' -Pubkey (& $fixture 'key.pub') -Root $f.Root } 'another key id'
+        $core = Join-Path $f.Bundle (Get-LinuxCoreName '0.20.0')
+        $coreSig = Get-Content -LiteralPath "$core.sig" -Raw
+        $setup = Join-Path $f.Bundle 'Luna_0.20.0_x64-setup.exe'
+        Assert-Throws { Assert-UpdaterSignatureVerifies $core $coreSig $fixturePub $f.Root } 'does not verify'
+        Assert-Throws { Assert-UpdaterSignatureVerifies $setup $coreSig $fixturePub $f.Root } 'does not verify'
+        Assert-Throws { Assert-UpdaterSignatureForm $openSslSig $fixturePub (Split-Path -Leaf $core) '0.20.0' -EnvironmentCore } 'trusted comment'
+        $frame = Join-Path $f.Root 'core-frame'
+        Write-LinuxCoreSigningFrame $core $frame
+        $hash = Invoke-OpenSsl $openssl 'hashing the framed fixture' @('dgst', '-blake2b512', '-binary', $frame)
+        Assert-Equal ([Convert]::ToHexString($hash).ToLowerInvariant()) 'c6a673ba898cd00218b7f615531f5b825e622cde87a469c5872d9137a6fb06a51158f3933958f9c93f977642f55c5643f6041648b3fab58554c01675920fbe77'
         Assert-Throws { & $sign $f @{ UpdaterKey = $fixtureKey } } 'is signed already'
     }
 
@@ -1293,12 +1491,20 @@ d8e1  latest.json
 
     Check 'a key installed copies would refuse signs nothing, and a rotation''s bridge is checked against the trusted key' {
         # The release embeds another key; the signature is by the old one.
-        $f = & $signFixture 'sign-bridge' (& $fixture 'key.pub')
+        $newKey = Join-Path $work 'bridge/updater.key'
+        $embedded = New-UpdaterKey $newKey
+        $f = & $signFixture 'sign-bridge' $embedded
         Assert-Throws { & $sign $f @{ UpdaterKey = $fixtureKey } } 'is not the one the signature is checked against'
         & $unsigned $f
-        & $sign $f @{ UpdaterKey = $fixtureKey; TrustedPubkey = $fixturePub }
+        Assert-Throws { & $sign $f @{ UpdaterKey = $fixtureKey; TrustedPubkey = $fixturePub } } 'a rotation bridge needs the key'
+        Assert-Throws { & $sign $f @{ UpdaterKey = $fixtureKey; TrustedPubkey = $fixturePub; LinuxCoreKey = $fixtureKey } } 'does not match the key this release embeds'
+        & $unsigned $f
+        & $sign $f @{ UpdaterKey = $fixtureKey; TrustedPubkey = $fixturePub; LinuxCoreKey = $newKey }
         Assert-Equal (& $sigOf $f) $openSslSig
         Assert-ReleaseSignature $f.Bundle '0.20.0' -Pubkey $fixturePub -Root $f.Root
+        $core = Join-Path $f.Bundle (Get-LinuxCoreName '0.20.0')
+        $coreSig = Get-Content -LiteralPath "$core.sig" -Raw
+        Assert-Throws { Assert-UpdaterSignatureForm $coreSig $fixturePub (Split-Path -Leaf $core) '0.20.0' -EnvironmentCore } 'another key id'
     }
 
     Check 'a throwaway key is made for the run, signs, and is what the signature is checked against' {
@@ -1310,7 +1516,11 @@ d8e1  latest.json
             throw 'the throwaway signature is under the release key'
         }
         Assert-Equal $lines[2] "trusted comment: timestamp:1795158621`tfile:Luna_0.20.0_x64-setup.exe`tversion:0.20.0`tcore_fingerprint:0123456789abcdef"
-        Assert-Equal (Get-Content -LiteralPath (Join-Path $f.Bundle 'latest.json') -Raw | ConvertFrom-Json).platforms.'windows-x86_64'.signature $sig
+        $sig = Get-Content -LiteralPath (Join-Path $f.Bundle "$(Get-LinuxCoreName '0.20.0').sig") -Raw
+        $coreLines = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($sig)) -split "`n"
+        Assert-Equal $coreLines[2] "trusted comment: timestamp:1795158621`tpurpose:environment-core`tluna_version:0.20.0`ttarget:linux-x86_64`tfile:rm-luna-0.20.0-linux-x86_64"
+        Assert-Equal ([Convert]::ToHexString([byte[]]([Convert]::FromBase64String($coreLines[1])[2..9]))) ([Convert]::ToHexString([byte[]]([Convert]::FromBase64String($lines[1])[2..9])))
+        Assert-Equal (Get-Content -LiteralPath (Join-Path $f.Bundle 'latest.json') -Raw | ConvertFrom-Json).platforms.'windows-x86_64'.signature (& $sigOf $f)
         Assert-Equal (& $signingWork $f).Count 0
     }
 
@@ -1323,7 +1533,7 @@ d8e1  latest.json
             [DateTimeOffset]::FromUnixTimeSeconds(1800000000)
         }.GetNewClosure()
         & $sign $f @{ UpdaterKey = $fixtureKey; Now = $clock }
-        Assert-Equal ($asked -join ',') 'True'
+        Assert-Equal ($asked -join ',') 'True,True'
         $lines = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String((& $sigOf $f))) -split "`n"
         if (-not $lines[2].StartsWith("trusted comment: timestamp:1800000000`t")) { throw "dated otherwise: $($lines[2])" }
     }
@@ -1332,7 +1542,7 @@ d8e1  latest.json
         $f = & $signFixture 'sign-changed'
         $bundle = $f.Bundle
         $planting = { Set-Content (Join-Path $bundle 'planted.exe') 'x' -NoNewline; [DateTimeOffset]::FromUnixTimeSeconds(1795158621) }.GetNewClosure()
-        Assert-Throws { & $sign $f @{ UpdaterKey = $fixtureKey; Now = $planting } } 'changed while the installer was signed'
+        Assert-Throws { & $sign $f @{ UpdaterKey = $fixtureKey; Now = $planting } } 'changed while the release was signed'
         Assert-Equal (Test-Path -LiteralPath (Join-Path $f.Bundle 'Luna_0.20.0_x64-setup.exe.sig')) $false
         Assert-Equal (& $signingWork $f).Count 0
     }
@@ -1418,7 +1628,7 @@ d8e1  latest.json
         Assert-Throws { Assert-ReleaseWorkflow (& $edit $signRun "        run: `${{ format('{0}{1} install', 'pn', 'pm') }}") } 'run is not the one allowed'
         Assert-Throws { Assert-ReleaseWorkflow (& $edit $signRun ($signRun -replace ' -RequireTrustedPubkey', '')) } 'run is not the one allowed'
         Assert-Throws { Assert-ReleaseWorkflow (& $edit $signRun '        run: *command') } 'anchor, alias'
-        Assert-Throws { Assert-ReleaseWorkflow (& $edit '      - name: Sign the installer' '      - name: &step Sign the installer') } 'anchor, alias'
+        Assert-Throws { Assert-ReleaseWorkflow (& $edit '      - name: Sign the installer and Linux core' '      - name: &step Sign the installer and Linux core') } 'anchor, alias'
         Assert-Throws { Assert-ReleaseWorkflow (& $edit "        if: needs.verify.outputs.signed == 'true'" "        <<: *defaults`n        if: needs.verify.outputs.signed == 'true'") } 'anchor, alias'
         Assert-Throws {
             Assert-ReleaseWorkflow (& $edit '          VERSION: ${{ needs.verify.outputs.version }}' "          VERSION: `${{ needs.verify.outputs.version }}`n          BASH_ENV: `${{ format('x') }}")
@@ -1446,7 +1656,7 @@ d8e1  latest.json
         Assert-Throws { Resolve-TrustedPubkey 'dW50cnVzdGVkIGNvbW1lbnQ6IHgKUldRCg==' } 'not a minisign public key'
     }
 
-    Check 'release.ps1 -Local hands -TrustedPubkey on to the signing' {
+    Check 'the local rehearsal uses the configured updater and bridge keys, never a throwaway' {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'scripts/release.ps1'), [ref]$null, [ref]$null)
         $param = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'TrustedPubkey' }
         if (-not $param) { throw 'release.ps1 has no -TrustedPubkey' }
@@ -1456,6 +1666,14 @@ d8e1  latest.json
         $elements = @($calls[0].CommandElements | ForEach-Object { $_.Extent.Text })
         $at = [array]::IndexOf($elements, '-TrustedPubkey')
         if ($at -lt 0 -or $elements[$at + 1] -cne '$TrustedPubkey') { throw "release-sign.ps1 is called as $($calls[0].Extent.Text)" }
+        foreach ($name in 'UpdaterKey', 'LinuxCoreKey') {
+            $at = [array]::IndexOf($elements, "-$name")
+            if ($at -lt 0 -or $elements[$at + 1] -cne ('$', $name -join '')) { throw "the local rehearsal omits $name" }
+        }
+        if ($calls[0].Extent.Text -match '-Throwaway') { throw 'the local rehearsal does not check the configured keys' }
+        $guards = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.IfStatementAst] }, $true) |
+            ForEach-Object Clauses | Where-Object { $_.Item1.Extent.Text -match 'Test-Path.*\$UpdaterKey' })
+        if ($guards.Count -ne 1 -or $guards[0].Item1.Extent.Text -match '\$DryRun') { throw 'the local rehearsal must require the updater key before building' }
     }
 
     Check 'an SBOM is checked the way actions/attest checks it' {

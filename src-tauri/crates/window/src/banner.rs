@@ -115,7 +115,21 @@ impl Render for Banner {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
         let core: &CoreLink = self.models.core.read(cx);
-        let Some(said) = said(core.link(), core.was_up()) else { return div().id("core-banner") };
+        let guest = self.models.host.session_paths().is_guest();
+        let said = if guest {
+            let (tone, text) = match core.link().state {
+                LinkState::Up => return div().id("core-banner"),
+                LinkState::Starting => (Tone::Waiting, "Connecting to the environment's Luna core."),
+                LinkState::Mismatch => {
+                    (Tone::Decide, "The environment's Luna core is a different version or build. Its sessions were left running.")
+                }
+                _ => (Tone::Trouble, "The environment is unavailable. Use Settings to attach again or select This PC."),
+            };
+            Said { tone, text: text.into(), restart: false }
+        } else {
+            let Some(said) = said(core.link(), core.was_up()) else { return div().id("core-banner") };
+            said
+        };
         let p = self.models.shell.read(cx).palette();
         let models = self.models.clone();
         let restart = (said.restart && !self.held).then(|| {

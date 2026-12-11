@@ -1,5 +1,10 @@
 # Accounts
 
+The accounts list belongs to the selected target. A Docker environment
+keeps its accounts in its own volume. Create or sign into guest accounts
+while attached to that environment. Accounts on **This PC** are not shared
+with it.
+
 ## Account folders
 
 An account is a folder under one root, by default `Documents/luna-accounts`,
@@ -190,3 +195,15 @@ the parent's settings. **Copy on every start** applies to both providers
 with a parent set. Sync replaces each child's settings with the parent's.
 It preserves logins, Codex trusted projects, and each Codex account's hook
 grants. An invalid Codex child config is left in place.
+
+Automatic copies run once when the session core starts, not when you
+reopen its window. Accounts, sign-in and settings files belong to that
+core. In a Docker environment they stay in the environment's own accounts
+folder. Luna keeps unsaved editor drafts separate for each target.
+
+Docker settings sync needs a guest volume on ext4, XFS, Btrfs, overlayfs,
+or tmpfs that reports file birth times. On an unsupported filesystem,
+including network filesystems, FUSE, 9p, and virtiofs, guest sync never
+writes settings. Look in the guest log for
+`the filesystem does not have known local directory notifications` or
+`the filesystem does not report account birth time`.

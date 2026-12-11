@@ -16,6 +16,7 @@ mod cli;
 mod codex;
 #[cfg(test)]
 mod context_page;
+mod core_volume;
 mod corecmd;
 mod corelink;
 mod coreproc;
@@ -23,6 +24,11 @@ mod desktop;
 mod elevation;
 mod emit;
 mod endpoint;
+// Used by the Docker environment provisioner.
+#[allow(dead_code)]
+mod environments;
+#[cfg(luna_test)]
+mod fake_cli;
 // build.rs stamps the binary with it; compiled here for its tests.
 #[cfg(test)]
 mod fingerprint;
@@ -49,6 +55,8 @@ mod power;
 mod procs;
 mod provider;
 mod pty;
+mod relay;
+mod release_signature;
 mod runtime;
 mod secret;
 mod settings;
@@ -80,9 +88,19 @@ pub(crate) fn background() -> bool {
 /// The exe: the window (native.rs), or, as its arguments say, the core, the
 /// exit watcher or the keeper.
 pub fn run() {
+    #[cfg(all(luna_test, target_os = "linux"))]
+    if corelink::test_start_from_args() {
+        return;
+    }
+    #[cfg(luna_test)]
+    if environments::provision_test::from_args() || fake_cli::from_args() {
+        return;
+    }
     // The exit watcher, the keeper and the core are this same exe; none may
     // become a second Luna window.
-    if lifecycle::watch_from_args()
+    if environments::guard::from_args()
+        || relay::from_args()
+        || lifecycle::watch_from_args()
         || procs::keeper_from_args()
         || coreproc::from_args()
         || coreproc::fingerprint_from_args()

@@ -4,6 +4,16 @@ The user's own instructions files and skills, which belong to them rather than
 to any repository, laid out into the accounts and folders each is meant for.
 User-facing behavior: [user guide](../user-guide/library.md).
 
+The selected core owns the Library source, its ledger and copies. An
+environment starts with Luna's built-in system texts and its own editable
+`<volume>/luna/library`. It does not import the desktop's Library, accounts,
+credentials or sync settings. A guest has the same editing and layout
+commands but cannot choose a different source folder or ask the desktop to
+open a path. Overview, editing, sync, and session launch use the same
+effective source, ignoring any saved override on a guest. Account and
+Library drafts are private window files scoped to
+the target, separate from the source files edited on each core.
+
 ## Responsibility
 
 - Keep the library (`<data>/library` or a folder the user picks) as the source
@@ -608,8 +618,8 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
   change it between the last check and the rename, and lose that change.
   Once a skill or instructions file is saved, the library is laid out; a
   system text's override is saved with the overview read again and no layout.
-  A layout that fails is answered apart (`layoutError`), the save standing. The unchecked `library_write` is
-  not bound.
+  A layout that fails is answered apart (`layoutError`), the save standing.
+  The endpoint does not expose an unchecked write.
 - A skill's rename (`library_rename_skill`, the native window's) refuses,
   with nothing changed, a link, a junction or anything but plain files and
   folders in the skill, a new name taken, and a SKILL.md that names the skill
@@ -626,7 +636,7 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
   name is no override of it.
 - The window's System texts section reaches only `system/<name>` for a name
   `luna_text` knows, and Luna's backups: the editor through `library_read` and
-  `library_write` with `{"system": name}` (Luna's own text where there is no
+  `library_write_checked` with `{"system": name}` (Luna's own text where there is no
   override; a save over the text's cap refused, a draft that will not do saved
   and served as broken), `library_check_system`, `library_system_compare` and
   `library_system_reset`. The override's TEXT.md is opened as `read_override`

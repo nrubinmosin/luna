@@ -38,6 +38,7 @@ struct Listener {
 }
 
 static LISTENER: OnceLock<Listener> = OnceLock::new();
+static GUARDS: OnceLock<Slots> = OnceLock::new();
 
 /// What the hub let in and turned away, for the live suite (live.rs): each
 /// hook as its chat and event (a notification's with its type), each refusal
@@ -111,6 +112,11 @@ pub fn hook_url(chat_id: &str) -> Option<String> {
     Some(format!("{url}/{secret}"))
 }
 
+pub fn guard_url(id: &str, token: &str) -> Option<String> {
+    let l = LISTENER.get()?;
+    Some(format!("http://127.0.0.1:{}/docker-guard/{id}/{token}", l.port))
+}
+
 /// The URL a session's hooks post to without the secret, and the secret,
 /// which goes in the path (`hook_url`) or up as `Authorization: Bearer
 /// <secret>`, or None while the listener is off.
@@ -159,6 +165,7 @@ fn serve(listener: TcpListener, limits: Limits) {
 /// What a request asks for, known from its head.
 enum Route {
     Hook(String),
+    Guard(String, String),
     /// The caller its token named as the head came, and the token, looked at
     /// again once the body is in (`mcp_answer`).
     Mcp(String, String),
@@ -186,6 +193,7 @@ fn connection(stream: &TcpStream, unknown: Slot, hooks: &Slots, mcp: &Slots, hea
     let lane = match route {
         Route::Mcp(..) => mcp,
         Route::Hook(_) => hooks,
+        Route::Guard(..) => GUARDS.get_or_init(|| Slots::new(8)),
     };
     let Some(_busy) = lane.take() else {
         answer(stream, 503, None);
@@ -193,8 +201,9 @@ fn connection(stream: &TcpStream, unknown: Slot, hooks: &Slots, mcp: &Slots, hea
     };
     drop(unknown);
 
-    let max = if matches!(route, Route::Hook(_)) { HOOK_BODY_MAX } else { BODY_MAX };
-    reader.get_mut().extend(BODY_DEADLINE);
+    let max = if matches!(route, Route::Hook(_) | Route::Guard(..)) { HOOK_BODY_MAX } else { BODY_MAX };
+    let deadline = if matches!(route, Route::Guard(..)) { Duration::from_secs(2) } else { BODY_DEADLINE };
+    reader.get_mut().extend(deadline);
     if head.header("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
         Deadline::new(stream, WRITE_DEADLINE).write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
     }
@@ -209,6 +218,10 @@ fn connection(stream: &TcpStream, unknown: Slot, hooks: &Slots, mcp: &Slots, hea
     let (status, json) = match route {
         Route::Mcp(caller, token) => mcp_answer(&caller, &token, &body),
         Route::Hook(chat_id) => (on_hook(&chat_id, &body), None),
+        Route::Guard(chat, token) => match crate::environments::guard::hook(&chat, &token, &body) {
+            Some(body) => (200, Some(body)),
+            None => (403, None),
+        },
     };
     answer(stream, status, json.as_deref());
     Ok(())
@@ -252,6 +265,13 @@ fn route(head: &Head) -> Result<Route, (u16, Option<String>)> {
     if !post {
         return Err((405, None));
     }
+    if path.starts_with("/docker-guard/") {
+        let (id, Some(token)) = parse_path(path, "/docker-guard/").ok_or((403, None))? else { return Err((403, None)) };
+        if !crate::environments::guard::admit(id, token) {
+            return Err((403, None));
+        }
+        return Ok(Route::Guard(id.into(), token.into()));
+    }
     let (chat_id, in_path) = parse_path(path, "/hook/").ok_or((404, None))?;
     let Some(l) = LISTENER.get() else { return Err((503, None)) };
     // In the path (the hooks' curl), or else as a bearer token; none is no
@@ -263,6 +283,8 @@ fn route(head: &Head) -> Result<Route, (u16, Option<String>)> {
     if !crate::secret::same(secret, &chat_secret(&l.key, chat_id)) {
         #[cfg(test)]
         HEARD.lock().unwrap_or_else(|e| e.into_inner()).push((chat_id.to_string(), "refused".into()));
+        #[cfg(luna_test)]
+        crate::fake_cli::verify::hook_receipt(chat_id, None);
         return Err((403, None));
     }
     Ok(Route::Hook(chat_id.to_string()))
@@ -272,6 +294,8 @@ fn route(head: &Head) -> Result<Route, (u16, Option<String>)> {
 /// it says, one Luna reads nothing in too: a hook client may take an answer
 /// other than 2xx for an error and say so where the model reads it.
 fn on_hook(chat_id: &str, body: &str) -> u16 {
+    #[cfg(luna_test)]
+    crate::fake_cli::verify::hook_receipt(chat_id, Some(body));
     #[cfg(test)]
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
         let event = [&v["hook_event_name"], &v["notification_type"]].iter().filter_map(|s| s.as_str()).collect::<Vec<_>>().join(" ");
