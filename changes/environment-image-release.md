@@ -1,3 +1,3 @@
-### Added
+### None
 
-- Docker environments can select a signed Linux image by digest on a release channel independent of Luna app updates.
+The signed image channel will be announced in the app release that enables Environments after the verified image is published.

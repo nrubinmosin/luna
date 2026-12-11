@@ -1,4 +1,3 @@
-### Added
+### None
 
-- Releases include a signed Linux x86-64 core for Docker environments. Luna
-  verifies the core for its exact version before it can copy it into a guest.
+The signed Linux core will be announced in the app release that enables Environments after the verified image is published.
