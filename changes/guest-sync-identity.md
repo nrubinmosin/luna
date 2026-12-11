@@ -1,4 +1,3 @@
-### Fixed
+### None
 
-- Docker environment settings sync skips accounts it can't confirm are
-  still the ones it found when the pass began.
+Account identity checks during guest settings sync will be announced in the app release that enables Environments after the verified image is published.
