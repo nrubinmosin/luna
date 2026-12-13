@@ -179,11 +179,11 @@ included. Checked by `context_page.rs`.
 | `constraints-heading` | 229 | 57 |
 | `notice-tag` | 37 | 9 |
 | `guide-index` | 483 | 121 |
-| `guide-sessions` | 5,497 | 1,374 |
+| `guide-sessions` | 5,487 | 1,372 |
 | `guide-accounts` | 1,392 | 348 |
 | `guide-spawning` | 1,678 | 420 |
-| `guide-getting` | 1,825 | 456 |
-| `guide-answering` | 2,779 | 695 |
+| `guide-getting` | 1,662 | 416 |
+| `guide-answering` | 2,686 | 672 |
 | `guide-restart` | 1,013 | 253 |
 | `guide-working` | 2,215 | 554 |
 | `guide-moving` | 2,280 | 570 |
