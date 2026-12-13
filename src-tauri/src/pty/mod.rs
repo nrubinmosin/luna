@@ -285,6 +285,8 @@ struct Session {
     resume: Option<String>,
     /// The Claude conversation bound to this launch, kept after registry exit.
     claude_thread: Option<Arc<Mutex<String>>>,
+    /// SessionStart can precede both the transcript and the registry update.
+    pending_claude_id: Option<String>,
     /// Kept so a session that has lost its chat row can still be described:
     /// its title and status live under this account.
     account_path: String,

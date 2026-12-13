@@ -588,6 +588,26 @@ pub fn saved_title(
 }
 
 impl PtyManager {
+    /// An announced id can rule out a stale registry entry. Only the
+    /// registry itself can confirm which conversation the chat is on.
+    pub(crate) fn claude_switch(&self, id: &str, session: &str) -> Option<ActivityProbe> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let s = sessions.get_mut(id).filter(|s| s.provider == Provider::Claude && s.alive.load(Ordering::SeqCst))?;
+        s.pending_claude_id = Some(session.to_owned());
+        Some(activity_probe(id, s))
+    }
+
+    pub(crate) fn claude_conversation_id(&self, p: &ActivityProbe) -> Option<String> {
+        let id = crate::claude::session::conversation_id(p.pid, p.resume.as_deref(), &p.cwd, p.spawned_at_ms, &p.account_path)?;
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let s = sessions.get_mut(&p.id).filter(|s| s.spawned_at_ms == p.spawned_at_ms && s.alive.load(Ordering::SeqCst))?;
+        if s.pending_claude_id.as_ref().is_some_and(|expected| !expected.eq_ignore_ascii_case(&id)) {
+            return None;
+        }
+        s.pending_claude_id = None;
+        Some(id)
+    }
+
     /// Every live session, copied out from under the map.
     pub fn activity_probes(&self) -> Vec<ActivityProbe> {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());

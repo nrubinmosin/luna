@@ -49,7 +49,7 @@ pub(super) fn call(caller: &str, params: &Value, this: &Call) -> Value {
     let name = params["name"].as_str().unwrap_or("?");
     let a = &params["arguments"];
     let mut line = format!("{} {name}", agents::label(caller));
-    if let Some(id) = a["id"].as_str() {
+    if let Some(id) = this.resolved.get().map(String::as_str).or_else(|| a["id"].as_str()) {
         line.push_str(&format!(" on {}", agents::label(id)));
     }
     const STEERING: &[&str] = &[
@@ -178,14 +178,18 @@ fn run(caller: &str, params: &Value, this: &Call) -> Value {
         return failure("this session's token is no longer valid: it was handed over or started again".into());
     };
     let slot = (owner, name.to_string(), key.to_string());
-    match keyed(&slot, fingerprint(a)) {
-        Keyed::Done(Kept::Whole(v)) => v,
+    let status = keyed(&slot, fingerprint(a));
+    if let Keyed::Done(_, Some(id)) = &status {
+        let _ = this.resolved.set(id.clone());
+    }
+    match status {
+        Keyed::Done(Kept::Whole(v), _) => v,
         // Made once, its result too large to keep: what it made, not a second making.
-        Keyed::Done(Kept::Outcome(Some(made))) => {
+        Keyed::Done(Kept::Outcome(Some(made)), _) => {
             let done = json!({ "replayed": true, "id": made, "note": "the first call's result was too large to keep" });
             json!({ "content": content(done) })
         }
-        Keyed::Done(Kept::Outcome(None)) => failure(format!(
+        Keyed::Done(Kept::Outcome(None), _) => failure(format!(
             "the {name} with requestKey {key:?} was made and succeeded; its result was too large to keep, so it is not given again (nor made again)"
         )),
         Keyed::Running => failure(format!("a {name} with requestKey {key:?} is still under way; its result comes to that call")),
@@ -195,7 +199,7 @@ fn run(caller: &str, params: &Value, this: &Call) -> Value {
         )),
         Keyed::New => {
             let out = act(caller, name, a, this);
-            settle_key(slot, &out);
+            settle_key(slot, &out, this.resolved.get().cloned());
             out
         }
     }
@@ -207,7 +211,7 @@ enum Keyed {
     New,
     Running,
     /// Made: its result again, or what it made.
-    Done(Kept),
+    Done(Kept, Option<String>),
     /// The key stands for a call with other arguments: refused, not that
     /// call's result passed off as this one's.
     Other,
@@ -222,7 +226,8 @@ struct Slot {
     at: Instant,
     /// SHA-256 of the arguments (`fingerprint`), as hex: the same size whatever they are.
     print: String,
-    result: Option<Kept>,
+    // A replay must log the original target even if the CLI has switched threads.
+    result: Option<(Kept, Option<String>)>,
 }
 
 /// What is kept of a call made: its result whole, or, too large for that, the
@@ -273,7 +278,7 @@ fn keyed(slot: &(String, String, String), print: String) -> Keyed {
     slots.retain(|_, s| s.at.elapsed() < KEY_KEEP);
     match slots.get(slot) {
         Some(s) if s.print != print => Keyed::Other,
-        Some(Slot { result: Some(kept), .. }) => Keyed::Done(kept.clone()),
+        Some(Slot { result: Some((kept, id)), .. }) => Keyed::Done(kept.clone(), id.clone()),
         Some(_) => Keyed::Running,
         None => {
             // Room for it: the caller's oldest finished call goes past its own
@@ -300,7 +305,7 @@ fn keyed(slot: &(String, String, String), print: String) -> Keyed {
 
 /// Keeps a keyed call's result for its retries; one that failed made nothing,
 /// and a retry makes it anew.
-fn settle_key(slot: (String, String, String), out: &Value) {
+fn settle_key(slot: (String, String, String), out: &Value, resolved: Option<String>) {
     let mut slots = key_slots().lock().unwrap_or_else(|e| e.into_inner());
     if out["isError"] == true {
         slots.remove(&slot);
@@ -311,7 +316,7 @@ fn settle_key(slot: (String, String, String), out: &Value) {
     let whole: usize = slots
         .values()
         .filter_map(|s| match &s.result {
-            Some(Kept::Whole(v)) => Some(v.to_string().len()),
+            Some((Kept::Whole(v), _)) => Some(v.to_string().len()),
             _ => None,
         })
         .sum();
@@ -323,7 +328,7 @@ fn settle_key(slot: (String, String, String), out: &Value) {
     };
     if let Some(s) = slots.get_mut(&slot) {
         s.at = Instant::now();
-        s.result = Some(kept);
+        s.result = Some((kept, resolved));
     }
 }
 
@@ -335,8 +340,29 @@ pub(super) fn key_held(caller: &str, key: &str) -> bool {
 
 /// The tool itself, its arguments checked.
 fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
-    let id = a["id"].as_str().unwrap_or("").to_string();
+    use agents::SessionTarget;
+
+    let id = a["id"].as_str().unwrap_or("");
     let scope = a["scope"].as_str();
+    let target = match name {
+        "luna_session_get" => Some(SessionTarget::Metadata),
+        "luna_session_send" => Some(SessionTarget::Send),
+        "luna_message_list" | "luna_report_get" => Some(SessionTarget::Read),
+        "luna_session_wait" if a["ids"].is_null() => Some(SessionTarget::Read),
+        _ => None,
+    };
+    let id = match target {
+        Some(target) => match agents::resolve_session(caller, id, scope, target) {
+            Ok(resolved) => {
+                if resolved != id {
+                    let _ = this.resolved.set(resolved.clone());
+                }
+                resolved
+            }
+            Err(e) => return failure(e),
+        },
+        None => id.to_owned(),
+    };
     let out: Result<Value, String> = match name {
         "luna_session_list" => serde_json::from_value::<agents::SessionQuery>(a.clone())
             .map_err(|e| format!("bad arguments: {e}"))
@@ -734,6 +760,121 @@ mod tests {
         r["content"][0]["text"].as_str().unwrap_or("").to_owned()
     }
 
+    fn session_call(caller: &str, tool: &str, args: Value) -> Result<Value, String> {
+        let r = run(caller, &json!({ "name": tool, "arguments": args }), &Call::new());
+        let text = r["content"][0]["text"].as_str().unwrap();
+        if r["isError"] == true {
+            return Err(text.to_owned());
+        }
+        Ok(serde_json::from_str(text).unwrap())
+    }
+
+    #[test]
+    fn cli_session_ids_find_both_providers_and_refuse_ambiguous_targets() {
+        use crate::background;
+        use crate::provider::Provider;
+        let caller = "cli-parent";
+        let claude = "0874ce07-3859-4a85-8712-c49823fe31f0";
+        let codex = "019bcffa-40be-7211-aca7-c86310ddaf41";
+        agents::register(caller, Provider::Claude, "C:/p", "C:/acc/one", None, true, json!({}));
+        background::idle_for_test(caller, Provider::Claude, 1, false);
+        let call = |tool, args| session_call(caller, tool, args).unwrap();
+        let list = |q: &str| call("luna_session_list", json!({ "q": q }));
+        for (id, provider, cli, turns) in [("cli-a", Provider::Claude, claude, 1), ("cli-b", Provider::Codex, codex, 2)] {
+            agents::register(id, provider, "C:/p", "C:/acc/one", Some(caller), false, json!({ "background": true }));
+            background::idle_for_test(id, provider, turns, false);
+            assert_eq!(call("luna_session_get", json!({ "id": id }))["id"], id);
+            background::set_session_for_test(id, "projects");
+            assert_eq!(list("projects")["sessions"], json!([]));
+            assert!(session_call(caller, "luna_session_get", json!({ "id": "projects" })).unwrap_err().contains("unknown session"));
+            background::set_session_for_test(id, cli);
+            assert_eq!(list(cli)["sessions"][0]["id"], id);
+            assert_eq!(list(&cli[..8])["sessions"][0]["id"], id);
+            assert_eq!(list(&cli[..7])["sessions"], json!([]));
+            let got = call("luna_session_get", json!({ "id": cli.to_ascii_uppercase(), "include": ["diagnostics"] }));
+            assert_eq!(got["id"], id);
+            assert_eq!(got["sessionId"], cli);
+            assert!(session_call(caller, "luna_session_get", json!({ "id": &cli[..8] })).unwrap_err().contains("unknown session"));
+            for tool in ["luna_message_list", "luna_report_get"] {
+                assert_eq!(call(tool, json!({ "id": cli }))["turnsEnded"], turns);
+            }
+        }
+        let waited = call("luna_session_wait", json!({ "id": codex, "afterTurn": 0, "timeoutSec": 1 }));
+        assert_eq!(waited["outcome"], "turn_done");
+        assert_eq!(waited["turnsEnded"], 2);
+        background::set_running_for_test("cli-a");
+        let send = || {
+            let this = Call::new();
+            let args = json!({ "id": claude, "text": "next", "requestKey": "cli-next" });
+            let sent = run(caller, &json!({ "name": "luna_session_send", "arguments": args }), &this);
+            assert_ne!(sent["isError"], true, "{sent}");
+            assert_eq!(this.resolved.get().unwrap(), "cli-a");
+        };
+        send();
+        assert_eq!(background::queued_for_test("cli-a"), ["next"]);
+        background::set_session_for_test("cli-b", "0874ce07-9999-4a85-8712-c49823fe31f0");
+        let prefix = claude[..8].to_ascii_uppercase();
+        let page = call("luna_session_list", json!({ "q": prefix, "limit": 1 }));
+        assert_eq!(page["sessions"][0]["id"], "cli-a");
+        let next = call("luna_session_list", json!({ "q": prefix, "limit": 1, "cursor": page["nextCursor"] }));
+        assert_eq!(next["sessions"][0]["id"], "cli-b");
+        for mut query in [json!({ "provider": "codex" }), json!({ "state": ["idle"] })] {
+            query["q"] = json!(prefix);
+            query["limit"] = json!(1);
+            let page = call("luna_session_list", query);
+            assert_eq!(page["sessions"][0]["id"], "cli-b");
+            assert!(page["nextCursor"].is_null());
+        }
+        assert_eq!(list(codex)["sessions"], json!([]));
+        background::set_session_for_test("cli-b", claude);
+        assert_eq!(list(claude)["sessions"].as_array().unwrap().len(), 2);
+        send();
+        let e = session_call(caller, "luna_session_send", json!({ "id": claude, "text": "never" })).unwrap_err();
+        assert!(e.contains("ambiguous") && e.contains("cli-a") && e.contains("cli-b"), "{e}");
+        assert_eq!(background::queued_for_test("cli-a"), ["next"]);
+        for id in ["cli-a", "cli-b"] {
+            background::remove(id);
+            agents::forget(id);
+        }
+        background::remove(caller);
+        agents::forget(caller);
+    }
+
+    #[test]
+    fn cli_session_ids_out_of_reach_stay_unknown() {
+        use crate::background;
+        use crate::provider::Provider;
+        let cli = "019bca75-6a24-7865-9612-a4584c7f7568";
+        for (id, parent) in [("cli-owner", None), ("cli-peer", None), ("cli-lead", Some("cli-peer")), ("cli-other", Some("cli-owner"))] {
+            agents::register(id, Provider::Claude, "C:/p", "C:/acc/one", parent, true, json!({}));
+        }
+        background::idle_for_test("cli-other", Provider::Claude, 1, false);
+        background::set_session_for_test("cli-other", cli);
+        for caller in ["cli-lead", "cli-peer"] {
+            let page = session_call(caller, "luna_session_list", json!({ "q": &cli[..8] })).unwrap();
+            assert_eq!(page["sessions"], json!([]));
+        }
+        let unknown = |caller, tool, args| {
+            let e = session_call(caller, tool, args).unwrap_err();
+            assert!(e.contains("unknown session") && !e.contains("cli-other"), "{e}");
+        };
+        unknown("cli-lead", "luna_session_get", json!({ "id": cli }));
+        for tool in ["luna_message_list", "luna_report_get", "luna_session_wait"] {
+            unknown("cli-peer", tool, json!({ "id": cli, "scope": "mine" }));
+            unknown("cli-lead", tool, json!({ "id": cli }));
+        }
+        unknown("cli-lead", "luna_session_send", json!({ "id": cli, "text": "never" }));
+        unknown("cli-peer", "luna_session_send", json!({ "id": cli, "text": "never", "scope": "mine" }));
+        unknown("cli-peer", "luna_session_send", json!({ "id": cli, "text": "never", "scope": "all" }));
+        assert!(session_call("cli-lead", "luna_session_get", json!({ "id": cli, "scope": "all" })).unwrap_err().contains("scope"));
+        let read = session_call("cli-peer", "luna_message_list", json!({ "id": cli, "scope": "all" })).unwrap();
+        assert_eq!(read["turnsEnded"], 1);
+        background::remove("cli-other");
+        for id in ["cli-other", "cli-owner", "cli-lead", "cli-peer"] {
+            agents::forget(id);
+        }
+    }
+
     /// `luna_account_get`'s folder is held to a folder's shape, and kept out of
     /// Luna's own, before anything is read: a refused one fails on its folder,
     /// ahead of the account lookup (which would say the account is unknown).
@@ -917,7 +1058,7 @@ mod tests {
         };
         let slot = (owner, "luna_session_delete".to_string(), "k1".to_string());
         assert!(matches!(keyed(&slot, fingerprint(&args)), Keyed::New));
-        settle_key(slot, &kept);
+        settle_key(slot, &kept, None);
         assert_eq!(call(&first), kept, "its own retry");
         let again = register(caller, Some(parent)).unwrap();
         assert_eq!(call(&again), kept, "its CLI started again, with a new token, keeps the key");
@@ -937,7 +1078,7 @@ mod tests {
         // A caller's own count: its oldest finished call makes way.
         for i in 0..=KEYS_PER_CALLER {
             assert!(matches!(keyed(&slot("kb-one", &format!("k{i}")), "p".into()), Keyed::New));
-            settle_key(slot("kb-one", &format!("k{i}")), &json!({ "ok": true }));
+            settle_key(slot("kb-one", &format!("k{i}")), &json!({ "ok": true }), None);
         }
         let held = |caller: &str| key_slots().lock().unwrap().keys().filter(|(c, _, _)| c == caller).count();
         assert_eq!(held("kb-one"), KEYS_PER_CALLER);
@@ -952,13 +1093,13 @@ mod tests {
         let made = json!({ "id": "big-helper", "large": "x".repeat(20_000) });
         let big = json!({ "content": [{ "type": "text", "text": made.to_string() }] });
         assert!(matches!(keyed(&slot("kb-big", "k"), "p".into()), Keyed::New));
-        settle_key(slot("kb-big", "k"), &big);
+        settle_key(slot("kb-big", "k"), &big, None);
         assert_eq!(held("kb-big"), 1);
-        assert!(matches!(keyed(&slot("kb-big", "k"), "p".into()), Keyed::Done(Kept::Outcome(Some(ref id))) if id == "big-helper"));
+        assert!(matches!(keyed(&slot("kb-big", "k"), "p".into()), Keyed::Done(Kept::Outcome(Some(ref id)), _) if id == "big-helper"));
         // One that names nothing it made: kept as made all the same.
         assert!(matches!(keyed(&slot("kb-big", "k2"), "p".into()), Keyed::New));
-        settle_key(slot("kb-big", "k2"), &json!({ "text": "x".repeat(KEPT_RESULT_BYTES) }));
-        assert!(matches!(keyed(&slot("kb-big", "k2"), "p".into()), Keyed::Done(Kept::Outcome(None))));
+        settle_key(slot("kb-big", "k2"), &json!({ "text": "x".repeat(KEPT_RESULT_BYTES) }), None);
+        assert!(matches!(keyed(&slot("kb-big", "k2"), "p".into()), Keyed::Done(Kept::Outcome(None), _)));
         // The arguments are kept as a digest, the same size whatever they are.
         assert_eq!(fingerprint(&json!({ "text": "y".repeat(100_000) })).len(), 64);
         assert_eq!(fingerprint(&json!({ "a": 1, "b": 2 })), fingerprint(&json!({ "b": 2, "a": 1 })));

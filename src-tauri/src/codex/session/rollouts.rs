@@ -289,6 +289,23 @@ pub fn rollout_for(live: &Live) -> Option<PathBuf> {
     rollout_on(live, crate::pty::manager().codex_thread(live.chat_id))
 }
 
+/// A transcript can still be read after /new, but its id must no longer
+/// address the terminal. Only a confirmed subagent view may name another
+/// thread in the title while the chat keeps its own id.
+pub(crate) fn current_thread_id(live: &Live) -> Option<String> {
+    let path = rollout_for(live)?;
+    let (_, id) = parse_name(path.file_name()?.to_str()?)?;
+    if let Some(title) = crate::pty::manager().codex_thread(live.chat_id) {
+        if !id.starts_with(&title) {
+            let shown = thread_file(live.account_path, &title)?;
+            if spawned_by(&first_line(&shown)?)? != id {
+                return None;
+            }
+        }
+    }
+    Some(id)
+}
+
 /// `rollout_for`, its TUI on `thread`, if it has said.
 pub(super) fn rollout_on(live: &Live, thread: Option<String>) -> Option<PathBuf> {
     let claimed = claims().lock().ok().and_then(|m| m.get(live.chat_id).cloned()).filter(|p| p.is_file());

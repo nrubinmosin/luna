@@ -980,8 +980,22 @@ an orphan, not run in the background) or the dev caller reaches past its own sub
 (`persons_chat_in`, `agents/registry.rs`; [ADR-0025](../adr/0025-a-helper-reaches-only-its-own-subtree.md)):
 a helper's `scope: "all"` is refused in every tool (`scope_all_in`, `agents/registry.rs`), and every
 other target outside its subtree too (`beneath`, `agents/registry.rs`; `ids_in_reach`,
-`agents/list.rs:262`). Into a helper only the sessions above it write, `scope: "all"` or not
+`agents/list.rs`). Into a helper only the sessions above it write, `scope: "all"` or not
 (`write_reach`, `agents/registry.rs`; [ADR-0028](../adr/0028-writes-into-a-helper-come-from-above.md)).
+
+For get, send, message list, report get and wait, `resolve_session`
+(`agents/list.rs`) checks each candidate's reach before looking up its CLI
+session ID and again before naming any matches. Out-of-reach CLI IDs stay
+unknown. The same tool checks below apply to the resolved Luna ID.
+List searches only the selected rows for a CLI ID prefix and returns all
+matches in reach. A Codex subagent view must name the retained thread as
+its parent. Claude Code's `SessionStart` can suppress an old ID but cannot
+establish a new one without registry confirmation. The call log uses the
+resolved Luna ID, including on a keyed replay. Tests in `mcp/dispatch.rs`
+cover ambiguous targets, replays and IDs outside the caller's reach.
+`pty/control.rs` covers the
+intervals before a new thread's rollout exists and before the Claude Code
+registry confirms a resume.
 
 | Tool | May target | Check | Tested |
 | --- | --- | --- | --- |

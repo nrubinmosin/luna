@@ -537,7 +537,24 @@ Invariants:
 `luna_session_list` returns `me` and rows with `id`, `name`, `state`, `turnsEnded`
 and `askId` when available. `parent` names an owner other than the caller.
 The page includes `nextCursor` and unknown IDs when applicable.
-Filters still read the registry fields before checking state and paging.
+After the registry filters, `q` also searches CLI session IDs for a
+prefix of 8 to 36 hex digits and dashes. All matches go through the
+state filter before paging. CLI ID comparisons ignore ASCII case.
+
+For the singular `id` of get, send, message list, report get and wait,
+`mcp/dispatch.rs` keeps an exact Luna ID or resolves a full 36-character
+CLI ID once per call. Several matches in reach are an error. The log
+records the Luna ID even on a keyed send's replay.
+`agents/list.rs` reads the current ID as diagnostics does, from
+the background session, Claude Code's live registry or the name of Codex's
+rollout. This happens outside the agent registry lock. After a Codex
+thread switch the old rollout still tracks the transcript. The chat
+has no CLI ID for lookup until the new thread has a rollout. A subagent
+view keeps the chat's ID only when the subagent names that thread as its
+parent. When Claude Code announces a switch in `SessionStart`, lookup
+waits for the live registry to confirm the announced ID.
+The tool works with the resulting Luna ID
+throughout, including a wait's scope checks and a report acknowledgment.
 
 `luna_session_get` returns identity, state, `turnsEnded`, and the caller-visible
 task and full ask. `include` requests extra fields by group. `settings` adds
