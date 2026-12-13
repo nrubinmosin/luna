@@ -335,8 +335,10 @@ keep the per-run tags for every digest still used by a supported app.
 ### Bootstrap once
 
 1. In GitHub's repository settings, create the `env-release` environment.
-   Require a reviewer, prevent self-review and administrator bypass, and set
+   Require the maintainer as reviewer, prevent administrator bypass, and set
    deployment to **selected tags** matching `env-v*`, with no branches.
+   Self-review stays allowed, as on `release`: with one maintainer, the
+   person who pushes the tag is also the one who approves the run.
    Restrict creation of those tags to release operators with a tag ruleset
    and block their updates and deletion. The workflow validates the entire
    tag and checks that its commit is on `master` before any privileged job.

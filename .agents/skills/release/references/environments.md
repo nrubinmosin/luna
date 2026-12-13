@@ -41,10 +41,11 @@ git show origin/master:src-tauri/src/environments/image-baseline.json   # null: 
 
 Then, in the order of the doc's "Bootstrap once":
 
-1. **`env-release`**: required reviewer, self-review and administrator bypass
-   prevented, deployment from `env-v*` tags only, and a tag ruleset on those
-   tags. With self-review prevented, whoever pushed the tag cannot approve the
-   run: settle who the second person is before the first tag.
+1. **`env-release`**: the maintainer as required reviewer, administrator
+   bypass prevented, deployment from `env-v*` tags only, and the tag ruleset
+   covering those tags. Self-review stays allowed, as on `release`: Luna has
+   one maintainer, who both pushes the tag and approves the run, so the
+   approval is their deliberate second look, not a second person's.
 2. **The image key**: a new Ed25519 key, never the updater's or the Linux
    core's. Have the person run the doc's commands themselves, so the private
    key never passes through a session, in a POSIX shell (they pipe binary,
