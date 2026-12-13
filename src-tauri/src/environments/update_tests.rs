@@ -714,6 +714,31 @@ fn lifecycle_partial_creation_and_forget() {
 }
 
 #[test]
+fn lifecycle_forget_wrong_volume_requires_an_absent_stamp_on_the_same_engine() {
+    let mut f = Fixture::new(Fault::None);
+    f.edit(|e| {
+        *e = entry("work");
+        e.recovery = true;
+        e.recovery_reason = Some(RecoveryReason::WrongVolume);
+        e.volume_created = Some(verify_volume(e, &volume(e)).unwrap());
+    });
+    assert_eq!(settings_row(f.saved(), true).provisioning, Some(Provisioning::WrongVolume));
+    assert!(f.act(Action::Forget).is_err());
+
+    f.edit(|e| e.volume_created = None);
+    for reason in [None, Some(RecoveryReason::ReplacedVolume), Some(RecoveryReason::NameConflict)] {
+        f.edit(|e| e.recovery_reason = reason);
+        assert_ne!(settings_row(f.saved(), true).provisioning, Some(Provisioning::MissingReceipt));
+        assert!(f.act(Action::Forget).is_err());
+    }
+    f.edit(|e| e.recovery_reason = Some(RecoveryReason::WrongVolume));
+    assert_eq!(settings_row(f.saved(), true).provisioning, Some(Provisioning::MissingReceipt));
+    f.driver.docker = Docker::scripted(|args| panic!("unexpected Docker call: {args:?}"));
+    f.act(Action::Forget).unwrap();
+    assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+}
+
+#[test]
 fn lifecycle_forget_rechecks_the_other_engine_and_never_mutates_docker() {
     let mut f = Fixture::new(Fault::OtherEngine);
     let entry = f.saved();

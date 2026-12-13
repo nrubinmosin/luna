@@ -56,16 +56,23 @@ selected environment, even if its connection is down.
 - **Forget** deletes the registration and local chat list, freeing the
   name. It leaves all Docker resources untouched. It is available in two
   cases.
-  - Luna recorded a missing ownership receipt during creation. Check
-    Docker Desktop for remaining containers and volume. A name conflict,
-    a wrong or replaced volume, or an older recovery flag alone does
-    not qualify.
+  - Luna recorded a missing ownership receipt during creation. This
+    includes finding a conflicting volume before Luna recorded its
+    creation time. Check Docker Desktop for remaining containers and volume.
   - **Different Docker engine** means Docker Desktop reported a different
     engine ID, for example after a reset or a switch between Docker VMM
     and WSL 2. Switch back to use the original environment if it still
     exists. If you forget it, the container and volume may remain on
     the other backend. You can remove them in Docker Desktop. An
     unreachable engine alone never enables **Forget**.
+
+On the same engine, a container name conflict, a wrong volume with a
+recorded creation time, a replaced volume, or an unknown recovery reason
+blocks **Forget**. In Docker Desktop, back up any data you need, then
+stop and remove only containers you recognize as yours. Remove the
+volume only if you are sure it is yours and no longer needed. This
+manual cleanup leaves the Luna registration in place. Choose a different
+name for a new environment.
 
 When Luna verifies a newer image, that row shows **Image update
 available**. Choose **Update** to replace the environment's container

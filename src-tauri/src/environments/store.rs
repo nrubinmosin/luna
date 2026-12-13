@@ -69,7 +69,8 @@ impl Entry {
             && !self.ready
             && self.record.container_id.is_none()
             && match self.recovery_reason {
-                Some(RecoveryReason::MissingVolumeReceipt) => self.volume_created.is_none(),
+                // A conflicting volume can surface before Luna has any creation receipt.
+                Some(RecoveryReason::MissingVolumeReceipt | RecoveryReason::WrongVolume) => self.volume_created.is_none(),
                 Some(RecoveryReason::MissingSeedReceipt) => self.volume_created.is_some() && self.seed_id.is_none(),
                 Some(RecoveryReason::MissingContainerReceipt) => self.seeded,
                 _ => false,
