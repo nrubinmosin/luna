@@ -395,10 +395,18 @@ impl SettingsPanel {
         if matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET) {
             let id = row.id.clone();
             let this = cx.weak_entity();
-            crate::dialogs::environment_remove::open(
+            use crate::dialogs::environment_remove::{self, Action};
+            let action = if command == cmd::ENVIRONMENT_REMOVE {
+                Action::Remove
+            } else if row.other_engine() {
+                Action::ForgetOtherEngine
+            } else {
+                Action::ForgetMissingReceipt
+            };
+            environment_remove::open(
                 row.name.clone(),
                 row.volume.clone(),
-                command == cmd::ENVIRONMENT_FORGET,
+                action,
                 move |cx| {
                     let _ = this.update(cx, |v, cx| v.update_environment(&id, revision, command, args, cx));
                 },
@@ -1079,6 +1087,8 @@ impl SettingsPanel {
                 let progress = self.image_update.as_ref().filter(|(id, _)| *id == row.id);
                 let detail = if let Some((_, phase)) = progress {
                     phase.map_or("Working…", UpdateProgress::label)
+                } else if row.other_engine() {
+                    "The recorded engine ID differs from the current one."
                 } else if row.removing {
                     "Removal incomplete"
                 } else if let Some(provisioning) = row.provisioning {
@@ -1141,7 +1151,7 @@ impl SettingsPanel {
                                 self.act(cx, move |v, _, cx| v.select_environment(Some(id.clone()), cx)),
                             )),
                     )
-                    .when(!recovering, |d| {
+                    .when(!recovering || row.other_engine(), |d| {
                         d.child(
                             div()
                                 .flex()

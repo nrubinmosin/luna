@@ -303,6 +303,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("settings-environments", vec!["panel settings"]),
         ("settings-environments-remove", vec!["panel settings", "environment remove work"]),
         ("settings-environments-forget", vec!["panel settings", "environment forget archive"]),
+        ("settings-environments-other-engine", vec!["panel settings", "environment forget previous"]),
         ("settings-environments-trouble", vec!["panel settings"]),
         ("settings-editor", vec!["panel settings"]),
         ("settings-chats", vec!["panel settings", "page chats"]),

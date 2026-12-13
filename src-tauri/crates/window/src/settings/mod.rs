@@ -100,12 +100,18 @@ pub(super) struct RecoveryOffer {
 }
 
 impl Environment {
+    fn other_engine(&self) -> bool {
+        self.status == "Different Docker engine"
+    }
+
     fn can_forget(&self) -> bool {
-        self.container_id.is_none() && matches!(self.provisioning, Some(Provisioning::MissingReceipt)) && !self.volume.is_empty()
+        !self.volume.is_empty()
+            && (self.other_engine() || (self.container_id.is_none() && matches!(self.provisioning, Some(Provisioning::MissingReceipt))))
     }
 
     fn can_attach(&self) -> bool {
         !self.removing
+            && !self.other_engine()
             && self.recovery.is_none()
             && self.provisioning.is_none()
             && !matches!(self.status.as_str(), "Needs recovery" | "Engine unavailable")
@@ -113,14 +119,16 @@ impl Environment {
 
     fn lifecycle(&self, revision: u64, command: &str) -> Option<serde_json::Value> {
         use crate::panels::cmd;
-        if self.fingerprint.is_empty() || self.recovery.is_some() {
+        if self.fingerprint.is_empty() || (self.recovery.is_some() && !self.other_engine()) {
             return None;
         }
         let mut args = serde_json::json!({"id":self.id,"expectedRevision":revision,"fingerprint":self.fingerprint});
         match command {
             cmd::ENVIRONMENT_START if self.can_attach() && !self.recreate && self.status == "Stopped" => {}
             cmd::ENVIRONMENT_STOP if self.can_attach() && !self.recreate && self.status == "Running" => {}
-            cmd::ENVIRONMENT_REMOVE if self.removable && !self.volume.is_empty() => args["confirmedVolume"] = self.volume.clone().into(),
+            cmd::ENVIRONMENT_REMOVE if self.removable && !self.other_engine() && !self.volume.is_empty() => {
+                args["confirmedVolume"] = self.volume.clone().into()
+            }
             cmd::ENVIRONMENT_FORGET if self.can_forget() => args["confirmedVolume"] = self.volume.clone().into(),
             _ => return None,
         }
@@ -130,7 +138,12 @@ impl Environment {
     fn intent(&self, revision: u64) -> Option<(&'static str, serde_json::Value)> {
         use crate::panels::cmd;
         use serde_json::json;
-        if self.removing || self.recreate || self.provisioning.is_some() || (self.recovery.is_none() && !self.can_attach()) {
+        if self.other_engine()
+            || self.removing
+            || self.recreate
+            || self.provisioning.is_some()
+            || (self.recovery.is_none() && !self.can_attach())
+        {
             return None;
         }
         if let Some(recovery) = &self.recovery {
@@ -183,6 +196,18 @@ fn lifecycle_actions_keep_local_status_when_the_offer_arrives() {
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_START).is_none());
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_STOP).is_none());
     row.removable = false;
+    row.status = "Engine unavailable".into();
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_none());
+    row.status = "Different Docker engine".into();
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_some());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_none());
+    assert!(!row.can_attach());
+    assert!(row.intent(1).is_none());
+    row.recovery = Some(RecoveryOffer { nonce: "pending".into(), candidate_digest: "new".into() });
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_some());
+    assert!(row.intent(1).is_none());
+    row.recovery = None;
+    row.status = "Needs recovery".into();
     row.provisioning = Some(Provisioning::MissingReceipt);
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_none());
     row.container_id = None;

@@ -29,6 +29,11 @@ pub(super) fn fingerprint(e: &Entry) -> String {
 }
 
 pub(super) fn status(engine: &mut Option<Engine<'_>>, e: &Entry, checking: bool) -> (&'static str, bool) {
+    // Only a successful Desktop probe supplies an ID. A backend switch can
+    // strand even a journaled operation, which belongs to the original engine.
+    if checking && engine.as_ref().is_some_and(|probe| probe.id != e.record.engine_id) {
+        return ("Different Docker engine", false);
+    }
     if e.recovery || e.update.is_some() {
         return ("Needs recovery", false);
     }
@@ -56,13 +61,12 @@ pub(crate) fn run(
     admit: impl Fn() -> Result<(), String>,
     progress: &dyn Fn(Progress),
 ) -> Result<(), String> {
-    let driver = (action != Action::Forget).then(Driver::without_registry).transpose()?;
-    apply(&crate::paths::data_dir(), driver.as_ref().map(|d| &d.docker), action, request, admit, progress)
+    apply(&crate::paths::data_dir(), || Driver::without_registry().map(|d| d.docker), action, request, admit, progress)
 }
 
-pub(super) fn apply(
+pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
     root: &std::path::Path,
-    docker: Option<&Docker>,
+    docker: impl FnOnce() -> Result<D, String>,
     action: Action,
     request: &Request,
     admit: impl Fn() -> Result<(), String>,
@@ -77,21 +81,24 @@ pub(super) fn apply(
     if request.fingerprint != fingerprint(e) || request.confirmed_volume.as_ref() != destructive.then_some(&e.record.volume) {
         return Err("The environment or confirmation changed. Check Settings again.".into());
     }
-    if e.update.is_some() {
-        return Err("Use Recover to finish the pending update first.".into());
-    }
     if action == Action::Forget {
-        if !e.missing_receipt() {
-            return Err("Only a missing ownership receipt can be forgotten.".into());
+        // A missing receipt stands on its own, even offline. Otherwise
+        // recheck the engine under the lock in case the user switched back.
+        if !e.missing_receipt() && Engine::identify(docker()?.borrow())? == e.record.engine_id {
+            return Err("Forget requires a missing ownership receipt or a different Docker engine.".into());
         }
     } else {
+        if e.update.is_some() {
+            return Err("Use Recover to finish the pending update first.".into());
+        }
         if e.recovery {
             return Err(RECOVERY.into());
         }
         if action == Action::Start && e.maintenance != logic::MAINTENANCE_VERSION {
             return Err("Recreate this environment to support Start and idle shutdown.".into());
         }
-        let engine = Engine::new(docker.ok_or("Docker unavailable")?)?;
+        let docker = docker()?;
+        let engine = Engine::new(docker.borrow())?;
         engine.check_entry(e)?;
         match action {
             Action::Start => {

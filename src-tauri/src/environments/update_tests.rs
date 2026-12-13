@@ -555,7 +555,7 @@ impl Fixture {
     }
 
     fn lifecycle(&self, action: Action, request: &lifecycle::Request) -> Result<(), String> {
-        lifecycle::apply(&self.driver.root, Some(&self.driver.docker), action, request, || Ok(()), &|_| {})
+        lifecycle::apply(&self.driver.root, || Ok(&self.driver.docker), action, request, || Ok(()), &|_| {})
     }
 
     fn act(&self, action: Action) -> Result<(), String> {
@@ -689,7 +689,7 @@ fn lifecycle_partial_creation_and_forget() {
     f.act(Action::Remove).unwrap();
     assert_eq!(f.actions(), ["rm seed", "rm old", "rm volume"]);
 
-    let f = Fixture::new(Fault::Offline);
+    let f = Fixture::new(Fault::None);
     f.edit(|e| e.recovery = true);
     assert!(f.act(Action::Remove).is_err());
     assert!(f.act(Action::Forget).is_err());
@@ -707,8 +707,36 @@ fn lifecycle_partial_creation_and_forget() {
         assert!(f.lifecycle(Action::Forget, &missing).unwrap_err().contains("confirmation changed"));
     }
     f.edit(|e| e.recovery_reason = Some(RecoveryReason::MissingContainerReceipt));
+    f.runtime.lock().unwrap().fault = Fault::Offline;
     f.act(Action::Forget).unwrap();
     assert!(f.actions().is_empty());
+    assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+}
+
+#[test]
+fn lifecycle_forget_rechecks_the_other_engine_and_never_mutates_docker() {
+    let mut f = Fixture::new(Fault::OtherEngine);
+    let entry = f.saved();
+    let request = f.intent(Action::Forget);
+    let mut probe = Some(Engine::new(&f.driver.docker).unwrap());
+    assert_eq!(lifecycle::status(&mut probe, &entry, true), ("Different Docker engine", false));
+    assert_eq!(lifecycle::status(&mut None, &entry, true), ("Engine unavailable", false));
+
+    // The Settings snapshot still names a different engine. Neither a
+    // failed probe nor a switch back can authorize the pending confirmation.
+    for fault in [Fault::Offline, Fault::None] {
+        f.runtime.lock().unwrap().fault = fault;
+        assert!(f.lifecycle(Action::Forget, &request).is_err());
+        assert_eq!(f.saved().record.id, entry.record.id);
+    }
+    assert!(f.actions().is_empty());
+    f.driver.docker = Docker::scripted(|_| Ok(engine_fixture("").to_string().into_bytes()));
+    assert!(f.lifecycle(Action::Forget, &request).is_err());
+    f.driver.docker = Docker::scripted(|args| {
+        assert_eq!(args[0], "info");
+        Ok(engine_fixture("other-desktop").to_string().into_bytes())
+    });
+    f.lifecycle(Action::Forget, &request).unwrap();
     assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
 }
 

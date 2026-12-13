@@ -173,6 +173,7 @@ const OPENS: &[Opens] = &[
     popup("settings-environments", "environment-attach-0", "settings"),
     popup("settings-environments-remove", "environment-confirm", "environment-remove"),
     popup("settings-environments-forget", "environment-confirm", "environment-remove"),
+    popup("settings-environments-other-engine", "environment-confirm", "environment-remove"),
     popup("settings-environments-trouble", "environment-update-error", "settings"),
     popup("settings-editor", "settings-editor-input", "settings"),
     popup("settings-chats", "settings-close", "settings"),

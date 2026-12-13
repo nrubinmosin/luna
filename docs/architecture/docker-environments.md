@@ -200,11 +200,18 @@ confirmation can resume a partial deletion. No destructive call retries
 automatically.
 
 Schema 3 keeps the recovery flag and adds an optional reason. Forget
-requires interrupted creation and a recorded missing receipt for the
-volume, initializer or management container, with that receipt still
-absent. A mismatched or replaced volume, a name conflict before container
-creation or an older recovery flag without a reason cannot authorize
-Forget. Forget clears an eligible registration without calling Docker.
+can run offline for an interrupted creation with a recorded missing
+receipt for the volume, initializer or management container, with that
+receipt still absent. A mismatched or replaced volume, a name conflict
+or an older recovery flag alone cannot authorize Forget.
+
+A different Docker Desktop engine ID also allows Forget, even if a
+journal belongs to the previous backend. Settings derives this status
+from a successful probe each time. The host checks the ID again under
+the registry lock before clearing the registration. A failed probe or
+a switch back to the original engine cannot establish a mismatch.
+Forget never modifies Docker resources on either backend.
+
 Both actions flush and retire the guest workspace writer and delete
 `window/environment-<id>` through a held directory only after publishing
 the registry without that row. A crash or file error after publication

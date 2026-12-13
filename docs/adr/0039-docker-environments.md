@@ -128,9 +128,11 @@ engine's socket for Docker inside it.
   the volume. A failed recreation rolls back or shows recovery. Core refresh
   is explicit and requires an idle guest even if the image stays current.
   Confirmed Remove journals container retirement and then permanent
-  volume deletion. Forget requires a recorded missing ownership receipt
-  during creation and leaves Docker untouched. A name conflict, a wrong
-  or replaced volume, or an older recovery flag alone cannot authorize
+  volume deletion. Forget leaves Docker resources untouched. It requires a
+  recorded missing ownership receipt during creation or a fresh probe
+  identifying a different Docker Desktop engine. This frees a name
+  stranded by a reset or backend switch. A failed probe, name conflict,
+  wrong or replaced volume, or older recovery flag alone cannot authorize
   Forget. Both actions discard the host workspace after the registry
   entry is gone.
 - **Container.** It runs as `agent` (uid 1000) with group `0` for the engine
