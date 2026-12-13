@@ -4,23 +4,21 @@
 use super::{config, hooks, trust};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use toml_edit::{InlineTable, Item};
 
+const OUTSIDE: &str = "folder outside codexTrustedRoots";
+const SOURCE_OUTSIDE: &str = ".codex directory outside codexTrustedRoots";
+const UNTRUSTED: &str = "project layer not trusted by Codex";
+const BUDGET: &str = "hook launch state exceeds 8192 bytes";
+
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum SkippedHook {
-    Hook {
-        event: &'static str,
-        command: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        reason: Option<&'static str>,
-    },
-    Diagnostic {
-        reason: String,
-    },
+    Hook { event: &'static str, command: String, reason: &'static str },
+    Diagnostic { reason: String },
 }
 
 /// The approval can be kept independently of the launch arguments. The
@@ -31,6 +29,10 @@ pub(crate) struct GrantSet {
     #[serde(skip)]
     cwd: Option<PathBuf>,
     entries: BTreeMap<String, String>,
+    // A helper rechecks its pin even on the first turn. Remember why a
+    // declaration was omitted without ever putting it in the grant table.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    over_budget: BTreeSet<String>,
 }
 
 impl GrantSet {
@@ -54,6 +56,7 @@ impl GrantSet {
 pub(crate) struct ProjectHooks {
     pub(crate) grants: GrantSet,
     pub(crate) skipped: Vec<SkippedHook>,
+    withheld: BTreeSet<&'static str>,
 }
 
 impl ProjectHooks {
@@ -73,12 +76,15 @@ pub(crate) fn for_pinned_run(account: &str, cwd: &str, trust_key: Option<&str>, 
 }
 
 fn plan(account: &str, cwd: &str, trust_key: Option<&str>, report_skipped: bool, pinned: Option<&GrantSet>) -> ProjectHooks {
-    for_roots(account, cwd, trust_key, &crate::settings::get().codex_trusted_roots, report_skipped, pinned)
+    let result = for_roots(account, cwd, trust_key, &crate::settings::get().codex_trusted_roots, report_skipped, pinned);
+    for reason in &result.withheld {
+        crate::log::info("codex", &format!("project hook grants withheld in {cwd}: {reason}"));
+    }
+    result
 }
 
-/// Codex can choose a different worktree after Luna has supplied argv.
-/// A resumed chat can also choose its remembered folder. Only consider a
-/// resume when the requested folder matches the known rollout folder.
+/// Codex 0.177.4 keys a new worktree's hooks by the main checkout.
+/// Plan only from that checkout, never from a guessed destination.
 pub(crate) fn for_chat(
     account: &str,
     cwd: &str,
@@ -87,18 +93,31 @@ pub(crate) fn for_chat(
     resume_cwd: Option<Option<&str>>,
     pinned: Option<&GrantSet>,
 ) -> ProjectHooks {
-    if !chat_stays_in(cwd, new_worktree, resume_cwd) {
+    if let Some(reason) = chat_refusal(cwd, new_worktree, resume_cwd) {
+        crate::log::info("codex", &format!("project hook grants withheld in {cwd}: {reason}"));
         return ProjectHooks::default();
     }
-    match pinned {
+    let result = match pinned {
         Some(pinned) => for_pinned_run(account, cwd, trust_key, pinned),
         None => for_run(account, cwd, trust_key, false),
+    };
+    if new_worktree {
+        crate::log::info("codex", &format!("new_worktree in {cwd}: {} project hook grants", result.grants.entries.len()));
     }
+    result
 }
 
-fn chat_stays_in(cwd: &str, new_worktree: bool, resume_cwd: Option<Option<&str>>) -> bool {
-    !new_worktree
-        && resume_cwd.is_none_or(|saved| saved.is_some_and(|saved| crate::checkout::same_plain_place(Path::new(saved), Path::new(cwd))))
+fn chat_refusal(cwd: &str, new_worktree: bool, resume_cwd: Option<Option<&str>>) -> Option<&'static str> {
+    if new_worktree
+        && !trust::checkout_of(cwd).is_some_and(|root| {
+            std::fs::symlink_metadata(Path::new(&root).join(".git")).is_ok_and(|m| m.is_dir() && !crate::boundary::is_link(&m))
+        })
+    {
+        return Some("new_worktree requires a main checkout");
+    }
+    resume_cwd
+        .is_some_and(|saved| saved.is_none_or(|saved| !crate::checkout::same_plain_place(Path::new(saved), Path::new(cwd))))
+        .then_some("unknown or changed resume folder")
 }
 
 fn within(dirs: &[crate::held::Dir], roots: &[crate::held::Dir]) -> bool {
@@ -115,6 +134,7 @@ fn for_roots(
 ) -> ProjectHooks {
     let mut result = ProjectHooks::default();
     if !report_skipped && roots.is_empty() {
+        result.withheld.insert(OUTSIDE);
         return result;
     }
     let mut checked_roots = Vec::new();
@@ -137,6 +157,7 @@ fn for_roots(
     };
     let cwd_inside = within(&dirs, &checked_roots);
     if !report_skipped && !cwd_inside {
+        result.withheld.insert(OUTSIDE);
         return result;
     }
     let Some(effective) = crate::checkout::hook_path(asked, dirs.last().unwrap()) else {
@@ -199,7 +220,15 @@ fn for_roots(
             },
         };
         let loaded = decisions.layer_trusted(dir_text, &root.to_string_lossy(), cwd);
-        if !report_skipped && (!inside || !loaded) {
+        let refusal = if !cwd_inside {
+            Some(OUTSIDE)
+        } else if !inside {
+            Some(SOURCE_OUTSIDE)
+        } else {
+            (!loaded).then_some(UNTRUSTED)
+        };
+        if let Some(reason) = refusal.filter(|_| !report_skipped) {
+            result.withheld.insert(reason);
             continue;
         }
         for name in ["hooks.json", "config.toml"] {
@@ -240,15 +269,12 @@ fn for_roots(
                         if loaded && saved.and_then(|s| s.get("trusted_hash")).and_then(Item::as_str) == Some(hash.as_str()) {
                             continue;
                         }
-                        let eligible = loaded && cwd_inside && inside;
-                        let reason = pinned.filter(|_| eligible).and_then(|pin| match pin.entries.get(&key) {
-                            None => Some("added after the session started"),
-                            Some(saved) if saved != &hash => Some("changed since the session started"),
-                            _ => None,
-                        });
-                        if eligible && reason.is_none() && add_entry(&mut result.grants, key, hash) {
-                            continue;
-                        }
+                        let reason = match refusal.or_else(|| pinned.and_then(|pin| pin.refusal(&key, &hash))) {
+                            Some(reason) => reason,
+                            None if add_entry(&mut result.grants, key, hash) => continue,
+                            None => BUDGET,
+                        };
+                        result.withheld.insert(reason);
                         if report_skipped && result.skipped.len() < 64 {
                             let command = match command.char_indices().nth(512) {
                                 Some((end, _)) => format!("{}…", &command[..end]),
@@ -288,8 +314,22 @@ fn add_entry(grants: &mut GrantSet, key: String, hash: String) -> bool {
     if grants.launch_state().to_string().len() <= 8192 {
         return true;
     }
-    grants.entries.remove(&key);
+    let hash = grants.entries.remove(&key).unwrap();
+    if grants.over_budget.len() < 64 {
+        grants.over_budget.insert(hooks::identity_hash(json!([key, hash])));
+    }
     false
+}
+
+impl GrantSet {
+    fn refusal(&self, key: &str, hash: &str) -> Option<&'static str> {
+        match self.entries.get(key) {
+            None if !self.over_budget.is_empty() && self.over_budget.contains(&hooks::identity_hash(json!([key, hash]))) => Some(BUDGET),
+            None => Some("added after the session started"),
+            Some(saved) if saved != hash => Some("changed since the session started"),
+            _ => None,
+        }
+    }
 }
 
 type Event = (&'static str, &'static str, bool, bool);
@@ -565,7 +605,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(outside.skipped).unwrap(),
             json!([
-                {"event":"UserPromptSubmit","command":"different command"}, {"event":"SessionEnd","command":"end"}
+                {"event":"UserPromptSubmit","command":"different command","reason":"folder outside codexTrustedRoots"},
+                {"event":"SessionEnd","command":"end","reason":"folder outside codexTrustedRoots"}
             ])
         );
     }
@@ -627,15 +668,46 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_launch_or_resume_with_an_unknown_or_changed_destination_has_no_chat_grant() {
+    fn a_new_worktree_needs_a_main_checkout_and_a_resume_needs_the_same_folder() {
         let fixture = Fixture::new();
         let other = fixture.0.join("account");
         let path = fixture.0.to_str().unwrap();
-        assert!(chat_stays_in(path, false, None));
-        assert!(!chat_stays_in(path, true, None));
-        assert!(!chat_stays_in(path, false, Some(None)));
-        assert!(!chat_stays_in(path, false, Some(other.to_str())));
-        assert!(chat_stays_in(path, false, Some(Some(path))));
+        assert!(chat_refusal(path, false, None).is_none());
+        assert!(chat_refusal(path, true, None).is_some());
+        fs::create_dir(fixture.0.join(".git")).unwrap();
+        fs::write(fixture.0.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        assert!(chat_refusal(path, true, None).is_none());
+        assert!(chat_refusal(path, false, Some(None)).is_some());
+        assert!(chat_refusal(path, false, Some(other.to_str())).is_some());
+        assert!(chat_refusal(path, false, Some(Some(path))).is_none());
+    }
+
+    #[test]
+    fn an_untrusted_layer_and_a_full_launch_table_have_distinct_reasons_even_on_the_first_pinned_turn() {
+        let fixture = Fixture::new();
+        let dot = fixture.0.join(".codex");
+        fs::create_dir(&dot).unwrap();
+        let hooks = vec![json!({"type":"command","command":"marker"}); 100];
+        fs::write(dot.join("hooks.json"), json!({"hooks":{"Stop":[{"hooks":hooks}]}}).to_string()).unwrap();
+        let cwd = fixture.0.to_str().unwrap();
+        let roots = [cwd.to_owned()];
+        let account = fixture.0.join("account");
+        let untrusted = for_roots(account.to_str().unwrap(), cwd, account.to_str(), &roots, true, None);
+        assert!(untrusted.grants.entries.is_empty());
+        assert_eq!(serde_json::to_value(untrusted.skipped).unwrap()[0]["reason"], "project layer not trusted by Codex");
+
+        let first = fixture.plan(&fixture.0, &roots);
+        assert!(!first.grants.entries.is_empty());
+        assert!(first.grants.launch_state().to_string().len() <= 8192);
+        let pin: GrantSet = serde_json::from_value(serde_json::to_value(&first.grants).unwrap()).unwrap();
+        let rechecked = fixture.with_pin(&fixture.0, &roots, Some(&pin));
+        assert_eq!(first.grants.entries, rechecked.grants.entries);
+        for plan in [first, rechecked] {
+            assert!(!plan.skipped.is_empty());
+            for hook in plan.skipped {
+                assert_eq!(serde_json::to_value(hook).unwrap()["reason"], "hook launch state exceeds 8192 bytes");
+            }
+        }
     }
 
     #[test]
@@ -692,8 +764,11 @@ mod tests {
         let state = plan.grants.launch_state();
         assert_eq!(state.len(), 1);
         assert!(state.contains_key(&format!("{}:stop:0:0", main.join(".codex").join("hooks.json").display())));
-        for only in [&main, &worktree] {
-            assert!(fixture.plan(&worktree, &[only.to_str().unwrap().into()]).grants.launch_state().is_empty());
+        assert!(chat_refusal(worktree.to_str().unwrap(), true, None).is_some());
+        for (only, reason) in [(&main, "folder outside codexTrustedRoots"), (&worktree, ".codex directory outside codexTrustedRoots")] {
+            let plan = fixture.plan(&worktree, &[only.to_str().unwrap().into()]);
+            assert!(plan.grants.launch_state().is_empty());
+            assert_eq!(serde_json::to_value(plan.skipped).unwrap()[0]["reason"], reason);
         }
     }
 

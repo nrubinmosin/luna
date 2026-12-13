@@ -308,8 +308,13 @@ a chat of either CLI uses its files and screen for status. `luna.log` says so
 once.
 
 `codex/project_hooks.rs` reads project hooks from `hooks.json` and
-`config.toml` at launch. The working folder and the declaration's
+`config.toml` at launch. The launch folder and the declaration's
 source must both be under a configured trusted root by directory identity.
+For a new `--worktree` chat, Luna requires a main checkout and uses its
+declarations. Codex picks the destination and uses the main checkout's
+keys. Luna grants no additional folder trust there. On resume the known
+rollout folder must match the launch folder. The log records the grant
+count for a new worktree and reasons for withholding grants.
 Held directory handles and relative opens refuse links and junctions while
 reading the source. Each grant binds Codex's effective source key, event and
 handler position to a hash of its normalized declaration. Codex opens the
@@ -317,7 +322,10 @@ configuration independently when it loads. The chat combines project and status
 trust in a single `-c hooks.state` table. The helper puts project trust on
 the app-server command line for each turn and returns the skipped hooks from
 its first launch plan. Luna pins the first set of keys and hashes in the
-chat's private ties or the helper's specification. Promotion transfers the
+chat's private ties or the helper's specification. The pin also keeps
+up to 64 digests of key and hash pairs that exceeded the 8192-byte limit
+so the helper's first recheck can report the size limit accurately.
+Those digests confer no trust. Promotion transfers the
 helper's set before its pane can start. Each later process can use only the
 initial keys and hashes that still match, and changed declarations appear as
 skipped in the session's settings. A resume without a saved set uses an empty set.
