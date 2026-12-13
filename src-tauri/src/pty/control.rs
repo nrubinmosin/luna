@@ -1657,7 +1657,7 @@ pub(super) mod tests {
     fn a_claude_chat_keeps_its_compaction_basis_without_post_tokens() {
         let dir = scratch("claude-context");
         let account = dir.to_str().unwrap();
-        let thread = "chat-context-claude";
+        let thread = "25ad8249-cd24-4855-b0aa-d3f0ef2776eb";
         let path = crate::claude::session::transcript_file(account, account, thread);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(dir.join("settings.json"), r#"{"autoCompactWindow":195000}"#).unwrap();
@@ -1682,6 +1682,50 @@ pub(super) mod tests {
         assert_eq!(pane["context"], 150_000.0 / 162_000.0);
         assert_eq!(pane["contextAutoCompact"], true);
         assert!(pane["contextToCompact"].is_null(), "the boundary has no current count");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_codex_chat_has_no_cli_id_while_its_new_rollout_is_pending() {
+        use crate::agents::{resolve_session, SessionTarget};
+        use crate::codex::session::{cli_rollout_for_test, rollout_for, Live};
+        let dir = scratch("codex-cli-id");
+        let account = dir.to_str().unwrap();
+        let id = "codex-cli-id";
+        let old = "019bcffa-40be-7211-aca7-c86310ddaf42";
+        let new = "019bcffa-41be-7211-aca7-c86310ddaf43";
+        let kid = "019bcffa-42be-7211-aca7-c86310ddaf44";
+        let now = now_ms();
+        let old_path = cli_rollout_for_test(&dir, now, old);
+        let (mut session, quit) = fake_session_built(id, account, true, None, Box::new(|_, _, _| {}));
+        session.provider = Provider::Codex;
+        session.account_path = account.into();
+        let modes = Arc::clone(&session.modes);
+        let title = |thread: &str| modes.lock().unwrap().feed(format!("\x1b]0;{thread}\x07").as_bytes());
+        title(old);
+        manager().sessions.lock().unwrap().insert(id.into(), session);
+        crate::agents::register(id, Provider::Codex, account, account, None, false, serde_json::json!({}));
+        let resolve = |thread| resolve_session(id, thread, None, SessionTarget::Metadata);
+        assert_eq!(resolve(old).unwrap(), id);
+        title(new);
+        let live = Live { chat_id: id, cwd: account, spawned_at_ms: now.into(), resume: None, account_path: account };
+        assert_eq!(rollout_for(&live), Some(old_path));
+        for thread in [old, new] {
+            assert!(resolve(thread).unwrap_err().contains("unknown session"));
+        }
+        cli_rollout_for_test(&dir, now, new);
+        assert_eq!(resolve(new).unwrap(), id);
+        assert!(resolve(old).is_err());
+        let path = cli_rollout_for_test(&dir, now, kid);
+        let source = serde_json::json!({ "subagent": { "thread_spawn": { "parent_thread_id": new } } });
+        std::fs::write(path, serde_json::json!({ "type": "session_meta", "payload": { "source": source } }).to_string()).unwrap();
+        title(kid);
+        assert_eq!(resolve(new).unwrap(), id);
+        assert!(resolve(kid).is_err());
+        quit.store(true, Ordering::SeqCst);
+        manager().sessions.lock().unwrap().remove(id);
+        crate::agents::forget(id);
+        crate::codex::session::release(id);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -189,26 +189,19 @@ fn cli_session_id(id: &str) -> Option<String> {
             Provider::Claude => {
                 crate::claude::session::conversation_id(p.pid, p.resume.as_deref(), &p.cwd, p.spawned_at_ms, &p.account_path)
             }
-            Provider::Codex => {
-                let path = crate::codex::session::rollout_for(&crate::codex::session::Live {
-                    chat_id: id,
-                    cwd: &p.cwd,
-                    spawned_at_ms: p.spawned_at_ms,
-                    resume: p.resume.as_deref(),
-                    account_path: &p.account_path,
-                })?;
-                crate::codex::session::parse_name(path.file_name()?.to_str()?).map(|(_, id)| id)
-            }
+            Provider::Codex => crate::codex::session::current_thread_id(&crate::codex::session::Live {
+                chat_id: id,
+                cwd: &p.cwd,
+                spawned_at_ms: p.spawned_at_ms,
+                resume: p.resume.as_deref(),
+                account_path: &p.account_path,
+            }),
         }
     })
 }
 
-fn unique_match(mut ids: Vec<String>) -> Result<Option<String>, String> {
-    if ids.len() > 1 {
-        ids.sort_unstable();
-        return Err(format!("ambiguous CLI session id; use one of these Luna ids: {}", ids.join(", ")));
-    }
-    Ok(ids.pop())
+fn cli_id_prefix(text: &str) -> bool {
+    (8..=36).contains(&text.len()) && text.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
 }
 
 pub(crate) enum SessionTarget {
@@ -220,6 +213,7 @@ pub(crate) enum SessionTarget {
 /// Resolve once, before the tool checks the Luna id as usual. Even the list
 /// of alternatives in an ambiguity error must stay within the tool's reach.
 pub(crate) fn resolve_session(caller: &str, id: &str, scope: Option<&str>, target: SessionTarget) -> Result<String, String> {
+    let unknown = || format!("unknown session {id}; luna_session_list lists them");
     let reachable = |r: &Registry, key: &str, all: bool| {
         if is_dev(key) && !is_dev(caller) {
             return false;
@@ -239,15 +233,22 @@ pub(crate) fn resolve_session(caller: &str, id: &str, scope: Option<&str>, targe
             return Ok(id.to_owned());
         }
         let all = scope_all_in(&r, caller, scope)?;
+        if id.len() != 36 || !cli_id_prefix(id) {
+            return Err(unknown());
+        }
         r.known.keys().filter(|key| reachable(&r, key, all)).cloned().collect()
     };
     // Both CLIs can switch conversations in place. Look up the current one
     // outside the registry lock, then check ownership again after the I/O.
-    ids.retain(|key| cli_session_id(key).is_some_and(|cli| !cli.is_empty() && cli == id));
+    ids.retain(|key| cli_session_id(key).is_some_and(|cli| cli.eq_ignore_ascii_case(id)));
     let r = reg().lock().unwrap_or_else(|e| e.into_inner());
     let all = scope_all_in(&r, caller, scope)?;
     ids.retain(|key| r.known.contains_key(key) && reachable(&r, key, all));
-    unique_match(ids)?.ok_or_else(|| format!("unknown session {id}; luna_session_list lists them"))
+    if ids.len() > 1 {
+        ids.sort_unstable();
+        return Err(format!("ambiguous CLI session id; use one of these Luna ids: {}", ids.join(", ")));
+    }
+    ids.pop().ok_or_else(unknown)
 }
 
 /// List the caller's sessions, every session with scope "all", or the requested ids.
@@ -304,26 +305,21 @@ pub fn session_list(caller: &str, q: &SessionQuery) -> Result<SessionPage, Strin
             })
             .collect()
     };
-    // Check the whole selection before paging. Ordinary text can match many rows.
-    let mut cli = Vec::new();
-    if let Some(prefix) = text.as_deref().filter(|t| t.chars().count() >= 8) {
-        for (id, ..) in &rows {
-            if cli_session_id(id).is_some_and(|s| s.to_lowercase().starts_with(prefix)) {
-                cli.push(id.clone());
-            }
-        }
-        let r = reg().lock().unwrap_or_else(|e| e.into_inner());
-        let all = scope_all_in(&r, caller, q.scope.as_deref())?;
-        cli.retain(|id| {
-            let visible = if q.ids.is_some() { can_name(&r, caller, id) } else { all || is_descendant(&r, caller, id) };
-            visible && r.known.contains_key(id)
-        });
-    }
-    let cli = unique_match(cli)?;
+    let prefix = text.as_deref().filter(|t| cli_id_prefix(t));
     let wanted = q.state.as_ref().filter(|s| !s.is_empty());
     let mut matched = rows.into_iter().filter_map(|(id, name, parent, told, found)| {
-        if !found && cli.as_ref() != Some(&id) {
-            return None;
+        if !found {
+            let prefix = prefix?;
+            if !cli_session_id(&id)?.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
+                return None;
+            }
+            // A handover during the lookup can put this row outside the selection.
+            let r = reg().lock().unwrap_or_else(|e| e.into_inner());
+            let all = scope_all_in(&r, caller, q.scope.as_deref()).ok()?;
+            let visible = if q.ids.is_some() { can_name(&r, caller, &id) } else { all || is_descendant(&r, caller, &id) };
+            if !visible || !r.known.contains_key(&id) {
+                return None;
+            }
         }
         let (state, ask) = state_of(&id);
         if wanted.is_some_and(|w| !w.iter().any(|s| s == state)) {

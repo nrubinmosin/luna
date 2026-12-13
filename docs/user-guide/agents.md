@@ -271,8 +271,9 @@ can type into it and answer its model's questions with `scope: "all"`
   `luna_report_get` and `luna_session_wait` accept it as `id` with the same
   rights as Luna's ID. For example, to find another chat, use
   `luna_session_list` with `scope: "all"` and the full ID or at least its
-  first eight characters in `q`. If several sessions match that CLI ID
-  or prefix, choose one of the Luna IDs in the error. Use Luna IDs for
+  first eight characters in `q`. The search returns all matching rows.
+  If several sessions share the full CLI ID, use the Luna ID from the
+  row you want. A tool taking one `id` refuses ambiguous IDs. Use Luna IDs for
   `ids` and for sessions whose CLI ID is still unknown.
 - **Rights:** an agent kills and deletes only sessions it spawned (and theirs).
   By default it lists, reads and sends to its own helpers only, though a

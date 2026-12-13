@@ -987,8 +987,12 @@ For get, send, message list, report get and wait, `resolve_session`
 (`agents/list.rs`) checks each candidate's reach before looking up its CLI
 session ID and again before naming any matches. Out-of-reach CLI IDs stay
 unknown. The same tool checks below apply to the resolved Luna ID.
-List searches only the selected rows for a CLI ID prefix. Tests in
-`mcp/dispatch.rs` cover ambiguous matches and IDs outside the caller's reach.
+List searches only the selected rows for a CLI ID prefix and returns all
+matches in reach. An unconfirmed Codex thread switch makes the old ID
+unavailable for targeting. The call log uses the resolved Luna ID, including
+on a keyed replay. Tests in `mcp/dispatch.rs` cover ambiguous targets,
+replays and IDs outside the caller's reach. `pty/control.rs` covers the
+interval before a new thread's rollout exists.
 
 | Tool | May target | Check | Tested |
 | --- | --- | --- | --- |
