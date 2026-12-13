@@ -48,6 +48,10 @@ pub(crate) struct RecoveryOffer {
 pub(crate) struct Row {
     pub record: EnvironmentRecord,
     pub supported: bool,
+    pub fingerprint: String,
+    pub removing: bool,
+    pub status: &'static str,
+    pub removable: bool,
     pub recovery: Option<RecoveryOffer>,
     pub provisioning: Option<Provisioning>,
 }
@@ -85,6 +89,8 @@ pub(crate) fn offered_digest<'a>(record: &EnvironmentRecord, image: &'a ImageDes
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Progress {
+    Starting,
+    Removing,
     Downloading,
     CheckingActivity,
     Replacing,

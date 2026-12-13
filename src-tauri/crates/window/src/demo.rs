@@ -275,28 +275,28 @@ impl Scene {
         let host = FakeHost::new();
         host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::panels::demo::answer_all(&host);
-        if self.name == "settings-environments" {
+        if matches!(self.name, "settings-environments" | "settings-environments-remove") {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
                     "revision": 0, "activeId": null, "available": true, "canCreate": true,
                     "environments": [{
-                        "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),
+                        "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),"volume":"work-luna","fingerprint":"shown","status":"Running","removable":true,
                         "digest":format!("sha256:{}", "a".repeat(64)), "offeredDigest":format!("sha256:{}", "b".repeat(64))
                     }],
                 }),
             );
         }
-        if self.name == "settings-environments-trouble" {
+        if matches!(self.name, "settings-environments-trouble" | "settings-environments-forget") {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
                     "revision": 0, "activeId": null, "available": true, "canCreate": true,
                     "updateError":"The environment image signature is invalid.",
                     "environments":[
-                        {"id":"ready","name":"work"},
-                        {"id":"retry","name":"sandbox","provisioning":"retryCreation"},
-                        {"id":"receipt","name":"archive","provisioning":"missingReceipt"},
+                        {"id":"ready","name":"work","volume":"work-luna","fingerprint":"shown","status":"Stopped","removable":true},
+                        {"id":"retry","name":"sandbox","status":"Needs recovery","fingerprint":"partial","volume":"sandbox-luna","removable":true,"provisioning":"retryCreation"},
+                        {"id":"receipt","name":"archive","status":"Needs recovery","fingerprint":"lost","volume":"archive-luna","provisioning":"missingReceipt"},
                     ],
                 }),
             );

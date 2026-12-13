@@ -3,6 +3,7 @@ use crate::environments::update::{self as logic, Journal, Phase, Progress, Provi
 use crate::ipc::GuestIdentity;
 
 fn settings_row(e: Entry, image_usable: bool) -> Row {
+    let fingerprint = lifecycle::fingerprint(&e);
     let supported = e.maintenance == logic::MAINTENANCE_VERSION;
     let recovery = e.update.map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
     let provisioning = if e.recovery {
@@ -12,7 +13,16 @@ fn settings_row(e: Entry, image_usable: bool) -> Row {
     } else {
         None
     };
-    Row { record: e.record, supported, recovery, provisioning }
+    Row {
+        record: e.record,
+        supported,
+        recovery,
+        provisioning,
+        fingerprint,
+        removing: e.removal.is_some(),
+        status: "Checking",
+        removable: false,
+    }
 }
 
 #[cfg(test)]
@@ -31,17 +41,19 @@ fn settings_rows_distinguish_incomplete_creation_from_a_missing_receipt() {
 }
 
 impl Driver {
-    pub(crate) fn update_rows() -> Result<Vec<Row>, String> {
+    pub(crate) fn update_rows(probe: Option<&(Self, String)>, checking: bool) -> Result<Vec<Row>, String> {
         let root = crate::paths::data_dir();
         let entries = Store::snapshot(&root)?;
         let resume = (!cfg!(luna_test) && entries.iter().any(|e| !e.ready && !e.recovery))
             .then(|| image::ResumeImages::compiled(&root).ok())
             .flatten();
+        let mut engine = probe.map(|(driver, id)| Engine { docker: &driver.docker, id: id.clone() });
         Ok(entries
             .into_iter()
             .map(|e| {
                 let image_usable = cfg!(luna_test) || resume.as_ref().is_some_and(|images| images.recorded(&e.record).is_ok());
-                settings_row(e, image_usable)
+                let (status, removable) = lifecycle::status(&mut engine, &e, checking);
+                Row { status, removable, ..settings_row(e, image_usable) }
             })
             .collect())
     }
@@ -140,6 +152,9 @@ impl Driver {
 }
 
 fn check_new_update(old: &Entry) -> Result<(), String> {
+    if old.removal.is_some() {
+        return Err("Resume removal in Settings first.".into());
+    }
     if old.update.is_some() {
         return Err("An update is already pending. Use Recover in Settings.".into());
     }
@@ -340,7 +355,7 @@ fn finish(engine: &Engine<'_>, store: &mut Store, i: usize) -> Result<Environmen
     Ok(record)
 }
 
-fn verify_core_file(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
+pub(super) fn verify_core_file(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
     engine.existing(entry)?;
     let (id, exe) = relay_target(entry)?;
     let out = engine.run(&["exec", "-u", "agent", id, "/usr/bin/sha256sum", "--", &exe])?;
@@ -398,14 +413,14 @@ fn probe_processes_only(engine: &Engine<'_>, entry: &Entry) -> Result<(), String
     Ok(())
 }
 
-fn stopped(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
+pub(super) fn stopped(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
     if engine.existing(entry)? != State::Stopped {
         return Err("A container that should be stopped is still running. No resources were removed.".into());
     }
     Ok(())
 }
 
-fn fault(_point: &str) -> Result<(), String> {
+pub(super) fn fault(_point: &str) -> Result<(), String> {
     #[cfg(test)]
     tests::crash_at_checkpoint(_point);
     #[cfg(luna_test)]

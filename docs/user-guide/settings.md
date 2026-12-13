@@ -36,6 +36,23 @@ on the old target. To return to them, select that target again. If Luna
 reports a version mismatch after an app upgrade, it leaves the guest core
 and its sessions alone. **Attach** never upgrades a guest core.
 
+Settings lists saved environments even when Docker Desktop is unavailable.
+**Running** and **Stopped** describe the container. **Active** means the
+window is connected to its core. Choose **This PC** before managing the
+selected environment, even if its connection is down.
+
+- **Start** starts the container and checks the guest core without switching
+  windows. **Stop** works only when the guest confirms it is idle. Finish
+  chats, sign-ins, helpers and pending removals first. If the core is
+  missing, choose **Attach**, switch back to **This PC**, then try again.
+- **Remove** asks you to confirm the exact Docker volume. It permanently
+  deletes the environment's containers, volume, accounts, projects, Luna
+  data and the chat list for this environment on this PC. The shared image
+  stays. If interrupted, check the volume again and choose **Resume removal**.
+- **Forget** is available only when Luna lacks an ownership receipt. It
+  deletes the registration and local chat list. Check Docker Desktop for
+  any remaining containers and volume.
+
 When Luna verifies a newer image, that row shows **Image update
 available**. Choose **Update** to replace the environment's container
 without changing its accounts, projects, or volume. Let its chats, sign-ins,

@@ -94,7 +94,9 @@ engine's socket for Docker inside it.
   volume `<name>-luna` from one shared image, `env-luna`. In Settings the
   window attaches to **This PC** or one named environment at a time. New
   chat and workspace state belong to that target. Switching leaves the old
-  target's sessions running.
+  target's sessions running. Settings can start the guest without attaching
+  and stop it through idle maintenance. The selected environment must be
+  detached before either action or deletion.
 - **Image.** Debian 13 slim, chosen for glibc: the user's Node, Python and Go
   toolchains and native packages expect it. It carries:
   - the base tools: `git`, `curl`, `ca-certificates`, `ripgrep`, `procps`,
@@ -125,6 +127,10 @@ engine's socket for Docker inside it.
   recreates the owned container only after guest idle admission, preserving
   the volume. A failed recreation rolls back or shows recovery. Core refresh
   is explicit and requires an idle guest even if the image stays current.
+  Confirmed Remove journals container retirement and then permanent
+  volume deletion. Forget is reserved for missing ownership receipts
+  and leaves Docker untouched. Both discard the host workspace after the
+  registry entry is gone.
 - **Container.** It runs as `agent` (uid 1000) with group `0` for the engine
   socket. No capabilities, and no host bind mounts beyond the socket.
 - **Guarding the socket.** Sessions in an environment, and only they, get a
@@ -173,7 +179,13 @@ engine's socket for Docker inside it.
   loopback through `host.docker.internal`. Accepted limits include direct
   socket and obfuscated calls, shell profiles changing execution context,
   same-UID approval forgery, and the engine's full-ID-to-name fallback if a
-  concurrent client removes an inspected object. Guest-writable volume
+  concurrent client removes an inspected object. This also applies to
+  Remove's container deletions. Once the last holder goes, Docker offers
+  no atomic conditional volume deletion. A concurrent replacement after
+  the final check can be lost. We accept both races because engine clients
+  already control these objects. Luna rechecks immediately before each
+  removal, never forces it and requires confirmation for each retry.
+  Guest-writable volume
   data is not host authority. See [the threat model](../security/threat-model.md).
 - **Host isolation is later work.** A filtering Docker API proxy is tracked
   in [#171](https://github.com/nrubinmosin/luna/issues/171) for the next wave.

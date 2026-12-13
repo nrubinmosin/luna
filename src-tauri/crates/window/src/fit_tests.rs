@@ -171,6 +171,8 @@ const OPENS: &[Opens] = &[
     popup("library-source-missing", "lib-change", "library"),
     popup("settings", "settings-close", "settings"),
     popup("settings-environments", "environment-attach-0", "settings"),
+    popup("settings-environments-remove", "environment-confirm", "environment-remove"),
+    popup("settings-environments-forget", "environment-confirm", "environment-remove"),
     popup("settings-environments-trouble", "environment-update-error", "settings"),
     popup("settings-editor", "settings-editor-input", "settings"),
     popup("settings-chats", "settings-close", "settings"),
@@ -679,7 +681,7 @@ fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppCon
             }
             // The frame is measured above, as it opened.
             let frame = opened.and_then(|o| o.frame);
-            let candidates: Vec<_> = candidates().into_iter().filter(|s| Some(*s) != frame && !behind_account_popup(frame, s)).collect();
+            let candidates: Vec<_> = candidates().into_iter().filter(|s| Some(*s) != frame && !behind_panel_popup(frame, s)).collect();
             found.extend(out_of_reach(vcx, scene.name, &candidates, wsize, Reach::of(opened)));
             if let Some(o) = opened
                 && !found.iter().any(|f| f.selector == o.shows && f.kind == Kind::NotOpen)
@@ -759,11 +761,17 @@ fn accounts_rename_controls_fit_on_a_near_limit_card(cx: &mut TestAppContext) {
     assert!(findings.is_empty(), "{}", findings.iter().map(|f| f.why.as_str()).collect::<Vec<_>>().join("\n"));
 }
 
-/// The Accounts scene checks the whole scrollable panel. Each child popup
+/// The Accounts and Settings scenes check the whole panel. Each child popup
 /// checks the controls it brings forward. Scrolling the panel under a modal
 /// is intentionally blocked, and scrolling away from a menu dismisses it.
-fn behind_account_popup(frame: Option<&str>, selector: &str) -> bool {
+fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
     match frame {
+        Some("environment-remove") => {
+            selector.starts_with("settings-")
+                || selector.starts_with("environment_")
+                || selector.starts_with("environment-attach-")
+                || matches!(selector, "environment-name" | "environment-create")
+        }
         Some("accounts-ask") => selector == "accounts" || (selector.starts_with("accounts-") && !selector.starts_with("accounts-ask-")),
         Some("login" | "account-editor" | "config-question" | "config-kept") => {
             selector == "accounts"

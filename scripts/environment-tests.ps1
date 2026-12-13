@@ -388,7 +388,35 @@ function Invoke-Switch {
                 Drive @("put 1 $chat", 'focus 1', 'text exit', 'keys enter')
             }
             Until 'reattached guest to become idle' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
-            if ($Case -ceq 'EndToEnd') { Record-Acceptance 'cleanReplacementAttachment' }
+            if ($Case -ceq 'EndToEnd') {
+                Record-Acceptance 'cleanReplacementAttachment'
+                Drive @('panel settings', 'environment attach this-pc')
+                Expect-Drive 'environment state' 'active_id: None.* Up'
+                Drive @('panel close', 'panel settings')
+                Expect-Drive 'environment state' 'status: "Running".* Up'
+                foreach ($action in 'stop', 'start', 'stop') {
+                    Drive @("environment $action $name")
+                    $expected = if ($action -ceq 'start') { 'Running' } else { 'Stopped' }
+                    Expect-Drive 'environment state' ('status: "' + $expected + '".* Up') 120
+                    $observed = Assert-Container $after $entry.record.id 'container' $updateImageId
+                    if ($observed.State.Running -ne ($action -ceq 'start')) { throw "Container state after $action did not match Settings" }
+                }
+                Record-Acceptance 'stopStartStop'
+                $workspace = Join-Path $stage "window/environment-$($entry.record.id)"
+                if (!(Test-Path -LiteralPath $workspace)) { throw 'No saved guest workspace to remove' }
+                Drive @("environment remove $name")
+                Expect-Drive 'dialogs' 'environment-remove up'
+                Drive @('environment-confirm yes')
+                Expect-Drive 'environment state' 'environments: \[\].* Up' 120
+                Assert-Engine
+                if ((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -ne 0 -or
+                    (Test-Path -LiteralPath $workspace) -or
+                    (Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$after")) -or
+                    (Docker-Checked @('volume', 'ls', '-q', '--filter', "name=^$volume$"))) {
+                    throw 'Confirmed removal left the registry entry, workspace, management container or volume'
+                }
+                Record-Acceptance 'confirmedRemoval'
+            }
             Drive @('quit')
             if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
             $kernel = Docker-Checked @('info', '--format', '{{.KernelVersion}}')

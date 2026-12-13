@@ -158,7 +158,43 @@ If the rename already happened, Luna validates the canonical name against
 that same receipt. An occupant with any other ID prevents recovery.
 A missing receipt, ambiguous stop, changed daemon, or unknown process is
 reported as recovery, never permission to delete or adopt a resource.
-No path initializes, copies, recreates, or deletes the existing volume.
+No update path initializes, copies, recreates, or deletes the existing volume.
+
+## Start, Stop and permanent removal
+
+Settings reads an atomic registry snapshot first. Its asynchronous update
+check shares a daemon probe across rows and inspects them serially outside
+the registry lock. It stops on daemon loss. A mutation invalidates pending
+checks and triggers another read even on failure. Container state is
+independent of the selected target and relay connection.
+
+The four host commands in `native/environments.rs` take guest preparation
+and action locks, recheck the target generation and refuse the selected
+environment. Under the maintenance and registry locks,
+`environments/lifecycle_driver.rs` checks the displayed entry's SHA-256
+fingerprint, including receipts and journals. Remove and Forget also
+require confirmation of the displayed volume. All targets come from the
+locked record. Start shares attach's admission, verifies the executable
+hash and uses a short ordinary relay to establish a matching core. Stop
+accepts a verified stopped container or requires the same idle maintenance
+as Update. An absent core cannot attest to idleness.
+
+Remove refuses pending updates. It checks the engine, volume, outstanding
+seed and management receipts before stopping a running guest. An incomplete
+creation can be removed with verified stopped resources or proven absence.
+A running initializer blocks it. A random nonce and phase preserve the
+original receipts while blocking creation retries, attachment, Start,
+Stop and Update. In `RemovingContainers` the host checks each outstanding
+ID, pinned volume and stopped state before removal, seed first. In
+`RemovingVolume` it confirms absence of the containers and checks the
+volume's name, labels, driver, mountpoint and recorded creation stamp
+before deletion. Only successful exact listings prove absence. A new
+confirmation can resume a partial deletion. No destructive call retries
+automatically. Forget clears a missing-receipt row without calling Docker.
+Both actions flush and retire the guest workspace writer and delete
+`window/environment-<id>` through a held directory only after publishing
+the registry without that row. A crash or file error after publication
+can leave that host folder behind.
 
 ## Limits
 
@@ -181,6 +217,8 @@ checked container disappears in between, Moby can resolve the full ID
 argument to another container with that exact name. See boundary B8 in the
 [threat model](../security/threat-model.md#b8-host-provisioner-and-guest-to-the-docker-desktop-engine).
 Holding the volume prevents ordinary removal while the reference exists.
+After the last holder goes, Docker has no atomic conditional volume removal.
+A replacement between final inspection and deletion can be lost.
 The CLI pins the local named pipe on every call, but it does not offer a
 transaction tying an engine identity check to the next command across a
 daemon reset. Luna passes the recorded full ID to start, exec and remove.

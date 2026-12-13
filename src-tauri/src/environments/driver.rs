@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+#[path = "lifecycle_driver.rs"]
+pub(crate) mod lifecycle;
 #[path = "update_driver.rs"]
 mod update;
 
@@ -70,7 +72,18 @@ impl Driver {
         Ok(Self { root, docker })
     }
 
+    #[cfg(not(luna_test))]
     pub(crate) fn supported_engine() -> Result<(), String> {
+        Self::probe().map(drop)
+    }
+
+    pub(crate) fn probe() -> Result<(Self, String), String> {
+        let driver = Self::without_registry()?;
+        let id = Engine::identify(&driver.docker)?;
+        Ok((driver, id))
+    }
+
+    fn without_registry() -> Result<Self, String> {
         let root = crate::paths::data_dir();
         let dir = root.join(DIRECTORY);
         let config = dir.join("docker-config");
@@ -80,7 +93,7 @@ impl Driver {
         for path in [&dir, &config] {
             crate::secret::private_dir(path).map_err(|e| e.to_string())?;
         }
-        Engine::identify(&docker).map(drop)
+        Ok(Self { root, docker })
     }
 
     /// The host registry can be listed even with Docker shut down.
@@ -89,7 +102,11 @@ impl Driver {
     }
 
     pub(crate) fn registered() -> Result<Vec<EnvironmentRecord>, String> {
-        Ok(Store::snapshot(&crate::paths::data_dir())?.into_iter().map(|e| e.record).collect())
+        Ok(Store::snapshot(&crate::paths::data_dir())?
+            .into_iter()
+            .filter(|e| e.removal.is_none() && e.update.is_none())
+            .map(|e| e.record)
+            .collect())
     }
 
     pub(crate) fn create(&self, name: EnvironmentName, image: &ImageDescriptor, core: &VerifiedCore) -> Result<EnvironmentRecord, String> {
@@ -109,7 +126,7 @@ impl Driver {
         if let Some(i) = found {
             let e = &store.entries[i];
             engine.check_entry(e)?;
-            if e.recovery || e.update.is_some() {
+            if e.recovery || e.update.is_some() || e.removal.is_some() {
                 return Err(RECOVERY.into());
             }
             if e.record.image_digest != image.digest || e.record.image_version != image.image_version {
@@ -161,6 +178,7 @@ impl Driver {
                     named_core: false,
                     maintenance: 0,
                     update: None,
+                    removal: None,
                 });
                 store.save()?;
                 store.entries.len() - 1
@@ -255,7 +273,7 @@ impl Driver {
     pub(crate) fn inspect(&self, id: &EnvironmentId) -> Result<Inspection, String> {
         let store = Store::open(&self.root)?;
         let e = by_id(&store, id)?;
-        if e.recovery || e.update.is_some() {
+        if e.recovery || e.update.is_some() || e.removal.is_some() {
             return Ok(Inspection { record: e.record.clone(), state: State::Recovery });
         }
         let engine = Engine::new(&self.docker)?;
@@ -276,8 +294,7 @@ impl Driver {
 
     pub(crate) fn ensure_running<G>(&self, id: &EnvironmentId, admit: impl FnOnce() -> Result<G, String>) -> Result<(), String> {
         let store = Store::open(&self.root)?;
-        let e = ready(&store, id)?;
-        Engine::new(&self.docker)?.start_admitted(e, admit)
+        ensure_running_locked(&Engine::new(&self.docker)?, &store, id, admit)
     }
 
     /// The caller owns the long-lived relay child's streams, deadline and
@@ -327,6 +344,15 @@ impl Driver {
     }
 }
 
+fn ensure_running_locked<G>(
+    engine: &Engine<'_>,
+    store: &Store,
+    id: &EnvironmentId,
+    admit: impl FnOnce() -> Result<G, String>,
+) -> Result<(), String> {
+    engine.start_admitted(ready(store, id)?, admit)
+}
+
 fn interrupt(_point: &str) -> Result<(), String> {
     #[cfg(luna_test)]
     if std::env::var("LUNA_TEST_PROVISION_INTERRUPT").as_deref() == Ok(_point) {
@@ -352,7 +378,7 @@ fn by_id<'a>(store: &'a Store, id: &EnvironmentId) -> Result<&'a Entry, String> 
 
 fn ready<'a>(store: &'a Store, id: &EnvironmentId) -> Result<&'a Entry, String> {
     let entry = by_id(store, id)?;
-    if entry.recovery || entry.update.is_some() {
+    if entry.recovery || entry.update.is_some() || entry.removal.is_some() {
         return Err(RECOVERY.into());
     }
     if !entry.ready {
@@ -886,6 +912,7 @@ mod tests {
             named_core: false,
             maintenance: 0,
             update: None,
+            removal: None,
             image_id: format!("sha256:{}", "b".repeat(64)),
             core_hash: "c".repeat(64),
         }

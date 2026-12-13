@@ -19,6 +19,7 @@ mod delete;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
 mod docker_guard;
+pub(crate) mod environment_remove;
 pub(crate) mod helpers;
 mod new_chat;
 pub mod rows;
@@ -117,6 +118,7 @@ pub(crate) enum Dialog {
     Delete(Entity<DeleteChat>),
     Helpers(Entity<HelpersView>),
     Crash(Entity<CrashView>),
+    EnvironmentRemove(Entity<environment_remove::View>),
     DockerGuard(Entity<docker_guard::View>),
 }
 
@@ -127,6 +129,7 @@ impl Dialog {
             Dialog::Delete(v) => v.clone().into(),
             Dialog::Helpers(v) => v.clone().into(),
             Dialog::Crash(v) => v.clone().into(),
+            Dialog::EnvironmentRemove(v) => v.clone().into(),
             Dialog::DockerGuard(v) => v.clone().into(),
         }
     }
@@ -137,6 +140,7 @@ impl Dialog {
             Dialog::Delete(_) => "delete",
             Dialog::Helpers(_) => "helpers",
             Dialog::Crash(_) => "crash",
+            Dialog::EnvironmentRemove(_) => "environment-remove",
             Dialog::DockerGuard(_) => "docker-guard",
         }
     }
@@ -309,7 +313,7 @@ impl DialogLayer {
         let go = match &self.open {
             Some(Dialog::NewChat(v)) => v.update(cx, |v, cx| v.may_close(cx)),
             Some(Dialog::Helpers(v)) => v.update(cx, |v, cx| v.may_close(cx)),
-            Some(Dialog::Delete(_) | Dialog::Crash(_) | Dialog::DockerGuard(_)) => true,
+            Some(Dialog::Delete(_) | Dialog::Crash(_) | Dialog::DockerGuard(_) | Dialog::EnvironmentRemove(_)) => true,
             None => false,
         };
         if go {
@@ -597,6 +601,10 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 }),
                 _ => layer.update(cx, |l, cx| l.close(window, cx)),
             }
+            true
+        }
+        ("environment-confirm", Some(Dialog::EnvironmentRemove(v))) if rest == "yes" => {
+            v.update(cx, |v, cx| v.submit(window, cx));
             true
         }
         ("newchat", Some(Dialog::NewChat(v))) => {

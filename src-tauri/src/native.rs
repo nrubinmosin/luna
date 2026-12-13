@@ -526,6 +526,7 @@ struct Slot<T> {
     hurry: bool,
     /// The writing thread runs; the first `put` starts it.
     running: bool,
+    retired: bool,
 }
 
 /// How long a failed write waits before it is tried again, at first and at
@@ -543,7 +544,8 @@ impl<T: Send + 'static> Writer<T> {
         write: impl Fn(&T) -> Result<(), String> + Send + Sync + 'static,
         told: Option<fn(&T, &Result<(), String>)>,
     ) -> Arc<Writer<T>> {
-        let slot = Slot { next: None, put: 0, done: 0, failed: None, attempts: 0, failed_of: 0, hurry: false, running: false };
+        let slot =
+            Slot { next: None, put: 0, done: 0, failed: None, attempts: 0, failed_of: 0, hurry: false, running: false, retired: false };
         Arc::new(Writer { what, slot: Mutex::new(slot), changed: Condvar::new(), write: Box::new(write), told })
     }
 
@@ -576,6 +578,12 @@ impl<T: Send + 'static> Writer<T> {
         self.changed.notify_all();
     }
 
+    /// After the last flush a discarded guest workspace no longer needs a waiting thread.
+    fn retire(&self) {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).retired = true;
+        self.changed.notify_all();
+    }
+
     fn run(&self) {
         let mut wait = RETRY_FIRST;
         // The value whose write failed, while no newer one has come.
@@ -583,7 +591,10 @@ impl<T: Send + 'static> Writer<T> {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if again.is_none() {
-                slot = self.changed.wait_while(slot, |s| s.next.is_none()).unwrap_or_else(|e| e.into_inner());
+                slot = self.changed.wait_while(slot, |s| !s.retired && s.next.is_none()).unwrap_or_else(|e| e.into_inner());
+                if slot.retired {
+                    return;
+                }
             }
             // A newer value replaces the one that failed.
             let (n, value) = match slot.next.take() {

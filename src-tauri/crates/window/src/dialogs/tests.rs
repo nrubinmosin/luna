@@ -134,6 +134,74 @@ fn a_deferred_picker_result_cannot_cross_to_another_target(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn lifecycle_ignores_a_status_read_from_before_start(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let rows = |status: &str| {
+        json!({"revision":3,"available":true,"canCreate":true,"environments":[
+            {"id":"env","name":"work","volume":"work-luna","status":status,"fingerprint":"shown"}
+        ]})
+    };
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(cmd::ENVIRONMENT_LIST, rows("Stopped"));
+        host.defer(cmd::ENVIRONMENT_LIST);
+        host.answer(cmd::ENVIRONMENT_START, rows("Checking"));
+        host.answer(cmd::ENVIRONMENT_STOP, rows("Checking"));
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Stopped"))));
+    d.settle();
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "start work", window, cx)));
+    d.settle();
+    assert_eq!(d.calls(cmd::ENVIRONMENT_START).len(), 1);
+    assert!(d.host.resolve_newest(cmd::ENVIRONMENT_LIST, Ok(rows("Running"))));
+    d.settle();
+    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Stopped"))));
+    d.settle();
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "stop work", window, cx)));
+    d.settle();
+    assert_eq!(d.calls(cmd::ENVIRONMENT_STOP).len(), 1);
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(
+            cmd::ENVIRONMENT_LIST,
+            json!({"revision":3,"available":true,"canCreate":true,"environments":[
+                {"id":"env","name":"work","volume":"work-luna","status":"Stopped","removable":true,"fingerprint":"shown"}
+            ]}),
+        );
+        host.answer(cmd::ENVIRONMENT_REMOVE, json!({"revision":3,"available":true,"canCreate":true,"environments":[]}));
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    for cancel in ["escape", "cancel", "confirm"] {
+        d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
+        d.settle();
+        assert_eq!(d.name(), Some("environment-remove"));
+        d.cx.dispatch_action(super::Confirm);
+        d.settle();
+        assert!(d.calls(cmd::ENVIRONMENT_REMOVE).is_empty());
+        match cancel {
+            "escape" => d.cx.dispatch_action(super::Close),
+            "cancel" => d.click("environment-cancel"),
+            _ => d.click("environment-confirm"),
+        }
+        d.settle();
+        assert_eq!(d.name(), None);
+    }
+    assert_eq!(
+        d.calls(cmd::ENVIRONMENT_REMOVE),
+        vec![json!({"id":"env","expectedRevision":3,"confirmedVolume":"work-luna","fingerprint":"shown"})]
+    );
+}
+
+#[gpui::test]
 #[cfg(debug_assertions)]
 fn docker_approval_needs_an_explicit_click_for_the_displayed_command(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));

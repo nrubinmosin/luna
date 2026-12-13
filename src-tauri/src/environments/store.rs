@@ -33,6 +33,21 @@ pub(super) struct Entry {
     pub named_core: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<super::update::Journal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<Removal>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Removal {
+    pub nonce: String,
+    pub phase: RemovalPhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub(super) enum RemovalPhase {
+    RemovingContainers,
+    RemovingVolume,
 }
 
 pub(super) struct Store {
@@ -124,6 +139,13 @@ impl Store {
                 || (entry.seed_removed && r.container_id.is_none())
                 || (entry.ready && !entry.seed_removed)
                 || entry.slot.as_ref().is_some_and(|slot| !hex(slot, 32) || !entry.ready)
+                || entry.removal.as_ref().is_some_and(|j| {
+                    entry.update.is_some()
+                        || entry.recovery
+                        || !hex(&j.nonce, 32)
+                        || entry.volume_created.as_ref().is_none_or(String::is_empty)
+                        || (j.phase == RemovalPhase::RemovingContainers && entry.seed_id.is_none())
+                })
                 || entry.update.as_ref().is_some_and(|update| {
                     !entry.ready
                         || entry.volume_created.is_none()
@@ -202,6 +224,7 @@ mod tests {
             named_core: false,
             maintenance: 0,
             update: None,
+            removal: None,
         });
         assert!(Store::snapshot(root.path()).unwrap().is_empty());
         writer.save().unwrap();

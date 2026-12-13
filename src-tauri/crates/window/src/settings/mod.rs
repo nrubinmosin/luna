@@ -39,6 +39,16 @@ pub(super) struct Environment {
     pub provisioning: Option<Provisioning>,
     #[serde(default)]
     pub recreate: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub volume: String,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub removable: bool,
+    #[serde(default)]
+    pub removing: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -68,13 +78,34 @@ pub(super) struct RecoveryOffer {
 
 impl Environment {
     fn can_attach(&self) -> bool {
-        self.recovery.is_none() && self.provisioning.is_none()
+        !self.removing
+            && self.recovery.is_none()
+            && self.provisioning.is_none()
+            && !matches!(self.status.as_str(), "Needs recovery" | "Engine unavailable")
+    }
+
+    fn lifecycle(&self, revision: u64, command: &str) -> Option<serde_json::Value> {
+        use crate::panels::cmd;
+        if self.fingerprint.is_empty() || self.recovery.is_some() {
+            return None;
+        }
+        let mut args = serde_json::json!({"id":self.id,"expectedRevision":revision,"fingerprint":self.fingerprint});
+        match command {
+            cmd::ENVIRONMENT_START if self.can_attach() && self.status == "Stopped" => {}
+            cmd::ENVIRONMENT_STOP if self.can_attach() && !self.recreate && self.status == "Running" => {}
+            cmd::ENVIRONMENT_REMOVE if self.removable && !self.volume.is_empty() => args["confirmedVolume"] = self.volume.clone().into(),
+            cmd::ENVIRONMENT_FORGET if matches!(self.provisioning, Some(Provisioning::MissingReceipt)) && !self.volume.is_empty() => {
+                args["confirmedVolume"] = self.volume.clone().into()
+            }
+            _ => return None,
+        }
+        Some(args)
     }
 
     fn intent(&self, revision: u64) -> Option<(&'static str, serde_json::Value)> {
         use crate::panels::cmd;
         use serde_json::json;
-        if self.recreate || self.provisioning.is_some() {
+        if self.removing || self.recreate || self.provisioning.is_some() {
             return None;
         }
         if let Some(recovery) = &self.recovery {
@@ -108,7 +139,20 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
         recovery: None,
         provisioning: None,
         recreate: false,
+        status: "Stopped".into(),
+        volume: "work-luna".into(),
+        fingerprint: "old".into(),
+        removable: true,
+        removing: false,
     };
+    let removal = row.lifecycle(3, cmd::ENVIRONMENT_REMOVE).unwrap();
+    row.removing = true;
+    row.fingerprint = "pending".into();
+    assert_eq!(removal["fingerprint"], "old");
+    assert_eq!(removal["confirmedVolume"], "work-luna");
+    assert!(row.lifecycle(3, cmd::ENVIRONMENT_START).is_none());
+    assert!(row.intent(3).is_none());
+    row.removing = false;
     let (shown_update, captured) = row.intent(3).unwrap();
     row.offered_digest = None;
     row.recovery = Some(RecoveryOffer { nonce: "different attempt".into(), candidate_digest: "C".into() });
@@ -147,6 +191,8 @@ fn a_channel_error_does_not_disable_attachment_but_provisioning_does() {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum UpdateProgress {
+    Starting,
+    Removing,
     Downloading,
     CheckingActivity,
     Replacing,
@@ -157,6 +203,8 @@ pub(super) enum UpdateProgress {
 impl UpdateProgress {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Starting => "Starting the guest…",
+            Self::Removing => "Removing the environment…",
             Self::Downloading => "Preparing the verified image…",
             Self::CheckingActivity => "Checking for active work…",
             Self::Replacing => "Replacing the container…",
