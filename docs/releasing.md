@@ -382,15 +382,25 @@ Review `docker/env-luna/min-luna.txt` and the recipe pins before tagging.
 Once the workflow is on the default branch, a branch dispatch of
 `env-image.yml` uses only a throwaway signing key and
 makes no package, GitHub attestation, environment deployment, or release.
-Local rehearsal uses `./scripts/env-image-dry-run.ps1 -Out test-build`.
+Both the dry run and the tag build enable Docker's
+[containerd image store](https://docs.docker.com/engine/storage/containerd/)
+on the Ubuntu runner so Buildx includes the single-platform manifest
+descriptor in its `--load` metadata. The tag build separately verifies the
+`--push` descriptor and pulls the image by that digest for testing.
+
+For local rehearsal, enable the same image store and run
+`./scripts/env-image-dry-run.ps1 -Out test-build`.
 It verifies an independently published OCI provenance fixture with `gh`
 and proves that a mismatched Debian index pin prevents package installation.
 It never executes or publishes the external OCI fixture.
 
+`env-v1` was tagged but never published because its build failed before the
+image push. Use `env-v2` for the first publication. Never reuse a number.
+
 ```sh
-git tag -a env-v1 origin/master -m "Luna environment image 1"
-git push origin refs/tags/env-v1
-gh run list --workflow env-image.yml --branch env-v1
+git tag -a env-v2 origin/master -m "Luna environment image 2"
+git push origin refs/tags/env-v2
+gh run list --workflow env-image.yml --branch env-v2
 ```
 
 The build job has Contents read and Packages write. Attest has Contents
@@ -431,7 +441,7 @@ script uses the same Rust claim checks as that app, including its image
 floor, `min_luna`, and the required signing time.
 
 ```powershell
-$number = 1
+$number = 2
 $tag = "env-v$number"
 New-Item -ItemType Directory test-build/image-verify | Out-Null
 gh release download $tag --repo nrubinmosin/luna --pattern environment-image.json --dir test-build/image-verify
