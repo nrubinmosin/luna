@@ -171,11 +171,15 @@ reattach is tracked in [#172](https://github.com/nrubinmosin/luna/issues/172).
 Both headless helpers finish once. Active work prevents an image update.
 After clean exits, update preserves the volume, both account
 sentinels, the repository and bind result, and allows a clean attachment.
+Settings then switches back to This PC, stops, starts and stops the guest,
+and confirms removal of the disposable environment. The test checks Docker
+state at each step and verifies that the registry entry, host chat list,
+management container and volume are gone.
 
 The bounded `test-build/provision-*/acceptance.json` records results as they
 are checked, with the daemon identity, Docker kernel/backend and fixture
 resource IDs. Cleanup only addresses that run's receipts, verifies the
-labels again, and leaves any named volumes in place. It does not prune.
+labels again, and leaves any remaining named volumes in place. It does not prune.
 Inspect the cleanup record if a workload or core was left running. A run
 with the fakes proves Luna and the Docker integration, not real provider
 permissions or login. Signing uses fixtures only, not the production key

@@ -42,6 +42,7 @@ pub struct SettingsPanel {
     environment_name: Entity<InputState>,
     environments: Option<Environments>,
     changing_environment: bool,
+    environment_epoch: u64,
     image_update: Option<(String, Option<UpdateProgress>)>,
     /// Luna's version, as the host says it.
     pub version: Option<String>,
@@ -120,6 +121,7 @@ impl SettingsPanel {
             environment_name,
             environments: None,
             changing_environment: false,
+            environment_epoch: 0,
             image_update: None,
             version: None,
             helpers: None,
@@ -199,24 +201,51 @@ impl SettingsPanel {
                     v.environments = Some(rows);
                 }
             });
-            let scope = Attachment::for_target(&self.models.host);
-            let check = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkUpdates":true}));
-            cx.spawn(async move |this, cx| {
-                if let Ok(rows) = check.await {
-                    let _ = this.update(cx, |v, cx| {
-                        if !v.changing_environment {
-                            v.environments = Some(rows);
-                            cx.notify();
-                        }
-                    });
-                }
-            })
-            .detach();
+            self.refresh_environments(cx);
         }
         self.load_host(cx);
         if self.models.core.read(cx).link().state == LinkState::Up {
             self.load_core(cx);
         }
+    }
+
+    fn refresh_environments(&mut self, cx: &mut Context<Self>) {
+        self.environment_epoch += 1;
+        let epoch = self.environment_epoch;
+        let scope = Attachment::for_target(&self.models.host);
+        let check = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkStatus":true}));
+        cx.spawn(async move |this, cx| {
+            let result = check.await;
+            let offer = this.update(cx, |v, cx| {
+                if scope.ensure_current().is_err() || epoch != v.environment_epoch || v.changing_environment {
+                    return false;
+                }
+                let available = result.as_ref().is_ok_and(|rows| rows.available && !rows.environments.is_empty());
+                match result {
+                    Ok(rows) => v.environments = Some(rows),
+                    Err(why) => v.error = Some((Page::General, why)),
+                }
+                cx.notify();
+                available
+            });
+            if !matches!(offer, Ok(true)) {
+                return;
+            }
+            let result = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkUpdates":true})).await;
+            let _ = this.update(cx, |v, cx| {
+                if scope.ensure_current().is_err() || epoch != v.environment_epoch || v.changing_environment {
+                    return;
+                }
+                if let Some(rows) = v.environments.as_mut() {
+                    match result {
+                        Ok(offers) => rows.merge_offers(offers),
+                        Err(why) => rows.update_error = Some(why),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn load_host(&mut self, cx: &mut Context<Self>) {
@@ -249,6 +278,7 @@ impl SettingsPanel {
         if self.changing_environment {
             return;
         }
+        self.environment_epoch += 1;
         self.changing_environment = true;
         self.ask_environment(command, args, cx);
     }
@@ -271,6 +301,7 @@ impl SettingsPanel {
             }
             let _ = this.update(cx, |v, cx| {
                 v.changing_environment = false;
+                v.refresh_environments(cx);
                 match reply {
                     Ok(rows) => v.environments = Some(rows),
                     Err(why) => {
@@ -300,21 +331,27 @@ impl SettingsPanel {
         }
         let scope = Attachment::for_target(&self.models.host);
         let answer = ask::<Environments>(&scope, command, args);
+        self.environment_epoch += 1;
         self.changing_environment = true;
         self.image_update = Some((id.into(), None));
+        let epoch = self.environment_epoch;
         self.error = None;
         let progress = scope.clone();
         let id = id.to_owned();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(350)).await;
-                let active = this.update(cx, |v, _| v.image_update.as_ref().is_some_and(|(active, _)| active == &id));
+                let active = this
+                    .update(cx, |v, _| v.environment_epoch == epoch && v.image_update.as_ref().is_some_and(|(active, _)| active == &id));
                 if !matches!(active, Ok(true)) {
                     break;
                 }
                 let args = json!({"id":id,"expectedRevision":revision});
                 let Ok(phase) = ask::<Option<UpdateProgress>>(&progress, cmd::ENVIRONMENT_UPDATE_PROGRESS, args).await else { break };
                 let _ = this.update(cx, |v, cx| {
+                    if v.environment_epoch != epoch {
+                        return;
+                    }
                     if let (Some((_, shown)), Some(phase)) = (v.image_update.as_mut().filter(|(active, _)| active == &id), phase) {
                         *shown = Some(phase);
                         cx.notify();
@@ -325,14 +362,15 @@ impl SettingsPanel {
         .detach();
         cx.spawn(async move |this, cx| {
             let reply = answer.await;
-            let fallback = if reply.is_err() {
-                ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkUpdates":true})).await.ok()
-            } else {
-                None
-            };
+            #[cfg(luna_test)]
+            if reply.is_ok() && matches!(command, cmd::ENVIRONMENT_START | cmd::ENVIRONMENT_STOP | cmd::ENVIRONMENT_REMOVE) {
+                log::warn!("drive: {command} succeeded");
+            }
+            let fallback = if reply.is_err() { ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({})).await.ok() } else { None };
             let _ = this.update(cx, |v, cx| {
                 v.changing_environment = false;
                 v.image_update = None;
+                v.refresh_environments(cx);
                 match reply {
                     Ok(rows) => v.environments = Some(rows),
                     Err(error) => {
@@ -349,6 +387,37 @@ impl SettingsPanel {
         cx.notify();
     }
 
+    fn lifecycle(&mut self, row: &super::Environment, revision: u64, command: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.changing_environment || self.environments.as_ref().is_none_or(|rows| rows.active_id.as_ref() == Some(&row.id)) {
+            return;
+        }
+        let Some(args) = row.lifecycle(revision, command) else { return };
+        if matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET) {
+            let id = row.id.clone();
+            let this = cx.weak_entity();
+            use crate::dialogs::environment_remove::{self, Action};
+            let action = if command == cmd::ENVIRONMENT_REMOVE {
+                Action::Remove
+            } else if row.other_engine() {
+                Action::ForgetOtherEngine
+            } else {
+                Action::ForgetMissingReceipt
+            };
+            environment_remove::open(
+                row.name.clone(),
+                row.volume.clone(),
+                action,
+                move |cx| {
+                    let _ = this.update(cx, |v, cx| v.update_environment(&id, revision, command, args, cx));
+                },
+                window,
+                cx,
+            );
+        } else {
+            self.update_environment(&row.id, revision, command, args, cx);
+        }
+    }
+
     fn select_environment(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         let Some(rows) = &self.environments else { return };
         if self.changing_environment || self.models.workspace.read(cx).frozen() || (id.is_none() && rows.active_id.is_none()) {
@@ -360,6 +429,7 @@ impl SettingsPanel {
             return;
         }
         let revision = rows.revision;
+        self.environment_epoch += 1;
         self.changing_environment = true;
         let this = cx.weak_entity();
         let workspace = self.models.workspace.downgrade();
@@ -401,6 +471,19 @@ impl SettingsPanel {
                 self.create_environment(cx);
             }
             "attach" if name == "this-pc" => self.select_environment(None, cx),
+            "start" | "stop" | "remove" | "forget" => {
+                let command = match action {
+                    "start" => cmd::ENVIRONMENT_START,
+                    "stop" => cmd::ENVIRONMENT_STOP,
+                    "forget" => cmd::ENVIRONMENT_FORGET,
+                    _ => cmd::ENVIRONMENT_REMOVE,
+                };
+                if let Some(rows) = &self.environments
+                    && let Some(row) = rows.environments.iter().find(|r| r.name == name).cloned()
+                {
+                    self.lifecycle(&row, rows.revision, command, window, cx);
+                }
+            }
             "update" | "recover" => {
                 if let Some((id, revision, command, args)) = self.environments.as_ref().and_then(|rows| {
                     let row = rows.environments.iter().find(|row| row.name == name)?;
@@ -880,7 +963,9 @@ impl SettingsPanel {
             .children(
                 self.environments
                     .as_ref()
-                    .filter(|rows| rows.available || rows.active_id.is_some())
+                    .filter(|rows| {
+                        rows.available || rows.active_id.is_some() || !rows.environments.is_empty() || rows.registry_error.is_some()
+                    })
                     .map(|_| self.environment_rows(p, tips, width, cx)),
             )
             .child(group(p, "Window"))
@@ -1001,7 +1086,11 @@ impl SettingsPanel {
                 let refresh = offered.is_some() && offered == row.digest.as_ref();
                 let progress = self.image_update.as_ref().filter(|(id, _)| *id == row.id);
                 let detail = if let Some((_, phase)) = progress {
-                    phase.map_or("Checking the update…", UpdateProgress::label)
+                    phase.map_or("Working…", UpdateProgress::label)
+                } else if row.other_engine() {
+                    "The recorded engine ID differs from the current one."
+                } else if row.removing {
+                    "Removal incomplete"
                 } else if let Some(provisioning) = row.provisioning {
                     provisioning.label()
                 } else if row.recreate {
@@ -1012,39 +1101,75 @@ impl SettingsPanel {
                     "Luna core refresh available"
                 } else if offered.is_some() {
                     "Image update available"
-                } else if chosen {
-                    notice
                 } else {
-                    "Not attached"
+                    ""
+                };
+                let attachment = if chosen { notice } else { "Not attached" };
+                let detail =
+                    [row.status.as_str(), attachment, detail].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                let lifecycle = |command, label: &'static str| {
+                    let captured = row.clone();
+                    ui::button(
+                        &format!("{command}-{i}"),
+                        p,
+                        label,
+                        !chosen && !self.changing_environment && row.lifecycle(revision, command).is_some(),
+                        self.act(cx, move |v, window, cx| v.lifecycle(&captured, revision, command, window, cx)),
+                    )
                 };
                 let controls = div()
                     .flex()
                     .gap(u(6.))
-                    .children(row.intent(revision).map(|(command, args)| {
-                        ui::button(
-                            &format!("environment-update-{i}"),
-                            p,
-                            if recovering {
-                                "Recover"
-                            } else if refresh {
-                                "Refresh"
-                            } else {
-                                "Update"
-                            },
-                            !self.changing_environment,
-                            self.act(cx, move |v, _, cx| v.update_environment(&update_id, revision, command, args.clone(), cx)),
+                    .when(width < 780., |d| d.flex_col().items_end())
+                    .child(
+                        div()
+                            .flex()
+                            .gap(u(6.))
+                            .children(row.intent(revision).map(|(command, args)| {
+                                ui::button(
+                                    &format!("environment-update-{i}"),
+                                    p,
+                                    if recovering {
+                                        "Recover"
+                                    } else if refresh {
+                                        "Refresh"
+                                    } else {
+                                        "Update"
+                                    },
+                                    !self.changing_environment,
+                                    self.act(cx, move |v, _, cx| v.update_environment(&update_id, revision, command, args.clone(), cx)),
+                                )
+                            }))
+                            .child(ui::button(
+                                &format!("environment-attach-{i}"),
+                                p,
+                                "Attach",
+                                !self.changing_environment
+                                    && rows.available
+                                    && row.can_attach()
+                                    && (!chosen || !matches!(link.state, LinkState::Starting | LinkState::Up)),
+                                self.act(cx, move |v, _, cx| v.select_environment(Some(id.clone()), cx)),
+                            )),
+                    )
+                    .when(!recovering || row.other_engine(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .gap(u(6.))
+                                .when(row.can_attach() && !row.removing, |d| {
+                                    d.child(if row.status == "Running" {
+                                        lifecycle(cmd::ENVIRONMENT_STOP, "Stop")
+                                    } else {
+                                        lifecycle(cmd::ENVIRONMENT_START, "Start")
+                                    })
+                                })
+                                .child(if row.can_forget() {
+                                    lifecycle(cmd::ENVIRONMENT_FORGET, "Forget")
+                                } else {
+                                    lifecycle(cmd::ENVIRONMENT_REMOVE, if row.removing { "Resume removal" } else { "Remove" })
+                                }),
                         )
-                    }))
-                    .child(ui::button(
-                        &format!("environment-attach-{i}"),
-                        p,
-                        "Attach",
-                        !self.changing_environment
-                            && rows.available
-                            && row.can_attach()
-                            && (!chosen || !matches!(link.state, LinkState::Starting | LinkState::Up)),
-                        self.act(cx, move |v, _, cx| v.select_environment(Some(id.clone()), cx)),
-                    ));
+                    });
                 group_rows =
                     group_rows.child(ui::setting_row(&format!("environment-row-{i}"), p, tips, row.name.clone(), detail, controls));
             }

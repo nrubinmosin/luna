@@ -34,6 +34,7 @@ function Remove-FixtureImage([string]$Id, [string]$Tag) {
 
 function Remove-ManagementFixtures {
     if (!(Test-Path -LiteralPath $registry)) { return }
+    if ($Case -ceq 'EndToEnd' -and $evidence.Contains('assertions') -and $evidence.assertions['confirmedRemoval']) { return }
     $entry = Checkpoint
     $managementName = if ($entry.Contains('slot')) { "luna-env-$($entry.slot)$suffix" } else { $volume }
     $renamingId = $null

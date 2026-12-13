@@ -890,7 +890,8 @@ as it did previously. The warning does not block downloads.
 
 The [Docker driver](../architecture/docker-environments.md) owns the
 management container and volume. Settings lists owned environments and can
-create or select one in the Windows x64 test flavor. No MCP tool exposes
+create, select, update, recover, start, stop, remove or forget one in an
+enabled Windows x64 build. These are B2 host-only commands. No MCP tool exposes
 these operations. The B2 relay is long-lived, keeps the guest's OS peer
 checks, and validates identity before session calls. Its bounded event
 and reply paths are scoped to one attachment. The host can return to
@@ -906,6 +907,7 @@ process operation.
 | I, E | Host account or Docker configuration leaks into the guest, or a CLI launch chooses someone else's Docker | mitigated: B4's guest identity is unprivileged, and the host CLI uses absolute argv, protected Program Files, a known working directory and no inherited environment or user Docker configuration. B5's accounts for both providers stay under the guest volume's own `luna/accounts`, without a configurable override or a host account mount |
 | D | A Docker CLI operation hangs or floods host pipes | mitigated: short operations bound both pipes and share a deadline. A canceled attach cannot start the container after inspection. The long-lived relay bounds its hello and stderr and is canceled on detach. The Windows job contains the local relay and its descendants before any can run, including descendants retaining pipes after the leader exits. |
 | T, D | Updating races a session start, misidentifies a rollback target, or discards the data volume | mitigated within Luna: guest admission and PID namespace verification precede the old container's exit. With starts sealed, the core refuses active keeper ties and reaps only its own empty keeper by closing its pipe. The process scan still refuses unexpected processes, including unverified keepers. The host journals full IDs and phases before operating on the replacement and requires a verified stopped container at the check before removal. A rollback first verifies the unpublished candidate has only its expected probe processes before stopping it. Recovery is bound to the displayed journal, and a canonical name lookup can veto a rename but cannot confer a receipt. A missing receipt never authorizes adoption or cleanup. No volume is created or removed by update. The concurrent Docker-client residual above applies to every check followed by a destructive call. |
+| T, D | A stale row, active guest or substituted resource leads to permanent deletion | The host checks target generation, selection, the locked registry fingerprint and explicit volume confirmation. Running guests must admit idle maintenance. The removal journal keeps original receipts and requires fresh confirmation to resume. Forget requires a recorded missing receipt or a fresh, successful Docker Desktop probe with a different engine ID. A failed probe cannot establish a mismatch. Forget clears only the local registration and host workspace. Both actions retire the writer and remove only the validated ID's host workspace through a held directory. Accepted residuals with a concurrent engine client: container removal adds another use of Moby's full-ID/name fallback above. After the last holder goes, Docker has no atomic conditional volume removal. A replacement after final verification can be deleted. Luna verifies again immediately before each removal, never forces it and never retries automatically. The engine and its clients already control these resources. |
 | T, I, E | A guest with the socket behaves as an independent Docker client | accepted design limit: the socket authorizes more than the management container can do by itself, including access to other resources and Docker-shared host files. The engine is trusted. The driver cannot serialize external Docker clients or treat guest volume files as host authority. B2 filters guest-to-window events and binds guard approval answers to their originating relay. |
 
 On Windows with WSL 2, Docker Desktop has no File sharing list. A client
@@ -926,11 +928,14 @@ create receipts again at cleanup. It stops its published guest only through
 sealed idle maintenance. A guest that cannot be proven idle is left running
 and reported. The staged native core also rechecks idleness with starts
 sealed and is left running and reported if the check cannot be verified.
-The case does not pass `--force` for workload or management removal. It
-retains named volumes because the engine supplies no ID-based conditional
-removal. A run-specific image tag without a recorded ID is reported and
-never removed by tag. These checks do not protect against a concurrent
-engine client or make guest-writable volume contents trustworthy.
+The case does not pass `--force` for workload or management removal.
+After Stop, Start and Stop succeed, Settings confirms removal of the
+disposable environment, including its named volume. Fallback cleanup
+retains any remaining named volumes because the engine supplies no
+ID-based conditional removal. A run-specific image tag without a recorded
+ID is reported and never removed by tag. These checks do not protect
+against a concurrent engine client or make guest-writable volume contents
+trustworthy.
 
 ### B9. Host image selector to the environment channel and registry
 

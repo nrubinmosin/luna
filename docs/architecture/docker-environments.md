@@ -158,7 +158,64 @@ If the rename already happened, Luna validates the canonical name against
 that same receipt. An occupant with any other ID prevents recovery.
 A missing receipt, ambiguous stop, changed daemon, or unknown process is
 reported as recovery, never permission to delete or adopt a resource.
-No path initializes, copies, recreates, or deletes the existing volume.
+No update path initializes, copies, recreates, or deletes the existing volume.
+
+## Start, Stop and permanent removal
+
+Settings reads an atomic registry snapshot first. Its asynchronous local
+status check shares a daemon probe across rows and inspects them serially
+outside the registry lock. It stops on daemon loss. Settings publishes
+local actions before requesting the image offer, then merges offers only
+for the same target revision, environment ID and entry fingerprint.
+A mutation invalidates pending checks and triggers another read even on
+failure. Container state is independent of the selected target and relay
+connection.
+
+The four host commands in `native/environments.rs` take guest preparation
+and action locks, recheck the target generation and refuse the selected
+environment. Under the maintenance and registry locks,
+`environments/lifecycle_driver.rs` checks the displayed entry's SHA-256
+fingerprint, including receipts and journals. Remove and Forget also
+require confirmation of the displayed volume. All targets come from the
+locked record. Start refuses an unsupported recorded maintenance version
+before calling Docker. It shares attach's admission, verifies the executable
+hash and uses a short ordinary relay to establish a matching core. Stop
+accepts a verified stopped container or requires the same idle maintenance
+as Update. An absent core cannot attest to idleness.
+
+Remove refuses pending updates. It checks the engine, volume, outstanding
+seed and management receipts before stopping a running guest. An incomplete
+creation can be removed with verified stopped resources or proven absence.
+The status check uses this same preflight. If Docker has lost a ready
+environment's management container, Remove can still delete the verified
+volume after checking the ID and name are both absent. A conflicting
+name or running initializer blocks removal. A random nonce and phase preserve the
+original receipts while blocking creation retries, attachment, Start,
+Stop and Update. In `RemovingContainers` the host checks each outstanding
+ID, pinned volume and stopped state before removal, seed first. In
+`RemovingVolume` it confirms absence of the containers and checks the
+volume's name, labels, driver, mountpoint and recorded creation stamp
+before deletion. Only successful exact listings prove absence. A new
+confirmation can resume a partial deletion. No destructive call retries
+automatically.
+
+Schema 3 keeps the recovery flag and adds an optional reason. Forget
+can run offline for an interrupted creation with a recorded missing
+receipt for the volume, initializer or management container, with that
+receipt still absent. A mismatched or replaced volume, a name conflict
+or an older recovery flag alone cannot authorize Forget.
+
+A different Docker Desktop engine ID also allows Forget, even if a
+journal belongs to the previous backend. Settings derives this status
+from a successful probe each time. The host checks the ID again under
+the registry lock before clearing the registration. A failed probe or
+a switch back to the original engine cannot establish a mismatch.
+Forget never modifies Docker resources on either backend.
+
+Both actions flush and retire the guest workspace writer and delete
+`window/environment-<id>` through a held directory only after publishing
+the registry without that row. A crash or file error after publication
+can leave that host folder behind.
 
 ## Limits
 
@@ -181,6 +238,8 @@ checked container disappears in between, Moby can resolve the full ID
 argument to another container with that exact name. See boundary B8 in the
 [threat model](../security/threat-model.md#b8-host-provisioner-and-guest-to-the-docker-desktop-engine).
 Holding the volume prevents ordinary removal while the reference exists.
+After the last holder goes, Docker has no atomic conditional volume removal.
+A replacement between final inspection and deletion can be lost.
 The CLI pins the local named pipe on every call, but it does not offer a
 transaction tying an engine identity check to the next command across a
 daemon reset. Luna passes the recorded full ID to start, exec and remove.

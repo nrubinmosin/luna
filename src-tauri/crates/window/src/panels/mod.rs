@@ -128,6 +128,10 @@ pub mod cmd {
     pub const ENVIRONMENT_LIST: &str = "environment_list";
     pub const ENVIRONMENT_CREATE: &str = "environment_create";
     pub const ENVIRONMENT_SELECT: &str = "environment_select";
+    pub const ENVIRONMENT_START: &str = "environment_start";
+    pub const ENVIRONMENT_STOP: &str = "environment_stop";
+    pub const ENVIRONMENT_REMOVE: &str = "environment_remove";
+    pub const ENVIRONMENT_FORGET: &str = "environment_forget";
     pub const ENVIRONMENT_UPDATE: &str = "environment_update";
     pub const ENVIRONMENT_RECOVER: &str = "environment_recover";
     pub const ENVIRONMENT_UPDATE_PROGRESS: &str = "environment_update_progress";
@@ -136,6 +140,10 @@ pub mod cmd {
         ENVIRONMENT_LIST,
         ENVIRONMENT_CREATE,
         ENVIRONMENT_SELECT,
+        ENVIRONMENT_START,
+        ENVIRONMENT_STOP,
+        ENVIRONMENT_REMOVE,
+        ENVIRONMENT_FORGET,
         ENVIRONMENT_UPDATE,
         ENVIRONMENT_RECOVER,
         ENVIRONMENT_UPDATE_PROGRESS,

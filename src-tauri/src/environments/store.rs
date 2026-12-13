@@ -27,12 +27,55 @@ pub(super) struct Entry {
     #[serde(default)]
     pub maintenance: u32,
     pub recovery: bool,
+    // Schema 3 also has entries that predate recording why creation stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_reason: Option<RecoveryReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub named_core: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<super::update::Journal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<Removal>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Removal {
+    pub nonce: String,
+    pub phase: RemovalPhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub(super) enum RemovalPhase {
+    RemovingContainers,
+    RemovingVolume,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub(super) enum RecoveryReason {
+    MissingVolumeReceipt,
+    MissingSeedReceipt,
+    MissingContainerReceipt,
+    NameConflict,
+    WrongVolume,
+    ReplacedVolume,
+}
+
+impl Entry {
+    pub fn missing_receipt(&self) -> bool {
+        self.recovery
+            && !self.ready
+            && self.record.container_id.is_none()
+            && match self.recovery_reason {
+                // A conflicting volume can surface before Luna has any creation receipt.
+                Some(RecoveryReason::MissingVolumeReceipt | RecoveryReason::WrongVolume) => self.volume_created.is_none(),
+                Some(RecoveryReason::MissingSeedReceipt) => self.volume_created.is_some() && self.seed_id.is_none(),
+                Some(RecoveryReason::MissingContainerReceipt) => self.seeded,
+                _ => false,
+            }
+    }
 }
 
 pub(super) struct Store {
@@ -124,6 +167,14 @@ impl Store {
                 || (entry.seed_removed && r.container_id.is_none())
                 || (entry.ready && !entry.seed_removed)
                 || entry.slot.as_ref().is_some_and(|slot| !hex(slot, 32) || !entry.ready)
+                || (entry.recovery_reason.is_some() && !entry.recovery)
+                || entry.removal.as_ref().is_some_and(|j| {
+                    entry.update.is_some()
+                        || entry.recovery
+                        || !hex(&j.nonce, 32)
+                        || entry.volume_created.as_ref().is_none_or(String::is_empty)
+                        || (j.phase == RemovalPhase::RemovingContainers && entry.seed_id.is_none())
+                })
                 || entry.update.as_ref().is_some_and(|update| {
                     !entry.ready
                         || entry.volume_created.is_none()
@@ -198,10 +249,12 @@ mod tests {
             seed_removed: false,
             ready: false,
             recovery: false,
+            recovery_reason: None,
             slot: None,
             named_core: false,
             maintenance: 0,
             update: None,
+            removal: None,
         });
         assert!(Store::snapshot(root.path()).unwrap().is_empty());
         writer.save().unwrap();
