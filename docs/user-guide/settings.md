@@ -42,16 +42,22 @@ window is connected to its core. Choose **This PC** before managing the
 selected environment, even if its connection is down.
 
 - **Start** starts the container and checks the guest core without switching
-  windows. **Stop** works only when the guest confirms it is idle. Finish
-  chats, sign-ins, helpers and pending removals first. If the core is
+  windows. It requires an environment that supports idle shutdown.
+  **Stop** works only when the guest confirms it is idle. Finish chats,
+  sign-ins, helpers and pending removals first. If the core is
   missing, choose **Attach**, switch back to **This PC**, then try again.
 - **Remove** asks you to confirm the exact Docker volume. It permanently
   deletes the environment's containers, volume, accounts, projects, Luna
   data and the chat list for this environment on this PC. The shared image
   stays. If interrupted, check the volume again and choose **Resume removal**.
-- **Forget** is available only when Luna lacks an ownership receipt. It
-  deletes the registration and local chat list. Check Docker Desktop for
-  any remaining containers and volume.
+  If the container was deleted in Docker Desktop, **Remove** is still
+  available when Luna verifies the remaining volume and confirms the
+  container is gone.
+- **Forget** deletes the registration and local chat list only when Luna
+  recorded a missing ownership receipt during creation. Check Docker
+  Desktop for remaining containers and volume. A name conflict, a wrong
+  or replaced volume, or an unknown reason on an older recovery record
+  keeps **Forget** unavailable.
 
 When Luna verifies a newer image, that row shows **Image update
 available**. Choose **Update** to replace the environment's container

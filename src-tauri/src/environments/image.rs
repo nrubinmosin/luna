@@ -222,7 +222,7 @@ fn creation_named_at(
             return Err("Resume removal in Settings first.".into());
         }
         if entry.recovery {
-            return Err("Ownership receipt missing. Luna cannot resume creation.".into());
+            return Err("This environment needs recovery. Check the reason in Settings.".into());
         }
         // Do not advance the floor by consulting the channel first. The
         // driver checks this choice again under the provisioning lock.

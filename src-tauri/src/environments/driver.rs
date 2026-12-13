@@ -2,7 +2,7 @@ use super::{
     artifact::{self, VerifiedCore},
     digest, hex, image,
     process::{Docker, Input, SHORT, WELCOME_MAX},
-    store::{Entry, Store, DIRECTORY},
+    store::{Entry, RecoveryReason, Store, DIRECTORY},
     EnvironmentId, EnvironmentName, EnvironmentRecord, ImageDescriptor, FLAVOR, GUEST_ENV, GUEST_VOLUME, SUFFIX, VOLUME_PARENT,
 };
 use crate::ipc::{self, Hello, Req, Res, Welcome};
@@ -174,6 +174,7 @@ impl Driver {
                     seed_removed: false,
                     ready: false,
                     recovery: false,
+                    recovery_reason: None,
                     slot: None,
                     named_core: false,
                     maintenance: 0,
@@ -188,8 +189,10 @@ impl Driver {
         if e.volume_created.is_none() {
             // Docker's create can return an existing volume's name. If the
             // previous attempt left us without a receipt, labels prove nothing.
-            if engine.volume(&e.record.volume)?.is_some() {
-                return needs_recovery(&mut store, i);
+            if let Some(volume) = engine.volume(&e.record.volume)? {
+                let reason =
+                    if verify_volume(&e, &volume).is_ok() { RecoveryReason::MissingVolumeReceipt } else { RecoveryReason::WrongVolume };
+                return needs_recovery(&mut store, i, reason);
             }
             let labels = labels(&e, "volume");
             engine.run(&[
@@ -211,8 +214,9 @@ impl Driver {
         }
         if e.seed_id.is_none() {
             engine.owned_volume(&e)?;
-            let Some(holder) = engine.create_unclaimed(&e, image, true)? else {
-                return needs_recovery(&mut store, i);
+            let holder = match engine.create_unclaimed(&e, image, true)? {
+                Claim::Created(id) => id,
+                Claim::Blocked(reason) => return needs_recovery(&mut store, i, reason),
             };
             e.seed_id = Some(holder);
             checkpoint(&mut store, i, &e)?;
@@ -220,7 +224,8 @@ impl Driver {
         let holder = e.seed_id.clone().expect("a seed holder creation receipt was recorded");
         if !e.seeded {
             match engine.initialize(&e, &holder) {
-                Err(error) if matches!(error.as_str(), WRONG_VOLUME | REPLACED_VOLUME) => return needs_recovery(&mut store, i),
+                Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::WrongVolume),
+                Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::ReplacedVolume),
                 result => result?,
             }
             e.seeded = true;
@@ -228,11 +233,13 @@ impl Driver {
         }
         if e.record.container_id.is_none() {
             match engine.pinned_volume(&e, &holder, true) {
-                Err(error) if matches!(error.as_str(), WRONG_VOLUME | REPLACED_VOLUME) => return needs_recovery(&mut store, i),
+                Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::WrongVolume),
+                Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::ReplacedVolume),
                 result => result?,
             };
-            let Some(id) = engine.create_unclaimed(&e, image, false)? else {
-                return needs_recovery(&mut store, i);
+            let id = match engine.create_unclaimed(&e, image, false)? {
+                Claim::Created(id) => id,
+                Claim::Blocked(reason) => return needs_recovery(&mut store, i, reason),
             };
             e.record.container_id = Some(id);
             checkpoint(&mut store, i, &e)?;
@@ -242,7 +249,8 @@ impl Driver {
         // The management container now holds the mount. Never rediscover a
         // cleanup target by name, even if a crash happened after removal.
         match engine.pinned_volume(&e, id, false) {
-            Err(error) if matches!(error.as_str(), WRONG_VOLUME | REPLACED_VOLUME) => return needs_recovery(&mut store, i),
+            Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::WrongVolume),
+            Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::ReplacedVolume),
             result => result?,
         };
         if !e.seed_removed {
@@ -366,7 +374,13 @@ fn checkpoint(store: &mut Store, i: usize, entry: &Entry) -> Result<(), String> 
     store.save()
 }
 
-fn needs_recovery<T>(store: &mut Store, i: usize) -> Result<T, String> {
+enum Claim {
+    Created(String),
+    Blocked(RecoveryReason),
+}
+
+fn needs_recovery<T>(store: &mut Store, i: usize, reason: RecoveryReason) -> Result<T, String> {
+    store.entries[i].recovery_reason = Some(reason);
     store.entries[i].recovery = true;
     store.save()?;
     Err(RECOVERY.into())
@@ -515,17 +529,19 @@ impl<'a> Engine<'a> {
 
     // The only proof of origin is the full ID returned by our create call.
     // A name lookup may veto creation, but never supplies a receipt.
-    fn create_unclaimed(&self, e: &Entry, image: &ImageDescriptor, seed: bool) -> Result<Option<String>, String> {
+    fn create_unclaimed(&self, e: &Entry, image: &ImageDescriptor, seed: bool) -> Result<Claim, String> {
         let name = container_name(e, seed);
         if self.container_named(&name)?.is_some() {
-            return Ok(None);
+            return Ok(Claim::Blocked(RecoveryReason::NameConflict));
         }
         match self.create_container(e, image, seed) {
-            Ok(id) => Ok(Some(id)),
+            Ok(id) => Ok(Claim::Created(id)),
             // A name may have appeared after lookup, or create may have
             // succeeded without returning a receipt (for example on timeout).
             Err(error) => match self.container_named(&name) {
-                Ok(Some(_)) => Ok(None),
+                Ok(Some(_)) => {
+                    Ok(Claim::Blocked(if seed { RecoveryReason::MissingSeedReceipt } else { RecoveryReason::MissingContainerReceipt }))
+                }
                 _ => Err(error),
             },
         }
@@ -908,6 +924,7 @@ mod tests {
             seed_removed: false,
             ready: false,
             recovery: false,
+            recovery_reason: None,
             slot: None,
             named_core: false,
             maintenance: 0,
@@ -1098,6 +1115,7 @@ mod tests {
         });
         let d = Driver { root: tmp.path().to_owned(), docker };
         assert_eq!(d.provision(e.record.name.clone(), &image, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
+        assert_eq!(Store::snapshot(tmp.path()).unwrap()[0].recovery_reason, Some(RecoveryReason::ReplacedVolume));
         assert_eq!(probes.load(Ordering::Relaxed), 2);
         assert_eq!(d.inspect(&e.record.id).unwrap().state, State::Recovery);
     }
@@ -1133,6 +1151,7 @@ mod tests {
             assert_eq!(d.provision(e.record.name.clone(), &image, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
             assert_eq!(d.inspect(&e.record.id).unwrap().state, State::Recovery);
             let store = Store::open(tmp.path()).unwrap();
+            assert_eq!(store.entries[0].recovery_reason, Some(RecoveryReason::NameConflict));
             assert_eq!(store.entries[0].seed_id, e.seed_id);
             assert!(store.entries[0].record.container_id.is_none());
         }
@@ -1191,6 +1210,7 @@ mod tests {
         });
         let d = Driver { root: tmp.path().to_owned(), docker };
         assert_eq!(d.provision(e.record.name.clone(), &image, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
+        assert!(Store::snapshot(tmp.path()).unwrap()[0].missing_receipt());
         assert_eq!(d.inspect(&e.record.id).unwrap().state, State::Recovery);
     }
 

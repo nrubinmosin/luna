@@ -5,14 +5,20 @@ use crate::ipc::GuestIdentity;
 fn settings_row(e: Entry, image_usable: bool) -> Row {
     let fingerprint = lifecycle::fingerprint(&e);
     let supported = e.maintenance == logic::MAINTENANCE_VERSION;
-    let recovery = e.update.map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
     let provisioning = if e.recovery {
-        Some(Provisioning::MissingReceipt)
+        Some(match e.recovery_reason {
+            _ if e.missing_receipt() => Provisioning::MissingReceipt,
+            Some(RecoveryReason::NameConflict) => Provisioning::NameConflict,
+            Some(RecoveryReason::WrongVolume) => Provisioning::WrongVolume,
+            Some(RecoveryReason::ReplacedVolume) => Provisioning::ReplacedVolume,
+            _ => Provisioning::UnknownRecovery,
+        })
     } else if !e.ready {
         Some(if image_usable { Provisioning::RetryCreation } else { Provisioning::ImageUnavailable })
     } else {
         None
     };
+    let recovery = e.update.map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
     Row {
         record: e.record,
         supported,
@@ -33,9 +39,12 @@ fn settings_rows_distinguish_incomplete_creation_from_a_missing_receipt() {
     assert_eq!(settings_row(entry.clone(), true).provisioning, Some(Provisioning::RetryCreation));
     assert_eq!(settings_row(entry.clone(), false).provisioning, Some(Provisioning::ImageUnavailable));
     entry.recovery = true;
+    assert_eq!(settings_row(entry.clone(), true).provisioning, Some(Provisioning::UnknownRecovery));
+    entry.recovery_reason = Some(RecoveryReason::MissingVolumeReceipt);
     assert_eq!(settings_row(entry.clone(), true).provisioning, Some(Provisioning::MissingReceipt));
     entry.ready = true;
-    assert_eq!(settings_row(entry.clone(), false).provisioning, Some(Provisioning::MissingReceipt));
+    assert_eq!(settings_row(entry.clone(), false).provisioning, Some(Provisioning::UnknownRecovery));
+    entry.recovery_reason = None;
     entry.recovery = false;
     assert_eq!(settings_row(entry, true).provisioning, None);
 }
@@ -206,7 +215,7 @@ fn replace(
     store.entries[i].update.as_mut().unwrap().phase = Phase::Creating;
     store.save()?;
     stopped(engine, &old)?;
-    let receipt = engine.create_unclaimed(&next, image, false)?.ok_or(RECOVERY)?;
+    let Claim::Created(receipt) = engine.create_unclaimed(&next, image, false)? else { return Err(RECOVERY.into()) };
     next.record.container_id = Some(receipt.clone());
     let journal = store.entries[i].update.as_mut().unwrap();
     journal.candidate = Some(receipt);

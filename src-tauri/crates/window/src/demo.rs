@@ -296,6 +296,8 @@ impl Scene {
                     "environments":[
                         {"id":"ready","name":"work","volume":"work-luna","fingerprint":"shown","status":"Stopped","removable":true},
                         {"id":"retry","name":"sandbox","status":"Needs recovery","fingerprint":"partial","volume":"sandbox-luna","removable":true,"provisioning":"retryCreation"},
+                        {"id":"gone","name":"detached","containerId":"gone","status":"Needs recovery","fingerprint":"gone","volume":"detached-luna","removable":true},
+                        {"id":"wrong","name":"replaced","status":"Needs recovery","fingerprint":"wrong","volume":"replaced-luna","provisioning":"replacedVolume"},
                         {"id":"receipt","name":"archive","status":"Needs recovery","fingerprint":"lost","volume":"archive-luna","provisioning":"missingReceipt"},
                     ],
                 }),

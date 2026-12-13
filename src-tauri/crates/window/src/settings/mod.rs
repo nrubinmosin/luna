@@ -27,6 +27,21 @@ pub(super) struct Environments {
     pub environments: Vec<Environment>,
 }
 
+impl Environments {
+    fn merge_offers(&mut self, offers: Self) {
+        if self.revision != offers.revision || self.active_id != offers.active_id {
+            return;
+        }
+        self.update_error = offers.update_error.or(offers.registry_error);
+        for row in &mut self.environments {
+            if let Some(offer) = offers.environments.iter().find(|o| o.id == row.id && o.fingerprint == row.fingerprint) {
+                row.offered_digest = offer.offered_digest.clone();
+                row.provisioning = offer.provisioning;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Environment {
@@ -56,6 +71,10 @@ pub(super) struct Environment {
 pub(super) enum Provisioning {
     RetryCreation,
     MissingReceipt,
+    WrongVolume,
+    ReplacedVolume,
+    NameConflict,
+    UnknownRecovery,
     ImageUnavailable,
 }
 
@@ -63,6 +82,10 @@ impl Provisioning {
     fn label(self) -> &'static str {
         match self {
             Self::RetryCreation => "Creation incomplete. Retry with the same name.",
+            Self::WrongVolume => "The Docker volume does not match Luna's configuration.",
+            Self::ReplacedVolume => "The Docker volume was replaced.",
+            Self::NameConflict => "A Docker container already uses this name.",
+            Self::UnknownRecovery => "Luna cannot verify why creation stopped.",
             Self::MissingReceipt => "Ownership receipt missing. Luna cannot resume creation.",
             Self::ImageUnavailable => "The original signed image can no longer be used. Create a new environment with a different name.",
         }
@@ -77,6 +100,10 @@ pub(super) struct RecoveryOffer {
 }
 
 impl Environment {
+    fn can_forget(&self) -> bool {
+        self.container_id.is_none() && matches!(self.provisioning, Some(Provisioning::MissingReceipt)) && !self.volume.is_empty()
+    }
+
     fn can_attach(&self) -> bool {
         !self.removing
             && self.recovery.is_none()
@@ -91,12 +118,10 @@ impl Environment {
         }
         let mut args = serde_json::json!({"id":self.id,"expectedRevision":revision,"fingerprint":self.fingerprint});
         match command {
-            cmd::ENVIRONMENT_START if self.can_attach() && self.status == "Stopped" => {}
+            cmd::ENVIRONMENT_START if self.can_attach() && !self.recreate && self.status == "Stopped" => {}
             cmd::ENVIRONMENT_STOP if self.can_attach() && !self.recreate && self.status == "Running" => {}
             cmd::ENVIRONMENT_REMOVE if self.removable && !self.volume.is_empty() => args["confirmedVolume"] = self.volume.clone().into(),
-            cmd::ENVIRONMENT_FORGET if matches!(self.provisioning, Some(Provisioning::MissingReceipt)) && !self.volume.is_empty() => {
-                args["confirmedVolume"] = self.volume.clone().into()
-            }
+            cmd::ENVIRONMENT_FORGET if self.can_forget() => args["confirmedVolume"] = self.volume.clone().into(),
             _ => return None,
         }
         Some(args)
@@ -105,7 +130,7 @@ impl Environment {
     fn intent(&self, revision: u64) -> Option<(&'static str, serde_json::Value)> {
         use crate::panels::cmd;
         use serde_json::json;
-        if self.removing || self.recreate || self.provisioning.is_some() {
+        if self.removing || self.recreate || self.provisioning.is_some() || (self.recovery.is_none() && !self.can_attach()) {
             return None;
         }
         if let Some(recovery) = &self.recovery {
@@ -123,6 +148,48 @@ impl Environment {
                 "offeredDigest":self.offered_digest.as_ref()?,"expectedRevision":revision,
             }),
         ))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lifecycle_actions_keep_local_status_when_the_offer_arrives() {
+    use crate::panels::cmd;
+    let rows = |status: &str, fingerprint: &str| {
+        serde_json::from_value::<Environments>(serde_json::json!({
+            "revision":1,"available":true,"canCreate":true,"environments":[
+                {"id":"env","name":"work","containerId":"recorded","volume":"work-luna","fingerprint":fingerprint,
+                "status":status,"removable":true,"digest":"old","offeredDigest":"new"}
+            ]
+        }))
+        .unwrap()
+    };
+    let mut local = rows("Stopped", "local");
+    local.environments[0].offered_digest = None;
+    assert!(local.environments[0].can_attach());
+    local.merge_offers(rows("Checking", "stale"));
+    assert!(local.environments[0].offered_digest.is_none());
+    local.merge_offers(rows("Checking", "local"));
+    let row = &mut local.environments[0];
+    assert!(row.intent(1).is_some());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_START).is_some());
+    row.recreate = true;
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_START).is_none());
+    row.recreate = false;
+    row.status = "Needs recovery".into();
+    assert!(!row.can_attach());
+    assert!(row.intent(1).is_none());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_some());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_START).is_none());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_STOP).is_none());
+    row.removable = false;
+    row.provisioning = Some(Provisioning::MissingReceipt);
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_none());
+    row.container_id = None;
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_some());
+    for reason in [Provisioning::WrongVolume, Provisioning::ReplacedVolume, Provisioning::NameConflict, Provisioning::UnknownRecovery] {
+        row.provisioning = Some(reason);
+        assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_none());
     }
 }
 

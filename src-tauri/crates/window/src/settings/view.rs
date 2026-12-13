@@ -213,18 +213,36 @@ impl SettingsPanel {
         self.environment_epoch += 1;
         let epoch = self.environment_epoch;
         let scope = Attachment::for_target(&self.models.host);
-        let check = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkUpdates":true}));
+        let check = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkStatus":true}));
         cx.spawn(async move |this, cx| {
             let result = check.await;
-            let _ = this.update(cx, |v, cx| {
+            let offer = this.update(cx, |v, cx| {
                 if scope.ensure_current().is_err() || epoch != v.environment_epoch || v.changing_environment {
-                    return;
+                    return false;
                 }
+                let available = result.as_ref().is_ok_and(|rows| rows.available && !rows.environments.is_empty());
                 match result {
                     Ok(rows) => v.environments = Some(rows),
                     Err(why) => v.error = Some((Page::General, why)),
                 }
                 cx.notify();
+                available
+            });
+            if !matches!(offer, Ok(true)) {
+                return;
+            }
+            let result = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkUpdates":true})).await;
+            let _ = this.update(cx, |v, cx| {
+                if scope.ensure_current().is_err() || epoch != v.environment_epoch || v.changing_environment {
+                    return;
+                }
+                if let Some(rows) = v.environments.as_mut() {
+                    match result {
+                        Ok(offers) => rows.merge_offers(offers),
+                        Err(why) => rows.update_error = Some(why),
+                    }
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -344,6 +362,10 @@ impl SettingsPanel {
         .detach();
         cx.spawn(async move |this, cx| {
             let reply = answer.await;
+            #[cfg(luna_test)]
+            if reply.is_ok() && matches!(command, cmd::ENVIRONMENT_START | cmd::ENVIRONMENT_STOP | cmd::ENVIRONMENT_REMOVE) {
+                log::warn!("drive: {command} succeeded");
+            }
             let fallback = if reply.is_err() { ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({})).await.ok() } else { None };
             let _ = this.update(cx, |v, cx| {
                 v.changing_environment = false;
@@ -1131,7 +1153,7 @@ impl SettingsPanel {
                                         lifecycle(cmd::ENVIRONMENT_START, "Start")
                                     })
                                 })
-                                .child(if matches!(row.provisioning, Some(super::Provisioning::MissingReceipt)) {
+                                .child(if row.can_forget() {
                                     lifecycle(cmd::ENVIRONMENT_FORGET, "Forget")
                                 } else {
                                     lifecycle(cmd::ENVIRONMENT_REMOVE, if row.removing { "Resume removal" } else { "Remove" })

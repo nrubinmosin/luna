@@ -150,8 +150,11 @@ fn lifecycle_ignores_a_status_read_from_before_start(cx: &mut TestAppContext) {
     });
     d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
     d.settle();
+    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Checking"))));
+    d.settle();
     assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Stopped"))));
     d.settle();
+    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["checkUpdates"], true);
     d.cx.update(|window, cx| assert!(panels::drive("environment", "start work", window, cx)));
     d.settle();
     assert_eq!(d.calls(cmd::ENVIRONMENT_START).len(), 1);

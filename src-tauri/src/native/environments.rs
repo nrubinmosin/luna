@@ -95,9 +95,18 @@ fn dispatch_with(available: impl FnOnce() -> bool, generation: u64, name: &str, 
 #[test]
 fn lifecycle_rejects_stale_requests_and_the_selected_target_even_without_a_link() {
     let id = EnvironmentId::try_from("a".repeat(32)).unwrap();
-    assert!(admit_lifecycle(&CoreTarget::Docker(id.clone()), &id).is_err());
+    struct Restore(CoreTarget);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            selected().target = self.0.clone();
+        }
+    }
+    let generation = selected().generation;
+    let _restore = Restore(std::mem::replace(&mut selected().target, CoreTarget::Docker(id.clone())));
     for name in ["environment_start", "environment_stop", "environment_remove", "environment_forget"] {
-        let mut args = json!({"id":id,"expectedRevision":1,"fingerprint":"0".repeat(64)});
+        let mut args = json!({"id":id,"expectedRevision":generation,"fingerprint":"0".repeat(64)});
+        assert_eq!(dispatch_with(|| true, generation, name, args.clone()), Some(Err("Select This PC first.".into())));
+        args["expectedRevision"] = json!(1);
         assert!(dispatch_with(|| true, 0, name, args.clone()).unwrap().unwrap_err().contains("changed"));
         args["containerId"] = json!("a".repeat(64));
         assert!(dispatch_with(|| true, 0, name, args).unwrap().unwrap_err().contains("Invalid"));
@@ -148,17 +157,17 @@ fn keyless_environment_dispatch_refuses_every_command_before_admission() {
 }
 
 fn list(args: Value) -> Result<Value, String> {
-    // Docker detection runs on the request worker, never the UI thread.
-    let checking = args["checkUpdates"] == true;
+    // A snapshot, an engine check and the image channel have separate
+    // deadlines. The window publishes each local result before asking for the offer.
+    let checking = args["checkStatus"] == true;
     let probe = checking.then(Driver::probe).and_then(Result::ok);
     let available = probe.is_some() || (!checking && cfg!(luna_test));
     let mut rows = Driver::update_rows(probe.as_ref(), checking);
-    let offer =
-        (available && args["checkUpdates"] == true && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_none())))
-            .then(image::update_offer);
+    let offer = (args["checkUpdates"] == true && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_none())))
+        .then(image::update_offer);
     if offer.is_some() && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_some())) {
         // An accepted offer may have raised the floor for an interrupted creation.
-        rows = Driver::update_rows(probe.as_ref(), checking);
+        rows = Driver::update_rows(None, false);
     }
     Ok(list_with_offer(available, rows, offer.as_ref().map(Result::as_ref).transpose().map_err(String::as_str)))
 }

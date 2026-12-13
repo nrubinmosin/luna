@@ -395,9 +395,14 @@ function Invoke-Switch {
                 Drive @('panel close', 'panel settings')
                 Expect-Drive 'environment state' 'status: "Running".*\) Up error'
                 foreach ($action in 'stop', 'start', 'stop') {
+                    $success = "drive: environment_$action succeeded"
+                    $before = @(Select-String -LiteralPath $log -SimpleMatch $success).Count
                     Drive @("environment $action $name")
+                    Until "$action to complete successfully" {
+                        @(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before
+                    } 120
                     $expected = if ($action -ceq 'start') { 'Running' } else { 'Stopped' }
-                    Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error') 120
+                    Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error None') 120
                     $observed = Assert-Container $after $entry.record.id 'container' $updateImageId
                     if ($observed.State.Running -ne ($action -ceq 'start')) { throw "Container state after $action did not match Settings" }
                 }
@@ -407,7 +412,7 @@ function Invoke-Switch {
                 Drive @("environment remove $name")
                 Expect-Drive 'dialogs' 'environment-remove up'
                 Drive @('environment-confirm yes')
-                Expect-Drive 'environment state' 'environments: \[\].*\) Up error' 120
+                Expect-Drive 'environment state' 'environments: \[\].*\) Up error None' 120
                 Assert-Engine
                 if ((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -ne 0 -or
                     (Test-Path -LiteralPath $workspace) -or

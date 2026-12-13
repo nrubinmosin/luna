@@ -692,9 +692,105 @@ fn lifecycle_partial_creation_and_forget() {
     let f = Fixture::new(Fault::Offline);
     f.edit(|e| e.recovery = true);
     assert!(f.act(Action::Remove).is_err());
+    assert!(f.act(Action::Forget).is_err());
+    f.edit(|e| e.recovery_reason = Some(RecoveryReason::MissingContainerReceipt));
+    assert!(f.act(Action::Forget).is_err());
+    f.edit(|e| {
+        e.ready = false;
+        e.seed_removed = false;
+        e.record.container_id = None;
+    });
+    let missing = f.intent(Action::Forget);
+    for reason in [None, Some(RecoveryReason::WrongVolume), Some(RecoveryReason::ReplacedVolume), Some(RecoveryReason::NameConflict)] {
+        f.edit(|e| e.recovery_reason = reason);
+        assert!(f.act(Action::Forget).is_err());
+        assert!(f.lifecycle(Action::Forget, &missing).unwrap_err().contains("confirmation changed"));
+    }
+    f.edit(|e| e.recovery_reason = Some(RecoveryReason::MissingContainerReceipt));
     f.act(Action::Forget).unwrap();
     assert!(f.actions().is_empty());
     assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+}
+
+#[test]
+fn lifecycle_old_guest_and_stale_fingerprint_are_rejected_before_docker() {
+    let mut f = Fixture::new(Fault::OldGuest);
+    f.runtime.lock().unwrap().old = Some(false);
+    f.driver.docker = Docker::scripted(|args| panic!("unexpected call {args:?}"));
+    assert!(f.act(Action::Start).unwrap_err().contains("Recreate"));
+    for action in [Action::Start, Action::Stop, Action::Remove, Action::Forget] {
+        let mut stale = f.intent(action);
+        stale.fingerprint = "0".repeat(64);
+        assert!(f.lifecycle(action, &stale).unwrap_err().contains("confirmation changed"));
+    }
+    assert!(f.actions().is_empty());
+}
+
+#[test]
+fn lifecycle_status_checks_the_same_resources_as_removal() {
+    use crate::environments::store::{Removal, RemovalPhase};
+    for (case, fault, expected) in [
+        ("running", Fault::None, ("Running", true)),
+        ("old", Fault::OldGuest, ("Running", false)),
+        ("stopped", Fault::None, ("Stopped", true)),
+        ("absent", Fault::None, ("Needs recovery", true)),
+        ("occupied", Fault::Occupied, ("Needs recovery", false)),
+        ("changed", Fault::ChangedVolume, ("Needs recovery", false)),
+        ("foreign", Fault::Foreign, ("Needs recovery", false)),
+        ("partial", Fault::None, ("Needs recovery", true)),
+        ("containers", Fault::None, ("Needs recovery", true)),
+        ("volume", Fault::None, ("Needs recovery", true)),
+        ("receipt", Fault::None, ("Needs recovery", false)),
+        ("replaced", Fault::None, ("Needs recovery", false)),
+        ("offline", Fault::Offline, ("Engine unavailable", false)),
+    ] {
+        let f = Fixture::new(fault);
+        let mut e = f.saved();
+        {
+            let mut r = f.runtime.lock().unwrap();
+            match case {
+                "stopped" | "changed" => r.old = Some(false),
+                "absent" | "occupied" => r.old = None,
+                "partial" | "receipt" => {
+                    e.ready = false;
+                    e.seed_removed = false;
+                    e.record.container_id = None;
+                    r.old = None;
+                    if case == "receipt" {
+                        e.recovery = true;
+                        e.recovery_reason = Some(RecoveryReason::MissingContainerReceipt);
+                    }
+                }
+                "containers" | "volume" => {
+                    let phase = if case == "volume" {
+                        r.old = None;
+                        RemovalPhase::RemovingVolume
+                    } else {
+                        r.old = Some(false);
+                        RemovalPhase::RemovingContainers
+                    };
+                    e.removal = Some(Removal { nonce: "1".repeat(32), phase });
+                }
+                "replaced" => {
+                    e.recovery = true;
+                    e.recovery_reason = Some(RecoveryReason::ReplacedVolume);
+                }
+                _ => {}
+            }
+        }
+        let mut engine = Some(Engine { docker: &f.driver.docker, id: e.record.engine_id.clone() });
+        assert_eq!(lifecycle::status(&mut engine, &e, true), expected, "{case}");
+        assert_eq!(engine.is_none(), case == "offline");
+        assert!(f.actions().is_empty());
+        if case == "absent" {
+            f.act(Action::Remove).unwrap();
+            assert_eq!(f.actions(), ["rm volume"]);
+        }
+        if case == "occupied" {
+            assert!(f.act(Action::Remove).is_err());
+            assert!(f.actions().is_empty());
+        }
+    }
 }
 
 #[test]

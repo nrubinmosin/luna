@@ -36,7 +36,7 @@ pub(super) fn status(engine: &mut Option<Engine<'_>>, e: &Entry, checking: bool)
         return ("Checking", false);
     }
     let Some(probe) = engine else { return ("Engine unavailable", false) };
-    let result = if e.ready && e.removal.is_none() { probe.existing(e).map(Some) } else { preflight(probe, e) };
+    let result = preflight(probe, e);
     match result {
         Ok(_) if e.removal.is_some() => ("Needs recovery", true),
         Ok(Some(State::Running)) => ("Running", e.ready && e.maintenance == logic::MAINTENANCE_VERSION),
@@ -81,12 +81,15 @@ pub(super) fn apply(
         return Err("Use Recover to finish the pending update first.".into());
     }
     if action == Action::Forget {
-        if !e.recovery {
+        if !e.missing_receipt() {
             return Err("Only a missing ownership receipt can be forgotten.".into());
         }
     } else {
         if e.recovery {
             return Err(RECOVERY.into());
+        }
+        if action == Action::Start && e.maintenance != logic::MAINTENANCE_VERSION {
+            return Err("Recreate this environment to support Start and idle shutdown.".into());
         }
         let engine = Engine::new(docker.ok_or("Docker unavailable")?)?;
         engine.check_entry(e)?;

@@ -928,11 +928,14 @@ create receipts again at cleanup. It stops its published guest only through
 sealed idle maintenance. A guest that cannot be proven idle is left running
 and reported. The staged native core also rechecks idleness with starts
 sealed and is left running and reported if the check cannot be verified.
-The case does not pass `--force` for workload or management removal. It
-retains named volumes because the engine supplies no ID-based conditional
-removal. A run-specific image tag without a recorded ID is reported and
-never removed by tag. These checks do not protect against a concurrent
-engine client or make guest-writable volume contents trustworthy.
+The case does not pass `--force` for workload or management removal.
+After Stop, Start and Stop succeed, Settings confirms removal of the
+disposable environment, including its named volume. Fallback cleanup
+retains any remaining named volumes because the engine supplies no
+ID-based conditional removal. A run-specific image tag without a recorded
+ID is reported and never removed by tag. These checks do not protect
+against a concurrent engine client or make guest-writable volume contents
+trustworthy.
 
 ### B9. Host image selector to the environment channel and registry
 

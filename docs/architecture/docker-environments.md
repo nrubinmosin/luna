@@ -162,11 +162,14 @@ No update path initializes, copies, recreates, or deletes the existing volume.
 
 ## Start, Stop and permanent removal
 
-Settings reads an atomic registry snapshot first. Its asynchronous update
-check shares a daemon probe across rows and inspects them serially outside
-the registry lock. It stops on daemon loss. A mutation invalidates pending
-checks and triggers another read even on failure. Container state is
-independent of the selected target and relay connection.
+Settings reads an atomic registry snapshot first. Its asynchronous local
+status check shares a daemon probe across rows and inspects them serially
+outside the registry lock. It stops on daemon loss. Settings publishes
+local actions before requesting the image offer, then merges offers only
+for the same target revision, environment ID and entry fingerprint.
+A mutation invalidates pending checks and triggers another read even on
+failure. Container state is independent of the selected target and relay
+connection.
 
 The four host commands in `native/environments.rs` take guest preparation
 and action locks, recheck the target generation and refuse the selected
@@ -174,7 +177,8 @@ environment. Under the maintenance and registry locks,
 `environments/lifecycle_driver.rs` checks the displayed entry's SHA-256
 fingerprint, including receipts and journals. Remove and Forget also
 require confirmation of the displayed volume. All targets come from the
-locked record. Start shares attach's admission, verifies the executable
+locked record. Start refuses an unsupported recorded maintenance version
+before calling Docker. It shares attach's admission, verifies the executable
 hash and uses a short ordinary relay to establish a matching core. Stop
 accepts a verified stopped container or requires the same idle maintenance
 as Update. An absent core cannot attest to idleness.
@@ -182,7 +186,10 @@ as Update. An absent core cannot attest to idleness.
 Remove refuses pending updates. It checks the engine, volume, outstanding
 seed and management receipts before stopping a running guest. An incomplete
 creation can be removed with verified stopped resources or proven absence.
-A running initializer blocks it. A random nonce and phase preserve the
+The status check uses this same preflight. If Docker has lost a ready
+environment's management container, Remove can still delete the verified
+volume after checking the ID and name are both absent. A conflicting
+name or running initializer blocks removal. A random nonce and phase preserve the
 original receipts while blocking creation retries, attachment, Start,
 Stop and Update. In `RemovingContainers` the host checks each outstanding
 ID, pinned volume and stopped state before removal, seed first. In
@@ -190,7 +197,14 @@ ID, pinned volume and stopped state before removal, seed first. In
 volume's name, labels, driver, mountpoint and recorded creation stamp
 before deletion. Only successful exact listings prove absence. A new
 confirmation can resume a partial deletion. No destructive call retries
-automatically. Forget clears a missing-receipt row without calling Docker.
+automatically.
+
+Schema 3 keeps the recovery flag and adds an optional reason. Forget
+requires interrupted creation and a recorded missing receipt for the
+volume, initializer or management container, with that receipt still
+absent. A mismatched or replaced volume, a name conflict before container
+creation or an older recovery flag without a reason cannot authorize
+Forget. Forget clears an eligible registration without calling Docker.
 Both actions flush and retire the guest workspace writer and delete
 `window/environment-<id>` through a held directory only after publishing
 the registry without that row. A crash or file error after publication

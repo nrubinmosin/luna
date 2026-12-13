@@ -61,6 +61,10 @@ pub(crate) struct Row {
 pub(crate) enum Provisioning {
     RetryCreation,
     MissingReceipt,
+    WrongVolume,
+    ReplacedVolume,
+    NameConflict,
+    UnknownRecovery,
     ImageUnavailable,
 }
 
