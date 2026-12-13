@@ -70,8 +70,8 @@ pub(super) fn tools_as(persons: bool) -> Value {
         {
             "name": "luna_session_list",
             "description": say(
-                "Rows: id, name, state, turnsEnded, askId, parent if different (others: scope all). Default: yours. scope all: every session. nextCursor goes in cursor.",
-                "Rows: id, name, state, turnsEnded, askId, parent if different. nextCursor goes in cursor."
+                "Rows: id, name, state, turnsEnded, askId, parent if different (others: scope all). Default: yours. scope all: every session. nextCursor goes in cursor. q: CLI session id or 8+ char prefix too.",
+                "Rows: id, name, state, turnsEnded, askId, parent if different. nextCursor goes in cursor. q: CLI session id or 8+ char prefix too."
             ),
             "inputSchema": s(json!({
                 "scope": scope, "ids": strings, "state": strings, "provider": provider, "account": string,
@@ -82,8 +82,8 @@ pub(super) fn tools_as(persons: bool) -> Value {
         {
             "name": "luna_session_get",
             "description": say(
-                "Identity, state, turnsEnded, task and ask (others' task and ask: scope all). Use include for details.",
-                "Identity, state, turnsEnded, task and ask. Use include for details."
+                "Identity, state, turnsEnded, task and ask (others' task and ask: scope all). include: details. id: Luna ID or full CLI session ID.",
+                "Identity, state, turnsEnded, task and ask. include: details. id: Luna ID or full CLI session ID."
             ),
             "inputSchema": s(json!({
                 "id": string, "scope": scope, "include": {
@@ -120,8 +120,8 @@ pub(super) fn tools_as(persons: bool) -> Value {
         {
             "name": "luna_session_send",
             "description": say(
-                "Send a prompt to a session you spawned (scope all: also the user's other chats, opened \"[From session <you> via Luna]\"; never another's helper), read as its user's.",
-                "Send a prompt to a session you spawned, read as its user's."
+                "Send a prompt to a session you spawned (scope all: also the user's other chats, opened \"[From session <you> via Luna]\"; never another's helper), read as its user's. id: Luna ID or full CLI session ID.",
+                "Send a prompt to a session you spawned, read as its user's. id: Luna ID or full CLI session ID."
             ),
             "inputSchema": s(json!({
                 "id": string, "text": string,
@@ -143,8 +143,8 @@ pub(super) fn tools_as(persons: bool) -> Value {
         {
             "name": "luna_session_wait",
             "description": say(
-                "Block until a session (yours; scope all: any) ends a turn, stops on a question or permission, or exits. Notices wake for a status, ask, failure, or stall. reply: report (default: rest says how many more, file has all), all, none. ids: several, mode any|all. afterTurn: past that turnsEnded. screen: the terminal too.",
-                "Block until a session of yours ends a turn, stops on a question or permission, or exits. Notices wake for a status, ask, failure, or stall. reply: report (default: rest says how many more, file has all), all, none. ids: several, mode any|all. afterTurn: past that turnsEnded. screen: the terminal too."
+                "Wait for turn end, question, permission or exit (yours; scope all: any). Notices wake for status, ask, failure or stall. reply: report (default: rest says how many more, file has all), all, none. ids: Luna IDs, mode any|all. afterTurn: past that turnsEnded. screen: terminal. id: Luna ID or full CLI session ID.",
+                "Wait for turn end, question, permission or exit (yours). Notices wake for status, ask, failure or stall. reply: report (default: rest says how many more, file has all), all, none. ids: Luna IDs, mode any|all. afterTurn: past that turnsEnded. screen: terminal. id: Luna ID or full CLI session ID."
             ),
             "inputSchema": s(json!({
                 "id": string, "ids": strings,
@@ -172,8 +172,8 @@ pub(super) fn tools_as(persons: bool) -> Value {
         {
             "name": "luna_message_list",
             "description": say(
-                "Messages from a session's transcript (yours; scope all: any). since: a cursor from before; last: the newest N (default 1; all after since). Past 60k chars, rest = how many left out. toolCalls: call markers (Claude). screen: the terminal.",
-                "Messages from the transcript of a session of yours. since: a cursor from before; last: the newest N (default 1; all after since). Past 60k chars, rest = how many left out. toolCalls: call markers (Claude). screen: the terminal."
+                "Transcript (yours; scope all: any). since: cursor; last: newest N (default 1; all after since). Past 60k chars, rest: count left. toolCalls: call markers (Claude). screen: terminal. id: Luna ID or full CLI session ID.",
+                "Your helper's transcript. since: cursor; last: newest N (default 1; all after since). Past 60k chars, rest: count left. toolCalls: call markers (Claude). screen: terminal. id: Luna ID or full CLI session ID."
             ),
             "inputSchema": s(json!({ "id": string, "since": count, "last": count, "toolCalls": flag, "screen": flag, "scope": scope }), &["id"]),
             "annotations": reads
@@ -181,8 +181,8 @@ pub(super) fn tools_as(persons: bool) -> Value {
         {
             "name": "luna_report_get",
             "description": say(
-                "A session's report alone (yours; scope all: any), of what it said since your question or since; rest: how many more, file: all. ack: collects the answer owed when this is all of it, so no notice follows. Starts its autoDelete count over.",
-                "The report alone of a session of yours, of what it said since your question or since; rest: how many more, file: all. ack: collects the answer owed when this is all of it, so no notice follows. Starts its autoDelete count over."
+                "Report (yours; scope all: any), since your question or since; rest: count left, file: all. ack: collect if complete (no notice). Resets autoDelete timer. id: Luna ID or full CLI session ID.",
+                "Your helper's report, since your question or since; rest: count left, file: all. ack: collect if complete (no notice). Resets autoDelete timer. id: Luna ID or full CLI session ID."
             ),
             "inputSchema": s(json!({ "id": string, "since": count, "ack": flag, "scope": scope }), &["id"]),
             "annotations": reads

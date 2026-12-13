@@ -879,6 +879,7 @@ pub(super) async fn spawn(
             codex_compaction,
             resume,
             claude_thread,
+            pending_claude_id: None,
             account_path,
             account_dir,
             job,

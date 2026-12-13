@@ -50,11 +50,13 @@ pub(crate) const LATE_CANCEL: Duration = Duration::from_secs(10);
 pub struct Call {
     state: AtomicU8,
     undo: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The Luna id a CLI id resolved to, for the log after the call ends.
+    resolved: OnceLock<String>,
 }
 
 impl Call {
     pub(crate) fn new() -> Call {
-        Call { state: AtomicU8::new(RUNNING), undo: Mutex::new(None) }
+        Call { state: AtomicU8::new(RUNNING), undo: Mutex::new(None), resolved: Default::default() }
     }
 
     pub fn canceled(&self) -> bool {

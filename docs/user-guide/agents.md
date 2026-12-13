@@ -265,6 +265,16 @@ can type into it and answer its model's questions with `scope: "all"`
 
 ## Talking to sessions
 
+- **Copy ID** copies the Claude Code session ID or Codex thread ID. Give
+  that full ID to another chat in the same Luna core to find or message
+  the chat. `luna_session_get`, `luna_session_send`, `luna_message_list`,
+  `luna_report_get` and `luna_session_wait` accept it as `id` with the same
+  rights as Luna's ID. For example, to find another chat, use
+  `luna_session_list` with `scope: "all"` and the full ID or at least its
+  first eight characters in `q`. The search returns all matching rows.
+  If several sessions share the full CLI ID, use the Luna ID from the
+  row you want. A tool taking one `id` refuses ambiguous IDs. Use Luna IDs for
+  `ids` and for sessions whose CLI ID is still unknown.
 - **Rights:** an agent kills and deletes only sessions it spawned (and theirs).
   By default it lists, reads and sends to its own helpers only, though a
   person's chat may look up another session's row by its id (`ids`,
