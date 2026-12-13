@@ -308,12 +308,16 @@ a chat of either CLI uses its files and screen for status. `luna.log` says so
 once.
 
 `codex/project_hooks.rs` reads project hooks from `hooks.json` and
-`config.toml` at launch. The launch folder and the declaration's
-source must both be under a configured trusted root by directory identity.
+`config.toml` at launch. Except for isolated resumes below, the launch folder
+and declaration source must be under trusted roots by directory identity.
 For a new `--worktree` chat, Luna requires a main checkout and uses its
 declarations. Codex picks the destination and uses the main checkout's
 keys. Luna grants no additional folder trust there. On resume the known
-rollout folder must match the launch folder. The log records the grant
+rollout folder must match the launch folder. A pin from a new isolated chat
+includes the main checkout identity. For that chat alone, the account's
+saved worktree can be outside the roots if Git still registers it to that
+same main checkout under a trusted root. Only hooks redirected to trusted
+main sources can use the exception. The log records the grant
 count for a new worktree and reasons for withholding grants.
 Held directory handles and relative opens refuse links and junctions while
 reading the source. Each grant binds Codex's effective source key, event and
@@ -324,7 +328,9 @@ the app-server command line for each turn and returns the skipped hooks from
 its first launch plan. Luna pins the first set of keys and hashes in the
 chat's private ties or the helper's specification. The pin also keeps
 up to 64 digests of key and hash pairs that exceeded the 8192-byte limit
-so the helper's first recheck can report the size limit accurately.
+so the helper's first recheck can report the size limit accurately. If
+more were dropped, the pin records truncation and later unrecognized
+handlers get a general omission reason.
 Those digests confer no trust. Promotion transfers the
 helper's set before its pane can start. Each later process can use only the
 initial keys and hashes that still match, and changed declarations appear as
