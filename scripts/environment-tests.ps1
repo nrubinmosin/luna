@@ -249,7 +249,7 @@ function Invoke-Switch {
             $nativePid = @(Native-Fakes)[0]
         }
         Drive @('panel settings')
-        Expect-Drive 'environment state' 'environment Some.* Up'
+        Expect-Drive 'environment state' 'environment Some.*\) Up error'
         if ($Case -cne 'Update') { Drive @("environment create $name") }
         Until 'Settings-created environment' {
             if (-not (Test-Path -LiteralPath $registry)) { return $false }
@@ -284,14 +284,14 @@ function Invoke-Switch {
         }
         Drive @("environment attach $name")
         if ($Case -ceq 'EndToEnd') {
-            try { Expect-Drive 'environment state' 'active_id: Some.* Up' 30 } catch {
+            try { Expect-Drive 'environment state' 'active_id: Some.*\) Up error' 30 } catch {
                 # Retry only the named idle fixture, and retain the driver's
                 # concrete error if the guest cannot complete admission.
                 if ((Driver @('status', $entry.record.id)).welcome.sessions -ne 0) { throw }
                 Drive @("environment attach $name")
-                Expect-Drive 'environment state' 'active_id: Some.* Up' 30
+                Expect-Drive 'environment state' 'active_id: Some.*\) Up error' 30
             }
-        } else { Expect-Drive 'environment state' 'active_id: Some.* Up' }
+        } else { Expect-Drive 'environment state' 'active_id: Some.*\) Up error' }
         Drive @('panel close')
         Start-Chat "$root/work" 1
         Until 'first guest fake' { @(Guest-Fakes $id).Count -eq 1 }
@@ -307,7 +307,7 @@ function Invoke-Switch {
 
         if ($Case -in 'Update', 'EndToEnd') {
             Drive @('panel settings')
-            Expect-Drive 'environment state' 'offered_digest: Some.* Up'
+            Expect-Drive 'environment state' 'offered_digest: Some.*\) Up error'
             Drive @("environment update $name")
             Expect-Drive 'environment state' 'still has work running' 120
             if ((Checkpoint).record.containerId -cne $id -or ((@(Guest-Fakes $id) -join ',') -cne $guestPids)) {
@@ -320,9 +320,9 @@ function Invoke-Switch {
             Until 'second guest fake to exit' { @(Guest-Fakes $id).Count -eq 0 }
             if ($Case -ceq 'EndToEnd') { Assert-AcceptanceExit }
             Drive @('panel settings', 'environment attach this-pc')
-            Expect-Drive 'environment state' 'active_id: None.* Up'
+            Expect-Drive 'environment state' 'active_id: None.*\) Up error'
             Drive @('panel close', 'panel settings')
-            Expect-Drive 'environment state' 'offered_digest: Some.* Up'
+            Expect-Drive 'environment state' 'offered_digest: Some.*\) Up error'
             $interrupt = Join-Path $assetDir 'update-fault.txt'
             $failurePoints = if ($Case -ceq 'Update') { 'after-create', 'failed-handshake' } else { @() }
             foreach ($point in $failurePoints) {
@@ -379,7 +379,7 @@ function Invoke-Switch {
                 Record-Acceptance 'recreatedWithSameVolume' @{ container = $after; image = $updateImageId }
             }
             Drive @("environment attach $name")
-            Expect-Drive 'environment state' 'active_id: Some.* Up'
+            Expect-Drive 'environment state' 'active_id: Some.*\) Up error'
             # Restoring the saved board can resume its visible fake. End
             # it through the pane before asking cleanup to remove anything.
             Drive @('panel close')
@@ -391,13 +391,13 @@ function Invoke-Switch {
             if ($Case -ceq 'EndToEnd') {
                 Record-Acceptance 'cleanReplacementAttachment'
                 Drive @('panel settings', 'environment attach this-pc')
-                Expect-Drive 'environment state' 'active_id: None.* Up'
+                Expect-Drive 'environment state' 'active_id: None.*\) Up error'
                 Drive @('panel close', 'panel settings')
-                Expect-Drive 'environment state' 'status: "Running".* Up'
+                Expect-Drive 'environment state' 'status: "Running".*\) Up error'
                 foreach ($action in 'stop', 'start', 'stop') {
                     Drive @("environment $action $name")
                     $expected = if ($action -ceq 'start') { 'Running' } else { 'Stopped' }
-                    Expect-Drive 'environment state' ('status: "' + $expected + '".* Up') 120
+                    Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error') 120
                     $observed = Assert-Container $after $entry.record.id 'container' $updateImageId
                     if ($observed.State.Running -ne ($action -ceq 'start')) { throw "Container state after $action did not match Settings" }
                 }
@@ -407,7 +407,7 @@ function Invoke-Switch {
                 Drive @("environment remove $name")
                 Expect-Drive 'dialogs' 'environment-remove up'
                 Drive @('environment-confirm yes')
-                Expect-Drive 'environment state' 'environments: \[\].* Up' 120
+                Expect-Drive 'environment state' 'environments: \[\].*\) Up error' 120
                 Assert-Engine
                 if ((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -ne 0 -or
                     (Test-Path -LiteralPath $workspace) -or
@@ -425,7 +425,7 @@ function Invoke-Switch {
         }
 
         Drive @('panel settings', 'environment attach this-pc')
-        Expect-Drive 'environment state' 'active_id: None.* Up'
+        Expect-Drive 'environment state' 'active_id: None.*\) Up error'
         Expect-Drive 'dump' 'chats 1 folders 1'
         if ((@(Native-Fakes) -join ',') -cne "$nativePid") { throw 'Native session was replaced during the switch' }
         if ((@(Guest-Fakes $id) -join ',') -cne $guestPids) { throw 'Guest fakes were replaced when detached' }
@@ -436,18 +436,18 @@ function Invoke-Switch {
         }
         $canceled = [Diagnostics.Stopwatch]::StartNew()
         Drive @('environment attach this-pc')
-        Expect-Drive 'environment state' 'active_id: None.* Up'
+        Expect-Drive 'environment state' 'active_id: None.*\) Up error'
         if ($canceled.Elapsed.TotalSeconds -ge 8) { throw 'This PC waited for the pending guest hello' }
         foreach ($faultKind in 'absent', 'slow', 'eof') {
             [IO.File]::WriteAllText($fault, $faultKind)
             Drive @("environment attach $name")
             Expect-Drive 'environment state' 'active_id: Some.* Down'
             Drive @('environment attach this-pc')
-            Expect-Drive 'environment state' 'active_id: None.* Up'
+            Expect-Drive 'environment state' 'active_id: None.*\) Up error'
         }
         [IO.File]::WriteAllText($fault, '')
         Drive @("environment attach $name")
-        Expect-Drive 'environment state' 'active_id: Some.* Up'
+        Expect-Drive 'environment state' 'active_id: Some.*\) Up error'
         Expect-Drive 'dump' 'chats 2 folders 1'
         $again = (Driver @('status', $entry.record.id)).welcome
         if ($again.pid -ne $guestBefore.pid -or $again.started -ne $guestBefore.started -or $again.sessions -ne 2 -or
@@ -459,21 +459,21 @@ function Invoke-Switch {
         try {
             [IO.File]::WriteAllText($registry, 'unreadable registry fixture')
             Drive @('panel close', 'panel settings')
-            Expect-Drive 'environment state' 'active_id: Some.*registry_error: Some.* Up'
+            Expect-Drive 'environment state' 'active_id: Some.*registry_error: Some.*\) Up error'
             Drive @('environment attach this-pc')
-            Expect-Drive 'environment state' 'active_id: None.*registry_error: Some.* Up'
+            Expect-Drive 'environment state' 'active_id: None.*registry_error: Some.*\) Up error'
         } finally {
             [IO.File]::WriteAllBytes($registry, $registryBytes)
         }
         Drive @('panel close', 'panel settings', "environment attach $name")
-        Expect-Drive 'environment state' 'active_id: Some.* Up'
+        Expect-Drive 'environment state' 'active_id: Some.*\) Up error'
 
         Drive @('panel close', 'put 1 1', 'focus 1', 'text exit', 'keys enter')
         Until 'first guest fake to exit' { @(Guest-Fakes $id).Count -eq 1 }
         Drive @('put 1 2', 'focus 1', 'text exit', 'keys enter')
         Until 'second guest fake to exit' { @(Guest-Fakes $id).Count -eq 0 }
         Drive @('panel settings', 'environment attach this-pc')
-        Expect-Drive 'environment state' 'active_id: None.* Up'
+        Expect-Drive 'environment state' 'active_id: None.*\) Up error'
         Drive @('panel close', 'put 1 1', 'focus 1', 'text exit', 'keys enter')
         Until 'native fake to exit' { @(Native-Fakes).Count -eq 0 }
         Drive @('quit')

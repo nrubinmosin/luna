@@ -222,7 +222,7 @@ function Invoke-AcceptanceChats {
         (Test-Path -LiteralPath $log) -and (Select-String -Quiet -LiteralPath $log -SimpleMatch 'closed selected relay fixture')
     }
     [IO.File]::WriteAllText($fault, '')
-    Expect-Drive 'environment state' 'active_id: Some.* Up' 60
+    Expect-Drive 'environment state' 'active_id: Some.*\) Up error' 60
     Drive @('panel close')
     $reconnected = (Driver @('status', $entry.record.id)).welcome
     if ($reconnected.pid -ne $guestBefore.pid -or $reconnected.started -ne $guestBefore.started -or $reconnected.sessions -ne 2) {
@@ -244,7 +244,7 @@ function Invoke-AcceptanceChats {
     Record-Acceptance 'relayRepaintedAndAcceptedInput'
 
     Drive @('panel settings', 'environment attach this-pc')
-    Expect-Drive 'environment state' 'active_id: None.* Up'
+    Expect-Drive 'environment state' 'active_id: None.*\) Up error'
     Expect-Drive 'dump' 'chats 0 folders 0'
     foreach ($marker in $markers) {
         Expect-Drive "term-marker $marker" "term-marker $([regex]::Escape($marker)) present false"
@@ -254,7 +254,7 @@ function Invoke-AcceptanceChats {
         Expect-Drive "term-visible $marker" "term-visible $([regex]::Escape($marker)) present false"
     }
     Drive @("environment attach $name")
-    Expect-Drive 'environment state' 'active_id: Some.* Up'
+    Expect-Drive 'environment state' 'active_id: Some.*\) Up error'
     Expect-Drive 'dump' "$seats.*chats 2 folders 1"
     Drive @('panel close')
     $again = (Driver @('status', $entry.record.id)).welcome
@@ -293,7 +293,7 @@ function Assert-AcceptanceExit {
 
 function Invoke-ProviderProbe {
     Drive @("environment attach $name")
-    Expect-Drive 'environment state' 'active_id: Some.* Up'
+    Expect-Drive 'environment state' 'active_id: Some.*\) Up error'
     Write-Host "Use the disposable Luna Test window only. Its selected environment is $name."
     Write-Host 'In Menu > Accounts, create a Claude account named acceptance-claude and a Codex account named acceptance-codex. Do not copy or sync any account.'
     Write-Host 'Finish Claude sign-in yourself. Let the Codex Sign in pane finish installing Codex, then close that pane when it offers browser login.'

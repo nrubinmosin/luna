@@ -81,6 +81,14 @@ $cleanup = [Collections.Generic.List[string]]::new()
 $retainedVolumes = [Collections.Generic.List[string]]::new()
 $retainedImages = [Collections.Generic.List[string]]::new()
 
+& {
+    Set-StrictMode -Version Latest
+    $evidence = @{ assertions = [ordered]@{} }
+    Must-Refuse { Remove-ManagementFixtures } 'invalid checkpoint'
+    $evidence.assertions.confirmedRemoval = $true
+    Remove-ManagementFixtures
+}
+
 Must-Refuse { Invoke-FixtureCleanup } 'invalid checkpoint'
 foreach ($expected in "container rm -f $registryContainer", "image rm --no-prune $registryImage", "image rm --no-prune $imageId") {
     if ($calls -cnotcontains $expected) { throw "Fault prevented independent cleanup: $expected" }
