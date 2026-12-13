@@ -23,8 +23,11 @@ function Assert-EnvImageDigest([string]$Digest) {
 function Get-EnvImageDigest([string]$MetadataPath) {
     $meta = Get-Content -LiteralPath $MetadataPath -Raw | ConvertFrom-Json -AsHashtable
     $digest = $meta['containerimage.digest']
-    Assert-EnvImageDigest $digest
     $descriptor = $meta['containerimage.descriptor']
+    if ($null -eq $descriptor) {
+        throw "Buildx exported no manifest descriptor. Docker's classic image store can cause this. Enable the containerd image store (see docs/releasing.md)."
+    }
+    Assert-EnvImageDigest $digest
     if ($descriptor.digest -cne $digest -or $descriptor.mediaType -cnotin $EnvImageMediaTypes) {
         throw 'Buildx did not export a single platform manifest'
     }

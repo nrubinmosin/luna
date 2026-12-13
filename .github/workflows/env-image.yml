@@ -65,6 +65,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The classic store exports an image ID without the manifest
+      # descriptor that Get-EnvImageDigest requires for --load.
+      - &image-store
+        name: Enable the containerd image store
+        shell: bash
+        run: |
+          docker info --format 'Initial store: {{.Driver}} {{json .DriverStatus}}'
+          config=/etc/docker/daemon.json
+          if ! sudo test -f "$config"; then
+            echo '{}' | sudo tee "$config" >/dev/null
+          fi
+          sudo jq '.features["containerd-snapshotter"] = true' "$config" > "$RUNNER_TEMP/daemon.json"
+          sudo install -m 644 "$RUNNER_TEMP/daemon.json" "$config"
+          sudo systemctl restart docker
+          docker info --format '{{json .DriverStatus}}' | grep -F io.containerd.snapshotter.v1
       - env:
           GH_TOKEN: ${{ github.token }}
           MIN_LUNA: ${{ needs.verify.outputs.min-luna }}
@@ -84,6 +99,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *image-store
       - env:
           MIN_LUNA: ${{ needs.verify.outputs.min-luna }}
         run: ./scripts/env-image-dry-run.ps1 -Out $env:RUNNER_TEMP -MinLuna $env:MIN_LUNA -RecipeOnly
