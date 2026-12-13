@@ -549,8 +549,10 @@ records the Luna ID even on a keyed send's replay.
 the background session, Claude Code's live registry or the name of Codex's
 rollout. This happens outside the agent registry lock. After a Codex
 thread switch the old rollout still tracks the transcript. The chat
-has no CLI ID for lookup until the new thread has a rollout. A confirmed
-subagent view keeps the chat's own thread ID.
+has no CLI ID for lookup until the new thread has a rollout. A subagent
+view keeps the chat's ID only when the subagent names that thread as its
+parent. When Claude Code announces a switch in `SessionStart`, lookup
+waits for the live registry to confirm the announced ID.
 The tool works with the resulting Luna ID
 throughout, including a wait's scope checks and a report acknowledgment.
 

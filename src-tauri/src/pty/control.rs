@@ -1532,6 +1532,7 @@ pub(super) mod tests {
             codex_compaction: None,
             resume: None,
             claude_thread: None,
+            pending_claude_id: None,
             // The account the tests' starts ask for (`start`).
             account_path: "acc".into(),
             account_dir: None,
@@ -1686,6 +1687,42 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_claude_chat_has_no_cli_id_until_the_registry_confirms_a_resume() {
+        use crate::agents::{observe_claude_switch, resolve_session, SessionTarget};
+        let dir = scratch("claude-cli-id");
+        let account = dir.to_str().unwrap();
+        let id = "claude-cli-id";
+        let old = "936d201e-3c84-4db4-b655-533bde7df711";
+        let new = "b0516ac8-a23a-41a5-99cc-147c37d66acf";
+        let pid = std::process::id();
+        let registry = dir.join("sessions");
+        std::fs::create_dir(&registry).unwrap();
+        let publish = |thread: &str, name: &str| {
+            let entry = serde_json::json!({ "cwd": account, "sessionId": thread, "entrypoint": "cli", "pid": pid, "name": name });
+            std::fs::write(registry.join(format!("{pid}.json")), entry.to_string()).unwrap();
+        };
+        publish(old, "old");
+        let (mut session, quit) = fake_session_built(id, account, true, None, Box::new(|_, _, _| {}));
+        session.pid = Some(pid);
+        session.account_path = account.into();
+        manager().sessions.lock().unwrap().insert(id.into(), session);
+        crate::agents::register(id, Provider::Claude, account, account, None, false, serde_json::json!({}));
+        let resolve = |thread| resolve_session(id, thread, None, SessionTarget::Metadata);
+        assert_eq!(resolve(old).unwrap(), id);
+        observe_claude_switch(id, new);
+        for thread in [old, new] {
+            assert!(resolve(thread).unwrap_err().contains("unknown session"));
+        }
+        publish(new, "resumed");
+        assert_eq!(resolve(new).unwrap(), id);
+        assert!(resolve(old).is_err());
+        quit.store(true, Ordering::SeqCst);
+        manager().sessions.lock().unwrap().remove(id);
+        crate::agents::forget(id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_codex_chat_has_no_cli_id_while_its_new_rollout_is_pending() {
         use crate::agents::{resolve_session, SessionTarget};
         use crate::codex::session::{cli_rollout_for_test, rollout_for, Live};
@@ -1707,6 +1744,16 @@ pub(super) mod tests {
         crate::agents::register(id, Provider::Codex, account, account, None, false, serde_json::json!({}));
         let resolve = |thread| resolve_session(id, thread, None, SessionTarget::Metadata);
         assert_eq!(resolve(old).unwrap(), id);
+        let path = cli_rollout_for_test(&dir, now, kid);
+        let source = serde_json::json!({ "subagent": { "thread_spawn": { "parent_thread_id": new } } });
+        std::fs::write(path, serde_json::json!({ "type": "session_meta", "payload": { "source": source } }).to_string()).unwrap();
+        // The title passes through the new thread without a lookup before
+        // showing its subagent. The retained rollout belongs to neither.
+        title(new);
+        title(kid);
+        for thread in [old, new, kid] {
+            assert!(resolve(thread).unwrap_err().contains("unknown session"));
+        }
         title(new);
         let live = Live { chat_id: id, cwd: account, spawned_at_ms: now.into(), resume: None, account_path: account };
         assert_eq!(rollout_for(&live), Some(old_path));
@@ -1716,9 +1763,6 @@ pub(super) mod tests {
         cli_rollout_for_test(&dir, now, new);
         assert_eq!(resolve(new).unwrap(), id);
         assert!(resolve(old).is_err());
-        let path = cli_rollout_for_test(&dir, now, kid);
-        let source = serde_json::json!({ "subagent": { "thread_spawn": { "parent_thread_id": new } } });
-        std::fs::write(path, serde_json::json!({ "type": "session_meta", "payload": { "source": source } }).to_string()).unwrap();
         title(kid);
         assert_eq!(resolve(new).unwrap(), id);
         assert!(resolve(kid).is_err());

@@ -988,11 +988,14 @@ For get, send, message list, report get and wait, `resolve_session`
 session ID and again before naming any matches. Out-of-reach CLI IDs stay
 unknown. The same tool checks below apply to the resolved Luna ID.
 List searches only the selected rows for a CLI ID prefix and returns all
-matches in reach. An unconfirmed Codex thread switch makes the old ID
-unavailable for targeting. The call log uses the resolved Luna ID, including
-on a keyed replay. Tests in `mcp/dispatch.rs` cover ambiguous targets,
-replays and IDs outside the caller's reach. `pty/control.rs` covers the
-interval before a new thread's rollout exists.
+matches in reach. A Codex subagent view must name the retained thread as
+its parent. Claude Code's `SessionStart` can suppress an old ID but cannot
+establish a new one without registry confirmation. The call log uses the
+resolved Luna ID, including on a keyed replay. Tests in `mcp/dispatch.rs`
+cover ambiguous targets, replays and IDs outside the caller's reach.
+`pty/control.rs` covers the
+intervals before a new thread's rollout exists and before the Claude Code
+registry confirms a resume.
 
 | Tool | May target | Check | Tested |
 | --- | --- | --- | --- |

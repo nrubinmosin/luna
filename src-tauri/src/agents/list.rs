@@ -184,11 +184,10 @@ fn group_asked(group: Option<&Value>, mine: Option<u32>) -> Result<Option<u32>, 
 /// The same id as diagnostics, without reading a transcript for its title or model.
 fn cli_session_id(id: &str) -> Option<String> {
     crate::background::session_id(id).or_else(|| {
-        let p = crate::pty::manager().probe(id)?;
+        let pty = crate::pty::manager();
+        let p = pty.probe(id)?;
         match p.provider {
-            Provider::Claude => {
-                crate::claude::session::conversation_id(p.pid, p.resume.as_deref(), &p.cwd, p.spawned_at_ms, &p.account_path)
-            }
+            Provider::Claude => pty.claude_conversation_id(&p),
             Provider::Codex => crate::codex::session::current_thread_id(&crate::codex::session::Live {
                 chat_id: id,
                 cwd: &p.cwd,

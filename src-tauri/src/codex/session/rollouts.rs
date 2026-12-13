@@ -298,7 +298,9 @@ pub(crate) fn current_thread_id(live: &Live) -> Option<String> {
     if let Some(title) = crate::pty::manager().codex_thread(live.chat_id) {
         if !id.starts_with(&title) {
             let shown = thread_file(live.account_path, &title)?;
-            spawned_by(&first_line(&shown)?)?;
+            if spawned_by(&first_line(&shown)?)? != id {
+                return None;
+            }
         }
     }
     Some(id)

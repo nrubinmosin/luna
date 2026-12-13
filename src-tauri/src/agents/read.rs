@@ -110,11 +110,11 @@ pub(crate) fn observe_transcript(id: &str) {
 /// transcript. Remember the offset, and use it only if the registry later
 /// confirms that same file. The hook supplies an ID, never a path to read.
 pub(crate) fn observe_claude_switch(id: &str, session: &str) {
-    if session.len() != 36 {
+    if session.len() != 36 || !session.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
         return;
     }
     let pty = crate::pty::manager();
-    let Some(chat) = pty.probe(id).filter(|chat| chat.provider == Provider::Claude) else { return };
+    let Some(chat) = pty.claude_switch(id, session) else { return };
     if let Some(path) = crate::claude::session::find_transcript(&chat.account_path, session) {
         remember_destination(id, path);
     }
