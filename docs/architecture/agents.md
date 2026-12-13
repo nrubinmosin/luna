@@ -537,7 +537,16 @@ Invariants:
 `luna_session_list` returns `me` and rows with `id`, `name`, `state`, `turnsEnded`
 and `askId` when available. `parent` names an owner other than the caller.
 The page includes `nextCursor` and unknown IDs when applicable.
-Filters still read the registry fields before checking state and paging.
+After the registry filters, `q` also matches the first eight or more
+characters of a CLI session ID. Ambiguity is checked before paging.
+
+For the singular `id` of get, send, message list, report get and wait,
+`mcp/dispatch.rs` keeps an exact Luna ID or resolves a full CLI ID once
+per call. `agents/list.rs` reads the current ID as diagnostics does, from
+the background session, Claude Code's live registry or the name of Codex's
+rollout. This happens outside the agent registry lock. Both CLIs can
+switch conversations in place. The tool works with the resulting Luna ID
+throughout, including a wait's scope checks and a report acknowledgment.
 
 `luna_session_get` returns identity, state, `turnsEnded`, and the caller-visible
 task and full ask. `include` requests extra fields by group. `settings` adds

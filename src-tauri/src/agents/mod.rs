@@ -56,8 +56,8 @@ pub use held::held_count;
 pub(crate) fn caller_worktree_for_test(caller: &str) -> Option<String> {
     spawn::folder::caller_worktree(caller)
 }
-pub(crate) use list::session_properties;
 pub use list::{account_get, account_list, session_get, session_list, SessionQuery};
+pub(crate) use list::{resolve_session, session_properties, SessionTarget};
 pub use lost::undelivered_left;
 pub(crate) use notifier::places_pending;
 pub use notifier::{notify, NOTICE_TAG};

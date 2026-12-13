@@ -1640,6 +1640,9 @@ pub(super) mod tests {
         let get = || crate::agents::session_get(id, id, false, &["diagnostics".into()]).unwrap()["context"].clone();
         let context = get();
         let pane = serde_json::to_value(super::super::probe::session_meta(id, account.to_string())).unwrap();
+        let copied = pane["sessionId"].as_str().unwrap();
+        assert_eq!(copied, resume);
+        assert_eq!(crate::agents::resolve_session(id, copied, None, crate::agents::SessionTarget::Metadata).unwrap(), id);
         alive.store(false, Ordering::SeqCst);
         assert!(pty.compaction_launch(id, None).is_none());
         assert_eq!(get()["basis"], "model");

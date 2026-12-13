@@ -24,7 +24,12 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
 - `luna_session_list` rows have `id`, `name`, `state`, `turnsEnded` and `askId` where available, plus `parent` if different from you.
   Yours by default; `scope: "all"` lists every session; `ids` selects sessions. Filter by
   state, provider, account, group (I = 1, or `"mine"`) or q (name, folder, account, id).
+  `q` also matches a CLI session id, whole or a prefix of at least 8 characters.
   Pass `nextCursor` as `cursor` for the next page (50 rows by default).
+- The id a person copies from a chat ("Copy ID") is the CLI's own session id.
+  `luna_session_get`, `luna_session_send`, `luna_message_list`, `luna_report_get` and
+  `luna_session_wait` accept a full CLI session id in place of Luna's own `id`.
+  For `ids` use Luna's ids. The tools refuse an ambiguous id and name the Luna ids.
 - `luna_session_get` adds provider, account, parent, task and the full ask. Request extra
   fields with `include` (a list): `settings` (effective flags and constraints), `paths`
   (folder, cwd if different, transcript), `diagnostics` (group, CLI/session IDs, turn and
@@ -106,6 +111,8 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
 - `budgetPct` and `budgetTokens` are ignored.
 
 ## Getting the answer
+- `luna_message_list`, `luna_report_get` and `luna_session_wait` accept a full CLI session id
+  ("Copy ID") in place of Luna's own `id`. For `ids` use Luna's ids.
 - End your turn for a Luna notice or wait. Short replies are quoted. `Report <path>:1–N` locates
   the report in the full file, with a first-line preview on success. Headers give the count
   and latest `#N (key)`. An extra #N labels an older preview; `[unmatched]` means no ordinary prompt matched.
@@ -126,6 +133,7 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
   finished answer. Follow cursors for cut messages. Requests before collection share the answer.
 
 ## Answering and steering
+- `luna_session_send` accepts a full CLI session id ("Copy ID") in place of Luna's own `id`.
 - A session in state `question` or `waiting` has an `ask`: the questions with their options, or
   the tool up for permission (`luna_session_get`; its row has the `askId`). A permission's
   `detail` is one field of the call (the command, path or URL), not all of it: a Write's content,

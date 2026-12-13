@@ -4,7 +4,7 @@
 use crate::agents::admission::refuse_luna;
 use crate::agents::ask::state_of;
 use crate::agents::read::transcript_path;
-use crate::agents::registry::{descendants, is_descendant, is_dev, is_self, persons_chat_in, reg, scope_all, Registry};
+use crate::agents::registry::{descendants, is_descendant, is_dev, is_self, persons_chat_in, reg, scope_all_in, write_reach, Registry};
 use crate::agents::spawn::account::allowed_account_dirs;
 use crate::agents::spawn::places;
 use crate::agents::teardown::{unread_until, AUTO_DELETE_IDLE_MS};
@@ -98,8 +98,7 @@ fn chat_signs_at(
 }
 
 /// What `luna_session_list` is asked: whose sessions, which of them, how many.
-/// Each filter is applied before anything is read off a session but the
-/// registry: the state, the one filter that needs a look, comes after the rest.
+/// Check the registry filters before looking up CLI ids or reading state.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionQuery {
@@ -112,7 +111,7 @@ pub struct SessionQuery {
     pub account: Option<String>,
     /// A window group, 1-based as the title bar counts (I = 1), or `mine`.
     pub group: Option<Value>,
-    /// Text in the name, folder, account or id, any case.
+    /// Text in the name, folder, account or id, or a CLI id prefix, any case.
     pub q: Option<String>,
     pub limit: Option<usize>,
     /// Where the page before ended (`nextCursor`).
@@ -155,17 +154,14 @@ pub struct SessionPage {
     pub unknown: Vec<String>,
 }
 
+fn can_name(r: &Registry, caller: &str, id: &str) -> bool {
+    persons_chat_in(r, caller) || is_self(r, caller, id) || is_descendant(r, caller, id)
+}
+
 /// A helper names only itself and the sessions under it (`persons_chat_in`):
 /// asked for others by id, it is refused, naming them.
 fn ids_in_reach(r: &Registry, caller: &str, ids: &[String]) -> Result<(), String> {
-    if persons_chat_in(r, caller) {
-        return Ok(());
-    }
-    let past: Vec<&str> = ids
-        .iter()
-        .filter(|id| !is_self(r, caller, id) && r.known.contains_key(*id) && !is_descendant(r, caller, id))
-        .map(String::as_str)
-        .collect();
+    let past: Vec<&str> = ids.iter().filter(|id| r.known.contains_key(*id) && !can_name(r, caller, id)).map(String::as_str).collect();
     if past.is_empty() {
         return Ok(());
     }
@@ -185,9 +181,77 @@ fn group_asked(group: Option<&Value>, mine: Option<u32>) -> Result<Option<u32>, 
         .ok_or_else(|| format!("group {v} is neither a number from 1 nor \"mine\""))
 }
 
+/// The same id as diagnostics, without reading a transcript for its title or model.
+fn cli_session_id(id: &str) -> Option<String> {
+    crate::background::session_id(id).or_else(|| {
+        let p = crate::pty::manager().probe(id)?;
+        match p.provider {
+            Provider::Claude => {
+                crate::claude::session::conversation_id(p.pid, p.resume.as_deref(), &p.cwd, p.spawned_at_ms, &p.account_path)
+            }
+            Provider::Codex => {
+                let path = crate::codex::session::rollout_for(&crate::codex::session::Live {
+                    chat_id: id,
+                    cwd: &p.cwd,
+                    spawned_at_ms: p.spawned_at_ms,
+                    resume: p.resume.as_deref(),
+                    account_path: &p.account_path,
+                })?;
+                crate::codex::session::parse_name(path.file_name()?.to_str()?).map(|(_, id)| id)
+            }
+        }
+    })
+}
+
+fn unique_match(mut ids: Vec<String>) -> Result<Option<String>, String> {
+    if ids.len() > 1 {
+        ids.sort_unstable();
+        return Err(format!("ambiguous CLI session id; use one of these Luna ids: {}", ids.join(", ")));
+    }
+    Ok(ids.pop())
+}
+
+pub(crate) enum SessionTarget {
+    Metadata,
+    Read,
+    Send,
+}
+
+/// Resolve once, before the tool checks the Luna id as usual. Even the list
+/// of alternatives in an ambiguity error must stay within the tool's reach.
+pub(crate) fn resolve_session(caller: &str, id: &str, scope: Option<&str>, target: SessionTarget) -> Result<String, String> {
+    let reachable = |r: &Registry, key: &str, all: bool| {
+        if is_dev(key) && !is_dev(caller) {
+            return false;
+        }
+        match target {
+            SessionTarget::Metadata => can_name(r, caller, key),
+            SessionTarget::Read | SessionTarget::Send => {
+                key != caller
+                    && (all || is_descendant(r, caller, key))
+                    && (!matches!(target, SessionTarget::Send) || write_reach(r, caller, key).is_ok())
+            }
+        }
+    };
+    let mut ids: Vec<_> = {
+        let r = reg().lock().unwrap_or_else(|e| e.into_inner());
+        if r.known.contains_key(id) {
+            return Ok(id.to_owned());
+        }
+        let all = scope_all_in(&r, caller, scope)?;
+        r.known.keys().filter(|key| reachable(&r, key, all)).cloned().collect()
+    };
+    // Both CLIs can switch conversations in place. Look up the current one
+    // outside the registry lock, then check ownership again after the I/O.
+    ids.retain(|key| cli_session_id(key).is_some_and(|cli| !cli.is_empty() && cli == id));
+    let r = reg().lock().unwrap_or_else(|e| e.into_inner());
+    let all = scope_all_in(&r, caller, scope)?;
+    ids.retain(|key| r.known.contains_key(key) && reachable(&r, key, all));
+    unique_match(ids)?.ok_or_else(|| format!("unknown session {id}; luna_session_list lists them"))
+}
+
 /// List the caller's sessions, every session with scope "all", or the requested ids.
 pub fn session_list(caller: &str, q: &SessionQuery) -> Result<SessionPage, String> {
-    let all = scope_all(caller, q.scope.as_deref())?;
     let limit = q.limit.unwrap_or(PAGE).clamp(1, PAGE_MAX);
     let from: usize = match q.cursor.as_deref() {
         None | Some("") => 0,
@@ -197,6 +261,7 @@ pub fn session_list(caller: &str, q: &SessionQuery) -> Result<SessionPage, Strin
     let mut unknown = Vec::new();
     let rows: Vec<_> = {
         let r = reg().lock().unwrap_or_else(|e| e.into_inner());
+        let all = scope_all_in(&r, caller, q.scope.as_deref())?;
         let group = group_asked(q.group.as_ref(), r.groups.get(caller).map(|g| g + 1))?;
         ids_in_reach(&r, caller, q.ids.as_deref().unwrap_or_default())?;
         let visible = |id: &str| !is_dev(id) || is_dev(caller);
@@ -227,19 +292,39 @@ pub fn session_list(caller: &str, q: &SessionQuery) -> Result<SessionPage, Strin
                 let name = r.names.get(&id).cloned().unwrap_or_default();
                 let keep = q.provider.as_deref().is_none_or(|p| k.provider.as_str() == p)
                     && q.account.as_deref().is_none_or(|a| k.account == a)
-                    && group.is_none_or(|g| r.groups.get(&id).map(|x| x + 1) == Some(g))
-                    && text.as_deref().is_none_or(|t| [&name, &k.folder, &k.account, &id].iter().any(|f| f.to_lowercase().contains(t)));
+                    && group.is_none_or(|g| r.groups.get(&id).map(|x| x + 1) == Some(g));
                 if !keep {
                     return None;
                 }
                 let told = all || is_self(&r, caller, &id) || is_descendant(&r, caller, &id);
                 let parent = k.parent.as_ref().filter(|p| p.as_str() != caller).cloned();
-                Some((id, name, parent, told))
+                let found =
+                    text.as_deref().is_none_or(|t| [&name, &k.folder, &k.account, &id].iter().any(|f| f.to_lowercase().contains(t)));
+                Some((id, name, parent, told, found))
             })
             .collect()
     };
+    // Check the whole selection before paging. Ordinary text can match many rows.
+    let mut cli = Vec::new();
+    if let Some(prefix) = text.as_deref().filter(|t| t.chars().count() >= 8) {
+        for (id, ..) in &rows {
+            if cli_session_id(id).is_some_and(|s| s.to_lowercase().starts_with(prefix)) {
+                cli.push(id.clone());
+            }
+        }
+        let r = reg().lock().unwrap_or_else(|e| e.into_inner());
+        let all = scope_all_in(&r, caller, q.scope.as_deref())?;
+        cli.retain(|id| {
+            let visible = if q.ids.is_some() { can_name(&r, caller, id) } else { all || is_descendant(&r, caller, id) };
+            visible && r.known.contains_key(id)
+        });
+    }
+    let cli = unique_match(cli)?;
     let wanted = q.state.as_ref().filter(|s| !s.is_empty());
-    let mut matched = rows.into_iter().filter_map(|(id, name, parent, told)| {
+    let mut matched = rows.into_iter().filter_map(|(id, name, parent, told, found)| {
+        if !found && cli.as_ref() != Some(&id) {
+            return None;
+        }
         let (state, ask) = state_of(&id);
         if wanted.is_some_and(|w| !w.iter().any(|s| s == state)) {
             return None;
@@ -327,9 +412,7 @@ pub fn session_get(caller: &str, id: &str, all: bool, include: &[String]) -> Res
         if let Some(until) = left {
             out.insert("deletesInMin".into(), json!(until.saturating_sub(now_ms()).div_ceil(60_000)));
         }
-        if let Some(session_id) =
-            crate::background::session_id(id).or_else(|| pty.probe(id).as_ref().and_then(disk_meta).and_then(|m| m.session_id))
-        {
+        if let Some(session_id) = cli_session_id(id) {
             out.insert("sessionId".into(), json!(session_id));
         }
         if let Some(version) = crate::cli::session_version(id) {

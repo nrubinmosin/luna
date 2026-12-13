@@ -335,8 +335,24 @@ pub(super) fn key_held(caller: &str, key: &str) -> bool {
 
 /// The tool itself, its arguments checked.
 fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
-    let id = a["id"].as_str().unwrap_or("").to_string();
+    use agents::SessionTarget;
+
+    let id = a["id"].as_str().unwrap_or("");
     let scope = a["scope"].as_str();
+    let target = match name {
+        "luna_session_get" => Some(SessionTarget::Metadata),
+        "luna_session_send" => Some(SessionTarget::Send),
+        "luna_message_list" | "luna_report_get" => Some(SessionTarget::Read),
+        "luna_session_wait" if a["ids"].is_null() => Some(SessionTarget::Read),
+        _ => None,
+    };
+    let id = match target {
+        Some(target) => match agents::resolve_session(caller, id, scope, target) {
+            Ok(id) => id,
+            Err(e) => return failure(e),
+        },
+        None => id.to_owned(),
+    };
     let out: Result<Value, String> = match name {
         "luna_session_list" => serde_json::from_value::<agents::SessionQuery>(a.clone())
             .map_err(|e| format!("bad arguments: {e}"))
@@ -732,6 +748,88 @@ mod tests {
         let r = act(caller, tool, a, &Call::new());
         assert_eq!(r["isError"], true, "{a}: {r}");
         r["content"][0]["text"].as_str().unwrap_or("").to_owned()
+    }
+
+    #[test]
+    fn cli_session_ids_find_both_providers_and_refuse_ambiguous_matches() {
+        use crate::background;
+        use crate::provider::Provider;
+        let caller = "cli-parent";
+        let claude = "0874ce07-3859-4a85-8712-c49823fe31f0";
+        let codex = "019bcffa-40be-7211-aca7-c86310ddaf41";
+        agents::register(caller, Provider::Claude, "C:/p", "C:/acc/one", None, true, json!({}));
+        background::idle_for_test(caller, Provider::Claude, 1, false);
+        let call = |tool: &str, args: Value| {
+            let r = act(caller, tool, &args, &Call::new());
+            assert_ne!(r["isError"], true, "{tool}: {r}");
+            serde_json::from_str::<Value>(r["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let list = |q: &str| call("luna_session_list", json!({ "q": q }));
+        for (id, provider, cli) in [("cli-a", Provider::Claude, claude), ("cli-b", Provider::Codex, codex)] {
+            agents::register(id, provider, "C:/p", "C:/acc/one", Some(caller), false, json!({ "background": true }));
+            background::idle_for_test(id, provider, 2, false);
+            assert_eq!(call("luna_session_get", json!({ "id": id }))["id"], id);
+            background::set_session_for_test(id, cli);
+            assert_eq!(list(cli)["sessions"][0]["id"], id);
+            assert_eq!(list(&cli[..8])["sessions"][0]["id"], id);
+            assert_eq!(list(&cli[..7])["sessions"], json!([]));
+            let got = call("luna_session_get", json!({ "id": cli, "include": ["diagnostics"] }));
+            assert_eq!(got["id"], id);
+            assert_eq!(got["sessionId"], cli);
+            assert!(failed(caller, "luna_session_get", &json!({ "id": &cli[..8] })).contains("unknown session"));
+            for tool in ["luna_message_list", "luna_report_get"] {
+                assert_eq!(call(tool, json!({ "id": cli })), call(tool, json!({ "id": id })));
+            }
+        }
+        let waited = call("luna_session_wait", json!({ "id": codex, "afterTurn": 0, "timeoutSec": 1 }));
+        assert_eq!(waited["outcome"], "turn_done");
+        assert_eq!(waited["turnsEnded"], 2);
+        background::set_running_for_test("cli-a");
+        call("luna_session_send", json!({ "id": claude, "text": "next" }));
+        assert_eq!(background::queued_for_test("cli-a"), ["next"]);
+        background::set_session_for_test("cli-b", "0874ce07-9999-4a85-8712-c49823fe31f0");
+        let ambiguous = |e: String| assert!(e.contains("ambiguous") && e.contains("cli-a") && e.contains("cli-b"), "{e}");
+        ambiguous(failed(caller, "luna_session_list", &json!({ "q": &claude[..8], "limit": 1 })));
+        assert_eq!(list(codex)["sessions"], json!([]));
+        background::set_session_for_test("cli-b", claude);
+        ambiguous(failed(caller, "luna_session_list", &json!({ "q": claude })));
+        ambiguous(failed(caller, "luna_session_send", &json!({ "id": claude, "text": "never" })));
+        assert_eq!(background::queued_for_test("cli-a"), ["next"]);
+        for id in ["cli-a", "cli-b"] {
+            background::remove(id);
+            agents::forget(id);
+        }
+        background::remove(caller);
+        agents::forget(caller);
+    }
+
+    #[test]
+    fn cli_session_ids_out_of_reach_stay_unknown() {
+        use crate::background;
+        use crate::provider::Provider;
+        let cli = "019bca75-6a24-7865-9612-a4584c7f7568";
+        for (id, parent) in [("cli-owner", None), ("cli-peer", None), ("cli-lead", Some("cli-peer")), ("cli-other", Some("cli-owner"))] {
+            agents::register(id, Provider::Claude, "C:/p", "C:/acc/one", parent, true, json!({}));
+        }
+        background::idle_for_test("cli-other", Provider::Claude, 1, false);
+        background::set_session_for_test("cli-other", cli);
+        let unknown = |caller, tool, args| {
+            let e = failed(caller, tool, &args);
+            assert!(e.contains("unknown session") && !e.contains("cli-other"), "{e}");
+        };
+        unknown("cli-lead", "luna_session_get", json!({ "id": cli }));
+        for tool in ["luna_message_list", "luna_report_get", "luna_session_wait", "luna_session_send"] {
+            unknown("cli-peer", tool, json!({ "id": cli, "scope": "mine" }));
+            unknown("cli-lead", tool, json!({ "id": cli }));
+        }
+        unknown("cli-peer", "luna_session_send", json!({ "id": cli, "text": "never", "scope": "all" }));
+        assert!(failed("cli-lead", "luna_session_get", &json!({ "id": cli, "scope": "all" })).contains("scope"));
+        let read = act("cli-peer", "luna_message_list", &json!({ "id": cli, "scope": "all" }), &Call::new());
+        assert_ne!(read["isError"], true, "{read}");
+        background::remove("cli-other");
+        for id in ["cli-other", "cli-owner", "cli-lead", "cli-peer"] {
+            agents::forget(id);
+        }
     }
 
     /// `luna_account_get`'s folder is held to a folder's shape, and kept out of
