@@ -2407,8 +2407,11 @@ mod tests {
             assert_eq!(states.len(), 1);
             let state: toml_edit::DocumentMut = states[0][1].parse().unwrap();
             let hooks = state["hooks"]["state"].as_inline_table().unwrap();
-            let (key, entry) = hooks.iter().find(|(k, _)| k.ends_with("hooks.json:stop:0:0")).unwrap();
-            assert!(key.starts_with(FOLDER) || key.starts_with(&project), "{key}");
+            // Windows can give the test a short temp path. Codex keys the
+            // hook by the long spelling, which can survive golden redaction.
+            let suffix = format!("{}.codex{}hooks.json:stop:0:0", std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR);
+            let (key, entry) = hooks.iter().find_map(|(k, v)| k.strip_suffix(&suffix).map(|p| (p, v))).unwrap();
+            assert!(key == FOLDER || crate::checkout::same_plain_place(std::path::Path::new(key), root), "{key}");
             let hash = entry.as_inline_table().unwrap().get("trusted_hash").unwrap().as_str().unwrap();
             assert_eq!(hash, crate::codex::hooks::trusted_hash("stop", "marker", 600));
         });
