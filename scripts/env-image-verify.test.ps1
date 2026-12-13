@@ -31,6 +31,10 @@ try {
     $meta['containerimage.digest'] = 'latest'
     $meta | ConvertTo-Json | Set-Content -LiteralPath $temp
     Expect-Error { Get-EnvImageDigest $temp } 'canonical SHA-256'
+    $meta['containerimage.digest'] = $meta['containerimage.config.digest']
+    $meta.Remove('containerimage.descriptor')
+    $meta | ConvertTo-Json | Set-Content -LiteralPath $temp
+    Expect-Error { Get-EnvImageDigest $temp } 'classic image store*enable the containerd image store*docs/releasing.md'
 } finally { Remove-Item -LiteralPath $temp }
 
 $statement = @{ predicateType = 'https://slsa.dev/provenance/v1'; subject = @(@{
