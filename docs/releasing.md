@@ -385,17 +385,29 @@ makes no package, GitHub attestation, environment deployment, or release.
 Both the dry run and the tag build enable Docker's
 [containerd image store](https://docs.docker.com/engine/storage/containerd/)
 on the Ubuntu runner so Buildx includes the single-platform manifest
-descriptor in its `--load` metadata. The tag build separately verifies the
-`--push` descriptor and pulls the image by that digest for testing.
+descriptor in its `--load` metadata. The preliminary `--load` recipe check
+builds a separate image with a random label, so its digest differs from
+the release digest. The tag build verifies the `--push` descriptor, resolves
+the pushed digest from the registry with `docker pull`, and smoke-tests
+that image. The workflow then attests and signs the pushed digest. Clients
+pull the image by that same digest.
 
-For local rehearsal, enable the same image store and run
+For local rehearsal, enable the same image store. **Switching from the
+classic store hides its existing images and containers until you switch
+back.** In [Docker Desktop](https://docs.docker.com/desktop/features/containerd/),
+open **Settings > General**, select **Use containerd for pulling and storing
+images**, and select **Apply**. For Docker Engine, set
+`features.containerd-snapshotter` to `true` in `daemon.json` and restart
+Docker. Then run
 `./scripts/env-image-dry-run.ps1 -Out test-build`.
 It verifies an independently published OCI provenance fixture with `gh`
 and proves that a mismatched Debian index pin prevents package installation.
 It never executes or publishes the external OCI fixture.
 
 `env-v1` was tagged but never published because its build failed before the
-image push. Use `env-v2` for the first publication. Never reuse a number.
+image push. Use `env-v2` for the first publication. A failed tag build
+uses up its number. If `env-v<N>` fails, tag the next build as `env-v<N+1>`.
+Never reuse a number.
 
 ```sh
 git tag -a env-v2 origin/master -m "Luna environment image 2"

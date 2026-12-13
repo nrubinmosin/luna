@@ -77,7 +77,7 @@ jobs:
             echo '{}' | sudo tee "$config" >/dev/null
           fi
           sudo jq '.features["containerd-snapshotter"] = true' "$config" > "$RUNNER_TEMP/daemon.json"
-          sudo install -m 600 "$RUNNER_TEMP/daemon.json" "$config"
+          sudo install -m 644 "$RUNNER_TEMP/daemon.json" "$config"
           sudo systemctl restart docker
           docker info --format '{{json .DriverStatus}}' | grep -F io.containerd.snapshotter.v1
       - env:
