@@ -74,6 +74,12 @@ Then, in the order of the doc's "Bootstrap once":
   is never reused.
 - A rehearsal publishes nothing: `./scripts/env-image-dry-run.ps1 -Out
   test-build`, or a dispatch of `env-image.yml` on a branch (throwaway key).
+  The local one needs Docker's containerd image store: on the classic store
+  buildx exports no manifest and the script stops at "Buildx did not export
+  a single platform manifest" (`docs/releasing.md` says how to switch).
+- A tag whose run fails is never reused: the next image takes the next
+  number (`env-v1` failed before publishing anything, so the first published
+  image is `env-v2`).
 
 **Tag**, on the person's word:
 
