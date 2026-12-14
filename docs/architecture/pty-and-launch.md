@@ -353,7 +353,11 @@ configuration writes.
   scrollback's lock and then that one (`backlog_at`): what is kept up to the
   last byte sent, so a backlog never ends inside a character, and answers
   with it `backlogEnd`, the offset it ends at, and `modes`, the escapes that
-  put the modes back as of there; a fresh session answers `backlogEnd: 0`.
+  put the modes back as of there. The pair `alternate` records whether the
+  alternate screen was active at the start and end of the backlog. The
+  first comes from tracking trimmed bytes, keeping a partial mode switch
+  intact at the cut. The second comes from `Sent` even when the reader has
+  already seen a later switch. A fresh session answers `backlogEnd: 0`.
   Everything sent before the backlog was taken is in it, everything after
   carries an offset at or past its end, so the native window's terminal takes
   each byte once ([native window](native-window.md#the-terminal-pane)).

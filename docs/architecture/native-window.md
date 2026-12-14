@@ -1342,8 +1342,15 @@ already runs reattaches to it. The pane goes through
   dropped; a failure while the core went away goes back to waiting; any other
   failure appears in the pane.
 - `Live(generation)`: a fresh session (no backlog, ending at offset 0) gets
-  the held output and its first size. On reattach, the backlog is parsed, then wiped (RIS), and the
-  session's modes put back; the CLI is asked to paint again by its PTY made a
+  the held output and its first size. On reattach, the parser replays the
+  backlog quietly into a fresh terminal at the pane's size. It moves only
+  the primary grid into a clean terminal, clearing its viewport in place
+  and breaking any wrap into the discarded rows. This replaces the pane's
+  history with up to 5,000 styled lines, subject to the CLI's own erases
+  (including ED 3). The core's `alternate` pair seeds the starting screen
+  and selects the final screen, with primary history underneath. Without
+  that pair, only switches still in the backlog are known.
+  The parser restores the session's modes. The CLI is asked to paint again by its PTY made a
   row shorter and, 60 ms later, the size the pane is at. From a core that
   numbers its output (`replay_at`), the answer carries the offset the
   backlog ends at (`backlogEnd`) and the modes as of there (`modes`), and

@@ -134,6 +134,9 @@ pub struct Attached {
     pub backlog_end: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modes: Option<String>,
+    /// Alternate screen active at the start and end of the backlog.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alternate: Option<[bool; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission: Option<luna_window::dto::ResolvedPermission>,
     #[serde(skip_serializing_if = "is_zero")]
@@ -147,7 +150,7 @@ fn is_zero(count: &usize) -> bool {
 impl Attached {
     /// A session just started: nothing printed, nothing sent yet.
     fn fresh(generation: u64, permission: Option<luna_window::dto::ResolvedPermission>, skills_unhidden: usize) -> Attached {
-        Attached { backlog: String::new(), generation, backlog_end: Some(0), modes: None, permission, skills_unhidden }
+        Attached { backlog: String::new(), generation, backlog_end: Some(0), modes: None, alternate: None, permission, skills_unhidden }
     }
 }
 
@@ -399,13 +402,14 @@ pub(super) async fn spawn(
     let exited = match exited {
         Ok(exited) => exited,
         Err((scrollback, sent, generation, skills_unhidden)) => {
-            let (bytes, end, modes) = backlog_at(&scrollback, &sent);
+            let (bytes, end, modes, alternate) = backlog_at(&scrollback, &sent);
             let backlog = String::from_utf8_lossy(&bytes).into_owned();
             return Ok(Attached {
                 backlog,
                 generation,
                 backlog_end: Some(end),
                 modes: Some(modes),
+                alternate: Some(alternate),
                 permission: resolved_permission(&id),
                 skills_unhidden,
             });
@@ -756,7 +760,7 @@ pub(super) async fn spawn(
                                 let kept = sb.bytes.len();
                                 if kept + piece.len() > SCROLLBACK_CAP + SCROLLBACK_SLACK {
                                     let excess = (kept + piece.len() - SCROLLBACK_CAP).min(kept);
-                                    sb.bytes.drain(..excess);
+                                    sb.trim(excess);
                                 }
                                 sb.bytes.extend(piece.iter().copied());
                                 sb.written += piece.len() as u64;
@@ -1598,7 +1602,7 @@ mod tests {
                 at += text.len() as u64;
             }
             assert_eq!(events.iter().map(|(_, t)| t.as_str()).collect::<String>(), whole);
-            let Some((bytes, end, modes)) = backlog else { continue };
+            let Some((bytes, end, modes, _)) = backlog else { continue };
             let end_at = end as usize;
             assert_eq!(String::from_utf8_lossy(&bytes), whole[..end_at]);
             let after: String =

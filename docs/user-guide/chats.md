@@ -5,6 +5,10 @@ Environments**. A Docker environment uses its own projects, accounts and
 chat list. Switching back brings back that target's saved workspace and
 reattaches panes to sessions still running there.
 
+When a pane reconnects to a running chat, you can scroll back through up
+to 5,000 lines of earlier output still in the core's buffer. The CLI can
+clear or redraw that history when it resizes.
+
 ## Session Properties
 
 Choose **Properties…** from the pane's **…** menu or the chat row's context

@@ -11,7 +11,7 @@
 //!   is up, and waits, saying so, while it is found or replaced; a core
 //!   replaced or found again under it (a new epoch, models.rs `CoreLink`)
 //!   and the core's own `pty://start-over` start it over, as the page's
-//!   `startOver` does. A reattach replays the core's backlog, wipes it and
+//!   `startOver` does. A reattach rebuilds scrollback from the backlog and
 //!   puts the session's modes back, then the output from the backlog's end
 //!   on, exactly, by the offsets the core numbers it with (`replay_at`;
 //!   from an older core, it drops what came meanwhile, `replay`). It says
@@ -169,6 +169,8 @@ struct Attached {
     backlog_end: Option<u64>,
     #[serde(default)]
     modes: Option<String>,
+    #[serde(default)]
+    alternate: Option<[bool; 2]>,
     #[serde(default)]
     permission: Option<crate::dto::ResolvedPermission>,
     #[serde(default)]
@@ -555,7 +557,7 @@ impl TermPane {
         let id = self.spec.id.clone();
         let adopting = self.spec.args.get("attach").is_some_and(|a| !a.is_null());
         let attached = answer.and_then(|v| serde_json::from_value::<Attached>(v).map_err(|e| e.to_string()));
-        let Attached { backlog, generation, backlog_end, modes, permission, skills_unhidden } = match attached {
+        let Attached { backlog, generation, backlog_end, modes, alternate, permission, skills_unhidden } = match attached {
             Ok(a) => a,
             // The core went away under the start: it waits for the next,
             // an adopted orphan's still held to its session.
@@ -605,7 +607,7 @@ impl TermPane {
             // is its first real resize, and the CLI paints itself. What it
             // printed meanwhile is all there is, from its first byte on.
             let whole = match backlog_end {
-                Some(end) => self.parser.attach_at(Vec::new(), Vec::new(), end),
+                Some(end) => self.parser.attach_at(None, Vec::new(), end),
                 None => {
                     self.parser.attach(Vec::new(), true);
                     true
@@ -621,7 +623,7 @@ impl TermPane {
             return;
         }
         match (backlog_end, modes) {
-            (Some(end), Some(modes)) => self.replay_at(asked, backlog, end, modes, cx),
+            (Some(end), Some(modes)) => self.replay_at(asked, backlog, end, modes, alternate, cx),
             _ => self.replay(asked, backlog, cx),
         }
     }
@@ -741,22 +743,19 @@ impl TermPane {
         Some((format!("Waiting for Luna to download {name} ({far}): the chat starts once it is in."), false))
     }
 
-    /// Reattached to a running session, as the page's `replayTail` does: the
-    /// backlog is a tail whose start (the switch to the alternate screen, the
-    /// modes the CLI set) was trimmed long ago, so it is replayed, then wiped,
-    /// the modes as of its end put back, and the CLI asked to paint its
+    /// Reattached to a running session: the backlog rebuilds scrollback,
+    /// the modes as of its end are put back, and the CLI is asked to paint its
     /// screen again. The core numbers its output, so what came from the
     /// backlog's end on goes after, cut there: nothing twice, nothing missed,
     /// and a query in it answered once (`Parser::attach_at`). So does an
     /// escape the backlog ends inside of, whose rest is in that output. The
     /// replies go from here; keys and pastes wait for the modes (bracketed
     /// paste above all).
-    fn replay_at(&mut self, asked: u64, backlog: String, end: u64, modes: String, cx: &mut Context<Self>) {
-        let mut before = backlog.into_bytes();
-        let unfinished = before.split_off(parser::unfinished_escape(&before));
-        before.extend_from_slice(b"\x1bc");
-        before.extend_from_slice(modes.as_bytes());
-        if !self.parser.attach_at(before, unfinished, end) {
+    fn replay_at(&mut self, asked: u64, backlog: String, end: u64, modes: String, alternate: Option<[bool; 2]>, cx: &mut Context<Self>) {
+        let mut backlog = backlog.into_bytes();
+        let unfinished = backlog.split_off(parser::unfinished_escape(&backlog));
+        let replay = parser::Replay { backlog, modes, alternate };
+        if !self.parser.attach_at(Some(replay), unfinished, end) {
             self.start_again("output was missed after the backlog", cx);
             return;
         }
@@ -783,10 +782,7 @@ impl TermPane {
                     this.start_again("the session's modes could not be read", cx);
                     return;
                 };
-                let mut before = backlog.into_bytes();
-                before.extend_from_slice(b"\x1bc");
-                before.extend_from_slice(modes.as_bytes());
-                this.parser.attach(before, false);
+                this.parser.replay(parser::Replay { backlog: backlog.into_bytes(), modes, alternate: None });
                 this.io.set_live(true);
                 this.await_replay(asked, cx);
             });
