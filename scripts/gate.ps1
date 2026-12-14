@@ -154,9 +154,9 @@ $steps = @(
     @{
         Name  = 'cargo fmt --check'
         Group = 'rust'
-        # The app and its window crate, by name: a plain `cargo fmt` would
+        # The workspace members, by name: a plain `cargo fmt` would
         # take the root package alone, and `--all` the vendored crates too.
-        Run   = { Invoke-LinuxCargo 'cargo fmt' $build $images.linux 'cargo fmt -p luna -p luna-window -- --check' }
+        Run   = { Invoke-LinuxCargo 'cargo fmt' $build $images.linux 'cargo fmt -p luna -p luna-window -p luna-docker-proxy -- --check' }
     }
     @{
         Name  = 'cargo clippy (Linux)'
@@ -164,7 +164,7 @@ $steps = @(
         Run   = {
             # The screenshot harness's code only builds with its feature.
             Invoke-LinuxCargo 'cargo clippy' $build $images.linux @'
-cargo clean --locked -p luna -p luna-window
+cargo clean --locked -p luna -p luna-window -p luna-docker-proxy
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked -p luna-window --features shots --all-targets -- -D warnings
 '@
@@ -175,7 +175,7 @@ cargo clippy --locked -p luna-window --features shots --all-targets -- -D warnin
         Group = 'rust'
         Run   = {
             Invoke-LinuxCargo 'cargo test' $build $images.linux @'
-cargo clean --locked -p luna -p luna-window
+cargo clean --locked -p luna -p luna-window -p luna-docker-proxy
 cargo test --locked --workspace --lib --bins --tests
 '@
         }

@@ -1,5 +1,9 @@
 # Docker environments
 
+The [Docker API proxy](docker-proxy.md) is a separate sidecar executable.
+The driver described here still uses the original socket layout until
+sidecar lifecycle and guest migration land.
+
 [A Docker environment](../adr/0039-docker-environments.md) puts Luna's
 Linux core and its sessions in a container on the local Docker Desktop Linux
 engine. Settings exposes the host-owned provisioner and one attachment at

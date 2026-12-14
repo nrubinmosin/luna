@@ -946,9 +946,9 @@ process operation.
 | T, I, E | A guest with the raw socket acts as an independent engine client | **Current ADR-0039 exposure.** The socket gives access to other resources and Docker-shared host files. **Planned.** Remove the guest's engine mount and group 0. Only a separate, networkless sidecar with read-only root, dropped capabilities and no new privileges gets the raw socket. Refuse exposed TCP 2375. |
 | T, D | A UI reconnect starts work during maintenance or revives an obsolete layout | **Implemented in part.** The native core owns lifecycle and explicit preparation. UI relays only attach and recheck the original container ID from committed receipts. A changed ID ends retries. Detach and connection loss revoke pending preparations. Maintenance invalidates start claims after acquiring the target lock. **Planned.** Seal both independent links and pending starts per target with guest acknowledgment or sealed idle inspection (B10). Refuse legacy start and attach. Recreate only at idle with separate versioned volumes, validated copies, journaled receipts and retained archives. |
 | T, E | A session replaces the proxy or reaches the engine while it is down | **Planned.** Install into a private executable volume, verify the hash before each start and mount read-only. Expose only the filtered socket in a read-only guest mount. Require readiness before start, check and repair on adoption, report failure and deny access on loss. |
-| T, E | The proxy and daemon interpret a request differently | **Planned.** Allowlist method, route and one API version. Reject ambiguous framing, unknown, repeated or mis-cased fields. Serialize the typed request on a fresh upstream connection. Limit upgrades to modeled streams. Require a verified build path before release. |
-| S, I, E | A client reads, modifies or impersonates another workload | **Planned.** Proxy-only owner labels and private receipts, locked full-ID checks, no 64-hex names. Scope reads, exec, mutations, events and prune by ownership. Share image reads, restrict tag changes and hold load/import for B11. |
-| T, E | A workload gains host privileges or mounts private data | **Planned.** Restrict create options, namespaces, devices and capabilities under ADR-0040. Require bridge networks and plain local volumes. Rewrite work binds to Subpath on a separate work volume and socket binds to the filtered socket. Require proxy receipts for other volume sources in both mount forms. Deny unmodeled requests. Only modeled exceptions can go to B11. |
+| T, E | The proxy and daemon interpret a request differently | Mitigated in the standalone [proxy](../architecture/docker-proxy.md) for modeled v1.45 requests. Reject ambiguous framing, unknown, repeated or mis-cased fields. Serialize typed requests on fresh upstream connections. Relay upgraded attach and exec only. **Planned.** Model classic builds. Terminate h2c on `/grpc` and allow only checked Solve, Status, ListWorkers and required session, FileSync and LLBBridge operations. Reject engine-wide ListenBuildHistory, Prune and DiskUsage calls and the network.host and security.insecure entitlements. |
+| S, I, E | A client reads, modifies or impersonates another workload | Standalone proxy checks private receipts and ownership labels under a lock, resolves full IDs and refuses 64-hex names. It filters lists and events and deletes individual owned resources on prune. A network or volume event without labels uses the receipt ID alone. An external client reusing a volume name can cause a misattributed event. Image reads are shared. **Planned.** Validate Solve exporter names and classic build tags before forwarding, accepting only free names and names pointing to owned images. Use image events only for notices because they lack caller identity. Hold load and import. Image writes currently fail closed. |
+| T, E | A workload gains host privileges or mounts private data | Standalone proxy restricts options, namespaces, devices and capabilities. Require bridge networks and plain local volumes. Rewrite work and socket binds, check receipts for other volume sources in both mount forms. Refuse runtime roots, the WSL subtree and binds below approved writable host paths. B11 questions show the supplied host path and warn that the engine follows symlinks. Only modeled exceptions can go to B11. **Planned.** Provision separate work and socket volumes and a dedicated default bridge per environment and enforce proxy-only access. |
 
 On Windows with WSL 2, Docker Desktop has no File sharing list. A client
 holding the socket can bind-mount from any Windows drive and from WSL
@@ -1020,13 +1020,13 @@ own work and carry no authority to operate the host or other targets.
 | T, D | A lost report or a new start permits premature shutdown | **Planned.** Guests can hold power only. Count unknowns as active from startup, including stale heartbeats and unavailable engines. Require fresh numbered activity, frozen membership, rule epoch and acknowledged drain when used. Require final closure even without drain, blocking input and answers through the OS decision. Check pending work, abort on changes, lease loss or timeout, and release on cancellation, refusal or wake. |
 | D, R | Build skew or a missing control link hides work or an incomplete Quit | **Planned.** Keep control compatible across builds. Count incompatible targets as active. Freeze starts and retries for Quit, flush writers and bound parallel shutdown. Report each target, including UI-only links as unconfirmed. |
 
-### B11. Native core to Docker proxy sidecar (planned)
+### B11. Native core to Docker proxy sidecar (partly implemented)
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |
-| S, E | Guest code supplies an approval or misrepresents an exception | **Planned.** Native exec connects directly to the sidecar's peer-UID-checked endpoint on private tmpfs outside the shared socket volume. Show the proxy's description of the held request with its target. Guest UI and control cannot authorize it. |
-| T, R | An answer authorizes different bytes or a later retry | **Planned.** Bind the answer to the originating link, request ID and deadline. Forward the held request once on approval. Issue no grant. Codex and headless guard hooks explain only. Interactive Claude retains its own CLI prompt. |
-| D | Questions accumulate or survive a disconnect | **Planned.** Rate-limit and hold at most one per environment. Denial, timeout, proxy death or loss of either side cancels the request. |
+| S, E | Guest code supplies an approval or misrepresents an exception | Standalone proxy checks the control peer UID on a private tmpfs socket outside the shared directory and supplies its own field descriptions, image, target, command and environment ID. **Planned.** Native exec connection and display independent of guest UI and control. |
+| T, R | An answer authorizes different bytes or a later retry | Standalone proxy binds the answer to the listing link, random ID and deadline, revalidates the prepared request and consumes approval once. No retry grant. **Planned.** Change Codex and headless guard hooks to explain only. Interactive Claude retains its own CLI prompt. |
+| D | Questions accumulate or survive a disconnect | Standalone proxy admits one hold per environment with a five-second interval, a 55-second deadline and per-peer-UID denial backoff up to five minutes. Denial, expiry, process exit or loss of the client or claiming link cancels it. **Planned.** Native link lifetime and recovery. |
 
 ## 5. MCP authorization matrix
 
@@ -1304,7 +1304,9 @@ removes a predefined profile or touches another setting.
 **Environments.** B8 describes the current raw socket exposure. Under
 the planned ADR-0040 controls, residual risks include operator-approved
 exceptions, engine or kernel bugs, services at `host.docker.internal`,
-engine denial of service, shared image-cache poisoning and workloads
+engine denial of service, shared image-cache poisoning, BuildKit
+`type=cache` mounts shared across workloads, ports published on all
+interfaces and workloads
 returning under restart policies. The driver must detect and refuse
 Docker Desktop's exposed TCP 2375 setting. Independent engine clients
 still control the resources and can race management operations (B8).

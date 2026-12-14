@@ -40,6 +40,8 @@
 - [Desktop services](architecture/desktop-services.md): the tray,
   notifications, single instance, pickers, clipboard, window state, updater,
   installer and macOS bundle
+- [Docker environments](architecture/docker-environments.md) and the
+  [Docker API proxy](architecture/docker-proxy.md)
 - [The native window](architecture/native-window.md): the GPUI window crate, its
   host, models, theme and font, and the screenshot harness
 - [CLI compatibility notes](cli-compatibility.md): observed Claude Code and Codex

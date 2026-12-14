@@ -4216,6 +4216,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "luna-docker-proxy"
+version = "0.1.0"
+dependencies = [
+ "form_urlencoded",
+ "getrandom 0.4.3",
+ "httparse",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "luna-window"
 version = "0.1.0"
 dependencies = [

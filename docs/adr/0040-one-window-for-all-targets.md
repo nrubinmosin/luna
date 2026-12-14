@@ -186,7 +186,9 @@ no capabilities and no new privileges. A one-shot installer writes Luna's
 Linux proxy executable to a private volume mounted read-only in the sidecar.
 The host verifies its hash before every start. Policy ships with the app.
 The environment drops group 0 and sees only the filtered socket at
-`/var/run/docker.sock` through a read-only volume. Detect and refuse
+`/var/run/docker.sock` through a stable symlink into the read-only socket
+directory. A socket file bind kept the old inode on listener restart in
+the Docker VMM test. Use a shared nonzero group. Detect and refuse
 Docker Desktop configurations that expose the daemon on TCP 2375.
 
 Recreate the sidecar by receipt and check readiness before guest start.
@@ -211,7 +213,9 @@ status and fail closed on proxy loss. Apply these rules to all clients.
   socket. For both `Mounts` and `-v`, require a proxy creation receipt
   for any other named or anonymous volume source. Never expose
   management or executable volumes. Allow only local volumes without
-  driver options and bridge networks.
+  driver options and bridge networks. Provision a separate default bridge
+  for each environment. Create missing source directories
+  inside work as for `-v`. Never manufacture files. Disable copy-up.
 - Refuse or hold outside-work binds, privileged mode, added capabilities,
   devices, device requests and cgroup rules, security options beyond
   no-new-privileges, custom runtimes, host or foreign namespaces (network,
@@ -219,8 +223,20 @@ status and fail closed on proxy loss. Apply these rules to all clients.
   read-only path overrides, storage options and foreign links or
   `VolumesFrom`. Unknown options are refused outright.
 
+Use the engine's BuildKit without an extra builder. Terminate h2c on
+`/grpc` and forward only checked `Control.Solve`, `Status`, `ListWorkers`
+and required session, FileSync and LLBBridge operations. Reject engine-wide
+calls including `ListenBuildHistory`, `Prune` and `DiskUsage`. Refuse
+`network.host` and `security.insecure` entitlements. Validate all Solve
+exporter names and classic builder tags before forwarding. Each must
+be free or point to an owned image. An independent client can race that
+check. Use image events only for notices. They lack caller identity and
+the engine offers no conditional restore, so undoing a tag change could
+overwrite another client's work.
+
 For exceptions the proxy holds one request per environment with a rate
-limit and deadline (about 60–120 seconds). The native core connects
+limit and 55-second deadline. Python SDK 7.2.0 disconnected at 60 seconds
+in the VMM test. The native core connects
 directly by exec to a peer-UID-checked endpoint on sidecar tmpfs outside
 the socket volume. Show the proxy's description of the fields. Approval
 by request ID forwards only that held request once. Denial, timeout or
@@ -289,16 +305,19 @@ final compare and replace, as with checked saves in `library/commands.rs`.
 
 Accept operator-approved exceptions, engine or kernel bugs, host services
 reachable through `host.docker.internal`, engine denial of service, shared
-image-cache poisoning and workloads returning under restart policies.
+image-cache poisoning, BuildKit `type=cache` mounts shared across workloads,
+published ports on all interfaces and workloads returning under restart policies.
 Exposure on TCP 2375 precludes use. Independent engine clients retain the
 management races in the [threat model](../security/threat-model.md#8-accepted-risks).
 
 ## Later
 
-Gate release on Docker VMM and WSL 2 tests of Subpath containment, missing
-and file bind sources, shared sockets, read-only installation, unprivileged
-Ryuk, client timeouts and BuildKit. Test a method allowlist at a terminating
-BuildKit proxy that refuses unsafe entitlements, then an isolated rootless
-builder with checked import if needed. Revisit rootless Podman if Subpath
-or builds cannot meet the contract. Require integrated startup, recovery
-and acceptance tests on both backends with both providers.
+On Docker VMM (Desktop 4.102.0, Engine 29.10.1), directory and file
+Subpath mounts worked and missing sources failed at start. The engine
+checked containment again at restart. No escape was observed in 600
+racing starts. The boundary is the whole volume. A privileged workload
+can remount a read-only mount. Read-only executable installation, socket
+directory sharing, unprivileged Ryuk 0.12.0 and engine BuildKit worked in
+the experiments. Repeat the measurements on WSL 2. Require integrated
+startup, recovery, proxy and acceptance tests on both backends with both
+providers. Track implementation in the [proxy model](../architecture/docker-proxy.md).

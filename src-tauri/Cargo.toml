@@ -223,7 +223,7 @@ codegen-units = 16
 # The app and its native window, on one lockfile (Cargo.lock here). The
 # vendored crates are patches, not members.
 [workspace]
-members = [".", "crates/window"]
+members = [".", "crates/window", "crates/docker-proxy"]
 exclude = ["vendor"]
 resolver = "2"
 

@@ -1,0 +1,494 @@
+//! One exchange per downstream and upstream connection. Only the two
+//! authenticated raw-stream routes can take the buffered bytes after a 101.
+use super::{Error, Result, deny};
+use serde_json::{Value, json};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const MAX_HEAD: usize = 65536;
+const MAX_BODY: usize = 4 * 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(30);
+pub const VERSION: &str = "1.45";
+pub type Reader = BufReader<UnixStream>;
+
+// A quiet events/logs connection may never produce the next byte. Stop
+// the corresponding upstream read on a full close without treating an
+// attach client's write half-close as withdrawal of interest in stdout.
+fn watch_disconnect<T>(client: &UnixStream, upstream: &UnixStream, run: impl FnOnce() -> T) -> T {
+    std::thread::scope(|scope| {
+        let (done, stop) = std::sync::mpsc::channel::<()>();
+        let _watcher = std::thread::Builder::new().spawn_scoped(scope, move || {
+            let mut fd = libc::pollfd { fd: client.as_raw_fd(), events: 0, revents: 0 };
+            while matches!(stop.recv_timeout(Duration::from_millis(250)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                // SAFETY: fd describes the live socket borrowed for this scope.
+                if unsafe { libc::poll(&mut fd, 1, 0) } > 0 {
+                    let _ = upstream.shutdown(Shutdown::Both);
+                    break;
+                }
+            }
+        });
+        let result = run();
+        drop(done);
+        result
+    })
+}
+
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub upgrade: bool,
+}
+
+// Recompute the remaining budget for every socket read so a trickle
+// cannot renew the timeout indefinitely.
+struct Deadline<'a> {
+    input: &'a mut Reader,
+    end: Instant,
+}
+impl Deadline<'_> {
+    fn arm(&self) -> io::Result<()> {
+        let remaining = self.end.checked_duration_since(Instant::now()).filter(|v| !v.is_zero()).ok_or(io::ErrorKind::TimedOut)?;
+        self.input.get_ref().set_read_timeout(Some(remaining))
+    }
+}
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.input.read(buf)
+    }
+}
+impl BufRead for Deadline<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.arm()?;
+        self.input.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        self.input.consume(n)
+    }
+}
+
+pub const MAX_STOP: u32 = 600;
+fn budget(target: &str) -> Duration {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let long = Duration::from_secs(300);
+    match path.rsplit('/').next().unwrap_or_default() {
+        "create" | "start" | "wait" => long,
+        "stop" | "restart" | "kill" => {
+            let t = form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "t").and_then(|(_, v)| v.parse::<u32>().ok());
+            t.map_or(long, |seconds| Duration::from_secs(u64::from(seconds.min(MAX_STOP))) + TIMEOUT)
+        }
+        _ => TIMEOUT,
+    }
+}
+
+fn head(input: &mut Deadline<'_>) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    loop {
+        let n = input.take((MAX_HEAD - bytes.len()) as u64).read_until(b'\n', &mut bytes)?;
+        if n < 2 || !bytes.ends_with(b"\r\n") {
+            return deny("invalid HTTP header");
+        }
+        if n == 2 {
+            return Ok(bytes);
+        }
+    }
+}
+
+fn length(value: &str) -> Result<usize> {
+    if !value.bytes().all(|c| c.is_ascii_digit()) {
+        return deny("invalid length");
+    }
+    value.parse().map_err(|_| Error::Denied("invalid length"))
+}
+
+impl Request {
+    pub fn read(input: &mut Reader) -> Result<Self> {
+        let mut request = Deadline { input, end: Instant::now() + TIMEOUT };
+        let bytes = head(&mut request)?;
+        let mut headers = [httparse::EMPTY_HEADER; 128];
+        let mut msg = httparse::Request::new(&mut headers);
+        if !matches!(msg.parse(&bytes),Ok(httparse::Status::Complete(n)) if n==bytes.len()) || msg.version != Some(1) {
+            return deny("invalid HTTP request");
+        }
+        let method = msg.method.ok_or(Error::Denied("method required"))?;
+        let target = msg.path.ok_or(Error::Denied("path required"))?;
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let path = match path.strip_prefix("/v1.45") {
+            Some(rest) if rest.starts_with('/') => rest,
+            None if matches!(path, "/_ping" | "/version") => path,
+            _ => return deny("only API v1.45 is supported"),
+        };
+        if path.contains(['%', '#', '\\']) || path.contains("//") || path.split('/').any(|p| matches!(p, "." | "..")) {
+            return deny("invalid path");
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut size = 0;
+        let mut connection = false;
+        let mut upgrade = false;
+        for h in msg.headers.iter() {
+            let key = h.name.to_ascii_lowercase();
+            let value = std::str::from_utf8(h.value).map_err(|_| Error::Denied("invalid header"))?;
+            match key.as_str() {
+                "transfer-encoding" | "trailer" | "expect" => return deny("unsupported request framing"),
+                "host" | "content-length" | "connection" | "upgrade" | "content-encoding" if !seen.insert(key.clone()) => {
+                    return deny("repeated header");
+                }
+                "content-length" => size = length(value)?,
+                "connection" if value.eq_ignore_ascii_case("upgrade") => connection = true,
+                "connection" if !value.eq_ignore_ascii_case("close") && !value.eq_ignore_ascii_case("keep-alive") => {
+                    return deny("invalid connection");
+                }
+                "upgrade" if value.eq_ignore_ascii_case("tcp") => upgrade = true,
+                "upgrade" | "content-encoding" => return deny("unsupported encoding or upgrade"),
+                _ => (),
+            }
+        }
+        if connection != upgrade || !seen.contains("host") || size > MAX_BODY {
+            return deny("invalid headers or oversized request");
+        }
+        let mut body = vec![0; size];
+        request.read_exact(&mut body)?;
+        request.input.get_ref().set_read_timeout(Some(TIMEOUT))?;
+        let mut keys = std::collections::HashSet::new();
+        let query = form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .map(|(key, value)| {
+                if !keys.insert(key.clone()) || value.contains('\0') {
+                    return deny("invalid query");
+                }
+                Ok((key, value))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { method: method.into(), path: path.into(), query, body, upgrade })
+    }
+    pub fn check(&self, keys: &[&str], body: bool, upgrade: bool) -> Result<()> {
+        if self.query.iter().any(|(key, _)| !keys.contains(&key.as_str())) || (!body && !self.body.is_empty()) || self.upgrade && !upgrade {
+            return deny("unsupported parameter, body or upgrade");
+        }
+        Ok(())
+    }
+    pub fn param(&self, key: &str) -> Option<&str> {
+        self.query.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+    pub fn target(&self, path: &str) -> String {
+        let query = form_urlencoded::Serializer::new(String::new()).extend_pairs(&self.query).finish();
+        if query.is_empty() { path.into() } else { format!("{path}?{query}") }
+    }
+}
+
+pub fn reply(client: &mut UnixStream, status: u16, body: &[u8]) -> io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        403 => "Forbidden",
+        404 => "Not Found",
+        _ => "Engine response",
+    };
+    write!(
+        client,
+        "HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )?;
+    client.write_all(body)
+}
+pub fn error_response(client: &mut UnixStream, status: u16) -> io::Result<()> {
+    message(
+        client,
+        status,
+        match status {
+            404 => "resource not found",
+            409 => "resource conflict",
+            _ => "engine request failed",
+        },
+    )
+}
+
+pub fn message(client: &mut UnixStream, status: u16, message: &str) -> io::Result<()> {
+    reply(client, status, json!({"message":message}).to_string().as_bytes())
+}
+
+pub struct Response {
+    input: Reader,
+    end: Instant,
+    status: u16,
+    raw: Vec<u8>,
+    chunked: bool,
+    size: Option<usize>,
+}
+impl Response {
+    pub fn open(engine: &Path, method: &str, target: &str, body: &[u8], upgrade: bool) -> Result<Self> {
+        let mut stream = UnixStream::connect(engine)?;
+        let end = Instant::now() + budget(target);
+        stream.set_write_timeout(Some(TIMEOUT))?;
+        let connection = if upgrade { "Upgrade\r\nUpgrade: tcp" } else { "close" };
+        write!(
+            stream,
+            "{method} /v{VERSION}{target} HTTP/1.1\r\nHost: docker\r\nConnection: {connection}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )?;
+        stream.write_all(body)?;
+        let mut input = BufReader::new(stream);
+        let raw = head(&mut Deadline { input: &mut input, end })?;
+        let mut headers = [httparse::EMPTY_HEADER; 128];
+        let mut msg = httparse::Response::new(&mut headers);
+        if !matches!(msg.parse(&raw), Ok(httparse::Status::Complete(_))) {
+            return Err(Error::Engine);
+        }
+        let status = msg.code.ok_or(Error::Engine)?;
+        if status == 101 && !upgrade {
+            return Err(Error::Engine);
+        }
+        let mut chunked = false;
+        let mut size = None;
+        for h in msg.headers.iter() {
+            if h.name.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = h.value.eq_ignore_ascii_case(b"chunked")
+            }
+            if h.name.eq_ignore_ascii_case("content-length") {
+                size = Some(length(std::str::from_utf8(h.value).map_err(|_| Error::Engine)?)?)
+            }
+        }
+        Ok(Self { input, end, status, raw, chunked, size })
+    }
+
+    pub fn json(engine: &Path, method: &str, target: &str, body: &Value) -> Result<(u16, Value)> {
+        let data = if body.is_null() { Vec::new() } else { serde_json::to_vec(body)? };
+        let mut response = Self::open(engine, method, target, &data, false)?;
+        if response.status >= 400 {
+            return Ok((response.status, Value::Null));
+        }
+        let mut input = Deadline { input: &mut response.input, end: response.end };
+        let mut out = Vec::new();
+        const MAX: usize = 32 * 1024 * 1024;
+        if response.chunked {
+            loop {
+                let mut line = String::new();
+                input.by_ref().take(32).read_line(&mut line)?;
+                let n = usize::from_str_radix(line.trim(), 16).map_err(|_| Error::Engine)?;
+                if n == 0 {
+                    break;
+                }
+                if n > MAX - out.len() {
+                    return Err(Error::Engine);
+                }
+                let len = out.len();
+                out.resize(len + n, 0);
+                input.read_exact(&mut out[len..])?;
+                let mut crlf = [0; 2];
+                input.read_exact(&mut crlf)?;
+                if crlf != *b"\r\n" {
+                    return Err(Error::Engine);
+                }
+            }
+        } else {
+            input.take(MAX as u64 + 1).read_to_end(&mut out)?;
+            if out.len() > MAX || response.size.is_some_and(|n| n != out.len()) {
+                return Err(Error::Engine);
+            }
+        }
+        Ok((response.status, if out.is_empty() { Value::Null } else { serde_json::from_slice(&out)? }))
+    }
+
+    pub fn relay(self, client: Reader) -> io::Result<()> {
+        watch_disconnect(&client.get_ref().try_clone()?, &self.input.get_ref().try_clone()?, || self.pipe(client))
+    }
+
+    fn pipe(mut self, mut client: Reader) -> io::Result<()> {
+        if self.status >= 400 {
+            return error_response(client.get_mut(), self.status);
+        }
+        client.get_mut().write_all(&self.raw)?;
+        self.input.get_ref().set_read_timeout(None)?;
+        if self.status != 101 {
+            io::copy(&mut self.input, client.get_mut())?;
+            return Ok(());
+        }
+        let mut to_engine = self.input.get_ref().try_clone()?;
+        let mut to_client = client.get_ref().try_clone()?;
+        client.get_ref().set_read_timeout(None)?;
+        std::thread::scope(|s| {
+            std::thread::Builder::new().spawn_scoped(s, move || {
+                let _ = io::copy(&mut client, &mut to_engine);
+                let _ = to_engine.shutdown(Shutdown::Write);
+            })?;
+            let result = io::copy(&mut self.input, &mut to_client);
+            let _ = to_client.shutdown(Shutdown::Write);
+            result.map(|_| ())
+        })
+    }
+}
+
+// Events are newline-delimited JSON. HTTP chunk boundaries need not
+// coincide with records. Reframe the filtered stream by connection close.
+impl Response {
+    pub fn events(self, client: &mut UnixStream, keep: impl Fn(&Value) -> bool) -> Result<()> {
+        watch_disconnect(&client.try_clone()?, &self.input.get_ref().try_clone()?, || self.filter_events(client, keep))
+    }
+
+    fn filter_events(mut self, client: &mut UnixStream, keep: impl Fn(&Value) -> bool) -> Result<()> {
+        if self.status != 200 {
+            error_response(client, self.status)?;
+            return Ok(());
+        }
+        client.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n")?;
+        self.input.get_ref().set_read_timeout(None)?;
+        let mut line = Vec::new();
+        loop {
+            let mut chunk = if self.chunked {
+                let mut header = String::new();
+                self.input.by_ref().take(32).read_line(&mut header)?;
+                let n = usize::from_str_radix(header.trim(), 16).map_err(|_| Error::Engine)?;
+                if n == 0 {
+                    break;
+                }
+                n
+            } else {
+                usize::MAX
+            };
+            while chunk > 0 {
+                let n = self.input.by_ref().take(chunk.min(MAX_BODY - line.len()) as u64).read_until(b'\n', &mut line)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                chunk -= n;
+                if line.ends_with(b"\n") {
+                    let event: Value = serde_json::from_slice(&line)?;
+                    if keep(&event) {
+                        client.write_all(&line)?
+                    }
+                    line.clear()
+                }
+            }
+            let mut crlf = [0; 2];
+            self.input.read_exact(&mut crlf)?;
+            if crlf != *b"\r\n" {
+                return Err(Error::Engine);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse_req(head: &str) -> Result<Request> {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(head.as_bytes()).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        Request::read(&mut BufReader::new(server))
+    }
+
+    #[test]
+    fn budgets_and_expired_body() {
+        for operation in ["create", "start", "wait"] {
+            assert_eq!(budget(&format!("/containers/id/{operation}")), Duration::from_secs(300))
+        }
+        for operation in ["stop", "restart", "kill"] {
+            assert_eq!(budget(&format!("/containers/id/{operation}?t=610")), Duration::from_secs(630))
+        }
+        assert_eq!(budget("/version"), TIMEOUT);
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(server);
+        let mut deadline = Deadline { input: &mut reader, end: Instant::now() };
+        assert_eq!(deadline.read_exact(&mut [0]).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let request = parse_req("GET /v1.45/info HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n").unwrap();
+        assert!(request.check(&[], false, false).is_err());
+    }
+
+    #[test]
+    fn chunk_boundaries_are_independent_of_json_and_event_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("socket");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            for chunks in [vec!["{\"ab", "c\":1}"], vec!["{\"a\":", "1}\n{\"a\":2}\n{\"a\" ", ":3}\n"]] {
+                let (stream, _) = listener.accept().unwrap();
+                let mut req = BufReader::new(stream);
+                let mut line = String::new();
+                while !line.ends_with("\r\n\r\n") {
+                    assert_ne!(req.read_line(&mut line).unwrap(), 0)
+                }
+                let mut stream = req.into_inner();
+                stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+                for chunk in chunks {
+                    write!(stream, "{:x}\r\n{chunk}\r\n", chunk.len()).unwrap();
+                }
+                stream.write_all(b"0\r\n\r\n").unwrap();
+            }
+        });
+        assert_eq!(Response::json(&socket, "GET", "/version", &Value::Null).unwrap(), (200, json!({"abc":1})));
+        let response = Response::open(&socket, "GET", "/events", &[], false).unwrap();
+        let (mut client, mut down) = UnixStream::pair().unwrap();
+        response.events(&mut down, |v| v["a"] != 2).unwrap();
+        drop(down);
+        let mut out = String::new();
+        client.read_to_string(&mut out).unwrap();
+        assert!(out.ends_with("\r\n\r\n{\"a\":1}\n{\"a\" :3}\n"));
+        server.join().unwrap();
+    }
+    #[test]
+    fn strict_heads_and_versions() {
+        for fields in [
+            "Content-Length: 1\r\nTransfer-Encoding: chunked",
+            "Content-Length: 0\r\ncontent-length: 0",
+            "Content-length: +2",
+            "Content-Length: 0, 0",
+            "Content-Length: 99999999",
+            "Connection: Upgrade",
+            "Upgrade: tcp",
+            "Transfer-Encoding: identity",
+            "x: a\r\n more",
+            "x: a\nbad: b",
+            "x : b",
+            "x: a\rmore",
+        ] {
+            assert!(parse_req(&format!("GET /_ping HTTP/1.1\r\nHost: x\r\n{fields}\r\n\r\n")).is_err(), "{fields}");
+        }
+        for path in [
+            "/containers/json",
+            "/v1.44/info",
+            "/v1.46/version",
+            "/v1.450/info",
+            "/v1.45//info",
+            "/v1.45/%69nfo",
+            "/v1.45/../info",
+            "/v1.45/info?a=1&%61=2",
+        ] {
+            assert!(parse_req(&format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n")).is_err(), "{path}");
+        }
+        assert!(parse_req("GET /v1.45/info HTTP/1.1\r\nHost: x\r\n\r\n").is_ok());
+    }
+    #[test]
+    fn upgrade_carries_buffered_bytes_and_half_close() {
+        let (mut client, down) = UnixStream::pair().unwrap();
+        let (up, mut engine) = UnixStream::pair().unwrap();
+        let response = Response {
+            end: Instant::now() + TIMEOUT,
+            input: BufReader::new(up),
+            raw: b"101\r\n".to_vec(),
+            status: 101,
+            chunked: false,
+            size: None,
+        };
+        let relay = std::thread::spawn(move || response.relay(BufReader::new(down)));
+        client.write_all(b"input").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut got = String::new();
+        engine.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "input");
+        engine.write_all(b"reply").unwrap();
+        engine.shutdown(Shutdown::Write).unwrap();
+        got.clear();
+        client.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "101\r\nreply");
+        relay.join().unwrap().unwrap();
+    }
+}
