@@ -41,10 +41,11 @@ git show origin/master:src-tauri/src/environments/image-baseline.json   # null: 
 
 Then, in the order of the doc's "Bootstrap once":
 
-1. **`env-release`**: required reviewer, self-review and administrator bypass
-   prevented, deployment from `env-v*` tags only, and a tag ruleset on those
-   tags. With self-review prevented, whoever pushed the tag cannot approve the
-   run: settle who the second person is before the first tag.
+1. **`env-release`**: the maintainer as required reviewer, administrator
+   bypass prevented, deployment from `env-v*` tags only, and the tag ruleset
+   covering those tags. Self-review stays allowed, as on `release`: Luna has
+   one maintainer, who both pushes the tag and approves the run, so the
+   approval is their deliberate second look, not a second person's.
 2. **The image key**: a new Ed25519 key, never the updater's or the Linux
    core's. Have the person run the doc's commands themselves, so the private
    key never passes through a session, in a POSIX shell (they pipe binary,
@@ -73,6 +74,12 @@ Then, in the order of the doc's "Bootstrap once":
   is never reused.
 - A rehearsal publishes nothing: `./scripts/env-image-dry-run.ps1 -Out
   test-build`, or a dispatch of `env-image.yml` on a branch (throwaway key).
+  The local one needs Docker's containerd image store: on the classic store
+  buildx exports no manifest and the script stops at "Buildx did not export
+  a single platform manifest" (`docs/releasing.md` says how to switch).
+- A tag whose run fails is never reused: the next image takes the next
+  number (`env-v1` failed before publishing anything, so the first published
+  image is `env-v2`).
 
 **Tag**, on the person's word:
 

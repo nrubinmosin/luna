@@ -33,7 +33,9 @@ struct VerifiedBaseline {
 }
 
 fn compiled_baseline() -> Result<Option<VerifiedBaseline>, String> {
-    parse_baseline(BASELINE)
+    // Unit tests pass their own baselines; the shipped one would set a
+    // floor their fixture versions fall under. It has a test of its own.
+    parse_baseline(if cfg!(test) { "null" } else { BASELINE })
 }
 
 fn parse_baseline(config: &str) -> Result<Option<VerifiedBaseline>, String> {
@@ -389,6 +391,12 @@ mod tests {
         let selected = creation_at(root.path(), |_| Err("fixture channel unavailable".into()), || parse_baseline(&configured)).unwrap();
         assert_eq!(selected.digest, hash('a'));
         assert!(creation_at(root.path(), |_| Err("channel unavailable".into()), || parse_baseline("null")).is_err());
+    }
+
+    #[test]
+    fn the_shipped_baseline_is_null_or_turns_environments_on() {
+        let shipped = parse_baseline(BASELINE).expect("image-baseline.json authenticates");
+        assert_eq!(shipped.is_some(), enabled_for(true, false, BASELINE));
     }
 
     fn hash(c: char) -> String {
