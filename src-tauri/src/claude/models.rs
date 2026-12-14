@@ -1271,11 +1271,13 @@ mod tests {
         // Keep a bounded sample even if the pipe never closes. Continue to
         // drain it past the limit so only a real EOF counts as the end.
         fn read_pipe(mut pipe: impl Read + Send + 'static, name: &'static str, said: mpsc::Sender<Result<u32, String>>) -> Pipe {
+            const LIMIT: usize = 4096;
             let log = Arc::new(Mutex::new(Vec::new()));
             let output = log.clone();
             let (done, end) = mpsc::channel();
             std::thread::spawn(move || {
                 let mut wants_pid = name == "stderr";
+                let mut line = Vec::new();
                 let mut buf = [0; 1024];
                 let result = loop {
                     let n = match pipe.read(&mut buf) {
@@ -1283,14 +1285,32 @@ mod tests {
                         Ok(n) => n,
                         Err(e) => break Err(e),
                     };
-                    let mut bytes = output.lock().unwrap();
-                    let keep = n.min(4096 - bytes.len());
-                    bytes.extend_from_slice(&buf[..keep]);
-                    if wants_pid && bytes.contains(&b'\n') {
-                        let text = String::from_utf8_lossy(&bytes);
-                        let pid = text.lines().next().and_then(|line| line.trim().strip_prefix("pid ")?.parse::<u32>().ok());
-                        let _ = said.send(pid.ok_or_else(|| "missing pid".to_owned()));
-                        wants_pid = false;
+                    {
+                        let mut bytes = output.lock().unwrap();
+                        let keep = n.min(LIMIT - bytes.len());
+                        bytes.extend_from_slice(&buf[..keep]);
+                    }
+                    // PowerShell can say something before the pid, even
+                    // enough to fill the diagnostic sample.
+                    if !wants_pid {
+                        continue;
+                    }
+                    for part in buf[..n].split_inclusive(|&b| b == b'\n') {
+                        if line.len() <= LIMIT {
+                            line.extend_from_slice(part);
+                        }
+                        if !part.ends_with(b"\n") {
+                            continue;
+                        }
+                        if line.len() <= LIMIT {
+                            let text = String::from_utf8_lossy(&line);
+                            if let Some(pid) = text.trim().strip_prefix("pid ").and_then(|p| p.parse::<u32>().ok()) {
+                                let _ = said.send(Ok(pid));
+                                wants_pid = false;
+                                break;
+                            }
+                        }
+                        line.clear();
                     }
                 };
                 if let Err(e) = &result {
@@ -1334,12 +1354,13 @@ mod tests {
             }
         };
         let finish = move |result: Result<u32, String>| {
+            let when = if result.is_ok() { "when the pid was read" } else { "before sweep" };
             let deadline = Instant::now() + Duration::from_secs(5);
             let out = stdout.end.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             let err = stderr.end.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             assert!(
                 result.is_ok() && matches!(out, Ok(Ok(()))) && matches!(err, Ok(Ok(()))),
-                "pid: {result:?}; PowerShell status before sweep: {status:?}\nstdout ({out:?}): {}\nstderr ({err:?}): {}",
+                "pid: {result:?}; PowerShell status {when}: {status:?}\nstdout ({out:?}): {}\nstderr ({err:?}): {}",
                 String::from_utf8_lossy(&stdout.log.lock().unwrap()),
                 String::from_utf8_lossy(&stderr.log.lock().unwrap())
             );
