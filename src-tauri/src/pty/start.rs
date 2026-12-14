@@ -2388,6 +2388,36 @@ mod tests {
     }
 
     #[test]
+    fn golden_codex_worktree_starts_with_the_main_checkouts_hook_hash() {
+        const ID: &str = "golden-codex-worktree-hooks";
+        crate::codex::config::use_empty_machine_layers_for_test();
+        let project = golden::project();
+        let root = std::path::Path::new(&project);
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        std::fs::create_dir(root.join(".codex")).unwrap();
+        std::fs::write(root.join(".codex/hooks.json"), r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"marker"}]}]}}"#)
+            .unwrap();
+        let account = root.join("account");
+        std::fs::create_dir(&account).unwrap();
+        crate::codex::project_hooks::with_test_root(&project, || {
+            let ask = CodexAsk { account: account.to_string_lossy().into_owned(), worktree: Some(true), ..CodexAsk::chat() };
+            let s = ask.start(ID, &Redact::for_chat(ID));
+            assert!(s.args.iter().any(|a| a == "--worktree"));
+            let states: Vec<_> = s.args.windows(2).filter(|pair| pair[0] == "-c" && pair[1].starts_with("hooks.state=")).collect();
+            assert_eq!(states.len(), 1);
+            let state: toml_edit::DocumentMut = states[0][1].parse().unwrap();
+            let hooks = state["hooks"]["state"].as_inline_table().unwrap();
+            // Windows can give the test a short temp path. Codex keys the
+            // hook by the long spelling, which can survive golden redaction.
+            let suffix = format!("{}.codex{}hooks.json:stop:0:0", std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR);
+            let (key, entry) = hooks.iter().find_map(|(k, v)| k.strip_suffix(&suffix).map(|p| (p, v))).unwrap();
+            assert!(key == FOLDER || crate::checkout::same_plain_place(std::path::Path::new(key), root), "{key}");
+            let hash = entry.as_inline_table().unwrap().get("trusted_hash").unwrap().as_str().unwrap();
+            assert_eq!(hash, crate::codex::hooks::trusted_hash("stop", "marker", 600));
+        });
+    }
+
+    #[test]
     fn golden_codex_worktree_is_codexs_own_to_make() {
         const ID: &str = "golden-codex-worktree";
         let r = Redact::for_chat(ID);
