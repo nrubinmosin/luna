@@ -46,7 +46,9 @@ pub struct Qualified<K>(pub Target, pub K);
 pub struct Binding {
     pub target: Target,
     pub generation: u64,
-    pub epoch: u64,
+    /// The native authority for a guest link. It can change while the
+    /// inspected guest connection and its panes stay alive.
+    pub coordinator: Option<(String, u64)>,
     pub incarnation: Option<String>,
     pub revision: Option<u64>,
 }
@@ -57,6 +59,10 @@ impl Binding {
     }
 
     pub fn same_target(&self, other: &Self) -> bool {
-        self.target == other.target && self.generation == other.generation && self.epoch == other.epoch
+        self.target == other.target && self.generation == other.generation
+    }
+
+    pub fn same_reader(&self, other: &Self) -> bool {
+        self.same_target(other) && self.incarnation == other.incarnation && self.revision == other.revision
     }
 }

@@ -31,6 +31,7 @@ fn backoff(previous: Duration) -> Duration {
 struct Slot {
     active: bool,
     preparing: bool,
+    coordinator: (String, u64),
     state: LinkState,
     conn: Option<Arc<Conn>>,
     relay: Option<RelayStop>,
@@ -42,6 +43,7 @@ impl Slot {
     fn connection(&self, origin: &Binding) -> Result<&Arc<Conn>, String> {
         let conn = self.conn.as_ref().filter(|c| !c.ended()).ok_or("the environment core is not connected")?;
         if !self.active
+            || origin.coordinator.as_ref() != Some(&self.coordinator)
             || Some(self.state.revision) != origin.revision
             || conn.target != origin.target
             || conn.incarnation.is_none()
@@ -57,9 +59,9 @@ type Deliver = dyn Fn(u64, &str, Value, usize) -> bool + Send + Sync;
 
 #[derive(Deserialize)]
 pub(crate) struct Attachment {
-    generation: u64,
-    incarnation: String,
-    container: String,
+    pub generation: u64,
+    pub incarnation: String,
+    pub container: String,
 }
 
 pub(crate) struct GuestLink {
@@ -72,16 +74,17 @@ pub(crate) struct GuestLink {
 impl GuestLink {
     #[cfg(test)]
     pub(crate) fn new(id: EnvironmentId) -> Arc<Self> {
-        Self::for_attachment(id, Attachment { generation: 0, incarnation: ipc::incarnation(), container: String::new() })
+        Self::for_attachment(id, Attachment { generation: 0, incarnation: ipc::incarnation(), container: String::new() }, 0, false)
     }
 
-    pub(crate) fn for_attachment(id: EnvironmentId, attachment: Attachment) -> Arc<Self> {
+    pub(crate) fn for_attachment(id: EnvironmentId, attachment: Attachment, revision: u64, prepare: bool) -> Arc<Self> {
         Arc::new(Self {
             id,
             slot: Mutex::new(Slot {
                 active: true,
-                preparing: attachment.generation != 0,
-                state: LinkState { state: "starting", ..Default::default() },
+                preparing: prepare,
+                coordinator: (attachment.incarnation.clone(), attachment.generation),
+                state: LinkState { state: "starting", revision, ..Default::default() },
                 conn: None,
                 relay: None,
             }),
@@ -104,10 +107,20 @@ impl GuestLink {
         Binding {
             target: Target::Docker(self.id.clone()),
             generation,
-            epoch: 0,
+            coordinator: Some(slot.coordinator.clone()),
             revision: slot.active.then_some(slot.state.revision),
             incarnation: conn.and_then(|c| c.incarnation.clone()),
         }
+    }
+
+    pub(crate) fn container(&self) -> &str {
+        &self.attachment.container
+    }
+
+    /// Keep the reader and PTY offsets. Requests already queued carry
+    /// the old stamp and cannot cross this handoff.
+    pub(crate) fn reconcile(&self, coordinator: (String, u64)) {
+        self.lock().coordinator = coordinator;
     }
 
     pub(crate) fn is_current(&self, revision: u64) -> bool {
@@ -136,7 +149,7 @@ impl GuestLink {
     pub(crate) fn start(self: Arc<Self>, generation: u64, inbox: luna_window::Mailbox, deliver: Arc<Deliver>) {
         std::thread::spawn(move || {
             let mut delay = Duration::ZERO;
-            let mut prepared = false;
+            let mut prepared = !self.lock().preparing;
             loop {
                 if !delay.is_zero() {
                     let (slot, _) = self.changed.wait_timeout_while(self.lock(), delay, |s| s.active).unwrap_or_else(|e| e.into_inner());
@@ -276,7 +289,7 @@ impl GuestLink {
         #[cfg(not(all(luna_test, windows)))]
         let wait = HELLO_WAIT;
         let launch = |command| {
-            // Docker inspection is outside this lock. Selecting This PC
+            // Docker inspection is outside this lock. Maintenance
             // can cancel it without waiting, and no late child can start.
             let mut slot = self.lock();
             if !slot.active {
@@ -448,6 +461,22 @@ mod tests {
         assert!(link.lock().connection(&origin).is_ok());
         assert!(link.lock().connection(&Binding { incarnation: Some("f".repeat(32)), ..origin.clone() }).is_err());
         assert!(link.lock().connection(&Binding { target: Target::ThisPc, ..origin }).is_err());
+        link.close();
+    }
+
+    #[test]
+    fn new_coordinator_keeps_the_reader_but_rejects_old_work() {
+        let link = link();
+        let conn = guest_connection(&link);
+        assert!(link.publish(LinkState { state: "up", ..Default::default() }, Some(&conn), &|_, _, _, _| true));
+        let old = link.binding(1);
+        link.reconcile(("b".repeat(32), 0));
+        let now = link.binding(1);
+        assert_eq!(old.revision, now.revision);
+        assert_eq!(old.incarnation, now.incarnation);
+        assert_ne!(old.coordinator, now.coordinator);
+        assert!(link.lock().connection(&old).is_err());
+        assert!(Arc::ptr_eq(link.lock().connection(&now).unwrap(), &conn));
         link.close();
     }
 

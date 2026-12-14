@@ -290,6 +290,11 @@ impl Board {
         let editor = self.renaming.as_ref().filter(|r| r.chat == id);
         let renaming = editor.is_some();
         let tab_stops = look.peek || state.peek.is_none();
+        let title = cx
+            .try_global::<crate::Targets>()
+            .filter(|targets| targets.0.len() > 1)
+            .and_then(|targets| targets.0.iter().find(|(_, m)| m.workspace == self.models.workspace))
+            .map_or_else(|| chat.name.clone(), |(target, _)| format!("{} · {target}", chat.name));
         let name = match editor {
             Some(r) => div()
                 .debug_selector(|| format!("{key}-rename"))
@@ -297,14 +302,14 @@ impl Board {
                 .min_w(u(40.))
                 .child(Input::new(&r.input).h(u(22.)))
                 .into_any_element(),
-            None => text(&chat.name)
+            None => text(&title)
                 .flex_shrink(2.)
                 .min_w(u(20.))
                 .max_w(u(240.))
                 .font_weight(FontWeight::BOLD)
                 .debug_selector(|| format!("{key}-name"))
                 .id(SharedString::from(format!("{key}-name")))
-                .tip(self.tips, p, vec![chat.name.clone().into()])
+                .tip(self.tips, p, vec![title.into()])
                 .into_any_element(),
         };
 

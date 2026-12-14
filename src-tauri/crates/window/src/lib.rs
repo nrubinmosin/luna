@@ -231,18 +231,48 @@ const BATCH: usize = 64;
 /// host's mailboxes are all gone: what is there in batches of `BATCH` at most,
 /// each in one update, and after a full one it lets the rest of the thread's
 /// work (input, frames) run before it takes the next.
-fn pump(mut models: Models, mut inbox: Inbox, cx: &mut App) {
+fn pump(models: Models, mut inbox: Inbox, cx: &mut App) {
+    cx.set_global(Targets(vec![("This PC".into(), models.clone())]));
+    watch_target(&models, cx);
     cx.spawn(async move |cx| {
         while let Some(batch) = inbox.next_batch(BATCH).await {
             let full = batch.len() >= BATCH;
             cx.update(|cx| {
                 for message in batch {
-                    if let host::Message::Attachment(host) = message {
-                        if host.attachment_current() {
-                            retarget(&mut models, host, cx);
+                    match message {
+                        host::Message::Attachment(position, name, host) => {
+                            if !host.attachment_current() || target_models(&host.binding().target, cx).is_some() {
+                                continue;
+                            }
+                            let guest = Models::with_shell(host, models.shell.clone(), cx);
+                            let targets = &mut cx.global_mut::<Targets>().0;
+                            targets.insert(position.clamp(1, targets.len()), (name, guest.clone()));
+                            watch_target(&guest, cx);
+                            models.shell.update(cx, |_, cx| cx.notify());
+                            begin(&guest, cx);
                         }
-                    } else {
-                        models::deliver(&models, message, cx);
+                        host::Message::Removed(target) => {
+                            cx.global_mut::<Targets>().0.retain(|(_, m)| m.host.binding().target != target);
+                            models.shell.update(cx, |_, cx| cx.notify());
+                            show_native(&models, Some(target), cx);
+                        }
+                        host::Message::Local(target, name, payload) => {
+                            if let Some(m) = target_models(&target, cx) {
+                                models::on_event(&m, &name, payload, cx);
+                                if name == event::CORE_STATE {
+                                    m.status.update(cx, |status, cx| status.reconcile(cx));
+                                    for pane in m.all_panes() {
+                                        pane.update(cx, |p, cx| p.reconcile(cx));
+                                    }
+                                }
+                            }
+                        }
+                        host::Message::Scoped { origin: Some(ref origin), .. } => {
+                            if let Some(m) = target_models(&origin.target, cx) {
+                                models::deliver(&m, message, cx);
+                            }
+                        }
+                        _ => models::deliver(&models, message, cx),
                     }
                 }
             });
@@ -254,6 +284,18 @@ fn pump(mut models: Models, mut inbox: Inbox, cx: &mut App) {
     .detach();
 }
 
+/// Every board needs the other links' status and chat names, including
+/// changes to This PC while an environment is in view.
+pub(crate) struct TargetsChanged;
+impl gpui::EventEmitter<TargetsChanged> for models::Shell {}
+
+fn watch_target(models: &Models, cx: &mut App) {
+    let shell = models.shell.clone();
+    cx.observe(&models.core, move |_, cx| shell.update(cx, |_, cx| cx.emit(TargetsChanged))).detach();
+    let shell = models.shell.clone();
+    cx.observe(&models.workspace, move |_, cx| shell.update(cx, |_, cx| cx.emit(TargetsChanged))).detach();
+}
+
 struct AttachmentWindow {
     window: WindowHandle<Root>,
     view: gpui::WeakEntity<root::LunaWindow>,
@@ -261,20 +303,59 @@ struct AttachmentWindow {
 
 impl gpui::Global for AttachmentWindow {}
 
-fn retarget(models: &mut Models, host: Arc<dyn Host>, cx: &mut App) {
+/// One inbox and a common shell. Model entities, polls, output sinks and
+/// outstanding calls stay with their own host even on a hidden board.
+pub(crate) struct Targets(pub Vec<(String, Models)>);
+impl gpui::Global for Targets {}
+
+pub(crate) fn target_models(target: &identity::Target, cx: &App) -> Option<Models> {
+    cx.try_global::<Targets>()?.0.iter().find(|(_, m)| m.host.binding().target == *target).map(|(_, m)| m.clone())
+}
+
+pub(crate) fn link_label(models: &Models, cx: &App) -> &'static str {
+    match models.core.read(cx).link().state {
+        dto::LinkState::Starting => "Connecting…",
+        dto::LinkState::Up => "Connected",
+        dto::LinkState::Stopped => "Stopped",
+        dto::LinkState::Mismatch => "Mismatch · Refresh required",
+        _ => "Unavailable",
+    }
+}
+
+/// A native toast can bring the chat into view without dismissing a
+/// panel someone is editing. Removal must always leave the retired board.
+fn show_native(models: &Models, removed: Option<identity::Target>, cx: &mut App) {
     let Some(place) = cx.try_global::<AttachmentWindow>() else { return };
-    let (window, view) = (place.window, place.view.clone());
-    let Ok(next) = window.update(cx, |_, window, cx| {
-        let next = Models::with_shell(host, models.shell.clone(), cx);
-        view.update(cx, |view, cx| view.retarget(next.clone(), window, cx)).map(|()| next)
-    }) else {
+    let (handle, view) = (place.window, place.view.clone());
+    let _ = handle.update(cx, |_, window, cx| {
+        let show = view.update(cx, |v, cx| match &removed {
+            Some(target) => {
+                v.hidden.remove(target);
+                v.target() == *target
+            }
+            None => v.panels.read(cx).shown().is_none() && v.dialogs.read(cx).shown().is_none(),
+        });
+        if show.unwrap_or_default() {
+            focus_board(models.clone(), None, window, cx);
+        }
+    });
+}
+
+pub(crate) fn focus_board(models: Models, chat: Option<&str>, window: &mut Window, cx: &mut App) {
+    let Some(view) = cx.try_global::<AttachmentWindow>().and_then(|a| a.view.upgrade()) else { return };
+    if !models.host.attachment_current() {
         return;
-    };
-    let Ok(next) = next else { return };
-    *models = next;
-    #[cfg(windows)]
-    watch_digits(models, cx);
-    begin(models, cx);
+    }
+    if view.read(cx).target() != models.host.binding().target {
+        // Accounts may have changed while the board was hidden.
+        models.workspace.update(cx, |w, cx| w.reload_accounts(cx));
+        view.update(cx, |v, cx| v.focus_board(models.clone(), window, cx));
+        #[cfg(windows)]
+        watch_digits(&models, cx);
+    }
+    if let Some(id) = chat {
+        models.workspace.update(cx, |w, cx| w.open_chat(id, cx));
+    }
 }
 
 #[cfg(windows)]

@@ -1,9 +1,9 @@
 # The window and panes
 
-The window shows the workspace of one selected core. Switch between
-**This PC** and a Docker environment in Settings. A disconnected guest
-link does not mean its sessions stopped. While looking at a guest,
-host file openers, app installation and power controls are unavailable.
+Luna stays connected to **This PC** and all running Docker environments.
+Use the sidebar to show a target's board. A disconnected guest link does
+not mean its sessions stopped. Only This PC can open files on the desktop,
+install app updates or control power.
 
 Luna's native window has a sidebar of chats, a board of terminal panes and a
 status bar. The title bar holds the board controls, Menu and the theme switch. Drag it

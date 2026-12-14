@@ -241,7 +241,7 @@ pub(super) fn finish(way: Way, leaving: crate::lifecycle::Leaving) {
     match way {
         Way::Quit => {
             crate::lifecycle::exiting(crate::lifecycle::QUIT_REASON);
-            if !ending && super::environments::native_selected() {
+            if !ending {
                 crate::corelink::shut_down();
             }
         }
@@ -359,8 +359,8 @@ impl luna_window::Desktop for NativeHost {
         // from the main run loop, and the re-entry seen is Windows COM's.
         #[cfg(windows)]
         {
-            let generation = self.generation;
-            queue_toast(move || if super::environments::current(generation) { notify::show(notice) } else { Ok(()) })
+            let origin = notice.click.origin.clone();
+            queue_toast(move || if crate::corelink::native_binding() == origin { notify::show(notice) } else { Ok(()) })
         }
         #[cfg(not(windows))]
         {

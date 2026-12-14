@@ -279,6 +279,11 @@ struct Current(WeakEntity<Workspace>);
 
 impl Global for Current {}
 
+/// Window-wide preferences belong to This PC, even on a guest board.
+pub(crate) fn preferences(workspace: &Entity<Workspace>, cx: &App) -> Entity<Workspace> {
+    cx.try_global::<Current>().and_then(|c| c.0.upgrade()).unwrap_or_else(|| workspace.clone())
+}
+
 struct DeletingChat {
     name: String,
     board: usize,
@@ -466,10 +471,15 @@ impl Workspace {
 
     pub fn new(host: Arc<dyn Host>, core: Entity<CoreLink>, cx: &mut Context<Self>) -> Workspace {
         let me = cx.weak_entity();
-        cx.set_global(Current(me));
+        if !host.session_paths().is_guest() {
+            cx.set_global(Current(me));
+        }
         cx.observe_global::<OpenChat>(|this, cx| {
             // Taken only when there is one: taking it is a change of the
             // global too, which calls this again.
+            if this.host.session_paths().is_guest() {
+                return;
+            }
             let id = cx.global::<OpenChat>().0.clone();
             if let Some(id) = id {
                 cx.global_mut::<OpenChat>().0 = None;
@@ -559,7 +569,14 @@ impl Workspace {
     pub fn load(&mut self, cx: &mut Context<Self>) {
         self.read_state(cx);
         self.reload_accounts(cx);
-        self.load_prefs(cx);
+        if self.host.session_paths().is_guest()
+            && let Some(native) = cx.try_global::<Current>().and_then(|c| c.0.upgrade())
+        {
+            self.hold_prefs(native.read(cx).prefs.clone(), cx);
+            cx.observe(&native, |this, native, cx| this.hold_prefs(native.read(cx).prefs.clone(), cx)).detach();
+        } else {
+            self.load_prefs(cx);
+        }
     }
 
     /// Asks the host for the accounts again: one ask at a time (one asked
@@ -1629,6 +1646,13 @@ impl Workspace {
         if !self.loaded {
             return cx.quit();
         }
+        if let Some(targets) = cx.try_global::<crate::Targets>() {
+            for (_, models) in targets.0.clone() {
+                if models.workspace != cx.entity() {
+                    models.workspace.update(cx, |w, cx| w.flush_now(cx));
+                }
+            }
+        }
         self.quitting = true;
         self.notices.quit_error = None;
         self.flush_acked(
@@ -1751,9 +1775,9 @@ impl Workspace {
         self.save_and_seal(then, cx);
     }
 
-    /// Finish admitted chat mutations before the target loses its transport.
+    /// Finish admitted changes before retiring the workspace.
     /// This does not hold the native window's placement or stop its sessions.
-    pub(crate) fn save_for_switch(&mut self, then: impl FnOnce(Result<(), String>, &mut App) + 'static, cx: &mut Context<Self>) {
+    pub(crate) fn save_for_maintenance(&mut self, then: impl FnOnce(Result<(), String>, &mut App) + 'static, cx: &mut Context<Self>) {
         if let Err(why) = self.unfrozen() {
             return then(Err(why), cx);
         }
@@ -2587,6 +2611,12 @@ impl Workspace {
 
 /// Writes what the state holds back, as the app quits (lib.rs).
 pub fn flush(cx: &mut App) {
+    if let Some(targets) = cx.try_global::<crate::Targets>() {
+        for (_, models) in targets.0.clone() {
+            models.workspace.update(cx, |w, cx| w.flush_now(cx));
+        }
+        return;
+    }
     if let Some(ws) = cx.try_global::<Current>().and_then(|c| c.0.upgrade()) {
         ws.update(cx, |w, cx| w.flush_now(cx));
     }

@@ -200,13 +200,13 @@ the private window drafts are not endpoint commands. There is no MCP access
 to these commands. The lane, malformed argument and path refusal tests cover
 both the old and new names.
 
-[ADR-0040](../adr/0040-one-window-for-all-targets.md) proposes simultaneous
-links. Throughout this model **planned** rows describe the proposed controls.
-The single-selection, guest-local Library and direct socket behavior below
-still applies to the ADR-0039 implementation until replaced.
+[ADR-0040](../adr/0040-one-window-for-all-targets.md) describes simultaneous
+links. Throughout this model **planned** rows describe controls still to
+come. The Library panel uses This PC. A guest launch receipt cannot
+select an entry there. Guest processes still use their own local socket.
 
-The window retains its native link while displaying a guest. It changes
-the native epoch and filters inactive events and commands by selection.
+The window keeps its native link and a separate UI link to each running
+environment. The receiving link chooses the destination model.
 The Call-only `coordinate_environment` protocol operation requires an
 admitted `ui` peer with matching version and fingerprint on a supported
 native core. The window checks both fields too. As with other B2 commands,
@@ -216,13 +216,13 @@ operation enum, checks the build gate and looks up target IDs in its
 registry. Neither generic window dispatch nor MCP exposes the operation.
 B8 covers the receipt and confirmation checks.
 
-A window attached to a guest refuses local file reads, local openers,
+Each guest host adapter refuses local file reads, local openers,
 native pickers, app updates and power actions before calling a desktop
 handler. Guest output does not share the native output sinks. Explicit text
 paste is allowed, but file and image paste and file drops are unavailable.
 The host chooses this policy from the inspected attachment, not from an
 event or a path sent by the guest. An old NVIDIA sync offer cannot turn
-off the host's setting while a guest is selected.
+off the host's setting through a guest adapter.
 
 The host checks ownership against the registry and local engine before
 starting the relay. The guest hello's environment ID, revision, platform,
@@ -233,7 +233,7 @@ lookup, termination, or native installer hold.
 
 The window accepts only typed terminal, helper, removal, CLI, account
 health and Docker approval question events from a guest. It accepts a
-question only for the selected environment and stamps the relay revision
+question only for the receiving environment and stamps the relay revision
 itself. An answer cannot go to a different or reconnected relay and never
 runs the command on the host. Notifications, file opens, update events,
 power events and lifecycle events are not accepted. The reader bounds the
@@ -241,7 +241,7 @@ frame, the event and terminal output sizes. The mailbox bounds queued
 events by bytes and count, and checks their attachment again at delivery.
 PTY sinks belong to their attachment. Replies must correspond to pending
 requests, whose count is bounded and whose original transport is closed
-on switch. Native and guest dispatch do not fall back to each other's
+on replacement. Native and guest dispatch do not fall back to each other's
 connection. A window workflow keeps the attachment that supplied its
 inputs through checks, writes, confirmations and delayed retries. An
 explicit recovery can act on durable rows read from a new attachment,
@@ -310,9 +310,9 @@ the check, so a process able to replace a component can race that open
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |
-| S, E | A guest claims This PC authority while the native link is also live | **Mitigated for single selection.** The inspected UI link supplies the origin. Guest routing labels are refused and the guard environment is cross-checked. Desktop commands and notifications remain restricted to This PC. **Planned** for simultaneous links, enforce this policy per origin even with a native pane focused. |
-| S, T, I | Identical account or session IDs, delayed events or consent cross targets or survive reconnect | **Mitigated for single selection.** Pending requests stay on their original connection. PTY routes, helper openings and usage generations include the target. Calls and events check the attachment generation, process incarnation and connection revision, with the native epoch on This PC. Detach serializes with native UI submissions and scoped event enqueue. Only the coordinator keeps using the connection. PTY generations and offsets remain in force. Queued guard questions, picker results and consent retain the attachment that supplied them. **Planned** for simultaneous links, bind both coordinator and guest incarnations and separate workspace models. |
-| D | One guest exhausts the window queue | **Mitigated.** The mailbox reserves 256 events and 4 MiB per target, 1,024 events and 16 MiB overall, serving ready links in turn. Event overflow clears only the requesting reader’s queue before resync. Output reserves 256 MiB and 65,536 pieces per target through parsing, including across reselection. Excess output is dropped and counted by the pane. Host link state bypasses the budget. Simultaneous links have queue tests only. |
+| S, E | A guest claims This PC authority while the native link is also live | **Mitigated.** The inspected UI link supplies the origin. Guest routing labels are refused and the guard environment is cross-checked. Desktop commands and notifications remain restricted to This PC. The focused board never determines a frame's authority. |
+| S, T, I | Identical account or session IDs, delayed events or consent cross targets or survive reconnect | **Mitigated.** Pending requests stay on their original connection. PTY routes, helper openings and usage generations include the target. Calls and events check the attachment generation, process incarnation and connection revision. Each target has separate workspace models and polling. Guest bindings include the coordinator incarnation and target generation. A new coordinator can reconcile a healthy UI reader without transferring old consent. At delivery, queued events take the current coordinator stamp only on the same guest reader. Replaced readers lose their events. PTY generations and offsets remain in force. Guard questions already in the dialog layer, picker results and consent keep their original binding. A lost removal reply keeps writes frozen until a fresh registry snapshot confirms the outcome. |
+| D | One guest exhausts the window queue | **Mitigated.** The mailbox serves ready links in turn. This PC has an independent 256 events and 4 MiB. Guests share 1,024 events and 16 MiB, capped at 256 events and 4 MiB each. Each target can queue up to 32 guard questions. Event overflow clears only the requesting reader’s queue before resync. Output is limited to 256 MiB and 65,536 pieces per target through parsing, including across reconnects. Together guests can hold at most 1 GiB and 262,144 pieces. Neither guest aggregate includes This PC. Excess output is dropped and counted by the pane. Host link state bypasses the budget. The three-link workspace test checks isolation during overflow and recovery. |
 | S, E | Any local process opens the core's endpoint and drives it | mitigated ([ADR-0021](../adr/0021-core-endpoint-by-os-identity.md)): no secret; the endpoint lets in only this user's unconfined processes. Windows: a named pipe whose protected DACL names the user and SYSTEM (and Administrators, below), with a medium no-read-up, no-write-up label, remote clients rejected (`endpoint/win.rs` `pipe_sddl`, `Listener::instance`). Unix: a socket in `core/` (`0700`), itself `0600` (`endpoint/unix.rs`). Before anything is read the core reads who connected (`peer/`, `coreproc.rs` `serve`) and refuses, fail closed, another user, and on Windows a token below the core's integrity; the refusal says nothing back and is logged with the pid, image and reason. Dispatch is an explicit allowlist (`corecmd::COMMANDS`). Tests: `peer/mod.rs` `another_user_is_refused_and_an_administrator_may_only_stop_it`, `peer/win.rs` `a_low_integrity_client_cannot_open_the_pipe`, `an_anonymous_client_is_refused` |
 | S | A process takes the endpoint's name first, or serves it as well, and a window talks to it | mitigated: a fresh random name per core; on Windows the first instance is made with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a name already held is refused, and every later instance must read back the first one's DACL and label, so the core never joins a pipe of someone else's (`endpoint/win.rs` `Listener`); on Unix `bind` refuses a name with anything at it. The window checks that the endpoint's server is the pid `core.json` names before it sends a byte (`corelink.rs` `hello`), and opens the pipe at identification level, so a server that is not the core can act as nobody. Codex's Windows sandbox could not make an instance of the name (0.167.0, measured). Tests: `a_squatted_name_is_refused` (both), `an_endpoint_served_by_another_process_hears_nothing`, `names_are_fresh_and_nothing_else_is_opened` (a remote pipe or a path out of `core/` is never opened) |
 | E, T | The window passes on a command the core does not take from it (the protocol's `shutdown`, a keystroke command as an answered call), or a path of a caller's making reaches a command | mitigated: the window's commands are calls inside the window process, made by its own code alone (`native.rs` `dispatch`): there is no page, IPC or script to make one. Of them, only the commands of `corecmd::COMMANDS` go to the core, each on its lane (`corelink.rs` `passes`); the core holds each frame to the same table: its endpoint takes a command only on its lane of `COMMANDS` (the protocol's `info` and `shutdown` as calls), so a call sent as a SEND frame is dropped with a log line, never run on the connection's reader thread, and a send-lane command or a name `COMMANDS` does not list sent as a request is answered with an error (`coreproc.rs` `off_lane`, in `requests` before anything but a stop-only peer's refusal, which comes first so such a peer learns nothing of the commands); a frame of a kind no client sends (`RES`, `EVENT`, any other) ends the connection unanswered (`frame_lane`); the log line names a command the core has, never a peer's other text; and `dispatch` refuses a name `COMMANDS` does not list. A peer gains no command by the lanes; the window's own run by name from `OWN` and `OWN_SENT` (`native.rs`, `native/panels.rs`, `native/dialogs.rs`), none of them a name of the core's. Every account path argument is an `AccountPath` and every folder path an `AbsPath` (`boundary.rs`: absolute, no `.` or `..` part, no device or verbatim prefix, no stream suffix), checked as the arguments are read, in the window's own commands as in the core's. An `AccountPath` (the commands that write account config, use credentials, set trust or may run a CLI on the account, such as `codex_models`, `codex_defaults`, `claude_models`, `claude_defaults`; and `saved_title`, read-only but read under the folder named, as `OrEmpty<AccountPath>`: an empty path answers no title, reading nothing) is a folder directly in a provider's folder under the accounts root, a valid account name, no trailing separator, neither it nor the provider's folder a link, junction or mount point, and resolving (`canonicalize`, handle-based on Windows) to that folder under the resolved root by the very name given, so `name.`, `name `, 8.3 and case spellings are refused. `sessions_meta` takes a list of chats and holds each entry's account path to the same check inside the function (`pty/probe.rs`, `AccountPath::try_from`, once a path a call), before anything under it is read: an entry refused answers no meta, nothing under its path read, and does not fail the others. **Residual**, what any same-user process the endpoint admits can do (section 6, R3): every command of `COMMANDS`, each on its lane, among them start a chat in any folder in any mode (`ensure_claude_session`, `ensure_codex_session`), type into any running session (`write_session`), stop, kill (`kill_session`; `kill_orphan`, held to the session's start: its generation and the core's random mark) or delete sessions and helpers, arm or disarm the PC's power-off (`arm_power_off`) and keep it awake, mark a folder trusted for a Claude Code account, or start a Codex chat with a `trustFolder`; say `role: "ui"` in its hello and be sent every event the core sends a window, every session's terminal output (`pty://output`) among them (`coreproc.rs` `serve`, `broadcast`); and ask the protocol's `shutdown`, refused only while an update's stop holds the core for another window (`agents::admit_shutdown`), which stops every session the core runs (`leave`, `wind_down`). The window's own commands (`OWN`, `OWN_SENT`) run in the window process and are not reachable through the endpoint. Tests: `corelink.rs` `the_window_passes_on_nothing_the_core_does_not_list`, `coreproc.rs` `each_command_is_taken_on_its_own_lane_alone`, `a_frame_on_the_wrong_lane_is_dropped_or_answered_with_why`, `a_frame_of_a_kind_no_client_sends_ends_the_connection`, `native.rs` `every_command_the_window_names_is_dispatched`, `corecmd.rs` `bad_paths_are_refused_before_anything_runs`, `every_listed_command_is_answered_and_nothing_else_is`, `boundary.rs`, `pty/probe.rs` `a_saved_title_is_not_looked_for_outside_lunas_accounts`, `a_chat_on_a_refused_account_is_not_looked_at_and_each_account_is_checked_once`. Moved in part from B1 with 0.20 (F9) |
@@ -368,8 +368,8 @@ Discard is bound to the reviewed draft contents. Save still checks file
 identity, revision, and syntax.
 The draft may hold the config's secrets and is private like the file it copies.
 
-Image maintenance adds a host-only Settings request tied to the selected
-target generation, original container ID and the authenticated digest.
+Image maintenance adds a host-only Settings request tied to the native
+connection revision, original container ID and the authenticated digest.
 It is not a guest command, event, or MCP operation. The existing guest
 peer check runs before the dedicated maintenance hello is read. An idle
 maintenance request closes guest command admission, drains starts, and

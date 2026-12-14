@@ -1,71 +1,316 @@
-//! Settings manages only host-owned environment records. Nothing from a
-//! guest frame can select a target, an executable, or a Docker resource.
+//! Only the native coordinator supplies the registry, names and receipts.
+//! A guest workspace outlives its reader and any number of reconnects.
 
 use super::{panels, state_file, NativeHost, Outputs, Writer};
-use crate::corelink::{self, coordinate, GuestLink, ATTACHING};
+use crate::corelink::{self, coordinate, GuestLink, LinkState};
 use crate::environments::driver::lifecycle::{self, Action};
 use crate::environments::{coordinator::Operation, image, update as maintenance, EnvironmentId, EnvironmentName};
-use luna_window::{event, Mailbox};
+use futures::channel::oneshot;
+use luna_window::{
+    event,
+    identity::{Binding, Target},
+    Mailbox,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, LazyLock, Mutex, OnceLock,
+};
+use std::time::Duration;
 
-use luna_window::identity::Target as CoreTarget;
-
-struct Selected {
-    target: CoreTarget,
-    generation: u64,
-    guest: Option<Arc<GuestLink>>,
-    outputs: Option<Arc<Outputs>>,
+struct Workspace {
+    serial: u64,
+    outputs: Arc<Outputs>,
+    link: Option<Arc<GuestLink>>,
+    offline: LinkState,
 }
 
-static SELECTED: Mutex<Selected> = Mutex::new(Selected { target: CoreTarget::ThisPc, generation: 0, guest: None, outputs: None });
+impl Workspace {
+    fn state(&self) -> LinkState {
+        self.link.as_ref().map_or_else(|| self.offline.clone(), |l| l.state())
+    }
+
+    fn disconnect(&mut self, state: &'static str, reason: &str) -> Option<Arc<GuestLink>> {
+        self.offline = LinkState { state, error: Some(reason.into()), revision: self.state().revision + 1, ..Default::default() };
+        self.link.take()
+    }
+}
+
+enum Maintenance {
+    Running,
+    // The coordinator may have deleted the registration before losing
+    // the reply. Keep the writer and UI sealed until a fresh List.
+    ConfirmingRemoval(Vec<oneshot::Sender<()>>),
+}
+
+#[derive(Default)]
+struct Links {
+    workspaces: HashMap<EnvironmentId, Workspace>,
+    busy: HashMap<EnvironmentId, Maintenance>,
+    /// Ignore an inspection overtaken by maintenance or a newer snapshot.
+    changes: u64,
+}
+
+static LINKS: LazyLock<Mutex<Links>> = LazyLock::new(Default::default);
 static INBOX: OnceLock<Mailbox> = OnceLock::new();
-static MAINTAINING: Mutex<Vec<EnvironmentId>> = Mutex::new(Vec::new());
-/// Serializes a switch with native-only actions that have passed dispatch.
-pub(super) static ACTION: Mutex<()> = Mutex::new(());
+static NATIVE_OUTPUTS: OnceLock<Arc<Outputs>> = OnceLock::new();
+static DISCOVER: OnceLock<std::sync::mpsc::SyncSender<()>> = OnceLock::new();
+static NEXT: AtomicU64 = AtomicU64::new(1);
 pub(super) static WRITES: Mutex<()> = Mutex::new(());
 
-fn selected() -> std::sync::MutexGuard<'static, Selected> {
-    SELECTED.lock().unwrap_or_else(|e| e.into_inner())
+fn links() -> std::sync::MutexGuard<'static, Links> {
+    LINKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wake() {
+    if let Some(tx) = DISCOVER.get() {
+        let _ = tx.try_send(());
+    }
 }
 
 pub(super) fn set_mailbox(mailbox: Mailbox) {
-    let _ = INBOX.set(mailbox);
-}
-
-pub(super) fn current(generation: u64) -> bool {
-    selected().generation == generation
-}
-
-pub(super) fn attached(binding: &luna_window::identity::Binding) -> bool {
-    let s = selected();
-    s.generation == binding.generation
-        && s.target == binding.target
-        && match &s.target {
-            CoreTarget::ThisPc => corelink::native_epoch() == binding.epoch,
-            CoreTarget::Docker(_) => binding.revision.is_some(),
+    let _ = INBOX.set(mailbox.clone());
+    if !enabled() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _ = DISCOVER.set(tx);
+    std::thread::spawn(move || {
+        while !super::QUITTING.load(Ordering::Acquire) {
+            let authority = native();
+            if authority.incarnation.is_some() {
+                let changes = links().changes;
+                // With no registrations, do not probe or wake Docker.
+                let _ = corelink::for_native_attachment(Some(authority.revision), || {
+                    let mut rows = coordinate(Operation::List { status: false, updates: false, refresh: None })?;
+                    if rows["environments"].as_array().is_some_and(|r| !r.is_empty()) {
+                        rows = coordinate(Operation::List { status: true, updates: false, refresh: None })?;
+                    }
+                    reconcile(&mailbox, &authority, changes, &rows);
+                    Ok(())
+                });
+            }
+            let _ = rx.recv_timeout(Duration::from_secs(10));
         }
+    });
 }
 
-pub(super) fn native_selected() -> bool {
-    selected().target == CoreTarget::ThisPc
+fn native() -> Binding {
+    corelink::native_binding()
+}
+
+pub(super) fn attached(binding: &Binding) -> bool {
+    match &binding.target {
+        Target::ThisPc => binding.generation == 0,
+        Target::Docker(id) => links().workspaces.get(id).is_some_and(|w| w.serial == binding.generation),
+    }
 }
 
 pub(super) fn notification_click(inbox: &Mailbox, click: luna_window::desktop::ToastClick) {
-    click.open_chat(inbox, |origin| attached(origin) && corelink::native_binding(origin.generation, corelink::native_epoch()) == *origin);
+    click.open_chat(inbox, |origin| native() == *origin);
 }
 
 pub(super) fn enabled() -> bool {
     image::environments_enabled()
 }
 
+/// Leave room only for preceding targets with a workspace. Starting a
+/// previously stopped target can insert it between two live ones.
+fn position(rows: &[Value], links: &Links, id: &EnvironmentId) -> usize {
+    1 + rows
+        .iter()
+        .take_while(|row| row["id"] != id.as_str())
+        .filter_map(|row| serde_json::from_value::<EnvironmentId>(row["id"].clone()).ok())
+        .filter(|key| links.workspaces.contains_key(key))
+        .count()
+}
+
+fn workspace(id: &EnvironmentId, inbox: &Mailbox, name: String, position: usize) -> Workspace {
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let outputs = Arc::new(Outputs::new(inbox, Target::Docker(id.clone())));
+    let target = Target::Docker(id.clone());
+    let guest = super::target::Guest {
+        id: Arc::from(id.as_str()),
+        generation: serial,
+        outputs: outputs.clone(),
+        binding: Arc::new(move || {
+            reader(&target, serial)
+                .map_or_else(|_| Binding { target: target.clone(), generation: serial, ..Default::default() }, |link| link.binding(serial))
+        }),
+        request: Arc::new(move |origin, cmd, args, wait| reader(&origin.target, serial)?.request(origin, cmd, args, wait)),
+        send: Arc::new(move |origin, cmd, args| reader(&origin.target, serial)?.send(origin, cmd, args)),
+    };
+    inbox.attachment(position, name, Arc::new(NativeHost { guest: Some(guest) }));
+    Workspace { serial, outputs, link: None, offline: LinkState { state: "starting", ..Default::default() } }
+}
+
+fn reader(target: &Target, serial: u64) -> Result<Arc<GuestLink>, String> {
+    let Target::Docker(id) = target else { return Err("Expected a guest attachment.".into()) };
+    links()
+        .workspaces
+        .get(id)
+        .filter(|w| w.serial == serial)
+        .and_then(|w| w.link.clone())
+        .ok_or_else(|| "The environment is unavailable.".into())
+}
+
+fn announce(inbox: &Mailbox, id: &EnvironmentId, w: &Workspace) {
+    inbox.local(Target::Docker(id.clone()), event::CORE_STATE, json!(w.state()));
+}
+
+fn connect(inbox: &Mailbox, id: &EnvironmentId, w: &mut Workspace, attachment: corelink::Attachment, prepare: bool) {
+    let link = GuestLink::for_attachment(id.clone(), attachment, w.state().revision + 1, prepare);
+    w.link = Some(link.clone());
+    announce(inbox, id, w);
+    let outputs = w.outputs.clone();
+    let serial = w.serial;
+    let inbox = inbox.clone();
+    let read = link.clone();
+    link.start(
+        serial,
+        inbox.clone(),
+        Arc::new(move |revision, name, payload, bytes| {
+            let origin = read.binding(serial);
+            if !read.is_current(revision) {
+                return false;
+            }
+            if name == event::PTY_OUTPUT {
+                outputs.feed_at(&payload, &origin);
+                return true;
+            }
+            if name == event::CORE_STATE {
+                let all = links();
+                if !all.workspaces.values().any(|w| w.serial == serial && w.link.as_ref().is_some_and(|l| Arc::ptr_eq(l, &read))) {
+                    return false;
+                }
+                return inbox.local(origin.target, name, payload);
+            }
+            let link = read.clone();
+            inbox.scoped_event(origin, name, payload, bytes, move || link.is_current(revision))
+        }),
+    );
+}
+
+pub(super) fn pending_removal(binding: &Binding) -> Option<oneshot::Receiver<()>> {
+    let Target::Docker(id) = &binding.target else { return None };
+    let mut all = links();
+    let Maintenance::ConfirmingRemoval(waiters) = all.busy.get_mut(id)? else { return None };
+    let (tx, rx) = oneshot::channel();
+    waiters.push(tx);
+    Some(rx)
+}
+
+fn reconcile(inbox: &Mailbox, authority: &Binding, changes: u64, snapshot: &Value) {
+    if !matches!(snapshot.get("registryError"), Some(Value::Null)) {
+        return;
+    }
+    let Some(rows) = snapshot["environments"].as_array() else { return };
+    let Ok(pending) = serde_json::from_value::<HashSet<EnvironmentId>>(snapshot["pendingMaintenance"].clone()) else { return };
+    let Ok(ids) = rows.iter().map(|row| serde_json::from_value::<EnvironmentId>(row["id"].clone())).collect::<Result<Vec<_>, _>>() else {
+        return;
+    };
+    let Some(incarnation) = authority.incarnation.as_ref() else { return };
+    let mut closing = Vec::new();
+    let mut all = links();
+    if all.changes != changes || native() != *authority || super::QUITTING.load(Ordering::Acquire) {
+        return;
+    }
+    all.changes += 1;
+    // A snapshot taken during maintenance cannot confirm either outcome.
+    // Once settled, only a surviving registration can reuse its writer.
+    all.busy.retain(|id, state| {
+        if pending.contains(id) {
+            return true;
+        }
+        if let Maintenance::ConfirmingRemoval(waiters) = state {
+            if ids.contains(id) {
+                for tx in waiters.drain(..) {
+                    let _ = tx.send(());
+                }
+            }
+            return false;
+        }
+        true
+    });
+    let missing: Vec<_> =
+        all.workspaces.keys().filter(|id| !ids.contains(id) && !all.busy.contains_key(*id) && !pending.contains(*id)).cloned().collect();
+    for id in &missing {
+        if let Some(w) = all.workspaces.remove(id) {
+            closing.extend(w.link);
+            inbox.removed(Target::Docker(id.clone()));
+        }
+    }
+    let mut next = 1;
+    for (row, id) in rows.iter().zip(ids) {
+        if all.busy.contains_key(&id) || pending.contains(&id) {
+            next += usize::from(all.workspaces.contains_key(&id));
+            continue;
+        }
+        let status = row["status"].as_str().unwrap_or_default();
+        let running = status == "Running" && row["recovery"].is_null() && row["provisioning"].is_null() && row["removing"] != true;
+        if !running && !all.workspaces.contains_key(&id) {
+            continue;
+        }
+        let w = all
+            .workspaces
+            .entry(id.clone())
+            .or_insert_with(|| workspace(&id, inbox, row["name"].as_str().unwrap_or_default().into(), next));
+        next += 1;
+        let receipt = row["containerId"].as_str().zip(row["generation"].as_u64());
+        let Some((container, generation)) = receipt.filter(|_| status != "Stopped") else {
+            let (state, reason) = if status == "Stopped" {
+                ("stopped", "Start the environment in Settings.")
+            } else {
+                ("down", "The environment has no current container receipt.")
+            };
+            if w.link.is_some() || w.offline.state != state || w.offline.error.as_deref() != Some(reason) {
+                closing.extend(w.disconnect(state, reason));
+                announce(inbox, &id, w);
+            }
+            continue;
+        };
+        if let Some(link) =
+            w.link.as_ref().filter(|l| l.container() == container && !matches!(status, "Different Docker engine" | "Needs recovery"))
+        {
+            let old = link.binding(w.serial);
+            let stamp = (incarnation.clone(), generation);
+            if old.coordinator.as_ref() != Some(&stamp) {
+                link.reconcile(stamp);
+                announce(inbox, &id, w);
+            }
+            continue;
+        }
+        if w.link.is_some() {
+            closing.extend(w.disconnect("down", "The environment is unavailable."));
+            announce(inbox, &id, w);
+        }
+        if running {
+            connect(
+                inbox,
+                &id,
+                w,
+                corelink::Attachment { generation, incarnation: incarnation.clone(), container: container.into() },
+                false,
+            );
+        }
+    }
+    drop(all);
+    // Writes take WRITES before LINKS. The serial is already invalid.
+    for id in missing {
+        retire_workspace(&id);
+    }
+    for link in closing {
+        link.close();
+    }
+}
+
 type Command = fn(u64, Value) -> Result<Value, String>;
 pub(super) const COMMANDS: &[(&str, Command)] = &[
     ("environment_list", |_, args| list(args)),
     ("environment_create", create_for),
-    ("environment_select", select_for),
+    ("environment_attach", attach_for),
     ("environment_start", |g, args| lifecycle_for(g, args, Action::Start)),
     ("environment_stop", |g, args| lifecycle_for(g, args, Action::Stop)),
     ("environment_remove", |g, args| lifecycle_for(g, args, Action::Remove)),
@@ -83,11 +328,6 @@ pub(super) fn dispatch(generation: u64, name: &str, args: Value) -> Option<Resul
     dispatch_with(enabled, generation, name, args)
 }
 
-pub(super) fn dispatch_selected(name: &str, args: Value) -> Option<Result<Value, String>> {
-    let generation = selected().generation;
-    dispatch(generation, name, args)
-}
-
 const DISABLED: &str = "Docker environments are unavailable in this build";
 
 fn dispatch_with(available: impl FnOnce() -> bool, generation: u64, name: &str, args: Value) -> Option<Result<Value, String>> {
@@ -96,21 +336,124 @@ fn dispatch_with(available: impl FnOnce() -> bool, generation: u64, name: &str, 
 }
 
 #[test]
-fn lifecycle_rejects_stale_requests_and_the_selected_target_even_without_a_link() {
-    // Serialize the temporary selection with native startup tests.
-    let _turn = corelink::test_link::TestLink::new();
-    let id = EnvironmentId::try_from("a".repeat(32)).unwrap();
-    struct Restore(CoreTarget);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            selected().target = self.0.clone();
+fn refused_removal_preserves_the_reader_and_acknowledged_chat_list() {
+    let native_link = corelink::test_link::TestLink::new();
+    native_link.connect(None);
+    let revision = native().revision.unwrap();
+    let (inbox, _rx) = luna_window::mailbox();
+    let id = EnvironmentId::try_from("d".repeat(32)).unwrap();
+    let mut w = workspace(&id, &inbox, "test".into(), 1);
+    let reader = GuestLink::new(id.clone());
+    w.link = Some(reader.clone());
+    let serial = w.serial;
+    links().workspaces.insert(id.clone(), w);
+    workspace_writer(id.as_str()).seq.record(&super::Save { generation: serial, seq: 7, text: String::new() });
+    let result = maintain(revision, revision, id.clone(), true, || Err("busy".into()));
+    assert_eq!(result.unwrap_err(), "busy");
+    assert!(Arc::ptr_eq(links().workspaces[&id].link.as_ref().unwrap(), &reader));
+    assert_eq!(workspace_call(id.as_str(), serial, "flush_window_state").unwrap().unwrap()["seq"], 7);
+    links().workspaces.remove(&id);
+    retire_workspace(&id);
+    assert!(workspace_save(id.as_str(), serial, json!({"seq":8,"text":""})).is_err());
+}
+
+#[test]
+fn lost_removal_reply_waits_for_a_fresh_registry_before_thawing_or_retiring() {
+    let native_link = corelink::test_link::TestLink::new();
+    let (inbox, _rx) = luna_window::mailbox();
+    for present in [true, false] {
+        native_link.connect_coordinator();
+        let old = native();
+        let revision = old.revision.unwrap();
+        let id = EnvironmentId::try_from("9".repeat(32)).unwrap();
+        let mut w = workspace(&id, &inbox, "test".into(), 1);
+        w.link = Some(GuestLink::new(id.clone()));
+        let serial = w.serial;
+        let binding = Binding { target: Target::Docker(id.clone()), generation: serial, ..Default::default() };
+        links().workspaces.insert(id.clone(), w);
+        workspace_writer(id.as_str()).seq.record(&super::Save { generation: serial, seq: 7, text: String::new() });
+        let stale = links().changes;
+        let result = maintain(revision, revision, id.clone(), true, || {
+            native_link.lose();
+            Err("reply lost".into())
+        });
+        assert!(result.is_err());
+        assert!(check_workspace(id.as_str(), serial).is_err());
+        let mut confirmed = pending_removal(&binding).unwrap();
+
+        native_link.connect_coordinator();
+        let authority = native();
+        let changes = links().changes;
+        let empty = json!({"registryError":null, "pendingMaintenance":[], "environments":[]});
+        let registered = json!({"registryError":null, "pendingMaintenance":[], "environments":[{"id":id,"status":"Stopped"}]});
+        reconcile(&inbox, &old, changes, &empty);
+        reconcile(&inbox, &authority, stale, &registered);
+        reconcile(&inbox, &authority, changes, &json!({"registryError":"retry", "pendingMaintenance":[], "environments":[]}));
+        reconcile(&inbox, &authority, changes, &json!({"registryError":null, "pendingMaintenance":[], "environments":[{}]}));
+        let mut running = registered.clone();
+        running["pendingMaintenance"] = json!([id]);
+        reconcile(&inbox, &authority, changes, &running);
+        assert!(confirmed.try_recv().unwrap().is_none());
+        assert!(attached(&binding));
+        assert!(check_workspace(id.as_str(), serial).is_err());
+
+        let changes = links().changes;
+        reconcile(&inbox, &authority, changes, if present { &registered } else { &empty });
+        // A late answer from the same inspection cannot undo the decision.
+        reconcile(&inbox, &authority, changes, if present { &empty } else { &registered });
+        assert_eq!(attached(&binding), present);
+        assert_eq!(WRITERS.lock().unwrap().as_ref().unwrap().contains_key(id.as_str()), present);
+        if present {
+            assert_eq!(confirmed.try_recv().unwrap(), Some(()));
+            assert_eq!(workspace_call(id.as_str(), serial, "flush_window_state").unwrap().unwrap()["seq"], 7);
+            links().workspaces.remove(&id);
+            retire_workspace(&id);
+        } else {
+            assert!(confirmed.try_recv().is_err());
+            assert!(workspace_save(id.as_str(), serial, json!({"seq":8,"text":""})).is_err());
         }
     }
-    let generation = selected().generation;
-    let _restore = Restore(std::mem::replace(&mut selected().target, CoreTarget::Docker(id.clone())));
+}
+
+#[test]
+fn missing_receipts_clear_stale_links_and_show_stopped_or_unavailable() {
+    let native_link = corelink::test_link::TestLink::new();
+    native_link.connect_coordinator();
+    let (inbox, _rx) = luna_window::mailbox();
+    let id = EnvironmentId::try_from("d".repeat(32)).unwrap();
+    let authority = native();
+    let mut w = workspace(&id, &inbox, "test".into(), 1);
+    w.link = Some(GuestLink::new(id.clone()));
+    links().workspaces.insert(id.clone(), w);
+    for (status, expected) in [("Stopped", "stopped"), ("Running", "down")] {
+        let changes = links().changes;
+        reconcile(
+            &inbox,
+            &authority,
+            changes,
+            &json!({"registryError":null, "pendingMaintenance":[], "environments":[{"id":id,"status":status}]}),
+        );
+        let all = links();
+        assert!(all.workspaces[&id].link.is_none());
+        assert_eq!(all.workspaces[&id].state().state, expected);
+    }
+    links().workspaces.remove(&id);
+}
+
+#[test]
+fn refresh_failure_disables_only_the_affected_offer() {
+    let mut row = json!({"id":"a","offeredDigest":"digest"});
+    refresh_offer(&mut row, Err("check failed".into()));
+    assert!(row["offeredDigest"].is_null());
+    assert_eq!(row["refreshError"], "check failed");
+}
+
+#[test]
+fn lifecycle_rejects_stale_requests_and_unexpected_arguments() {
+    let id = EnvironmentId::try_from("a".repeat(32)).unwrap();
+    let generation = 0;
     for name in ["environment_start", "environment_stop", "environment_remove", "environment_forget"] {
         let mut args = json!({"id":id,"expectedRevision":generation,"fingerprint":"0".repeat(64)});
-        assert_eq!(dispatch_with(|| true, generation, name, args.clone()), Some(Err("Select This PC first.".into())));
         args["expectedRevision"] = json!(1);
         assert!(dispatch_with(|| true, 0, name, args.clone()).unwrap().unwrap_err().contains("changed"));
         args["containerId"] = json!("a".repeat(64));
@@ -127,12 +470,12 @@ fn keyless_environment_dispatch_refuses_every_command_before_admission() {
     }
     let id = "a".repeat(32);
     let digest = format!("sha256:{}", "b".repeat(64));
-    let generation = selected().generation;
+    let generation = 0;
     for (name, args) in [
         ("environment_list", json!({"checkUpdates":true})),
         ("environment_create", json!({"name":"work"})),
-        ("environment_select", json!({"id":id,"expectedRevision":generation})),
-        ("environment_select", json!({"id":null,"expectedRevision":generation})),
+        ("environment_attach", json!({"id":id,"expectedRevision":generation})),
+        ("environment_attach", json!({"id":null,"expectedRevision":generation})),
         (
             "environment_update",
             json!({
@@ -147,25 +490,41 @@ fn keyless_environment_dispatch_refuses_every_command_before_admission() {
 }
 
 fn list(args: Value) -> Result<Value, String> {
-    let (generation, active, refresh) = {
-        let s = selected();
-        let active = match &s.target {
-            CoreTarget::ThisPc => None,
-            CoreTarget::Docker(id) => Some(id.clone()),
-        };
-        let refresh = active.clone().filter(|_| s.guest.as_ref().is_some_and(|link| link.state().state == "mismatch"));
-        (s.generation, active, refresh)
-    };
-    // Keep This PC selectable even if the native core disappears while
-    // the guest transport is still healthy.
-    let mut rows = coordinate(Operation::List { status: args["checkStatus"] == true, updates: args["checkUpdates"] == true, refresh })
+    let updates = args["checkUpdates"] == true;
+    let mut rows = coordinate(Operation::List { status: args["checkStatus"] == true, updates, refresh: None })
         .unwrap_or_else(|why| json!({"available":false,"canCreate":false,"registryError":why,"environments":[]}));
-    if !current(generation) {
-        return Err("The selected environment changed.".into());
+    if updates {
+        let mismatches =
+            links().workspaces.iter().filter(|(_, w)| w.state().state == "mismatch").map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        for id in mismatches {
+            let Some(row) = rows["environments"].as_array_mut().and_then(|r| r.iter_mut().find(|row| row["id"] == id.as_str())) else {
+                continue;
+            };
+            // A Refresh check concerns just this row. Never reuse an
+            // offer after the registration changed or the check failed.
+            let offer = coordinate(Operation::List { status: false, updates: true, refresh: Some(id) });
+            refresh_offer(row, offer);
+        }
     }
-    rows["revision"] = generation.into();
-    rows["activeId"] = json!(active);
+    rows["revision"] = native().revision.unwrap_or_default().into();
     Ok(rows)
+}
+
+fn refresh_offer(row: &mut Value, offer: Result<Value, String>) {
+    row["offeredDigest"] = Value::Null;
+    match offer {
+        Ok(rows) => {
+            if let Some(error) = rows["registryError"].as_str().or_else(|| rows["updateError"].as_str()) {
+                row["refreshError"] = error.into();
+            } else if let Some(updated) = rows["environments"]
+                .as_array()
+                .and_then(|r| r.iter().find(|other| other["id"] == row["id"] && other["fingerprint"] == row["fingerprint"]))
+            {
+                row["offeredDigest"] = updated["offeredDigest"].clone();
+            }
+        }
+        Err(error) => row["refreshError"] = error.into(),
+    }
 }
 
 fn update_for(generation: u64, args: Value) -> Result<Value, String> {
@@ -178,20 +537,10 @@ fn recover_for(generation: u64, args: Value) -> Result<Value, String> {
     maintain(generation, request.expected_revision, request.id.clone(), false, || coordinate(Operation::Recover { request }))
 }
 
-fn admit_lifecycle(target: &CoreTarget, id: &EnvironmentId) -> Result<(), String> {
-    if matches!(target,CoreTarget::Docker(active) if active==id) {
-        return Err("Select This PC first.".into());
-    }
-    Ok(())
-}
-
 fn lifecycle_for(generation: u64, args: Value, action: Action) -> Result<Value, String> {
     let request: lifecycle::Request = serde_json::from_value(args).map_err(|why| format!("Invalid environment action: {why}"))?;
     let id = request.id.clone();
-    maintain(generation, request.expected_revision, id.clone(), true, || {
-        if matches!(action, Action::Remove | Action::Forget) {
-            retire_workspace(&id)?;
-        }
+    maintain(generation, request.expected_revision, id.clone(), matches!(action, Action::Remove | Action::Forget), || {
         coordinate(Operation::Lifecycle { action, request })
     })
 }
@@ -200,40 +549,68 @@ fn maintain(
     generation: u64,
     expected_revision: u64,
     id: EnvironmentId,
-    require_unselected: bool,
+    removing: bool,
     run: impl FnOnce() -> Result<Value, String>,
 ) -> Result<Value, String> {
-    struct Clear(EnvironmentId);
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            MAINTAINING.lock().unwrap_or_else(|e| e.into_inner()).retain(|id| id != &self.0);
+    let inbox = INBOX.get();
+    let before = {
+        let mut all = links();
+        if expected_revision != generation || native().revision != Some(generation) {
+            return Err("The coordinator changed. Check Settings again.".into());
         }
-    }
-    let _clear = {
-        let _action = ACTION.lock().unwrap_or_else(|e| e.into_inner());
-        if expected_revision != generation || !current(generation) {
-            return Err("The selected environment changed. Check Settings again.".into());
+        if all.busy.contains_key(&id) {
+            return Err("The environment is under maintenance.".into());
         }
-        if require_unselected {
-            admit_lifecycle(&selected().target, &id)?;
-        }
-        let mut busy = MAINTAINING.lock().unwrap_or_else(|e| e.into_inner());
-        if busy.contains(&id) {
-            return Err("The environment is already under maintenance.".into());
-        }
-        busy.push(id.clone());
-        Clear(id)
+        all.busy.insert(id.clone(), Maintenance::Running);
+        all.changes += 1;
+        all.workspaces.get(&id).and_then(|w| w.link.clone())
     };
-    run()?;
-    if !current(generation) {
-        return Err("The selected environment changed. Check Settings again.".into());
+    // Freeze writes, but keep the reader and its writer's acknowledgment
+    // intact until the coordinator actually accepts the operation.
+    let result = if removing { flush_removal(&id).and_then(|()| run()) } else { run() };
+    if removing && result.is_ok() {
+        retire_workspace(&id);
     }
+    {
+        let mut all = links();
+        // A transport failure ends the connection before it fails its
+        // pending calls. Only an error on the same live link is a refusal.
+        if removing && result.is_err() && native().revision != Some(generation) {
+            all.busy.insert(id.clone(), Maintenance::ConfirmingRemoval(Vec::new()));
+        } else {
+            all.busy.remove(&id);
+        }
+        all.changes += 1;
+        if removing && result.is_ok() {
+            all.workspaces.remove(&id);
+            if let Some(inbox) = inbox {
+                inbox.removed(Target::Docker(id));
+            }
+        } else if result.is_ok() {
+            if let Some(w) = all.workspaces.get_mut(&id) {
+                // An explicit Attach already installed the new reader.
+                if before.as_ref().is_some_and(|old| w.link.as_ref().is_some_and(|link| Arc::ptr_eq(link, old))) {
+                    w.disconnect("down", "Checking the environment after maintenance.");
+                    if let Some(inbox) = inbox {
+                        announce(inbox, &id, w);
+                    }
+                }
+            }
+        }
+    }
+    if result.is_ok() {
+        if let Some(old) = before {
+            old.close();
+        }
+    }
+    wake();
+    result?;
     list(Value::Null)
 }
 
 fn progress_for(generation: u64, args: Value) -> Result<Value, String> {
-    if args["expectedRevision"].as_u64() != Some(generation) || !current(generation) {
-        return Err("The selected environment changed.".into());
+    if args["expectedRevision"].as_u64() != Some(generation) || native().revision != Some(generation) {
+        return Err("The coordinator changed.".into());
     }
     let id = serde_json::from_value(args["id"].clone()).map_err(|_| "Invalid environment ID")?;
     coordinate(Operation::Progress { id, revision: generation })
@@ -246,204 +623,103 @@ fn create_for(generation: u64, args: Value) -> Result<Value, String> {
         name: EnvironmentName,
     }
     let Args { name } = serde_json::from_value(args).map_err(|e| format!("Invalid environment name: {e}"))?;
-    if !current(generation) {
+    if native().revision != Some(generation) {
         return Err("the core attachment changed".into());
     }
     coordinate(Operation::Create { name })?;
+    wake();
     list(Value::Null)
 }
 
-fn select_for(generation: u64, args: Value) -> Result<Value, String> {
+fn attach_for(generation: u64, args: Value) -> Result<Value, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Args {
-        id: Option<EnvironmentId>,
+        id: EnvironmentId,
         expected_revision: u64,
     }
-    let Args { id, expected_revision } = serde_json::from_value(args).map_err(|e| format!("Invalid environment selection: {e}"))?;
-    let _action = ACTION.lock().unwrap_or_else(|e| e.into_inner());
-    let inbox = INBOX.get().ok_or("the Luna window is closed")?;
-    let (old_target, old_guest) = {
-        let s = selected();
-        if expected_revision != s.generation || generation != s.generation {
-            return Err("The selected environment changed. Open Settings again to see it.".into());
-        }
-        (s.target.clone(), s.guest.clone())
-    };
-    if old_target == CoreTarget::ThisPc && id.is_none() {
-        return list(Value::Null);
-    }
-    let _writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    let old_id = match &old_target {
-        CoreTarget::ThisPc => None,
-        CoreTarget::Docker(id) => Some(id.as_str()),
-    };
-    if let Some(id) = old_id {
-        workspace_writer(id).writer.flush(super::QUIT_FLUSH)?;
-    } else {
-        super::state_writer().flush(super::QUIT_FLUSH)?;
-    }
-    panels::flush_drafts(panels::PREFS_DRAIN)?;
-    let attachment = if let Some(id) = &id {
-        if MAINTAINING.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
-            return Err("The environment is under maintenance.".into());
-        }
-        let response = coordinate(Operation::Attach { id: id.clone() })?;
-        let attachment = serde_json::from_value(response).map_err(|_| "Invalid environment attachment.")?;
-        Some((id.clone(), GuestLink::for_attachment(id.clone(), attachment)))
-    } else {
-        None
-    };
-    if let Some(link) = old_guest {
-        link.close();
-    } else {
-        let _attaching = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
-        let origin = corelink::detach_native(generation).inspect_err(|_| {
-            if let Some((_, link)) = &attachment {
-                link.close();
-            }
-        })?;
-        // Retire this UI reader now. The connection stays alive for
-        // coordinator replies while the guest is selected.
-        inbox.retire(&origin);
-    }
-    let generation = expected_revision + 1;
-    let guest = attachment.map(|(id, link)| {
-        let request = link.clone();
-        let send = link.clone();
-        let binding = link.clone();
-        let outputs = Arc::new(Outputs::new(inbox, CoreTarget::Docker(id.clone())));
-        let guest_id = Arc::<str>::from(id.as_str());
-        (
-            id,
-            link,
-            super::target::Guest {
-                id: guest_id,
-                generation,
-                binding: Arc::new(move || binding.binding(generation)),
-                request: Arc::new(move |origin, cmd, args, wait| request.request(origin, cmd, args, wait)),
-                send: Arc::new(move |origin, cmd, args| send.send(origin, cmd, args)),
-                outputs,
-            },
-        )
-    });
-    let host =
-        Arc::new(NativeHost { epoch: corelink::native_epoch(), guest: guest.as_ref().map(|(_, _, guest)| guest.clone()), generation });
-    *selected() = Selected {
-        generation,
-        target: guest.as_ref().map_or(CoreTarget::ThisPc, |(id, _, _)| CoreTarget::Docker(id.clone())),
-        guest: guest.as_ref().map(|(_, link, _)| link.clone()),
-        outputs: None,
-    };
-    inbox.attachment(host);
-    if let Some((_, link, guest)) = guest {
-        let inbox = inbox.clone();
-        let read_link = link.clone();
-        link.start(
-            generation,
-            inbox.clone(),
-            Arc::new(move |revision, name, payload, bytes| {
-                let origin = read_link.binding(generation);
-                if !attached(&origin) || !read_link.is_current(revision) {
-                    return false;
-                }
-                if name == event::PTY_OUTPUT {
-                    guest.outputs.feed_at(&payload, &origin);
-                    return true;
-                }
-                let link = read_link.clone();
-                if name == event::CORE_STATE {
-                    return inbox.attachment_state(payload, move || current(generation) && link.is_current(revision));
-                }
-                inbox.scoped_event(origin, name, payload, bytes, move || link.is_current(revision))
-            }),
-        );
-    } else {
-        corelink::resume_native();
-    }
-    list(Value::Null)
+    let Args { id, expected_revision } = serde_json::from_value(args).map_err(|e| format!("Invalid environment attachment: {e}"))?;
+    let inbox = INBOX.get().ok_or("The window is closed.")?;
+    maintain(generation, expected_revision, id.clone(), false, || {
+        let rows = list(json!({"checkStatus":true}))?;
+        let rows = rows["environments"].as_array().ok_or("Invalid environment registry.")?;
+        let name = rows
+            .iter()
+            .find(|row| row["id"] == id.as_str() && row["status"] == "Running")
+            .and_then(|row| row["name"].as_str())
+            .ok_or("Start the environment before attaching.")?;
+        let attachment =
+            serde_json::from_value(coordinate(Operation::Attach { id: id.clone() })?).map_err(|_| "Invalid environment attachment.")?;
+        let mut all = links();
+        let position = position(rows, &all, &id);
+        let w = all.workspaces.entry(id.clone()).or_insert_with(|| workspace(&id, inbox, name.into(), position));
+        connect(inbox, &id, w, attachment, true);
+        Ok(Value::Null)
+    })
 }
 
 pub(super) fn guest_state(generation: u64) -> Result<Value, String> {
-    let s = selected();
-    let link = s.guest.as_ref().filter(|_| s.generation == generation).ok_or("the core attachment changed")?;
-    serde_json::to_value(link.state()).map_err(|e| e.to_string())
+    let all = links();
+    let w = all.workspaces.values().find(|w| w.serial == generation).ok_or("the core attachment changed")?;
+    Ok(json!(w.state()))
 }
 
-pub(super) fn native_outputs(generation: u64) -> Option<Arc<Outputs>> {
-    let mut s = selected();
+pub(super) fn native_outputs() -> Option<Arc<Outputs>> {
     let inbox = INBOX.get()?;
-    (s.generation == generation && s.target == CoreTarget::ThisPc)
-        .then(|| s.outputs.get_or_insert_with(|| Arc::new(Outputs::new(inbox, CoreTarget::ThisPc))).clone())
+    Some(NATIVE_OUTPUTS.get_or_init(|| Arc::new(Outputs::new(inbox, Target::ThisPc))).clone())
 }
 
 pub(crate) fn native_state(revision: u64, payload: Value) {
-    let s = selected();
-    if s.target != CoreTarget::ThisPc || corelink::core_state().revision != revision {
+    if corelink::core_state().revision != revision {
         return;
     }
     #[cfg(test)]
     crate::emit::record_for_test(event::CORE_STATE, payload.clone());
     if let Some(inbox) = INBOX.get() {
-        let generation = s.generation;
-        drop(s);
-        inbox.native_event((generation, revision), event::CORE_STATE, payload, move || {
-            current(generation) && corelink::core_state().revision == revision
-        });
+        if payload["state"] == "up" {
+            wake();
+        }
+        inbox.native_event((0, revision), event::CORE_STATE, payload, move || corelink::core_state().revision == revision);
     }
 }
 
-pub(crate) fn native_reader(serial: u64, epoch: u64) -> Option<(Mailbox, super::Binding)> {
-    let generation = selected().generation;
-    let origin = corelink::native_binding(generation, epoch);
+pub(crate) fn native_reader(serial: u64) -> Option<(Mailbox, Binding)> {
+    let origin = native();
     (attached(&origin) && origin.revision == Some(serial)).then_some((INBOX.get()?.clone(), origin))
 }
 
-pub(crate) fn native_event(reader: &(Mailbox, super::Binding), revision: u64, name: &str, payload: Value, bytes: usize) -> bool {
+pub(crate) fn native_event(reader: &(Mailbox, Binding), revision: u64, name: &str, payload: Value, bytes: usize) -> bool {
     let (inbox, origin) = reader;
-    let generation = origin.generation;
-    let s = selected();
-    if s.target != CoreTarget::ThisPc
-        || s.generation != generation
-        || corelink::native_epoch() != origin.epoch
-        || corelink::core_state().revision != revision
-    {
-        return true;
-    }
-    let outputs = s.outputs.clone();
-    drop(s);
-    if corelink::native_binding(generation, origin.epoch) != *origin {
+    if native() != *origin || corelink::core_state().revision != revision {
         return true;
     }
     #[cfg(test)]
     crate::emit::record_for_test(name, payload.clone());
     if name == event::PTY_OUTPUT {
-        if let Some(out) = outputs {
+        if let Some(out) = NATIVE_OUTPUTS.get() {
             out.feed_at(&payload, origin);
         }
         return true;
     }
-    !event::wants(name)
-        || corelink::enqueue_native(origin.epoch, || {
-            inbox.scoped_event(origin.clone(), name, payload, bytes, move || {
-                current(generation) && corelink::core_state().revision == revision
-            })
-        })
+    !event::wants(name) || inbox.scoped_event(origin.clone(), name, payload, bytes, move || corelink::core_state().revision == revision)
 }
 
-pub(super) fn close_guest() {
-    let guest = selected().guest.clone();
-    if let Some(link) = guest {
-        link.close();
+pub(super) fn close_guests() {
+    wake();
+    let readers = links().workspaces.values_mut().filter_map(|w| w.link.take()).collect::<Vec<_>>();
+    for reader in readers {
+        reader.close();
     }
 }
 
-pub(super) fn flush_selected_workspace(within: std::time::Duration) -> Result<(), String> {
-    let target = selected().target.clone();
-    match target {
-        CoreTarget::ThisPc => super::state_writer().flush(within),
-        CoreTarget::Docker(id) => workspace_writer(id.as_str()).writer.flush(within),
+pub(super) fn flush_workspaces(within: Duration) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    let mut result = super::state_writer().flush(within);
+    let writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    for writer in writers.values() {
+        result = result.and(writer.writer.flush(within.saturating_sub(start.elapsed())));
     }
+    result
 }
 
 struct GuestSave {
@@ -457,16 +733,32 @@ fn workspace_data(id: &str) -> std::path::PathBuf {
 
 static WRITERS: Mutex<Option<HashMap<String, Arc<GuestSave>>>> = Mutex::new(None);
 
-fn retire_workspace(id: &EnvironmentId) -> Result<(), String> {
+fn flush_removal(id: &EnvironmentId) -> Result<(), String> {
     let _writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = writers.as_mut() else { return Ok(()) };
-    if let Some(save) = map.get(id.as_str()) {
+    panels::flush_drafts(panels::PREFS_DRAIN)?;
+    let writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(save) = writers.as_ref().and_then(|map| map.get(id.as_str())) {
         save.writer.flush(super::QUIT_FLUSH)?;
-        save.writer.retire();
-        map.remove(id.as_str());
     }
     Ok(())
+}
+
+fn retire_workspace(id: &EnvironmentId) {
+    let _writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(save) = WRITERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|map| map.remove(id.as_str())) {
+        save.writer.retire();
+    }
+}
+
+fn check_workspace(id: &str, generation: u64) -> Result<(), String> {
+    let all = links();
+    if all.workspaces.iter().any(|(key, w)| key.as_str() == id && w.serial == generation)
+        && !all.busy.keys().any(|active| active.as_str() == id)
+    {
+        Ok(())
+    } else {
+        Err("The environment workspace is unavailable.".into())
+    }
 }
 
 fn workspace_writer(id: &str) -> Arc<GuestSave> {
@@ -502,6 +794,10 @@ pub(super) fn workspace_call(id: &str, generation: u64, cmd: &str) -> Option<Res
     Some(match cmd {
         "window_state" => Ok(state_file::load(&workspace_data(id), || Ok(None))),
         "flush_window_state" => {
+            let _writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(why) = check_workspace(id, generation) {
+                return Some(Err(why));
+            }
             let guest = workspace_writer(id);
             guest.writer.flush(super::QUIT_FLUSH).map(|()| json!({"seq":guest.seq.for_attachment(generation)}))
         }
@@ -512,6 +808,7 @@ pub(super) fn workspace_call(id: &str, generation: u64, cmd: &str) -> Option<Res
 pub(super) fn workspace_save(id: &str, generation: u64, args: Value) -> Result<(), String> {
     let mut save: super::Save = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
     save.generation = generation;
+    check_workspace(id, generation)?;
     workspace_writer(id).writer.put(save);
     Ok(())
 }
@@ -519,5 +816,12 @@ pub(super) fn workspace_save(id: &str, generation: u64, args: Value) -> Result<(
 pub(super) fn tell_saved(save: &super::Save, wrote: &Result<(), String>) {
     let Some(inbox) = INBOX.get() else { return };
     let generation = save.generation;
-    inbox.trusted_scoped_event(event::STATE_SAVED, json!({"seq":save.seq,"error":wrote.as_ref().err()}), move || current(generation));
+    let target = if generation == 0 {
+        Target::ThisPc
+    } else {
+        let all = links();
+        let Some((id, _)) = all.workspaces.iter().find(|(_, w)| w.serial == generation) else { return };
+        Target::Docker(id.clone())
+    };
+    inbox.local(target, event::STATE_SAVED, json!({"seq":save.seq,"error":wrote.as_ref().err()}));
 }

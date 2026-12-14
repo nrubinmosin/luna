@@ -116,8 +116,9 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
         }
     }
     update::fault("before-registry-removal")?;
-    // Settings retired the writer before sending this request. Finish
-    // even if the window exits, and leave the row retryable on I/O error.
+    // The window froze and flushed the writer. It waits for success or
+    // confirmed absence before retiring it. Finish even if the window
+    // exits, and leave the row retryable on I/O error.
     clear_workspace(&store.root, &request.id).map_err(|why| format!("The host chat list could not be deleted: {why}"))?;
     store.remove()
 }
@@ -162,7 +163,7 @@ fn stop(engine: &Engine<'_>, e: &Entry) -> Result<(), String> {
         update::verify_core_file(engine, e)?;
         update::stop_old(engine, e).map_err(|why| {
             if why.contains("no running guest core") {
-                format!("{why}. Attach, then select This PC and try again.")
+                format!("{why}. Attach to the environment and try again.")
             } else {
                 why
             }

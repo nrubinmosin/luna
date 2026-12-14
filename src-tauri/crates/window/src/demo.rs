@@ -16,6 +16,7 @@ type Responder = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 #[derive(Default)]
 pub struct FakeHost {
     #[cfg(test)]
+    pub(crate) coordinator: Mutex<Option<(String, u64)>>,
     pub(crate) target: Mutex<crate::identity::Target>,
     session_paths: Mutex<crate::SessionPaths>,
     revision: Mutex<Option<u64>>,
@@ -137,6 +138,7 @@ impl Host for FakeHost {
     fn binding(&self) -> crate::identity::Binding {
         crate::identity::Binding {
             #[cfg(test)]
+            coordinator: self.coordinator.lock().unwrap().clone(),
             target: self.target.lock().unwrap().clone(),
             revision: *self.revision.lock().unwrap(),
             ..Default::default()
@@ -286,7 +288,7 @@ impl Scene {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
-                    "revision": 0, "activeId": null, "available": true, "canCreate": true,
+                    "revision": 0, "available": true, "canCreate": true,
                     "environments": [{
                         "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),"volume":"work-luna","fingerprint":"shown","status":"Running","removable":true,
                         "digest":format!("sha256:{}", "a".repeat(64)), "offeredDigest":format!("sha256:{}", "b".repeat(64))
@@ -298,7 +300,7 @@ impl Scene {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
-                    "revision": 0, "activeId": null, "available": true, "canCreate": true,
+                    "revision": 0, "available": true, "canCreate": true,
                     "updateError":"The environment image signature is invalid.",
                     "environments":[
                         {"id":"ready","name":"work","volume":"work-luna","fingerprint":"shown","status":"Stopped","removable":true},
@@ -388,6 +390,18 @@ impl Scene {
             host.fail(command, Some(why));
         }
         let (mailbox, inbox) = mailbox();
+        if matches!(self.name, "chats-targets" | "settings-environments" | "settings-environments-remove") {
+            let guest = FakeHost::new();
+            guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+            *guest.target.lock().unwrap() = crate::identity::Target::Docker(
+                crate::identity::EnvironmentId::try_from("0123456789abcdef0123456789abcdef".to_owned()).unwrap(),
+            );
+            guest.answer(cmd::CORE_STATE, json!({"state":"up","core":core(),"revision":1}));
+            guest.answer(cmd::WINDOW_STATE, kept(&chats_state(1, true)));
+            guest.answer(cmd::LIST_ACCOUNTS, accounts());
+            guest.answer(cmd::SESSIONS_META, looks());
+            mailbox.attachment(1, "work".into(), guest);
+        }
         (host, mailbox, inbox)
     }
 
@@ -757,6 +771,7 @@ pub fn scenes() -> Vec<Scene> {
             term("term-exited", TermDemo::Exited),
             term("term-waiting", TermDemo::Waiting),
             chats("chats-1", chats_state(1, true)),
+            chats("chats-targets", chats_state(2, true)),
             chats("chats-2", chats_state(2, true)),
             overflow,
             chats("chats-3", chats_state(3, true)),

@@ -23,35 +23,27 @@ Luna does not use a per-user Docker Desktop installation.
 ### Environments
 
 On supported builds for Windows x64, **Settings → General → Environments**
-selects where Luna runs sessions. **This PC** is always available as a
-selection, including when Docker Desktop is down. To add an environment,
-enter a name and choose **Create**, then choose **Attach** on its row.
+shows the state of each environment alongside **This PC**. Enter a name
+and choose **Create** to add one. Luna connects to running environments
+automatically. A stopped one stays stopped until you choose **Start**.
 Each environment keeps its own accounts and projects in a Docker volume.
 It does not share Windows account credentials or synchronize the host
 library. Release builds do not offer environments until Luna ships a
 verified baseline for the production image channel.
 
-The window shows one target at a time. Switching does not stop sessions
-on the old target. To return to them, select that target again. If Luna
-reports a version mismatch after an app upgrade, it leaves the guest core
-and its sessions alone. **Attach** never upgrades a guest core.
-Choose **Start** first for a stopped container. If the connection drops,
-Luna retries automatically while the environment is selected. Retries
-leave stopped containers and guest cores stopped. Choose **Attach** again
-to start a missing core in a running container. If **Update**, **Refresh**
-or **Recover** replaces the container, retries stop. Choose **Attach** to
-connect to the replacement.
-
-Settings lists saved environments even when Docker Desktop is unavailable.
-**Running** and **Stopped** describe the container. **Active** means the
-window is connected to its core. Choose **This PC** before managing the
-selected environment, even if its connection is down.
+**Running** and **Stopped** describe the container. **Connected**,
+**Connecting** and **Unavailable** describe the window's connection to
+the core inside it. If that link drops, Luna retries automatically. You
+can keep working elsewhere. Choose **Attach** to try again or to start a
+missing core in a running container. For a version mismatch, finish the
+guest's work and choose **Refresh** when offered. Attach never upgrades
+a core. Settings can list saved environments even with Docker Desktop down.
 
 - **Start** starts the container and checks the guest core without switching
   windows. It requires an environment that supports idle shutdown.
   **Stop** works only when the guest confirms it is idle. Finish chats,
   sign-ins, helpers and pending removals first. If the core is
-  missing, choose **Attach**, switch back to **This PC**, then try again.
+  missing, choose **Attach**, then try again.
 - **Remove** asks you to confirm the exact Docker volume. It permanently
   deletes the environment's containers, volume, accounts, projects, Luna
   data and the chat list for this environment on this PC. The shared image
@@ -92,7 +84,7 @@ while Luna is creating or updating a different environment, wait for that
 operation to finish and check again. Luna can save a new image offer
 once the other operation has finished using the previous one.
 
-Switch to **This PC** to install an app update or use the PC's power
+Use **This PC** to install an app update or use the PC's power
 controls. The guest's own Claude Code and Codex updates remain separate.
 
 | Section | Settings |
@@ -102,8 +94,11 @@ controls. The guest's own Claude Code and Codex updates remain separate.
 | Agents | Helpers per chat, delegates' auto-compaction (CLI default or Custom), and Codex trusted folders. |
 | Updates | Luna's version and update status, the core's status and restart action, and each CLI's version, check, and rollback. See [Updates](updates.md). |
 
-- **New chats start with:** how the new-chat dialog's boxes start in a folder
-  with no start of its own; a flip in the dialog is for that chat alone.
+Window scale and the Git worktree and Luna tools defaults apply to This PC
+and all environments. Zoom shortcuts change the whole window from any board.
+
+- **New chats start with** sets the defaults for a folder with no choices
+  of its own. A change in the dialog applies to that chat alone.
 - **Editor** sets the command for **Open in editor** in the file viewer.
   Choose a graphical editor. Luna launches it without a console, so a
   terminal editor has nowhere to draw. Enter a program name on PATH or the

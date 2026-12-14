@@ -6,17 +6,20 @@ sidecar lifecycle and guest migration land.
 
 [A Docker environment](../adr/0039-docker-environments.md) puts Luna's
 Linux core and its sessions in a container on the local Docker Desktop Linux
-engine. Settings exposes the host-owned provisioner and one attachment at
-a time. There is no provisioner command available through MCP.
+engine. Settings exposes the host-owned provisioner. MCP has no such command.
 
 ## Native coordinator
 
-The native core owns the registry and lifecycle. Settings still selects
-one workspace at a time. Its host adapter in `native/environments.rs`
-checks selection revisions, handles guest workspace writers, and calls
-`coordinate_environment` on the native connection even while displaying
-a guest. The window retains that connection but invalidates the previous
-native epoch and filters events by selection. Only the typed
+The native core owns the registry and lifecycle. The window keeps one
+native reader and a separate UI reader for each running environment.
+`native/environments.rs` reconciles inspected registry snapshots at
+startup, after changes and periodically. It skips busy registrations
+and drops a snapshot that raced maintenance. Each workspace survives
+its own reader's loss. Reconciliation of a healthy link to the same
+container updates its coordinator stamp in place. Queued events take the
+new stamp only at delivery on that same reader. Old requests and
+consents cannot cross the change. A changed receipt requires a new reader.
+Only the typed
 `corelink::coordinate` adapter sends this protocol call. Generic command
 dispatch has no entry for it. The endpoint requires an admitted native
 `ui` window with matching version and fingerprint. The window checks the
@@ -31,17 +34,17 @@ core's incarnation so a reused generation after restart cannot authorize
 or revoke a new start. Prepare consumes the reservation before trying the
 driver or target lock. Under the target lock it checks
 that the container is running and verifies the guest executable. Detach
-cancels only its own generation. Disconnect, a newer Attach or maintenance
+cancels only its own generation. A Cancel timeout leaves the native
+connection up. A late reply has no waiting request. Disconnect, a newer Attach or maintenance
 that acquires the target lock also revokes permission. The coordinator
 checks again at spawn under the same mutex used for revocation. A short
 `relay` handshake can then start a missing guest core.
 
 The window opens its own attach-only `relay-ui` transport. Retries read
 committed receipts before and after Docker inspection without taking the
-maintenance lock. A changed container ID ends retries and requires a new
-Attach. A dropped link or
+maintenance lock. A changed container ID ends that reader's retries. A dropped link or
 failed UI handshake retries after 2, 4, 8, 16 and then 30 seconds. A stable
-connection of 30 seconds resets the delay. Detach cancels the wait.
+connection of 30 seconds resets the delay. Maintenance cancels the wait for that target.
 Preparation failure or build mismatch requires user action. There is
 no persistent guest control link or seed exchange yet.
 
@@ -173,8 +176,7 @@ readers, with separate allowances per target for events and PTY output.
 Every reader exit, including EOF and event overflow, clears that exact
 binding's queued events before the next retry. The replacement
 shares the target's one pending turn. PTY overflow counts the lost bytes
-in the affected pane and leaves the relay connected. The window still
-selects one target at a time.
+in the affected pane and leaves the relay connected. Other targets continue.
 
 ## Image update and core refresh
 
@@ -238,13 +240,21 @@ status check shares a daemon probe across rows and inspects them serially
 outside the registry lock. It stops on daemon loss. Settings publishes
 local actions before requesting the image offer, then merges offers only
 for the same target revision, environment ID and entry fingerprint.
+A failed Refresh check is shown on its row. A missing container receipt
+retires the reader and shows the target as stopped or unavailable.
 A mutation invalidates pending checks and triggers another read even on
-failure. Container state is independent of the selected target and relay
-connection.
+failure. Container state is independent of the relay connection.
 
-The window checks the selection revision for Start, Stop, Remove and
-Forget. It refuses the selected environment and blocks selection of the
-affected target until the operation ends. Under the target lock,
+The window checks the coordinator connection revision for Start, Stop,
+Remove and Forget. It freezes workspace writes for that target while
+the request runs. A refusal preserves the UI reader and the writer's
+acknowledged sequence. A lost reply to Remove or Forget leaves the writer
+and workspace frozen. List marks targets already under maintenance before
+reading the registry. The window waits for a successful snapshot from the
+current coordinator that did not overlap maintenance on that target.
+A surviving registration restores writes with the same sequence. A missing
+registration retires the writer, removes the workspace and its UI models,
+and invalidates the serial on any late saves. Under the target lock,
 `environments/lifecycle_driver.rs` checks the displayed entry's SHA-256
 fingerprint, including receipts and journals. Remove and Forget also
 require confirmation of the displayed volume. All targets come from the
@@ -283,8 +293,9 @@ the target lock before clearing the registration. A failed probe or
 a switch back to the original engine cannot establish a mismatch.
 Forget never modifies Docker resources on either backend.
 
-The window flushes and retires the guest workspace writer before sending
-either action. After the checks and any Docker removals, the native core
+The window freezes and flushes the guest workspace writer before sending
+either action. It retires the writer only on success or confirmed absence.
+After the checks and any Docker removals, the native core
 deletes `window/environment-<id>` through a held directory before removing
 the row. Window exit cannot interrupt this step. A cleanup error retains
 the row for retry. A crash before publishing the registry can leave a row

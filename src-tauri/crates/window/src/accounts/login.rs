@@ -20,7 +20,7 @@ use crate::kit::{self as ui, OnClick};
 use crate::models::Models;
 use crate::panels::Provider;
 use crate::scale::u;
-use crate::term::{Exited, Phase, SessionSpec, TermPane};
+use crate::term::{Exited, SessionSpec, TermPane};
 use gpui::{
     App, AppContext, BorrowAppContext, Context, Entity, EventEmitter, Global, InteractiveElement, IntoElement, ParentElement, Render,
     Styled, Subscription, Window, div,
@@ -28,15 +28,10 @@ use gpui::{
 use serde_json::json;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::time::Duration;
 
-/// How often a closed window's pane is looked at while its start is still
-/// being answered.
-const LOOK: Duration = Duration::from_millis(100);
-
-/// The login sessions a closed window is still ending, by id.
+/// A closing sign-in blocks only its own account on its own target.
 #[derive(Default)]
-struct Ending(HashSet<String>);
+struct Ending(HashSet<crate::identity::Qualified<String>>);
 
 impl Global for Ending {}
 
@@ -95,6 +90,14 @@ pub fn spec(a: &Account, bound: Option<&str>) -> SessionSpec {
 /// The window is done: the CLI exited, or it was closed.
 pub struct Closed;
 
+// The last kill can finish while another view still holds the closed
+// window. Only a window actually waiting may start on that notification.
+enum Login {
+    Waiting,
+    Open(Entity<TermPane>),
+    Closing,
+}
+
 pub struct LoginWindow {
     models: Models,
     scope: Attachment,
@@ -102,8 +105,7 @@ pub struct LoginWindow {
     /// The identity the account's folder must still have, for a new
     /// account's first sign-in.
     bound: Option<String>,
-    /// None while it waits for the last session of this account to end.
-    pane: Option<Entity<TermPane>>,
+    login: Login,
     _subs: Vec<Subscription>,
 }
 
@@ -125,13 +127,13 @@ impl LoginWindow {
             // closed): the session still ends.
             cx.on_release(|this, cx| this.end(cx)),
         ];
-        let mut login = LoginWindow { models, scope, account, bound, pane: None, _subs: subs };
+        let mut login = LoginWindow { models, scope, account, bound, login: Login::Waiting, _subs: subs };
         login.begin(window, cx);
         login
     }
 
     pub(super) fn scope(&self) -> Attachment {
-        self.scope.clone()
+        self.scope.refreshed_reader()
     }
 
     pub fn account(&self) -> &Account {
@@ -141,10 +143,14 @@ impl LoginWindow {
     /// Starts the session, unless the last one of this account is still
     /// ending: then it is asked again when one ends.
     fn begin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pane.is_some() || self.scope.ensure_current().is_err() {
+        self.scope = self.scope();
+        if !matches!(self.login, Login::Waiting) || self.scope.ensure_current().is_err() {
             return;
         }
-        if cx.try_global::<Ending>().is_some_and(|e| e.0.contains(&session_id(&self.account))) {
+        if cx
+            .try_global::<Ending>()
+            .is_some_and(|e| e.0.contains(&crate::identity::Qualified(self.scope.target().clone(), session_id(&self.account))))
+        {
             cx.notify();
             return;
         }
@@ -158,7 +164,7 @@ impl LoginWindow {
         })
         .detach();
         pane.update(cx, |p, cx| p.focus(window, cx));
-        self.pane = Some(pane);
+        self.login = Login::Open(pane);
         cx.notify();
     }
 
@@ -166,16 +172,17 @@ impl LoginWindow {
     #[cfg(luna_test)]
     pub fn state(&self, cx: &App) -> String {
         let id = session_id(&self.account);
-        match &self.pane {
-            Some(pane) => format!("{id} {:?}", pane.read(cx).phase()),
-            None => format!("{id} waiting"),
+        match &self.login {
+            Login::Open(pane) => format!("{id} {:?}", pane.read(cx).phase()),
+            Login::Waiting => format!("{id} waiting"),
+            Login::Closing => format!("{id} closing"),
         }
     }
 
     /// Whether the CLI's terminal has the keyboard: Esc is then the CLI's.
     pub fn terminal_has_keyboard(&self, window: &Window, cx: &App) -> bool {
         use gpui::Focusable;
-        self.pane.as_ref().is_some_and(|p| p.read(cx).focus_handle(cx).is_focused(window))
+        matches!(&self.login, Login::Open(p) if p.read(cx).focus_handle(cx).is_focused(window))
     }
 
     /// The window is done with: its session ended, and whoever shows it told.
@@ -188,38 +195,32 @@ impl LoginWindow {
     /// not answered yet is ended once it has: a kill sent sooner finds no
     /// session and leaves it running.
     pub fn end(&mut self, cx: &mut App) {
-        let Some(pane) = self.pane.take() else { return };
-        // A pane let go is not started again in a core found anew.
-        pane.update(cx, |p, _| p.shown = false);
-        let id = session_id(&self.account);
-        cx.default_global::<Ending>().0.insert(id.clone());
-        end_session(self.scope.clone(), id, pane, cx);
+        let Login::Open(pane) = std::mem::replace(&mut self.login, Login::Closing) else { return };
+        let Some(starts) = pane.update(cx, |p, _| p.close_login()) else { return };
+        let key = crate::identity::Qualified(self.scope.target().clone(), session_id(&self.account));
+        cx.default_global::<Ending>().0.insert(key.clone());
+        let host = self.scope();
+        cx.spawn(async move |cx| {
+            for wait in starts {
+                let _ = wait.await;
+            }
+            let mut scope = host.refreshed_reader();
+            loop {
+                if scope.call(cmd::KILL_SESSION, json!({ "id": key.1 })).await.is_ok() {
+                    break;
+                }
+                let fresh = scope.refreshed_reader();
+                if fresh.same(&scope) {
+                    break;
+                }
+                scope = fresh;
+            }
+            cx.update(|cx| {
+                cx.update_global(|e: &mut Ending, _| e.0.remove(&key));
+            });
+        })
+        .detach();
     }
-}
-
-/// Kills the session once it is known to run, and takes `id` off `Ending`.
-fn end_session(host: Attachment, id: String, pane: Entity<TermPane>, cx: &mut App) {
-    cx.spawn(async move |cx| {
-        let phase = loop {
-            if host.ensure_current().is_err() {
-                break Phase::Ended;
-            }
-            let phase = pane.read_with(cx, |p, _| p.phase());
-            if phase != Phase::Starting {
-                break phase;
-            }
-            cx.background_executor().timer(LOOK).await;
-        };
-        // One that exited, or never started, has nothing to kill: asking
-        // would only log a session the core does not have.
-        if matches!(phase, Phase::Live(_)) {
-            let _ = host.call(cmd::KILL_SESSION, json!({ "id": id })).await;
-        }
-        cx.update(|cx| {
-            cx.update_global(|e: &mut Ending, _| e.0.remove(&id));
-        });
-    })
-    .detach();
 }
 
 impl Render for LoginWindow {
@@ -230,9 +231,10 @@ impl Render for LoginWindow {
             let _ = this.update(cx, |v, cx| v.close(cx));
         });
         let a = &self.account;
-        let screen = match &self.pane {
-            Some(pane) => div().flex_1().min_h_0().child(pane.clone()),
-            None => div().flex_1().p(u(10.)).child(ui::note(&p, "Waiting for the last sign-in session to end...")),
+        let screen = match &self.login {
+            Login::Open(pane) => div().flex_1().min_h_0().child(pane.clone()),
+            Login::Closing => div(),
+            Login::Waiting => div().flex_1().p(u(10.)).child(ui::note(&p, "Waiting for the last sign-in session to end...")),
         };
         let tips = ui::tips_on(window);
         let body = div()

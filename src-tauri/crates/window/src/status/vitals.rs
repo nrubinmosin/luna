@@ -396,14 +396,8 @@ impl Vitals {
     /// update, the tray's plain icon, and what the core is asked once it is
     /// up (`on_core`).
     pub fn start(&mut self, cx: &mut Context<Self>) {
-        for p in PROVIDERS {
-            let answer = self.host.call(cmd::CLI_STATUS, json!({ "provider": provider_key(p) }));
-            cx.spawn(async move |this, cx| {
-                if let Some(status) = answer.await.ok().and_then(|v| serde_json::from_value::<CliStatus>(v).ok()) {
-                    let _ = this.update(cx, |this, cx| this.take_cli(status, cx));
-                }
-            })
-            .detach();
+        if !self.host.session_paths().is_guest() {
+            self.refresh_clis(cx);
         }
         // A release found at start lights a chip and waits there; a failed
         // check is quiet.
@@ -657,6 +651,14 @@ impl Vitals {
         ids
     }
 
+    /// A replacement coordinator does not advance the guest's core
+    /// epoch. Refresh polling scopes and discard old confirmations.
+    pub(crate) fn reconcile(&mut self, cx: &mut Context<Self>) {
+        if self.core_up(cx) && self.ready_scope.as_ref().is_some_and(|s| s.ensure_current().is_err()) {
+            self.on_core(cx);
+        }
+    }
+
     /// The core came up, went, or was replaced.
     fn on_core(&mut self, cx: &mut Context<Self>) {
         if !self.core_up(cx) {
@@ -692,9 +694,12 @@ impl Vitals {
             return;
         }
         let epoch = self.core.read(cx).epoch();
-        if epoch != self.epoch {
+        if epoch != self.epoch || self.ready_scope.as_ref().is_none_or(|s| s.ensure_current().is_err()) {
             self.epoch = epoch;
             self.ready_scope = Some(Attachment::capture(&self.host));
+            if self.host.session_paths().is_guest() {
+                self.refresh_clis(cx);
+            }
             self.start_polling(cx);
             // A core that is new knows nothing the window told the old one,
             // and the power rule is its own, its states counted from 1.
@@ -940,6 +945,24 @@ impl Vitals {
     }
 
     // ------------------------------------------------------------------ CLIs
+
+    fn refresh_clis(&self, cx: &mut Context<Self>) {
+        for p in PROVIDERS {
+            let before = self.clis.iter().find(|c| c.provider == Some(p)).cloned();
+            let answer = self.host.call(cmd::CLI_STATUS, json!({ "provider": provider_key(p) }));
+            cx.spawn(async move |this, cx| {
+                if let Some(status) = answer.await.ok().and_then(|v| serde_json::from_value::<CliStatus>(v).ok()) {
+                    let _ = this.update(cx, |this, cx| {
+                        // A newer event may already have completed the install.
+                        if status.provider == Some(p) && this.clis.iter().find(|c| c.provider == Some(p)) == before.as_ref() {
+                            this.take_cli(status, cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+    }
 
     /// A CLI's status, kept whole; a redraw only when its chip would change:
     /// a download tells its bytes five times a second, and its chip moves a

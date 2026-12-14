@@ -1,5 +1,5 @@
 //! Neither a core response nor a pathname can decide which desktop authority
-//! a window command has. The selected attachment is supplied by the host.
+//! a window command has. The originating attachment is supplied by the host.
 
 use super::{corecmd, panels, Command, Lane};
 use luna_window::identity::Binding;

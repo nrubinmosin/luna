@@ -97,6 +97,8 @@ pub enum LinkState {
     Up,
     /// It stopped, and its sessions with it.
     Down,
+    /// A registered environment is stopped. Its chats stay listed.
+    Stopped,
     /// One of another build runs the sessions.
     Mismatch,
     /// No core that is not run as administrator.

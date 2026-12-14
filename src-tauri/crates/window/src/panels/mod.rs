@@ -127,7 +127,7 @@ pub mod cmd {
 
     pub const ENVIRONMENT_LIST: &str = "environment_list";
     pub const ENVIRONMENT_CREATE: &str = "environment_create";
-    pub const ENVIRONMENT_SELECT: &str = "environment_select";
+    pub const ENVIRONMENT_ATTACH: &str = "environment_attach";
     pub const ENVIRONMENT_START: &str = "environment_start";
     pub const ENVIRONMENT_STOP: &str = "environment_stop";
     pub const ENVIRONMENT_REMOVE: &str = "environment_remove";
@@ -139,7 +139,7 @@ pub mod cmd {
     pub const CALLED: &[&str] = &[
         ENVIRONMENT_LIST,
         ENVIRONMENT_CREATE,
-        ENVIRONMENT_SELECT,
+        ENVIRONMENT_ATTACH,
         ENVIRONMENT_START,
         ENVIRONMENT_STOP,
         ENVIRONMENT_REMOVE,
@@ -222,12 +222,18 @@ pub mod event {
 }
 
 /// One of the panels' events, to the open panel it is about.
-pub(crate) fn on_event(name: &str, payload: &Value, cx: &mut App) {
+pub(crate) fn on_event(models: &Models, name: &str, payload: &Value, cx: &mut App) {
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
     if name == event::ACCOUNT_HEALTH {
+        if layer.read(cx).models.workspace != models.workspace {
+            return;
+        }
         if let Some(Open::Accounts(a)) = layer.read(cx).open.clone() {
             a.update(cx, |a, cx| a.reload_accounts(cx));
         }
+        return;
+    }
+    if models.host.session_paths().is_guest() {
         return;
     }
     let Some(Open::Settings(s)) = layer.read(cx).open.clone() else { return };
@@ -454,7 +460,11 @@ impl PanelLayer {
         if self.shown() == Some(panel) {
             return;
         }
-        let models = self.models.clone();
+        let models = if matches!(panel, Panel::Settings | Panel::Library) {
+            crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap_or_else(|| self.models.clone())
+        } else {
+            self.models.clone()
+        };
         let layer = cx.weak_entity();
         self.open = Some(match panel {
             Panel::Library => Open::Library(cx.new(|cx| LibraryPanel::new(models, layer, window, cx))),

@@ -74,33 +74,36 @@ If a destination closes before taking its pending bytes, the relay records
 that failure but still drains the other direction within the same deadline.
 Closing the relay does not ask the core to stop. Active sessions remain on
 the guest core and can be reattached using the usual session backlog.
-Quit while attached to a guest closes the relay and leaves both cores alone.
 
-### Selecting the core
+### Simultaneous UI links
 
-The window displays one workspace at a time. While a guest is selected
-it keeps the native connection for Settings calls to the coordinator and
-uses a separate relay for the guest UI. The host rejects generic calls to
-the coordinator. Before queuing an ordinary native request, the window
-rechecks the selected epoch and connection under the detach lock. It
-releases the lock before waiting for a reply. The native reader checks
-the epoch under that same lock when queuing a scoped event. Detach can
-then retire the queue without a late event reclaiming its budget. Only
-coordinator calls keep using the connection. Returning to This PC closes
-it and attaches a fresh UI reader
-with its own connection serial, even if the core process stayed up.
-Before switching, it flushes the old target's chat list and editor drafts.
-This PC keeps the existing native files and legacy import. Guest workspace
-files and drafts use the registry's stable environment ID. On a target
-change the window rebuilds the session models in place, retaining its
-theme and placement. Old callbacks retain their original host binding.
-Settings requests the last committed registry from the native core.
-The route back to This PC remains available if that connection fails.
+The native reader stays live. On connection and after environment changes,
+a worker reads the coordinator's registry and checks container status. It
+also repeats the check every ten seconds. An empty registry skips Docker.
+Only running registrations get a guest reader. Each uses the attach-only
+`relay-ui` command. Explicit Attach can ask the native coordinator to
+prepare a missing guest core. No automatic UI retry can start one.
+
+The inbox routes each frame by the receiving link's target. `Targets`
+keeps one `Models` per target with its own workspace, link, status,
+account and session polls, helper and worktree snapshots, pane routes
+and writer acknowledgments. They share the shell and inbox. The sidebar
+can focus a different board without moving any transport. The window
+keeps the outgoing board's visible panes and parsers, drops other cached
+panes and resumes the same ones on return. A disconnected pane waits for
+a live reader before restoring its backlog. Settings and
+Library use This PC. Accounts and chat dialogs use the displayed board.
+The window keeps its dialog layer across boards, including open dialogs
+and up to 32 queued guard questions per target. Guard questions retain
+the incoming link. Scale and New Chat defaults follow This PC's workspace.
+This PC keeps the native files and legacy import. Each guest reads its
+existing `window/environment-<id>` list. No saved selection is required
+or used. Removing a registration retires that workspace.
 
 For a guest the driver checks the local Docker engine and the owned
 container, then supplies a piped Docker exec child without a terminal.
 The host drains bounded stderr concurrently and closes and reaps this
-child on a failed hello, lost link, or switch. Guest PIDs do not take part
+child on a failed hello, lost link, or maintenance. Guest PIDs do not take part
 in the host's discovery, elevation or replacement decisions. The guest
 hello checks its revision, exact app version, core fingerprint, flavor,
 platform and environment ID before either side sends session work.
@@ -108,10 +111,17 @@ Reconnection repeats the same checks, then uses the existing pane
 attachment and backlog. It does not install or replace the guest core.
 The shared `identity::Target` is `ThisPc` or `Docker(EnvironmentId)`.
 The registry generates that ID independently of the environment name.
-An attachment binds its target, selection generation, core process
-incarnation and connection revision. This PC additionally checks its native
-epoch and uses the connection serial as its revision. The selection still
-holds one host at a time. Output routes, helper openings and account
+An attachment binds its target, workspace lifetime, core process
+incarnation and connection revision. This PC uses the connection serial
+as its revision. A guest also carries the coordinator's incarnation and
+target generation. A fresh coordinator can rebind a healthy reader for the
+same container. Live panes keep their connection revision and parser, and
+new input uses the new binding. Usage polls restart and the window asks
+for Claude Code and Codex installation status again. Incomplete starts
+reattach unless the pane is closing. At delivery, every queued event
+takes the current stamp of its original reader. Events from a replaced
+reader are discarded. Actions already pending keep their old binding.
+Output routes, helper openings and account
 usage generations qualify their local keys by target. Each connection
 owns its pending requests. Ordinary This PC reads issued during startup
 wait for a connection. The worker returns the binding of the connection
@@ -157,8 +167,8 @@ there in batches of 64 at most, each in one update, and after a full batch
 lets the thread's other work (input, frames) run before the next: a burst
 cannot hold up the window or the heartbeat's ping.
 
-Core readers share an aggregate allowance of 1,024 events and 16 MiB
-of wire data. Each target has at most 256 events and 4 MiB outstanding,
+This PC has its own 256 events and 4 MiB of wire data. Guests share
+1,024 events and 16 MiB, with up to 256 events and 4 MiB per guest,
 including any batch already taken for delivery. Each target has at most
 one turn pending, even across repeated reconnects. A retired reader's
 turn counts against the batch limit and sends any replacement to the
@@ -175,8 +185,9 @@ routes each session to an `OutputSink` (`Host::route_output`): the host hands
 every `pty://output` chunk to it on the thread that read it from the core
 (native.rs `Outputs`). Each target has a separate allowance of 256 MiB
 and 65,536 live pieces across its panes, the capacity of sixteen full
-parsers. A piece keeps its reservation through backlog alignment and
-parsing or until discarded, including across reselection. On This PC
+parsers. Guests together have a limit of 1 GiB and 262,144 pieces.
+This PC's allowance is independent. A piece keeps its reservation through backlog alignment and
+parsing or until discarded, including across reconnects. On This PC
 and in guests, a full output budget drops the chunk and records it in
 the pane's usual drop notice. The reader and other panes stay connected.
 The sink feeds the pane's parser on its own thread and the pane requests
@@ -187,7 +198,7 @@ luna_lib is the host (`src/native.rs`):
 
 | Operation | Owner and lane | Guest behavior |
 | --- | --- | --- |
-| PTYs, login, helper operations, saved titles and folder checks | Core Call, with PTY input and resize on Send | Uses the selected core, including Linux path rules |
+| PTYs, login, helper operations, saved titles and folder checks | Core Call, with PTY input and resize on Send | Uses the originating core, including Linux path rules |
 | Account listing, mutations, defaults, models, limits, trust, helper settings, CLI install, refresh and rollback | Core Call | Reads and writes only on the receiving core |
 | Account settings editor and sync, Library data and layout | Core Call | Core-local files. Settings editor text has a bounded wire encoding |
 | `folder_children` | Core Call | Starts in guest `work` if no path is given. Returns a bounded page, parent and continuation cursor. Typed absolute paths go through normal core validation |
@@ -195,8 +206,8 @@ luna_lib is the host (`src/native.rs`):
 | Theme, preferences, tray, chrome and window recovery | Window Call and Send, or desktop service | Regular chrome stays local. Guest power and updater events cannot invoke it |
 | File viewer, editor, Open folder, Library Open folder, and system file and folder pickers | Window Call or desktop service | Unavailable. No guest path reaches a native opener |
 | Clipboard and drops | Desktop service | Explicit text paste only. Attachment paths, file drops and image paste are unavailable |
-| App update and machine power | Window and This PC core, no guest lane | Unavailable until the window returns to This PC |
-| Turn off NVIDIA sync from a recovery offer | Window Call, This PC only | A stale native offer is refused while attached to a guest |
+| App update and machine power | Window and This PC core, no guest lane | Only available through This PC |
+| Turn off NVIDIA sync from a recovery offer | Window Call, This PC only | A guest cannot invoke this action |
 | Session output and UI events | `Outputs` and the window inbox | Attachment-specific output sinks. The transport must screen guest events |
 
 The Docker driver supplies `LUNA_ENVIRONMENT_VOLUME` to the guest relay
@@ -204,7 +215,7 @@ when it starts the core. The value is the engine-visible named volume path,
 not a client argument. The core expects its data at `<volume>/luna` and
 does not pass the marker to the CLIs. The transport binds the window's
 guest request and send functions and output sinks to one attachment.
-The target selector and per-target workspace persistence are separate.
+Workspace writers survive a reader reconnect.
 
 Each call runs on a thread of its own. Tests in native.rs hold the dispatch to
 `cmd::ALL` and `cmd::SENT` and to no name of the core's, the events to what
@@ -977,7 +988,7 @@ The commands are in `status::cmd` and the events in `status::event`
 (`power://state`, taken as a `LATEST` event, and `cli://status`), beside the
 desktop's: `Mailbox` takes them (`event::wants`), and luna_lib's dispatch test
 holds `status::cmd::CALLED` to what native.rs answers. `account_limits`,
-`codex_limits`, `cli_status` and `cli_update_now` go to the selected core.
+`codex_limits`, `cli_status` and `cli_update_now` go to the board's core.
 The limits calls check the receiving core's account path and run the
 provider's `fetch_limits` off the connection thread.
 
@@ -1635,9 +1646,10 @@ separately until there is evidence that the new model answered.
 
 The panel refreshes on reopen. At launch Luna captures the entry verified
 by the pre-launch account layout pass, followed by role instructions,
-additions, and skills. The panel links each recorded Library entry to its
-editor using its validated kind and exact name, including spaces in
-skill names. Constraints open in Identity. Hand-edited account files have no
+additions, and skills. For a This PC session the panel links each
+recorded Library entry to its editor using its validated kind and exact
+name, including spaces in skill names. Guest receipts are read-only and
+cannot address entries in the native Library. Constraints open in Identity. Hand-edited account files have no
 Library entry. Codex reports a local instructions override when present.
 The transcript path can be copied or opened in the read-only viewer when it
 is available. The viewer applies its usual local path checks and display
@@ -1866,10 +1878,15 @@ id `login:<cli>:<name>`. The pane tells when its session exits (`Exited`,
 with the CLI's exit code, which `pty://exit` carries): the window closes on
 a code of 0 (or none readable) and the account list and the account's
 limits are asked again; any other code leaves the window up with what the
-CLI said until it is closed. Closing it ends the session (`kill_session`),
-once its start has been answered (a kill sent sooner finds no session), and
-not at all for one that exited. The id is the account's, so a window opened
-on it while the last one's kill is unanswered waits (`Ending`, a global) and
+CLI said until it is closed. Closing puts the pane in `Closing` before
+cleanup waits for every outstanding start, including superseded attempts.
+Only a window still waiting for a previous sign-in can start when that
+cleanup finishes. Reconciliation and backlog replay cannot restart a
+closed pane. Cleanup sends
+`kill_session` on the same reader's current binding once those starts
+settle. A session that already exited needs no kill. The id is the
+account's, so a window opened
+on it while the last one's kill is unanswered waits (`Ending`, keyed by target and login ID) and
 starts its own once it is gone: it would attach to the very process being
 killed. Esc goes to the CLI while the terminal has the keyboard (the layer's
 `Close` propagates), and closes the window otherwise.
@@ -2077,7 +2094,7 @@ it closes, the keyboard goes back to the terminal it belongs in.
   `crash_report`. A person killing Luna in Task Manager shows the same screen,
   with the watcher's words for it.
 
-The defaults, models, trust read and folder check go to the selected core
+The defaults, models, trust read and folder check go to the board's core
 alongside the sessions' and helpers' commands. The recovery dialog's
 `crash_report` and `restart_window` stay in `native/dialogs.rs`. The test
 build's driver takes lines for them

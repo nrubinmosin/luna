@@ -19,7 +19,6 @@ use serde::Deserialize;
 #[serde(rename_all = "camelCase")]
 pub(super) struct Environments {
     pub revision: u64,
-    pub active_id: Option<String>,
     pub available: bool,
     pub can_create: bool,
     pub registry_error: Option<String>,
@@ -29,12 +28,13 @@ pub(super) struct Environments {
 
 impl Environments {
     fn merge_offers(&mut self, offers: Self) {
-        if self.revision != offers.revision || self.active_id != offers.active_id {
+        if self.revision != offers.revision {
             return;
         }
         self.update_error = offers.update_error.or(offers.registry_error);
         for row in &mut self.environments {
             if let Some(offer) = offers.environments.iter().find(|o| o.id == row.id && o.fingerprint == row.fingerprint) {
+                row.refresh_error = offer.refresh_error.clone();
                 row.offered_digest = offer.offered_digest.clone();
                 row.provisioning = offer.provisioning;
             }
@@ -49,6 +49,7 @@ pub(super) struct Environment {
     pub name: String,
     pub container_id: Option<String>,
     pub digest: Option<String>,
+    pub refresh_error: Option<String>,
     pub offered_digest: Option<String>,
     pub recovery: Option<RecoveryOffer>,
     pub provisioning: Option<Provisioning>,
@@ -227,6 +228,7 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
         name: "work".into(),
         container_id: Some("original".into()),
         digest: Some("A".into()),
+        refresh_error: None,
         offered_digest: Some("B".into()),
         recovery: None,
         provisioning: None,

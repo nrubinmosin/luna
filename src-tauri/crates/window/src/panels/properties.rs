@@ -607,12 +607,20 @@ impl PropertiesPanel {
                             .render(p)
                             .into_any_element(),
                     )
+                } else if self.scope.session_paths().is_guest() {
+                    // A guest receipt cannot address the Library on This PC.
+                    None
                 } else {
                     selection.map(|sel| {
+                        let scope = self.scope.clone();
                         Button::new(action_id, "Open")
                             .small()
                             .flat()
-                            .on_click(move |window, cx| super::select_library_entry(sel.clone(), window, cx))
+                            .on_click(move |window, cx| {
+                                if scope.ensure_current().is_ok() {
+                                    super::select_library_entry(sel.clone(), window, cx);
+                                }
+                            })
                             .render(p)
                             .into_any_element()
                     })

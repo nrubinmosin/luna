@@ -66,7 +66,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use element::{Geom, Metrics, TermElement};
 use futures::StreamExt;
-use futures::channel::mpsc::UnboundedReceiver;
+use futures::channel::{mpsc::UnboundedReceiver, oneshot};
 use futures::future::Either;
 use gpui::prelude::*;
 use gpui::{
@@ -204,6 +204,8 @@ pub enum Phase {
     /// Its start was refused while Luna had no copy of its CLI: it waits for
     /// Luna's first download of it, and starts once that is in.
     ForCli,
+    /// Sign-in was closed. No more starts, even on a new coordinator.
+    Closing,
 }
 
 /// A pane's session ended: told to whoever shows the pane for more than a
@@ -253,6 +255,8 @@ pub struct TermPane {
     models: Models,
     spec: SessionSpec,
     login_scope: Option<Attachment>,
+    // Even a superseded ensure may still create a session in the guest.
+    login_starts: Vec<oneshot::Receiver<()>>,
     scope: Attachment,
     focus: FocusHandle,
     parser: Parser,
@@ -379,6 +383,7 @@ impl TermPane {
             models,
             spec,
             login_scope,
+            login_starts: Vec::new(),
             scope,
             focus,
             parser,
@@ -435,6 +440,44 @@ impl TermPane {
         self.phase == Phase::Ended
     }
 
+    /// Close the start gate before handing off all outstanding ensures.
+    /// Their replies may be stale, so cleanup cannot rely on the phase
+    /// reaching Live to know whether the guest needs a kill.
+    pub(crate) fn close_login(&mut self) -> Option<Vec<oneshot::Receiver<()>>> {
+        self.login_starts.retain_mut(|wait| matches!(wait.try_recv(), Ok(None)));
+        let kill = !self.login_starts.is_empty() || matches!(self.phase(), Phase::Starting | Phase::Live(_));
+        self.phase = Phase::Closing;
+        self.shown = false;
+        self.attaching = None;
+        self.queue.clear();
+        self.io.set_live(false);
+        kill.then(|| std::mem::take(&mut self.login_starts))
+    }
+
+    /// A new coordinator can vouch for the same guest reader. Rebind
+    /// subsequent input only. Never transfer queued paste or a pending ask.
+    pub(crate) fn reconcile(&mut self, cx: &mut Context<Self>) {
+        if self.phase == Phase::Closing {
+            return;
+        }
+        let now = Attachment::capture(&self.models.host);
+        if self.scope.same_reader(&now) && !self.scope.same(&now) {
+            self.queue.clear();
+            self.io.bind(now.clone());
+            if self.login_scope.is_some() {
+                self.login_scope = Some(now.clone());
+            }
+            self.scope = now;
+            if self.phase == Phase::Starting || self.attaching.is_some() || (self.shown && self.phase == Phase::Waiting) {
+                // A reply (including the mode read during replay) was
+                // fenced out. Reattach only the unfinished start.
+                let heard = std::mem::take(&mut self.heard);
+                self.start(cx);
+                self.heard = heard;
+            }
+        }
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus, cx);
     }
@@ -447,7 +490,7 @@ impl TermPane {
     /// (host.rs `event::LATEST`), and the epoch still tells.
     /// One not shown starts nothing: the board lets it go.
     fn on_core(&mut self, cx: &mut Context<Self>) {
-        if self.adopt_gone {
+        if self.adopt_gone || self.phase == Phase::Closing {
             return cx.notify();
         }
         let core = self.models.core.read(cx);
@@ -477,7 +520,7 @@ impl TermPane {
     /// the PC that was then taken back, power/machine.rs), and each pane
     /// starts its own over, at once, or once the core is up.
     pub(crate) fn start_over(&mut self, cx: &mut Context<Self>) {
-        if self.adopt_gone {
+        if self.adopt_gone || self.phase == Phase::Closing {
             return;
         }
         if self.models.core.read(cx).link().state == LinkState::Up {
@@ -512,10 +555,13 @@ impl TermPane {
     /// may have come or changed since the pane was made, and a start with
     /// the old ones could begin a new conversation in place of resuming.
     fn start(&mut self, cx: &mut Context<Self>) {
-        self.scope = self.login_scope.clone().unwrap_or_else(|| Attachment::capture(&self.models.host));
+        if self.phase == Phase::Closing {
+            return;
+        }
+        self.scope = self.login_scope.as_ref().map(Attachment::refreshed_reader).unwrap_or_else(|| Attachment::capture(&self.models.host));
         if self.scope.ensure_current().is_err() {
             self.io.set_live(false);
-            self.phase = Phase::Ended;
+            self.phase = if self.scope.same_reader(&Attachment::capture(&self.models.host)) { Phase::Waiting } else { Phase::Ended };
             self.queue.clear();
             cx.notify();
             return;
@@ -542,10 +588,19 @@ impl TermPane {
         self.io.bind(self.scope.clone());
         self.round = self.parser.hold_at(relay);
         self.models.host.route_output(&self.spec.id, Some(self.parser.sink()));
+        let finished = self.login_scope.as_ref().map(|_| {
+            self.login_starts.retain_mut(|wait| matches!(wait.try_recv(), Ok(None)));
+            let (done, wait) = oneshot::channel();
+            self.login_starts.push(wait);
+            done
+        });
         let answer = self.scope.call(self.spec.start, self.spec.args.clone());
         let asked = self.asked;
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
+            if let Some(done) = finished {
+                let _ = done.send(());
+            }
             let _ = this.update(cx, |this, cx| this.started(asked, answer, cx));
         })
         .detach();
@@ -712,12 +767,15 @@ impl TermPane {
         }
     }
 
-    /// A pane of the board shown or put out of sight (board.rs): one that
-    /// waited out of sight for its CLI starts now.
+    /// A pane waiting for its CLI or a connection resumes when visible.
     pub(crate) fn set_shown(&mut self, on: bool, cx: &mut Context<Self>) {
         self.shown = on;
         if on {
-            self.on_cli(cx);
+            if self.phase == Phase::Waiting {
+                self.on_core(cx);
+            } else {
+                self.on_cli(cx);
+            }
         }
     }
 
@@ -1463,6 +1521,9 @@ impl TermPane {
     pub(crate) fn waiting(&self, cx: &App) -> Option<&'static str> {
         let core = self.models.core.read(cx);
         match (self.phase, core.link().state) {
+            (Phase::Waiting, _) if self.models.host.session_paths().is_guest() => {
+                Some("No connection. Input is blocked until Luna reconnects to this environment.")
+            }
             (Phase::Waiting, LinkState::Starting) if core.was_up() => {
                 Some("Waiting for Luna's core: it is being replaced. The session resumes in the new one.")
             }

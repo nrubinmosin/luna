@@ -171,8 +171,29 @@ impl DialogLayer {
     /// the run before crashed.
     pub fn new(models: Models, window: &mut Window, cx: &mut Context<Self>) -> DialogLayer {
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
+        let layer = Layer(cx.weak_entity());
+        cx.set_global(layer);
+        Self::bind(&models, cx);
+        let asked = ask::<Option<Report>>(&models.host, cmd::CRASH_REPORT, json!({}));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Some(report)) = asked.await {
+                let _ = this.update_in(cx, |l, window, cx| l.open_crash(report, window, cx));
+            }
+        })
+        .detach();
+        DialogLayer {
+            models,
+            open: None,
+            focus: cx.focus_handle(),
+            before: None,
+            deleting: None,
+            window: window.window_handle(),
+            docker_asks: Default::default(),
+        }
+    }
+
+    fn bind(models: &Models, cx: &mut Context<Self>) {
         let me = cx.weak_entity();
-        cx.set_global(Layer(me.clone()));
         let (new, quick, delete, helpers) = (me.clone(), me.clone(), me.clone(), me);
         models.workspace.update(cx, |w, _| {
             w.seams.new_chat = Some(Rc::new(move |window, cx| {
@@ -193,22 +214,15 @@ impl DialogLayer {
                 let _ = helpers.update(cx, |l, cx| l.open_helpers(None, Some(STATUS_OPENER.into()), window, cx));
             }));
         });
-        let asked = ask::<Option<Report>>(&models.host, cmd::CRASH_REPORT, json!({}));
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Some(report)) = asked.await {
-                let _ = this.update_in(cx, |l, window, cx| l.open_crash(report, window, cx));
-            }
-        })
-        .detach();
-        DialogLayer {
-            models,
-            open: None,
-            focus: cx.focus_handle(),
-            before: None,
-            deleting: None,
-            window: window.window_handle(),
-            docker_asks: Default::default(),
-        }
+    }
+
+    /// Existing dialogs keep the models they captured when opened.
+    /// New requests and keyboard focus follow the displayed board.
+    pub(crate) fn focus_board(&mut self, models: Models, cx: &mut Context<Self>) {
+        Self::bind(&models, cx);
+        self.models = models;
+        self.before = None;
+        self.deleting = None;
     }
 
     pub fn shown(&self) -> Option<&'static str> {
@@ -344,7 +358,9 @@ pub(crate) fn docker_ask(payload: serde_json::Value, scope: crate::host::Attachm
     let handle = layer.read(cx).window;
     let _ = handle.update(cx, |_, window, cx| {
         layer.update(cx, |l, cx| {
-            if l.docker_asks.len() < 32 && scope.same(&crate::host::Attachment::capture(&l.models.host)) {
+            l.docker_asks.retain(|(at, _, owner)| at.elapsed() < std::time::Duration::from_secs(90) && owner.ensure_current().is_ok());
+            let pending = l.docker_asks.iter().filter(|(_, _, owner)| owner.target() == scope.target()).count();
+            if pending < 32 && scope.ensure_current().is_ok() {
                 l.docker_asks.push_back((std::time::Instant::now(), ask, scope));
                 l.next_docker_ask(window, cx);
             }

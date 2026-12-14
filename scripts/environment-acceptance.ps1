@@ -210,7 +210,7 @@ function Invoke-AcceptanceChats {
 
     Drive @('panel settings')
     [IO.File]::WriteAllText($fault, 'drop')
-    Until 'only the selected relay to close' {
+    Until 'only the guest relay to close' {
         (Test-Path -LiteralPath $log) -and (Select-String -Quiet -LiteralPath $log -SimpleMatch 'closed selected relay fixture')
     }
     # Keep the fault active through the first retry. A single immediate
@@ -218,9 +218,9 @@ function Invoke-AcceptanceChats {
     Until 'a refused reconnect before backoff' {
         Select-String -Quiet -LiteralPath $log -SimpleMatch 'refused selected relay fixture'
     }
-    Expect-Drive 'environment state' 'active_id: Some.* Down'
+    Expect-Drive 'links' "This PC Up, $name Down"
     [IO.File]::WriteAllText($fault, '')
-    Expect-Drive 'environment state' 'active_id: Some.*\) Up error' 60
+    Expect-Drive 'links' "This PC Up, $name Up" 60
     Drive @('panel close')
     $reconnected = (Driver @('status', $entry.record.id)).welcome
     if ($reconnected.pid -ne $guestBefore.pid -or $reconnected.started -ne $guestBefore.started -or $reconnected.sessions -ne 2) {
@@ -242,8 +242,9 @@ function Invoke-AcceptanceChats {
     Record-Acceptance 'scrollbackAfterRelay' $markers
     Record-Acceptance 'relayRepaintedAndAcceptedInput'
 
-    Drive @('panel settings', 'environment attach this-pc')
-    Expect-Drive 'environment state' 'active_id: None.*\) Up error'
+    Drive @('board-target this-pc')
+    Expect-Drive 'links' "This PC Up, $name Up board ThisPc"
+    Record-Acceptance 'simultaneousUiLinks'
     Expect-Drive 'dump' 'chats 0 folders 0'
     foreach ($marker in $markers) {
         Expect-Drive "term-marker $marker" "term-marker $([regex]::Escape($marker)) present false"
@@ -252,10 +253,9 @@ function Invoke-AcceptanceChats {
         $marker = "LUNA-FAKE-REPAINT $($chat.id)"
         Expect-Drive "term-visible $marker" "term-visible $([regex]::Escape($marker)) present false"
     }
-    Drive @("environment attach $name")
-    Expect-Drive 'environment state' 'active_id: Some.*\) Up error'
+    Drive @("board-target $name")
+    Expect-Drive 'links' "This PC Up, $name Up"
     Expect-Drive 'dump' "$seats.*chats 2 folders 1"
-    Drive @('panel close')
     $again = (Driver @('status', $entry.record.id)).welcome
     if ($again.pid -ne $guestBefore.pid -or $again.started -ne $guestBefore.started -or $again.sessions -ne 2) { throw 'Guest core was replaced' }
     $reattached = @(Observe @{ op = 'list' } | Sort-Object provider)
@@ -292,9 +292,9 @@ function Assert-AcceptanceExit {
 }
 
 function Invoke-ProviderProbe {
-    Drive @("environment attach $name")
-    Expect-Drive 'environment state' 'active_id: Some.*\) Up error'
-    Write-Host "Use the disposable Luna Test window only. Its selected environment is $name."
+    Drive @("board-target $name")
+    Expect-Drive 'links' "This PC Up, $name Up"
+    Write-Host "Use the disposable Luna Test window only. Its board shows $name."
     Write-Host 'In Menu > Accounts, create a Claude account named acceptance-claude and a Codex account named acceptance-codex. Do not copy or sync any account.'
     Write-Host 'Finish Claude sign-in by pasting the browser code into its pane. Leave the Codex Sign in pane open at the one-time code.'
     if ((Read-Host 'Type installed when Codex shows its link, before authorizing. Never enter a code here') -cne 'installed') { throw 'Provider probe canceled' }

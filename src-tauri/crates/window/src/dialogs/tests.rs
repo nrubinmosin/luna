@@ -237,6 +237,32 @@ fn a_queued_guard_question_does_not_take_the_link_at_display_time(cx: &mut TestA
 
 #[gpui::test]
 #[cfg(debug_assertions)]
+fn changing_boards_keeps_open_dialogs_and_reserves_questions_per_target(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open(cx);
+    d.new_chat();
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+    d.mailbox.attachment(1, "guest".into(), guest.clone());
+    d.settle();
+    let ask = serde_json::to_value(super::docker_guard::sample()).unwrap();
+    for _ in 0..33 {
+        d.mailbox.scoped_event(guest.binding(), crate::event::DOCKER_GUARD_ASK, ask.clone(), 64, || true);
+    }
+    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, ask);
+    d.settle();
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    d.cx.update(|window, cx| d.view.update(cx, |v, cx| v.focus_board(models, window, cx)));
+    d.settle();
+    assert_eq!(d.name(), Some("new-chat"));
+    assert_eq!(d.view.read_with(d.cx, |v, cx| v.dialogs.read(cx).docker_asks.len()), 33);
+    d.escape();
+    assert_eq!(d.name(), Some("docker-guard"));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
 fn a_guard_answer_cannot_follow_a_reconnect(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |host| host.reconnect(1));
     d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());

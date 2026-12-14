@@ -224,6 +224,11 @@ impl Connection {
             }
             Operation::Lifecycle { action, request } => {
                 maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, |target, progress| {
+                    // A queued request cannot begin after its window has
+                    // disconnected. Once begun, List sees the busy target.
+                    if self.closed.load(Ordering::Acquire) {
+                        return Err(CHANGED.into());
+                    }
                     lifecycle::run(target, action, &request, progress)
                 })?;
                 if matches!(action, Action::Remove | Action::Forget) {
@@ -286,18 +291,27 @@ fn maintain<T>(
     Ok(Value::Null)
 }
 
+fn pending_maintenance() -> Vec<EnvironmentId> {
+    TARGETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, s)| s.busy).map(|(id, _)| id.clone()).collect()
+}
+
 fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>) -> Result<Value, String> {
     // A snapshot, an engine check and the image channel have separate
     // deadlines. The window publishes each local result before asking for the offer.
     let probe = checking.then(Driver::probe).and_then(Result::ok);
     let available = probe.is_some() || (!checking && cfg!(luna_test));
+    // Sample before the registry. A removal may finish between reading
+    // the row and replying to the reconnected window.
+    let pending = pending_maintenance();
     let mut rows = Driver::update_rows(probe.as_ref(), checking);
     let offer = (updates && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_none()))).then(image::update_offer);
     if offer.is_some() && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_some())) {
         // An accepted offer may have raised the floor for an interrupted creation.
         rows = Driver::update_rows(None, false);
     }
-    Ok(list_with_offer(refresh, available, rows, offer.as_ref().map(Result::as_ref).transpose().map_err(String::as_str)))
+    let mut result = list_with_offer(refresh, available, rows, offer.as_ref().map(Result::as_ref).transpose().map_err(String::as_str));
+    result["pendingMaintenance"] = json!(pending);
+    Ok(result)
 }
 
 fn list_with_offer(
@@ -511,6 +525,7 @@ mod tests {
         let pending = owner.reserve(&id, "pending".into()).unwrap();
         let run = || {
             maintain(root.path(), &id, 1, |_, _| {
+                assert!(pending_maintenance().contains(&id));
                 assert!(owner.reserve(&id, "busy".into()).is_err());
                 Ok(())
             })
@@ -520,6 +535,7 @@ mod tests {
         drop(held);
         let pending = owner.reserve(&id, "next".into()).unwrap();
         run().unwrap();
+        assert!(!pending_maintenance().contains(&id));
         assert!(owner.prepare(&id, pending, || panic!("maintenance invalidated the claim")).is_err());
     }
 

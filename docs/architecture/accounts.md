@@ -49,7 +49,10 @@ the account's a link or junction, and inside the root once resolved), and
 the native window's is bound to the folder its question named, by path and
 identity on the drive (`account_identity`, `delete_account_checked`).
 
-The selected core lists, validates and changes its own accounts. A Docker
+Accounts uses the displayed board's core. Each core lists, validates and
+changes its own accounts. Sign-in cleanup is keyed by target and login
+session ID, so another target can sign in to a same-named account while
+the first one closes. A Docker
 core uses `<volume>/luna/accounts` regardless of any saved native override.
 Direct absolute paths for an account still have to name an account listed
 under that core's root. The settings editor checks and formats text on that

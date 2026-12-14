@@ -9,6 +9,8 @@
 //!
 //! - `keys ctrl-c enter shift-pageup`: keystrokes, in gpui's notation.
 //! - `text some words`: each character typed.
+//! - `links`: the UI links and current board target in the log.
+//! - `board-target this-pc` or `board-target work`: show that target's board.
 //! - `focus 2`: the keyboard into the terminal of the board's second pane.
 //! - `row 3`: a click on the third chat of the list (the numbers Ctrl+digit
 //!   counts by), as on its row.
@@ -113,6 +115,21 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
     let view = view.clone();
     window
         .update(cx, |_, window, cx| match verb {
+            "board-target" => {
+                let name = if rest == "this-pc" { "This PC" } else { rest };
+                if let Some((_, models)) = cx.global::<crate::Targets>().0.iter().find(|(n, _)| n == name).cloned() {
+                    crate::focus_board(models, None, window, cx);
+                }
+            }
+            "links" => {
+                let states = cx
+                    .global::<crate::Targets>()
+                    .0
+                    .iter()
+                    .map(|(name, m)| format!("{name} {:?}", m.core.read(cx).link().state))
+                    .collect::<Vec<_>>();
+                log::warn!("drive: links {} board {:?}",states.join(", "), view.read(cx).target());
+            }
             "focus" => {
                 let n = rest.trim().parse::<usize>().unwrap_or(1).saturating_sub(1);
                 let board = view.read(cx).board.clone();

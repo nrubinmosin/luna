@@ -117,6 +117,8 @@ pub struct Sidebar {
 
 impl Sidebar {
     pub fn new(models: Models, cx: &mut Context<Self>) -> Sidebar {
+        cx.subscribe(&models.shell, |_, _, _: &crate::TargetsChanged, cx| cx.notify()).detach();
+        cx.observe(&models.core, |_, _, cx| cx.notify()).detach();
         cx.observe(&models.workspace, |_, _, cx| cx.notify()).detach();
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
         Sidebar {
@@ -708,10 +710,56 @@ impl Render for Sidebar {
             )
         });
         let body = if full {
-            let sections: Vec<_> = folders.iter().map(|(folder, chats)| self.section(&p, folder, chats, &numbers, window, cx)).collect();
+            let mut sections: Vec<_> =
+                folders.iter().map(|(folder, chats)| self.section(&p, folder, chats, &numbers, window, cx)).collect();
             let empty = sections
                 .is_empty()
                 .then(|| div().p(u(8.)).text_color(p.text_dim).child(format!("No chats on board {} yet.", board_label(board))));
+            if let Some(targets) = cx.try_global::<crate::Targets>()
+                && targets.0.len() > 1
+            {
+                let mut list = Vec::new();
+                for (i, (name, m)) in targets.0.iter().enumerate() {
+                    let current = m.workspace == self.models.workspace;
+                    let board = m.clone();
+                    let title = format!("{name} · {}", crate::link_label(m, cx));
+                    list.push(
+                        div()
+                            .id(("target", i))
+                            .px(u(8.))
+                            .py(u(5.))
+                            .flex_none()
+                            .text_color(if current { p.text } else { p.text_dim })
+                            .truncate()
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| crate::focus_board(board.clone(), None, window, cx))
+                            .child(title)
+                            .into_any_element(),
+                    );
+                    if current {
+                        list.append(&mut sections);
+                    } else {
+                        for (n, chat) in m.workspace.read(cx).state.chats().enumerate() {
+                            let board = m.clone();
+                            let id = chat.id.clone();
+                            list.push(
+                                div()
+                                    .id(SharedString::from(format!("target-{i}-chat-{n}")))
+                                    .pl(u(14.))
+                                    .py(u(4.))
+                                    .flex_none()
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(p.raise))
+                                    .on_click(move |_, window, cx| crate::focus_board(board.clone(), Some(&id), window, cx))
+                                    .child(chat.name.clone())
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                }
+                sections = list;
+            }
             let chats = folders.iter().map(|(_, chats)| chats.len()).sum::<usize>();
             let helpers = self.workspace().read(cx).sidebar_helper_count(board);
             let mut summary = format!("{chats} {}", if chats == 1 { "chat" } else { "chats" });

@@ -1,9 +1,13 @@
 # Chats
 
-New chats run on the target selected under **Settings → General →
-Environments**. A Docker environment uses its own projects, accounts and
-chat list. Switching back brings back that target's saved workspace and
-reattaches panes to sessions still running there.
+The sidebar lists chats from **This PC** and connected environments.
+Click a chat to show its board, or click the target name to work there
+before you have any chats. **New chat**, quick chat and Accounts use
+that board's target. Matching chat IDs or account names on different
+targets are separate. Changing boards leaves the other sessions running.
+
+If a target becomes unavailable, its listed chats stay visible. Its
+panes block input until the connection returns. Other targets keep working.
 
 When a pane reconnects to a running chat, you can scroll back through up
 to 5,000 lines of earlier output still in the core's buffer. The CLI can
@@ -13,7 +17,7 @@ clear or redraw that history when it resizes.
 
 Choose **Properties…** from the pane's **…** menu or the chat row's context
 menu. Open the row menu by right-clicking or using Shift+F10. The panel reads
-the session when you open it. Its Luna ID identifies the chat within Luna.
+the session when you open it. Its Luna ID identifies the chat on its target.
 Its conversation ID is the one Claude Code or Codex uses to resume.
 
 Select any field to copy its text. IDs and paths also have copy buttons.
@@ -23,8 +27,9 @@ Unrecognized launch models and effort levels show their length. A Codex
 reroute appears under **Current turn** while the last answered model stays
 visible.
 
-In **State**, choose **Open in viewer** to read the reported transcript
-in the board's read-only file viewer.
+On **This PC**, choose **Open in viewer** in **State** to read the
+reported transcript in the board's read-only file viewer. A guest's
+Library receipt does not open a same-named entry on This PC.
 
 **MCP** shows when Luna last received an authenticated request for the
 session. Open the panel again to refresh the reading. For a terminal chat,

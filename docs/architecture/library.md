@@ -4,7 +4,8 @@ The user's own instructions files and skills, which belong to them rather than
 to any repository, laid out into the accounts and folders each is meant for.
 User-facing behavior: [user guide](../user-guide/library.md).
 
-The selected core owns the Library source, its ledger and copies. An
+The window opens the Library on This PC from every board. Each core
+owns its own Library source, ledger and copies. An
 environment starts with Luna's built-in system texts and its own editable
 `<volume>/luna/library`. It does not import the desktop's Library, accounts,
 credentials or sync settings. A guest has the same editing and layout

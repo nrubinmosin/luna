@@ -40,8 +40,7 @@ impl Attachment {
         Self { binding: host.binding(), paths: host.session_paths(), host: host.clone(), target_only: false }
     }
 
-    /// Host-owned maintenance survives the relay loss it causes, but never
-    /// follows the window to another selected target.
+    /// Target-local work can survive the relay loss it causes.
     pub(crate) fn for_target(host: &Arc<dyn Host>) -> Self {
         Self { target_only: true, ..Self::capture(host) }
     }
@@ -89,8 +88,29 @@ impl Attachment {
         }
     }
 
-    pub(crate) fn accepts(&self, origin: Option<&Binding>) -> bool {
-        origin.is_none_or(|b| *b == self.binding) && self.ensure_current().is_ok()
+    /// Stamp each event at delivery, including batches already taken by
+    /// the pump. Only a guest coordinator can change on a live reader.
+    /// Once shown, a question keeps this exact scope through its answer.
+    pub(crate) fn for_event(host: &Arc<dyn Host>, origin: Option<&Binding>) -> Option<Self> {
+        let scope = Self::capture(host);
+        let matches = origin.is_none_or(|b| match b.target {
+            Target::ThisPc => *b == scope.binding,
+            Target::Docker(_) => b.same_reader(&scope.binding),
+        });
+        (matches && host.attachment_current()).then_some(scope)
+    }
+
+    pub(crate) fn same_reader(&self, other: &Self) -> bool {
+        self.binding.same_reader(&other.binding) && self.paths == other.paths
+    }
+
+    pub(crate) fn target(&self) -> &Target {
+        &self.binding.target
+    }
+
+    pub(crate) fn refreshed_reader(&self) -> Self {
+        let now = Self::capture(&self.host);
+        if self.same_reader(&now) { now } else { self.clone() }
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {
@@ -112,7 +132,7 @@ pub struct FileRead {
     pub modified: Option<Box<dyn Fn() -> Answer + Send + Sync>>,
 }
 
-/// Path rules come from the selected attachment, not from the machine
+/// Path rules come from the originating attachment, not from the machine
 /// running GPUI. An asynchronous picker captures this before it asks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SessionPaths {
@@ -160,6 +180,12 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
 
     fn attachment_current(&self) -> bool {
         true
+    }
+
+    /// A lost Remove reply keeps its workspace sealed. The host signals
+    /// only if a fresh registry snapshot confirms it is still registered.
+    fn pending_removal(&self) -> Option<futures::channel::oneshot::Receiver<()>> {
+        None
     }
 
     fn offers_environments(&self) -> bool {
@@ -239,12 +265,12 @@ pub trait OutputSink: Send + Sync + 'static {
     }
 }
 
-/// Shared across all panes of a target, even on reselection. Keep the charge with
+/// Shared across all panes of a target, even across reconnects. Keep the charge with
 /// the data even when a parser holds it while waiting for a backlog.
 #[derive(Default)]
-pub struct OutputBudget(Arc<Mutex<Usage>>);
+pub struct OutputBudget(Arc<Mutex<Usage>>, Option<Arc<Mutex<Usage>>>);
 
-pub struct OutputCharge(Arc<Mutex<Usage>>, usize);
+pub struct OutputCharge(Arc<Mutex<Usage>>, usize, Option<Arc<Mutex<Usage>>>);
 
 impl OutputBudget {
     // Sixteen full pane allowances. Ordinary bursts should hit the
@@ -257,14 +283,24 @@ impl OutputBudget {
         if used.count >= Self::PIECES || bytes > Self::BYTES - used.bytes {
             return None;
         }
+        if let Some(guests) = &self.1 {
+            let mut guests = guests.lock().unwrap_or_else(|e| e.into_inner());
+            if guests.count >= Self::PIECES * 4 || bytes > Self::BYTES * 4 - guests.bytes {
+                return None;
+            }
+            guests.charge(bytes);
+        }
         used.charge(bytes);
-        Some(OutputCharge(self.0.clone(), bytes))
+        Some(OutputCharge(self.0.clone(), bytes, self.1.clone()))
     }
 }
 
 impl Drop for OutputCharge {
     fn drop(&mut self) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).release(self.1);
+        if let Some(guests) = &self.2 {
+            guests.lock().unwrap_or_else(|e| e.into_inner()).release(self.1);
+        }
     }
 }
 
@@ -448,7 +484,9 @@ pub(crate) enum Message {
         current: Box<dyn FnOnce() -> bool + Send>,
         _reservation: Option<Reservation>,
     },
-    Attachment(Arc<dyn Host>),
+    Attachment(usize, String, Arc<dyn Host>),
+    Removed(Target),
+    Local(Target, String, Value),
     Run(Box<dyn FnOnce() + Send>),
     Request(crate::desktop::Request),
 }
@@ -468,6 +506,7 @@ pub struct Mailbox {
     queues: Queues,
     budget: Arc<Mutex<Budget>>,
     outputs: OutputBudgets,
+    guest_outputs: Arc<Mutex<Usage>>,
 }
 
 type OutputBudgets = Arc<Mutex<HashMap<Target, std::sync::Weak<Mutex<Usage>>>>>;
@@ -478,7 +517,7 @@ type Queues = Arc<Mutex<HashMap<Target, VecDeque<Message>>>>;
 
 fn retire(queues: &mut HashMap<Target, VecDeque<Message>>, origin: &Binding) {
     if let Some(queue) = queues.get_mut(&origin.target) {
-        queue.retain(|msg| !matches!(msg, Message::Scoped { origin: Some(b), .. } if b == origin));
+        queue.retain(|msg| !matches!(msg, Message::Scoped { origin: Some(b), .. } if b.same_reader(origin)));
     }
 }
 
@@ -506,7 +545,7 @@ impl Usage {
 
 #[derive(Default)]
 struct Budget {
-    total: Usage,
+    guests: Usage,
     targets: HashMap<Target, Usage>,
 }
 
@@ -515,7 +554,9 @@ pub(crate) struct Reservation(Arc<Mutex<Budget>>, Target, usize);
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut budget = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        budget.total.release(self.2);
+        if matches!(self.1, Target::Docker(_)) {
+            budget.guests.release(self.2);
+        }
         let used = budget.targets.get_mut(&self.1).unwrap();
         used.release(self.2);
         if used.count == 0 {
@@ -532,7 +573,7 @@ impl Mailbox {
         let usage = outputs.entry(target.clone()).or_default();
         let budget = usage.upgrade().unwrap_or_default();
         *usage = Arc::downgrade(&budget);
-        OutputBudget(budget)
+        OutputBudget(budget, matches!(target, Target::Docker(_)).then(|| self.guest_outputs.clone()))
     }
 
     /// Release only this reader's queued events. A replacement reader
@@ -552,25 +593,28 @@ impl Mailbox {
         current: impl FnOnce() -> bool + Send + 'static,
     ) -> bool {
         let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let guest = matches!(origin.target, Target::Docker(_));
         // Preserve the position of a waiting status update. A replacement
         // changes its byte charge but never takes another event slot.
         if crate::status::event::LATEST.contains(&name)
             && let Some(queue) = queues.get_mut(&origin.target)
-            && let Some(Message::Scoped { payload: old, current: check, _reservation: Some(charge), .. }) = queue
-                .iter_mut()
-                .find(|msg| matches!(msg, Message::Scoped { origin: Some(b), name: queued, .. } if b == &origin && queued == name))
+            && let Some(Message::Scoped { payload: old, current: check, _reservation: Some(charge), .. }) = queue.iter_mut().find(
+                |msg| matches!(msg, Message::Scoped { origin: Some(b), name: queued, .. } if b.same_reader(&origin) && queued == name),
+            )
         {
             if revision(old) <= revision(&payload) {
                 let mut budget = self.budget.lock().unwrap_or_else(|e| e.into_inner());
-                let total = budget.total.bytes - charge.2;
+                let full = guest && bytes > (16 << 20) - (budget.guests.bytes - charge.2);
                 let used = budget.targets.get_mut(&origin.target).unwrap();
-                if bytes > (16 << 20) - total || bytes > (4 << 20) - (used.bytes - charge.2) {
+                if full || bytes > (4 << 20) - (used.bytes - charge.2) {
                     drop(budget);
                     retire(&mut queues, &origin);
                     return false;
                 }
                 used.bytes = used.bytes - charge.2 + bytes;
-                budget.total.bytes = total + bytes;
+                if guest {
+                    budget.guests.bytes = budget.guests.bytes - charge.2 + bytes;
+                }
                 charge.2 = bytes;
                 *old = payload;
                 *check = Box::new(current);
@@ -578,7 +622,10 @@ impl Mailbox {
             return !self.tx.is_closed();
         }
         let mut budget = self.budget.lock().unwrap_or_else(|e| e.into_inner());
-        if budget.total.full(bytes, 4) || budget.targets.get(&origin.target).is_some_and(|used| used.full(bytes, 1)) || bytes > 4 << 20 {
+        if (guest && budget.guests.full(bytes, 4))
+            || budget.targets.get(&origin.target).is_some_and(|used| used.full(bytes, 1))
+            || bytes > 4 << 20
+        {
             // The reader will close. Release its queued charges before
             // the replacement can arrive, even with the UI stalled.
             drop(budget);
@@ -586,7 +633,9 @@ impl Mailbox {
             return false;
         }
         budget.targets.entry(origin.target.clone()).or_default().charge(bytes);
-        budget.total.charge(bytes);
+        if guest {
+            budget.guests.charge(bytes);
+        }
         drop(budget);
         let reservation = Reservation(self.budget.clone(), origin.target.clone(), bytes);
         let ready = queues.contains_key(&origin.target);
@@ -607,14 +656,18 @@ impl Mailbox {
         true
     }
 
-    pub fn attachment(&self, host: Arc<dyn Host>) -> bool {
-        self.tx.unbounded_send(Message::Attachment(host)).is_ok()
+    pub fn attachment(&self, position: usize, name: String, host: Arc<dyn Host>) -> bool {
+        self.tx.unbounded_send(Message::Attachment(position, name, host)).is_ok()
     }
 
     /// Connection state is generated by the host. A full guest event
     /// queue must not suppress the host's report that it closed the link.
-    pub fn attachment_state(&self, payload: Value, current: impl FnOnce() -> bool + Send + 'static) -> bool {
-        self.trusted_scoped_event(event::CORE_STATE, payload, current)
+    pub fn local(&self, target: Target, name: &str, payload: Value) -> bool {
+        self.tx.unbounded_send(Message::Local(target, name.to_owned(), payload)).is_ok()
+    }
+
+    pub fn removed(&self, target: Target) {
+        let _ = self.tx.unbounded_send(Message::Removed(target));
     }
 
     /// Only host-generated events bypass the budgets for core readers.
@@ -738,7 +791,7 @@ impl Inbox {
                 let queue = queues.get_mut(&origin.target).expect("one token per queued target");
                 // A replacement must take a fresh turn behind its own
                 // attachment and state messages, even after a stalled UI.
-                let turn = if matches!(queue.front(), Some(Message::Scoped { origin: Some(b), .. }) if b == &origin) {
+                let turn = if matches!(queue.front(), Some(Message::Scoped { origin: Some(b), .. }) if b.same_reader(&origin)) {
                     queue.pop_front().unwrap()
                 } else {
                     Message::Skipped
@@ -782,6 +835,7 @@ pub fn mailbox() -> (Mailbox, Inbox) {
             queues: queues.clone(),
             budget: Arc::default(),
             outputs: Arc::default(),
+            guest_outputs: Arc::default(),
         },
         Inbox { rx, latest, trusted_latest, queues },
     )
@@ -794,7 +848,7 @@ mod tests {
 
     fn link(digit: char) -> Binding {
         let id = crate::identity::EnvironmentId::try_from(digit.to_string().repeat(32)).unwrap();
-        Binding { target: Target::Docker(id), generation: 1, revision: Some(1), incarnation: Some("a".repeat(32)), epoch: 0 }
+        Binding { target: Target::Docker(id), generation: 1, coordinator: None, revision: Some(1), incarnation: Some("a".repeat(32)) }
     }
 
     #[test]
@@ -908,10 +962,23 @@ mod tests {
             assert!(send(id, 4 << 20));
         }
         assert!(!send('e', 1));
+        assert!(mailbox.scoped_event(Binding::default(), event::HELPERS, Value::Null, 4 << 20, || true));
         let batch = futures::executor::block_on(inbox.next_batch(1)).unwrap();
         assert!(!send('e', 1));
         drop(batch);
         assert!(send('e', 1));
+    }
+
+    #[test]
+    fn guest_output_has_a_shared_limit_and_never_uses_this_pc_allowance() {
+        let (mailbox, _inbox) = mailbox();
+        let held = ['a', 'b', 'c', 'd'].map(|id| mailbox.output_budget(&link(id).target).reserve(OutputBudget::BYTES).unwrap());
+        let next = mailbox.output_budget(&link('e').target);
+        assert!(next.reserve(1).is_none());
+        let native = mailbox.output_budget(&Target::ThisPc).reserve(OutputBudget::BYTES).unwrap();
+        drop(held);
+        assert!(next.reserve(OutputBudget::BYTES).is_some());
+        drop(native);
     }
 
     #[test]
@@ -929,17 +996,16 @@ mod tests {
     #[test]
     fn only_the_receiving_attachment_can_take_an_event() {
         let host: Arc<dyn Host> = crate::demo::FakeHost::new();
-        let scope = Attachment::capture(&host);
         let origin = host.binding();
-        assert!(scope.accepts(Some(&origin)));
+        assert!(Attachment::for_event(&host, Some(&origin)).is_some());
         for stale in [
             Binding { target: link('a').target, ..origin.clone() },
             Binding { generation: 1, ..origin.clone() },
-            Binding { epoch: 1, ..origin.clone() },
+            Binding { coordinator: Some(("c".repeat(32), 1)), ..origin.clone() },
             Binding { incarnation: Some("b".repeat(32)), ..origin.clone() },
             Binding { revision: Some(2), ..origin.clone() },
         ] {
-            assert!(!scope.accepts(Some(&stale)));
+            assert!(Attachment::for_event(&host, Some(&stale)).is_none());
         }
     }
 
@@ -953,7 +1019,9 @@ mod tests {
                 }
                 Message::Run(_) => ("run".into(), Value::Null),
                 Message::Request(_) => ("request".into(), Value::Null),
-                Message::Scoped { .. } | Message::Attachment(_) => panic!("not an ordinary event"),
+                Message::Scoped { .. } | Message::Attachment(..) | Message::Removed(_) | Message::Local(..) => {
+                    panic!("not an ordinary event")
+                }
             })
             .collect()
     }

@@ -8,9 +8,10 @@
 //! its scale (scale.rs) is applied from here as it changes.
 
 use crate::banner::Banner;
-use crate::board::Board;
+use crate::board::{Board, Panes};
 use crate::dialogs::DialogLayer;
 use crate::font::FAMILY;
+use crate::identity::Target;
 use crate::keys::{self, CONTEXT};
 use crate::kit::face;
 use crate::models::Models;
@@ -29,6 +30,7 @@ use gpui::{
 
 pub struct LunaWindow {
     models: Models,
+    pub(crate) hidden: std::collections::HashMap<Target, Panes>,
     pub(crate) title_bar: Entity<TitleBar>,
     pub(crate) banner: Entity<Banner>,
     pub(crate) sidebar: Entity<Sidebar>,
@@ -52,8 +54,15 @@ pub fn is_dark(appearance: WindowAppearance) -> bool {
 
 impl LunaWindow {
     pub fn new(models: Models, window: &mut Window, cx: &mut Context<Self>) -> LunaWindow {
+        let dialogs = cx.new(|cx| DialogLayer::new(models.clone(), window, cx));
+        Self::with_dialogs(models, dialogs, window, cx)
+    }
+
+    fn with_dialogs(models: Models, dialogs: Entity<DialogLayer>, window: &mut Window, cx: &mut Context<Self>) -> LunaWindow {
         let mut attachment = vec![cx.observe(&models.shell, |_, _, cx| cx.notify()), cx.observe(&models.workspace, |_, _, cx| cx.notify())];
-        window.focus(&models.home, cx);
+        if dialogs.read(cx).shown().is_none() {
+            window.focus(&models.home, cx);
+        }
         // "system" follows the window's appearance, which follows the
         // system's light or dark mode.
         let shell = models.shell.clone();
@@ -67,7 +76,9 @@ impl LunaWindow {
         // the moment a change made in the system's settings has most likely
         // just happened.
         scale::read_system();
-        attachment.push(cx.observe_in(&models.workspace, window, |this, _, window, cx| this.rescale(window, cx)));
+        attachment.push(
+            cx.observe_in(&crate::workspace::preferences(&models.workspace, cx), window, |this, _, window, cx| this.rescale(window, cx)),
+        );
         attachment.push(cx.observe_window_bounds(window, |this, window, cx| this.rescale(window, cx)));
         let shell = models.shell.clone();
         attachment.push(cx.observe_window_activation(window, move |this, window, cx| {
@@ -79,6 +90,7 @@ impl LunaWindow {
             }
         }));
         let mut this = LunaWindow {
+            hidden: Default::default(),
             title_bar: cx.new(|cx| TitleBar::new(models.clone(), cx)),
             banner: cx.new(|cx| Banner::new(models.clone(), cx)),
             sidebar: cx.new(|cx| Sidebar::new(models.clone(), cx)),
@@ -86,7 +98,7 @@ impl LunaWindow {
             orphans: cx.new(|cx| OrphanLine::new(models.clone(), cx)),
             status_bar: cx.new(|cx| StatusBar::new(models.clone(), cx)),
             panels: cx.new(|cx| PanelLayer::new(models.clone(), cx)),
-            dialogs: cx.new(|cx| DialogLayer::new(models.clone(), window, cx)),
+            dialogs,
             models,
             _attachment: attachment,
             #[cfg(feature = "shots")]
@@ -96,18 +108,30 @@ impl LunaWindow {
         this
     }
 
-    pub(crate) fn retarget(&mut self, models: Models, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn target(&self) -> Target {
+        self.models.host.binding().target
+    }
+
+    pub(crate) fn focus_board(&mut self, models: Models, window: &mut Window, cx: &mut Context<Self>) {
         let keeper = self.title_bar.read(cx).keeper.clone();
-        *self = Self::new(models, window, cx);
+        let mut hidden = std::mem::take(&mut self.hidden);
+        if self.models.host.attachment_current() {
+            hidden.insert(self.target(), self.board.update(cx, |b, cx| b.take_panes(cx)));
+        }
+        self.dialogs.update(cx, |layer, cx| layer.focus_board(models.clone(), cx));
+        *self = Self::with_dialogs(models, self.dialogs.clone(), window, cx);
+        if let Some(panes) = hidden.remove(&self.target()) {
+            self.board.update(cx, |b, cx| b.put_panes(panes, cx));
+        }
+        self.hidden = hidden;
         self.title_bar.update(cx, |bar, _| bar.keeper = keeper);
-        self.panels.update(cx, |p, cx| p.open(crate::panels::Panel::Settings, window, cx));
         cx.notify();
     }
 
     /// The window at the scale chosen times the system's text size, as far
     /// as its size has room for (`scale::fitted`).
     fn rescale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pct = self.models.workspace.read(cx).state.ui_scale;
+        let pct = crate::workspace::preferences(&self.models.workspace, cx).read(cx).state.ui_scale;
         let size = window.viewport_size();
         let wanted = scale::of(pct, scale::system());
         scale::apply(scale::fitted(wanted, (f32::from(size.width), f32::from(size.height))), window, cx);
@@ -115,7 +139,7 @@ impl LunaWindow {
 
     /// Ctrl+= / Ctrl+- (a step, `Some(up)`) and Ctrl+0 (`None`, 100%).
     fn zoom(&mut self, step: Option<bool>, cx: &mut Context<Self>) {
-        self.models.workspace.update(cx, |w, cx| {
+        crate::workspace::preferences(&self.models.workspace, cx).update(cx, |w, cx| {
             let pct = match step {
                 Some(up) => scale::step(w.state.ui_scale, up),
                 None => scale::DEFAULT,

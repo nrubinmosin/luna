@@ -106,10 +106,12 @@ pub enum MenuAt {
     Peek,
 }
 
+pub(crate) type Panes = HashMap<String, Entity<TermPane>>;
+
 pub struct Board {
     models: Models,
     /// Each chat's terminal, by chat id.
-    terms: HashMap<String, Entity<TermPane>>,
+    terms: Panes,
     /// Chats shown, the latest last.
     recent: Vec<String>,
     shown_last: HashSet<String>,
@@ -183,6 +185,23 @@ impl Board {
             repositories: HashMap::new(),
             menu_bar: Rc::default(),
         }
+    }
+
+    /// Switching targets keeps the visible PTYs and their parsers warm.
+    /// Drop any other cached terminals so hidden boards stay bounded.
+    pub(crate) fn take_panes(&mut self, cx: &mut Context<Self>) -> Panes {
+        self.drop_hidden(cx);
+        let panes = std::mem::take(&mut self.terms);
+        for term in panes.values() {
+            term.update(cx, |t, cx| t.set_shown(false, cx));
+        }
+        panes
+    }
+
+    pub(crate) fn put_panes(&mut self, panes: Panes, cx: &mut Context<Self>) {
+        self.terms = panes;
+        let state = self.workspace().read(cx).state.clone();
+        self.sync(&state, cx);
     }
 
     /// A new core: the terminals not shown are let go, not started again
