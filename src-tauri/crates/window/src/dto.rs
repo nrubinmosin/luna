@@ -7,6 +7,19 @@ use serde::{Deserialize, Serialize};
 mod properties;
 pub use properties::*;
 
+/// One stretch of PTY output up to a reattach, in the same UTF-8 byte
+/// offsets as output events, at the PTY size before the repaint nudge.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BacklogPart {
+    pub end: u64,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+/// Bound the extra work and wire size even for a session repeatedly
+/// moved between panes while it prints very little.
+pub const MAX_REATTACHES: usize = 128;
+
 /// The project directory shown when the person decides whether to grant trust.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

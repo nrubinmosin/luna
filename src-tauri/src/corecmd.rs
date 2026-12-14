@@ -252,7 +252,8 @@ pub fn dispatch_as(cmd: &str, args: Value, asker: Option<crate::agents::Window>,
             trust_folder: Option<luna_window::dto::ProjectTrust>),
         "write_session" => call!(res args, pty::write_session, id: String, data: String, reply: Option<bool>),
         "resize_session" => {
-            call!(res args, pty::resize_session, id: String, cols: u16, rows: u16, pixel_width: Option<u16>, pixel_height: Option<u16>)
+            call!(res args, pty::resize_session, id: String, cols: u16, rows: u16, pixel_width: Option<u16>, pixel_height: Option<u16>,
+                reattach: Option<[u64; 2]>)
         }
         "kill_session" => call!(wait res args, pty::kill_session, id: String),
         "kill_orphan" => call!(wait res args, pty::kill_orphan, id: String, start: pty::Start),

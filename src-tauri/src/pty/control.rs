@@ -159,14 +159,25 @@ impl Drop for KeyHold {
 /// Queued behind the keystrokes that preceded it and applied on the writer
 /// thread. A failure there is logged rather than returned: by the time it
 /// happens the caller has moved on, and it never looked at the result anyway.
-pub fn resize_session(id: String, cols: u16, rows: u16, pixel_width: Option<u16>, pixel_height: Option<u16>) -> Result<(), String> {
+pub fn resize_session(
+    id: String,
+    cols: u16,
+    rows: u16,
+    pixel_width: Option<u16>,
+    pixel_height: Option<u16>,
+    reattach: Option<[u64; 2]>,
+) -> Result<(), String> {
     let state = manager();
     let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
     let s = sessions.get(&id).ok_or("no such session")?;
     // The grid's size in pixels, as TIOCSWINSZ carries it on Unix (ConPTY
     // takes the cells only): the native window sends it, the page does not.
     let (pixel_width, pixel_height) = (pixel_width.unwrap_or(0), pixel_height.unwrap_or(0));
-    s.input_tx.send(Input::Resize(PtySize { rows, cols, pixel_width, pixel_height }))
+    s.input_tx.send(Input::Resize(PtySize { rows, cols, pixel_width, pixel_height }))?;
+    if let Some([_, end]) = reattach.filter(|[generation, _]| *generation == s.generation) {
+        s.sent.lock().unwrap_or_else(|e| e.into_inner()).nudged(end);
+    }
+    Ok(())
 }
 
 /// How long `taskkill` gets to end a tree before it is given up on: a process

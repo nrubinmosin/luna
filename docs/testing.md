@@ -164,10 +164,8 @@ Compose service with a labeled container and a relative own-work bind copies
 a nonce from one file to another. The project creates no network, image or
 named volume. Loss of the selected relay and a separate switch to This PC
 exercise the repainted CLI screen, target isolation, unchanged guest identities
-and further input. Reattach wipes the replayed screen before asking the CLI
-to paint again, as on This PC. The case records what happened to the seeded
-history markers without requiring them to survive. Keeping scrollback on
-reattach is tracked in [#172](https://github.com/nrubinmosin/luna/issues/172).
+and further input. Before the relay drops and after each reattach, both
+chats' seeded markers must be in scrollback and absent from the viewport.
 Both headless helpers finish once. Active work prevents an image update.
 After clean exits, update preserves the volume, both account
 sentinels, the repository and bind result, and allows a clean attachment.

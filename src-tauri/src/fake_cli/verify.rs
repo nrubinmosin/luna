@@ -480,7 +480,7 @@ pub(super) fn run() -> Result<()> {
         let main = chat(provider, account, cwd, None)?;
         let id = &main.0;
         let probe = pty::manager().probe(id).ok_or("fake CLI is not running")?;
-        pty::resize_session(id.clone(), 103, 37, None, None)?;
+        pty::resize_session(id.clone(), 103, 37, None, None, None)?;
         action(id, "size", "LUNA-FAKE-SIZE 37x103")?;
         action(id, "guard-inventory", "LUNA-FAKE-GUARD inventory absent")?;
         hook_reaches_hub(id, &heard)?;
