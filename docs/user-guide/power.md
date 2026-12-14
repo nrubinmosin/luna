@@ -43,12 +43,17 @@ not seen through the job.
 turn can leave it running for hours. Luna ignores an application and the
 processes it starts when counting work in a chat or helper's job. A Windows
 GUI executable qualifies even when hidden. So does a process seen owning a
-visible top-level window. A console program with only a tray icon cannot be
-identified by process ID that way. Uncertain ancestry counts as work.
+visible top-level window outside a console. A console program with only a
+tray icon cannot be identified by process ID that way. Uncertain ancestry
+counts as work.
 
-A console server started directly, such as `npm run dev` or a server left
-running with `nohup`, still counts. A server started **by the desktop app**
-goes with that app. A shell waiting for the app still counts. Claude Code's
+**Console work still counts in its own window.** This includes a build
+started with `Start-Process cargo build`, a server in `start cmd /k npm run dev`
+and a server left running with `nohup`. Luna also treats `pythonw`, `javaw`,
+`wscript`, `cscript`, `mshta` and Visual Studio (`devenv.exe /build`) as
+console work because they can run scripts or builds unattended.
+
+A server started **by the desktop app** goes with that app. A shell waiting for the app still counts. Claude Code's
 registry shells and Stop tasks and Codex's rollout shells still count under
 their own rules. Linux and macOS have no desktop app exception.
 
@@ -132,9 +137,12 @@ window is waited out again from the wake.
 - An agent asked to turn the PC off when done arms this same rule with
   `luna_power_set`, and cancels it with the action `cancel`. Arming takes a
   fresh look. The reply lists active sessions (`busy`), those waiting for a
-  person (`waitingForAPerson`) and each blocker’s phase, reason and process
-  names with IDs where known (`blockers`). The caller’s running turn appears
+  person (`waitingForAPerson`) and each blocker's phase, reason and process
+  names with IDs where known (`blockers`). The caller's running turn appears
   separately in `callerTurn`. Its background work stays on the list.
+  `admittedCalls` counts calls that may still start work. `pendingNotices`
+  says whether any notices still block the action. The test build reports
+  `dryRun: true` when it will only log the action.
 
 Deleting a chat or helper, or quitting Luna, ends what it left running,
 programs with a window of their own aside on Windows; off Windows, where nothing

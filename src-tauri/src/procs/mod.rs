@@ -414,19 +414,47 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_job_lists_a_process_with_a_console_window_of_its_own() {
-        use std::os::windows::process::CommandExt;
-        let c = std::process::Command::new("cmd")
-            .args(["/k", "ping -n 30 127.0.0.1 >nul"])
-            .creation_flags(0x0000_0010) // CREATE_NEW_CONSOLE
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            CreateProcessW, TerminateProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
+            STARTUPINFOW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        let mut command: Vec<u16> = "ping.exe -n 30 127.0.0.1\0".encode_utf16().collect();
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: SW_HIDE.0 as u16,
+            ..Default::default()
+        };
+        let mut child = PROCESS_INFORMATION::default();
+        // SAFETY: CreateProcessW receives a mutable terminated command, the
+        // startup flags hide the new console, and the two handles are ours.
+        unsafe {
+            CreateProcessW(
+                windows::core::PCWSTR::null(),
+                Some(windows::core::PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_NEW_CONSOLE,
+                None,
+                windows::core::PCWSTR::null(),
+                &startup,
+                &mut child,
+            )
             .unwrap();
-        let kids = testkit::Kids(vec![c]);
-        let job = testkit::job_of(&kids.0[0]);
-        let pid = kids.0[0].id();
-        assert!(listed(Some(&job), None).unwrap().iter().any(|(r, _)| r.pid == pid), "counted whether or not it shows a window");
+        }
+        let job = adopt(child.dwProcessId);
+        let work = job.as_ref().and_then(|job| Work::default().helper(job));
+        // SAFETY: reap our own child and release the two handles exactly once.
+        unsafe {
+            let _ = TerminateProcess(child.hProcess, 0);
+            let _ = WaitForSingleObject(child.hProcess, 3000);
+            let _ = CloseHandle(child.hThread);
+            let _ = CloseHandle(child.hProcess);
+        }
+        assert!(work.unwrap().iter().any(|(r, _)| r.pid == child.dwProcessId));
     }
 
     #[test]

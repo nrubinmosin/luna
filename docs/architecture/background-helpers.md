@@ -465,8 +465,15 @@ Each helper has one job for its life. Every turn's process joins it.
 On Windows `procs::Work` observes the job during turns and excludes desktop
 apps and their descendants at turn end, between turns, on reopening a
 kept job and after a stop. A fallback walk uses the same rule. A new
-core rebuilds the history from what it can still verify. Cleanup and
-handoff use raw membership. The Unix keeper has no such exclusion.
+core rebuilds the history from what it can still verify. A fallback walk
+can retire only on a fresh snapshot after the turn ends. Job footers
+snapshot the helper's job handle and turn count, read the processes outside
+the registry lock and validate both before delivering the notice.
+
+A hidden desktop app alone can be idle for power. Raw job occupancy
+still prevents automatic deletion and promotion, and keeps the helper
+eligible for an explicit stop. Cleanup and handoff use raw membership.
+The Unix keeper has no such exclusion.
 
 Between turns each remaining worker (`Leftover`, by name, pid and start)
 counts as a shell in `life_of`. It holds the PC awake and a power-off back,

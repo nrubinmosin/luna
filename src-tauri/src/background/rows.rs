@@ -222,8 +222,9 @@ pub fn waits_on_background(id: &str) -> Option<Waiting> {
 /// itself is the running turn, separate from the work it started.
 pub(crate) fn running_processes(id: &str) -> Vec<String> {
     let registry = lock();
-    let Some(run) = registry.entries.get(id).and_then(|e| e.run.as_ref()) else { return Vec::new() };
-    run.watched.iter().filter(|l| Some(l.pid) != run.pid).map(Leftover::label).collect()
+    let Some(e) = registry.entries.get(id) else { return Vec::new() };
+    let Some(run) = &e.run else { return Vec::new() };
+    run.watched.iter().filter(|l| Some(l.pid) != run.pid).map(Leftover::label).chain(e.outside_names.iter().cloned()).collect()
 }
 
 /// What the window needs to make a helper a chat of the person's own. No parent:
@@ -266,7 +267,7 @@ pub fn background_promote_as(id: String, opening: Option<String>) -> Result<Prom
         }
         // Its job goes with the entry, and what is still in it would run on
         // with nobody counting it for the machine or ending it.
-        if e.left_running || e.ending_left {
+        if e.occupied() || e.ending_left {
             return Err("what its turns left is still running; stop it first, or open it once that is over".into());
         }
         // Taken up after a core that did not end its turn (`unsure`): its CLI may
@@ -608,6 +609,10 @@ fn read_span(path: &std::path::Path, from: u64, to: u64) -> Vec<u8> {
 pub(super) fn life_of(e: &Entry) -> crate::activity::Life {
     use crate::activity::{Background, Life, Outcome, Phase};
     let left = e.run.is_none() && e.left_running;
+    let mut names: Vec<_> = if left { e.left.iter().map(Leftover::label).collect() } else { Vec::new() };
+    if e.run.is_none() {
+        names.extend(e.outside_names.iter().cloned());
+    }
     let phase = match &e.run {
         Some(_) if !e.held.is_empty() => Phase::Asking,
         Some(_) => Phase::Running,
@@ -625,8 +630,8 @@ pub(super) fn life_of(e: &Entry) -> crate::activity::Life {
         background: Background {
             // One read as left that a stop is still ending, or one not yet
             // looked at by name, is there all the same.
-            shells: if left { e.left.len().max(1) as u32 } else { 0 },
-            names: if left { e.left.iter().map(Leftover::label).collect() } else { Vec::new() },
+            shells: names.len().max(usize::from(left)) as u32,
+            names,
             unlisted: e.run.is_none() && (e.left_unlisted || !e.outside.is_empty()),
             ..Default::default()
         },
@@ -730,25 +735,30 @@ pub(crate) fn lives_on(desktop: &crate::procs::Desktop) -> Vec<(String, crate::a
             _ => {}
         }
     }
-    let outside: Vec<_> = lock()
-        .entries
-        .iter_mut()
-        .filter(|(_, e)| (cfg!(windows) || e.run.is_none()) && !e.outside.is_empty())
-        .map(|(id, e)| (id.clone(), walks(e)))
-        .collect();
-    for (id, turns) in outside {
-        let reads = read_walks(desktop, turns);
-        if let Some(e) = lock().entries.get_mut(&id).filter(|e| e.run.is_none()) {
-            moved |= see_outside(e, reads);
-        }
-    }
+    refresh_outside(desktop, &mut moved);
     if moved {
-        // What a job holds changing is activity, a process that came and went
-        // between two reads included only if a read saw it.
         crate::activity::touch();
         changed();
     }
     lock().entries.iter().map(|(id, e)| (id.clone(), life_of(e))).collect()
+}
+
+fn refresh_outside(desktop: &crate::procs::Desktop, moved: &mut bool) {
+    let outside: Vec<_> = lock()
+        .entries
+        .iter_mut()
+        .filter(|(_, e)| (cfg!(windows) || e.run.is_none()) && !e.outside.is_empty())
+        .map(|(id, e)| (id.clone(), e.turns_ended, e.run.as_ref().map(|run| run.claim), walks(e)))
+        .collect();
+    // Only a snapshot taken after observing the turn end can retire a
+    // walk. An active turn can record app ancestry and worker names.
+    let after_turns = crate::procs::Desktop::default();
+    for (id, ended, claim, turns) in outside {
+        let reads = read_walks(if claim.is_none() { &after_turns } else { desktop }, turns);
+        if let Some(e) = lock().entries.get_mut(&id).filter(|e| e.turns_ended == ended && e.run.as_ref().map(|run| run.claim) == claim) {
+            *moved |= see_outside(e, reads);
+        }
+    }
 }
 
 type Walks = Vec<((u32, u64), crate::procs::Work)>;
@@ -769,13 +779,19 @@ pub(super) fn read_walks(
 /// or with something there, stays not known. Whether any went.
 pub(super) fn see_outside(e: &mut Entry, reads: Vec<((u32, u64), Option<Vec<(crate::procs::ProcRead, String)>>)>) -> bool {
     let before = e.outside.len();
+    let mut names = Vec::new();
     for (turn, read) in reads {
-        if read.is_some_and(|left| left.is_empty()) {
+        let Some(left) = read else { continue };
+        if left.is_empty() && e.run.is_none() {
             e.outside.retain(|t| *t != turn);
             e.walks.remove(&turn);
+        } else if e.outside.contains(&turn) {
+            names.extend(left_of(left).iter().map(Leftover::label));
         }
     }
-    e.outside.len() != before
+    let changed = e.outside.len() != before || e.outside_names != names;
+    e.outside_names = names;
+    changed
 }
 
 #[cfg(test)]
@@ -895,11 +911,38 @@ mod tests {
         assert!(l.background.unlisted && l.active(), "{l:?}");
         assert!(!see_outside(e, vec![((4242, 1_000), None)]), "a walk that could not be made says nothing");
         let shell = (crate::procs::ProcRead { pid: 4300, started_ms: 2_000 }, "node.exe".to_string());
-        assert!(!see_outside(e, vec![((4242, 1_000), Some(vec![shell]))]));
+        assert!(see_outside(e, vec![((4242, 1_000), Some(vec![shell]))]));
+        assert_eq!(life_of(e).background.names, ["node.exe (pid 4300)"]);
         assert!(life_of(e).active(), "something of it still runs");
         assert!(see_outside(e, vec![((4242, 1_000), Some(Vec::new()))]));
         assert!(!life_of(e).active(), "nothing of it left");
         r.entries.remove("outside-1");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fallback_retirement_uses_a_snapshot_after_the_turn_ended() {
+        use crate::procs::testkit::{idler, isolated, Kids};
+        if !isolated("background::rows::tests::fallback_retirement_uses_a_snapshot_after_the_turn_ended") {
+            return;
+        }
+        let id = "outside-server";
+        let pid = std::process::id();
+        let mut e = entry(Provider::Codex);
+        e.outside.push((pid, 0));
+        e.run = Some(Run::claimed(Some(pid), 0));
+        lock().entries.insert(id.into(), e);
+        let early = crate::procs::Desktop::default();
+        let mut moved = false;
+        refresh_outside(&early, &mut moved);
+        let kids = Kids(vec![idler(30)]);
+        test_turn_ended(id);
+        refresh_outside(&early, &mut moved);
+        let e = lock().entries.remove(id).unwrap();
+        assert_eq!(e.outside, [(pid, 0)]);
+        let life = life_of(&e);
+        assert!(life.active());
+        assert_eq!(life.background.names[0].to_ascii_lowercase(), format!("ping.exe (pid {})", kids.0[0].id()));
     }
 
     #[test]

@@ -769,6 +769,7 @@ pub(super) fn taken_up(mut s: Saved) -> Entry {
         left_unlisted: false,
         work: Default::default(),
         walks: Default::default(),
+        outside_names: Vec::new(),
         #[cfg(not(windows))]
         outside: Vec::new(),
         #[cfg(windows)]

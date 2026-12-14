@@ -176,8 +176,13 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   group or session, and what carries the session's mark (`LUNA_JOB`, set on a
   chat's CLI at its spawn as on a helper's turns: `keeper::marked`).
 - **Windows desktop apps in chats and helpers.** `procs/work.rs` excludes
-  GUI images (PE32 or PE32+ Subsystem 2), visible top-level window owners
-  and their descendants from the job evidence and its activity signature.
+  GUI images (PE32 or PE32+ Subsystem 2), owners of visible non-console
+  top-level windows and their descendants from the job evidence and its
+  activity signature. `ConsoleWindowClass` and `PseudoConsoleWindow` can
+  belong to the client. A console build or server in its own window still
+  counts. `pythonw`, `javaw`, `wscript`, `cscript`, `mshta` and `devenv.exe`
+  with `/build` cannot start an excluded tree. An unreadable Visual Studio
+  command line also leaves it counted.
   This keeps changes among an app's workers from resetting quiet time.
   The CLI root and furniture cannot seed a tree. The filter leaves CLI
   reports, raw membership, cleanup and handoff alone. Linux and macOS
@@ -188,7 +193,9 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   identities across reads, including during turns. A hidden app or a worker
   whose parent exited stays recognized. For a newly seen child of a departed
   parent the pinned handle must confirm the birth falls within the parent's
-  lifetime. The next successful walk drops departed identities. Respawn
+  lifetime. Only a successful walk covering the current births drops
+  departed identities. An exited process missed in a read is skipped.
+  A live process whose identity cannot be read leaves the job unknown. Respawn
   starts fresh. A launcher missed between reads or a broken chain leaves
   uncertain work counted. Unreadable images are retried and a tray icon
   alone cannot identify a console process by PID.
@@ -207,8 +214,10 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   `background.unlisted`, and so is a turn whose process could not be put in
   the job (`procs::adopt` or, on Windows, `join` refused: `Entry::outside`),
   from its end until a walk below its CLI by parent links, of processes born
-  since the turn began, finds nothing left (`procs::Work::below`; off Windows
-  there is no such walk, and it stays not known). On Windows the next core
+  since the turn began, finds nothing left. Only a snapshot taken after
+  observing that turn end can settle the walk. The arming reply lists
+  verified workers even while the walk remains outstanding. Off Windows
+  there is no such walk, and it stays unknown. On Windows the next core
   reopens a job kept by the one that left, and reads what it holds right away.
   Work seen out with the previous core's tie, by `stop_all`, or by the job
   keeper is known gone. It stays so through later cores until the next turn.

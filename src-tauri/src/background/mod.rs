@@ -183,6 +183,7 @@ struct Entry {
     left_running: bool,
     work: crate::procs::Work,
     walks: HashMap<(u32, u64), crate::procs::Work>,
+    outside_names: Vec<String>,
     /// Its job would not list when last looked at between turns: what its
     /// turns left is not known, and its record counts that as active.
     left_unlisted: bool,
@@ -268,6 +269,16 @@ impl Entry {
 }
 
 impl Entry {
+    /// A desktop app may be idle for power yet still be affected by
+    /// stopping, deleting or giving away the job.
+    fn occupied(&self) -> bool {
+        #[cfg(windows)]
+        if self.job.as_ref().is_some_and(|job| job.occupied()) {
+            return true;
+        }
+        self.left_running
+    }
+
     /// Something has it held between turns: no turn starts until it lets go.
     fn held_back(&self) -> bool {
         self.promoting || self.deleting

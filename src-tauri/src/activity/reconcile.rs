@@ -59,6 +59,23 @@ struct Read {
 }
 
 impl Read {
+    fn read_job(
+        &mut self,
+        p: &crate::pty::ActivityProbe,
+        desktop: &crate::procs::Desktop,
+        furniture: &std::collections::HashSet<crate::procs::ProcRead>,
+        first: Option<u64>,
+        turned: bool,
+    ) {
+        let first = first.or_else(|| self.rollout.as_ref()?.first_started_ms);
+        let turning = turned || self.sees_turn();
+        // Before the first turn collect the CLI's furniture unfiltered. It
+        // must never become an application root for a later turn's commands.
+        self.job = self.work.read(desktop, p.job.as_deref(), p.pid, |proc| {
+            turning && !furniture.contains(proc) && first.is_none_or(|at| proc.started_ms >= at)
+        });
+    }
+
     fn sees_turn(&self) -> bool {
         self.rollout.as_ref().is_some_and(|r| r.working || r.completed > 0 || r.first_started_ms.is_some())
             || matches!(self.registry, Some((Turn::Busy | Turn::Waiting, _, _)))
@@ -87,26 +104,17 @@ fn read_on(p: &crate::pty::ActivityProbe, desktop: &crate::procs::Desktop) -> Re
             Read { rollout, agents: crate::codex::session::children_at_work(&live), dialog, ..Default::default() }
         }
     };
-    let (work, furniture, first, turned) = {
-        let st = state().lock().unwrap_or_else(|e| e.into_inner());
-        let t = st.tracks.get(&p.id);
-        let same = t.filter(|t| t.spawned_at_ms == 0 || t.spawned_at_ms == p.spawned_at_ms);
-        let furniture = t.filter(|t| t.spawned_at_ms == p.spawned_at_ms || t.furnished_for == p.spawned_at_ms);
-        (
-            same.map(|t| t.work.clone()).unwrap_or_default(),
-            furniture.map(|t| t.furniture.clone()).unwrap_or_default(),
-            same.and_then(|t| t.first_turn_ms),
-            same.is_some_and(|t| t.turned),
-        )
-    };
-    let first = first.or_else(|| r.rollout.as_ref()?.first_started_ms);
-    let turning = turned || r.sees_turn();
-    // Before the first turn collect the CLI's furniture unfiltered. It
-    // must never become an application root for a later turn's commands.
-    r.job = work.read(desktop, p.job.as_deref(), p.pid, |proc| {
-        turning && !furniture.contains(proc) && first.is_none_or(|at| proc.started_ms >= at)
-    });
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
+    let t = st.tracks.get(&p.id);
+    let same = t.filter(|t| t.spawned_at_ms == 0 || t.spawned_at_ms == p.spawned_at_ms);
+    let furniture = t.filter(|t| t.spawned_at_ms == p.spawned_at_ms || t.furnished_for == p.spawned_at_ms);
+    let work = same.map(|t| t.work.clone()).unwrap_or_default();
+    let furniture = furniture.map(|t| t.furniture.clone()).unwrap_or_default();
+    let first = same.and_then(|t| t.first_turn_ms);
+    let turned = same.is_some_and(|t| t.turned);
+    drop(st);
     r.work = work;
+    r.read_job(p, desktop, &furniture, first, turned);
     r
 }
 
@@ -455,14 +463,14 @@ pub(crate) fn after_turn_for_test(provider: Provider, job: std::sync::Arc<crate:
     };
     let mut t = Track::default();
     let mut sample = |running: bool, at| {
-        let job = t.work.read(&Default::default(), p.job.as_deref(), None, |_| true);
-        let mut r = Read { job, work: t.work.clone(), ..Default::default() };
+        let mut r = Read { work: t.work.clone(), ..Default::default() };
         match provider {
             Provider::Claude => r.registry = Some((if running { Turn::Busy } else { Turn::Idle }, Some(at), 0)),
             Provider::Codex => {
                 r.rollout = Some(RolloutRead { seen_turn: true, working: running, completed: u32::from(!running), ..Default::default() })
             }
         }
+        r.read_job(&p, &Default::default(), &t.furniture, t.first_turn_ms, t.turned);
         take(&mut t, &p, r, at)
     };
     assert!(sample(true, 1000));
@@ -1027,6 +1035,27 @@ mod tests {
         let fresh = Read { job: Some(vec![proc(40, 60, "node.exe")]), ..Default::default() };
         take(&mut t, &again, fresh, 2_000);
         assert!(!t.turned && t.furniture.contains(&crate::procs::ProcRead { pid: 40, started_ms: 60 }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gui_furniture_is_captured_before_the_first_turn_and_never_seeds_an_app() {
+        use crate::procs::testkit::{job_of, suspended_gui, Kids};
+        let kids = Kids(vec![suspended_gui(), suspended_gui()]);
+        let job = job_of(&kids.0[0]);
+        let mut p = probe("rc-app-first", Provider::Codex);
+        p.job = Some(job.clone());
+        let mut t = Track::default();
+        let mut before = Read::default();
+        before.read_job(&p, &Default::default(), &t.furniture, t.first_turn_ms, t.turned);
+        take(&mut t, &p, before, 1000);
+        assert!(t.furniture.iter().any(|p| p.pid == kids.0[0].id()));
+        assert!(crate::procs::join(&job, kids.0[1].id()));
+        let mut after = codex_read(RolloutRead { completed: 1, first_started_ms: Some(1100), ..Default::default() });
+        after.read_job(&p, &Default::default(), &t.furniture, t.first_turn_ms, t.turned);
+        assert_eq!(after.job.as_ref().unwrap().len(), 1);
+        assert_eq!(after.job.as_ref().unwrap()[0].0.pid, kids.0[0].id());
+        assert_eq!(fold(&mut t, &p, after, 2000).status(), "idle");
     }
 
     #[cfg(windows)]

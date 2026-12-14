@@ -38,6 +38,11 @@ impl Drop for Job {
 }
 
 impl Job {
+    /// A fast raw occupancy check for destructive operations. Unknown is occupied.
+    pub(crate) fn occupied(&self) -> bool {
+        !keep::active(self.0).is_ok_and(|count| count == 0)
+    }
+
     /// Closes another copy without changing the job's limits for its owner.
     pub fn close_handle(self) {
         let handle = self.0;
@@ -309,6 +314,36 @@ impl Pin {
         times.is_ok() && filetime_to_unix_ms(c) <= birth && birth <= filetime_to_unix_ms(x)
     }
 
+    /// Only Visual Studio needs its command line checked. The OS returns
+    /// a UNICODE_STRING followed by the string in our output buffer.
+    pub(super) fn visual_studio_build(&self) -> Option<bool> {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtQueryInformationProcess(process: HANDLE, class: u32, buffer: *mut std::ffi::c_void, size: u32, used: *mut u32) -> i32;
+        }
+        const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+        const CAPACITY: usize = 65536 + 2 * size_of::<usize>();
+        let mut buf = vec![0usize; CAPACITY / size_of::<usize>()];
+        let size = CAPACITY as u32;
+        let mut used = 0;
+        // SAFETY: this pin owns the process and buf is pointer-aligned and
+        // writable for size bytes. Never dereference the returned address.
+        let status =
+            unsafe { NtQueryInformationProcess(self.0?, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr().cast(), size, &mut used) };
+        if status < 0 || used > size {
+            return None;
+        }
+        let start = buf[1].checked_sub(buf.as_ptr() as usize)?;
+        let len = buf[0] & 0xffff;
+        if start < 2 * size_of::<usize>() || start.checked_add(len)? > used as usize || (start | len) & 1 != 0 || len == 0 {
+            return None;
+        }
+        // SAFETY: start and len are even byte counts within the initialized buffer.
+        let words = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(start / 2), len / 2) };
+        let command = String::from_utf16(words).ok()?;
+        Some(command.replace('"', "").split_ascii_whitespace().any(|arg| arg.eq_ignore_ascii_case("/build")))
+    }
+
     pub(super) fn gui(&self) -> Option<bool> {
         let file = std::fs::File::open(image(self.0?)?).ok()?;
         super::work::gui_image(file)
@@ -346,27 +381,61 @@ fn end_checked(pid: u32, started_ms: u64, job: Option<&Job>) -> bool {
 
 /// The pids that own a visible top-level window.
 pub fn windowed() -> Option<std::collections::HashSet<u32>> {
+    visible_owners(false)
+}
+
+/// Classic console windows can be attributed to their client process.
+/// Keep those windows for cleanup, but never classify a build by them.
+pub(super) fn app_windows() -> Option<std::collections::HashSet<u32>> {
+    visible_owners(true)
+}
+
+fn console_class(class: &str) -> bool {
+    matches!(class, "ConsoleWindowClass" | "PseudoConsoleWindow")
+}
+
+#[test]
+fn console_windows_do_not_identify_applications() {
+    assert!(console_class("ConsoleWindowClass"));
+    assert!(console_class("PseudoConsoleWindow"));
+    assert!(!console_class("Chrome_WidgetWin_1"));
+}
+
+fn visible_owners(apps_only: bool) -> Option<std::collections::HashSet<u32>> {
     use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    struct Owners {
+        apps_only: bool,
+        pids: std::collections::HashSet<u32>,
+    }
     unsafe extern "system" fn each(hwnd: HWND, out: LPARAM) -> windows::core::BOOL {
         // SAFETY: `out` is the set passed below, alive for the whole
         // synchronous enumeration.
         unsafe {
             if IsWindowVisible(hwnd).as_bool() {
+                let owners = &mut *(out.0 as *mut Owners);
+                if owners.apps_only {
+                    let mut class = [0; 256];
+                    let n = GetClassNameW(hwnd, &mut class);
+                    if n <= 0 || console_class(&String::from_utf16_lossy(&class[..n as usize])) {
+                        return windows::core::BOOL(1);
+                    }
+                }
                 let mut pid = 0u32;
                 if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 {
                     return windows::core::BOOL(0);
                 }
-                (*(out.0 as *mut std::collections::HashSet<u32>)).insert(pid);
+                owners.pids.insert(pid);
             }
         }
         windows::core::BOOL(1)
     }
-    let mut out = std::collections::HashSet::new();
+    let mut out = Owners { apps_only, pids: Default::default() };
     // SAFETY: the callback only writes into `out`, which outlives the call.
     unsafe {
         EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize)).ok()?;
     }
-    Some(out)
+    Some(out.pids)
 }
 
 /// (pid, parent pid) of every process now.
@@ -435,9 +504,9 @@ pub fn list(job: &Job) -> Option<Vec<(super::ProcRead, String)>> {
 pub(super) fn list_for_exit(job: &Job, cli: u32) -> Option<Vec<(super::ProcRead, String)>> {
     let mut all = Vec::new();
     for pid in members(job)?.into_iter().filter(|pid| *pid != cli) {
-        match read_named(pid) {
+        match read_process(pid, true) {
             Some((process, name)) => all.push((process, name.unwrap_or_else(|| format!("pid {pid}")))),
-            None if !members(job)?.contains(&pid) => {}
+            None if confirmed_exit(pid) || !members(job)?.contains(&pid) => {}
             None => return None,
         }
     }
@@ -467,15 +536,24 @@ fn named(pids: Vec<u32>) -> Vec<(super::ProcRead, String)> {
 /// `read`, with the process's image file name (its last path component) when
 /// that reads too.
 fn read_named(pid: u32) -> Option<(super::ProcRead, Option<String>)> {
+    read_process(pid, false)
+}
+
+fn read_process(pid: u32, live_only: bool) -> Option<(super::ProcRead, Option<String>)> {
     // SAFETY: a process handle opened and closed here; out-params are plain
     // stack structs, and the name's buffer and length go as a pair.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let (mut c, mut x, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
         let times = GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u);
+        let mut code = 0;
+        let exited = live_only && GetExitCodeProcess(h, &mut code).is_ok() && code != 259;
         let image = image(h);
         let _ = CloseHandle(h);
         times.ok()?;
+        if exited {
+            return None;
+        }
         let name = image.and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()));
         Some((super::ProcRead { pid, started_ms: filetime_to_unix_ms(c) }, name.filter(|n| !n.is_empty())))
     }
@@ -484,23 +562,52 @@ fn read_named(pid: u32) -> Option<(super::ProcRead, Option<String>)> {
 fn image(h: HANDLE) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let mut buf = vec![0u16; 1024];
-    let mut len = buf.len() as u32;
-    // SAFETY: the caller holds the process open and len gives the buffer size in WCHARs.
-    unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).ok()? };
-    Some(std::ffi::OsString::from_wide(&buf[..len as usize]).into())
+    loop {
+        let mut len = buf.len() as u32;
+        // SAFETY: the caller holds the process open and len gives the buffer size in WCHARs.
+        let result = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len) };
+        match result {
+            Ok(()) => return Some(std::ffi::OsString::from_wide(&buf[..len as usize]).into()),
+            Err(e)
+                if buf.len() < 32768
+                    && e.code() == windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER.0) =>
+            {
+                buf.resize(buf.len() * 2, 0)
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Only a missing pid or an explicit exit code proves a failed read was
+/// a process that went away. Access denied and other failures stay unknown.
+fn confirmed_exit(pid: u32) -> bool {
+    // SAFETY: the handle is closed once and code lives through the query.
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => {
+                let mut code = 0;
+                let exited = GetExitCodeProcess(h, &mut code).is_ok() && code != 259;
+                let _ = CloseHandle(h);
+                exited
+            }
+            Err(e) => e.code() == windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0),
+        }
+    }
 }
 
 /// A fallback read shares the same parent snapshot as GUI classification.
 /// An unreadable identity makes the walk uncertain, never empty.
 pub(super) fn walk(root: u32, edges: &[(u32, u32)]) -> Option<Vec<(super::ProcRead, String)>> {
-    descendants(root, edges)
-        .into_iter()
-        .skip(1)
-        .map(|pid| {
-            let (p, name) = read_named(pid)?;
-            Some((p, name.unwrap_or_else(|| format!("pid {pid}"))))
-        })
-        .collect()
+    let mut all = Vec::new();
+    for pid in descendants(root, edges).into_iter().skip(1) {
+        match read_process(pid, true) {
+            Some((p, name)) => all.push((p, name.unwrap_or_else(|| format!("pid {pid}")))),
+            None if confirmed_exit(pid) => {}
+            None => return None,
+        }
+    }
+    Some(all)
 }
 
 fn descendants(root: u32, edges: &[(u32, u32)]) -> Vec<u32> {

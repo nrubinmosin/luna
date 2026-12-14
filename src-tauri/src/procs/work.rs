@@ -76,6 +76,18 @@ impl Work {
     }
 }
 
+/// These GUI images also run scripts and builds without an interactive
+/// desktop. Treat them like console programs even if they show a window.
+#[cfg(any(windows, test))]
+fn batch_host(name: &str, visual_studio_build: impl FnOnce() -> Option<bool>) -> bool {
+    let name = name.to_ascii_lowercase();
+    match name.strip_suffix(".exe").unwrap_or(&name) {
+        "pythonw" | "javaw" | "wscript" | "cscript" | "mshta" => true,
+        "devenv" => visual_studio_build().unwrap_or(true),
+        _ => false,
+    }
+}
+
 #[cfg(windows)]
 impl History {
     fn filter(&mut self, desktop: &Desktop, all: &mut Processes, eligible: impl Fn(&ProcRead) -> bool) {
@@ -86,16 +98,20 @@ impl History {
             return;
         }
         let now = crate::throttle::now_ms;
-        let (at, windows) = desktop.windows.get_or_init(|| (now(), imp::windowed().unwrap_or_default()));
+        let (at, windows) = desktop.windows.get_or_init(|| (now(), imp::app_windows().unwrap_or_default()));
         self.console.retain(|p| candidates.contains(p));
         let mut seeds = HashSet::new();
         let mut pins = HashMap::new();
-        for p in &candidates {
+        for (p, name) in all.iter().filter(|(p, _)| candidates.contains(p)) {
             if self.apps.contains_key(p) {
                 seeds.insert(p.pid);
                 continue;
             }
             let Some(pin) = super::Pin::verified(*p) else { continue };
+            if batch_host(name, || pin.visual_studio_build()) {
+                pins.insert(*p, pin);
+                continue;
+            }
             if p.started_ms < *at && windows.contains(&p.pid) {
                 seeds.insert(p.pid);
             } else if !self.console.contains(p) {
@@ -115,10 +131,13 @@ impl History {
         // Keep a previous parent's handle until the next successful walk.
         // Windows cannot reuse its pid while pinned. An exited parent can
         // therefore still vouch for a child first seen on this pass.
-        let mut complete = true;
+        let mut complete = reads.len() == candidates.len();
         if seeds.len() < reads.len() && (!seeds.is_empty() || !self.apps.is_empty()) {
             let (at, edges) = desktop.edges.get_or_init(|| (now(), imp::parents()));
             if let Some(edges) = edges {
+                // A snapshot shared with an earlier job may predate a new
+                // child. Its parent must still be pinned for the next walk.
+                complete &= reads.iter().all(|p| p.started_ms < *at);
                 let births: HashMap<_, _> = reads.iter().map(|p| (p.pid, p.started_ms)).collect();
                 let mut departed = HashMap::new();
                 for (p, pin) in self.apps.iter().filter(|(p, _)| !births.contains_key(&p.pid)) {
@@ -172,6 +191,17 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn batch_hosts_are_work_even_with_gui_images() {
+        for name in ["PythonW.exe", "javaw", "wscript.exe", "cscript", "mshta.exe"] {
+            assert!(batch_host(name, || panic!("only query Visual Studio")));
+        }
+        assert!(batch_host("devenv.exe", || Some(true)));
+        assert!(batch_host("devenv.exe", || None));
+        assert!(!batch_host("devenv.exe", || Some(false)));
+        assert!(!batch_host("Docker Desktop.exe", || None));
+    }
+
+    #[test]
     fn only_a_readable_gui_header_identifies_an_app() {
         let mut bytes = vec![0u8; 64 + 24 + 70];
         let read = |b: &[u8]| gui_image(Cursor::new(b));
@@ -214,12 +244,29 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn console_runner_still_counts_with_a_gui_child() {
+        use crate::procs::testkit::{isolated, suspended_gui, Kids};
+        if !isolated("procs::work::tests::console_runner_still_counts_with_a_gui_child") {
+            return;
+        }
+        let pid = std::process::id();
+        let job = crate::procs::adopt(pid).unwrap();
+        let kids = Kids(vec![suspended_gui()]);
+        assert!(crate::procs::left_in(&job).unwrap().iter().any(|(p, _)| p.pid == kids.0[0].id()));
+        let left = Work::default().helper(&job).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].0.pid, pid);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn hidden_window_and_exited_parent_are_remembered_only_by_verified_identity() {
         use crate::procs::testkit::{idler, Kids};
         let mut kids = Kids(vec![idler(30), idler(30)]);
         let process = |pid| ProcRead { pid, started_ms: super::super::started_of(pid).unwrap() };
         let parent = process(kids.0[0].id());
         let child = process(kids.0[1].id());
+        assert_eq!(super::super::Pin::verified(parent).unwrap().visual_studio_build(), Some(false));
         let parent_read = || vec![(parent, "launcher.exe".into())];
         let desktop = |visible: bool| Desktop {
             windows: (u64::MAX, if visible { [parent.pid].into() } else { HashSet::new() }).into(),
@@ -236,7 +283,12 @@ mod tests {
         assert!(all.is_empty(), "now hidden");
         kids.0[0].kill().unwrap();
         kids.0[0].wait().unwrap();
+        let stale_edges = [(parent.pid, child.pid)];
+        assert!(super::super::imp::walk(child.pid, &stale_edges).unwrap().is_empty(), "exited between snapshot and walk");
         all = vec![(child, "server.exe".into())];
+        let stale = Desktop { edges: (child.started_ms, Some(Vec::new())).into(), ..desktop(false) };
+        history.filter(&stale, &mut all, |_| true);
+        assert_eq!(all.len(), 1, "too early to tell");
         history.filter(&desktop(false), &mut all, |_| true);
         assert!(all.is_empty(), "child discovered after exit");
         all = vec![(child, "server.exe".into())];
