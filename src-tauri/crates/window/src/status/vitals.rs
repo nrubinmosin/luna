@@ -267,7 +267,7 @@ pub struct Vitals {
     /// Each account path's generation, moved on when an account goes from
     /// it or is made at it (`set_accounts`, `forget_usage`): an answer asked
     /// under another is not that account's (`take_usage`).
-    usage_gen: HashMap<String, u64>,
+    usage_gen: HashMap<crate::identity::Qualified<String>, u64>,
     /// The accounts have been listed once: one that comes into the list
     /// after is one made while the window runs (`Usage::made`).
     listed_once: bool,
@@ -748,7 +748,7 @@ impl Vitals {
         let now: Vec<String> = listed.iter().map(|(_, _, path)| path.clone()).collect();
         let moved: Vec<&String> = was.iter().filter(|p| !now.contains(*p)).chain(now.iter().filter(|p| !was.contains(*p))).collect();
         for path in moved {
-            *self.usage_gen.entry(path.clone()).or_default() += 1;
+            *self.usage_gen.entry(self.host.binding().qualify(path.clone())).or_default() += 1;
         }
         let mut accounts: Vec<Usage> = Vec::new();
         for (provider, name, path) in &listed {
@@ -842,14 +842,14 @@ impl Vitals {
     /// The generation of `path` now, which an answer asked now is taken
     /// under (`take_usage`).
     pub fn usage_gen(&self, path: &str) -> u64 {
-        self.usage_gen.get(path).copied().unwrap_or(0)
+        self.usage_gen.get(&self.host.binding().qualify(path.to_owned())).copied().unwrap_or(0)
     }
 
     /// An account just made at `path`: what was kept of one that had the path
     /// before (deleted, and the list not read again between) is not its own,
     /// nor is an answer asked for that one still on its way.
     pub fn forget_usage(&mut self, path: &str, cx: &mut Context<Self>) {
-        *self.usage_gen.entry(path.to_owned()).or_default() += 1;
+        *self.usage_gen.entry(self.host.binding().qualify(path.to_owned())).or_default() += 1;
         let Some(a) = self.accounts.iter_mut().find(|a| a.path == path) else { return };
         *a = Usage { made: true, ..Usage::new(a.provider, a.name.clone(), a.path.clone()) };
         self.notify(cx);
@@ -860,7 +860,7 @@ impl Vitals {
     /// endpoint's own wait after a 429, in seconds. One asked before the
     /// account went from the path or was made at it again is dropped.
     fn take_usage(&mut self, scope: &Attachment, path: &str, generation: u64, round: Option<Round>, cx: &mut Context<Self>) -> u64 {
-        if generation != self.usage_gen(path) || scope.ensure_current().is_err() {
+        if generation != self.usage_gen(path) || !scope.same(&Attachment::capture(&self.host)) || scope.ensure_current().is_err() {
             return 0;
         }
         let wait = round.as_ref().and_then(|r| r.rate_limited).unwrap_or(0);

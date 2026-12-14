@@ -97,8 +97,27 @@ hello checks its revision, exact app version, core fingerprint, flavor,
 platform and environment ID before either side sends session work.
 Reconnection repeats the same checks, then uses the existing pane
 attachment and backlog. It does not install or replace the guest core.
-Docker guard questions belong to the selected environment and their
-answers go back only on the relay that delivered them.
+The shared `identity::Target` is `ThisPc` or `Docker(EnvironmentId)`.
+The registry generates that ID independently of the environment name.
+An attachment binds its target, selection generation, core process
+incarnation and connection revision. This PC additionally checks its native
+epoch and uses the connection serial as its revision. The selection still
+holds one host at a time. Output routes, helper openings and account
+usage generations qualify their local keys by target. Each connection
+owns its pending requests. Ordinary This PC reads issued during startup
+wait for a connection. The worker returns the binding of the connection
+that took the request with its reply. The UI rejects the reply if the
+connection changed before delivery, even on a same-process rejoin.
+The window applies the same build and elevation checks to a core
+discovered after launch as to one already running.
+
+The reader stamps events from the receiving link. The window checks that
+binding before delivery and checks calls at dispatch and completion.
+Picker results, New chat trust and Docker guard questions retain their
+original attachment through delays, including time queued behind a dialog.
+A guard answer goes back only on the relay that delivered the question.
+Registry operations and workspace persistence bind to the target even
+when its link is down. The installer keeps its own confirmed core hold.
 
 ## The crate and its host
 
@@ -129,12 +148,31 @@ there in batches of 64 at most, each in one update, and after a full batch
 lets the thread's other work (input, frames) run before the next: a burst
 cannot hold up the window or the heartbeat's ping.
 
+Core readers share an aggregate allowance of 1,024 events and 16 MiB
+of wire data. Each target has at most 256 events and 4 MiB outstanding,
+including any batch already taken for delivery. Each target has at most
+one turn pending, even across repeated reconnects. A retired reader's
+turn counts against the batch limit and sends any replacement to the
+back of the inbox behind its attachment and state messages. Every reader
+exit, including EOF and event overflow, releases that binding's queued
+events before retry. Other readers keep their events. A replacement can
+enqueue events while the window is stalled.
+The workspace refreshes helpers and worktree removals on every new
+connection, even if the core process stayed up. Host-generated link
+state can still announce the loss. Closing the inbox clears its queues.
+
 A session's output does not come through the inbox at all. The terminal
 routes each session to an `OutputSink` (`Host::route_output`): the host hands
 every `pty://output` chunk to it on the thread that read it from the core
-(native.rs `Outputs`), the sink feeds the pane's parser on a thread of the
-pane's own, and the pane has the window draw once it has parsed. While no
-sink is routed, `pty://output` is not even serialized.
+(native.rs `Outputs`). Each target has a separate allowance of 256 MiB
+and 65,536 live pieces across its panes, the capacity of sixteen full
+parsers. A piece keeps its reservation through backlog alignment and
+parsing or until discarded, including across reselection. On This PC
+and in guests, a full output budget drops the chunk and records it in
+the pane's usual drop notice. The reader and other panes stay connected.
+The sink feeds the pane's parser on its own thread and the pane requests
+a redraw after parsing. While no sink is routed, `pty://output` is not
+even serialized.
 
 luna_lib is the host (`src/native.rs`):
 

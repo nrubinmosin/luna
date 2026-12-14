@@ -156,7 +156,7 @@ impl Driver {
                 }
                 let image_id = engine.select_image(image)?;
                 let record = EnvironmentRecord {
-                    id: EnvironmentId::fresh(),
+                    id: crate::environments::fresh_id(),
                     name,
                     engine_id: engine.id.clone(),
                     volume,
@@ -910,7 +910,7 @@ mod tests {
         let name = EnvironmentName::try_from(name.to_owned()).unwrap();
         Entry {
             record: EnvironmentRecord {
-                id: EnvironmentId::fresh(),
+                id: crate::environments::fresh_id(),
                 volume: name.volume(),
                 name,
                 engine_id: "desktop-1".into(),

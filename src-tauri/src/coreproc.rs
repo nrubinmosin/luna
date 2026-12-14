@@ -257,6 +257,7 @@ fn run(probe: bool) {
     }
 
     let found = Discovery {
+        incarnation: Some(ipc::incarnation()),
         pid: std::process::id(),
         created_ms: crate::procs::created_ms(std::process::id()).unwrap_or(0),
         #[cfg(target_os = "linux")]

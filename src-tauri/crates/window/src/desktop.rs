@@ -98,7 +98,7 @@ pub struct Notice {
 /// Display-time authority for a toast to open its chat.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToastClick {
-    pub generation: u64,
+    pub origin: crate::identity::Binding,
     pub chat_id: Option<String>,
 }
 
@@ -112,11 +112,11 @@ impl ToastClick {
         }
     }
 
-    pub fn open_chat(self, inbox: &crate::host::Mailbox, current: impl Fn(u64) -> bool + Send + 'static) -> bool {
-        let Some(chat_id) = self.chat_id.filter(|_| current(self.generation)) else {
+    pub fn open_chat(self, inbox: &crate::host::Mailbox, current: impl Fn(&crate::identity::Binding) -> bool + Send + 'static) -> bool {
+        let Some(chat_id) = self.chat_id.filter(|_| current(&self.origin)) else {
             return false;
         };
-        inbox.trusted_scoped_event(event::OPEN_CHAT, serde_json::json!({ "chatId": chat_id }), move || current(self.generation))
+        inbox.trusted_scoped_event(event::OPEN_CHAT, serde_json::json!({ "chatId": chat_id }), move || current(&self.origin))
     }
 }
 

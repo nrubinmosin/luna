@@ -15,6 +15,8 @@ type Responder = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 
 #[derive(Default)]
 pub struct FakeHost {
+    #[cfg(test)]
+    pub(crate) target: Mutex<crate::identity::Target>,
     session_paths: Mutex<crate::SessionPaths>,
     revision: Mutex<Option<u64>>,
     answers: Mutex<HashMap<String, Value>>,
@@ -127,24 +129,29 @@ impl FakeHost {
     /// at `offset`.
     pub fn output_at(&self, session: &str, data: &[u8], offset: Option<u64>) -> bool {
         let sink = self.outputs.lock().unwrap().get(session).cloned();
-        sink.is_some_and(|s| s.bytes_at(data, offset, self.attachment_revision()))
+        sink.is_some_and(|s| s.bytes_at(data, offset, self.binding().revision))
     }
 }
 
 impl Host for FakeHost {
-    fn attachment_revision(&self) -> Option<u64> {
-        *self.revision.lock().unwrap()
+    fn binding(&self) -> crate::identity::Binding {
+        crate::identity::Binding {
+            #[cfg(test)]
+            target: self.target.lock().unwrap().clone(),
+            revision: *self.revision.lock().unwrap(),
+            ..Default::default()
+        }
     }
 
-    fn call_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Answer {
-        if self.attachment_revision() != revision {
+    fn call_bound(&self, binding: &crate::identity::Binding, cmd: &str, args: Value) -> Answer {
+        if self.binding() != *binding {
             return Box::pin(async { Err(crate::host::Attachment::CHANGED.into()) });
         }
         self.call(cmd, args)
     }
 
-    fn send_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Result<(), String> {
-        if self.attachment_revision() != revision {
+    fn send_bound(&self, binding: &crate::identity::Binding, cmd: &str, args: Value) -> Result<(), String> {
+        if self.binding() != *binding {
             return Err(crate::host::Attachment::CHANGED.into());
         }
         self.send(cmd, args)

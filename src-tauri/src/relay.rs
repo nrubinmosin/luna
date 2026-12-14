@@ -1035,6 +1035,7 @@ mod linux {
 
         fn discovery(pid: u32) -> Discovery {
             Discovery {
+                incarnation: None,
                 pid,
                 created_ms: 0,
                 start_ticks: crate::procs::started_of(pid),

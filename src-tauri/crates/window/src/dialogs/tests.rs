@@ -223,6 +223,31 @@ fn docker_approval_needs_an_explicit_click_for_the_displayed_command(cx: &mut Te
 }
 
 #[gpui::test]
+#[cfg(debug_assertions)]
+fn a_queued_guard_question_does_not_take_the_link_at_display_time(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.reconnect(1));
+    d.new_chat();
+    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
+    d.settle();
+    d.host.reconnect(2);
+    d.escape();
+    assert_eq!(d.name(), None);
+    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_guard_answer_cannot_follow_a_reconnect(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.reconnect(1));
+    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
+    d.settle();
+    assert_eq!(d.name(), Some("docker-guard"));
+    d.host.reconnect(2);
+    d.click("docker-guard-allow");
+    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
+}
+
+#[gpui::test]
 fn ctrl_n_opens_the_dialog_on_what_the_accounts_settings_say(cx: &mut TestAppContext) {
     let mut d = open(cx);
     assert_eq!(d.name(), None);

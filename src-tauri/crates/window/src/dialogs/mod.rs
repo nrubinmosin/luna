@@ -158,7 +158,7 @@ pub struct DialogLayer {
     /// The chat the Delete up asks about.
     deleting: Option<String>,
     window: gpui::AnyWindowHandle,
-    docker_asks: std::collections::VecDeque<(std::time::Instant, docker_guard::Ask)>,
+    docker_asks: std::collections::VecDeque<(std::time::Instant, docker_guard::Ask, crate::host::Attachment)>,
 }
 
 /// The window's layer, for whoever opens a dialog from outside its views.
@@ -272,10 +272,10 @@ impl DialogLayer {
         if self.open.is_some() {
             return;
         }
-        while let Some((at, ask)) = self.docker_asks.pop_front() {
-            if at.elapsed() < std::time::Duration::from_secs(90) {
+        while let Some((at, ask, scope)) = self.docker_asks.pop_front() {
+            if scope.ensure_current().is_ok() && at.elapsed() < std::time::Duration::from_secs(90) {
                 let (models, layer) = (self.models.clone(), cx.weak_entity());
-                let view = cx.new(|_| docker_guard::View::new(models, layer, ask));
+                let view = cx.new(|_| docker_guard::View::new(models, layer, ask, scope));
                 self.show(Dialog::DockerGuard(view), window, cx);
                 break;
             }
@@ -335,7 +335,7 @@ pub(crate) fn valid_docker_ask(payload: &serde_json::Value) -> bool {
     <docker_guard::Ask as serde::Deserialize>::deserialize(payload).is_ok_and(|ask| ask.valid_wire())
 }
 
-pub(crate) fn docker_ask(payload: serde_json::Value, cx: &mut App) {
+pub(crate) fn docker_ask(payload: serde_json::Value, scope: crate::host::Attachment, cx: &mut App) {
     let Ok(ask) = serde_json::from_value::<docker_guard::Ask>(payload) else { return };
     if !ask.bounded() {
         return;
@@ -344,8 +344,8 @@ pub(crate) fn docker_ask(payload: serde_json::Value, cx: &mut App) {
     let handle = layer.read(cx).window;
     let _ = handle.update(cx, |_, window, cx| {
         layer.update(cx, |l, cx| {
-            if l.docker_asks.len() < 32 {
-                l.docker_asks.push_back((std::time::Instant::now(), ask));
+            if l.docker_asks.len() < 32 && scope.same(&crate::host::Attachment::capture(&l.models.host)) {
+                l.docker_asks.push_back((std::time::Instant::now(), ask, scope));
                 l.next_docker_ask(window, cx);
             }
         });
@@ -596,7 +596,11 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                     )
                 }),
                 "docker-guard" => layer.update(cx, |l, cx| {
-                    l.docker_asks.push_back((std::time::Instant::now(), docker_guard::sample()));
+                    l.docker_asks.push_back((
+                        std::time::Instant::now(),
+                        docker_guard::sample(),
+                        crate::host::Attachment::capture(&l.models.host),
+                    ));
                     l.next_docker_ask(window, cx);
                 }),
                 _ => layer.update(cx, |l, cx| l.close(window, cx)),

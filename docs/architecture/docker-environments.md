@@ -104,6 +104,26 @@ The caller owns the long-lived relay, including its handshake deadline
 and reaping. The relay checks the local core's OS peer identity inside
 the guest. No host listener or archive extraction is involved.
 
+Each native or guest core generates a random 128-bit `incarnation` once
+per process and includes it in `core.json` and every Welcome. It is
+public. The kernel boot ID can be common to many guest processes.
+The native hello cross-checks discovery. Older builds without the field
+remain readable for replacement. UI relays require a valid incarnation
+alongside the expected guest identity. Only the inspected relay supplies
+the target. A payload cannot route a frame, and the guard environment
+must agree with that relay.
+
+The window checks the target, attachment generation, incarnation and
+connection revision again on delivery. A reconnect invalidates outstanding
+questions even when it finds the same process. The relay shares the
+[window's budgets](native-window.md#the-crate-and-its-host) with other
+readers, with separate allowances per target for events and PTY output.
+Every reader exit, including EOF and event overflow, clears that exact
+binding's queued events before the relay's single retry. The replacement
+shares the target's one pending turn. PTY overflow counts the lost bytes
+in the affected pane and leaves the relay connected. The window still
+selects one target at a time.
+
 ## Image update and core refresh
 
 The host resolves the signed offer again at the time of the request. The

@@ -11,11 +11,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-#[derive(Clone, PartialEq, Eq)]
-enum CoreTarget {
-    ThisPc,
-    Docker(EnvironmentId),
-}
+use luna_window::identity::Target as CoreTarget;
 
 struct Selected {
     target: CoreTarget,
@@ -43,15 +39,22 @@ pub(super) fn current(generation: u64) -> bool {
     selected().generation == generation
 }
 
+pub(super) fn attached(binding: &luna_window::identity::Binding) -> bool {
+    let s = selected();
+    s.generation == binding.generation
+        && s.target == binding.target
+        && match &s.target {
+            CoreTarget::ThisPc => corelink::native_epoch() == binding.epoch,
+            CoreTarget::Docker(_) => binding.revision.is_some(),
+        }
+}
+
 pub(super) fn native_selected() -> bool {
     selected().target == CoreTarget::ThisPc
 }
 
 pub(super) fn notification_click(inbox: &Mailbox, click: luna_window::desktop::ToastClick) {
-    click.open_chat(inbox, |generation| {
-        let s = selected();
-        s.target == CoreTarget::ThisPc && s.generation == generation
-    });
+    click.open_chat(inbox, |origin| attached(origin) && corelink::native_binding(origin.generation, corelink::native_epoch()) == *origin);
 }
 
 pub(super) fn enabled() -> bool {
@@ -94,6 +97,8 @@ fn dispatch_with(available: impl FnOnce() -> bool, generation: u64, name: &str, 
 
 #[test]
 fn lifecycle_rejects_stale_requests_and_the_selected_target_even_without_a_link() {
+    // Serialize the temporary selection with native startup tests.
+    let _turn = corelink::test_link::TestLink::new();
     let id = EnvironmentId::try_from("a".repeat(32)).unwrap();
     struct Restore(CoreTarget);
     impl Drop for Restore {
@@ -470,8 +475,8 @@ fn select_for(generation: u64, args: Value) -> Result<Value, String> {
         let link = GuestLink::new(id.clone());
         let request = link.clone();
         let send = link.clone();
-        let revision = link.clone();
-        let outputs = Arc::new(Outputs::default());
+        let binding = link.clone();
+        let outputs = Arc::new(Outputs::new(inbox, CoreTarget::Docker(id.clone())));
         let guest_id = Arc::<str>::from(id.as_str());
         (
             id,
@@ -479,9 +484,9 @@ fn select_for(generation: u64, args: Value) -> Result<Value, String> {
             super::target::Guest {
                 id: guest_id,
                 generation,
-                revision: Arc::new(move || revision.revision_for_call()),
-                request: Arc::new(move |revision, cmd, args, wait| request.request(revision, cmd, args, wait)),
-                send: Arc::new(move |revision, cmd, args| send.send(revision, cmd, args)),
+                binding: Arc::new(move || binding.binding(generation)),
+                request: Arc::new(move |origin, cmd, args, wait| request.request(origin, cmd, args, wait)),
+                send: Arc::new(move |origin, cmd, args| send.send(origin, cmd, args)),
                 outputs,
             },
         )
@@ -498,20 +503,25 @@ fn select_for(generation: u64, args: Value) -> Result<Value, String> {
     if let Some((_, link, guest)) = guest {
         let inbox = inbox.clone();
         let read_link = link.clone();
-        link.start(Arc::new(move |revision, name, payload, bytes| {
-            if !current(generation) || !read_link.is_current(revision) {
-                return false;
-            }
-            if name == event::PTY_OUTPUT {
-                guest.outputs.feed_at(&payload, Some(revision));
-                return true;
-            }
-            let link = read_link.clone();
-            if name == event::CORE_STATE {
-                return inbox.attachment_state(payload, move || current(generation) && link.is_current(revision));
-            }
-            inbox.scoped_event(name, payload, bytes, move || current(generation) && link.is_current(revision))
-        }));
+        link.start(
+            generation,
+            inbox.clone(),
+            Arc::new(move |revision, name, payload, bytes| {
+                let origin = read_link.binding(generation);
+                if !attached(&origin) || !read_link.is_current(revision) {
+                    return false;
+                }
+                if name == event::PTY_OUTPUT {
+                    guest.outputs.feed_at(&payload, &origin);
+                    return true;
+                }
+                let link = read_link.clone();
+                if name == event::CORE_STATE {
+                    return inbox.attachment_state(payload, move || current(generation) && link.is_current(revision));
+                }
+                inbox.scoped_event(origin, name, payload, bytes, move || link.is_current(revision))
+            }),
+        );
     } else {
         corelink::resume_native();
     }
@@ -526,27 +536,60 @@ pub(super) fn guest_state(generation: u64) -> Result<Value, String> {
 
 pub(super) fn native_outputs(generation: u64) -> Option<Arc<Outputs>> {
     let mut s = selected();
-    (s.generation == generation && s.target == CoreTarget::ThisPc).then(|| s.outputs.get_or_insert_with(Default::default).clone())
+    let inbox = INBOX.get()?;
+    (s.generation == generation && s.target == CoreTarget::ThisPc)
+        .then(|| s.outputs.get_or_insert_with(|| Arc::new(Outputs::new(inbox, CoreTarget::ThisPc))).clone())
 }
 
-pub(super) fn native_event(revision: u64, connection: Option<u64>, name: &str, payload: Value) {
+pub(crate) fn native_state(revision: u64, payload: Value) {
     let s = selected();
     if s.target != CoreTarget::ThisPc || corelink::core_state().revision != revision {
         return;
     }
     #[cfg(test)]
-    crate::emit::record_for_test(name, payload.clone());
-    let Some(inbox) = INBOX.get() else { return };
-    if name == event::PTY_OUTPUT {
-        if let Some(outputs) = &s.outputs {
-            outputs.feed_at(&payload, connection);
-        }
-    } else if event::wants(name) {
+    crate::emit::record_for_test(event::CORE_STATE, payload.clone());
+    if let Some(inbox) = INBOX.get() {
         let generation = s.generation;
         drop(s);
-        let current = move || current(generation) && corelink::core_state().revision == revision;
-        let _ = inbox.native_event((generation, revision), name, payload, current);
+        inbox.native_event((generation, revision), event::CORE_STATE, payload, move || {
+            current(generation) && corelink::core_state().revision == revision
+        });
     }
+}
+
+pub(crate) fn native_reader(serial: u64, epoch: u64) -> Option<(Mailbox, super::Binding)> {
+    let generation = selected().generation;
+    let origin = corelink::native_binding(generation, epoch);
+    (attached(&origin) && origin.revision == Some(serial)).then_some((INBOX.get()?.clone(), origin))
+}
+
+pub(crate) fn native_event(reader: &(Mailbox, super::Binding), revision: u64, name: &str, payload: Value, bytes: usize) -> bool {
+    let (inbox, origin) = reader;
+    let generation = origin.generation;
+    let s = selected();
+    if s.target != CoreTarget::ThisPc
+        || s.generation != generation
+        || corelink::native_epoch() != origin.epoch
+        || corelink::core_state().revision != revision
+    {
+        return true;
+    }
+    let outputs = s.outputs.clone();
+    drop(s);
+    if corelink::native_binding(generation, origin.epoch) != *origin {
+        return true;
+    }
+    #[cfg(test)]
+    crate::emit::record_for_test(name, payload.clone());
+    if name == event::PTY_OUTPUT {
+        if let Some(out) = outputs {
+            out.feed_at(&payload, origin);
+        }
+        return true;
+    }
+    !event::wants(name)
+        || inbox
+            .scoped_event(origin.clone(), name, payload, bytes, move || current(generation) && corelink::core_state().revision == revision)
 }
 
 pub(super) fn close_guest() {

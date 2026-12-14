@@ -270,14 +270,19 @@ pub(crate) fn deliver(models: &Models, message: Message, cx: &mut App) {
     match message {
         Message::Run(f) => f(),
         Message::Event { name, payload } => on_event(models, &name, payload, cx),
-        Message::Scoped { name, payload, current, _reservation } => {
-            if models.host.attachment_current() && current() {
-                on_event(models, &name, payload, cx);
+        Message::Scoped { origin, name, payload, current, _reservation } => {
+            let scope = crate::host::Attachment::capture(&models.host);
+            if current() && scope.accepts(origin.as_ref()) {
+                if name == event::DOCKER_GUARD_ASK {
+                    crate::dialogs::docker_ask(payload, scope, cx);
+                } else {
+                    on_event(models, &name, payload, cx);
+                }
             }
         }
         Message::Request(request) => crate::desktop::on_request(request, &*models.host, cx),
         // The inbox hands these out as the event they stand for.
-        Message::Latest(_) | Message::TrustedLatest(_) | Message::Attachment(_) => {}
+        Message::Skipped | Message::Ready(..) | Message::Latest(_) | Message::TrustedLatest(_) | Message::Attachment(_) => {}
     }
 }
 
@@ -324,7 +329,7 @@ pub(crate) struct InputRefused {
 /// the desktop's side of the window (desktop.rs).
 pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
     match name {
-        event::DOCKER_GUARD_ASK => crate::dialogs::docker_ask(payload, cx),
+        event::DOCKER_GUARD_ASK => crate::dialogs::docker_ask(payload, crate::host::Attachment::capture(&models.host), cx),
         event::CORE_STATE => match serde_json::from_value::<CoreState>(payload) {
             Ok(link) => models.core.update(cx, |c, cx| c.take(link, cx)),
             Err(e) => log::warn!("{name}: {e}"),

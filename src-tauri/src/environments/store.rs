@@ -229,7 +229,7 @@ mod tests {
         assert!(Store::snapshot(root.path()).unwrap().is_empty());
         let mut writer = Store::open(root.path()).unwrap();
         let name = super::super::EnvironmentName::try_from("work".to_owned()).unwrap();
-        let id = super::super::EnvironmentId::fresh();
+        let id = super::super::fresh_id();
         let digest = format!("sha256:{}", "a".repeat(64));
         writer.entries.push(Entry {
             record: EnvironmentRecord {

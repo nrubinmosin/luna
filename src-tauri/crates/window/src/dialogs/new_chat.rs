@@ -100,6 +100,7 @@ struct Check {
 }
 
 pub struct NewChat {
+    origin: Attachment,
     models: Models,
     layer: WeakEntity<DialogLayer>,
     /// The folder the dialog was opened on, offered even if only an agent
@@ -153,6 +154,7 @@ impl NewChat {
         let (worktree, tools) = models.workspace.read(cx).start_in(&start);
         let account = models.workspace.read(cx).new_chat_account(last.as_ref());
         let mut dialog = NewChat {
+            origin: Attachment::capture(&models.host),
             models,
             layer,
             also: folder,
@@ -254,7 +256,7 @@ impl NewChat {
             cx.notify();
             return;
         };
-        let host = Attachment::capture(&self.models.host);
+        let host = self.origin.clone();
         let key = self.key();
         let draft = self.draft_key();
         let models_asked = self.models_for != account.path;
@@ -590,21 +592,33 @@ impl NewChat {
     }
 
     pub fn tick_trust(&mut self, cx: &mut Context<Self>) {
-        self.ticked = (!self.trust_it()).then(|| (self.key(), self.trust_project().cloned(), Attachment::capture(&self.models.host)));
+        self.ticked = (!self.trust_it()).then(|| (self.key(), self.trust_project().cloned(), self.origin.clone()));
         cx.notify();
     }
 
     pub(super) fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = Attachment::capture(&self.models.host);
-        if target.session_paths().is_guest() {
-            if self.browser.take().is_none() {
-                let browser = cx.new(|cx| crate::guest_folders::Browser::new(self.models.clone(), &self.folder, window, cx));
-                let sub = cx.subscribe(&browser, |v, _, picked: &crate::guest_folders::Picked, cx| {
-                    v.browser = None;
-                    v.picked(&picked.0, cx);
-                });
-                self.browser = Some((browser, sub));
+        if self.browser.take().is_some() {
+            cx.notify();
+            return;
+        }
+        // An explicit new browse after reconnect starts with fresh
+        // choices, including trust, even if the same folder is listed.
+        if self.origin.ensure_current().is_err() {
+            if !self.models.host.attachment_current() || self.creating {
+                return;
             }
+            *self = Self::new(self.models.clone(), self.layer.clone(), None, cx);
+        }
+        let target = self.origin.clone();
+        if target.session_paths().is_guest() {
+            let browser = cx.new(|cx| crate::guest_folders::Browser::new(self.models.clone(), &self.folder, window, cx));
+            let sub = cx.subscribe(&browser, |v, _, picked: &crate::guest_folders::Picked, cx| {
+                v.browser = None;
+                if v.origin.ensure_current().is_ok() {
+                    v.picked(&picked.0, cx);
+                }
+            });
+            self.browser = Some((browser, sub));
             cx.notify();
             return;
         }
@@ -690,7 +704,8 @@ impl NewChat {
     }
 
     pub fn can_create(&self) -> bool {
-        !self.folder.is_empty()
+        self.origin.ensure_current().is_ok()
+            && !self.folder.is_empty()
             && self.account.is_some()
             && self.trusted().is_some()
             && !self.trust_needed()
@@ -742,7 +757,7 @@ impl NewChat {
         make.default_mode = self.uses_default_mode();
         make.worktree = self.worktree_on();
         make.tools = self.tools;
-        let host = Attachment::capture(&self.models.host);
+        let host = self.origin.clone();
         if self.trust_it() && self.ticked.as_ref().is_some_and(|(_, _, consent)| consent.same(&host)) {
             make.trust = make.account.provider == Provider::Claude;
             make.codex_trust = self.trust_project().cloned();

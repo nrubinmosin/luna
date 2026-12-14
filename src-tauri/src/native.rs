@@ -38,6 +38,7 @@ mod state_file;
 mod target;
 
 use crate::corecmd::{self, Lane};
+use luna_window::identity::{Binding, Qualified, Target};
 use luna_window::{Answer, Host, Mailbox, OutputSink, ThemePref};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -91,6 +92,10 @@ fn core_restart(args: Value) -> Result<Value, String> {
 
 /// Answers one of the window's commands. Blocks for as long as it takes.
 pub(crate) fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
+    dispatch_on(cmd, args, None)
+}
+
+fn dispatch_on(cmd: &str, args: Value, selected: Option<&mut Binding>) -> Result<Value, String> {
     if environments::handles(cmd) {
         return environments::dispatch_selected(cmd, args).expect("known environment command");
     }
@@ -99,12 +104,12 @@ pub(crate) fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
         // and asks again: its request is given up then too, so a core that
         // stopped answering piles up no threads behind it.
         Some(Lane::Call) if cmd == luna_window::cmd::SESSIONS_META => {
-            crate::corelink::request_within(cmd.to_owned(), args, Some(luna_window::workspace::POLL_TIMEOUT))
+            crate::corelink::request_within(cmd.to_owned(), args, Some(luna_window::workspace::POLL_TIMEOUT), selected)
         }
         // The same for the status bar's look at the orphans, given up after
         // `SCAN_TIMEOUT`.
         Some(Lane::Call) if cmd == luna_window::status::cmd::ORPHAN_SESSIONS => {
-            crate::corelink::request_within(cmd.to_owned(), args, Some(luna_window::status::SCAN_TIMEOUT))
+            crate::corelink::request_within(cmd.to_owned(), args, Some(luna_window::status::SCAN_TIMEOUT), selected)
         }
         // An update's stop of the sessions answers with the core that
         // stopped them, which the install is then held to, and is asked
@@ -112,9 +117,9 @@ pub(crate) fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
         // ends that.
         Some(Lane::Call) if cmd == luna_window::status::cmd::STOP_ALL_SESSIONS => crate::corelink::stop_all_sessions(cmd.to_owned(), args),
         Some(Lane::Call) if cmd == luna_window::status::cmd::UPDATE_CALLED_OFF => crate::corelink::call_off_update(cmd.to_owned(), args),
-        Some(Lane::Call) => {
-            panels::adapt_core_call(&panels::drafts_for(None), cmd, args, |args| crate::corelink::request(cmd.to_owned(), args))
-        }
+        Some(Lane::Call) => panels::adapt_core_call(&panels::drafts_for(None), cmd, args, |args| {
+            crate::corelink::request_within(cmd.to_owned(), args, None, selected)
+        }),
         Some(Lane::Send) => Err(format!("{cmd} is sent, not called")),
         None => match OWN.iter().chain(panels::OWN).chain(dialogs::OWN).find(|(c, _)| *c == cmd) {
             Some((_, f)) => f(args),
@@ -132,7 +137,7 @@ pub(crate) struct NativeHost {
 
 impl Host for NativeHost {
     fn call(&self, cmd: &str, args: Value) -> Answer {
-        let revision = self.attachment_revision();
+        let binding = self.binding();
         // These commands address the selected target, not its connection.
         // In particular This PC must cancel an attach even during hello.
         let target_local = environments::handles(cmd) || matches!(cmd, "core_state" | "window_state" | "flush_window_state");
@@ -140,18 +145,21 @@ impl Host for NativeHost {
         // It intentionally rejoins that core if its connection goes away.
         let binds = !target_local
             && (self.guest.is_some()
-                || (revision.is_some() && corecmd::lane(cmd).is_some() && !matches!(cmd, "stop_all_sessions" | "update_called_off")));
-        self.call_on(revision, binds, cmd, args)
+                || cmd == "write_account_config_checked"
+                || (binding.revision.is_some()
+                    && corecmd::lane(cmd).is_some()
+                    && !matches!(cmd, "stop_all_sessions" | "update_called_off")));
+        self.call_on(binding, binds, cmd, args)
     }
 
-    fn call_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Answer {
-        self.call_on(revision, true, cmd, args)
+    fn call_bound(&self, binding: &Binding, cmd: &str, args: Value) -> Answer {
+        self.call_on(binding.clone(), !environments::handles(cmd), cmd, args)
     }
 
-    fn attachment_revision(&self) -> Option<u64> {
+    fn binding(&self) -> Binding {
         match &self.guest {
-            Some(guest) => Some((guest.revision)()),
-            None => crate::corelink::native_connection(),
+            Some(guest) => (guest.binding)(),
+            None => crate::corelink::native_binding(self.generation, self.epoch),
         }
     }
 
@@ -177,12 +185,12 @@ impl Host for NativeHost {
     }
 
     fn send(&self, cmd: &str, args: Value) -> Result<(), String> {
-        let revision = self.attachment_revision();
-        self.send_on(revision, cmd != "save_window_state" && (self.guest.is_some() || corecmd::lane(cmd).is_some()), cmd, args)
+        let binding = self.binding();
+        self.send_on(&binding, cmd != "save_window_state" && (self.guest.is_some() || corecmd::lane(cmd).is_some()), cmd, args)
     }
 
-    fn send_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Result<(), String> {
-        self.send_on(revision, true, cmd, args)
+    fn send_bound(&self, binding: &Binding, cmd: &str, args: Value) -> Result<(), String> {
+        self.send_on(binding, true, cmd, args)
     }
 
     fn session_paths(&self) -> luna_window::SessionPaths {
@@ -204,7 +212,7 @@ impl Host for NativeHost {
     }
 
     fn attachment_current(&self) -> bool {
-        environments::current(self.generation)
+        environments::attached(&self.binding())
     }
 
     fn offers_environments(&self) -> bool {
@@ -213,23 +221,35 @@ impl Host for NativeHost {
 }
 
 impl NativeHost {
-    fn call_on(&self, revision: Option<u64>, bound: bool, cmd: &str, args: Value) -> Answer {
+    fn call_on(&self, binding: Binding, bound: bool, cmd: &str, args: Value) -> Answer {
         let what = cmd.to_owned();
         let host = self.clone();
-        off_thread(cmd, move || {
+        let receiver = self.clone();
+        let mut expected = binding.clone();
+        let switching = cmd == "environment_select";
+        let revision = binding.revision;
+        let work = move |selected: &mut Binding| {
             host.check_current()?;
+            if !host.binding().same_target(&binding) {
+                return Err("the core attachment changed".into());
+            }
             if environments::handles(&what) {
                 return environments::dispatch(host.generation, &what, args).expect("known environment command");
             }
-            if bound && host.attachment_revision() != revision {
+            if bound && host.binding() != binding {
                 return Err("the core attachment changed".into());
             }
             if let Some(guest) = &host.guest {
+                // A start or answer cannot borrow a future hello. The
+                // workspace asks for its initial reads again on "up".
+                if binding.incarnation.is_none() && (corecmd::lane(&what).is_some() || what == "write_account_config_checked") {
+                    return Err("the environment core is not connected".into());
+                }
                 return match what.as_str() {
                     "core_state" => environments::guest_state(host.generation),
                     _ => match environments::workspace_call(&guest.id, host.generation, &what) {
                         Some(answer) => answer,
-                        None => guest.call(revision.ok_or("no originating relay")?, &what, args, dispatch),
+                        None => guest.call(&binding, &what, args, dispatch),
                     },
                 };
             }
@@ -241,29 +261,46 @@ impl NativeHost {
             if target::guard(&what).is_err() && corecmd::lane(&what).is_none() {
                 let _action = environments::ACTION.lock().unwrap_or_else(|e| e.into_inner());
                 host.check_current()?;
-                if bound && host.attachment_revision() != revision {
+                if bound && host.binding() != binding {
                     return Err("the core attachment changed".into());
                 }
                 return crate::corelink::for_native_attachment(host.epoch, bound.then_some(revision), || dispatch(&what, args));
             }
-            crate::corelink::for_native_attachment(host.epoch, bound.then_some(revision), || dispatch(&what, args))
+            crate::corelink::for_native_attachment(host.epoch, bound.then_some(revision), || {
+                dispatch_on(&what, args, (!bound).then_some(selected))
+            })
+        };
+        let answer = off_thread(cmd, move || {
+            let result = work(&mut expected);
+            Ok((expected, result))
+        });
+        Box::pin(async move {
+            let (expected, result) = answer.await?;
+            if !switching {
+                receiver.check_current()?;
+                // A startup read acquires its connection on the worker.
+                let acquired = revision.is_none() && expected.revision.is_some();
+                if (bound || acquired) && receiver.binding() != expected {
+                    return Err("the core attachment changed".into());
+                }
+            }
+            result
         })
     }
 
-    fn send_on(&self, revision: Option<u64>, bound: bool, cmd: &str, args: Value) -> Result<(), String> {
+    fn send_on(&self, binding: &Binding, bound: bool, cmd: &str, args: Value) -> Result<(), String> {
+        let revision = binding.revision;
         let _writes = matches!(cmd, "save_window_state" | "set_library_draft" | "set_account_config_draft")
             .then(|| environments::WRITES.lock().unwrap_or_else(|e| e.into_inner()));
         self.check_current()?;
-        if bound && self.attachment_revision() != revision {
+        if bound && self.binding() != *binding {
             return Err("the core attachment changed".into());
         }
         if let Some(guest) = &self.guest {
             if cmd == "save_window_state" {
                 return environments::workspace_save(&guest.id, self.generation, args);
             }
-            return guest.send(revision.ok_or("no originating relay")?, cmd, args, |cmd| {
-                OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd).map(|(_, f)| *f)
-            });
+            return guest.send(binding, cmd, args, |cmd| OWN_SENT.iter().chain(panels::OWN_SENT).find(|(c, _)| *c == cmd).map(|(_, f)| *f));
         }
         if cmd == "save_window_state" {
             return save_window_state_for(self.generation, args).map(drop);
@@ -302,50 +339,59 @@ fn off_thread<T: Send + 'static>(cmd: &str, work: impl FnOnce() -> Result<T, Str
 /// `hold`), each chunk handed to its sink there: a session's output never
 /// waits in the window's inbox, nor holds up what waits there.
 #[derive(Default)]
-struct Outputs(Mutex<HashMap<String, Arc<dyn OutputSink>>>);
+struct Outputs {
+    target: Target,
+    sinks: Mutex<HashMap<Qualified<String>, Arc<dyn OutputSink>>>,
+    budget: luna_window::OutputBudget,
+}
 
 impl Outputs {
+    fn new(inbox: &Mailbox, target: Target) -> Self {
+        Self { budget: inbox.output_budget(&target), target, sinks: Mutex::default() }
+    }
+
     fn route(&self, session: &str, sink: Option<Arc<dyn OutputSink>>) {
-        let mut sinks = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sinks = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
+        let key = Qualified(self.target.clone(), session.to_owned());
         match sink {
-            Some(sink) => sinks.insert(session.to_owned(), sink),
-            None => sinks.remove(session),
+            Some(sink) => sinks.insert(key, sink),
+            None => sinks.remove(&key),
         };
     }
 
-    /// Any routed at all: `pty://output` is not even serialized otherwise.
     #[cfg(test)]
     fn any(&self) -> bool {
-        !self.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !self.sinks.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// One `pty://output` payload, `{ id, data, offset }`, to its session's
-    /// sink. A sink that says it is gone is let go of, unless another was
-    /// routed in its place meanwhile.
     #[cfg(test)]
     fn feed(&self, payload: &Value) {
-        self.feed_at(payload, None);
+        self.feed_at(payload, &Binding::default());
     }
 
-    fn feed_at(&self, payload: &Value, revision: Option<u64>) {
+    /// A pane that falls behind never takes down the reader.
+    fn feed_at(&self, payload: &Value, origin: &Binding) {
         let (Some(id), Some(data)) = (payload.get("id").and_then(Value::as_str), payload.get("data").and_then(Value::as_str)) else {
             return;
         };
         let offset = payload.get("offset").and_then(Value::as_u64);
-        let sink = self.0.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
+        let key = Qualified(origin.target.clone(), id.to_owned());
+        let sink = self.sinks.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
         let Some(sink) = sink else { return };
-        if !sink.bytes_at(data.as_bytes(), offset, revision) {
-            let mut sinks = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if sinks.get(id).is_some_and(|s| Arc::ptr_eq(s, &sink)) {
-                sinks.remove(id);
+        let Some(charge) = self.budget.reserve(data.len()) else {
+            sink.dropped(data.len(), offset, origin.revision);
+            return;
+        };
+        if !sink.metered(data.as_bytes(), offset, origin.revision, Some(charge)) {
+            let mut sinks = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
+            if sinks.get(&key).is_some_and(|s| Arc::ptr_eq(s, &sink)) {
+                sinks.remove(&key);
             }
         }
     }
 }
 
-pub(crate) fn native_core_event(revision: u64, connection: Option<u64>, event: &str, payload: Value) {
-    environments::native_event(revision, connection, event, payload);
-}
+pub(crate) use environments::{native_event, native_reader, native_state};
 
 /// What the native window keeps of its own between runs, in
 /// `<data>/window.json`: the core's settings (settings.rs) are not the
@@ -1051,7 +1097,7 @@ mod tests {
         let guest = target::Guest {
             id: "guest".into(),
             generation: 1,
-            revision: Arc::new(|| 1),
+            binding: Arc::new(|| Binding { revision: Some(1), ..Default::default() }),
             request: Arc::new(|_, _, _, _| panic!("the desktop action reached the guest relay")),
             send: Arc::new(|_, _, _| panic!("the desktop action reached the guest relay")),
             outputs: Arc::new(Outputs::default()),
@@ -1070,10 +1116,12 @@ mod tests {
             "window_state",
         ] {
             assert!(guest
-                .call(1, command, json!({"path": r"C:\Windows\notepad.exe"}), |_, _| panic!("the guest reached the desktop"))
+                .call(&Binding::default(), command, json!({"path": r"C:\Windows\notepad.exe"}), |_, _| panic!(
+                    "the guest reached the desktop"
+                ))
                 .is_err());
         }
-        assert!(guest.send(1, "tray_awake", Value::Null, |_| panic!("guest reached the tray")).is_err());
+        assert!(guest.send(&Binding::default(), "tray_awake", Value::Null, |_| panic!("guest reached the tray")).is_err());
         let host = Arc::new(NativeHost { guest: Some(guest), ..Default::default() });
         assert!(futures::executor::block_on(host.read_text_file("/etc/passwd".into())).is_err());
     }
@@ -1083,13 +1131,13 @@ mod tests {
         let guest = target::Guest {
             id: "guest".into(),
             generation: 2,
-            revision: Arc::new(|| 1),
+            binding: Arc::new(|| Binding { revision: Some(1), ..Default::default() }),
             request: Arc::new(|_, _, _, _| panic!("the stale offer reached the relay")),
             send: Arc::new(|_, _, _| panic!("the stale offer reached the relay")),
             outputs: Arc::new(Outputs::default()),
         };
         assert_eq!(
-            guest.call(1, "gsync_turn_off", json!({"profile":"Luna"}), |_, _| panic!("guest reached the host")),
+            guest.call(&Binding::default(), "gsync_turn_off", json!({"profile":"Luna"}), |_, _| panic!("guest reached the host")),
             Err("This action is only available on This PC".into())
         );
     }
@@ -1197,6 +1245,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_output_overflow_drops_only_the_piece_and_keeps_the_route() {
+        let (mailbox, _inbox) = luna_window::mailbox();
+        let old = Outputs::new(&mailbox, Target::ThisPc);
+        let held = old.budget.reserve(luna_window::OutputBudget::BYTES).unwrap();
+        drop(old);
+        let native = Outputs::new(&mailbox, Target::ThisPc);
+        let guest = Outputs::new(&mailbox, Target::Docker(crate::environments::EnvironmentId::try_from("b".repeat(32)).unwrap()));
+        let pane = || Arc::new(Pane(Mutex::default(), true, Mutex::default()));
+        let (local, other) = (pane(), pane());
+        native.route("same", Some(local.clone()));
+        guest.route("same", Some(other.clone()));
+        let output = json!({"id":"same","data":"x"});
+        native.feed(&output);
+        assert!(local.0.lock().unwrap().is_empty());
+        guest.feed_at(&output, &Binding { target: guest.target.clone(), ..Default::default() });
+        assert_eq!(*other.0.lock().unwrap(), b"x");
+        drop(held);
+        native.feed(&output);
+        assert_eq!(*local.0.lock().unwrap(), b"x");
+    }
+
     /// Only the events the window takes reach its side of `emit`; a
     /// session's output goes to the sink routed for it, and to nothing else,
     /// and is not even taken while none is.
@@ -1208,6 +1278,10 @@ mod tests {
         let outputs = Outputs::default();
         let (a, b) = (Arc::new(Pane(Mutex::default(), true, Mutex::default())), Arc::new(Pane(Mutex::default(), false, Mutex::default())));
         outputs.route("a", Some(a.clone()));
+        let other =
+            Binding { target: Target::Docker(crate::environments::EnvironmentId::try_from("b".repeat(32)).unwrap()), ..Default::default() };
+        outputs.feed_at(&json!({"id":"a","data":"wrong target"}), &other);
+        assert!(a.0.lock().unwrap().is_empty());
         outputs.route("b", Some(b.clone()));
         assert!(outputs.any());
         outputs.feed(&json!({ "id": "a", "data": "hello ", "offset": 0 }));
@@ -1324,6 +1398,7 @@ mod tests {
     fn the_core_state_reaches_the_window_as_it_was() {
         use luna_window::dto::{CoreState, LinkState as Seen};
         let core = crate::ipc::Welcome {
+            incarnation: None,
             pid: 7,
             version: "0.20.0".into(),
             build: "abc1234".into(),

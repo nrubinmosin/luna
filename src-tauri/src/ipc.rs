@@ -106,6 +106,8 @@ impl GuestIdentity {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Welcome {
+    #[serde(default)]
+    pub incarnation: Option<String>,
     pub pid: u32,
     pub version: String,
     pub build: String,
@@ -143,10 +145,22 @@ pub struct Welcome {
     pub maintenance: u32,
 }
 
+/// One random value for discovery and every hello and info response.
+/// The kernel boot ID can be common to many guest processes.
+pub(crate) fn incarnation() -> String {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| crate::secret::random_hex(16)).clone()
+}
+
 impl Welcome {
+    pub fn has_incarnation(&self) -> bool {
+        self.incarnation.as_ref().is_some_and(|s| s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    }
+
     pub fn of_this_process(started: u64) -> Welcome {
         let (helpers, left_only) = crate::background::running_counts();
         Welcome {
+            incarnation: Some(incarnation()),
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").into(),
             build: env!("LUNA_BUILD").into(),
@@ -168,6 +182,8 @@ impl Welcome {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Discovery {
+    #[serde(default)]
+    pub incarnation: Option<String>,
     pub pid: u32,
     /// The core process's creation time, epoch ms: after a reboot the pid is
     /// often some other program's, and only this tells the two apart without
@@ -329,6 +345,7 @@ mod tests {
     #[test]
     fn discovery_carries_no_credential() {
         let d = Discovery {
+            incarnation: Some(incarnation()),
             pid: 42,
             created_ms: 7,
             #[cfg(target_os = "linux")]
@@ -340,7 +357,10 @@ mod tests {
         };
         let written: serde_json::Value = serde_json::to_value(&d).unwrap();
         let keys: Vec<&str> = written.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["pid", "createdMs", "proto", "endpoint"]);
+        let welcome = Welcome::of_this_process(1);
+        assert!(welcome.has_incarnation());
+        assert_eq!(welcome.incarnation, d.incarnation);
+        assert_eq!(keys, ["incarnation", "pid", "createdMs", "proto", "endpoint"]);
         let text = serde_json::to_string(&d).unwrap();
         assert!(!text.contains("token") && !text.contains("port"), "{text}");
         // And it reads back as what it is.

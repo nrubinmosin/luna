@@ -11,7 +11,7 @@ use luna_window::desktop::{
     event, Clip, CoreId, LocalPending, Notice, Offer, OnDisplay, Parent, Pending, Pick, PickKind, Placement, Rect, Screen, UpdateCheck,
     CORE_CHANGED,
 };
-use luna_window::{Mailbox, Request};
+use luna_window::{Host, Mailbox, Request};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -352,7 +352,7 @@ impl luna_window::Desktop for NativeHost {
         let notice = notify::Notice {
             title: n.title,
             body: n.body,
-            click: luna_window::desktop::ToastClick { generation: self.generation, chat_id: n.chat_id },
+            click: luna_window::desktop::ToastClick { origin: self.binding(), chat_id: n.chat_id },
             sound: n.sound,
         };
         // Elsewhere the call stays as it was: macOS wants its notifications
@@ -403,10 +403,11 @@ impl luna_window::Desktop for NativeHost {
             PickKind::Folder => Box::pin(dialog::folder_async(&ask, parent)),
             PickKind::File => Box::pin(dialog::file_async(&ask, parent)),
         };
-        let generation = self.generation;
+        let origin = self.binding();
+        let host = self.clone();
         Box::pin(async move {
             let result = picked.await;
-            if super::environments::current(generation) {
+            if host.attachment_current() && host.binding() == origin {
                 Ok(result)
             } else {
                 Err("the core attachment changed".into())

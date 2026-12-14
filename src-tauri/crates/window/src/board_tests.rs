@@ -180,7 +180,7 @@ fn stale_queued_events_do_not_open_a_chat_on_the_next_attachment(cx: &mut TestAp
     let guard = attachment.clone();
     let open = crate::desktop::event::OPEN_CHAT;
     assert!(w.mailbox.trusted_scoped_event(open, json!({"chatId":id}), move || guard.load(Ordering::Acquire) == 8));
-    assert!(w.mailbox.scoped_event(event::STATE_SAVED, json!({"seq":999,"error":null}), 128, {
+    assert!(w.mailbox.scoped_event(Default::default(), event::STATE_SAVED, json!({"seq":999,"error":null}), 128, {
         let guard = attachment.clone();
         move || guard.load(Ordering::Acquire) == 8
     }));
@@ -189,15 +189,70 @@ fn stale_queued_events_do_not_open_a_chat_on_the_next_attachment(cx: &mut TestAp
     assert_eq!(w.state().active, before);
     assert!(w.models.workspace.read_with(w.cx, |v, _| v.saved_sequence()) < 999);
 
-    // A native non-coalescible event behind the guest quota still reaches
-    // the real inbox pump and changes the workspace.
+    // A host-generated click still reaches the pump after This PC's
+    // reader exhausts its event allowance.
     for _ in 0..256 {
-        assert!(w.mailbox.scoped_event(event::STATE_SAVED, Value::Null, 0, || false));
+        assert!(w.mailbox.scoped_event(Default::default(), event::STATE_SAVED, Value::Null, 0, || false));
     }
-    assert!(!w.mailbox.scoped_event(event::STATE_SAVED, Value::Null, 0, || false));
+    assert!(!w.mailbox.scoped_event(Default::default(), event::STATE_SAVED, Value::Null, 0, || false));
     assert!(w.mailbox.native_event((9, 1), open, json!({"chatId":id}), || true));
     w.cx.run_until_parked();
     assert_eq!(w.state().active.as_deref(), Some(id.as_str()));
+}
+
+#[gpui::test]
+fn identical_local_keys_do_not_match_across_targets(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    let select = |digit: &str| crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from(digit.repeat(32)).unwrap());
+    *w.host.target.lock().unwrap() = select("a");
+    assert!(w.ws(|ws, _| ws.begin_opening("helper")));
+    let account = "/accounts/anthropic/work";
+    w.models.status.update(w.cx, |status, cx| status.forget_usage(account, cx));
+    let before = w.state().active.clone();
+    let id = w.state().chats().find(|c| before.as_deref() != Some(c.id.as_str())).unwrap().id.clone();
+    let open = |target| {
+        w.mailbox.scoped_event(
+            crate::identity::Binding { target, ..Default::default() },
+            crate::desktop::event::OPEN_CHAT,
+            json!({"chatId":id}),
+            100,
+            || true,
+        )
+    };
+    assert!(open(select("a")));
+    *w.host.target.lock().unwrap() = select("b");
+    w.cx.run_until_parked();
+    assert_eq!(w.models.workspace.read_with(w.cx, |ws, _| ws.state.active.clone()), before);
+    assert!(!w.models.workspace.read_with(w.cx, |ws, _| ws.is_opening("helper")));
+    assert_eq!(w.models.status.read_with(w.cx, |status, _| status.usage_gen(account)), 0);
+    assert!(open(select("b")));
+    w.cx.run_until_parked();
+    assert_eq!(w.state().active.as_deref(), Some(id.as_str()));
+    *w.host.target.lock().unwrap() = select("a");
+    assert!(w.ws(|ws, _| ws.is_opening("helper")));
+    assert_eq!(w.models.status.read_with(w.cx, |status, _| status.usage_gen(account)), 1);
+}
+
+#[gpui::test]
+fn a_coalesced_reconnect_to_the_same_process_refreshes_workspace_snapshots(cx: &mut TestAppContext) {
+    let helpers = crate::dialogs::cmd::BACKGROUND_HELPERS;
+    let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+        host.answer(helpers, json!([]));
+        host.answer(cmd::WORKTREE_REMOVALS, json!([]));
+    });
+    let calls = || (w.host.calls_of(helpers).len(), w.host.calls_of(cmd::WORKTREE_REMOVALS).len());
+    assert_eq!(calls(), (1, 1));
+    w.host.answer(cmd::WORKTREE_REMOVALS, json!([{"id":"c-gone","name":"after reconnect"}]));
+    let mut same = up();
+    same["revision"] = json!(3);
+    w.mailbox.native_event((0, 2), event::CORE_STATE, json!({"state":"starting","revision":2}), || true);
+    w.mailbox.native_event((0, 3), event::CORE_STATE, same.clone(), || true);
+    w.cx.run_until_parked();
+    assert_eq!(calls(), (2, 2));
+    w.mailbox.native_event((0, 3), event::CORE_STATE, same, || true);
+    w.cx.run_until_parked();
+    assert_eq!(calls(), (2, 2));
+    assert!(w.notice_of("removing").unwrap().contains("after reconnect"));
 }
 
 #[gpui::test]
@@ -212,13 +267,15 @@ fn a_toast_callback_cannot_open_an_identically_named_chat_after_a_round_trip(cx:
     let display = |generation| {
         let attachment = attachment.clone();
         let inbox = inbox.clone();
-        ToastClick { generation, chat_id: Some(id.clone()) }.activation(move |click| {
-            let attachment = attachment.clone();
-            click.open_chat(&inbox, move |origin| {
-                let selected = attachment.load(Ordering::Acquire);
-                selected.is_multiple_of(2) && selected == origin
-            });
-        })
+        ToastClick { origin: crate::identity::Binding { generation, ..Default::default() }, chat_id: Some(id.clone()) }.activation(
+            move |click| {
+                let attachment = attachment.clone();
+                click.open_chat(&inbox, move |origin| {
+                    let selected = attachment.load(Ordering::Acquire);
+                    selected.is_multiple_of(2) && selected == origin.generation
+                });
+            },
+        )
     };
     let old_toast = display(8);
     old_toast(None); // A click admitted just before the switch.

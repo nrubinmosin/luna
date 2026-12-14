@@ -342,7 +342,7 @@ pub struct Workspace {
     /// Helpers this window is opening as chats right now
     /// (dialogs/helpers.rs `open_as_chat`, `settle_openings`): one opening
     /// of each at a time, which the settling as a core comes up leaves be.
-    opening: HashSet<String>,
+    opening: HashSet<crate::identity::Qualified<String>>,
     /// A core came up, at the window's start or since: the openings a
     /// window or a core gone meanwhile left unsettled are settled from the
     /// first list of helpers it gives (`settle_openings`), once the chat
@@ -431,6 +431,39 @@ pub type Why = String;
 type Then = Box<dyn FnOnce(&mut Workspace, Result<(), String>, &mut Context<Workspace>)>;
 
 impl Workspace {
+    fn on_core(&mut self, cx: &mut Context<Self>) {
+        let (up, epoch) = (self.core.read(cx).link().state == LinkState::Up, self.core.read(cx).epoch());
+        let came_up = up && (!self.core_was_up || epoch != self.names_epoch);
+        if up != self.core_was_up {
+            self.core_was_up = up;
+            cx.notify();
+        }
+        // A core gone took its removals' word with it; a new one says
+        // its own.
+        if (!up || came_up) && !self.removing.is_empty() {
+            self.removing.clear();
+            cx.notify();
+        }
+        if up && self.accounts.is_none() {
+            self.reload_accounts(cx);
+        }
+        if came_up {
+            self.drop_interrupted_deletes(cx);
+            if epoch != self.names_epoch {
+                self.names_epoch = epoch;
+                self.names_told = None;
+            }
+            self.tell_names(cx);
+            self.poll(cx);
+            // Found again or new: what it was told of an opening may
+            // never have reached it, and is told again.
+            self.openings_due = true;
+            self.helpers_listed = false;
+            self.load_helpers(cx);
+            self.ask_removals(cx);
+        }
+    }
+
     pub fn new(host: Arc<dyn Host>, core: Entity<CoreLink>, cx: &mut Context<Self>) -> Workspace {
         let me = cx.weak_entity();
         cx.set_global(Current(me));
@@ -447,36 +480,12 @@ impl Workspace {
         // A core that comes up is asked at once, not at the next tick, and
         // told the chats' names; one that comes or goes changes what every
         // row shows (`shown_status`).
-        cx.observe(&core, |this, core, cx| {
-            let (up, epoch) = (core.read(cx).link().state == LinkState::Up, core.read(cx).epoch());
-            let came_up = up && (!this.core_was_up || epoch != this.names_epoch);
-            if up != this.core_was_up {
-                this.core_was_up = up;
-                cx.notify();
-            }
-            // A core gone took its removals' word with it; a new one says
-            // its own.
-            if (!up || came_up) && !this.removing.is_empty() {
-                this.removing.clear();
-                cx.notify();
-            }
-            if up && this.accounts.is_none() {
-                this.reload_accounts(cx);
-            }
-            if came_up {
-                this.drop_interrupted_deletes(cx);
-                if epoch != this.names_epoch {
-                    this.names_epoch = epoch;
-                    this.names_told = None;
-                }
-                this.tell_names(cx);
-                this.poll(cx);
-                // Found again or new: what it was told of an opening may
-                // never have reached it, and is told again.
-                this.openings_due = true;
-                this.helpers_listed = false;
-                this.load_helpers(cx);
-                this.ask_removals(cx);
+        cx.observe(&core, |this, _, cx| this.on_core(cx)).detach();
+        // Starting may coalesce into an identical-looking up. In that case
+        // there is an epoch event but no redraw notification.
+        cx.subscribe(&core, |this, _, _: &crate::models::NewEpoch, cx| {
+            if this.names_epoch != this.core.read(cx).epoch() {
+                this.on_core(cx);
             }
         })
         .detach();
@@ -970,19 +979,19 @@ impl Workspace {
     /// Begins opening helper `id` as a chat: false while it is being opened
     /// already, by a click or by `settle_openings`.
     pub fn begin_opening(&mut self, id: &str) -> bool {
-        self.opening.insert(id.to_owned())
+        self.opening.insert(self.host.binding().qualify(id.to_owned()))
     }
 
     /// Its opening is over: the helpers popover, which observes this, shows
     /// its Open as chat again.
     pub fn end_opening(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.opening.remove(id) {
+        if self.opening.remove(&self.host.binding().qualify(id.to_owned())) {
             cx.notify();
         }
     }
 
     pub fn is_opening(&self, id: &str) -> bool {
-        self.opening.contains(id)
+        self.opening.contains(&self.host.binding().qualify(id.to_owned()))
     }
 
     /// Row `id` is a helper's being opened as a chat: by this window now, or
@@ -997,7 +1006,7 @@ impl Workspace {
     }
 
     pub fn held_by_opening(&self, id: &str) -> bool {
-        self.opening.contains(id) || self.helpers.iter().any(|h| h.id == id)
+        self.opening.contains(&self.host.binding().qualify(id.to_owned())) || self.helpers.iter().any(|h| h.id == id)
     }
 
     /// Answers once the host says the list as it stands now is written

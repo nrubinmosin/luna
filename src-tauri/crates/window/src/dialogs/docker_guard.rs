@@ -59,8 +59,7 @@ pub(crate) struct View {
 }
 
 impl View {
-    pub(super) fn new(models: Models, layer: WeakEntity<DialogLayer>, ask: Ask) -> Self {
-        let scope = Attachment::capture(&models.host);
+    pub(super) fn new(models: Models, layer: WeakEntity<DialogLayer>, ask: Ask, scope: Attachment) -> Self {
         Self { models, scope, layer, ask, answered: false, outcome: None }
     }
 

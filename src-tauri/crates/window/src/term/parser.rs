@@ -29,7 +29,7 @@
 //! comes after it, nor is a long one parsed under one hold of the lock.
 
 use super::colors::TermPalette;
-use crate::host::OutputSink;
+use crate::host::{OutputCharge, OutputSink};
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
@@ -172,7 +172,7 @@ pub fn new_term(listener: Listener, cols: usize, rows: usize) -> Shared {
 enum Job {
     /// Output, parsed with the program's queries answered; its bytes count
     /// against `OUTPUT_MAX` until parsed.
-    Live(Vec<u8>, Option<u64>),
+    Live(Vec<u8>, Option<u64>, Option<OutputCharge>),
     Boundary,
     /// Output from before (a backlog) or the pane's own notices: parsed with
     /// no query answered, after any synchronized update the live output left
@@ -234,6 +234,7 @@ struct SinkState {
 /// A chunk of output held, and where its text starts in the session's, if
 /// the core said.
 struct Held {
+    charge: Option<OutputCharge>,
     data: Vec<u8>,
     offset: Option<u64>,
 }
@@ -266,6 +267,24 @@ impl OutputSink for Sink {
     }
 
     fn bytes_at(&self, data: &[u8], offset: Option<u64>, relay: Option<u64>) -> bool {
+        self.metered(data, offset, relay, None)
+    }
+
+    fn dropped(&self, bytes: usize, offset: Option<u64>, relay: Option<u64>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.relay == relay && state.jobs.is_some() {
+            state.next = offset.and_then(|at| at.checked_add(bytes as u64));
+            // Other panes may have filled the target's allowance while
+            // this parser sleeps. Wake it once for the drop notice.
+            if self.budget.output_dropped.fetch_add(bytes, Ordering::AcqRel) == 0
+                && let Some(jobs) = &state.jobs
+            {
+                let _ = jobs.send(Job::Mark(Box::new(|| {})));
+            }
+        }
+    }
+
+    fn metered(&self, data: &[u8], offset: Option<u64>, relay: Option<u64>, charge: Option<OutputCharge>) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(jobs) = s.jobs.clone() else { return false };
         if s.relay != relay || data.is_empty() {
@@ -287,7 +306,7 @@ impl OutputSink for Sink {
             return true;
         }
         if let Some(held) = s.held.as_mut() {
-            held.push(Held { data: data.to_vec(), offset });
+            held.push(Held { charge, data: data.to_vec(), offset });
             return true;
         }
         let from = match (s.end, offset) {
@@ -318,7 +337,7 @@ impl OutputSink for Sink {
                 }
             },
         };
-        jobs.send(Job::Live(data[from..].to_vec(), relay)).is_ok()
+        jobs.send(Job::Live(data[from..].to_vec(), relay, charge)).is_ok()
     }
 }
 
@@ -407,12 +426,12 @@ impl Parser {
         let pieces = held.len();
         let total: usize = held.iter().map(|h| h.data.len()).sum();
         let (mut kept, mut dropped, mut boundary) = (Vec::new(), 0, Some(end));
-        for Held { mut data, offset } in held {
+        for Held { mut data, offset, charge } in held {
             match (boundary, offset) {
-                (None, _) => kept.push(data),
+                (None, _) => kept.push((data, charge)),
                 (Some(_), None) => {
                     boundary = None;
-                    kept.push(data);
+                    kept.push((data, charge));
                 }
                 (Some(end), Some(at)) => match cut(end, at, data.len()) {
                     Cut::Before => dropped += data.len(),
@@ -420,7 +439,7 @@ impl Parser {
                         boundary = None;
                         dropped += i;
                         data.drain(..i);
-                        kept.push(data);
+                        kept.push((data, charge));
                     }
                     Cut::Gap => {
                         Budget::release(&self.budget.output, total);
@@ -441,10 +460,10 @@ impl Parser {
         if !live.is_empty() {
             self.budget.output.fetch_add(live.len(), Ordering::AcqRel);
             self.budget.pieces.fetch_add(1, Ordering::AcqRel);
-            let _ = self.jobs.send(Job::Live(live, s.relay));
+            let _ = self.jobs.send(Job::Live(live, s.relay, None));
         }
-        for chunk in kept {
-            let _ = self.jobs.send(Job::Live(chunk, s.relay));
+        for (chunk, charge) in kept {
+            let _ = self.jobs.send(Job::Live(chunk, s.relay, charge));
         }
         true
     }
@@ -464,7 +483,7 @@ impl Parser {
         }
         if keep_held {
             for chunk in held {
-                let _ = self.jobs.send(Job::Live(chunk.data, s.relay));
+                let _ = self.jobs.send(Job::Live(chunk.data, s.relay, chunk.charge));
             }
         } else {
             Budget::release(&self.budget.output, held.iter().map(|h| h.data.len()).sum());
@@ -497,7 +516,7 @@ impl Parser {
     pub fn feed(&self, bytes: &[u8]) {
         self.budget.output.fetch_add(bytes.len(), Ordering::AcqRel);
         self.budget.pieces.fetch_add(1, Ordering::AcqRel);
-        let _ = self.jobs.send(Job::Live(bytes.to_vec(), None));
+        let _ = self.jobs.send(Job::Live(bytes.to_vec(), None, None));
     }
 
     /// Calls `f` on the parser thread once everything sent before is parsed.
@@ -571,7 +590,7 @@ impl Thread {
                 },
             };
             let woke = match job {
-                Job::Live(b, relay) => {
+                Job::Live(b, relay, _charge) => {
                     Budget::release(&self.budget.output, b.len());
                     Budget::release(&self.budget.pieces, 1);
                     self.relay.store(relay.unwrap_or(0), Ordering::Release);
@@ -749,6 +768,32 @@ pub fn answer_color(palette: &TermPalette, term: &Shared, index: usize) -> alacr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_drop_counts_only_on_the_receiving_pane_and_connection() {
+        let (parser, _messages) = Parser::start(80, 24);
+        parser.hold_at(Some(2));
+        parser.sink().dropped(8192, Some(0), Some(1));
+        parser.sink().dropped(1024, Some(0), Some(2));
+        parser.settle();
+        let term = parser.term.lock();
+        let end = Point::new(term.bottommost_line(), term.last_column());
+        let shown = term.bounds_to_string(Point::new(Line(0), Column(0)), end);
+        assert!(shown.contains("dropped 1 KB of output"), "{shown}");
+        assert!(!shown.contains("dropped 8 KB"));
+    }
+
+    #[test]
+    fn held_output_keeps_its_link_charge_until_alignment_and_parsing() {
+        let (parser, _messages) = Parser::start(80, 24);
+        let budget = crate::OutputBudget::default();
+        parser.hold_at(Some(1));
+        assert!(parser.sink().metered(b"ab", Some(0), Some(1), budget.reserve(2)));
+        assert!(budget.reserve(crate::OutputBudget::BYTES).is_none());
+        assert!(parser.attach_at(Vec::new(), Vec::new(), 1));
+        parser.settle();
+        assert!(budget.reserve(crate::OutputBudget::BYTES).is_some());
+    }
 
     #[test]
     fn a_replacement_relay_cannot_feed_the_same_panes_old_output_or_reply() {

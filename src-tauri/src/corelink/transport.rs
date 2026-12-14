@@ -196,7 +196,7 @@ fn greet(reader: &mut impl Read, writer: &mut impl io::Write, guest: GuestIdenti
         }
     })();
     let core = handshake.map_err(|e| AttachError::Unavailable(e.to_string()))?;
-    if !guest.accepts(&core) || core.refused.is_some() {
+    if !core.has_incarnation() || !guest.accepts(&core) || core.refused.is_some() {
         return Err(AttachError::Mismatch(Box::new(core)));
     }
     Ok(core)

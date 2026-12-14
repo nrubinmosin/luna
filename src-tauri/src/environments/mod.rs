@@ -30,35 +30,10 @@ fn digest(s: &str) -> bool {
     s.strip_prefix("sha256:").is_some_and(|hash| hex(hash, 64))
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub(crate) struct EnvironmentId(String);
+pub(crate) use luna_window::identity::EnvironmentId;
 
-impl EnvironmentId {
-    fn fresh() -> Self {
-        Self(crate::secret::random_hex(16))
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for EnvironmentId {
-    type Error = String;
-
-    fn try_from(s: String) -> Result<Self, String> {
-        if !hex(&s, 32) {
-            return Err("invalid Docker environment ID".into());
-        }
-        Ok(Self(s))
-    }
-}
-
-impl From<EnvironmentId> for String {
-    fn from(id: EnvironmentId) -> Self {
-        id.0
-    }
+fn fresh_id() -> EnvironmentId {
+    EnvironmentId::try_from(crate::secret::random_hex(16)).expect("32 lowercase hex digits")
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
