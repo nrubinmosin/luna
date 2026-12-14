@@ -419,17 +419,17 @@ mod tests {
             CreateProcessW, TerminateProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
             STARTUPINFOW,
         };
-        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
         let mut command: Vec<u16> = "ping.exe -n 30 127.0.0.1\0".encode_utf16().collect();
         let startup = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
             dwFlags: STARTF_USESHOWWINDOW,
-            wShowWindow: SW_HIDE.0 as u16,
+            wShowWindow: SW_SHOWMINNOACTIVE.0 as u16,
             ..Default::default()
         };
         let mut child = PROCESS_INFORMATION::default();
         // SAFETY: CreateProcessW receives a mutable terminated command, the
-        // startup flags hide the new console, and the two handles are ours.
+        // console starts minimized without activation, and the two handles are ours.
         unsafe {
             CreateProcessW(
                 windows::core::PCWSTR::null(),
@@ -445,7 +445,20 @@ mod tests {
             )
             .unwrap();
         }
-        let job = adopt(child.dwProcessId);
+        let pid = child.dwProcessId;
+        let job = adopt(pid);
+        // The console host may still be starting when CreateProcessW returns.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let visible = loop {
+            if imp::windowed().is_some_and(|pids| pids.contains(&pid)) {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        let apps = imp::app_windows();
         let work = job.as_ref().and_then(|job| Work::default().helper(job));
         // SAFETY: reap our own child and release the two handles exactly once.
         unsafe {
@@ -454,7 +467,9 @@ mod tests {
             let _ = CloseHandle(child.hThread);
             let _ = CloseHandle(child.hProcess);
         }
-        assert!(work.unwrap().iter().any(|(r, _)| r.pid == child.dwProcessId));
+        assert!(visible, "the console must be visible to exercise the class filter");
+        assert!(!apps.unwrap().contains(&pid), "the console is not an application window");
+        assert!(work.unwrap().iter().any(|(r, _)| r.pid == pid));
     }
 
     #[test]

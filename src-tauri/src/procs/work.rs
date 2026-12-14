@@ -76,6 +76,14 @@ impl Work {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn visual_studio_batch(command: &str) -> bool {
+    command.replace('"', "").split_ascii_whitespace().any(|arg| {
+        arg.strip_prefix(['/', '-'])
+            .is_some_and(|option| ["build", "rebuild", "clean", "deploy"].iter().any(|name| option.eq_ignore_ascii_case(name)))
+    })
+}
+
 /// These GUI images also run scripts and builds without an interactive
 /// desktop. Treat them like console programs even if they show a window.
 #[cfg(any(windows, test))]
@@ -195,9 +203,16 @@ mod tests {
         for name in ["PythonW.exe", "javaw", "wscript.exe", "cscript", "mshta.exe"] {
             assert!(batch_host(name, || panic!("only query Visual Studio")));
         }
-        assert!(batch_host("devenv.exe", || Some(true)));
+        for prefix in ["/", "-"] {
+            for action in ["Build", "REBUILD", "clean", "Deploy"] {
+                let command = format!(r#"devenv.exe "Example Project.sln" "{prefix}{action}" Release"#);
+                assert!(batch_host("devenv.exe", || Some(visual_studio_batch(&command))), "{command}");
+            }
+        }
         assert!(batch_host("devenv.exe", || None));
-        assert!(!batch_host("devenv.exe", || Some(false)));
+        for command in ["devenv.exe build.sln", "devenv.exe /builds", "devenv.exe --deploy", "devenv.exe /edit file"] {
+            assert!(!batch_host("devenv.exe", || Some(visual_studio_batch(command))), "{command}");
+        }
         assert!(!batch_host("Docker Desktop.exe", || None));
     }
 

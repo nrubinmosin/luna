@@ -341,7 +341,7 @@ impl Pin {
         // SAFETY: start and len are even byte counts within the initialized buffer.
         let words = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(start / 2), len / 2) };
         let command = String::from_utf16(words).ok()?;
-        Some(command.replace('"', "").split_ascii_whitespace().any(|arg| arg.eq_ignore_ascii_case("/build")))
+        Some(super::work::visual_studio_batch(&command))
     }
 
     pub(super) fn gui(&self) -> Option<bool> {

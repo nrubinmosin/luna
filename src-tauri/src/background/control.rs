@@ -371,6 +371,7 @@ fn refresh_held(id: &str, held: fn(&mut Entry) -> &mut Vec<Queued>) -> Locked {
     drop(r);
     let footers = read_footers(&jobs);
     let mut r = lock();
+    // A notice queued during the read gets a generic footer for any job we didn't read.
     if let Some(e) = r.entries.get_mut(id).filter(|e| e.run.as_ref().map(|run| run.claim) == claim) {
         let mut texts = std::mem::take(held(e));
         for q in texts.iter_mut().filter(|q| !q.jobs.is_empty()) {

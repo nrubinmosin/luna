@@ -50,12 +50,14 @@ counts as work.
 **Console work still counts in its own window.** This includes a build
 started with `Start-Process cargo build`, a server in `start cmd /k npm run dev`
 and a server left running with `nohup`. Luna also treats `pythonw`, `javaw`,
-`wscript`, `cscript`, `mshta` and Visual Studio (`devenv.exe /build`) as
-console work because they can run scripts or builds unattended.
+`wscript`, `cscript` and `mshta` as console work because they can run scripts
+unattended. Visual Studio (`devenv.exe`) counts as console work with
+`/build`, `/rebuild`, `/clean` or `/deploy`. A leading `-` also works.
 
-A server started **by the desktop app** goes with that app. A shell waiting for the app still counts. Claude Code's
-registry shells and Stop tasks and Codex's rollout shells still count under
-their own rules. Linux and macOS have no desktop app exception.
+A server started **by the desktop app** goes with that app. A shell waiting
+for the app still counts. Claude Code's registry shells and Stop tasks and
+Codex's rollout shells still count under their own rules. Linux and macOS
+have no desktop app exception.
 
 ## Keep the PC awake while sessions work
 

@@ -180,9 +180,10 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   top-level windows and their descendants from the job evidence and its
   activity signature. `ConsoleWindowClass` and `PseudoConsoleWindow` can
   belong to the client. A console build or server in its own window still
-  counts. `pythonw`, `javaw`, `wscript`, `cscript`, `mshta` and `devenv.exe`
-  with `/build` cannot start an excluded tree. An unreadable Visual Studio
-  command line also leaves it counted.
+  counts. `pythonw`, `javaw`, `wscript`, `cscript` and `mshta` cannot start
+  an excluded tree. The same applies to `devenv.exe` with `/build`,
+  `/rebuild`, `/clean` or `/deploy` (either `/` or `-` prefix), or when
+  its command line cannot be read.
   This keeps changes among an app's workers from resetting quiet time.
   The CLI root and furniture cannot seed a tree. The filter leaves CLI
   reports, raw membership, cleanup and handoff alone. Linux and macOS
