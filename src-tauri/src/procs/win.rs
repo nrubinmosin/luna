@@ -291,6 +291,30 @@ pub fn pin(pid: u32) -> Pin {
     Pin(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok())
 }
 
+impl Pin {
+    pub(super) fn verified(process: super::ProcRead) -> Option<Self> {
+        let handle = pin(process.pid);
+        let h = handle.0?;
+        let (mut c, mut x, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        // SAFETY: the pin owns the handle and the four outputs live through the call.
+        unsafe { GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u).ok()? };
+        (filetime_to_unix_ms(c) == process.started_ms).then_some(handle)
+    }
+
+    pub(super) fn could_spawn(&self, birth: u64) -> bool {
+        let Some(h) = self.0 else { return false };
+        let (mut c, mut x, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        // SAFETY: the pin owns the process handle and the outputs live through the call.
+        let times = unsafe { GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u) };
+        times.is_ok() && filetime_to_unix_ms(c) <= birth && birth <= filetime_to_unix_ms(x)
+    }
+
+    pub(super) fn gui(&self) -> Option<bool> {
+        let file = std::fs::File::open(image(self.0?)?).ok()?;
+        super::work::gui_image(file)
+    }
+}
+
 /// Ends one process, if it is still the one created at `started_ms`: a
 /// pid read a moment ago may belong to another process by now.
 pub fn end(pid: u32, started_ms: u64) -> bool {
@@ -348,7 +372,7 @@ pub fn windowed() -> Option<std::collections::HashSet<u32>> {
 /// (pid, parent pid) of every process now.
 pub fn parents() -> Option<Vec<(u32, u32)>> {
     let mut edges = Vec::new();
-    // SAFETY: as in `descendants`.
+    // SAFETY: the snapshot is closed here and the stack entry is sized before use.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
         let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
@@ -423,7 +447,7 @@ pub(super) fn list_for_exit(job: &Job, cli: u32) -> Option<Vec<(super::ProcRead,
 /// `list` for a CLI that could not be put in a job: the processes below it by
 /// parent links.
 pub fn list_below(root: u32) -> Option<Vec<(super::ProcRead, String)>> {
-    Some(named(descendants(root)?))
+    Some(named(descendants(root, &parents()?)))
 }
 
 /// Each pid read and named through a handle of its own. The activity read
@@ -449,51 +473,49 @@ fn read_named(pid: u32) -> Option<(super::ProcRead, Option<String>)> {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let (mut c, mut x, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
         let times = GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u);
-        let mut buf = vec![0u16; 1024];
-        let mut len = buf.len() as u32;
-        let image = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len);
+        let image = image(h);
         let _ = CloseHandle(h);
         times.ok()?;
-        let name = image.ok().map(|_| {
-            let full = String::from_utf16_lossy(&buf[..len as usize]);
-            full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string()
-        });
+        let name = image.and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()));
         Some((super::ProcRead { pid, started_ms: filetime_to_unix_ms(c) }, name.filter(|n| !n.is_empty())))
     }
 }
 
-/// The pids below `root` by parent links, `root` included. Only for a CLI
-/// that could not be put in a job. None when the processes cannot be listed:
-/// not known is not empty.
-fn descendants(root: u32) -> Option<Vec<u32>> {
-    let mut edges: Vec<(u32, u32)> = Vec::new(); // (pid, parent)
-                                                 // SAFETY: a snapshot handle owned and closed here; the entry struct is
-                                                 // sized before the first call as the API requires.
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return None };
-        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        if Process32FirstW(snap, &mut e).is_ok() {
-            loop {
-                edges.push((e.th32ProcessID, e.th32ParentProcessID));
-                if Process32NextW(snap, &mut e).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-    }
+fn image(h: HANDLE) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: the caller holds the process open and len gives the buffer size in WCHARs.
+    unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).ok()? };
+    Some(std::ffi::OsString::from_wide(&buf[..len as usize]).into())
+}
+
+/// A fallback read shares the same parent snapshot as GUI classification.
+/// An unreadable identity makes the walk uncertain, never empty.
+pub(super) fn walk(root: u32, edges: &[(u32, u32)]) -> Option<Vec<(super::ProcRead, String)>> {
+    descendants(root, edges)
+        .into_iter()
+        .skip(1)
+        .map(|pid| {
+            let (p, name) = read_named(pid)?;
+            Some((p, name.unwrap_or_else(|| format!("pid {pid}"))))
+        })
+        .collect()
+}
+
+fn descendants(root: u32, edges: &[(u32, u32)]) -> Vec<u32> {
     let mut out = vec![root];
     let mut i = 0;
     while i < out.len() {
         let parent = out[i];
-        for (pid, ppid) in &edges {
+        for (pid, ppid) in edges {
             if *ppid == parent && !out.contains(pid) {
                 out.push(*pid);
             }
         }
         i += 1;
     }
-    Some(out)
+    out
 }
 
 fn filetime_100ns(ft: FILETIME) -> u64 {
@@ -576,7 +598,7 @@ pub fn alive(pid: u32) -> bool {
 /// Executable names by pid, from one snapshot of every process.
 fn names(pids: &[u32]) -> Vec<(u32, String)> {
     let mut out = Vec::new();
-    // SAFETY: as in `descendants`.
+    // SAFETY: the snapshot is closed here and the stack entry is sized before use.
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
         let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };

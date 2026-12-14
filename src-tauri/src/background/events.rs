@@ -739,9 +739,10 @@ pub(super) fn turn_over(id: &str, code: Option<i32>) {
 }
 
 pub(super) fn turn_over_with(id: &str, code: Option<i32>, start: impl FnOnce(&str, &str) -> Result<(), String>) {
-    let (job, strays, codex, unfinished, luna_stopped) = match lock().entries.get(id) {
+    let (job, work, strays, codex, unfinished, luna_stopped) = match lock().entries.get(id) {
         Some(e) => (
             e.job.clone(),
+            e.work.clone(),
             e.run.as_ref().filter(|run| ends_its_tree(e, run)).and_then(|run| Some((run.pid?, run.started_ms, run.interrupt.is_some()))),
             e.session
                 .clone()
@@ -751,7 +752,7 @@ pub(super) fn turn_over_with(id: &str, code: Option<i32>, start: impl FnOnce(&st
             e.run.as_ref().map(unfinished_subagents).unwrap_or_default(),
             e.run.as_ref().is_some_and(|run| run.luna_stopped),
         ),
-        None => (None, None, None, Vec::new(), false),
+        None => (None, Default::default(), None, None, Vec::new(), false),
     };
     // A CLI that went before its model did anything (an unknown `--agent`, a
     // model that is not there) leaves what it started of its own, a `git` it
@@ -773,7 +774,7 @@ pub(super) fn turn_over_with(id: &str, code: Option<i32>, start: impl FnOnce(&st
     }
     // Before the turn reads as over: whoever is owed its answer must not hear
     // "finished" ahead of the job it left running.
-    let left = job.as_deref().map(crate::procs::left_in);
+    let left = job.as_deref().map(|job| work.helper(job));
     // So too the subagents of a Codex turn whose server went, at the turn's
     // end (its stdin closed) or mid-turn, their work unfinished, with whoever
     // is owed an answer now to hear of it: the registry's lock goes before this one.

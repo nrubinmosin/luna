@@ -218,22 +218,12 @@ pub fn waits_on_background(id: &str) -> Option<Waiting> {
     Some(Waiting { procs })
 }
 
-/// Reads the jobs of the turns that have answered and wait on their
-/// background work (`Run::watched`), the CLI's own process with them.
-fn watch_waiting() {
-    let waiting: Vec<(String, std::sync::Arc<crate::procs::Job>)> = lock()
-        .entries
-        .iter()
-        .filter(|(_, e)| e.run.as_ref().is_some_and(|run| run.after_result))
-        .filter_map(|(id, e)| Some((id.clone(), e.job.clone()?)))
-        .collect();
-    for (id, job) in waiting {
-        // Read with no lock held: it takes a snapshot of every process.
-        let read = left_of(crate::procs::left_in(&job).unwrap_or_default());
-        if let Some(run) = lock().entries.get_mut(&id).and_then(|e| e.run.as_mut()).filter(|run| run.after_result) {
-            run.watched = read;
-        }
-    }
+/// The latest look at a running helper, for the arming report. Its CLI
+/// itself is the running turn, separate from the work it started.
+pub(crate) fn running_processes(id: &str) -> Vec<String> {
+    let registry = lock();
+    let Some(run) = registry.entries.get(id).and_then(|e| e.run.as_ref()) else { return Vec::new() };
+    run.watched.iter().filter(|l| Some(l.pid) != run.pid).map(Leftover::label).collect()
 }
 
 /// What the window needs to make a helper a chat of the person's own. No parent:
@@ -681,9 +671,13 @@ pub(super) fn note_left(e: &mut Entry, read: Option<Vec<(crate::procs::ProcRead,
 /// Every helper's record, for the board power/ follows: between turns what
 /// its turns left is read afresh from its job first. Each read lapses the
 /// openings the window never settled too.
+#[cfg(test)]
 pub fn lives() -> Vec<(String, crate::activity::Life)> {
+    lives_on(&Default::default())
+}
+
+pub(crate) fn lives_on(desktop: &crate::procs::Desktop) -> Vec<(String, crate::activity::Life)> {
     lapse_openings(std::time::Instant::now());
-    watch_waiting();
     let mut moved = false;
     #[cfg(windows)]
     {
@@ -710,27 +704,41 @@ pub fn lives() -> Vec<(String, crate::activity::Life)> {
     // Its CLIs' asks on stdout nobody answered in time are refused, and those
     // that can no longer be answered go (ask.rs `expire_asks`).
     moved |= expire_asks();
-    let jobs: Vec<(String, std::sync::Arc<crate::procs::Job>)> =
-        lock().entries.iter().filter(|(_, e)| e.run.is_none()).filter_map(|(id, e)| Some((id.clone(), e.job.clone()?))).collect();
-    for (id, job) in jobs {
-        // Read with no lock held: it takes a snapshot of every process.
-        let read = crate::procs::left_in(&job);
-        if let Some(e) = lock().entries.get_mut(&id).filter(|e| e.run.is_none() && !e.ending_left) {
-            moved |= note_left(e, read);
-        }
-    }
-    // A turn that was in no job: walked below by parent links until nothing
-    // of it is left.
-    let outside: Vec<(String, Vec<(u32, u64)>)> = lock()
+    // Observe active turns too: the launcher may exit before the turn does.
+    let jobs: Vec<_> = lock()
         .entries
         .iter()
-        .filter(|(_, e)| e.run.is_none() && !e.outside.is_empty())
-        .map(|(id, e)| (id.clone(), e.outside.clone()))
+        .filter_map(|(id, e)| {
+            let run = e.run.as_ref();
+            if run.is_some_and(|r| r.pid.is_none() || (!cfg!(windows) && !r.after_result)) {
+                return None;
+            }
+            Some((id.clone(), e.job.clone()?, e.work.clone(), run.and_then(|r| r.pid)))
+        })
+        .collect();
+    for (id, job, work, running) in jobs {
+        let read = work.read(desktop, Some(&job), running, |_| true);
+        let mut registry = lock();
+        let Some(e) =
+            registry.entries.get_mut(&id).filter(|e| !e.ending_left && e.job.as_ref().is_some_and(|j| std::sync::Arc::ptr_eq(j, &job)))
+        else {
+            continue;
+        };
+        match (&mut e.run, running) {
+            (Some(run), Some(pid)) if run.pid == Some(pid) => run.watched = left_of(read.unwrap_or_default()),
+            (None, None) => moved |= note_left(e, read),
+            _ => {}
+        }
+    }
+    let outside: Vec<_> = lock()
+        .entries
+        .iter_mut()
+        .filter(|(_, e)| (cfg!(windows) || e.run.is_none()) && !e.outside.is_empty())
+        .map(|(id, e)| (id.clone(), walks(e)))
         .collect();
     for (id, turns) in outside {
-        let reads: Vec<((u32, u64), Option<Vec<(crate::procs::ProcRead, String)>>)> =
-            turns.into_iter().map(|(pid, since)| ((pid, since), crate::procs::left_below(pid, since))).collect();
-        if let Some(e) = lock().entries.get_mut(&id) {
+        let reads = read_walks(desktop, turns);
+        if let Some(e) = lock().entries.get_mut(&id).filter(|e| e.run.is_none()) {
             moved |= see_outside(e, reads);
         }
     }
@@ -743,6 +751,19 @@ pub fn lives() -> Vec<(String, crate::activity::Life)> {
     lock().entries.iter().map(|(id, e)| (id.clone(), life_of(e))).collect()
 }
 
+type Walks = Vec<((u32, u64), crate::procs::Work)>;
+
+pub(super) fn walks(e: &mut Entry) -> Walks {
+    e.outside.iter().map(|turn| (*turn, e.walks.entry(*turn).or_default().clone())).collect()
+}
+
+pub(super) fn read_walks(
+    desktop: &crate::procs::Desktop,
+    turns: Walks,
+) -> Vec<((u32, u64), Option<Vec<(crate::procs::ProcRead, String)>>)> {
+    turns.into_iter().map(|((pid, since), work)| ((pid, since), work.below(desktop, pid, since))).collect()
+}
+
 /// What a walk found below each turn that was in no job (`Entry::outside`):
 /// one with nothing left below it is done with; one that could not be walked,
 /// or with something there, stays not known. Whether any went.
@@ -751,6 +772,7 @@ pub(super) fn see_outside(e: &mut Entry, reads: Vec<((u32, u64), Option<Vec<(cra
     for (turn, read) in reads {
         if read.is_some_and(|left| left.is_empty()) {
             e.outside.retain(|t| *t != turn);
+            e.walks.remove(&turn);
         }
     }
     e.outside.len() != before

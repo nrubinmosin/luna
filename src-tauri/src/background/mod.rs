@@ -181,13 +181,15 @@ struct Entry {
     /// Reading a job takes a process snapshot, too much for every
     /// `turn_state`, and not under the registry lock.
     left_running: bool,
+    work: crate::procs::Work,
+    walks: HashMap<(u32, u64), crate::procs::Work>,
     /// Its job would not list when last looked at between turns: what its
     /// turns left is not known, and its record counts that as active.
     left_unlisted: bool,
     /// Turns whose process could not be put in its job (`procs::adopt` or
     /// `join` refused), by the CLI's pid and the turn's start: what they
     /// started is in no job, and not known (active) until a walk below each
-    /// by parent links finds nothing left (`procs::left_below`).
+    /// by parent links finds nothing left (`procs::Work::below`).
     outside: Vec<(u32, u64)>,
     /// Its last job was confirmed empty or gone. This is saved separately
     /// from outstanding parent walks and cleared as a turn begins.

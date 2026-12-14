@@ -160,22 +160,38 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   made before an end starts nothing; one made after it is a new process, the
   id reused.
 - **Both CLIs' chats: the job.** Every read lists what the session's job
-  holds besides its CLI (`procs::in_job`: the CLIs' own helpers
-  `codex-code-mode-host` and `conhost` left out; a program with a window of
-  its own counts, as `Start-Process python server.py` and `start cmd /k npm run
-  dev` show one and are a turn's work all the same). Until the first prompt of a CLI process goes in, all of it
+  holds besides its CLI and the CLIs' own helpers `codex-code-mode-host`
+  and `conhost`. Until the first prompt of a CLI process goes in, all of it
   is the CLI's own furniture, its MCP servers (`Track::furniture`, snapshot at
   every read until then, and last at the first of: a person's Enter on a
   draft, Luna's text sent, Claude Code's `UserPromptSubmit`
   (`activity::submitting`); never at a later hook, a `PostToolUse` whose
   prompt's hook was missed, nor at a read once a turn is seen); where start times are epoch ms
   (Windows) what was born before the first turn's own start (the hook's time,
-  the rollout's `task_started`) is furniture too. The rest are shells, by name,
+  the rollout's `task_started`) is furniture too. After the Windows desktop
+  app exclusion below, the rest are shells, by name,
   for as long as they are there, whatever the CLI version says. A job that will
   not list is `background.unlisted`: not known, active. Off Windows the job is
   the keeper's (`keeper::listed`): the CLI and what hangs from it by parent,
   group or session, and what carries the session's mark (`LUNA_JOB`, set on a
   chat's CLI at its spawn as on a helper's turns: `keeper::marked`).
+- **Windows desktop apps in chats and helpers.** `procs/work.rs` excludes
+  GUI images (PE32 or PE32+ Subsystem 2), visible top-level window owners
+  and their descendants from the job evidence and its activity signature.
+  This keeps changes among an app's workers from resetting quiet time.
+  The CLI root and furniture cannot seed a tree. The filter leaves CLI
+  reports, raw membership, cleanup and handoff alone. Linux and macOS
+  retain the keeper's listing without this filter.
+
+  Each pass shares lazy window and parent snapshots. A parent must be in
+  the tree and born no later than its child. A job's history pins verified
+  identities across reads, including during turns. A hidden app or a worker
+  whose parent exited stays recognized. For a newly seen child of a departed
+  parent the pinned handle must confirm the birth falls within the parent's
+  lifetime. The next successful walk drops departed identities. Respawn
+  starts fresh. A launcher missed between reads or a broken chain leaves
+  uncertain work counted. Unreadable images are retried and a tray icon
+  alone cannot identify a console process by PID.
 - **A helper, either CLI.** Its turn's process and its events, Claude Code's
   stream-json, a Codex `app-server`'s requests and notifications
   (`background::life_of`): a turn's process → running, a question or
@@ -185,13 +201,13 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   else its message (`codex::session::limit_of_message`); a Claude Code helper's off its stream's
   stand-in `assistant` message's `error`, `rate_limit` as a chat's
   `StopFailure` says it). Between turns, every process its turns
-  left in its job (`procs::left_in`) is a shell, active for as long as it is
+  left after filtering its job (`procs::Work`) is a shell, active for as long as it is
   there; there is no hold to run out. Re-read at every read of the records
   (`lives`) and at a turn's end; a job that will not list is
   `background.unlisted`, and so is a turn whose process could not be put in
   the job (`procs::adopt` or, on Windows, `join` refused: `Entry::outside`),
   from its end until a walk below its CLI by parent links, of processes born
-  since the turn began, finds nothing left (`procs::left_below`; off Windows
+  since the turn began, finds nothing left (`procs::Work::below`; off Windows
   there is no such walk, and it stays not known). On Windows the next core
   reopens a job kept by the one that left, and reads what it holds right away.
   Work seen out with the previous core's tie, by `stop_all`, or by the job
@@ -321,10 +337,15 @@ another program's and is left alone.
   the sleep timeout it sleeps the moment the hold goes, which is how an armed
   rule without a hold of its own (0.20.0) let the PC sleep inside its quiet
   window and never fired.
+- Arming through `luna_power_set` takes a fresh reading after drain
+  settlement, serialized with periodic reads and firing checks by
+  `activity::fresh`, outside the power lock. The report separates the
+  caller's running turn from blockers, including its own background work,
+  and gives admitted calls and pending notices alongside session details.
 - **The activity stamp:** one moment on the monotonic clock
   (`activity::last_activity`, an `Instant`), moved by every signal: any hook,
   a read that found a session active or any input of a record changed (a
-  registry word or its time, a rollout growing, a job's members, a turn
+  registry word or its time, a rollout growing, a job's counted members, a turn
   count, a session gone), a helper's turn claimed or ended or its job
   changing (`touch`), an agent's call that may start work coming in or going
   (`power::enter`), a helper's turn about to start, Luna's text into a pane

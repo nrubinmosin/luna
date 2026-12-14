@@ -53,6 +53,8 @@ pub(crate) fn start_on(
         prior_keepers: Vec::new(),
         left_running: false,
         left_unlisted: false,
+        work: Default::default(),
+        walks: Default::default(),
         outside: Vec::new(),
         left_seen_out: false,
         left: Vec::new(),

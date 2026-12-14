@@ -42,6 +42,7 @@ pub fn turn_of(raw: &str) -> Turn {
 /// What one read found of one session, taken with no lock held.
 #[derive(Default)]
 struct Read {
+    work: crate::procs::Work,
     /// Claude Code's registry: its turn word, when it last set it, and the
     /// background shells it names. None where no entry is its own for sure.
     registry: Option<(Turn, Option<u64>, u32)>,
@@ -57,9 +58,15 @@ struct Read {
     dialog: bool,
 }
 
-fn read(p: &crate::pty::ActivityProbe) -> Read {
-    let job = crate::procs::in_job(p.job.as_deref(), p.pid);
-    match p.provider {
+impl Read {
+    fn sees_turn(&self) -> bool {
+        self.rollout.as_ref().is_some_and(|r| r.working || r.completed > 0 || r.first_started_ms.is_some())
+            || matches!(self.registry, Some((Turn::Busy | Turn::Waiting, _, _)))
+    }
+}
+
+fn read_on(p: &crate::pty::ActivityProbe, desktop: &crate::procs::Desktop) -> Read {
+    let mut r = match p.provider {
         Provider::Claude => {
             if let Some(health) = crate::claude::session::account_health(p) {
                 crate::account_blocks::observe(&p.account_path, p.account_dir.as_deref(), health);
@@ -70,16 +77,37 @@ fn read(p: &crate::pty::ActivityProbe) -> Read {
             let api_error = registry
                 .filter(|(turn, _, _)| *turn == Turn::Waiting)
                 .and_then(|_| crate::claude::session::last_api_error(p.pid, p.resume.as_deref(), &p.cwd, p.spawned_at_ms, &p.account_path));
-            Read { registry, api_error, job, ..Default::default() }
+            Read { registry, api_error, ..Default::default() }
         }
         Provider::Codex => {
             let live = codex_live(p);
             let rollout = crate::codex::session::rollout_read(&live);
             let working = rollout.as_ref().is_some_and(|r| r.working && !r.unreadable);
             let dialog = working && crate::pty::manager().screen(&p.id).is_some_and(|s| crate::codex::session::approval_on(&s));
-            Read { rollout, agents: crate::codex::session::children_at_work(&live), job, dialog, ..Default::default() }
+            Read { rollout, agents: crate::codex::session::children_at_work(&live), dialog, ..Default::default() }
         }
-    }
+    };
+    let (work, furniture, first, turned) = {
+        let st = state().lock().unwrap_or_else(|e| e.into_inner());
+        let t = st.tracks.get(&p.id);
+        let same = t.filter(|t| t.spawned_at_ms == 0 || t.spawned_at_ms == p.spawned_at_ms);
+        let furniture = t.filter(|t| t.spawned_at_ms == p.spawned_at_ms || t.furnished_for == p.spawned_at_ms);
+        (
+            same.map(|t| t.work.clone()).unwrap_or_default(),
+            furniture.map(|t| t.furniture.clone()).unwrap_or_default(),
+            same.and_then(|t| t.first_turn_ms),
+            same.is_some_and(|t| t.turned),
+        )
+    };
+    let first = first.or_else(|| r.rollout.as_ref()?.first_started_ms);
+    let turning = turned || r.sees_turn();
+    // Before the first turn collect the CLI's furniture unfiltered. It
+    // must never become an application root for a later turn's commands.
+    r.job = work.read(desktop, p.job.as_deref(), p.pid, |proc| {
+        turning && !furniture.contains(proc) && first.is_none_or(|at| proc.started_ms >= at)
+    });
+    r.work = work;
+    r
 }
 
 /// Folds one read into a session's track. Whether anything it read differs
@@ -128,6 +156,7 @@ fn take(t: &mut Track, p: &crate::pty::ActivityProbe, r: Read, now: u64) -> bool
     }
     t.registry_shells = r.registry.map_or(0, |(_, _, shells)| shells);
     t.api_error = r.api_error;
+    let turned_now = t.turned || r.sees_turn();
     if let Some(agents) = r.agents {
         // Codex's subagents are what their rollouts say at this read, read
         // whole each time; one its own hook said is on a prompt (its thread
@@ -142,10 +171,6 @@ fn take(t: &mut Track, p: &crate::pty::ActivityProbe, r: Read, now: u64) -> bool
             .collect();
         t.agents_on_disk = true;
     }
-    // A turn of this process seen at this read: for Codex its rollout, for
-    // Claude Code its registry (its hooks say so at once, `on_hook`).
-    let rollout_turned = r.rollout.as_ref().is_some_and(|r| r.working || r.completed > 0 || r.first_started_ms.is_some());
-    let turned_now = t.turned || rollout_turned || matches!(disk, Some(Turn::Busy | Turn::Waiting));
     // Until the first turn, all its job holds is the CLI's own. Not at the
     // read that finds the first turn begun: what is in the job now may be its;
     // nor once its first prompt has gone in (`submitting`), which took the
@@ -162,6 +187,7 @@ fn take(t: &mut Track, p: &crate::pty::ActivityProbe, r: Read, now: u64) -> bool
     t.rollout = r.rollout;
     t.dialog = r.dialog;
     t.unlisted = r.job.is_none();
+    t.work = r.work;
     t.job = r.job;
     if let Some(end) = t.rollout.as_ref().and_then(|r| r.last_end_ms) {
         t.end_seen_ms = t.end_seen_ms.max(end);
@@ -219,20 +245,24 @@ fn take(t: &mut Track, p: &crate::pty::ActivityProbe, r: Read, now: u64) -> bool
     changed || t.life.active()
 }
 
-/// One pass over every live terminal session, plus the helpers' records as they
-/// stand (`helpers`), which keep no track here. Called by the reader thread;
-/// public so a test can drive it with probes of its own.
+/// One pass over every live session. Serialize the reader, firing recheck
+/// and arming report from the probes onward so an older read cannot win.
 ///
 /// The registry, rollouts, transcripts and jobs are read outside the state
 /// lock: a hook is answered only once `on_hook` has had it, and Claude Code
 /// holds its turn until the hook's post is answered.
-pub fn reconcile(probes: Vec<crate::pty::ActivityProbe>, helpers: Vec<(String, Life)>) -> Summary {
+pub(crate) fn fresh() -> Summary {
+    static READER: Mutex<()> = Mutex::new(());
+    let _reader = READER.lock().unwrap_or_else(|e| e.into_inner());
+    let desktop = crate::procs::Desktop::default();
+    let probes = crate::pty::manager().activity_probes();
+    let helpers = crate::background::lives_on(&desktop);
     // Taken before the reads: one begun before a hook is not read as after it.
     let now = now_ms();
     // The agents' registry is read before the state's lock is taken, never
     // under it.
     let owing = crate::agents::helpers_owing();
-    let reads: Vec<Read> = probes.iter().map(read).collect();
+    let reads: Vec<Read> = probes.iter().map(|p| read_on(p, &desktop)).collect();
     let mut sessions = Vec::with_capacity(probes.len() + helpers.len());
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let st = &mut *st;
@@ -285,7 +315,6 @@ pub fn start() {
         .name("luna-activity".into())
         .spawn(move || {
             let mut last = (std::time::Instant::now(), now_ms() as i64);
-            let read = || reconcile(crate::pty::manager().activity_probes(), crate::background::lives());
             loop {
                 std::thread::sleep(READ_EVERY);
                 let (mono, wall) = (last.0.elapsed(), now_ms() as i64 - last.1);
@@ -295,7 +324,7 @@ pub fn start() {
                     reset_idle();
                     crate::power::woke();
                 }
-                crate::power::tick(&read(), read);
+                crate::power::tick(&fresh(), fresh);
             }
         })
         .expect("spawn activity thread");
@@ -336,6 +365,7 @@ pub(crate) fn lives_without_evidence_for_test() -> Vec<SessionLife> {
         std::fs::create_dir_all(&dir).unwrap();
         dir
     };
+    let read = |p: &crate::pty::ActivityProbe| read_on(p, &Default::default());
     let mut lives = Vec::new();
     let mut folded = |p: &crate::pty::ActivityProbe, r: Read| {
         let mut t = Track::default();
@@ -406,6 +436,40 @@ fn deny_reads(path: &std::path::Path) -> Option<Box<dyn std::any::Any>> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).ok()?;
         std::fs::File::open(path).is_err().then(|| Box::new(()) as Box<dyn std::any::Any>)
     }
+}
+
+/// A real job read on both sides of a turn boundary, for the power rule.
+#[cfg(all(test, windows))]
+pub(crate) fn after_turn_for_test(provider: Provider, job: std::sync::Arc<crate::procs::Job>) -> SessionLife {
+    let p = crate::pty::ActivityProbe {
+        id: "power-app".into(),
+        provider,
+        pid: None,
+        cwd: String::new(),
+        spawned_at_ms: 1,
+        resume: None,
+        account_path: String::new(),
+        account_dir: None,
+        claude_thread: None,
+        job: Some(job),
+    };
+    let mut t = Track::default();
+    let mut sample = |running: bool, at| {
+        let job = t.work.read(&Default::default(), p.job.as_deref(), None, |_| true);
+        let mut r = Read { job, work: t.work.clone(), ..Default::default() };
+        match provider {
+            Provider::Claude => r.registry = Some((if running { Turn::Busy } else { Turn::Idle }, Some(at), 0)),
+            Provider::Codex => {
+                r.rollout = Some(RolloutRead { seen_turn: true, working: running, completed: u32::from(!running), ..Default::default() })
+            }
+        }
+        take(&mut t, &p, r, at)
+    };
+    assert!(sample(true, 1000));
+    sample(false, 2000);
+    let unchanged = !sample(false, 2000);
+    assert_eq!(unchanged, !t.life.active());
+    SessionLife::of(&p.id, t.life)
 }
 
 #[cfg(test)]
@@ -963,6 +1027,30 @@ mod tests {
         let fresh = Read { job: Some(vec![proc(40, 60, "node.exe")]), ..Default::default() };
         take(&mut t, &again, fresh, 2_000);
         assert!(!t.turned && t.furniture.contains(&crate::procs::ProcRead { pid: 40, started_ms: 60 }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_gui_process_joining_the_job_does_not_restart_quiet_time() {
+        use crate::procs::testkit::{job_of, suspended_gui, Kids};
+        let kids = Kids(vec![suspended_gui(), suspended_gui()]);
+        let job = job_of(&kids.0[0]);
+        let p = probe("rc-app", Provider::Codex);
+        let mut t = Track::default();
+        let work = crate::procs::Work::default();
+        let read = || Read {
+            rollout: Some(RolloutRead { seen_turn: true, completed: 1, ..Default::default() }),
+            job: work.helper(&job),
+            work: work.clone(),
+            ..Default::default()
+        };
+        assert!(take(&mut t, &p, read(), 1_000));
+        assert!(crate::procs::join(&job, kids.0[1].id()));
+        assert!(!take(&mut t, &p, read(), 2_000));
+        let mut claimed = read();
+        claimed.rollout.as_mut().unwrap().shells.push(("1".into(), "build".into(), 1_500));
+        assert!(take(&mut t, &p, claimed, 3_000));
+        assert_eq!(t.life.background.names, ["build"]);
     }
 
     /// The board: activity of any kind, a read whose inputs changed with no

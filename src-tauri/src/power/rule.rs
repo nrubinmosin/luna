@@ -424,9 +424,13 @@ pub(super) fn wake(st: &mut State) -> Option<String> {
 
 /// The sessions active now, and of those the ones held on a question or a
 /// permission, by their chat names.
-pub(super) fn active_names(summary: &Summary, but: Option<&str>) -> (Vec<String>, Vec<String>) {
+pub(super) fn active_names(summary: &Summary, caller: Option<&str>) -> (Vec<String>, Vec<String>) {
     let name = |id: &str| crate::agents::chat_name(id).unwrap_or_else(|| id.to_string());
-    let active: Vec<&crate::activity::SessionLife> = summary.sessions.iter().filter(|s| s.busy && Some(s.id.as_str()) != but).collect();
+    let active: Vec<&crate::activity::SessionLife> = summary
+        .sessions
+        .iter()
+        .filter(|s| s.busy && (Some(s.id.as_str()) != caller || s.life.phase != crate::activity::Phase::Running || s.life.background.any()))
+        .collect();
     let waiting = active.iter().filter(|s| s.life.phase == crate::activity::Phase::Asking).map(|s| name(&s.id)).collect();
     (active.iter().map(|s| name(&s.id)).collect(), waiting)
 }
@@ -521,6 +525,37 @@ mod tests {
         let mut st = armed(Action::Restart, 60);
         assert_eq!(fired(&mut st), vec![Effect::Fire(Action::Restart)]);
         assert!(st.armed.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gui_alone_releases_the_hold_and_allows_shutdown_but_a_server_still_blocks_both() {
+        use crate::procs::testkit::{idler, job_of, suspended_gui, Kids};
+        use crate::provider::Provider;
+        for provider in [Provider::Claude, Provider::Codex] {
+            let mut kids = Kids(vec![suspended_gui()]);
+            let job = job_of(&kids.0[0]);
+            let read = || Summary::of(vec![crate::activity::after_turn_for_test(provider, job.clone())], at(0));
+            let gui = read();
+            assert_eq!(gui.sessions[0].life.status(), "idle");
+            assert_eq!(crate::procs::left_in(&job).unwrap().len(), 1, "raw job kept");
+            let mut hold = State { holding: true, ..Default::default() };
+            advance(&mut hold, true, &gui, at(0));
+            assert_eq!(advance(&mut hold, true, &gui, at(HOLD_LINGER_MS)), [Effect::Hold(false)]);
+            let mut st = armed(Action::Shutdown, 60);
+            assert_eq!(advance(&mut st, true, &gui, at(60_000)), [Effect::Countdown { quiet_for_s: 60 }]);
+            let end = at(60_000 + COUNTDOWN_MS);
+            assert_eq!(advance(&mut st, true, &gui, end), [Effect::Due]);
+            let (now, wall) = on_time(&st, end);
+            assert_eq!(confirm(&mut st, &read(), at(0), now, wall), Effect::Fire(Action::Shutdown));
+
+            kids.0.push(idler(30));
+            assert!(crate::procs::join(&job, kids.0[1].id()));
+            let server = read();
+            assert_eq!(server.sessions[0].life.status(), "background");
+            assert_eq!(advance(&mut State::default(), true, &server, at(0)), [Effect::Hold(true)]);
+            assert!(advance(&mut armed(Action::Shutdown, 60), true, &server, end).is_empty());
+        }
     }
 
     #[test]

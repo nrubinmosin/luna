@@ -82,19 +82,19 @@ pub fn kill(id: &str) -> Vec<String> {
 /// pid to walk from always does, what it left is settled as not found.
 /// Anything the walk does find stays, and stays active.
 fn settle_unlisted(id: &str) {
-    let turns: Vec<(u32, u64)> = {
-        let r = lock();
+    let turns = {
+        let mut r = lock();
         let Some(e) = r
             .entries
-            .get(id)
+            .get_mut(id)
             .filter(|e| e.run.is_none() && e.job.is_none() && !e.ending_left && (e.left_unlisted || !e.outside.is_empty()))
         else {
             return;
         };
-        e.outside.clone()
+        walks(e)
     };
     // Read with no lock held: it takes a snapshot of every process.
-    let reads = turns.into_iter().map(|(pid, since)| ((pid, since), crate::procs::left_below(pid, since))).collect();
+    let reads = read_walks(&Default::default(), turns);
     let settled = {
         let mut r = lock();
         let Some(e) = r.entries.get_mut(id).filter(|e| e.run.is_none() && e.job.is_none()) else { return };
@@ -125,13 +125,14 @@ fn settle_unlisted(id: &str) {
 fn end_left_marked(id: &str, job: &crate::procs::Job) -> Vec<String> {
     let ended = crate::procs::end_leftovers(job, None);
     // A process ended is still in the job for a moment, as the OS tears it down.
-    let mut still = crate::procs::left_in(job);
+    let work = lock().entries.get(id).map(|e| e.work.clone()).unwrap_or_default();
+    let mut still = work.helper(job);
     for _ in 0..20 {
         if still.as_ref().is_some_and(|s| s.is_empty()) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
-        still = crate::procs::left_in(job);
+        still = work.helper(job);
     }
     #[cfg(test)]
     tests::while_ending(id);
@@ -277,16 +278,16 @@ pub fn left_named(id: &str) -> Option<String> {
 /// in a turn again, ending its job, gone, or brought back across a core
 /// with no handle on it). One with nothing left says so: the debt for its
 /// end stays, and the notice of that end follows. Read under the registry's
-/// lock, as the text is written under it: only the job's own members, each
-/// through a handle of its own (procs `list`). What it read is not noted:
+/// lock, as the text is written under it. The same application exclusions
+/// apply as at turn end. What it read is not noted:
 /// `lives` does that, and tells the window.
 fn job_footer(r: &Registry, id: &str) -> String {
     #[cfg(test)]
     if let Some(read) = job_read_for_test(id) {
         return footer_of(read);
     }
-    let job = r.entries.get(id).filter(|e| e.run.is_none() && !e.ending_left).and_then(|e| e.job.as_ref());
-    footer_of(job.and_then(|job| crate::procs::left_in(job)).map(left_of))
+    let entry = r.entries.get(id).filter(|e| e.run.is_none() && !e.ending_left);
+    footer_of(entry.and_then(|e| e.work.helper(e.job.as_deref()?)).map(left_of))
 }
 
 fn footer_of(read: Option<Vec<Leftover>>) -> String {

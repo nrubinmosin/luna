@@ -14,11 +14,9 @@
 //! a job when a session is done with is ended by `end_leftovers`, which the
 //! CLI's own tree kill misses: a process whose parent had already gone. A
 //! program with a window of its own — a browser a login opened, an editor — is
-//! the user's, not the session's work, and is not ended. It is counted all the
-//! same: `Start-Process python server.py` or `start cmd /k npm run dev` shows a
-//! console window of its own and is a turn's work too, and a program that came
-//! up in a job after the CLI's furniture was taken is either, which only a
-//! person can tell. Liveness errs active, ending errs spared.
+//! spared. Liveness has its own rule (work.rs): on Windows a GUI image also
+//! identifies an application, even with its windows hidden. That says nothing
+//! about which processes to end or hand off.
 //!
 //! A background helper has no terminal to go with, so its job is tied to the
 //! core (`tie`): the OS ends what is in it when the core's handle closes, as it
@@ -46,6 +44,8 @@
 #[cfg_attr(not(windows), path = "unix.rs")]
 mod imp;
 mod leftovers;
+mod work;
+pub(crate) use work::{Desktop, Work};
 #[cfg(all(test, windows))]
 pub(crate) mod testkit;
 
@@ -89,8 +89,7 @@ pub struct ProcRead {
 }
 
 /// What a session's job holds right now, each process with its name, the CLI
-/// itself (`root`) left out and every program with a window of its own kept:
-/// this is for liveness, which counts a console a turn opened for its server.
+/// itself (`root`) left out. This is raw membership, before any GUI exclusions.
 /// None when the job cannot be listed: not known is not empty.
 pub fn listed(job: Option<&Job>, root: Option<u32>) -> Option<Vec<(ProcRead, String)>> {
     let all = match (job, root) {
@@ -115,19 +114,6 @@ fn unshown(all: Vec<(ProcRead, String)>, windowed: &std::collections::HashSet<u3
     let reads: Vec<ProcRead> = all.iter().map(|(r, _)| *r).collect();
     let shown = shown(&reads, windowed, edges);
     all.into_iter().filter(|(r, _)| !shown.contains(&r.pid)).collect()
-}
-
-/// What runs below a helper's turn whose process could not be put in its job
-/// (`adopt` or `join` refused): every process below its CLI (`cli`) by parent
-/// links born no earlier than the turn (`since_ms`, so a pid taken since by
-/// another is no parent), the CLI itself and its own helpers aside, as `left_in`
-/// has a job; a program with a window of its own counts. None where processes
-/// cannot be walked so (off Windows, a snapshot refused): not known is not
-/// empty.
-pub fn left_below(cli: u32, since_ms: u64) -> Option<Vec<(ProcRead, String)>> {
-    let all: Vec<(ProcRead, String)> =
-        imp::list_below(cli)?.into_iter().filter(|(r, _)| r.pid != cli && (!STARTS_IN_EPOCH_MS || r.started_ms >= since_ms)).collect();
-    Some(all.into_iter().filter(|(_, name)| !is_furniture(name)).collect())
 }
 
 /// `listed` without names, nothing for a job that cannot be listed: for the
@@ -169,7 +155,7 @@ pub fn left_in(job: &Job) -> Option<Vec<(ProcRead, String)>> {
 
 /// What a terminal session's job holds besides its CLI (`root`), for its
 /// lifecycle record: each process with its name, the CLIs' own helpers left
-/// out and programs with a window of their own counted. Which of it came up with the
+/// out, before the GUI exclusions. Which of it came up with the
 /// CLI and which a turn started is the record's to tell (activity/). None when
 /// the job cannot be listed.
 pub fn in_job(job: Option<&Job>, root: Option<u32>) -> Option<Vec<(ProcRead, String)>> {
@@ -414,10 +400,9 @@ mod tests {
         assert!(!shown.contains(&31), "a child older than its parent pid is not its child");
     }
 
-    /// A console a turn opened for its server shows a window: `listed` keeps it
-    /// for liveness, and ending spares it as the user's (`unshown`).
+    /// The raw listing keeps every member. Cleanup spares visible trees.
     #[test]
-    fn a_member_with_a_window_is_spared_by_ending_only() {
+    fn cleanup_spares_a_member_with_a_window() {
         let all =
             vec![(p(20, 1_000), "cmd.exe".to_string()), (p(21, 2_000), "node.exe".to_string()), (p(30, 1_000), "ping.exe".to_string())];
         let windowed: std::collections::HashSet<u32> = [20].into();
