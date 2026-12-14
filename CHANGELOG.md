@@ -8,6 +8,57 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-14
+
+Chats can run in Docker environments, apart from your files, each with
+its own accounts and projects. Isolated Codex chats under a trusted root
+stop asking to review project hooks, and Copy ID finds a chat for Luna's
+tools.
+
+### Added
+
+- Docker environments (Windows x64, Docker Desktop installed for all
+  users). In **Settings → General → Environments**, type a name and
+  choose **Create**: Luna makes a container from its signed environment
+  image, with a volume for that environment's accounts, projects and its
+  own Luna core. **Attach** switches the window to it and **Select** on
+  This PC switches back; sessions on the side you leave keep running.
+  Sign in to accounts there as on This PC.
+- Each environment row shows its container state. **Start** and **Stop**
+  work without attaching; Stop waits until no session, sign-in or helper
+  is running inside. **Remove** asks you to confirm, then deletes the
+  environment's containers, volume and its chat list on this PC.
+  **Forget** clears an entry Luna can no longer account for (a missing
+  ownership receipt or a different Docker engine) and leaves Docker's data.
+- **Update** installs a newer environment image, and **Refresh** a newer
+  Luna core, while keeping the volume; both wait until the environment
+  is idle. Images come from their own signed channel, pulled by digest,
+  and Luna verifies its Linux core before copying it in. A failed update
+  restores the original container; **Recover** finishes one that was cut
+  short.
+- Give another chat the ID from **Copy ID** to find or message a Claude
+  Code or Codex chat. Luna's session search also takes the first eight or
+  more characters and lists every chat that matches.
+
+### Fixed
+
+- Isolated Codex chats started under a Codex trusted root get the main
+  checkout's hook approvals, so Codex no longer asks to review those
+  hooks in every isolated chat, and keep them when the chat resumes in
+  the same worktree. Outside a trusted root Codex asks as before.
+- Codex helpers say why they skipped each project hook.
+- Settings sync in an environment skips accounts it can't confirm are
+  still the ones it found when the pass began.
+
+### Security
+
+- Sessions in an environment ask before a shell command reaches host
+  paths, elevated container settings or Docker resources the environment
+  did not create. Scripts and direct use of Docker's socket are not
+  checked; the user guide says what that leaves open.
+- Luna moves to serde_json 1.0.157, past two advisories in its JSON
+  parser (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+
 ## [0.26.2] - 2026-12-04
 
 Claude Code chats follow new output again, and the status bar counts
@@ -2507,7 +2558,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.26.2...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.27.0...HEAD
+[0.27.0]: https://github.com/nrubinmosin/luna/compare/v0.26.2...v0.27.0
 [0.26.2]: https://github.com/nrubinmosin/luna/compare/v0.26.1...v0.26.2
 [0.26.1]: https://github.com/nrubinmosin/luna/compare/v0.26.0...v0.26.1
 [0.26.0]: https://github.com/nrubinmosin/luna/compare/v0.25.0...v0.26.0
