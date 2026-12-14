@@ -235,7 +235,9 @@ nothing depends on a global install.
   against the release's checksum) is refused and never becomes current.
 - Claude Code sessions run with `DISABLE_AUTOUPDATER=1` and Codex sessions with
   `-c check_for_update_on_startup=false`, passed to every chat and helper turn
-  (a sign-in runs a bare `codex login`) and never written into an account, so Luna is the only thing that moves either binary.
+  and never written into an account, so Luna is the only thing that moves
+  either binary. Codex sign-in runs `codex login` on **This PC** and
+  `codex login --device-auth` inside a Docker environment.
 
 ## Where to see versions
 

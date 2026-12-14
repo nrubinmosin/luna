@@ -296,18 +296,20 @@ function Invoke-ProviderProbe {
     Expect-Drive 'environment state' 'active_id: Some.*\) Up error'
     Write-Host "Use the disposable Luna Test window only. Its selected environment is $name."
     Write-Host 'In Menu > Accounts, create a Claude account named acceptance-claude and a Codex account named acceptance-codex. Do not copy or sync any account.'
-    Write-Host 'Finish Claude sign-in yourself. Let the Codex Sign in pane finish installing Codex, then close that pane when it offers browser login.'
-    if ((Read-Host 'Type installed after Codex is installed and the sign-in pane is closed, or stop to abort') -cne 'installed') { throw 'Provider probe canceled' }
+    Write-Host 'Finish Claude sign-in by pasting the browser code into its pane. Leave the Codex Sign in pane open at the one-time code.'
+    if ((Read-Host 'Type installed when Codex shows its link, before authorizing. Never enter a code here') -cne 'installed') { throw 'Provider probe canceled' }
     Assert-Engine
     $null = Assert-Container $id $entry.record.id 'container'
     $codexAccount = "$root/luna/accounts/openai/acceptance-codex"
     Guest @('/bin/sh', '-ec', 'test -d "$1" && test ! -L "$1" && test ! -e "$1/auth.json"', 'sh', $codexAccount) | Out-Null
+    # Keep process arguments in the guest. Only the result goes into the evidence.
     $codexState = Guest @('/usr/bin/cat', "$root/luna/codex-cli/state.json") | ConvertFrom-Json
     if ($codexState.current.dir -cnotmatch '^[0-9][0-9a-z.~_-]{0,80}$') { throw 'Could not identify the managed guest Codex executable' }
     $codexExe = "$root/luna/codex-cli/versions/$($codexState.current.dir)/bin/codex"
-    Guest @('/usr/bin/test', '-x', $codexExe) | Out-Null
-    Write-Host 'Run this in another PowerShell terminal and finish the device authorization yourself. Do not share the code.'
-    Write-Host "docker --config `"$config`" --host npipe:////./pipe/dockerDesktopLinuxEngine exec -it -u agent -e CODEX_HOME=$codexAccount $id $codexExe login --device-auth"
+    $checkLogin = 'ps -ww -eo args= | grep -Fxq -- "$1 login --device-auth" || { echo "Expected guest codex login --device-auth" >&2; exit 1; }'
+    Guest @('/bin/sh', '-ec', $checkLogin, 'sh', $codexExe) | Out-Null
+    Record-Acceptance 'codexDeviceLogin'
+    Write-Host 'Open the link from the Codex pane in your browser and enter its one-time code there within 15 minutes. Do not share the code.'
     Write-Host "After authorizing Codex, start one chat per throwaway account in $root/work. Enable Luna tools in both chats."
     if ((Read-Host 'Type ready after both signed-in guest chats show their prompts, or stop to abort') -cne 'ready') { throw 'Provider probe canceled' }
     $live = @(Observe @{ op = 'list' } | Sort-Object provider)

@@ -5,6 +5,17 @@ keeps its accounts in its own volume. Create or sign into guest accounts
 while attached to that environment. Accounts on **This PC** are not shared
 with it.
 
+In a Docker environment, **Sign in** starts `codex login --device-auth` for
+Codex. Enable [device code login](https://developers.openai.com/codex/auth/#login-on-headless-devices)
+in your personal ChatGPT security settings or ask your workspace admin to
+enable it. This setting applies to your whole ChatGPT account.
+Keep the pane open, open its link in your computer's browser,
+sign in and enter the one-time code from the pane there. The code expires
+in 15 minutes. If it expires, close the pane and choose **Sign in** again.
+Never share the code. On **This PC**, Codex uses its usual browser sign-in.
+Claude Code works the same on both targets. Paste the code from the browser
+into the Claude Code pane when prompted.
+
 ## Account folders
 
 An account is a folder under one root, by default `Documents/luna-accounts`,

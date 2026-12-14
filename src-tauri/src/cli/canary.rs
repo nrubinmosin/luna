@@ -66,7 +66,7 @@ const ACCOUNT_REFUSED: &str = "the provider blocked the account";
 /// of usage left, or of the network or the API: none of it the version's
 /// doing, and each ends a session fast. Lowercase, a typographic apostrophe
 /// read as a plain one; each as the binary carries it, Claude Code 2.1.325
-/// and Codex 0.169.0 (docs/cli-compatibility.md). Read only in the failure
+/// and Codex 0.169.0 and 0.177.4 (docs/cli-compatibility.md). Read only in the failure
 /// (`LastWords::failure`): a helper's is what its own stream said the turn
 /// failed on (background/run.rs), a pane's the last line it printed, so
 /// such words further up (a reconnect it got past, a prompt) do not hide a
@@ -74,6 +74,7 @@ const ACCOUNT_REFUSED: &str = "the provider blocked the account";
 const OUTSIDE_ANYWHERE: &[(&str, &str)] = &[
     // Codex: "unexpected status 401 Unauthorized", its `error`.
     ("401 unauthorized", SIGN_IN),
+    ("device code login is not enabled", SIGN_IN),
     // Claude Code: "Not logged in · Please run /login", "Session expired.
     // Please run /login to sign in again.", "Not logged in · Run /login",
     // "Invalid API key · Fix external API key", "Authentication required ·
@@ -852,6 +853,7 @@ mod tests {
             ("Invalid API key · Fix external API key", SIGN_IN),
             ("Authentication required · Sign in again", SIGN_IN),
             ("Error: Your access token could not be refreshed. Please log out and sign in again.", SIGN_IN),
+            ("device code login is not enabled for this Codex server. Use the browser login or verify the server URL.", SIGN_IN),
             ("You've hit your session limit · resets 3pm", LIMIT),
             ("Opus weekly limit reached · usage limit reached · send a message after it resets", LIMIT),
             ("Your credit balance is too low to access the Anthropic API.", LIMIT),

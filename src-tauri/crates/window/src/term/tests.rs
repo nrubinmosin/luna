@@ -845,6 +845,43 @@ fn the_sessions_exit_and_refused_input_are_said_in_the_pane(cx: &mut TestAppCont
     assert_eq!(p.take(), "");
 }
 
+fn disabled_device_code_pane(cx: &mut TestAppContext, paths: crate::SessionPaths, login: bool, code: u32) -> Pane<'_> {
+    let mut p = open_with(cx, Provider::Codex, LinkState::Up, demo::attached("", 1));
+    p.host.session_paths_as(paths);
+    p.view.update(p.cx, |v, _| {
+        v.scope = crate::host::Attachment::capture(&v.models.host);
+        v.spec.args["login"] = json!(login);
+    });
+    p.host.output("s1", b"Error: failed to request device code: device code login is ");
+    p.host.output("s1", b"not enabled for this Codex server. Use the browser login or verify the server URL.\r\n");
+    p.tell(event::PTY_EXIT, json!({ "id": "s1", "code": code, "generation": 1 }));
+    p.settle();
+    assert!(p.shows("[session exited]"));
+    p
+}
+
+#[gpui::test]
+fn failed_guest_codex_login_explains_disabled_device_codes(cx: &mut TestAppContext) {
+    let mut p = disabled_device_code_pane(cx, crate::SessionPaths::GuestLinux(1), true, 1);
+    assert!(p.shows("ChatGPT security settings"));
+    assert!(p.shows("ask your workspace admin. Then choose Sign in again."));
+}
+
+#[gpui::test]
+fn native_codex_login_omits_device_code_hint(cx: &mut TestAppContext) {
+    assert!(!disabled_device_code_pane(cx, crate::SessionPaths::ThisPc, true, 1).shows("ChatGPT security settings"));
+}
+
+#[gpui::test]
+fn guest_codex_chat_omits_device_code_hint(cx: &mut TestAppContext) {
+    assert!(!disabled_device_code_pane(cx, crate::SessionPaths::GuestLinux(1), false, 1).shows("ChatGPT security settings"));
+}
+
+#[gpui::test]
+fn successful_guest_codex_login_omits_device_code_hint(cx: &mut TestAppContext) {
+    assert!(!disabled_device_code_pane(cx, crate::SessionPaths::GuestLinux(1), true, 0).shows("ChatGPT security settings"));
+}
+
 #[gpui::test]
 fn an_exit_heard_before_the_start_answered_ends_it_after_its_backlog(cx: &mut TestAppContext) {
     let mut p = open_with(cx, Provider::Codex, LinkState::Starting, demo::attached("bye\r\n", 2));

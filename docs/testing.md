@@ -195,13 +195,15 @@ After the fake case, an operator can run the separate procedure:
 
 Run this case yourself. It opens a disposable visible Luna Test window for
 the sign-in and refusal prompts. In **Menu → Accounts**, add the two accounts
-with the names the script gives. Complete Claude Code's sign-in there. Let
-the Codex sign-in pane install its CLI, then close that pane when it offers
-browser login. The script prints a `docker exec` command that uses the
-disposable container's full ID, its managed Codex executable and the fresh
-guest `CODEX_HOME`. Run it in another terminal and complete `login
---device-auth` yourself. That flow needs no guest browser callback on the
-Windows host. Do not copy tokens or use a real account folder, settings
+with the names the script gives. Paste Claude Code's browser code into its
+pane as usual. For Codex, first enable device code login in ChatGPT security
+settings or ask your workspace admin to enable it. Leave the Codex sign-in
+pane open when the link and one-time code appear. Type `installed` in the
+script so it can check the fresh guest account and verify that the pane
+is running `codex login --device-auth` before authorization. Then
+open the link in your host browser and enter the code there within 15 minutes.
+Check that the pane closes on success. Never share the code.
+Do not copy tokens or use a real account folder, settings
 parent, or sync source. No source account is accessed, so there is no
 source credential fingerprint to compare. The guest accounts will use real
 quota.

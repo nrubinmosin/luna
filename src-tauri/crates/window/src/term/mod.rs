@@ -877,6 +877,17 @@ impl TermPane {
         self.attaching = None;
         self.queue.clear();
         self.phase = Phase::Ended;
+        if self.exit_code.is_some_and(|code| code != 0)
+            && self.spec.provider == Provider::Codex
+            && self.spec.args["login"] == true
+            && self.scope.session_paths().is_guest()
+        {
+            self.parser.notice_if_visible(
+                "device code login is not enabled for this Codex server",
+                "\r\nEnable device code login in your ChatGPT security settings,\r\n\
+                 or ask your workspace admin. Then choose Sign in again.",
+            );
+        }
         self.parser.notice("\r\n\x1b[2m[session exited]\x1b[0m\r\n");
         let id = self.spec.id.clone();
         self.models.workspace.update(cx, |w, cx| w.on_exit(&id, cx));

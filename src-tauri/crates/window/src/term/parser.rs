@@ -32,6 +32,7 @@ use super::colors::TermPalette;
 use crate::host::OutputSink;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Osc52, Term};
@@ -177,6 +178,7 @@ enum Job {
     /// no query answered, after any synchronized update the live output left
     /// open is drawn, and with one it leaves open drawn too, still quiet.
     Quiet(Vec<u8>),
+    NoticeIfVisible(&'static str, &'static str),
     /// Runs on the parser thread after everything before it, for the pane, a
     /// test or the bench to know where the parse is.
     Mark(Box<dyn FnOnce() + Send>),
@@ -485,6 +487,11 @@ impl Parser {
         let _ = self.jobs.send(Job::Quiet(text.as_bytes().to_vec()));
     }
 
+    /// Check here in the queue so even the last output before exit has been parsed.
+    pub fn notice_if_visible(&self, message: &'static str, notice: &'static str) {
+        let _ = self.jobs.send(Job::NoticeIfVisible(message, notice));
+    }
+
     /// Output as if the session had written it (tests).
     #[cfg(test)]
     pub fn feed(&self, bytes: &[u8]) {
@@ -577,6 +584,15 @@ impl Thread {
                     true
                 }
                 Job::Quiet(b) => self.quiet(&mut parser, &mut osc, &b),
+                Job::NoticeIfVisible(message, notice) => {
+                    self.end_sync(&mut parser);
+                    let visible = {
+                        let term = self.term.lock();
+                        let end = Point::new(term.bottommost_line(), term.last_column());
+                        term.bounds_to_string(Point::new(Line(0), Column(0)), end).contains(message)
+                    };
+                    !visible || self.quiet(&mut parser, &mut osc, notice.as_bytes())
+                }
                 // Whoever waits for the parse to get here sees what was
                 // dropped before it said too.
                 Job::Mark(f) => {

@@ -129,8 +129,9 @@ is no Luna grant.
 `--no-daemon` keeps the session in this process and pty rather than in Codex's
 shared server (which the `-c` overrides rule out anyway). Codex refuses
 `--worktree` on resume, so a worktree chat resumes as `resume <uuid> -C
-<worktree>`; a worktree gone fails the start. Login is the same command as
-`codex login` in the account folder.
+<worktree>`; a worktree gone fails the start. Sign-in runs `codex login` in
+the account folder. A core with an environment volume adds `--device-auth`
+because the host browser cannot reach the guest's loopback callback.
 
 The core does not start a folder that does not exist: portable-pty would
 silently substitute the user's profile. Before anything of a start is made
