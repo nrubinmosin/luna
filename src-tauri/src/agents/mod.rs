@@ -94,6 +94,11 @@ pub use wait::{report_replies, report_reply, wait, wait_many, ReportPart};
 use held::held_sender;
 use notifier::notifier;
 
+#[cfg(test)]
+pub(crate) fn chat_messages(id: &str, provider: crate::provider::Provider) -> Vec<Message> {
+    read::transcript_path(crate::pty::manager(), id).map_or_else(Vec::new, |path| said::messages_at(&path, provider, 0))
+}
+
 /// Starts the notifier and what types in the sends held for people, once.
 pub fn init() {
     static STARTED: std::sync::Once = std::sync::Once::new();

@@ -461,11 +461,82 @@ fn codex_a_lead_gets_its_helpers_answer_in_a_folder_without_git() {
     a_lead_gets_its_helpers_answer_in_a_folder_without_git(Provider::Codex);
 }
 
+/// A fresh chat has just one turn. Either CLI can mark its final answer in
+/// the transcript before the hub hears Stop, or flush the text after Stop.
+#[derive(Default)]
+struct ChatTurn {
+    submitted: bool,
+    ended: bool,
+    reply: Option<String>,
+}
+
+impl ChatTurn {
+    fn observe(&mut self, id: &str, provider: Provider) {
+        {
+            let heard = crate::hub::HEARD.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, event) in heard.iter().filter(|(chat, _)| chat == id) {
+                match event.as_str() {
+                    "UserPromptSubmit" => self.submitted = true,
+                    "Stop" | "StopFailure" | "Interrupt" => self.ended = true,
+                    _ => {}
+                }
+            }
+        }
+        self.read(&crate::agents::chat_messages(id, provider));
+    }
+
+    fn read(&mut self, messages: &[crate::agents::Message]) {
+        self.submitted |= self.ended || messages.iter().any(|m| m.role == "user");
+        if let Some(last) = messages.iter().rev().find(|m| m.role == "assistant") {
+            self.submitted = true;
+            self.ended |= last.final_answer;
+            if self.ended && !last.text.trim().is_empty() {
+                self.reply = Some(last.text.trim().to_owned());
+            }
+        }
+    }
+
+    fn check(&self, expected: &str, screen: &str, expired: bool) -> Result<bool, String> {
+        match self.reply.as_deref() {
+            Some(text) if text != expected => Err(format!("wrong answer: got {text:?}, expected {expected:?}")),
+            Some(_) if screen.contains(expected) => Ok(true),
+            Some(_) if expired => Err(format!("the reply {expected:?} never appeared on screen")),
+            None if expired && !self.submitted => Err("the prompt was not submitted".into()),
+            None if expired => Err("the prompt was submitted but there was no reply".into()),
+            _ => Ok(false),
+        }
+    }
+}
+
+#[test]
+fn chat_failures_distinguish_submission_reply_and_display() {
+    let mut turn = ChatTurn::default();
+    let expected = "3739AC35";
+    assert!(turn.check(expected, "", true).unwrap_err().contains("not submitted"));
+    turn.submitted = true;
+    assert!(turn.check(expected, "", true).unwrap_err().contains("no reply"));
+    turn.ended = true;
+    assert_eq!(turn.check(expected, "", false), Ok(false));
+    let claude = br#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"8382RN73AC"}]}}
+"#;
+    let codex = br#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"8382RN73AC"}]}}
+"#;
+    for messages in [crate::claude::session::messages_in(claude, 0, false).0, crate::codex::session::messages_in(codex).0] {
+        let mut completed = ChatTurn::default();
+        completed.read(&messages);
+        assert!(completed.check(expected, "", false).unwrap_err().contains("\"8382RN73AC\""));
+    }
+    turn.reply = Some(expected.into());
+    assert_eq!(turn.check(expected, "", false), Ok(false));
+    assert!(turn.check(expected, "", true).unwrap_err().contains("screen"));
+    assert_eq!(turn.check(expected, expected, false), Ok(true));
+}
+
 /// A chat, started as the window starts one (`ensure_*_session`: the CLI's own
 /// terminal UI in a pseudo-console, no window needed), in a folder with no git:
 /// the CLI stays up, and a prompt typed into it is answered on its screen.
-/// Its answer is the prompt's word reversed, which the typed prompt itself
-/// does not hold. The folder is trusted first, as the person's trust box does,
+/// The typed prompt keeps the two halves of the answer apart so its echo
+/// cannot pass. The folder is trusted first, as the person's trust box does,
 /// so no trust dialog stands between the start and the prompt.
 fn a_chat_runs_in_a_folder_without_git(provider: Provider) {
     let Some(live) = live(provider) else { return };
@@ -546,19 +617,29 @@ fn a_chat_runs_in_a_folder_without_git(provider: Provider) {
     }
     assert!(!screen().to_lowercase().contains("not a git repo"), "the CLI complains of no repository: {}", screen());
 
-    let word = nonce().replace("LUNA-LIVE-", "");
-    let backwards: String = word.chars().rev().collect();
-    let typed = format!("Reverse this string and reply with the reversed string only, no tools: {word}");
+    let expected = nonce().replace("LUNA-LIVE-", "");
+    let (first, second) = expected.split_at(4);
+    let typed = format!("Reply only with {first} followed immediately by {second}, no spaces, no tools.");
     pty.write(&id, typed.as_bytes()).expect("typing into the chat");
     std::thread::sleep(Duration::from_secs(1));
     pty.write(&id, b"\r").expect("sending it");
+    let sent = Instant::now();
+    let mut turn = ChatTurn::default();
+    let mut ended = None;
     loop {
-        if screen().contains(&backwards) {
+        turn.observe(&id, provider);
+        // A missing Enter needs no model timeout. Once the turn ends, allow
+        // five seconds for the transcript and terminal to catch up.
+        let expired = Instant::now() >= deadline
+            || (!turn.submitted && sent.elapsed() >= Duration::from_secs(15))
+            || sent.elapsed() >= Duration::from_secs(60)
+            || (turn.ended && ended.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5));
+        let now = screen();
+        if turn.check(&expected, &now, expired).unwrap_or_else(|why| panic!("{why}; its screen: {now}")) {
             break;
         }
-        assert!(pty.alive(&id), "the CLI exited; its screen: {}", screen());
-        assert!(Instant::now() < deadline, "no answer ({backwards}) within {:?}; its screen: {}", time_box(), screen());
-        std::thread::sleep(Duration::from_millis(500));
+        assert!(pty.alive(&id), "the CLI exited; its screen: {now}");
+        std::thread::sleep(Duration::from_millis(250));
     }
     assert!(!Path::new(&folder).join(".git").exists(), "nothing made a repository of the folder");
 }

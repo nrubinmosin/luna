@@ -309,9 +309,16 @@ checks that:
   reply and reports it (`*_a_lead_gets_its_helpers_answer_in_a_folder_without_git`);
   and a chat, started as the window starts one (`ensure_*_session`, the CLI's
   terminal UI in a pseudo-console, no window) with the folder trusted first,
-  answers a prompt typed into it, read off its screen
-  (`*_a_chat_runs_in_a_folder_without_git`). Nothing may make a repository of
-  the folder.
+  answers a prompt typed into it (`*_a_chat_runs_in_a_folder_without_git`).
+  Nothing may make a repository of the folder.
+
+The chat test asks each CLI to join two random fragments so the typed prompt
+cannot put the full answer on screen. It checks the hooks and transcript for
+submission and turn completion. It reports an unsubmitted prompt after 15
+seconds, a submitted prompt with no reply within 60 seconds of Enter, or a
+wrong answer as soon as it can quote the completed reply. Once the turn ends,
+the test allows up to five seconds for the transcript and screen to catch up.
+A correct reply must also appear on screen. The overall timeout still applies.
 
 For Codex alone, on `codex app-server` (experimental, so every new Codex
 version runs these, beside the folder-without-git tests above): text sent
