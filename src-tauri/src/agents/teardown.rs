@@ -193,7 +193,7 @@ fn reap_these(pty: &crate::pty::PtyManager, ids: Vec<String>, losses: &[(String,
     for id in ids {
         // Not active by its record: between turns with nothing left running,
         // however long that has done nothing.
-        let idle = !live(pty, &id) || crate::activity::life(&id).is_some_and(|l| !l.active());
+        let idle = (!live(pty, &id) || crate::activity::life(&id).is_some_and(|l| !l.active())) && !crate::background::occupied(&id);
         // Gone, it would take with it what its own helpers are to answer it,
         // and what it would make of that.
         let below = descendants(&reg().lock().unwrap_or_else(|e| e.into_inner()), &id);
@@ -228,7 +228,7 @@ fn reap_these(pty: &crate::pty::PtyManager, ids: Vec<String>, losses: &[(String,
         let claim = crate::background::claim_delete(&id);
         let still = reg().lock().unwrap_or_else(|e| e.into_inner()).auto.get(&id).is_some_and(|a| a.deleting);
         let claim = match claim {
-            Ok(claim) if still => claim,
+            Ok(claim) if still && !crate::background::occupied(&id) => claim,
             _ => {
                 if let Some(a) = reg().lock().unwrap_or_else(|e| e.into_inner()).auto.get_mut(&id) {
                     a.deleting = false;
@@ -457,6 +457,27 @@ mod tests {
         crate::background::gone_for_test("ai-s");
         forget("ai-s");
         forget("ai-top");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auto_delete_spares_a_hidden_app_past_the_idle_deadline() {
+        use crate::procs::testkit::{job_of, suspended_gui, Kids};
+        let id = "ad-hidden-app";
+        let _sweep = crate::agents::test_support::sweep_only(&[id]);
+        register(id, Provider::Claude, "C:/p", "C:/acc/one", Some("ad-parent-gui"), false, serde_json::json!({"background": true}));
+        let mut kids = Kids(vec![suspended_gui()]);
+        crate::background::with_job_for_test(id, job_of(&kids.0[0]));
+        reg().lock().unwrap().auto.insert(id.into(), Auto { idle_since: Some(0), ..Auto::default() });
+        assert!(!crate::background::life(id).unwrap().active());
+        reap(crate::pty::manager());
+        assert_eq!(reg().lock().unwrap().auto[id].idle_since, None);
+        assert!(kids.0[0].try_wait().unwrap().is_none());
+        assert!(crate::background::background_promote_as(id.into(), None).err().unwrap().contains("still running"));
+        crate::background::kill(id);
+        assert!(crate::procs::testkit::ended_within(&mut kids.0[0], 3000));
+        crate::background::gone_for_test(id);
+        forget(id);
     }
 
     #[test]

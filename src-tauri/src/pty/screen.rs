@@ -6,6 +6,7 @@
 use super::start::without_note;
 use super::{manager, now_ms, PtyManager};
 use crate::provider::Provider;
+use luna_window::dto::{BacklogPart, MAX_REATTACHES};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
@@ -111,11 +112,40 @@ fn replay(bytes: &[u8], rows: u16, cols: u16) -> vt100::Parser {
 pub(super) struct Scrollback {
     pub(super) bytes: VecDeque<u8>,
     pub(super) written: u64,
+    trimmed: Modes,
 }
 
 impl Scrollback {
     pub(super) fn with_capacity(n: usize) -> Self {
-        Self { bytes: VecDeque::with_capacity(n), written: 0 }
+        Self { bytes: VecDeque::with_capacity(n), written: 0, trimmed: Modes::default() }
+    }
+
+    /// Track which screen the first retained byte belongs to. Leave a
+    /// partial mode switch (at most 67 bytes) in the slack so the pane
+    /// sees the whole switch even when the cut falls inside it.
+    pub(super) fn trim(&mut self, n: usize) {
+        // Never expand a split UTF-8 character into several replacements
+        // at the head of the retained text. The cap has room for the lead
+        // and at most two continuation bytes in the slack.
+        let mut cut = n;
+        while cut > 0 && n - cut < 3 && self.bytes.get(cut).is_some_and(|b| b & 0xc0 == 0x80) {
+            cut -= 1;
+        }
+        let n = if self.bytes.get(cut).is_some_and(|b| (0xc2..=0xf4).contains(b)) { cut } else { n };
+        let (a, b) = self.bytes.as_slices();
+        let first = n.min(a.len());
+        self.trimmed.feed(&a[..first]);
+        self.trimmed.feed(&b[..n - first]);
+        let keep = match self.trimmed.state {
+            1 => 1,
+            2 => 2,
+            3 => 3 + self.trimmed.params.len(),
+            _ => 0,
+        };
+        if keep > 0 {
+            self.trimmed.state = 0;
+        }
+        self.bytes.drain(..n - keep);
     }
 
     /// The last `n` bytes kept (all of them when there are fewer), copied out
@@ -150,6 +180,15 @@ impl Scrollback {
     }
 }
 
+/// The byte position and screen are needed if this cut becomes the
+/// beginning of the next replay. The window uses text offsets only.
+#[derive(Clone, Copy)]
+struct Cut {
+    bytes: u64,
+    alternate: bool,
+    part: BacklogPart,
+}
+
 /// How far a session's output has gone out as `pty://output` (spawn.rs's
 /// emitter), so a pane that attaches can be given the backlog up to an exact
 /// place in the stream and then take the events from there on, none twice
@@ -162,6 +201,9 @@ pub(super) struct Sent {
     pub(super) bytes: u64,
     pub(super) text: u64,
     modes: Modes,
+    pending: Option<Cut>,
+    reattached: VecDeque<Cut>,
+    replay_start: Option<Cut>,
 }
 
 impl Sent {
@@ -179,6 +221,30 @@ impl Sent {
     pub(super) fn modes(&self) -> String {
         self.modes.replay()
     }
+
+    /// Only a pane that reached the repaint nudge actually cleared its
+    /// viewport. The snapshot's offset precedes any intervening output.
+    pub(super) fn nudged(&mut self, end: u64) {
+        let Some(cut) = self.pending.filter(|cut| cut.part.end == end) else { return };
+        self.pending = None;
+        if self.reattached.back().is_some_and(|last| last.part.end >= end) {
+            return;
+        }
+        if self.reattached.len() == MAX_REATTACHES {
+            // Without its viewport reset the oldest stretch would run
+            // into the next repaint. Omit it from pane replay only.
+            self.replay_start = self.reattached.pop_front();
+        }
+        self.reattached.push_back(cut);
+    }
+}
+
+pub(super) struct Backlog {
+    pub text: String,
+    pub end: u64,
+    pub modes: String,
+    pub alternate: [bool; 2],
+    pub parts: Vec<BacklogPart>,
 }
 
 /// A running session's output for a pane that attaches: what is kept of it
@@ -187,10 +253,31 @@ impl Sent {
 /// count's, the emitter's only one: the bytes sent are in the scrollback
 /// by then (the reader keeps them before it hands them on), and nothing is
 /// sent while it is taken.
-pub(super) fn backlog_at(scrollback: &Mutex<Scrollback>, sent: &Mutex<Sent>) -> (Vec<u8>, u64, String) {
+pub(super) fn backlog_at(scrollback: &Mutex<Scrollback>, sent: &Mutex<Sent>, size: &Mutex<(u16, u16)>) -> Backlog {
     let sb = scrollback.lock().unwrap_or_else(|e| e.into_inner());
-    let sent = sent.lock().unwrap_or_else(|e| e.into_inner());
-    (sb.before(sent.bytes), sent.text, sent.modes())
+    let mut sent = sent.lock().unwrap_or_else(|e| e.into_inner());
+    let (rows, cols) = *size.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = sb.before(sent.bytes);
+    let head = sent.bytes - bytes.len() as u64;
+    let (start, screen) = match sent.replay_start {
+        Some(cut) if cut.bytes > head => (cut.bytes, cut.alternate),
+        _ => (head, sb.trimmed.alternate),
+    };
+    let alternate = [if start == sent.bytes { sent.modes.alternate } else { screen }, sent.modes.alternate];
+    drop(sb);
+    let end = sent.text;
+    let modes = sent.modes();
+    let last = BacklogPart { end, rows, cols };
+    sent.pending = Some(Cut { bytes: sent.bytes, alternate: sent.modes.alternate, part: last });
+    // Decide which cuts survived in raw bytes, before lossy conversion
+    // changes the length of invalid input.
+    let mut parts: Vec<_> = sent.reattached.iter().filter(|cut| cut.bytes > start).map(|cut| cut.part).collect();
+    drop(sent);
+    let text = String::from_utf8_lossy(&bytes[(start - head) as usize..]).into_owned();
+    if parts.last().is_none_or(|part| part.end < end) {
+        parts.push(last);
+    }
+    Backlog { text, end, modes, alternate, parts }
 }
 
 /// A session's screen as last drawn, kept by the output's generation and the
@@ -623,13 +710,13 @@ pub(super) fn cursor_at(bytes: &[u8], rows: u16, cols: u16) -> (u16, u16) {
 /// The DEC private modes worth carrying over to a pane that attaches late:
 /// cursor visibility, cursor-key mode, mouse reporting and its encodings
 /// (UTF-8, 1005, and SGR, 1006), focus reporting and bracketed paste. A CLI
-/// switches these once, at start, and never again — so they are long gone
-/// from the capped scrollback, and a reattaching pane resets its terminal
-/// anyway (see terminals.ts). Without them the pane drew
+/// can switch these once at start, long gone from the capped scrollback
+/// when a pane reattaches and restores them on a clean terminal.
+/// Without them the pane drew
 /// its own cursor wherever the CLI last wrote, on top of the one the CLI
 /// draws in its input box, and the stray one wandered the screen with every
-/// repaint. The alternate screen (1049) is left out on purpose: the pane
-/// repaints onto the normal screen after the reset. So is synchronized output
+/// repaint. The alternate screen (1049) travels separately at both ends
+/// of the backlog. Never restore synchronized output
 /// (2026), which would freeze the pane if it were replayed mid-frame.
 const KEPT_MODES: &[u16] = &[1, 25, 1000, 1002, 1003, 1004, 1005, 1006, 2004];
 
@@ -662,6 +749,7 @@ fn thread_in_title(title: &str) -> Option<&str> {
 #[derive(Default)]
 pub(super) struct Modes {
     pub(super) on: std::collections::BTreeMap<u16, bool>,
+    alternate: bool,
     /// 0 ground, 1 after ESC, 2 after ESC [, 3 in the parameters of ESC [ ?,
     /// 4 in the number of ESC ], 5 in the text of a title.
     state: u8,
@@ -693,6 +781,11 @@ impl Modes {
                     5
                 }
                 (_, 0x1b) => 1,
+                (1, b'c') => {
+                    self.alternate = false;
+                    self.on.clear();
+                    0
+                }
                 (1, b'[') => 2,
                 (1, b']') => {
                     self.params.clear();
@@ -726,7 +819,21 @@ impl Modes {
     fn apply(&mut self, set: bool) {
         for p in self.params.split(|&c| c == b';') {
             let n = std::str::from_utf8(p).ok().and_then(|p| p.parse::<u16>().ok());
-            if let Some(n) = n.filter(|n| KEPT_MODES.contains(n)) {
+            if n == Some(1049) {
+                self.alternate = set;
+            } else if let Some(n) = n.filter(|n| KEPT_MODES.contains(n)) {
+                // Alacritty keeps just the last reporting mode and the
+                // last encoding enabled, regardless of numeric order.
+                if set {
+                    let group: &[u16] = match n {
+                        1000 | 1002 | 1003 => &[1000, 1002, 1003],
+                        1005 | 1006 => &[1005, 1006],
+                        _ => &[],
+                    };
+                    for other in group {
+                        self.on.remove(other);
+                    }
+                }
                 self.on.insert(n, set);
             }
         }
@@ -966,6 +1073,133 @@ mod tests {
         sb.lock().unwrap().bytes.drain(..19);
         assert_eq!(text((5, 30)), "fresh");
         assert_eq!(replays(), 3);
+    }
+
+    #[test]
+    fn alternate_screen_at_both_ends_of_a_trimmed_backlog() {
+        let sb = Mutex::new(Scrollback::with_capacity(64));
+        let sent = Mutex::new(Sent::default());
+        let enter = b"\x1b[?25;1049h";
+        let leave = b"\x1b[?1049l";
+        written(&sb, enter);
+        written(&sb, b"alt");
+        written(&sb, leave);
+        sent.lock().unwrap().took(&enter[..6], 6);
+        sent.lock().unwrap().took(&enter[6..], enter.len() - 6);
+        sent.lock().unwrap().took(b"alt", 3);
+        sb.lock().unwrap().trim(6);
+        let size = Mutex::new((24, 80));
+        let snapshot = backlog_at(&sb, &sent, &size);
+        assert_eq!(snapshot.text.as_bytes(), [enter.as_slice(), b"alt"].concat());
+        assert_eq!(snapshot.alternate, [false, true]);
+        assert_eq!(snapshot.modes, "\x1b[?25h");
+        sb.lock().unwrap().trim(enter.len());
+        assert_eq!(backlog_at(&sb, &sent, &size).alternate, [true, true], "the reader is ahead of the emitter");
+        sent.lock().unwrap().took(leave, leave.len());
+        assert_eq!(backlog_at(&sb, &sent, &size).alternate, [true, false]);
+        let mut modes = Modes::default();
+        modes.feed(enter);
+        modes.feed(b"\x1bc");
+        assert!(!modes.alternate && modes.replay().is_empty());
+    }
+
+    #[test]
+    fn only_nudged_snapshots_still_in_the_backlog_split_replay() {
+        let sb = Mutex::new(Scrollback::with_capacity(64));
+        let sent = Mutex::new(Sent::default());
+        let size = Mutex::new((3, 10));
+        let emit = |bytes: &[u8]| {
+            written(&sb, bytes);
+            sent.lock().unwrap().took(bytes, String::from_utf8_lossy(bytes).len());
+        };
+        emit(b"\xffA");
+        let first = backlog_at(&sb, &sent, &size);
+        assert_eq!(first.parts, [BacklogPart { end: 4, rows: 3, cols: 10 }]);
+        emit(b"B");
+        *size.lock().unwrap() = (5, 15);
+        sent.lock().unwrap().nudged(first.end);
+        let missed = backlog_at(&sb, &sent, &size);
+        sent.lock().unwrap().nudged(missed.end + 1);
+        emit(b"C");
+        let next = backlog_at(&sb, &sent, &size);
+        assert_eq!(next.parts, [first.parts[0], BacklogPart { end: 6, rows: 5, cols: 15 }]);
+        sb.lock().unwrap().trim(2);
+        assert_eq!(backlog_at(&sb, &sent, &size).parts, [next.parts[1]]);
+    }
+
+    #[test]
+    fn a_trim_inside_utf8_after_a_cut_keeps_later_parts_on_character_boundaries() {
+        for split in 1..4 {
+            let sb = Mutex::new(Scrollback::with_capacity(64));
+            let sent = Mutex::new(Sent::default());
+            let size = Mutex::new((3, 10));
+            let emit = |bytes: &[u8]| {
+                written(&sb, bytes);
+                sent.lock().unwrap().took(bytes, String::from_utf8_lossy(bytes).len());
+            };
+            emit(b"old");
+            let first = backlog_at(&sb, &sent, &size);
+            sent.lock().unwrap().nudged(first.end);
+            emit(b"\xf0\x9f\x98\x80\xffB");
+            let second = backlog_at(&sb, &sent, &size);
+            sent.lock().unwrap().nudged(second.end);
+            emit(b"C");
+            sb.lock().unwrap().trim(3 + split);
+            let next = backlog_at(&sb, &sent, &size);
+            assert_eq!(next.text, "\u{1f600}\u{fffd}BC");
+            assert_eq!(next.parts, [second.parts[1], BacklogPart { end: next.end, rows: 3, cols: 10 }]);
+            let start = next.end - next.text.len() as u64;
+            assert_eq!(&next.text[(second.end - start) as usize..], "C");
+        }
+    }
+
+    #[test]
+    fn evicting_a_cut_discards_its_stretch_before_the_next_repaint() {
+        let sb = Mutex::new(Scrollback::with_capacity(8192));
+        let sent = Mutex::new(Sent::default());
+        let size = Mutex::new((3, 10));
+        let mut stretches = VecDeque::new();
+        for i in 0..130 {
+            let switch = match i {
+                0 => "\x1b[?1049h",
+                1 => "\x1b[?1049l",
+                _ => "",
+            };
+            let frame = format!("{switch}\x1b[2J\x1b[Hframe {i}\r\nB\r\nC");
+            written(&sb, frame.as_bytes());
+            sent.lock().unwrap().took(frame.as_bytes(), frame.len());
+            stretches.push_back(frame);
+            let snapshot = backlog_at(&sb, &sent, &size);
+            assert_eq!(snapshot.parts.len(), stretches.len());
+            let mut start = snapshot.end - snapshot.text.len() as u64;
+            let mut rest = snapshot.text.as_str();
+            for (part, stretch) in snapshot.parts.iter().zip(&stretches) {
+                let (piece, tail) = rest.split_at((part.end - start) as usize);
+                assert_eq!(piece, stretch);
+                start = part.end;
+                rest = tail;
+            }
+            assert!(rest.is_empty());
+            assert_eq!(snapshot.alternate[0], i == 129);
+            sent.lock().unwrap().nudged(snapshot.end);
+            if stretches.len() > MAX_REATTACHES {
+                stretches.pop_front();
+            }
+        }
+        let next = backlog_at(&sb, &sent, &size);
+        assert_eq!(next.alternate, [false, false]);
+        assert!(next.text.starts_with("\x1b[2J\x1b[Hframe 2\r\n"));
+    }
+
+    #[test]
+    fn mouse_reporting_and_encoding_restore_the_last_enabled_in_either_order() {
+        let mut m = Modes::default();
+        m.feed(b"\x1b[?1003;1006h\x1b[?1002h\x1b[?1000;1005h");
+        assert_eq!(m.replay(), "\x1b[?1000h\x1b[?1005h");
+        m.feed(b"\x1b[?1003;1006h");
+        assert_eq!(m.replay(), "\x1b[?1003h\x1b[?1006h");
+        m.feed(b"\x1b[?1003;1006l");
+        assert_eq!(m.replay(), "\x1b[?1003l\x1b[?1006l");
     }
 
     #[test]

@@ -36,18 +36,11 @@ function Type-Chat([int]$Row, [string]$InputText) {
     Drive @("focus $Row", "text $InputText", 'keys enter')
 }
 
-function Check-Marker([string]$Marker) {
+function Check-Marker([string]$Marker, [switch]$History) {
     Expect-Drive "term-marker $Marker" "term-marker $([regex]::Escape($Marker)) present true"
-}
-
-function Observe-Scrollback([string]$Marker, [string]$After) {
-    $pattern = "term-marker $([regex]::Escape($Marker)) present (true|false)"
-    Expect-Drive "term-marker $Marker" $pattern
-    $last = Select-String -LiteralPath $log -Pattern $pattern | Select-Object -Last 1
-    $observed = @($evidence.observations[$After] | Where-Object { $_ }) + @{
-        marker = $Marker; present = $last.Matches[0].Groups[1].Value -eq 'true'
+    if ($History) {
+        Expect-Drive "term-visible $Marker" "term-visible $([regex]::Escape($Marker)) present false"
     }
-    Record-Observation $After $observed
 }
 
 function Check-Repaint([string]$ChatId) {
@@ -202,14 +195,13 @@ function Invoke-AcceptanceChats {
     Record-Acceptance 'uniqueGuestConversations' $fingerprints
     Invoke-AcceptanceBind
 
-    # Keep a marker in history for observation. Reattach wipes the replayed
-    # screen by design, then asks the CLI to paint again via a PTY resize.
+    # Scroll each marker off screen before asking the CLI to repaint on resize.
     for ($i = 0; $i -lt 2; $i++) {
         $row = $i + 1
         Drive @("focus $row")
         [IO.File]::AppendAllText($drive, ("text size`nkeys enter`n" * 64))
         Assert-FakeInput $chats[$i] $row (New-AcceptanceMarker)
-        Check-Marker $markers[$i]
+        Check-Marker $markers[$i] -History
         Type-Chat $row 'acceptance-repaint'
         Until 'fake to arm repaint on resize' {
             (Observe @{ op = 'inspect'; id = $chats[$i].id; marker = 'LUNA-FAKE-REPAINT-ARMED' }).screen
@@ -238,9 +230,10 @@ function Invoke-AcceptanceChats {
     Record-Acceptance 'relayDropAndSameIdentities' @{ pid = $reconnected.pid; started = $reconnected.started }
     for ($i = 0; $i -lt 2; $i++) {
         Check-Repaint $chats[$i].id
-        Observe-Scrollback $markers[$i] 'scrollbackAfterRelay'
+        Check-Marker $markers[$i] -History
         Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
     }
+    Record-Acceptance 'scrollbackAfterRelay' $markers
     Record-Acceptance 'relayRepaintedAndAcceptedInput'
 
     Drive @('panel settings', 'environment attach this-pc')
@@ -266,9 +259,10 @@ function Invoke-AcceptanceChats {
             throw 'A PTY process or conversation changed during reattachment'
         }
         Check-Repaint $chats[$i].id
-        Observe-Scrollback $markers[$i] 'scrollbackAfterTargetSwitch'
+        Check-Marker $markers[$i] -History
         Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
     }
+    Record-Acceptance 'scrollbackAfterTargetSwitch' $markers
     Record-Acceptance 'isolatedTargetAndRepaintedLiveSessions' @{ pid = $again.pid; started = $again.started }
     $chats
 }

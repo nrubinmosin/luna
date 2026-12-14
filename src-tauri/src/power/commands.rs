@@ -105,11 +105,8 @@ fn armed_as_told(armed: Option<&Armed>) -> serde_json::Value {
 /// the way Luna takes it down — once no session has been active for the whole
 /// quiet window, each CLI asked to quit first — rather than by a `shutdown`
 /// that takes the other chats' work with it. "cancel" disarms, as does "off",
-/// its name through 0.10. Says what still holds the rule up, the caller aside
-/// (its own turn ends once it has answered): `busy`, every session active now,
-/// and of those `waitingForAPerson`, the ones held on a question or a
-/// permission; and whether this is a dry run (`dry`), for a test to see before
-/// any countdown can end.
+/// its name through 0.10. Report current blockers after drain settlement,
+/// separating the calling turn from anything running beside it.
 pub fn arm_for_agent(caller: &str, action: &str, quiet_s: Option<u64>, drain: Option<bool>) -> Result<serde_json::Value, String> {
     if action == "cancel" || action == "off" {
         disarm_power_off();
@@ -119,17 +116,47 @@ pub fn arm_for_agent(caller: &str, action: &str, quiet_s: Option<u64>, drain: Op
         return Err(format!("unknown action {action:?}; use shutdown, restart, hibernate, sleep or cancel"));
     };
     let quiet_s = quiet_s.unwrap_or(crate::settings::get().quiet_window_s);
-    let state = arm_power_off(a.as_str().to_string(), quiet_s, drain)?;
-    let (busy, waiting) = active_names(&state.summary, Some(caller));
+    arm_power_off(a.as_str().to_string(), quiet_s, drain)?;
+    // No power lock during the disk and job reads. Recheck the rule too:
+    // somebody may have disarmed it while we waited.
+    let summary = crate::activity::fresh();
+    let (armed, admitted) = {
+        let st = state().lock().unwrap_or_else(|e| e.into_inner());
+        (armed_as_told(st.armed.as_ref()), st.admitted)
+    };
+    Ok(report(caller, &summary, armed, admitted))
+}
+
+fn report(caller: &str, summary: &Summary, armed: serde_json::Value, admitted: usize) -> serde_json::Value {
+    let own_turn = |s: &crate::activity::SessionLife| s.id == caller && s.life.phase == crate::activity::Phase::Running;
+    let name = |id: &str| crate::agents::chat_name(id).unwrap_or_else(|| id.to_string());
+    let turn =
+        summary.sessions.iter().find(|s| own_turn(s)).map(|s| serde_json::json!({"id": s.id, "name": name(&s.id), "phase": s.life.phase}));
+    let (busy, waiting) = active_names(summary, Some(caller));
+    let blockers: Vec<_> = summary
+        .sessions
+        .iter()
+        .filter(|s| s.busy && (!own_turn(s) || s.life.background.any()))
+        .map(|s| {
+            let reason = if own_turn(s) { s.life.background.line() } else { s.why() };
+            let mut processes = s.life.background.names.clone();
+            processes.extend(crate::background::running_processes(&s.id));
+            serde_json::json!({"id": s.id, "name": name(&s.id), "phase": s.life.phase, "reason": reason, "processes": processes})
+        })
+        .collect();
     let mut out = serde_json::json!({
-        "armed": armed_as_told(state.armed.as_ref()),
+        "armed": armed,
+        "callerTurn": turn,
+        "blockers": blockers,
+        "admittedCalls": admitted,
+        "pendingNotices": crate::agents::places_pending(&summary.sessions),
         "busy": busy,
         "waitingForAPerson": waiting,
     });
     if dry() {
         out["dryRun"] = serde_json::json!(true);
     }
-    Ok(out)
+    out
 }
 
 /// Let go of the awake request on the way out.
@@ -144,6 +171,27 @@ pub fn clear() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arming_reports_the_callers_shell_separately_from_its_turn() {
+        use crate::activity::{Background, Life, Phase, SessionLife};
+        let running = Life { phase: Phase::Running, ..Default::default() };
+        let mut summary = Summary::of(vec![SessionLife::of("me", running.clone())], at(0));
+        let answer = |board: &Summary| report("me", board, serde_json::Value::Null, 2);
+        let turn = answer(&summary);
+        assert_eq!(turn["callerTurn"]["id"], "me");
+        assert_eq!(turn["busy"], serde_json::json!([]));
+        let shell = "node.exe (pid 42)";
+        let background = Background { shells: 1, names: vec![shell.into()], ..Default::default() };
+        summary.sessions[0] = SessionLife::of("me", Life { background, ..running });
+        summary.sessions.push(SessionLife::of("other", Life { phase: Phase::Asking, ..Default::default() }));
+        let with_work = answer(&summary);
+        assert_eq!(with_work["busy"], serde_json::json!(["me", "other"]));
+        assert_eq!(with_work["waitingForAPerson"], serde_json::json!(["other"]));
+        assert_eq!(with_work["blockers"][0]["processes"][0], shell);
+        assert_eq!(with_work["blockers"][1]["phase"], "asking");
+        assert_eq!(with_work["admittedCalls"], 2);
+    }
 
     #[test]
     fn luna_power_gives_the_rule_as_it_stands_after_settling() {

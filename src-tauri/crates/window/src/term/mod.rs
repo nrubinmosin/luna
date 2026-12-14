@@ -11,7 +11,7 @@
 //!   is up, and waits, saying so, while it is found or replaced; a core
 //!   replaced or found again under it (a new epoch, models.rs `CoreLink`)
 //!   and the core's own `pty://start-over` start it over, as the page's
-//!   `startOver` does. A reattach replays the core's backlog, wipes it and
+//!   `startOver` does. A reattach rebuilds scrollback from the backlog and
 //!   puts the session's modes back, then the output from the backlog's end
 //!   on, exactly, by the offsets the core numbers it with (`replay_at`;
 //!   from an older core, it drops what came meanwhile, `replay`). It says
@@ -170,6 +170,10 @@ struct Attached {
     #[serde(default)]
     modes: Option<String>,
     #[serde(default)]
+    alternate: Option<[bool; 2]>,
+    #[serde(default)]
+    parts: Vec<crate::dto::BacklogPart>,
+    #[serde(default)]
     permission: Option<crate::dto::ResolvedPermission>,
     #[serde(default)]
     skills_unhidden: usize,
@@ -181,7 +185,7 @@ pub(crate) fn valid_guest_attachment(value: &Value) -> bool {
             // The core trims at 2 MiB plus slack, and lossy UTF-8 conversion
             // may expand an individual scrollback byte into three.
             && a.backlog.len() <= 7 * 1024 * 1024
-            && a.backlog_end.is_some_and(|end| end >= a.backlog.len() as u64)
+            && a.backlog_end.is_some_and(|end| parser::valid_parts(&a.parts, end, &a.backlog))
             && a.modes.is_none_or(|m| m.len() <= 64 * 1024)
     })
 }
@@ -555,7 +559,7 @@ impl TermPane {
         let id = self.spec.id.clone();
         let adopting = self.spec.args.get("attach").is_some_and(|a| !a.is_null());
         let attached = answer.and_then(|v| serde_json::from_value::<Attached>(v).map_err(|e| e.to_string()));
-        let Attached { backlog, generation, backlog_end, modes, permission, skills_unhidden } = match attached {
+        let Attached { backlog, generation, backlog_end, modes, alternate, mut parts, permission, skills_unhidden } = match attached {
             Ok(a) => a,
             // The core went away under the start: it waits for the next,
             // an adopted orphan's still held to its session.
@@ -605,7 +609,7 @@ impl TermPane {
             // is its first real resize, and the CLI paints itself. What it
             // printed meanwhile is all there is, from its first byte on.
             let whole = match backlog_end {
-                Some(end) => self.parser.attach_at(Vec::new(), Vec::new(), end),
+                Some(end) => self.parser.attach_at(None, Vec::new(), end),
                 None => {
                     self.parser.attach(Vec::new(), true);
                     true
@@ -621,7 +625,23 @@ impl TermPane {
             return;
         }
         match (backlog_end, modes) {
-            (Some(end), Some(modes)) => self.replay_at(asked, backlog, end, modes, cx),
+            (Some(end), Some(modes)) => {
+                if parser::valid_parts(&parts, end, &backlog) {
+                    for part in &mut parts {
+                        part.end -= end - backlog.len() as u64;
+                    }
+                } else {
+                    parts.clear();
+                }
+                let replay = parser::Replay {
+                    backlog: backlog.into_bytes(),
+                    modes,
+                    alternate,
+                    parts,
+                    fullscreen: self.spec.provider == Provider::Claude && self.login_scope.is_none(),
+                };
+                self.replay_at(asked, replay, end, cx);
+            }
             _ => self.replay(asked, backlog, cx),
         }
     }
@@ -741,28 +761,23 @@ impl TermPane {
         Some((format!("Waiting for Luna to download {name} ({far}): the chat starts once it is in."), false))
     }
 
-    /// Reattached to a running session, as the page's `replayTail` does: the
-    /// backlog is a tail whose start (the switch to the alternate screen, the
-    /// modes the CLI set) was trimmed long ago, so it is replayed, then wiped,
-    /// the modes as of its end put back, and the CLI asked to paint its
+    /// Reattached to a running session: the backlog rebuilds scrollback,
+    /// the modes as of its end are put back, and the CLI is asked to paint its
     /// screen again. The core numbers its output, so what came from the
     /// backlog's end on goes after, cut there: nothing twice, nothing missed,
     /// and a query in it answered once (`Parser::attach_at`). So does an
     /// escape the backlog ends inside of, whose rest is in that output. The
     /// replies go from here; keys and pastes wait for the modes (bracketed
     /// paste above all).
-    fn replay_at(&mut self, asked: u64, backlog: String, end: u64, modes: String, cx: &mut Context<Self>) {
-        let mut before = backlog.into_bytes();
-        let unfinished = before.split_off(parser::unfinished_escape(&before));
-        before.extend_from_slice(b"\x1bc");
-        before.extend_from_slice(modes.as_bytes());
-        if !self.parser.attach_at(before, unfinished, end) {
+    fn replay_at(&mut self, asked: u64, mut replay: parser::Replay, end: u64, cx: &mut Context<Self>) {
+        let unfinished = replay.backlog.split_off(parser::unfinished_escape(&replay.backlog));
+        if !self.parser.attach_at(Some(replay), unfinished, end) {
             self.start_again("output was missed after the backlog", cx);
             return;
         }
         self.begin_attach(asked, cx);
         self.io.set_live(true);
-        self.await_replay(asked, cx);
+        self.await_replay(asked, Some(end), cx);
     }
 
     /// `replay_at` from a core that does not number its output: the modes
@@ -783,12 +798,15 @@ impl TermPane {
                     this.start_again("the session's modes could not be read", cx);
                     return;
                 };
-                let mut before = backlog.into_bytes();
-                before.extend_from_slice(b"\x1bc");
-                before.extend_from_slice(modes.as_bytes());
-                this.parser.attach(before, false);
+                this.parser.replay(parser::Replay {
+                    backlog: backlog.into_bytes(),
+                    modes,
+                    alternate: None,
+                    parts: Vec::new(),
+                    fullscreen: this.spec.provider == Provider::Claude && this.login_scope.is_none(),
+                });
                 this.io.set_live(true);
-                this.await_replay(asked, cx);
+                this.await_replay(asked, None, cx);
             });
         })
         .detach();
@@ -819,11 +837,11 @@ impl TermPane {
     }
 
     /// Once the parser has the replay and the modes, the reattach is through.
-    fn await_replay(&mut self, asked: u64, cx: &mut Context<Self>) {
+    fn await_replay(&mut self, asked: u64, end: Option<u64>, cx: &mut Context<Self>) {
         let parsed = self.parser.parsed();
         cx.spawn(async move |this, cx| {
             let _ = parsed.await;
-            let _ = this.update(cx, |this, cx| this.replayed(asked, cx));
+            let _ = this.update(cx, |this, cx| this.replayed(asked, end, cx));
         })
         .detach();
     }
@@ -831,22 +849,24 @@ impl TermPane {
     /// The modes are parsed: input goes from here, a key read against the
     /// Term before that would have missed them; the CLI is asked to paint
     /// its screen again.
-    fn replayed(&mut self, asked: u64, cx: &mut Context<Self>) {
+    fn replayed(&mut self, asked: u64, end: Option<u64>, cx: &mut Context<Self>) {
         if !self.attaching_now(asked, cx) {
             return;
         }
         self.attaching = None;
         self.io.set_typing(true);
-        self.nudge_repaint(cx);
+        self.nudge_repaint(end, cx);
         cx.notify();
     }
 
     /// Makes the CLI paint its screen again: it paints on input or on a
     /// resize only, so the PTY is made a row shorter and, a moment later, the
     /// size the pane is at then (the page's `nudgeRepaint`).
-    fn nudge_repaint(&mut self, cx: &mut Context<Self>) {
+    fn nudge_repaint(&mut self, end: Option<u64>, cx: &mut Context<Self>) {
         let Some(size) = self.io.size() else { return };
-        self.io.send_size(io::PtySize { rows: size.rows.saturating_sub(1).max(1), ..size });
+        let Phase::Live(generation) = self.phase else { return };
+        let snapshot = end.map(|offset| [generation, offset]);
+        self.io.send_size(io::PtySize { rows: size.rows.saturating_sub(1).max(1), ..size }, snapshot);
         let io = self.io.clone();
         let relay = io.relay();
         cx.spawn(async move |_, cx| {
@@ -854,7 +874,7 @@ impl TermPane {
             if io.relay() == relay
                 && let Some(size) = io.size()
             {
-                io.send_size(size);
+                io.send_size(size, None);
             }
         })
         .detach();

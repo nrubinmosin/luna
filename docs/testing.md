@@ -164,10 +164,8 @@ Compose service with a labeled container and a relative own-work bind copies
 a nonce from one file to another. The project creates no network, image or
 named volume. Loss of the selected relay and a separate switch to This PC
 exercise the repainted CLI screen, target isolation, unchanged guest identities
-and further input. Reattach wipes the replayed screen before asking the CLI
-to paint again, as on This PC. The case records what happened to the seeded
-history markers without requiring them to survive. Keeping scrollback on
-reattach is tracked in [#172](https://github.com/nrubinmosin/luna/issues/172).
+and further input. Before the relay drops and after each reattach, both
+chats' seeded markers must be in scrollback and absent from the viewport.
 Both headless helpers finish once. Active work prevents an image update.
 After clean exits, update preserves the volume, both account
 sentinels, the repository and bind result, and allows a clean attachment.
@@ -311,9 +309,23 @@ checks that:
   reply and reports it (`*_a_lead_gets_its_helpers_answer_in_a_folder_without_git`);
   and a chat, started as the window starts one (`ensure_*_session`, the CLI's
   terminal UI in a pseudo-console, no window) with the folder trusted first,
-  answers a prompt typed into it, read off its screen
-  (`*_a_chat_runs_in_a_folder_without_git`). Nothing may make a repository of
-  the folder.
+  answers a prompt typed into it (`*_a_chat_runs_in_a_folder_without_git`).
+  Nothing may make a repository of the folder.
+
+The chat test asks each CLI to join two random fragments so the typed prompt
+cannot put the full answer on screen. It checks the hooks and transcript for
+submission and turn completion. It reports an unsubmitted prompt after 15
+seconds. For a submitted prompt it waits up to `LUNA_LIVE_TIMEOUT_S` (capped
+at 120 seconds from Enter) before reporting no reply. The overall timeout
+still applies.
+
+The test quotes a wrong final answer immediately. It ignores surrounding
+quotes, backticks and a trailing period when comparing the reply. A correct
+reply must also appear on screen. Once the turn ends, the test allows five
+seconds for the transcript and screen to catch up. Only then does it use
+the last assistant text if no message was marked final, since Codex can
+write commentary first. Claude Code's `StopFailure` reports a failed turn
+with the error text when available.
 
 For Codex alone, on `codex app-server` (experimental, so every new Codex
 version runs these, beside the folder-without-git tests above): text sent

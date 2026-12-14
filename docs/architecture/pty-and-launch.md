@@ -354,7 +354,21 @@ configuration writes.
   scrollback's lock and then that one (`backlog_at`): what is kept up to the
   last byte sent, so a backlog never ends inside a character, and answers
   with it `backlogEnd`, the offset it ends at, and `modes`, the escapes that
-  put the modes back as of there; a fresh session answers `backlogEnd: 0`.
+  put the modes back as of there. The pair `alternate` records whether the
+  alternate screen was active at the start and end of the backlog. The
+  first comes from tracking trimmed bytes, keeping a partial mode switch
+  intact at the cut. The second comes from `Sent` even when the reader has
+  already seen a later switch. The `parts` list pairs each reattach's end
+  offset with the PTY rows and columns at that snapshot. The pane echoes
+  the generation and offset on its repaint nudge (`resize_session`), so
+  only a completed reattach contributes a previous viewport clear. The
+  core reports up to 128 previous cuts still inside the retained text,
+  plus the current snapshot. It filters cuts by raw byte offset before
+  replacing invalid UTF-8. Trimming keeps a split character whole. When
+  a cut falls out of the list, pane replay skips the stretch ending there
+  and starts on the screen active at that cut. The core's other readers
+  keep their full buffer. Sizes between reattaches are not recorded.
+  A fresh session answers `backlogEnd: 0`.
   Everything sent before the backlog was taken is in it, everything after
   carries an offset at or past its end, so the native window's terminal takes
   each byte once ([native window](native-window.md#the-terminal-pane)).

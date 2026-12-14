@@ -21,6 +21,7 @@ use crate::host::{Mailbox, cmd, event, mailbox};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::TermMode;
+use alacritty_terminal::term::cell::Flags;
 use gpui::{
     Bounds, ElementInputHandler, Entity, ExternalPaths, FileDropEvent, Focusable, InputHandler, KeyDownEvent, Keystroke, Modifiers,
     MouseButton, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
@@ -233,6 +234,25 @@ impl Pane<'_> {
 
     fn shows(&mut self, text: &str) -> bool {
         self.screen().iter().any(|l| l.contains(text))
+    }
+
+    fn history(&mut self) -> Vec<String> {
+        self.view.read_with(self.cx, |p, _| {
+            let term = p.parser().term.lock();
+            let grid = term.grid();
+            (-(grid.history_size() as i32)..0)
+                .map(|r| (0..grid.columns()).map(|c| grid[Line(r)][Column(c)].c).collect::<String>().trim_end().to_owned())
+                .collect()
+        })
+    }
+
+    fn reattach(&mut self, attached: Value) {
+        self.view.update(self.cx, |pane, cx| {
+            self.host.answer(pane.spec.start, attached);
+            pane.start(cx);
+        });
+        self.cx.run_until_parked();
+        self.settle();
     }
 
     fn phase(&mut self) -> Phase {
@@ -633,7 +653,7 @@ fn a_new_session_shows_what_it_printed_while_starting(cx: &mut TestAppContext) {
     assert_eq!(p.resizes().len(), 1);
 }
 
-/// A reattach: the backlog first, with no old query answered again, wiped
+/// A reattach: the backlog first, with no old query answered again, viewport cleared
 /// and the session's modes put back; what came while the start was asked is
 /// dropped, as some of it is in the backlog already and the modes may be
 /// newer than the rest; the CLI is asked to repaint (a row less, and back),
@@ -651,7 +671,7 @@ fn a_reattach_replays_the_backlog_and_drops_what_came_meanwhile(cx: &mut TestApp
     p.settle();
     assert_eq!(p.phase(), Phase::Live(7));
     assert_eq!(p.host.calls_of(cmd::SESSION_MODES), vec![json!({ "id": "s1" })]);
-    assert!(!p.shows("OLD SCREEN"), "the backlog was shown and wiped, and nothing of before drawn again: {:?}", p.screen());
+    assert!(!p.shows("OLD SCREEN"), "the old viewport was cleared: {:?}", p.screen());
     assert_eq!(p.take(), "", "the backlog's query was answered when it was new; keys before the modes went nowhere");
     assert!(
         p.mode().contains(TermMode::BRACKETED_PASTE | TermMode::APP_CURSOR),
@@ -668,8 +688,8 @@ fn a_reattach_replays_the_backlog_and_drops_what_came_meanwhile(cx: &mut TestApp
     assert_eq!(p.take(), "\x1b[200~hi\x1b[201~");
 }
 
-/// A reattach to a core that numbers its output: the backlog is shown and
-/// wiped, the modes it came with put back, and the output from its end on
+/// A reattach to a core that numbers its output: the viewport is cleared,
+/// the modes it came with put back, and the output from its end on
 /// goes after it exactly: held before the answer or come after it, what the
 /// backlog has is dropped, a chunk across its end is cut there, and a query
 /// past it is answered once, the backlog's never. The backlog's last escape,
@@ -706,6 +726,180 @@ fn an_exact_reattach_takes_the_output_from_the_backlogs_end_once(cx: &mut TestAp
     assert!(p.host.output_at("s1", b"OLDNEW", Some(197)));
     p.settle();
     assert_eq!(p.screen()[0], "NEW", "{:?}", p.screen());
+}
+
+fn check_replayed_history(p: &mut Pane, exact: bool) {
+    let rows = p.screen().len();
+    let backlog = format!("\x1b[1mfirst\x1b[m\r\nsecond{}repaint\x1b[c", "\r\n".repeat(rows));
+    let modes = "\x1b[?2004h";
+    let attached = if exact {
+        demo::attached_at(&format!("{backlog}\x1b["), 1, 10000, modes)
+    } else {
+        p.host.answer(cmd::SESSION_MODES, json!(modes));
+        demo::attached(&backlog, 1)
+    };
+    for _ in 0..2 {
+        p.reattach(attached.clone());
+        assert_eq!(p.history(), ["first", "second"]);
+        p.view.read_with(p.cx, |pane, _| {
+            assert!(pane.parser().term.lock().grid()[Line(-2)][Column(0)].flags.contains(Flags::BOLD));
+        });
+        assert!(p.screen().iter().all(String::is_empty));
+        assert!(p.mode().contains(TermMode::BRACKETED_PASTE));
+        assert_eq!(p.take(), "");
+        if exact {
+            assert!(p.host.output_at("s1", b"crepaint", Some(10000)));
+            p.settle();
+        } else {
+            p.output(b"\x1b[crepaint");
+        }
+        assert_eq!(p.take(), "\x1b[?6c");
+        assert_eq!(p.screen()[0], "repaint");
+        assert_eq!(p.history(), ["first", "second"]);
+    }
+}
+
+#[gpui::test]
+fn legacy_replay_preserves_history(cx: &mut TestAppContext) {
+    let mut p = open_with(cx, Provider::Codex, LinkState::Up, demo::attached("", 1));
+    check_replayed_history(&mut p, false);
+}
+
+#[gpui::test]
+fn exact_replay_preserves_history(cx: &mut TestAppContext) {
+    let mut p = open_with(cx, Provider::Codex, LinkState::Up, demo::attached("", 1));
+    check_replayed_history(&mut p, true);
+    p.output(b"\x1b[2J\x1b[3J");
+    assert!(p.history().is_empty(), "Codex can purge history on reflow");
+}
+
+#[gpui::test]
+fn codex_reflow_on_both_reattach_resizes_leaves_one_copy(cx: &mut TestAppContext) {
+    let mut p = open_with(cx, Provider::Codex, LinkState::Up, demo::attached("", 1));
+    let rows = p.screen().len();
+    let mut text = format!("history{}old", "\r\n".repeat(rows));
+    let cut = text.len();
+    p.reattach(demo::attached_at(&text, 7, cut as u64, ""));
+    let sizes = p.resizes();
+    let nudges = &sizes[sizes.len() - 2..];
+    assert_eq!(nudges[0]["rows"], rows - 1);
+    assert_eq!(nudges[1]["rows"], rows);
+    for (size, frame) in nudges.iter().zip(["short", "full"]) {
+        let height = size["rows"].as_u64().unwrap() as usize;
+        let repaint = format!("\x1b[2J\x1b[3J\x1b[Hhistory{}{frame}", "\r\n".repeat(height));
+        p.output(repaint.as_bytes());
+        text.push_str(&repaint);
+    }
+    assert_eq!(p.history(), ["history"]);
+    assert_eq!(p.screen().join(""), "full");
+
+    let mut next = demo::attached_at(&text, 7, text.len() as u64, "");
+    next["parts"] = json!([{"end": cut, "cols": 80, "rows": rows}, {"end": text.len(), "cols": 80, "rows": rows}]);
+    p.reattach(next);
+    assert_eq!(p.history(), ["history"]);
+    assert!(p.screen().iter().all(String::is_empty));
+}
+
+#[gpui::test]
+fn each_repaint_starts_at_a_blank_viewport_in_the_next_snapshot(cx: &mut TestAppContext) {
+    let mut p = open_with(cx, Provider::Codex, LinkState::Up, demo::attached("", 1));
+    let mut text = "A\r\nB\r\nC\r\nD".to_owned();
+    let mut parts = Vec::new();
+    for (repaint, expected) in [("", vec!["A"]), ("\x1b[2J\x1b[HB\r\nC\r\nD", vec!["A"]), ("\x1b[2J\x1b[3J\x1b[HB\r\nC\r\nD", vec![])] {
+        p.output(repaint.as_bytes());
+        text.push_str(repaint);
+        let end = 100 + text.len() as u64;
+        parts.push(json!({"end": end, "cols": 10, "rows": 3}));
+        let mut attached = demo::attached_at(&text, 7, end, "");
+        attached["alternate"] = json!([false, false]);
+        attached["parts"] = json!(parts);
+        p.reattach(attached);
+        assert_eq!(p.history(), expected);
+        assert!(p.screen().iter().all(String::is_empty));
+        assert!(p.resizes().iter().any(|args| args["reattach"] == json!([7, end])));
+    }
+}
+
+#[gpui::test]
+fn fullscreen_replay_without_screen_metadata_drops_unidentified_frames(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    let frames = "frame\r\n\x1b[2J\x1b[H".repeat(100);
+    p.host.answer(cmd::SESSION_MODES, json!(""));
+    p.reattach(demo::attached(&frames, 1));
+    assert!(p.history().is_empty());
+    p.reattach(demo::attached_at(&frames, 1, 10000, ""));
+    assert!(p.history().is_empty());
+    let mut attached = demo::attached_at(&frames, 1, 10000, "");
+    attached["alternate"] = json!([false, false]);
+    p.reattach(attached);
+    assert!(p.history().iter().any(|row| row == "frame"));
+}
+
+#[gpui::test]
+fn alternate_replay_keeps_primary_history(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    let scroll = "\r\n".repeat(p.screen().len());
+    let backlog = format!("primary{scroll}old\x1b[?1049halt{scroll}");
+    p.reattach(demo::attached_at(&backlog, 1, 10000, ""));
+    assert!(p.mode().contains(TermMode::ALT_SCREEN));
+    assert!(p.screen().iter().all(String::is_empty));
+    p.output(b"repaint");
+    assert!(p.shows("repaint"));
+    p.output(b"\x1b[?1049l");
+    assert_eq!(p.history(), ["primary"]);
+    assert!(p.screen().iter().all(String::is_empty));
+
+    // The entry was trimmed, and the CLI returned to the primary grid.
+    let mut attached = demo::attached_at(&format!("alt{scroll}\x1b[?1049lprimary{scroll}old"), 1, 10000, "");
+    attached["alternate"] = json!([true, false]);
+    p.reattach(attached);
+    assert!(!p.mode().contains(TermMode::ALT_SCREEN));
+    assert_eq!(p.history(), ["primary"]);
+
+    let mut attached = demo::attached_at(&format!("alt{scroll}\x1b[2Jmore{scroll}"), 1, 10000, "");
+    attached["alternate"] = json!([true, true]);
+    p.reattach(attached);
+    assert!(p.mode().contains(TermMode::ALT_SCREEN));
+    p.output(b"\x1b[?1049l");
+    assert!(p.history().is_empty());
+}
+
+#[gpui::test]
+fn replay_resets_private_state(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.host.answer(cmd::SESSION_MODES, json!("\x1b[?1h"));
+    let backlog = "\x1b[?2026h\x1b[c\x1b[?2004h\x1b[2;3r\x1b[3;4H\x1b[1m\x1b(0\x1b7\x1b]0;unfinished";
+    p.reattach(demo::attached(backlog, 1));
+    assert_eq!(p.take(), "");
+    assert!(p.mode().contains(TermMode::APP_CURSOR));
+    assert!(!p.mode().contains(TermMode::BRACKETED_PASTE));
+    p.output(b"\x1b8qq\r\n2\r\n3\r\n4");
+    assert_eq!(p.screen()[..4], ["qq", "2", "3", "4"]);
+    p.view.read_with(p.cx, |pane, _| {
+        assert!(!pane.parser().term.lock().grid()[Line(0)][Column(0)].flags.contains(Flags::BOLD));
+    });
+}
+
+#[gpui::test]
+fn replay_cuts_wrapped_wide_boundary(cx: &mut TestAppContext) {
+    let mut p = open_with(cx, Provider::Codex, LinkState::Up, demo::attached("", 1));
+    let cols = p.view.read_with(p.cx, |pane, _| pane.parser().term.lock().columns());
+    let prefix = "x".repeat(cols - 1);
+    let rows = p.screen().len();
+    let backlog = format!("{prefix}\u{754c}{}", "\r\n".repeat(rows - 1));
+    p.reattach(demo::attached_at(&backlog, 1, 10000, ""));
+    assert_eq!(p.history(), [prefix]);
+    p.view.read_with(p.cx, |pane, _| {
+        let term = pane.parser().term.lock();
+        let edge = &term.grid()[Line(-1)][Column(cols - 1)];
+        assert!(!edge.flags.intersects(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER));
+    });
+    p.output(b"new");
+    p.view.read_with(p.cx, |pane, _| {
+        let mut term = pane.parser().term.lock();
+        term.resize(alacritty_terminal::term::test::TermSize::new(cols + 8, rows));
+    });
+    assert_eq!(p.screen()[0], "new");
 }
 
 /// Output that starts past where the backlog ended means some was missed:

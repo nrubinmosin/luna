@@ -16,7 +16,7 @@ A session is active while any of these holds, as its CLI itself says:
   background helper, its agent's to answer.
 - **Something runs beside its turns:** a process its turns started that is
   still in the session's job (a build, a dev server, a background shell,
-  whatever the CLI's version says of it), a scheduled `/loop` (Claude Code
+  with the Windows exception below), a scheduled `/loop` (Claude Code
   lists them as its turn ends), or a subagent at work. It stays active for as
   long as that is there, however long it does nothing: a forgotten `tail -F`
   or an unused server keeps it active until you stop it. What the CLI brought
@@ -37,10 +37,27 @@ goes nowhere by itself.
 
 A Codex turn held on an approval dialog reads as waiting for you, as Luna's
 own hooks in that chat say, or its screen where they do not run. A process that left the session's job altogether is
-not seen. A program with a window of its own that a turn started counts too
-(a server in a console of its own is a turn's work), and it is not ended with
-the session on Windows, where a window tells it is yours; off Windows it goes
-with the session.
+not seen through the job.
+
+**Windows desktop apps.** Opening Docker Desktop, an IDE or a browser in a
+turn can leave it running for hours. Luna ignores an application and the
+processes it starts when counting work in a chat or helper's job. A Windows
+GUI executable qualifies even when hidden. So does a process seen owning a
+visible top-level window outside a console. A console program with only a
+tray icon cannot be identified by process ID that way. Uncertain ancestry
+counts as work.
+
+**Console work still counts in its own window.** This includes a build
+started with `Start-Process cargo build`, a server in `start cmd /k npm run dev`
+and a server left running with `nohup`. Luna also treats `pythonw`, `javaw`,
+`wscript`, `cscript` and `mshta` as console work because they can run scripts
+unattended. Visual Studio (`devenv.exe`) counts as console work with
+`/build`, `/rebuild`, `/clean` or `/deploy`. A leading `-` also works.
+
+A server started **by the desktop app** goes with that app. A shell waiting
+for the app still counts. Claude Code's registry shells and Stop tasks and
+Codex's rollout shells still count under their own rules. Linux and macOS
+have no desktop app exception.
 
 ## Keep the PC awake while sessions work
 
@@ -77,7 +94,7 @@ session has been active for the whole chosen window, counted from the arming at
 the earliest, it counts down a minute with a notification, and a click on the
 chip cancels. Any activity during the window or the count (a turn starting, even
 one over within seconds, an agent's call coming and going, a process starting or
-ending in a session's job) cancels the count, leaves the rule armed and starts
+ending in a session's job outside an ignored app tree) cancels the count, leaves the rule armed and starts
 the window over, and at the end of the minute Luna looks once more before it
 acts: better not to shut down than to shut down under work. The window and the
 minute are measured on a clock that the PC's time being set does not move; a
@@ -120,8 +137,14 @@ window is waited out again from the wake.
 - While the rule is armed and something holds it up, `luna.log` says which
   session and why, so a morning with the PC still on can be read back.
 - An agent asked to turn the PC off when done arms this same rule with
-  `luna_power_set`, and cancels it with the action `cancel`. It is told which
-  sessions are active now (`busy`) and which of those wait for a person.
+  `luna_power_set`, and cancels it with the action `cancel`. Arming takes a
+  fresh look. The reply lists active sessions (`busy`), those waiting for a
+  person (`waitingForAPerson`) and each blocker's phase, reason and process
+  names with IDs where known (`blockers`). The caller's running turn appears
+  separately in `callerTurn`. Its background work stays on the list.
+  `admittedCalls` counts calls that may still start work. `pendingNotices`
+  says whether any notices still block the action. The test build reports
+  `dryRun: true` when it will only log the action.
 
 Deleting a chat or helper, or quitting Luna, ends what it left running,
 programs with a window of their own aside on Windows; off Windows, where nothing

@@ -87,10 +87,7 @@ pub(super) fn settle_batch(id: &str, mut res: Reservation) -> Option<Batch> {
         // Whether the refused text was dropped here, and so is to be told of.
         let mut dropped = false;
         let step = {
-            let mut r = lock();
-            // The batch's text is put together here: its notices' job footers
-            // as the jobs hold now (control.rs `refresh_jobs`).
-            refresh_in_flight(&mut r, id);
+            let mut r = refresh_in_flight(id);
             let ours = |e: &Entry| e.run.as_ref().is_some_and(|run| run.claim == res.claim && run.pid.is_none());
             let stopped =
                 |e: &Entry| e.run.as_ref().is_some_and(|run| run.stopped) || !e.in_flight.iter().map(|q| &q.id).eq(res.ids.iter());
@@ -345,11 +342,7 @@ pub(super) fn room_for(id: &str, e: &Entry, text: &str) -> Result<(), String> {
 fn send_as(id: &str, mut q: Queued, may_join: bool) -> Result<(Placed, bool), String> {
     let qid = q.id.clone();
     let (placed, kept_open, text) = {
-        let mut r = lock();
-        // As it goes in, onto stdin or as a turn's start; queued, again then.
-        if !q.jobs.is_empty() {
-            refresh_jobs(&r, &mut q);
-        }
+        let mut r = refresh_notice(&mut q);
         let text = q.text.clone();
         // The one check a turn passes for its place, in the hold that claims it.
         let room = room_for_turn(&r, id, q.from.is_none());

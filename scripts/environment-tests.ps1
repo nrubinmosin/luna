@@ -524,7 +524,7 @@ try {
 
 $engine = Docker-Checked @('info', '--format', '{{.ID}}')
 $evidence = [ordered]@{
-    case = $Case; run = $nonce; engine = $engine; volumeName = $volume; assertions = [ordered]@{}; observations = [ordered]@{}
+    case = $Case; run = $nonce; engine = $engine; volumeName = $volume; assertions = [ordered]@{}
 }
 function Save-AcceptanceEvidence {
     $evidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $stage 'acceptance.json') -Encoding utf8NoBOM
@@ -533,11 +533,6 @@ function Record-Acceptance([string]$Assertion, $Value = $true) {
     $evidence.assertions[$Assertion] = $Value
     Save-AcceptanceEvidence
     Write-Host "Acceptance: $Assertion"
-}
-function Record-Observation([string]$Observation, $Value) {
-    $evidence.observations[$Observation] = $Value
-    Save-AcceptanceEvidence
-    Write-Host "Observation: $Observation"
 }
 if ($Case -in 'EndToEnd', 'ProviderProbe') {
     $evidence.kernel = Docker-Checked @('info', '--format', '{{.KernelVersion}}')

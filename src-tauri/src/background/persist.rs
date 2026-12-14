@@ -373,7 +373,7 @@ pub fn restore() {
         {
             picked_up.extend(finish_job_handoff(&id, &mut e));
             if let Some(job) = e.job.as_deref() {
-                let read = crate::procs::left_in(job);
+                let read = e.work.helper(job);
                 note_left(&mut e, read);
             }
         }
@@ -767,6 +767,9 @@ pub(super) fn taken_up(mut s: Saved) -> Entry {
         prior_keepers: s.prior_keepers.into_iter().map(Into::into).collect(),
         left_running: false,
         left_unlisted: false,
+        work: Default::default(),
+        walks: Default::default(),
+        outside_names: Vec::new(),
         #[cfg(not(windows))]
         outside: Vec::new(),
         #[cfg(windows)]
@@ -999,9 +1002,10 @@ mod tests {
         use crate::procs::testkit::{idler, Kids};
         use std::time::{Duration, Instant};
         for provider in [Provider::Claude, Provider::Codex] {
-            let mut kids = Kids(vec![idler(30)]);
+            let mut kids = Kids(vec![idler(30), crate::procs::testkit::suspended_gui()]);
             let pid = kids.0[0].id();
             let job = crate::procs::adopt(pid).unwrap();
+            assert!(crate::procs::join(&job, kids.0[1].id()));
             let kept = crate::procs::keep_job(&job).unwrap().unwrap();
             drop(job);
 
@@ -1015,18 +1019,19 @@ mod tests {
                 finish_job_handoff("restored", &mut e).into_iter().for_each(crate::procs::KeptJob::discard);
                 !e.has_keeper()
             });
-            let read = crate::procs::left_in(e.job.as_deref().unwrap());
+            let read = e.work.helper(e.job.as_deref().unwrap());
             note_left(&mut e, read);
 
             let with_handle = life_of(&e);
             assert!(with_handle.active() && !with_handle.background.unlisted, "{provider:?}");
             let expected = format!("ping.exe (pid {pid})");
-            assert!(with_handle.background.names.iter().any(|name| name.eq_ignore_ascii_case(&expected)));
+            assert_eq!(with_handle.background.names.len(), 1);
+            assert!(with_handle.background.names[0].eq_ignore_ascii_case(&expected));
             kids.0[0].kill().unwrap();
             kids.0[0].wait().unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
             while life_of(&e).active() && Instant::now() < deadline {
-                let read = crate::procs::left_in(e.job.as_deref().unwrap());
+                let read = e.work.helper(e.job.as_deref().unwrap());
                 note_left(&mut e, read);
                 std::thread::sleep(Duration::from_millis(25));
             }

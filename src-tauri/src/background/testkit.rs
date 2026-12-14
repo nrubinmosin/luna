@@ -196,6 +196,16 @@ pub(crate) fn idle_for_test(id: &str, provider: Provider, turns_ended: u32, left
     lock().entries.insert(id.to_string(), e);
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn with_job_for_test(id: &str, job: std::sync::Arc<crate::procs::Job>) {
+    let mut e = entry(Provider::Claude);
+    e.turns_ended = 1;
+    let read = e.work.helper(&job);
+    note_left(&mut e, read);
+    e.job = Some(job);
+    lock().entries.insert(id.to_string(), e);
+}
+
 /// A test helper whose last turn a core's going stopped, as one taken up again
 /// after a second restart is: no error of that turn's left to say so.
 #[cfg(test)]
@@ -296,10 +306,7 @@ pub(crate) fn tools_older_for_test(id: &str, ms: u64) {
 #[cfg(test)]
 pub(crate) fn claude_event_for_test(id: &str, v: &Value) {
     let moved = {
-        let mut r = lock();
-        if v["type"] == "result" {
-            refresh_queued(&mut r, id);
-        }
+        let mut r = if v["type"] == "result" { refresh_queued(id) } else { lock() };
         let e = r.entries.get_mut(id).expect("a test helper");
         let drained = e.drained.len();
         on_claude_event(e, v);
@@ -408,6 +415,9 @@ pub fn test_helper(id: &str, account_path: &str, session: Option<&str>, busy: bo
         prior_keepers: Vec::new(),
         left_running: false,
         left_unlisted: false,
+        work: Default::default(),
+        walks: Default::default(),
+        outside_names: Vec::new(),
         outside: Vec::new(),
         left_seen_out: false,
         left: Vec::new(),
@@ -488,6 +498,9 @@ pub(super) fn entry(provider: Provider) -> Entry {
         prior_keepers: Vec::new(),
         left_running: false,
         left_unlisted: false,
+        work: Default::default(),
+        walks: Default::default(),
+        outside_names: Vec::new(),
         outside: Vec::new(),
         left_seen_out: false,
         left: Vec::new(),

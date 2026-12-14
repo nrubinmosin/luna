@@ -29,13 +29,15 @@
 //! comes after it, nor is a long one parsed under one hold of the lock.
 
 use super::colors::TermPalette;
+use crate::dto::{BacklogPart, MAX_REATTACHES};
 use crate::host::{OutputCharge, OutputSink};
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::test::TermSize;
-use alacritty_terminal::term::{Config, Osc52, Term};
+use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use std::borrow::Cow;
@@ -163,9 +165,37 @@ impl EventListener for Listener {
 
 /// A new Term of `cols` x `rows`, its scrollback `SCROLLBACK` lines, no
 /// clipboard access for the program (OSC 52).
-pub fn new_term(listener: Listener, cols: usize, rows: usize) -> Shared {
+fn new_term(listener: Listener, cols: usize, rows: usize) -> Term<Listener> {
     let config = Config { scrolling_history: SCROLLBACK, osc52: Osc52::Disabled, ..Config::default() };
-    Arc::new(FairMutex::new(Term::new(config, &TermSize::new(cols, rows), listener)))
+    Term::new(config, &TermSize::new(cols, rows), listener)
+}
+
+pub struct Replay {
+    pub backlog: Vec<u8>,
+    pub modes: String,
+    /// Alternate screen active at the start and end, if the core tracks it.
+    pub alternate: Option<[bool; 2]>,
+    /// End offsets are relative to the retained text by the time it is queued.
+    pub parts: Vec<BacklogPart>,
+    pub fullscreen: bool,
+}
+
+/// Bound the grids a guest can ask us to allocate, and split only at
+/// increasing offsets in the text the snapshot actually carries.
+pub fn valid_parts(parts: &[BacklogPart], end: u64, text: &str) -> bool {
+    let Some(start) = end.checked_sub(text.len() as u64) else { return false };
+    let mut previous = start;
+    parts.len() <= MAX_REATTACHES + 1
+        && parts.last().is_none_or(|part| part.end == end)
+        && parts.iter().all(|part| {
+            let valid = (2..=1024).contains(&part.cols)
+                && (1..=512).contains(&part.rows)
+                && (part.end > previous || (parts.len() == 1 && text.is_empty() && part.end == end))
+                && part.end <= end
+                && text.is_char_boundary((part.end - start) as usize);
+            previous = part.end;
+            valid
+        })
 }
 
 /// One piece of work for the parser thread.
@@ -173,6 +203,7 @@ enum Job {
     /// Output, parsed with the program's queries answered; its bytes count
     /// against `OUTPUT_MAX` until parsed.
     Live(Vec<u8>, Option<u64>, Option<OutputCharge>),
+    Replay(Replay),
     Boundary,
     /// Output from before (a backlog) or the pane's own notices: parsed with
     /// no query answered, after any synchronized update the live output left
@@ -349,22 +380,19 @@ impl Parser {
         let quiet = Arc::new(AtomicBool::new(false));
         let budget = Arc::new(Budget::default());
         let relay = Arc::new(AtomicU64::new(0));
-        let listener = Listener { tx: tx.clone(), quiet: quiet.clone(), budget: budget.clone(), relay: relay.clone() };
-        let term = new_term(listener, cols, rows);
+        let listener = Listener { tx: tx.clone(), quiet, budget: budget.clone(), relay };
+        let term = Arc::new(FairMutex::new(new_term(listener.clone(), cols, rows)));
         let history_truncated = Arc::new(AtomicBool::new(false));
         let (jobs, work) = channel();
         let woken = Arc::new(AtomicBool::new(false));
         let state = SinkState { jobs: Some(jobs.clone()), held: None, end: None, round: 0, next: None, relay: None };
-        let sink = Arc::new(Sink { state: Mutex::new(state), budget: budget.clone(), tx: tx.clone() });
+        let sink = Arc::new(Sink { state: Mutex::new(state), budget: budget.clone(), tx });
         let thread = Thread {
             term: term.clone(),
             history_truncated: history_truncated.clone(),
-            quiet,
+            listener,
             woken: woken.clone(),
-            tx,
             on_parsed: OnParsed::default(),
-            budget: budget.clone(),
-            relay,
         };
         let on_parsed = thread.on_parsed.clone();
         let spawned = std::thread::Builder::new().name("luna-term-parser".into()).spawn(move || thread.run(work));
@@ -420,7 +448,7 @@ impl Parser {
     /// whole), then what was held from `end` on, cut there, and everything
     /// after. False, with nothing parsed and output still held, when what
     /// was held starts past `end`: some was missed, and the pane starts over.
-    pub fn attach_at(&self, before: Vec<u8>, live: Vec<u8>, end: u64) -> bool {
+    pub fn attach_at(&self, before: Option<Replay>, live: Vec<u8>, end: u64) -> bool {
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
         let held = s.held.take().unwrap_or_default();
         let pieces = held.len();
@@ -454,8 +482,8 @@ impl Parser {
         Budget::release(&self.budget.pieces, pieces - kept.len());
         log::info!("terminal attached at {end}: {dropped} bytes held were in the backlog, {} chunks go after it", kept.len());
         s.end = boundary;
-        if !before.is_empty() {
-            let _ = self.jobs.send(Job::Quiet(before));
+        if let Some(replay) = before {
+            let _ = self.jobs.send(Job::Replay(replay));
         }
         if !live.is_empty() {
             self.budget.output.fetch_add(live.len(), Ordering::AcqRel);
@@ -476,10 +504,18 @@ impl Parser {
     /// pane puts back after the backlog may be newer than the rest; the CLI
     /// paints its screen again after (mod.rs `nudge_repaint`).
     pub fn attach(&self, before: Vec<u8>, keep_held: bool) {
+        self.attach_legacy((!before.is_empty()).then_some(Job::Quiet(before)), keep_held);
+    }
+
+    pub fn replay(&self, replay: Replay) {
+        self.attach_legacy(Some(Job::Replay(replay)), false);
+    }
+
+    fn attach_legacy(&self, before: Option<Job>, keep_held: bool) {
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
         let held = s.held.take().unwrap_or_default();
-        if !before.is_empty() {
-            let _ = self.jobs.send(Job::Quiet(before));
+        if let Some(job) = before {
+            let _ = self.jobs.send(job);
         }
         if keep_held {
             for chunk in held {
@@ -548,14 +584,11 @@ impl Drop for Parser {
 
 /// The parser thread's own.
 struct Thread {
-    relay: Arc<AtomicU64>,
+    listener: Listener,
     term: Shared,
     history_truncated: Arc<AtomicBool>,
-    quiet: Arc<AtomicBool>,
     woken: Arc<AtomicBool>,
-    tx: UnboundedSender<UiMsg>,
     on_parsed: OnParsed,
-    budget: Arc<Budget>,
 }
 
 impl Thread {
@@ -576,7 +609,7 @@ impl Thread {
                 Err(TryRecvError::Disconnected) => return,
                 // Caught up: what was dropped is said, and the parser waits,
                 // until the open synchronized update's deadline at most.
-                Err(TryRecvError::Empty) => match (self.budget.said(), parser.sync_timeout().sync_timeout()) {
+                Err(TryRecvError::Empty) => match (self.listener.budget.said(), parser.sync_timeout().sync_timeout()) {
                     (Some(said), _) => Job::Quiet(said.into_bytes()),
                     (None, Some(deadline)) => match work.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                         Ok(job) => job,
@@ -591,9 +624,9 @@ impl Thread {
             };
             let woke = match job {
                 Job::Live(b, relay, _charge) => {
-                    Budget::release(&self.budget.output, b.len());
-                    Budget::release(&self.budget.pieces, 1);
-                    self.relay.store(relay.unwrap_or(0), Ordering::Release);
+                    Budget::release(&self.listener.budget.output, b.len());
+                    Budget::release(&self.listener.budget.pieces, 1);
+                    self.listener.relay.store(relay.unwrap_or(0), Ordering::Release);
                     !self.parse(&mut parser, &mut osc, &b, false) || self.wake()
                 }
                 Job::Boundary => {
@@ -612,10 +645,16 @@ impl Thread {
                     };
                     !visible || self.quiet(&mut parser, &mut osc, notice.as_bytes())
                 }
+                Job::Replay(replay) => {
+                    self.end_sync_as(&mut parser, true);
+                    parser = Processor::new();
+                    osc = OscCap::default();
+                    self.replay(replay)
+                }
                 // Whoever waits for the parse to get here sees what was
                 // dropped before it said too.
                 Job::Mark(f) => {
-                    let woke = match self.budget.said() {
+                    let woke = match self.listener.budget.said() {
                         Some(said) => self.quiet(&mut parser, &mut osc, said.as_bytes()),
                         None => true,
                     };
@@ -629,7 +668,91 @@ impl Thread {
         }
     }
 
-    /// Parses a backlog or a notice: after what the live output left in a
+    /// Parse off screen so a draw between chunks never shows the old viewport.
+    fn replay(&self, Replay { backlog, modes, alternate, parts, fullscreen }: Replay) -> bool {
+        let mut term = if let Some(first) = parts.first() {
+            new_term(self.listener.clone(), first.cols.into(), first.rows.into())
+        } else {
+            let current = self.term.lock();
+            new_term(self.listener.clone(), current.columns(), current.screen_lines())
+        };
+        let first_switch = alternate.is_none().then(|| first_screen_switch(&backlog)).flatten();
+        if matches!(alternate, Some([true, _])) || first_switch == Some(false) {
+            term.swap_alt();
+        }
+        self.listener.quiet.store(true, Ordering::Release);
+        let truncated = AtomicBool::new(false);
+        let mut start = 0;
+        // A previous pane blanked the viewport before live output resumed.
+        // Without that cut an ED 2 repaint saves the old screen as history.
+        for pair in parts.windows(2) {
+            let end = backlog.len().min(pair[0].end as usize);
+            let cut = start + unfinished_escape(&backlog[start..end]);
+            replay_bytes(&mut term, &backlog[start..cut], &truncated);
+            let next = pair[1];
+            term = self.reset_viewport(term, next.cols.into(), next.rows.into(), None, &truncated);
+            start = cut;
+        }
+        replay_bytes(&mut term, &backlog[start..], &truncated);
+        // An older core can trim the entry to Claude's fullscreen UI.
+        // Its repaints would be mistaken for thousands of primary rows.
+        if fullscreen && alternate.is_none() && first_switch.is_none() {
+            term.grid_mut().clear_history();
+            truncated.store(false, Ordering::Relaxed);
+        }
+        let mut current = self.term.lock();
+        *current = self.reset_viewport(term, current.columns(), current.screen_lines(), alternate.map(|a| a[1]), &truncated);
+        self.history_truncated.store(truncated.into_inner(), Ordering::Relaxed);
+        drop(current);
+        self.listener.quiet.store(false, Ordering::Release);
+        // A legacy backlog can end inside a control string. Restore modes
+        // with a fresh parser so that string cannot swallow them.
+        self.quiet(&mut Processor::new(), &mut OscCap::default(), modes.as_bytes())
+    }
+
+    fn reset_viewport(
+        &self,
+        mut term: Term<Listener>,
+        cols: usize,
+        rows: usize,
+        alternate: Option<bool>,
+        truncated: &AtomicBool,
+    ) -> Term<Listener> {
+        let observed = term.mode().contains(TermMode::ALT_SCREEN);
+        if observed {
+            term.swap_alt();
+        }
+        // Cut at the source size, before a resize can mix history and
+        // the viewport. RIS would discard history and ED 2 would add to it.
+        term.scroll_display(Scroll::Bottom);
+        let grid = term.grid_mut();
+        grid.cursor = Default::default();
+        grid.saved_cursor = Default::default();
+        grid.reset_region(..);
+        if grid.history_size() > 0 {
+            let last = Column(grid.columns() - 1);
+            grid[Line(-1)][last].flags.remove(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
+        }
+        // Growing vertically pulls history into the top of the blank
+        // viewport. Put those rows back before reflowing the width.
+        let pulled = rows.saturating_sub(grid.screen_lines()).min(grid.history_size());
+        grid.resize(true, rows, grid.columns());
+        if pulled > 0 {
+            grid.scroll_up(&(Line(0)..Line(rows as i32)), pulled);
+            grid.cursor = Default::default();
+            grid.saved_cursor = Default::default();
+        }
+        grid.resize(true, rows, cols);
+        let mut clean = new_term(self.listener.clone(), cols, rows);
+        std::mem::swap(grid, clean.grid_mut());
+        note_history(&clean, truncated);
+        if alternate.unwrap_or(observed) {
+            clean.swap_alt();
+        }
+        clean
+    }
+
+    /// Parses a notice: after what the live output left in a
     /// synchronized update is drawn, as live, and with any it leaves open
     /// drawn too, still quiet, before any live byte. False once the pane is
     /// gone.
@@ -644,16 +767,13 @@ impl Thread {
     /// the lock; true when some of it was not buffered by a synchronized
     /// update, and so is there to draw.
     fn parse(&self, parser: &mut Processor, osc: &mut OscCap, bytes: &[u8], quiet: bool) -> bool {
-        self.quiet.store(quiet, Ordering::Release);
+        self.listener.quiet.store(quiet, Ordering::Release);
         let mut shown = false;
         for piece in bytes.chunks(PARSE_CHUNK) {
             let piece = osc.cap(piece);
             let before = parser.sync_bytes_count();
             let mut t = self.term.lock();
-            parser.advance(&mut *t, &piece);
-            if parser.sync_bytes_count() >= SYNC_MAX {
-                parser.stop_sync(&mut *t);
-            }
+            advance(parser, &mut t, &piece);
             note_history(&t, &self.history_truncated);
             drop(t);
             shown |= parser.sync_bytes_count() < before + piece.len();
@@ -661,7 +781,7 @@ impl Thread {
                 f(piece.len());
             }
         }
-        self.quiet.store(false, Ordering::Release);
+        self.listener.quiet.store(false, Ordering::Release);
         shown
     }
 
@@ -674,19 +794,48 @@ impl Thread {
         if parser.sync_timeout().sync_timeout().is_none() {
             return;
         }
-        self.quiet.store(quiet, Ordering::Release);
+        self.listener.quiet.store(quiet, Ordering::Release);
         {
             let mut t = self.term.lock();
             parser.stop_sync(&mut *t);
             note_history(&t, &self.history_truncated);
         }
-        self.quiet.store(false, Ordering::Release);
+        self.listener.quiet.store(false, Ordering::Release);
     }
 
     /// Wakes the pane, once until it has taken the wake: whatever is parsed
     /// meanwhile is drawn by the same frame. False once the pane is gone.
     fn wake(&self) -> bool {
-        self.woken.swap(true, Ordering::AcqRel) || self.tx.unbounded_send(UiMsg::Wake).is_ok()
+        self.woken.swap(true, Ordering::AcqRel) || self.listener.tx.unbounded_send(UiMsg::Wake).is_ok()
+    }
+}
+
+fn replay_bytes(term: &mut Term<Listener>, bytes: &[u8], truncated: &AtomicBool) {
+    let mut parser: Processor = Processor::new();
+    let mut osc = OscCap::default();
+    for piece in bytes.chunks(PARSE_CHUNK) {
+        advance(&mut parser, term, &osc.cap(piece));
+        note_history(term, truncated);
+    }
+    if parser.sync_timeout().sync_timeout().is_some() {
+        parser.stop_sync(term);
+        note_history(term, truncated);
+    }
+}
+
+/// For older cores an exit as the first switch implies a trimmed entry.
+fn first_screen_switch(bytes: &[u8]) -> Option<bool> {
+    bytes.split(|&b| b == 0x1b).skip(1).find_map(|escape| {
+        let params = escape.strip_prefix(b"[?")?;
+        let end = params.iter().position(|b| (0x40..=0x7e).contains(b))?;
+        (matches!(params[end], b'h' | b'l') && params[..end].split(|&b| b == b';').any(|p| p == b"1049")).then_some(params[end] == b'h')
+    })
+}
+
+fn advance(parser: &mut Processor, term: &mut Term<Listener>, bytes: &[u8]) {
+    parser.advance(term, bytes);
+    if parser.sync_bytes_count() >= SYNC_MAX {
+        parser.stop_sync(term);
     }
 }
 
@@ -790,9 +939,54 @@ mod tests {
         parser.hold_at(Some(1));
         assert!(parser.sink().metered(b"ab", Some(0), Some(1), budget.reserve(2)));
         assert!(budget.reserve(crate::OutputBudget::BYTES).is_none());
-        assert!(parser.attach_at(Vec::new(), Vec::new(), 1));
+        assert!(parser.attach_at(None, Vec::new(), 1));
         parser.settle();
         assert!(budget.reserve(crate::OutputBudget::BYTES).is_some());
+    }
+
+    #[test]
+    fn replay_cuts_at_the_source_size_before_reflowing_history_into_the_latest_size() {
+        for (cols, rows, resize) in [(16, 8, None), (4, 2, None), (8, 3, Some((4, 6)))] {
+            let (parser, _rx) = Parser::start(cols, rows);
+            let (release, wait) = channel();
+            parser.hold_at(None);
+            parser.mark(move || wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+            let backlog = b"history\r\nscreen1\r\nscreen2\r\nscreen3".to_vec();
+            let end = backlog.len() as u64;
+            let replay = Replay {
+                backlog,
+                modes: String::new(),
+                alternate: Some([false, false]),
+                parts: vec![BacklogPart { end, cols: 8, rows: 3 }],
+                fullscreen: false,
+            };
+            assert!(parser.attach_at(Some(replay), Vec::new(), end));
+            let (cols, rows) = resize.unwrap_or((cols, rows));
+            parser.term.lock().resize(TermSize::new(cols, rows));
+            release.send(()).unwrap();
+            parser.settle();
+            let term = parser.term.lock();
+            let grid = term.grid();
+            assert_eq!((grid.columns(), grid.screen_lines()), (cols, rows));
+            assert_eq!(grid.history_size(), "history".len().div_ceil(cols));
+            let line = |r| (0..cols).map(|c| grid[Line(r)][Column(c)].c).collect::<String>();
+            let history: String = (-(grid.history_size() as i32)..0).map(line).collect();
+            assert_eq!(history.trim_end(), "history");
+            assert!((0..rows as i32).all(|r| line(r).trim().is_empty()));
+            assert_eq!(grid.cursor.point.line, Line(0));
+            assert_eq!(grid.saved_cursor.point.line, Line(0));
+        }
+    }
+
+    #[test]
+    fn replay_parts_fit_the_backlog_and_the_terminal() {
+        let valid = BacklogPart { end: 12, cols: 80, rows: 24 };
+        assert!(valid_parts(&[valid], 12, "ab"));
+        assert!(!valid_parts(&[valid, valid], 12, "ab"));
+        assert!(!valid_parts(&[BacklogPart { end: 9, ..valid }, valid], 12, ""));
+        assert!(!valid_parts(&[BacklogPart { end: 11, ..valid }, valid], 12, "\u{00e9}"));
+        assert!(!valid_parts(&[BacklogPart { cols: u16::MAX, ..valid }], 12, "ab"));
+        assert!(!valid_parts(&[BacklogPart { rows: 0, ..valid }], 12, "ab"));
     }
 
     #[test]
@@ -800,13 +994,13 @@ mod tests {
         let (parser, mut messages) = Parser::start(80, 24);
         let sink = parser.sink();
         parser.hold_at(Some(1));
-        assert!(parser.attach_at(Vec::new(), Vec::new(), 0));
+        assert!(parser.attach_at(None, Vec::new(), 0));
         assert!(sink.bytes_at(b"\x1b[5n", Some(0), Some(1)));
         parser.settle();
         parser.hold_at(Some(2));
         assert!(sink.bytes_at(b"\x1b[5n", Some(4), Some(1)));
         assert!(sink.bytes_at(b"\x1b[5n", Some(4), Some(2)));
-        assert!(parser.attach_at(Vec::new(), Vec::new(), 4));
+        assert!(parser.attach_at(None, Vec::new(), 4));
         parser.settle();
         let mut origins = Vec::new();
         while let Ok(message) = messages.try_recv() {
@@ -835,7 +1029,7 @@ mod tests {
         }
         assert_eq!(parser.budget.pieces.load(Ordering::Acquire), PIECES_MAX);
         assert_eq!(parser.budget.output.load(Ordering::Acquire), PIECES_MAX);
-        assert!(parser.attach_at(Vec::new(), Vec::new(), 0));
+        assert!(parser.attach_at(None, Vec::new(), 0));
         release.send(()).unwrap();
         parser.settle();
         assert_eq!(parser.budget.pieces.load(Ordering::Acquire), 0);

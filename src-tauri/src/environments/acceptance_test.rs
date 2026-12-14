@@ -132,7 +132,7 @@ pub(crate) fn observe(args: Value) -> Result<Value, String> {
             Ok(json!(true))
         }
         Request::Size { id, rows, cols } if (20..=60).contains(&rows) && (60..=120).contains(&cols) => {
-            pty::resize_session(id, cols, rows, None, None)?;
+            pty::resize_session(id, cols, rows, None, None, None)?;
             Ok(json!(true))
         }
         _ => Err("invalid fixture action".into()),
