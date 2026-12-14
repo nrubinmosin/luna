@@ -761,7 +761,8 @@ fn check_replayed_history(p: &mut Pane, exact: bool) {
 
 #[gpui::test]
 fn legacy_replay_preserves_history(cx: &mut TestAppContext) {
-    check_replayed_history(&mut open(cx), false);
+    let mut p = open_with(cx, Provider::Codex, LinkState::Up, demo::attached("", 1));
+    check_replayed_history(&mut p, false);
 }
 
 #[gpui::test]
@@ -770,6 +771,41 @@ fn exact_replay_preserves_history(cx: &mut TestAppContext) {
     check_replayed_history(&mut p, true);
     p.output(b"\x1b[2J\x1b[3J");
     assert!(p.history().is_empty(), "Codex can purge history on reflow");
+}
+
+#[gpui::test]
+fn each_repaint_starts_at_a_blank_viewport_in_the_next_snapshot(cx: &mut TestAppContext) {
+    let mut p = open_with(cx, Provider::Codex, LinkState::Up, demo::attached("", 1));
+    let mut text = "A\r\nB\r\nC\r\nD".to_owned();
+    let mut parts = Vec::new();
+    for (repaint, expected) in [("", vec!["A"]), ("\x1b[2J\x1b[HB\r\nC\r\nD", vec!["A"]), ("\x1b[2J\x1b[3J\x1b[HB\r\nC\r\nD", vec![])] {
+        p.output(repaint.as_bytes());
+        text.push_str(repaint);
+        let end = 100 + text.len() as u64;
+        parts.push(json!({"end": end, "cols": 10, "rows": 3}));
+        let mut attached = demo::attached_at(&text, 7, end, "");
+        attached["alternate"] = json!([false, false]);
+        attached["parts"] = json!(parts);
+        p.reattach(attached);
+        assert_eq!(p.history(), expected);
+        assert!(p.screen().iter().all(String::is_empty));
+        assert!(p.resizes().iter().any(|args| args["reattach"] == json!([7, end])));
+    }
+}
+
+#[gpui::test]
+fn fullscreen_replay_without_screen_metadata_drops_unidentified_frames(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    let frames = "frame\r\n\x1b[2J\x1b[H".repeat(100);
+    p.host.answer(cmd::SESSION_MODES, json!(""));
+    p.reattach(demo::attached(&frames, 1));
+    assert!(p.history().is_empty());
+    p.reattach(demo::attached_at(&frames, 1, 10000, ""));
+    assert!(p.history().is_empty());
+    let mut attached = demo::attached_at(&frames, 1, 10000, "");
+    attached["alternate"] = json!([false, false]);
+    p.reattach(attached);
+    assert!(p.history().iter().any(|row| row == "frame"));
 }
 
 #[gpui::test]
@@ -786,14 +822,19 @@ fn alternate_replay_keeps_primary_history(cx: &mut TestAppContext) {
     assert_eq!(p.history(), ["primary"]);
     assert!(p.screen().iter().all(String::is_empty));
 
-    // The entry was trimmed. The core also has the last word about
-    // which screen to restore if replay alone says otherwise.
+    // The entry was trimmed, and the CLI returned to the primary grid.
     let mut attached = demo::attached_at(&format!("alt{scroll}\x1b[?1049lprimary{scroll}old"), 1, 10000, "");
+    attached["alternate"] = json!([true, false]);
+    p.reattach(attached);
+    assert!(!p.mode().contains(TermMode::ALT_SCREEN));
+    assert_eq!(p.history(), ["primary"]);
+
+    let mut attached = demo::attached_at(&format!("alt{scroll}\x1b[2Jmore{scroll}"), 1, 10000, "");
     attached["alternate"] = json!([true, true]);
     p.reattach(attached);
     assert!(p.mode().contains(TermMode::ALT_SCREEN));
     p.output(b"\x1b[?1049l");
-    assert_eq!(p.history(), ["primary"]);
+    assert!(p.history().is_empty());
 }
 
 #[gpui::test]
@@ -814,7 +855,7 @@ fn replay_resets_private_state(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn replay_cuts_wrapped_wide_boundary(cx: &mut TestAppContext) {
-    let mut p = open(cx);
+    let mut p = open_with(cx, Provider::Codex, LinkState::Up, demo::attached("", 1));
     let cols = p.view.read_with(p.cx, |pane, _| pane.parser().term.lock().columns());
     let prefix = "x".repeat(cols - 1);
     let rows = p.screen().len();

@@ -172,6 +172,8 @@ struct Attached {
     #[serde(default)]
     alternate: Option<[bool; 2]>,
     #[serde(default)]
+    parts: Vec<crate::dto::BacklogPart>,
+    #[serde(default)]
     permission: Option<crate::dto::ResolvedPermission>,
     #[serde(default)]
     skills_unhidden: usize,
@@ -183,7 +185,7 @@ pub(crate) fn valid_guest_attachment(value: &Value) -> bool {
             // The core trims at 2 MiB plus slack, and lossy UTF-8 conversion
             // may expand an individual scrollback byte into three.
             && a.backlog.len() <= 7 * 1024 * 1024
-            && a.backlog_end.is_some_and(|end| end >= a.backlog.len() as u64)
+            && a.backlog_end.is_some_and(|end| parser::valid_parts(&a.parts, end, &a.backlog))
             && a.modes.is_none_or(|m| m.len() <= 64 * 1024)
     })
 }
@@ -557,7 +559,7 @@ impl TermPane {
         let id = self.spec.id.clone();
         let adopting = self.spec.args.get("attach").is_some_and(|a| !a.is_null());
         let attached = answer.and_then(|v| serde_json::from_value::<Attached>(v).map_err(|e| e.to_string()));
-        let Attached { backlog, generation, backlog_end, modes, alternate, permission, skills_unhidden } = match attached {
+        let Attached { backlog, generation, backlog_end, modes, alternate, mut parts, permission, skills_unhidden } = match attached {
             Ok(a) => a,
             // The core went away under the start: it waits for the next,
             // an adopted orphan's still held to its session.
@@ -623,7 +625,23 @@ impl TermPane {
             return;
         }
         match (backlog_end, modes) {
-            (Some(end), Some(modes)) => self.replay_at(asked, backlog, end, modes, alternate, cx),
+            (Some(end), Some(modes)) => {
+                if parser::valid_parts(&parts, end, &backlog) {
+                    for part in &mut parts {
+                        part.end -= end - backlog.len() as u64;
+                    }
+                } else {
+                    parts.clear();
+                }
+                let replay = parser::Replay {
+                    backlog: backlog.into_bytes(),
+                    modes,
+                    alternate,
+                    parts,
+                    fullscreen: self.spec.provider == Provider::Claude && self.login_scope.is_none(),
+                };
+                self.replay_at(asked, replay, end, cx);
+            }
             _ => self.replay(asked, backlog, cx),
         }
     }
@@ -751,17 +769,15 @@ impl TermPane {
     /// escape the backlog ends inside of, whose rest is in that output. The
     /// replies go from here; keys and pastes wait for the modes (bracketed
     /// paste above all).
-    fn replay_at(&mut self, asked: u64, backlog: String, end: u64, modes: String, alternate: Option<[bool; 2]>, cx: &mut Context<Self>) {
-        let mut backlog = backlog.into_bytes();
-        let unfinished = backlog.split_off(parser::unfinished_escape(&backlog));
-        let replay = parser::Replay { backlog, modes, alternate };
+    fn replay_at(&mut self, asked: u64, mut replay: parser::Replay, end: u64, cx: &mut Context<Self>) {
+        let unfinished = replay.backlog.split_off(parser::unfinished_escape(&replay.backlog));
         if !self.parser.attach_at(Some(replay), unfinished, end) {
             self.start_again("output was missed after the backlog", cx);
             return;
         }
         self.begin_attach(asked, cx);
         self.io.set_live(true);
-        self.await_replay(asked, cx);
+        self.await_replay(asked, Some(end), cx);
     }
 
     /// `replay_at` from a core that does not number its output: the modes
@@ -782,9 +798,15 @@ impl TermPane {
                     this.start_again("the session's modes could not be read", cx);
                     return;
                 };
-                this.parser.replay(parser::Replay { backlog: backlog.into_bytes(), modes, alternate: None });
+                this.parser.replay(parser::Replay {
+                    backlog: backlog.into_bytes(),
+                    modes,
+                    alternate: None,
+                    parts: Vec::new(),
+                    fullscreen: this.spec.provider == Provider::Claude && this.login_scope.is_none(),
+                });
                 this.io.set_live(true);
-                this.await_replay(asked, cx);
+                this.await_replay(asked, None, cx);
             });
         })
         .detach();
@@ -815,11 +837,11 @@ impl TermPane {
     }
 
     /// Once the parser has the replay and the modes, the reattach is through.
-    fn await_replay(&mut self, asked: u64, cx: &mut Context<Self>) {
+    fn await_replay(&mut self, asked: u64, end: Option<u64>, cx: &mut Context<Self>) {
         let parsed = self.parser.parsed();
         cx.spawn(async move |this, cx| {
             let _ = parsed.await;
-            let _ = this.update(cx, |this, cx| this.replayed(asked, cx));
+            let _ = this.update(cx, |this, cx| this.replayed(asked, end, cx));
         })
         .detach();
     }
@@ -827,22 +849,24 @@ impl TermPane {
     /// The modes are parsed: input goes from here, a key read against the
     /// Term before that would have missed them; the CLI is asked to paint
     /// its screen again.
-    fn replayed(&mut self, asked: u64, cx: &mut Context<Self>) {
+    fn replayed(&mut self, asked: u64, end: Option<u64>, cx: &mut Context<Self>) {
         if !self.attaching_now(asked, cx) {
             return;
         }
         self.attaching = None;
         self.io.set_typing(true);
-        self.nudge_repaint(cx);
+        self.nudge_repaint(end, cx);
         cx.notify();
     }
 
     /// Makes the CLI paint its screen again: it paints on input or on a
     /// resize only, so the PTY is made a row shorter and, a moment later, the
     /// size the pane is at then (the page's `nudgeRepaint`).
-    fn nudge_repaint(&mut self, cx: &mut Context<Self>) {
+    fn nudge_repaint(&mut self, end: Option<u64>, cx: &mut Context<Self>) {
         let Some(size) = self.io.size() else { return };
-        self.io.send_size(io::PtySize { rows: size.rows.saturating_sub(1).max(1), ..size });
+        let Phase::Live(generation) = self.phase else { return };
+        let snapshot = end.map(|offset| [generation, offset]);
+        self.io.send_size(io::PtySize { rows: size.rows.saturating_sub(1).max(1), ..size }, snapshot);
         let io = self.io.clone();
         let relay = io.relay();
         cx.spawn(async move |_, cx| {
@@ -850,7 +874,7 @@ impl TermPane {
             if io.relay() == relay
                 && let Some(size) = io.size()
             {
-                io.send_size(size);
+                io.send_size(size, None);
             }
         })
         .detach();

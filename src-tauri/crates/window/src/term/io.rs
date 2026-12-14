@@ -171,23 +171,26 @@ impl Io {
     pub fn flush_size(&self) {
         let Some(size) = self.size.get() else { return };
         if self.live.get() && self.sent.get() != Some(size) {
-            self.send_size(size);
+            self.send_size(size, None);
         }
     }
 
     /// `size` sent as it is, whatever was sent before: the repaint nudge's
     /// row less and back.
-    pub fn send_size(&self, size: PtySize) {
+    pub fn send_size(&self, size: PtySize, reattach: Option<[u64; 2]>) {
         if !self.live.get() || size.cols < 1 || size.rows < 1 {
             return;
         }
-        let args = json!({
+        let mut args = json!({
             "id": self.id,
             "cols": size.cols,
             "rows": size.rows,
             "pixelWidth": size.width,
             "pixelHeight": size.height,
         });
+        if let Some(snapshot) = reattach {
+            args["reattach"] = json!(snapshot);
+        }
         match self.host.borrow().send(cmd::RESIZE_SESSION, args) {
             Ok(()) => self.sent.set(Some(size)),
             Err(e) => {

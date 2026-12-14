@@ -357,7 +357,13 @@ configuration writes.
   alternate screen was active at the start and end of the backlog. The
   first comes from tracking trimmed bytes, keeping a partial mode switch
   intact at the cut. The second comes from `Sent` even when the reader has
-  already seen a later switch. A fresh session answers `backlogEnd: 0`.
+  already seen a later switch. The `parts` list pairs each reattach's end
+  offset with the PTY rows and columns at that snapshot. The pane echoes
+  the generation and offset on its repaint nudge (`resize_session`), so
+  only a completed reattach contributes a previous viewport clear. The
+  core reports up to 128 previous cuts still inside the retained text,
+  plus the current snapshot. Sizes between reattaches are not recorded.
+  A fresh session answers `backlogEnd: 0`.
   Everything sent before the backlog was taken is in it, everything after
   carries an offset at or past its end, so the native window's terminal takes
   each byte once ([native window](native-window.md#the-terminal-pane)).

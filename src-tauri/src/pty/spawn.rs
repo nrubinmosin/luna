@@ -137,6 +137,8 @@ pub struct Attached {
     /// Alternate screen active at the start and end of the backlog.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alternate: Option<[bool; 2]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<luna_window::dto::BacklogPart>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission: Option<luna_window::dto::ResolvedPermission>,
     #[serde(skip_serializing_if = "is_zero")]
@@ -150,7 +152,16 @@ fn is_zero(count: &usize) -> bool {
 impl Attached {
     /// A session just started: nothing printed, nothing sent yet.
     fn fresh(generation: u64, permission: Option<luna_window::dto::ResolvedPermission>, skills_unhidden: usize) -> Attached {
-        Attached { backlog: String::new(), generation, backlog_end: Some(0), modes: None, alternate: None, permission, skills_unhidden }
+        Attached {
+            backlog: String::new(),
+            generation,
+            backlog_end: Some(0),
+            modes: None,
+            alternate: None,
+            parts: Vec::new(),
+            permission,
+            skills_unhidden,
+        }
     }
 }
 
@@ -387,7 +398,7 @@ pub(super) async fn spawn(
         let mut sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
         match sessions.get(&id) {
             Some(s) if s.alive.load(Ordering::SeqCst) && expect.as_ref().is_none_or(|e| e.is(s.generation)) => {
-                Err((Arc::clone(&s.scrollback), Arc::clone(&s.sent), s.generation, s.skills_unhidden))
+                Err((Arc::clone(&s.scrollback), Arc::clone(&s.sent), Arc::clone(&s.size), s.generation, s.skills_unhidden))
             }
             _ if expect.is_some() => {
                 crate::log::info("pty", &format!("not starting {id}: the session it was adopted from is not the one running"));
@@ -401,15 +412,15 @@ pub(super) async fn spawn(
     // holds the session in place.
     let exited = match exited {
         Ok(exited) => exited,
-        Err((scrollback, sent, generation, skills_unhidden)) => {
-            let (bytes, end, modes, alternate) = backlog_at(&scrollback, &sent);
-            let backlog = String::from_utf8_lossy(&bytes).into_owned();
+        Err((scrollback, sent, size, generation, skills_unhidden)) => {
+            let snapshot = backlog_at(&scrollback, &sent, &size);
             return Ok(Attached {
-                backlog,
+                backlog: snapshot.text,
                 generation,
-                backlog_end: Some(end),
-                modes: Some(modes),
-                alternate: Some(alternate),
+                backlog_end: Some(snapshot.end),
+                modes: Some(snapshot.modes),
+                alternate: Some(snapshot.alternate),
+                parts: snapshot.parts,
                 permission: resolved_permission(&id),
                 skills_unhidden,
             });
@@ -638,8 +649,7 @@ pub(super) async fn spawn(
                     Input::Resize(size) => {
                         if let Err(e) = master.resize(size) {
                             crate::log::warn("pty", &format!("resize of {id} failed: {e}"));
-                        }
-                        if let Ok(mut s) = size_slot.lock() {
+                        } else if let Ok(mut s) = size_slot.lock() {
                             *s = (size.rows, size.cols);
                         }
                     }
@@ -1593,7 +1603,7 @@ mod tests {
                 }
                 step += 1;
                 if step == take_at {
-                    backlog = Some(backlog_at(&sb, &sent));
+                    backlog = Some(backlog_at(&sb, &sent, &Mutex::new((24, 80))));
                 }
             }
             let mut at = 0;
@@ -1602,15 +1612,16 @@ mod tests {
                 at += text.len() as u64;
             }
             assert_eq!(events.iter().map(|(_, t)| t.as_str()).collect::<String>(), whole);
-            let Some((bytes, end, modes, _)) = backlog else { continue };
+            let Some(snapshot) = backlog else { continue };
+            let end = snapshot.end;
             let end_at = end as usize;
-            assert_eq!(String::from_utf8_lossy(&bytes), whole[..end_at]);
+            assert_eq!(snapshot.text, whole[..end_at]);
             let after: String =
                 events.iter().filter(|(o, t)| *o + t.len() as u64 > end).map(|(o, t)| &t[end.saturating_sub(*o) as usize..]).collect();
             assert_eq!(after, whole[end_at..]);
             let mut from_bytes = Sent::default();
-            from_bytes.took(&bytes, 0);
-            assert_eq!(modes, from_bytes.modes());
+            from_bytes.took(snapshot.text.as_bytes(), 0);
+            assert_eq!(snapshot.modes, from_bytes.modes());
         }
     }
 

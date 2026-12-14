@@ -29,6 +29,7 @@
 //! comes after it, nor is a long one parsed under one hold of the lock.
 
 use super::colors::TermPalette;
+use crate::dto::{BacklogPart, MAX_REATTACHES};
 use crate::host::OutputSink;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -174,6 +175,27 @@ pub struct Replay {
     pub modes: String,
     /// Alternate screen active at the start and end, if the core tracks it.
     pub alternate: Option<[bool; 2]>,
+    /// End offsets are relative to the retained text by the time it is queued.
+    pub parts: Vec<BacklogPart>,
+    pub fullscreen: bool,
+}
+
+/// Bound the grids a guest can ask us to allocate, and split only at
+/// increasing offsets in the text the snapshot actually carries.
+pub fn valid_parts(parts: &[BacklogPart], end: u64, text: &str) -> bool {
+    let Some(start) = end.checked_sub(text.len() as u64) else { return false };
+    let mut previous = start;
+    parts.len() <= MAX_REATTACHES + 1
+        && parts.last().is_none_or(|part| part.end == end)
+        && parts.iter().all(|part| {
+            let valid = (2..=1024).contains(&part.cols)
+                && (1..=512).contains(&part.rows)
+                && (part.end > previous || (parts.len() == 1 && text.is_empty() && part.end == end))
+                && part.end <= end
+                && text.is_char_boundary((part.end - start) as usize);
+            previous = part.end;
+            valid
+        })
 }
 
 /// One piece of work for the parser thread.
@@ -613,35 +635,61 @@ impl Thread {
     }
 
     /// Parse off screen so a draw between chunks never shows the old viewport.
-    fn replay(&self, Replay { backlog, modes, alternate }: Replay) -> bool {
-        let mut term = {
+    fn replay(&self, Replay { backlog, modes, alternate, parts, fullscreen }: Replay) -> bool {
+        let mut term = if let Some(first) = parts.first() {
+            new_term(self.listener.clone(), first.cols.into(), first.rows.into())
+        } else {
             let current = self.term.lock();
             new_term(self.listener.clone(), current.columns(), current.screen_lines())
         };
-        if matches!(alternate, Some([true, _])) {
+        let first_switch = alternate.is_none().then(|| first_screen_switch(&backlog)).flatten();
+        if matches!(alternate, Some([true, _])) || first_switch == Some(false) {
             term.swap_alt();
         }
-        let mut parser: Processor = Processor::new();
-        let mut osc = OscCap::default();
         self.listener.quiet.store(true, Ordering::Release);
         let truncated = AtomicBool::new(false);
-        for piece in backlog.chunks(PARSE_CHUNK) {
-            advance(&mut parser, &mut term, &osc.cap(piece));
-            note_history(&term, &truncated);
+        let mut start = 0;
+        // A previous pane blanked the viewport before live output resumed.
+        // Without that cut an ED 2 repaint saves the old screen as history.
+        for pair in parts.windows(2) {
+            let end = backlog.len().min(pair[0].end as usize);
+            let cut = start + unfinished_escape(&backlog[start..end]);
+            replay_bytes(&mut term, &backlog[start..cut], &truncated);
+            let next = pair[1];
+            term = self.reset_viewport(term, next.cols.into(), next.rows.into(), None, &truncated);
+            start = cut;
         }
-        if parser.sync_timeout().sync_timeout().is_some() {
-            parser.stop_sync(&mut term);
+        replay_bytes(&mut term, &backlog[start..], &truncated);
+        // An older core can trim the entry to Claude's fullscreen UI.
+        // Its repaints would be mistaken for thousands of primary rows.
+        if fullscreen && alternate.is_none() && first_switch.is_none() {
+            term.grid_mut().clear_history();
+            truncated.store(false, Ordering::Relaxed);
         }
+        let mut current = self.term.lock();
+        *current = self.reset_viewport(term, current.columns(), current.screen_lines(), alternate.map(|a| a[1]), &truncated);
+        self.history_truncated.store(truncated.into_inner(), Ordering::Relaxed);
+        drop(current);
+        self.listener.quiet.store(false, Ordering::Release);
+        // A legacy backlog can end inside a control string. Restore modes
+        // with a fresh parser so that string cannot swallow them.
+        self.quiet(&mut Processor::new(), &mut OscCap::default(), modes.as_bytes())
+    }
+
+    fn reset_viewport(
+        &self,
+        mut term: Term<Listener>,
+        cols: usize,
+        rows: usize,
+        alternate: Option<bool>,
+        truncated: &AtomicBool,
+    ) -> Term<Listener> {
         let observed = term.mode().contains(TermMode::ALT_SCREEN);
         if observed {
             term.swap_alt();
         }
-
-        // RIS would discard history too, and ED 2 would push the screen
-        // about to be repainted into it. Keep only the primary grid.
-        let mut current = self.term.lock();
-        let mut clean = new_term(self.listener.clone(), current.columns(), current.screen_lines());
-        term.resize(TermSize::new(current.columns(), current.screen_lines()));
+        // Cut at the source size, before a resize can mix history and
+        // the viewport. RIS would discard history and ED 2 would add to it.
         term.scroll_display(Scroll::Bottom);
         let grid = term.grid_mut();
         grid.cursor = Default::default();
@@ -651,18 +699,23 @@ impl Thread {
             let last = Column(grid.columns() - 1);
             grid[Line(-1)][last].flags.remove(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
         }
+        // Growing vertically pulls history into the top of the blank
+        // viewport. Put those rows back before reflowing the width.
+        let pulled = rows.saturating_sub(grid.screen_lines()).min(grid.history_size());
+        grid.resize(true, rows, grid.columns());
+        if pulled > 0 {
+            grid.scroll_up(&(Line(0)..Line(rows as i32)), pulled);
+            grid.cursor = Default::default();
+            grid.saved_cursor = Default::default();
+        }
+        grid.resize(true, rows, cols);
+        let mut clean = new_term(self.listener.clone(), cols, rows);
         std::mem::swap(grid, clean.grid_mut());
-        note_history(&clean, &truncated);
-        self.history_truncated.store(truncated.into_inner(), Ordering::Relaxed);
-        if alternate.map_or(observed, |[_, end]| end) {
+        note_history(&clean, truncated);
+        if alternate.unwrap_or(observed) {
             clean.swap_alt();
         }
-        *current = clean;
-        drop(current);
-        self.listener.quiet.store(false, Ordering::Release);
-        // A legacy backlog can end inside a control string. Restore modes
-        // with a fresh parser so that string cannot swallow them.
-        self.quiet(&mut Processor::new(), &mut OscCap::default(), modes.as_bytes())
+        clean
     }
 
     /// Parses a notice: after what the live output left in a
@@ -721,6 +774,28 @@ impl Thread {
     fn wake(&self) -> bool {
         self.woken.swap(true, Ordering::AcqRel) || self.listener.tx.unbounded_send(UiMsg::Wake).is_ok()
     }
+}
+
+fn replay_bytes(term: &mut Term<Listener>, bytes: &[u8], truncated: &AtomicBool) {
+    let mut parser: Processor = Processor::new();
+    let mut osc = OscCap::default();
+    for piece in bytes.chunks(PARSE_CHUNK) {
+        advance(&mut parser, term, &osc.cap(piece));
+        note_history(term, truncated);
+    }
+    if parser.sync_timeout().sync_timeout().is_some() {
+        parser.stop_sync(term);
+        note_history(term, truncated);
+    }
+}
+
+/// For older cores an exit as the first switch implies a trimmed entry.
+fn first_screen_switch(bytes: &[u8]) -> Option<bool> {
+    bytes.split(|&b| b == 0x1b).skip(1).find_map(|escape| {
+        let params = escape.strip_prefix(b"[?")?;
+        let end = params.iter().position(|b| (0x40..=0x7e).contains(b))?;
+        (matches!(params[end], b'h' | b'l') && params[..end].split(|&b| b == b';').any(|p| p == b"1049")).then_some(params[end] == b'h')
+    })
 }
 
 fn advance(parser: &mut Processor, term: &mut Term<Listener>, bytes: &[u8]) {
@@ -808,6 +883,51 @@ pub fn answer_color(palette: &TermPalette, term: &Shared, index: usize) -> alacr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_cuts_at_the_source_size_before_reflowing_history_into_the_latest_size() {
+        for (cols, rows, resize) in [(16, 8, None), (4, 2, None), (8, 3, Some((4, 6)))] {
+            let (parser, _rx) = Parser::start(cols, rows);
+            let (release, wait) = channel();
+            parser.hold_at(None);
+            parser.mark(move || wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+            let backlog = b"history\r\nscreen1\r\nscreen2\r\nscreen3".to_vec();
+            let end = backlog.len() as u64;
+            let replay = Replay {
+                backlog,
+                modes: String::new(),
+                alternate: Some([false, false]),
+                parts: vec![BacklogPart { end, cols: 8, rows: 3 }],
+                fullscreen: false,
+            };
+            assert!(parser.attach_at(Some(replay), Vec::new(), end));
+            let (cols, rows) = resize.unwrap_or((cols, rows));
+            parser.term.lock().resize(TermSize::new(cols, rows));
+            release.send(()).unwrap();
+            parser.settle();
+            let term = parser.term.lock();
+            let grid = term.grid();
+            assert_eq!((grid.columns(), grid.screen_lines()), (cols, rows));
+            assert_eq!(grid.history_size(), "history".len().div_ceil(cols));
+            let line = |r| (0..cols).map(|c| grid[Line(r)][Column(c)].c).collect::<String>();
+            let history: String = (-(grid.history_size() as i32)..0).map(line).collect();
+            assert_eq!(history.trim_end(), "history");
+            assert!((0..rows as i32).all(|r| line(r).trim().is_empty()));
+            assert_eq!(grid.cursor.point.line, Line(0));
+            assert_eq!(grid.saved_cursor.point.line, Line(0));
+        }
+    }
+
+    #[test]
+    fn replay_parts_fit_the_backlog_and_the_terminal() {
+        let valid = BacklogPart { end: 12, cols: 80, rows: 24 };
+        assert!(valid_parts(&[valid], 12, "ab"));
+        assert!(!valid_parts(&[valid, valid], 12, "ab"));
+        assert!(!valid_parts(&[BacklogPart { end: 9, ..valid }, valid], 12, ""));
+        assert!(!valid_parts(&[BacklogPart { end: 11, ..valid }, valid], 12, "\u{00e9}"));
+        assert!(!valid_parts(&[BacklogPart { cols: u16::MAX, ..valid }], 12, "ab"));
+        assert!(!valid_parts(&[BacklogPart { rows: 0, ..valid }], 12, "ab"));
+    }
 
     #[test]
     fn a_replacement_relay_cannot_feed_the_same_panes_old_output_or_reply() {
