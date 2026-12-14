@@ -95,8 +95,8 @@ use held::held_sender;
 use notifier::notifier;
 
 #[cfg(test)]
-pub(crate) fn chat_messages(id: &str, provider: crate::provider::Provider) -> Vec<Message> {
-    read::transcript_path(crate::pty::manager(), id).map_or_else(Vec::new, |path| said::messages_at(&path, provider, 0))
+pub(crate) fn chat_transcript(id: &str) -> Option<std::path::PathBuf> {
+    read::transcript_path(crate::pty::manager(), id)
 }
 
 /// Starts the notifier and what types in the sends held for people, once.

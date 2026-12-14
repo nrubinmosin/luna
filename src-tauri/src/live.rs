@@ -466,39 +466,78 @@ fn codex_a_lead_gets_its_helpers_answer_in_a_folder_without_git() {
 #[derive(Default)]
 struct ChatTurn {
     submitted: bool,
-    ended: bool,
+    ended: Option<Instant>,
+    failed: bool,
     reply: Option<String>,
+    last_text: Option<String>,
 }
 
 impl ChatTurn {
+    fn hook(&mut self, event: &str) {
+        match event {
+            "UserPromptSubmit" => self.submitted = true,
+            "Stop" | "StopFailure" | "Interrupt" => {
+                self.submitted = true;
+                self.failed |= event == "StopFailure";
+                self.ended.get_or_insert_with(Instant::now);
+            }
+            _ => {}
+        }
+    }
+
     fn observe(&mut self, id: &str, provider: Provider) {
         {
             let heard = crate::hub::HEARD.lock().unwrap_or_else(|e| e.into_inner());
             for (_, event) in heard.iter().filter(|(chat, _)| chat == id) {
-                match event.as_str() {
-                    "UserPromptSubmit" => self.submitted = true,
-                    "Stop" | "StopFailure" | "Interrupt" => self.ended = true,
-                    _ => {}
-                }
+                self.hook(event);
             }
         }
-        self.read(&crate::agents::chat_messages(id, provider));
+        let Some(path) = crate::agents::chat_transcript(id) else { return };
+        let messages = match provider {
+            Provider::Claude => crate::claude::session::messages_from(&path, 0, false).0,
+            Provider::Codex => crate::codex::session::messages_from(&path, 0).0,
+        };
+        self.read(&messages);
+        // Claude's transcript reader leaves synthetic API errors out of the conversation.
+        if self.failed && provider == Provider::Claude {
+            if let Some(error) = crate::claude::session::api_error_of(&path) {
+                self.reply = Some(error);
+            }
+        }
     }
 
     fn read(&mut self, messages: &[crate::agents::Message]) {
-        self.submitted |= self.ended || messages.iter().any(|m| m.role == "user");
-        if let Some(last) = messages.iter().rev().find(|m| m.role == "assistant") {
+        self.submitted |= messages.iter().any(|m| m.role == "user");
+        for message in messages.iter().filter(|m| m.role == "assistant" && !m.text.trim().is_empty()) {
             self.submitted = true;
-            self.ended |= last.final_answer;
-            if self.ended && !last.text.trim().is_empty() {
-                self.reply = Some(last.text.trim().to_owned());
+            self.last_text = Some(message.text.trim().to_owned());
+            if message.final_answer {
+                self.ended.get_or_insert_with(Instant::now);
+                self.reply.clone_from(&self.last_text);
             }
         }
     }
 
     fn check(&self, expected: &str, screen: &str, expired: bool) -> Result<bool, String> {
-        match self.reply.as_deref() {
-            Some(text) if text != expected => Err(format!("wrong answer: got {text:?}, expected {expected:?}")),
+        // Stop can precede the final text. Until then the last message may be Codex commentary.
+        let settled = self.ended.is_some_and(|at| at.elapsed() >= Duration::from_secs(5));
+        let expired = expired || settled;
+        let fallback = if settled { self.last_text.as_deref() } else { None };
+        let reply = self.reply.as_deref().or(fallback);
+        if self.failed {
+            return match reply {
+                Some(text) => Err(format!("the turn failed: {text:?}")),
+                None if expired => Err("the turn failed (StopFailure)".into()),
+                None => Ok(false),
+            };
+        }
+        let plain = |text: &str| {
+            let quotes = ['`', '"', '\'', '“', '”', '‘', '’'];
+            let word = text.trim_matches(quotes);
+            word.strip_suffix('.').unwrap_or(word).trim_matches(quotes) == expected
+        };
+        match reply {
+            Some(text) if !plain(text) => Err(format!("wrong answer: got {text:?}, expected {expected:?}")),
             Some(_) if screen.contains(expected) => Ok(true),
             Some(_) if expired => Err(format!("the reply {expected:?} never appeared on screen")),
             None if expired && !self.submitted => Err("the prompt was not submitted".into()),
@@ -513,9 +552,9 @@ fn chat_failures_distinguish_submission_reply_and_display() {
     let mut turn = ChatTurn::default();
     let expected = "3739AC35";
     assert!(turn.check(expected, "", true).unwrap_err().contains("not submitted"));
-    turn.submitted = true;
+    turn.hook("UserPromptSubmit");
     assert!(turn.check(expected, "", true).unwrap_err().contains("no reply"));
-    turn.ended = true;
+    turn.hook("Stop");
     assert_eq!(turn.check(expected, "", false), Ok(false));
     let claude = br#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"8382RN73AC"}]}}
 "#;
@@ -530,6 +569,37 @@ fn chat_failures_distinguish_submission_reply_and_display() {
     assert_eq!(turn.check(expected, "", false), Ok(false));
     assert!(turn.check(expected, "", true).unwrap_err().contains("screen"));
     assert_eq!(turn.check(expected, expected, false), Ok(true));
+}
+
+#[test]
+fn chat_waits_past_commentary_and_accepts_a_formatted_answer() {
+    let mut turn = ChatTurn::default();
+    turn.hook("Stop");
+    let codex = br#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"I'll answer directly."}]}}
+"#;
+    let (mut messages, _) = crate::codex::session::messages_in(codex);
+    turn.read(&messages);
+    assert_eq!(turn.check("3739AC35", "", false), Ok(false));
+    turn.ended = Some(Instant::now() - Duration::from_secs(6));
+    assert!(turn.check("3739AC35", "", false).unwrap_err().contains("I'll answer directly."));
+    turn.ended = Some(Instant::now());
+    let mut answer = messages[0].clone();
+    answer.final_answer = true;
+    messages.push(answer);
+    for text in ["3739AC35.", "`3739AC35`", "\"3739AC35\"", "'3739AC35'."] {
+        messages[1].text = text.into();
+        turn.read(&messages);
+        assert_eq!(turn.check("3739AC35", "3739AC35", false), Ok(true));
+    }
+}
+
+#[test]
+fn chat_reports_a_failed_turn_with_its_error() {
+    let mut turn = ChatTurn::default();
+    turn.hook("StopFailure");
+    assert_eq!(turn.check("3739AC35", "", false), Ok(false));
+    turn.reply = Some("API Error: usage limit".into());
+    assert_eq!(turn.check("3739AC35", "", false), Err("the turn failed: \"API Error: usage limit\"".into()));
 }
 
 /// A chat, started as the window starts one (`ensure_*_session`: the CLI's own
@@ -625,15 +695,12 @@ fn a_chat_runs_in_a_folder_without_git(provider: Provider) {
     pty.write(&id, b"\r").expect("sending it");
     let sent = Instant::now();
     let mut turn = ChatTurn::default();
-    let mut ended = None;
+    let reply_timeout = time_box().min(Duration::from_secs(120));
     loop {
         turn.observe(&id, provider);
-        // A missing Enter needs no model timeout. Once the turn ends, allow
-        // five seconds for the transcript and terminal to catch up.
         let expired = Instant::now() >= deadline
             || (!turn.submitted && sent.elapsed() >= Duration::from_secs(15))
-            || sent.elapsed() >= Duration::from_secs(60)
-            || (turn.ended && ended.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5));
+            || (turn.ended.is_none() && sent.elapsed() >= reply_timeout);
         let now = screen();
         if turn.check(&expected, &now, expired).unwrap_or_else(|why| panic!("{why}; its screen: {now}")) {
             break;

@@ -315,10 +315,17 @@ checks that:
 The chat test asks each CLI to join two random fragments so the typed prompt
 cannot put the full answer on screen. It checks the hooks and transcript for
 submission and turn completion. It reports an unsubmitted prompt after 15
-seconds, a submitted prompt with no reply within 60 seconds of Enter, or a
-wrong answer as soon as it can quote the completed reply. Once the turn ends,
-the test allows up to five seconds for the transcript and screen to catch up.
-A correct reply must also appear on screen. The overall timeout still applies.
+seconds. For a submitted prompt it waits up to `LUNA_LIVE_TIMEOUT_S` (capped
+at 120 seconds from Enter) before reporting no reply. The overall timeout
+still applies.
+
+The test quotes a wrong final answer immediately. It ignores surrounding
+quotes, backticks and a trailing period when comparing the reply. A correct
+reply must also appear on screen. Once the turn ends, the test allows five
+seconds for the transcript and screen to catch up. Only then does it use
+the last assistant text if no message was marked final, since Codex can
+write commentary first. Claude Code's `StopFailure` reports a failed turn
+with the error text when available.
 
 For Codex alone, on `codex app-server` (experimental, so every new Codex
 version runs these, beside the folder-without-git tests above): text sent
