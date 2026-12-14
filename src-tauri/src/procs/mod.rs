@@ -14,11 +14,9 @@
 //! a job when a session is done with is ended by `end_leftovers`, which the
 //! CLI's own tree kill misses: a process whose parent had already gone. A
 //! program with a window of its own — a browser a login opened, an editor — is
-//! the user's, not the session's work, and is not ended. It is counted all the
-//! same: `Start-Process python server.py` or `start cmd /k npm run dev` shows a
-//! console window of its own and is a turn's work too, and a program that came
-//! up in a job after the CLI's furniture was taken is either, which only a
-//! person can tell. Liveness errs active, ending errs spared.
+//! spared. Liveness has its own rule (work.rs): on Windows a GUI image also
+//! identifies an application, even with its windows hidden. That says nothing
+//! about which processes to end or hand off.
 //!
 //! A background helper has no terminal to go with, so its job is tied to the
 //! core (`tie`): the OS ends what is in it when the core's handle closes, as it
@@ -46,6 +44,8 @@
 #[cfg_attr(not(windows), path = "unix.rs")]
 mod imp;
 mod leftovers;
+mod work;
+pub(crate) use work::{Desktop, Work};
 #[cfg(all(test, windows))]
 pub(crate) mod testkit;
 
@@ -89,8 +89,7 @@ pub struct ProcRead {
 }
 
 /// What a session's job holds right now, each process with its name, the CLI
-/// itself (`root`) left out and every program with a window of its own kept:
-/// this is for liveness, which counts a console a turn opened for its server.
+/// itself (`root`) left out. This is raw membership, before any GUI exclusions.
 /// None when the job cannot be listed: not known is not empty.
 pub fn listed(job: Option<&Job>, root: Option<u32>) -> Option<Vec<(ProcRead, String)>> {
     let all = match (job, root) {
@@ -115,19 +114,6 @@ fn unshown(all: Vec<(ProcRead, String)>, windowed: &std::collections::HashSet<u3
     let reads: Vec<ProcRead> = all.iter().map(|(r, _)| *r).collect();
     let shown = shown(&reads, windowed, edges);
     all.into_iter().filter(|(r, _)| !shown.contains(&r.pid)).collect()
-}
-
-/// What runs below a helper's turn whose process could not be put in its job
-/// (`adopt` or `join` refused): every process below its CLI (`cli`) by parent
-/// links born no earlier than the turn (`since_ms`, so a pid taken since by
-/// another is no parent), the CLI itself and its own helpers aside, as `left_in`
-/// has a job; a program with a window of its own counts. None where processes
-/// cannot be walked so (off Windows, a snapshot refused): not known is not
-/// empty.
-pub fn left_below(cli: u32, since_ms: u64) -> Option<Vec<(ProcRead, String)>> {
-    let all: Vec<(ProcRead, String)> =
-        imp::list_below(cli)?.into_iter().filter(|(r, _)| r.pid != cli && (!STARTS_IN_EPOCH_MS || r.started_ms >= since_ms)).collect();
-    Some(all.into_iter().filter(|(_, name)| !is_furniture(name)).collect())
 }
 
 /// `listed` without names, nothing for a job that cannot be listed: for the
@@ -169,7 +155,7 @@ pub fn left_in(job: &Job) -> Option<Vec<(ProcRead, String)>> {
 
 /// What a terminal session's job holds besides its CLI (`root`), for its
 /// lifecycle record: each process with its name, the CLIs' own helpers left
-/// out and programs with a window of their own counted. Which of it came up with the
+/// out, before the GUI exclusions. Which of it came up with the
 /// CLI and which a turn started is the record's to tell (activity/). None when
 /// the job cannot be listed.
 pub fn in_job(job: Option<&Job>, root: Option<u32>) -> Option<Vec<(ProcRead, String)>> {
@@ -414,10 +400,9 @@ mod tests {
         assert!(!shown.contains(&31), "a child older than its parent pid is not its child");
     }
 
-    /// A console a turn opened for its server shows a window: `listed` keeps it
-    /// for liveness, and ending spares it as the user's (`unshown`).
+    /// The raw listing keeps every member. Cleanup spares visible trees.
     #[test]
-    fn a_member_with_a_window_is_spared_by_ending_only() {
+    fn cleanup_spares_a_member_with_a_window() {
         let all =
             vec![(p(20, 1_000), "cmd.exe".to_string()), (p(21, 2_000), "node.exe".to_string()), (p(30, 1_000), "ping.exe".to_string())];
         let windowed: std::collections::HashSet<u32> = [20].into();
@@ -429,19 +414,62 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_job_lists_a_process_with_a_console_window_of_its_own() {
-        use std::os::windows::process::CommandExt;
-        let c = std::process::Command::new("cmd")
-            .args(["/k", "ping -n 30 127.0.0.1 >nul"])
-            .creation_flags(0x0000_0010) // CREATE_NEW_CONSOLE
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            CreateProcessW, TerminateProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
+            STARTUPINFOW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
+        let mut command: Vec<u16> = "ping.exe -n 30 127.0.0.1\0".encode_utf16().collect();
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: SW_SHOWMINNOACTIVE.0 as u16,
+            ..Default::default()
+        };
+        let mut child = PROCESS_INFORMATION::default();
+        // SAFETY: CreateProcessW receives a mutable terminated command, the
+        // console starts minimized without activation, and the two handles are ours.
+        unsafe {
+            CreateProcessW(
+                windows::core::PCWSTR::null(),
+                Some(windows::core::PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_NEW_CONSOLE,
+                None,
+                windows::core::PCWSTR::null(),
+                &startup,
+                &mut child,
+            )
             .unwrap();
-        let kids = testkit::Kids(vec![c]);
-        let job = testkit::job_of(&kids.0[0]);
-        let pid = kids.0[0].id();
-        assert!(listed(Some(&job), None).unwrap().iter().any(|(r, _)| r.pid == pid), "counted whether or not it shows a window");
+        }
+        let pid = child.dwProcessId;
+        let job = adopt(pid);
+        // The console host may still be starting when CreateProcessW returns.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let visible = loop {
+            if imp::windowed().is_some_and(|pids| pids.contains(&pid)) {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        let apps = imp::app_windows();
+        let work = job.as_ref().and_then(|job| Work::default().helper(job));
+        // SAFETY: reap our own child and release the two handles exactly once.
+        unsafe {
+            let _ = TerminateProcess(child.hProcess, 0);
+            let _ = WaitForSingleObject(child.hProcess, 3000);
+            let _ = CloseHandle(child.hThread);
+            let _ = CloseHandle(child.hProcess);
+        }
+        assert!(visible, "the console must be visible to exercise the class filter");
+        assert!(!apps.unwrap().contains(&pid), "the console is not an application window");
+        assert!(work.unwrap().iter().any(|(r, _)| r.pid == pid));
     }
 
     #[test]

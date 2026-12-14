@@ -33,7 +33,7 @@ pub fn kill(id: &str) -> Vec<String> {
         if e.run.is_some() {
             e.error = Some(STOPPED_BY_STOP.into());
         }
-        let job = e.job.clone().filter(|_| e.run.is_none() && e.left_running && !e.ending_left);
+        let job = e.job.clone().filter(|_| e.run.is_none() && e.occupied() && !e.ending_left);
         // Only the Stop that takes the ending on sets the mark, and only it
         // lets it go: a second one meanwhile would let a send start a turn in
         // the job the first is still clearing.
@@ -82,19 +82,19 @@ pub fn kill(id: &str) -> Vec<String> {
 /// pid to walk from always does, what it left is settled as not found.
 /// Anything the walk does find stays, and stays active.
 fn settle_unlisted(id: &str) {
-    let turns: Vec<(u32, u64)> = {
-        let r = lock();
+    let turns = {
+        let mut r = lock();
         let Some(e) = r
             .entries
-            .get(id)
+            .get_mut(id)
             .filter(|e| e.run.is_none() && e.job.is_none() && !e.ending_left && (e.left_unlisted || !e.outside.is_empty()))
         else {
             return;
         };
-        e.outside.clone()
+        walks(e)
     };
     // Read with no lock held: it takes a snapshot of every process.
-    let reads = turns.into_iter().map(|(pid, since)| ((pid, since), crate::procs::left_below(pid, since))).collect();
+    let reads = read_walks(&Default::default(), turns);
     let settled = {
         let mut r = lock();
         let Some(e) = r.entries.get_mut(id).filter(|e| e.run.is_none() && e.job.is_none()) else { return };
@@ -125,13 +125,14 @@ fn settle_unlisted(id: &str) {
 fn end_left_marked(id: &str, job: &crate::procs::Job) -> Vec<String> {
     let ended = crate::procs::end_leftovers(job, None);
     // A process ended is still in the job for a moment, as the OS tears it down.
-    let mut still = crate::procs::left_in(job);
+    let work = lock().entries.get(id).map(|e| e.work.clone()).unwrap_or_default();
+    let mut still = work.helper(job);
     for _ in 0..20 {
         if still.as_ref().is_some_and(|s| s.is_empty()) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
-        still = crate::procs::left_in(job);
+        still = work.helper(job);
     }
     #[cfg(test)]
     tests::while_ending(id);
@@ -185,7 +186,7 @@ pub fn stop_for_update(seen: &[(String, Option<u64>)]) -> usize {
 /// none. What an update's stop is held to, before it stops any
 /// (`pty::stop_all_sessions`), and then stops.
 pub fn running_for_update() -> Vec<(String, Option<u64>)> {
-    let busy = |e: &Entry| e.run.is_some() || (e.job.is_some() && e.left_running && !e.ending_left);
+    let busy = |e: &Entry| e.run.is_some() || (e.job.is_some() && e.occupied() && !e.ending_left);
     lock().entries.iter().filter(|(_, e)| busy(e)).map(|(id, e)| (id.clone(), e.run.as_ref().map(|run| run.claim))).collect()
 }
 
@@ -227,7 +228,7 @@ fn end_left_after_turns(of: &dyn Fn(&str) -> bool, stopped: &[(String, u64)], wa
         .iter_mut()
         .filter(|(id, _)| of(id))
         .filter_map(|(id, e)| {
-            let job = e.job.clone().filter(|_| e.run.is_none() && e.left_running && !e.ending_left)?;
+            let job = e.job.clone().filter(|_| e.run.is_none() && e.occupied() && !e.ending_left)?;
             // Taken as `kill` takes it: a send meanwhile waits for the end.
             e.ending_left = true;
             Some((id.clone(), job))
@@ -269,24 +270,45 @@ pub fn left_named(id: &str) -> Option<String> {
     Some(left_names(&e.left))
 }
 
-/// A notice's footer for what helper `id`'s turns left running, as its job
-/// holds it now: read here rather than as the last look had it (rows.rs
-/// `lives`, every few seconds), as the text is about to be written. A job
-/// that cannot be read now gets no names, not old ones: one that will not
-/// list, and as much where there is nothing to read it through (the helper
-/// in a turn again, ending its job, gone, or brought back across a core
-/// with no handle on it). One with nothing left says so: the debt for its
-/// end stays, and the notice of that end follows. Read under the registry's
-/// lock, as the text is written under it: only the job's own members, each
-/// through a handle of its own (procs `list`). What it read is not noted:
-/// `lives` does that, and tells the window.
-fn job_footer(r: &Registry, id: &str) -> String {
+/// Read each referenced job outside the registry lock. Before putting a
+/// name on a notice, check that it is still the same job between the same
+/// turns. A lost or unreadable job gets a generic footer.
+type Footers = HashMap<String, (std::sync::Arc<crate::procs::Job>, u32, String)>;
+
+fn read_footers(jobs: &[JobFooter]) -> Footers {
+    if jobs.is_empty() {
+        return Footers::new();
+    }
+    let probes: HashMap<_, _> = {
+        let r = lock();
+        jobs.iter()
+            .filter_map(|j| {
+                let e = r.entries.get(&j.helper).filter(|e| e.run.is_none() && !e.ending_left)?;
+                Some((j.helper.clone(), (e.job.clone()?, e.turns_ended, e.work.clone())))
+            })
+            .collect()
+    };
+    let desktop = crate::procs::Desktop::default();
+    probes
+        .into_iter()
+        .map(|(id, (job, turns, work))| {
+            let footer = footer_of(work.read(&desktop, Some(&job), None, |_| true).map(left_of));
+            (id, (job, turns, footer))
+        })
+        .collect()
+}
+
+fn job_footer(r: &Registry, id: &str, footers: &Footers) -> String {
     #[cfg(test)]
     if let Some(read) = job_read_for_test(id) {
         return footer_of(read);
     }
-    let job = r.entries.get(id).filter(|e| e.run.is_none() && !e.ending_left).and_then(|e| e.job.as_ref());
-    footer_of(job.and_then(|job| crate::procs::left_in(job)).map(left_of))
+    if let (Some(e), Some((job, turns, footer))) = (r.entries.get(id), footers.get(id)) {
+        if e.run.is_none() && !e.ending_left && e.turns_ended == *turns && e.job.as_ref().is_some_and(|j| std::sync::Arc::ptr_eq(j, job)) {
+            return footer.clone();
+        }
+    }
+    footer_of(None)
 }
 
 fn footer_of(read: Option<Vec<Leftover>>) -> String {
@@ -300,7 +322,7 @@ fn footer_of(read: Option<Vec<Leftover>>) -> String {
 /// Brings the job footers of `q` (`Queued::jobs`) up to what each helper's
 /// job holds now (`job_footer`), in place, the ranges with them. A range that
 /// does not hold a footer (a text changed since) is let go, untouched.
-pub(super) fn refresh_jobs(r: &Registry, q: &mut Queued) {
+fn refresh_jobs(r: &Registry, q: &mut Queued, footers: &Footers) {
     let mut jobs = std::mem::take(&mut q.jobs);
     jobs.sort_by_key(|j| j.at);
     let mut shift: isize = 0;
@@ -312,7 +334,7 @@ pub(super) fn refresh_jobs(r: &Registry, q: &mut Queued) {
             continue;
         }
         j.at = at;
-        let now = job_footer(r, &j.helper);
+        let now = job_footer(r, &j.helper, footers);
         q.text.replace_range(at..at + j.len, &now);
         shift += now.len() as isize - j.len as isize;
         j.len = now.len();
@@ -320,28 +342,44 @@ pub(super) fn refresh_jobs(r: &Registry, q: &mut Queued) {
     q.jobs = jobs.into_iter().filter(|j| j.len > 0).collect();
 }
 
-/// `refresh_jobs` over what is queued for helper `id`, before its CLI's
-/// `result` moves it onto stdin (events.rs `feed_queued`).
-pub(super) fn refresh_queued(r: &mut Registry, id: &str) {
-    refresh_held(r, id, |e| &mut e.queue);
+type Locked = std::sync::MutexGuard<'static, Registry>;
+
+/// Return the guard to the writer so validation and delivery stay atomic.
+pub(super) fn refresh_notice(q: &mut Queued) -> Locked {
+    let footers = read_footers(&q.jobs);
+    let r = lock();
+    refresh_jobs(&r, q, &footers);
+    r
 }
 
-/// `refresh_jobs` over the batch a turn of helper `id`'s is about to start on
-/// (queue.rs `settle_batch`), as its text is put together.
-pub(super) fn refresh_in_flight(r: &mut Registry, id: &str) {
-    refresh_held(r, id, |e| &mut e.in_flight);
+pub(super) fn refresh_queued(id: &str) -> Locked {
+    refresh_held(id, |e| &mut e.queue)
 }
 
-fn refresh_held(r: &mut Registry, id: &str, held: fn(&mut Entry) -> &mut Vec<Queued>) {
-    let Some(mut texts) = r.entries.get_mut(id).map(held).filter(|t| t.iter().any(|q| !q.jobs.is_empty())).map(std::mem::take) else {
-        return;
-    };
-    for q in texts.iter_mut().filter(|q| !q.jobs.is_empty()) {
-        refresh_jobs(r, q);
+pub(super) fn refresh_in_flight(id: &str) -> Locked {
+    refresh_held(id, |e| &mut e.in_flight)
+}
+
+fn refresh_held(id: &str, held: fn(&mut Entry) -> &mut Vec<Queued>) -> Locked {
+    let mut r = lock();
+    let Some(e) = r.entries.get_mut(id) else { return r };
+    let claim = e.run.as_ref().map(|run| run.claim);
+    let jobs: Vec<_> = held(e).iter().flat_map(|q| q.jobs.iter().cloned()).collect();
+    if jobs.is_empty() {
+        return r;
     }
-    if let Some(e) = r.entries.get_mut(id) {
-        *held(e) = texts;
+    drop(r);
+    let footers = read_footers(&jobs);
+    let mut r = lock();
+    // A notice queued during the read gets a generic footer for any job we didn't read.
+    if let Some(e) = r.entries.get_mut(id).filter(|e| e.run.as_ref().map(|run| run.claim) == claim) {
+        let mut texts = std::mem::take(held(e));
+        for q in texts.iter_mut().filter(|q| !q.jobs.is_empty()) {
+            refresh_jobs(&r, q, &footers);
+        }
+        *held(r.entries.get_mut(id).unwrap()) = texts;
     }
+    r
 }
 
 /// A notice's text with its job footers as the jobs hold now, for a caller
@@ -349,7 +387,7 @@ fn refresh_held(r: &mut Registry, id: &str, held: fn(&mut Entry) -> &mut Vec<Que
 pub fn with_fresh_jobs(text: &str, jobs: &[JobFooter]) -> String {
     let mut q = Queued { jobs: jobs.to_vec(), ..Queued::new(None, text.to_string()) };
     if !q.jobs.is_empty() {
-        refresh_jobs(&lock(), &mut q);
+        drop(refresh_notice(&mut q));
     }
     q.text
 }
@@ -723,6 +761,11 @@ pub fn claim_delete(id: &str) -> Result<DeleteClaim, String> {
     Ok(DeleteClaim { id: id.to_string(), held: true })
 }
 
+/// Auto-deletion must leave a helper's desktop applications alone.
+pub(crate) fn occupied(id: &str) -> bool {
+    lock().entries.get(id).is_some_and(Entry::occupied)
+}
+
 /// Whether the helper has a turn, queued text, or a pending question or permission.
 pub fn has_work(id: &str) -> bool {
     lock().entries.get(id).is_some_and(|e| e.run.is_some() || !e.queue.is_empty() || !e.in_flight.is_empty() || !e.held.is_empty())
@@ -1085,7 +1128,7 @@ mod tests {
             let notice = Queued { jobs: vec![JobFooter { helper: id.clone(), at, len: footer.len() }], ..Queued::new(None, text) };
             let written = |q: &Queued| {
                 let mut q = q.clone();
-                refresh_jobs(&lock(), &mut q);
+                drop(refresh_notice(&mut q));
                 q
             };
             // One exits before the notice is written.
@@ -1106,6 +1149,13 @@ mod tests {
                 now.text[j.at..j.at + j.len].to_ascii_lowercase().starts_with("[job running: ping"),
                 "{provider:?}: the range follows the text"
             );
+            // A whole turn passed while the job was being read. Its names
+            // are no longer evidence for the notice about to be written.
+            let footers = read_footers(&notice.jobs);
+            lock().entries.get_mut(&id).unwrap().turns_ended += 1;
+            let mut outdated = notice.clone();
+            refresh_jobs(&lock(), &mut outdated, &footers);
+            assert!(outdated.text.contains("[job running]"));
             // The other too: nothing left to name.
             let _ = kids.0[1].kill();
             assert!(ended_within(&mut kids.0[1], 3000));
@@ -1158,9 +1208,9 @@ mod tests {
             }
             lock().entries.insert(lead.into(), e);
             if batch {
-                refresh_in_flight(&mut lock(), lead);
+                drop(refresh_in_flight(lead));
             } else {
-                refresh_queued(&mut lock(), lead);
+                drop(refresh_queued(lead));
             }
             let e = lock().entries.remove(lead).unwrap();
             let held = if batch { e.in_flight } else { e.queue };
@@ -1202,7 +1252,7 @@ mod tests {
             let mut q =
                 Queued { jobs: vec![JobFooter { helper: id.into(), at: 29 + id.len(), len: footer.len() }], ..Queued::new(None, text) };
             assert!(q.text[q.jobs[0].at..].starts_with(footer), "{id}");
-            refresh_jobs(&lock(), &mut q);
+            drop(refresh_notice(&mut q));
             assert_eq!(q.text, format!("[Luna notice] {id} ended a turn. [job running] Next."));
             lock().entries.remove(id);
         }

@@ -70,6 +70,7 @@ pub enum Turn {
 /// from it (`refold`) at every hook and every read.
 #[derive(Default)]
 struct Track {
+    work: crate::procs::Work,
     /// Codex: its rollout is read beside its hooks, and is its turn count.
     codex: bool,
     /// The hook's word, once any hook has spoken for this session.

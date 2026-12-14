@@ -26,6 +26,30 @@ pub fn hidden(exe: &str, args: &[&str]) -> std::process::Child {
         .unwrap()
 }
 
+/// A real GUI image in the job. Never resume its primary thread, so it
+/// cannot open a window or run any application code.
+pub fn suspended_gui() -> std::process::Child {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("rundll32.exe").creation_flags(4).spawn().unwrap()
+}
+
+/// Run this one test in a console process whose children are all its own.
+/// The outer test checks that the inner test actually ran.
+pub fn isolated(test: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    if std::env::var("LUNA_ISOLATED_JOB_TEST").as_deref() == Ok(test) {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("LUNA_ISOLATED_JOB_TEST", test)
+        .args(["--exact", test])
+        .creation_flags(0x0800_0000)
+        .output()
+        .unwrap();
+    assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{output:?}");
+    false
+}
+
 /// A ping that sits there for at most `secs`.
 pub fn idler(secs: u32) -> std::process::Child {
     hidden("ping", &["-n", &secs.to_string(), "127.0.0.1"])

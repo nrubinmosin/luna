@@ -109,7 +109,7 @@ fn duplicate(source: HANDLE, value: HANDLE, target: HANDLE) -> windows::core::Re
     Ok(copy)
 }
 
-fn active(job: HANDLE) -> windows::core::Result<u32> {
+pub(super) fn active(job: HANDLE) -> windows::core::Result<u32> {
     let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
     // SAFETY: the output lives for the call and matches its information class.
     unsafe {
