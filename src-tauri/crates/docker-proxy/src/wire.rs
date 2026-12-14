@@ -37,12 +37,16 @@ fn watch_disconnect<T>(client: &UnixStream, upstream: &UnixStream, run: impl FnO
     })
 }
 
+const MAX_ARCHIVE: usize = 64 * 1024 * 1024;
+static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 pub struct Request {
+    pub _upload: Option<tokio::sync::SemaphorePermit<'static>>,
     pub method: String,
     pub path: String,
     pub query: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub upgrade: bool,
+    pub session: Vec<(String, String)>,
 }
 
 // Recompute the remaining budget for every socket read so a trickle
@@ -78,7 +82,7 @@ fn budget(target: &str) -> Duration {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let long = Duration::from_secs(300);
     match path.rsplit('/').next().unwrap_or_default() {
-        "create" | "start" | "wait" => long,
+        "create" | "start" | "wait" | "build" | "load" => long,
         "stop" | "restart" | "kill" => {
             let t = form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "t").and_then(|(_, v)| v.parse::<u32>().ok());
             t.map_or(long, |seconds| Duration::from_secs(u64::from(seconds.min(MAX_STOP))) + TIMEOUT)
@@ -107,6 +111,38 @@ fn length(value: &str) -> Result<usize> {
     value.parse().map_err(|_| Error::Denied("invalid length"))
 }
 
+// Decode tar uploads only. Reject chunk extensions and trailers. The
+// engine receives one explicit length and no client framing headers.
+fn archive(input: &mut Deadline<'_>) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    for _ in 0..65536 {
+        let mut line = Vec::new();
+        input.by_ref().take(20).read_until(b'\n', &mut line)?;
+        let Some(n) = line
+            .strip_suffix(b"\r\n")
+            .filter(|s| s.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|s| usize::from_str_radix(std::str::from_utf8(s).ok()?, 16).ok())
+        else {
+            return deny("invalid chunk size");
+        };
+        let start = body.len();
+        if n > MAX_ARCHIVE - start {
+            return deny("archive too large");
+        }
+        body.resize(start + n, 0);
+        input.read_exact(&mut body[start..])?;
+        let mut end = [0; 2];
+        input.read_exact(&mut end)?;
+        if end != *b"\r\n" {
+            return deny("unsupported chunk ending");
+        }
+        if n == 0 {
+            return Ok(body);
+        }
+    }
+    deny("too many chunks")
+}
+
 impl Request {
     pub fn read(input: &mut Reader) -> Result<Self> {
         let mut request = Deadline { input, end: Instant::now() + TIMEOUT };
@@ -121,20 +157,25 @@ impl Request {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let path = match path.strip_prefix("/v1.45") {
             Some(rest) if rest.starts_with('/') => rest,
-            None if matches!(path, "/_ping" | "/version") => path,
+            None if matches!(path, "/_ping" | "/version" | "/grpc" | "/session") => path,
             _ => return deny("only API v1.45 is supported"),
         };
         if path.contains(['%', '#', '\\']) || path.contains("//") || path.split('/').any(|p| matches!(p, "." | "..")) {
             return deny("invalid path");
         }
         let mut seen = std::collections::HashSet::new();
+        let upload = method == "POST" && matches!(path, "/build" | "/images/load" | "/images/create");
+        let mut chunked = false;
         let mut size = 0;
         let mut connection = false;
         let mut upgrade = false;
+        let h2c = matches!(path, "/grpc" | "/session");
+        let mut session = Vec::new();
         for h in msg.headers.iter() {
             let key = h.name.to_ascii_lowercase();
             let value = std::str::from_utf8(h.value).map_err(|_| Error::Denied("invalid header"))?;
             match key.as_str() {
+                "transfer-encoding" if upload && !chunked && value.eq_ignore_ascii_case("chunked") => chunked = true,
                 "transfer-encoding" | "trailer" | "expect" => return deny("unsupported request framing"),
                 "host" | "content-length" | "connection" | "upgrade" | "content-encoding" if !seen.insert(key.clone()) => {
                     return deny("repeated header");
@@ -144,28 +185,55 @@ impl Request {
                 "connection" if !value.eq_ignore_ascii_case("close") && !value.eq_ignore_ascii_case("keep-alive") => {
                     return deny("invalid connection");
                 }
-                "upgrade" if value.eq_ignore_ascii_case("tcp") => upgrade = true,
+                "upgrade" if value.eq_ignore_ascii_case(if h2c { "h2c" } else { "tcp" }) => upgrade = true,
+                "x-docker-expose-session-uuid"
+                | "x-docker-expose-session-name"
+                | "x-docker-expose-session-sharedkey"
+                | "x-docker-expose-session-sharedkey-encoded"
+                | "x-docker-expose-session-grpc-method"
+                    if path == "/session" =>
+                {
+                    if key != "x-docker-expose-session-grpc-method" && !seen.insert(key.clone()) {
+                        return deny("duplicate session header");
+                    }
+                    session.push((key, value.into()));
+                }
                 "upgrade" | "content-encoding" => return deny("unsupported encoding or upgrade"),
                 _ => (),
             }
         }
-        if connection != upgrade || !seen.contains("host") || size > MAX_BODY {
+        if (h2c && (!upgrade || method != "POST" || size != 0 || !query.is_empty()))
+            || connection != upgrade
+            || !seen.contains("host")
+            || (chunked && seen.contains("content-length"))
+            || size > if upload { MAX_ARCHIVE } else { MAX_BODY }
+        {
             return deny("invalid headers or oversized request");
         }
-        let mut body = vec![0; size];
-        request.read_exact(&mut body)?;
+        let _upload = if upload && (chunked || size > MAX_BODY) {
+            Some(UPLOADS.try_acquire().map_err(|_| Error::Denied("too many uploads"))?)
+        } else {
+            None
+        };
+        let body = if chunked {
+            archive(&mut request)?
+        } else {
+            let mut body = vec![0; size];
+            request.read_exact(&mut body)?;
+            body
+        };
         request.input.get_ref().set_read_timeout(Some(TIMEOUT))?;
         let mut keys = std::collections::HashSet::new();
         let query = form_urlencoded::parse(query.as_bytes())
             .into_owned()
             .map(|(key, value)| {
-                if !keys.insert(key.clone()) || value.contains('\0') {
+                if (!(path == "/build" && key == "t") && !keys.insert(key.clone())) || value.contains('\0') {
                     return deny("invalid query");
                 }
                 Ok((key, value))
             })
             .collect::<Result<_>>()?;
-        Ok(Self { method: method.into(), path: path.into(), query, body, upgrade })
+        Ok(Self { method: method.into(), path: path.into(), query, body, upgrade, session, _upload })
     }
     pub fn check(&self, keys: &[&str], body: bool, upgrade: bool) -> Result<()> {
         if self.query.iter().any(|(key, _)| !keys.contains(&key.as_str())) || (!body && !self.body.is_empty()) || self.upgrade && !upgrade {
@@ -227,13 +295,60 @@ impl Response {
         let mut stream = UnixStream::connect(engine)?;
         let end = Instant::now() + budget(target);
         stream.set_write_timeout(Some(TIMEOUT))?;
+        let media = if matches!(target.split('?').next(), Some("/build" | "/images/create" | "/images/load")) {
+            "application/x-tar"
+        } else {
+            "application/json"
+        };
         let connection = if upgrade { "Upgrade\r\nUpgrade: tcp" } else { "close" };
         write!(
             stream,
-            "{method} /v{VERSION}{target} HTTP/1.1\r\nHost: docker\r\nConnection: {connection}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            "{method} /v{VERSION}{target} HTTP/1.1\r\nHost: docker\r\nConnection: {connection}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n",
             body.len()
         )?;
         stream.write_all(body)?;
+        Self::read(stream, end, upgrade)
+    }
+    pub fn h2c(engine: &Path, request: &Request, prefix: &str, environment: &str) -> Result<Self> {
+        let mut stream = UnixStream::connect(engine)?;
+        stream.set_write_timeout(Some(TIMEOUT))?;
+        write!(stream, "POST {} HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nContent-Length: 0\r\n", request.path)?;
+        let mut uuid = false;
+        let mut shared = "";
+        let mut encoded = "";
+        for (k, v) in &request.session {
+            if k == "x-docker-expose-session-uuid" {
+                uuid = true;
+                write!(stream, "{k}: {}\r\n", crate::solve::scoped(prefix, v)?)?;
+            } else if k == "x-docker-expose-session-sharedkey" {
+                shared = v;
+            } else if k == "x-docker-expose-session-sharedkey-encoded" {
+                encoded = v;
+            } else {
+                write!(stream, "{k}: {v}\r\n")?;
+            }
+        }
+        if request.path == "/session" {
+            if !uuid {
+                return deny("missing session id");
+            }
+            // Hash the wire representation, including its encoding flag.
+            // Send a plain ASCII key even for an encoded client value.
+            use sha2::{Digest, Sha256};
+            let key = Sha256::digest(format!("{encoded}\0{shared}"));
+            write!(stream, "x-docker-expose-session-sharedkey: {environment}:{key:x}\r\n")?;
+        }
+        stream.write_all(b"\r\n")?;
+        Self::read(stream, Instant::now() + TIMEOUT, true)
+    }
+    pub fn into_h2(self, client: &mut UnixStream) -> Result<Reader> {
+        if self.status != 101 {
+            return Err(Error::Engine);
+        }
+        client.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n")?;
+        Ok(self.input)
+    }
+    fn read(stream: UnixStream, end: Instant, upgrade: bool) -> Result<Self> {
         let mut input = BufReader::new(stream);
         let raw = head(&mut Deadline { input: &mut input, end })?;
         let mut headers = [httparse::EMPTY_HEADER; 128];
@@ -328,24 +443,40 @@ impl Response {
 // Events are newline-delimited JSON. HTTP chunk boundaries need not
 // coincide with records. Reframe the filtered stream by connection close.
 impl Response {
-    pub fn events(self, client: &mut UnixStream, keep: impl Fn(&Value) -> bool) -> Result<()> {
+    pub fn events(self, client: &mut UnixStream, keep: impl FnMut(&Value) -> bool) -> Result<()> {
         watch_disconnect(&client.try_clone()?, &self.input.get_ref().try_clone()?, || self.filter_events(client, keep))
     }
 
-    fn filter_events(mut self, client: &mut UnixStream, keep: impl Fn(&Value) -> bool) -> Result<()> {
+    fn filter_events(self, client: &mut UnixStream, mut keep: impl FnMut(&Value) -> bool) -> Result<()> {
         if self.status != 200 {
             error_response(client, self.status)?;
             return Ok(());
         }
         client.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n")?;
+        self.records(|event, line| {
+            if keep(event) {
+                client.write_all(line)?
+            }
+            Ok(())
+        })
+    }
+
+    pub fn records(mut self, mut visit: impl FnMut(&Value, &[u8]) -> Result<()>) -> Result<()> {
+        if self.status != 200 {
+            return Err(Error::Engine);
+        }
         self.input.get_ref().set_read_timeout(None)?;
         let mut line = Vec::new();
+        let mut remaining = self.size;
         loop {
             let mut chunk = if self.chunked {
                 let mut header = String::new();
                 self.input.by_ref().take(32).read_line(&mut header)?;
                 let n = usize::from_str_radix(header.trim(), 16).map_err(|_| Error::Engine)?;
                 if n == 0 {
+                    if !line.is_empty() {
+                        return Err(Error::Engine);
+                    }
                     break;
                 }
                 n
@@ -355,14 +486,15 @@ impl Response {
             while chunk > 0 {
                 let n = self.input.by_ref().take(chunk.min(MAX_BODY - line.len()) as u64).read_until(b'\n', &mut line)?;
                 if n == 0 {
-                    return Ok(());
+                    return if self.chunked || !line.is_empty() || remaining.is_some_and(|n| n != 0) { Err(Error::Engine) } else { Ok(()) };
+                }
+                if let Some(size) = &mut remaining {
+                    *size = size.checked_sub(n).ok_or(Error::Engine)?;
                 }
                 chunk -= n;
                 if line.ends_with(b"\n") {
                     let event: Value = serde_json::from_slice(&line)?;
-                    if keep(&event) {
-                        client.write_all(&line)?
-                    }
+                    visit(&event, &line)?;
                     line.clear()
                 }
             }
@@ -384,6 +516,53 @@ mod tests {
         client.write_all(head.as_bytes()).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
         Request::read(&mut BufReader::new(server))
+    }
+
+    #[test]
+    fn archive_framing_and_upgrade_gate() {
+        let head = "POST /v1.45/build?t=a&t=b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n";
+        let req = parse_req(&format!("{head}\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n")).unwrap();
+        assert_eq!(req.body, b"abcde");
+        assert_eq!(req.query.len(), 2);
+        for tail in [
+            "Content-Length: 3\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n",
+            "\r\n1;x=y\r\na\r\n0\r\n\r\n",
+            "\r\n0\r\nX: y\r\n\r\n",
+            "\r\n4000001\r\n",
+            "\r\n1\r\na\n\n",
+        ] {
+            assert!(parse_req(&format!("{head}{tail}")).is_err());
+        }
+        let upgrade = "HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n";
+        for path in ["/grpc", "/session", "/v1.45/grpc"] {
+            assert!(parse_req(&format!("POST {path} {upgrade}")).is_ok())
+        }
+        for path in ["/build", "/grpc?a=x", "/v1.44/grpc", "/v1.45/info", "/v1.45/containers/x/attach"] {
+            assert!(parse_req(&format!("POST {path} {upgrade}")).is_err())
+        }
+    }
+
+    #[test]
+    fn session_key_cannot_choose_another_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("socket");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let engine = std::thread::spawn(move || {
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut head).unwrap(), 0)
+            }
+            reply(reader.get_mut(), 200, b"").unwrap();
+            head
+        });
+        let req=parse_req("POST /session HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nX-Docker-Expose-Session-Uuid: session\r\nX-Docker-Expose-Session-Sharedkey: other:shared\r\nX-Docker-Expose-Session-Sharedkey-Encoded: 1\r\n\r\n").unwrap();
+        Response::h2c(&socket, &req, "local-", "guest").unwrap();
+        let head = engine.join().unwrap();
+        assert!(head.contains("x-docker-expose-session-uuid: local-session\r\n"));
+        assert!(head.contains("x-docker-expose-session-sharedkey: guest:"));
+        assert!(!head.contains("other:shared") && !head.contains("sharedkey-encoded"));
     }
 
     #[test]

@@ -1,0 +1,542 @@
+//! Image tags are mutable. A receipt authorizes only the recorded
+//! (canonical name, image ID) pair, never other names for that digest.
+use crate::{
+    Error, Result,
+    control::{Control, Details},
+    deny,
+    proxy::Config,
+    wire::{Reader, Request, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+#[derive(Clone, Debug, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Tag(pub String);
+impl Tag {
+    pub fn parse(name: &str) -> Result<Self> {
+        let bad = Error::Denied("invalid image name");
+        if name.len() > 384 || name.contains('@') {
+            return Err(bad);
+        }
+        let (repo, tag) = match name.rsplit_once(':') {
+            Some((repo, tag)) if !tag.contains('/') => (repo, tag),
+            _ => (name, "latest"),
+        };
+        if tag.len() > 128 || !crate::model::identifier(tag) || repo.is_empty() || repo == "sha256" || crate::model::hex_id(repo) {
+            return Err(bad);
+        }
+        let (host, path) = match repo.split_once('/') {
+            Some((host, rest)) if host.contains(['.', ':']) || host == "localhost" => (host, rest),
+            _ => ("docker.io", repo),
+        };
+        let host = if host == "index.docker.io" { "docker.io" } else { host };
+        let domain = match host.split_once(':') {
+            Some((domain, port)) if port.parse::<u16>().is_ok() => domain,
+            Some(_) => return Err(bad),
+            _ => host,
+        };
+        let valid = |s: &str| {
+            crate::model::identifier(s)
+                && !s.bytes().any(|b| b.is_ascii_uppercase())
+                && s.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        };
+        if !domain.split('.').all(valid) || !path.split('/').all(valid) {
+            return Err(bad);
+        }
+        let library = if host == "docker.io" && !path.contains('/') { "library/" } else { "" };
+        Ok(Tag(format!("{host}/{library}{path}:{tag}")))
+    }
+}
+
+const MAX_RECEIPTS: usize = 4096;
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    environment: String,
+    tags: BTreeMap<Tag, String>,
+    #[serde(skip)]
+    pending: BTreeSet<Tag>,
+}
+pub struct Images {
+    engine: PathBuf,
+    private: PathBuf,
+    state: Mutex<State>,
+    pub prefix: String,
+    pub buffers: Arc<tokio::sync::Semaphore>,
+}
+pub struct Lease {
+    images: Arc<Images>,
+    names: BTreeSet<Tag>,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut state = self.images.state.lock().unwrap();
+        for name in &self.names {
+            state.pending.remove(name);
+        }
+    }
+}
+impl Images {
+    pub fn new(engine: PathBuf, private: PathBuf, environment: &str) -> io::Result<Arc<Self>> {
+        let state: State = match std::fs::read(private.join("images.json")) {
+            Ok(bytes) => crate::strict(&bytes).map_err(|_| io::Error::other("invalid image receipts"))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => State { environment: environment.to_owned(), ..Default::default() },
+            Err(e) => return Err(e),
+        };
+        if state.tags.len() > MAX_RECEIPTS || state.environment != environment {
+            return Err(io::Error::other("wrong image receipt environment"));
+        }
+        let prefix = format!("luna-{:032x}-", crate::control::random().map_err(|_| io::Error::other("randomness unavailable"))?);
+        Ok(Arc::new(Self { engine, private, state: Mutex::new(state), prefix, buffers: Arc::new(tokio::sync::Semaphore::new(4)) }))
+    }
+    fn save(&self, state: &State) -> Result<()> {
+        crate::proxy::save_file(&self.private, "images", state)
+    }
+    fn inspect(&self, name: &str) -> Result<Option<Value>> {
+        match Response::json(&self.engine, "GET", &format!("/images/{name}/json"), &Value::Null)? {
+            (200, v) if v["Id"].as_str().is_some_and(digest) => Ok(Some(v)),
+            (404, _) => Ok(None),
+            _ => Err(Error::Engine),
+        }
+    }
+    pub fn reserve(self: &Arc<Self>, names: BTreeSet<Tag>) -> Result<Lease> {
+        let mut state = self.state.lock().unwrap();
+        if names.len() > 32 || state.pending.len() + names.len() > 256 {
+            return deny("too many image names");
+        }
+        if !names.is_disjoint(&state.pending) {
+            return deny("image name busy");
+        }
+        // Include in-flight creates without blocking replacement of existing tags.
+        if state.tags.len() + state.pending.iter().chain(&names).filter(|tag| !state.tags.contains_key(*tag)).count() > MAX_RECEIPTS {
+            return deny("image receipt limit reached");
+        }
+        state.pending.extend(names.iter().cloned());
+        drop(state);
+        let lease = Lease { images: self.clone(), names };
+        lease.check()?;
+        Ok(lease)
+    }
+}
+impl Lease {
+    fn check(&self) -> Result<()> {
+        for name in &self.names {
+            if let Some(v) = self.images.inspect(&name.0)?
+                && !self.images.state.lock().unwrap().tags.get(name).is_some_and(|id| v["Id"] == *id)
+            {
+                return deny("foreign image name");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record(&self, id: &str) -> Result<()> {
+        if !digest(id) {
+            return Err(Error::Engine);
+        }
+        for name in &self.names {
+            let v = self.images.inspect(&name.0)?.ok_or(Error::Engine)?;
+            if v["Id"] != id {
+                return deny("image changed while building");
+            }
+        }
+        self.save(id)
+    }
+    fn save(&self, id: &str) -> Result<()> {
+        let mut state = self.images.state.lock().unwrap();
+        for name in &self.names {
+            state.tags.insert(name.clone(), id.into());
+        }
+        self.images.save(&state)
+    }
+}
+
+fn digest(id: &str) -> bool {
+    id.strip_prefix("sha256:").is_some_and(crate::model::hex_id)
+}
+
+fn short_id(s: &str) -> bool {
+    (12..64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn named(req: &Request, key: &str) -> Result<Tag> {
+    let repo = req.param(key).ok_or(Error::Denied("missing image repository"))?;
+    match req.param("tag") {
+        Some(tag) if !tag.is_empty() => Tag::parse(&format!("{repo}:{tag}")),
+        _ => Tag::parse(repo),
+    }
+}
+fn encode(parts: &[(&str, &str)]) -> String {
+    form_urlencoded::Serializer::new(String::new()).extend_pairs(parts.iter().copied()).finish()
+}
+
+impl Images {
+    fn owned(&self, source: &str) -> Result<(String, Value)> {
+        let full = if crate::model::hex_id(source) { format!("sha256:{source}") } else { source.into() };
+        let name = if digest(&full) || short_id(source) { None } else { Some(Tag::parse(source)?) };
+        let key = name.as_ref().map_or(full.as_str(), |tag| tag.0.as_str());
+        let value = self.inspect(key)?.ok_or(Error::Missing)?;
+        let id = value["Id"].as_str().ok_or(Error::Engine)?.to_owned();
+        let state = self.state.lock().unwrap();
+        let owned = match name {
+            Some(tag) => state.tags.get(&tag) == Some(&id) && !state.pending.contains(&tag),
+            None => {
+                (full == id || short_id(source) && id.strip_prefix("sha256:").is_some_and(|s| s.starts_with(source)))
+                    && value["RepoTags"].as_array().is_some_and(|tags| {
+                        tags.iter()
+                            .filter_map(|s| Tag::parse(s.as_str()?).ok())
+                            .any(|tag| state.tags.get(&tag) == Some(&id) && !state.pending.contains(&tag))
+                    })
+            }
+        };
+        if !owned {
+            return Err(Error::Missing);
+        }
+        Ok((id, value))
+    }
+
+    pub fn tag(self: &Arc<Self>, req: &Request, source: &str) -> Result<(u16, Value)> {
+        req.check(&["repo", "tag"], false, false)?;
+        let name = named(req, "repo")?;
+        let (id, _) = self.owned(source)?;
+        let lease = self.reserve(BTreeSet::from([name.clone()]))?;
+        let (repo, tag) = name.0.rsplit_once(':').unwrap();
+        let query = encode(&[("repo", repo), ("tag", tag)]);
+        let result = Response::json(&self.engine, "POST", &format!("/images/{id}/tag?{query}"), &Value::Null)?;
+        if result.0 == 201 {
+            lease.record(&id)?;
+        }
+        Ok(result)
+    }
+
+    pub fn remove(self: &Arc<Self>, req: &Request, source: &str) -> Result<(u16, Value)> {
+        req.check(&["force", "noprune"], false, false)?;
+        if !matches!(req.param("force"), None | Some("false" | "0")) {
+            return deny("force removal refused");
+        }
+        let (id, value) = self.owned(source)?;
+        // Docker can remove every alias on deletion by digest. Require
+        // every tag to be ours, never force and disable parent pruning.
+        let (key, names) = if digest(source) || crate::model::hex_id(source) || short_id(source) {
+            let mut names = BTreeSet::new();
+            for name in value["RepoTags"].as_array().ok_or(Error::Missing)? {
+                names.insert(Tag::parse(name.as_str().ok_or(Error::Engine)?)?);
+            }
+            if names.is_empty() {
+                return Err(Error::Missing);
+            }
+            // A digest-only reference may exist even without a RepoTag.
+            // Never remove an alias from a repository we cannot account for.
+            if !value["RepoDigests"].is_null() {
+                for reference in value["RepoDigests"].as_array().ok_or(Error::Engine)? {
+                    let (repo, hash) = reference.as_str().and_then(|s| s.split_once('@')).ok_or(Error::Engine)?;
+                    let normalized = Tag::parse(repo)?;
+                    if !digest(hash)
+                        || !names.iter().any(|name| name.0.rsplit_once(':').unwrap().0 == normalized.0.rsplit_once(':').unwrap().0)
+                    {
+                        return deny("unowned image digest");
+                    }
+                }
+            }
+            (id.clone(), names)
+        } else {
+            let tag = Tag::parse(source)?;
+            (tag.0.clone(), BTreeSet::from([tag]))
+        };
+        let lease = self.reserve(names)?;
+        if lease.names.iter().any(|name| self.state.lock().unwrap().tags.get(name) != Some(&id)) {
+            return Err(Error::Missing);
+        }
+        let result = Response::json(&self.engine, "DELETE", &format!("/images/{key}?noprune=1"), &Value::Null)?;
+        if result.0 == 200 {
+            let mut state = self.state.lock().unwrap();
+            for name in &lease.names {
+                state.tags.remove(name);
+            }
+            self.save(&state)?;
+        }
+        Ok(result)
+    }
+
+    fn observe(&self, event: &Value, control: &Control) {
+        if event["Type"] != "image" {
+            return;
+        }
+        let Some(action @ ("tag" | "untag")) = event["Action"].as_str() else { return };
+        let Some(name) = event["Actor"]["Attributes"]["name"].as_str().and_then(|s| Tag::parse(s).ok()) else { return };
+        let state = self.state.lock().unwrap();
+        if !state.pending.contains(&name)
+            && let Some(id) = state.tags.get(&name)
+            && let Some(actor) = event["Actor"]["ID"].as_str()
+            && actor != id
+            && Some(actor) != id.strip_prefix("sha256:")
+        {
+            control.notice(format!("Engine {action} event for {} (caller unknown)", name.0))
+        }
+    }
+
+    pub fn watch(&self, control: &Control) -> Result<()> {
+        let q = encode(&[("filters", r#"{"type":["image"],"event":["tag","untag"]}"#)]);
+        Response::open(&self.engine, "GET", &format!("/events?{q}"), &[], false)?.records(|event, _| {
+            self.observe(event, control);
+            Ok(())
+        })
+    }
+
+    pub fn container_image(&self, source: &str) -> Result<String> {
+        if source.is_empty()
+            || source.split('/').any(|p| matches!(p, "" | "." | ".."))
+            || !source.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:@/".contains(&b))
+        {
+            return deny("invalid image reference");
+        }
+        let v = self.inspect(source)?.ok_or(Error::Missing)?;
+        let config = v.get("Config").ok_or(Error::Engine)?;
+        if !config.is_null()
+            && let Some(labels) = config.as_object().ok_or(Error::Engine)?.get("Labels").filter(|v| !v.is_null())
+            && labels.as_object().ok_or(Error::Engine)?.keys().any(|k| k.to_ascii_lowercase().starts_with("io.github.nrubinmosin.luna"))
+        {
+            return deny("reserved image label");
+        }
+        Ok(v["Id"].as_str().ok_or(Error::Engine)?.into())
+    }
+
+    fn native(&self, req: &Request) -> Result<()> {
+        if let Some(platform) = req.param("platform").filter(|s| !s.is_empty()) {
+            let (status, v) = Response::json(&self.engine, "GET", "/version", &Value::Null)?;
+            if status != 200 {
+                return Err(Error::Engine);
+            }
+            let os = v["Os"].as_str().ok_or(Error::Engine)?;
+            let arch = v["Arch"].as_str().ok_or(Error::Engine)?;
+            let native = format!("{os}/{arch}");
+            if platform.eq_ignore_ascii_case(&native) {
+                return Ok(());
+            }
+            let accepted = match arch {
+                "arm64" => platform.eq_ignore_ascii_case(&format!("{native}/v8")),
+                "arm" if platform.eq_ignore_ascii_case(&format!("{native}/v7")) => {
+                    // /version omits the 32-bit ARM variant.
+                    let (status, info) = Response::json(&self.engine, "GET", "/info", &Value::Null)?;
+                    status == 200 && matches!(info["Architecture"].as_str(), Some("armv7l" | "armv7"))
+                }
+                _ => false,
+            };
+            if !accepted {
+                return deny("non-native image platform");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn begin(self: &Arc<Self>, req: &Request, client: &Reader, control: &Control, config: &Config) -> Result<(Response, Operation)> {
+        let mut names = BTreeSet::new();
+        let mut hold = None;
+        let mut params = Vec::new();
+        let kind = match req.path.as_str() {
+            "/build" => {
+                self.native(req)?;
+                let (tags, query) = classic(req, &config.default_network)?;
+                names = tags;
+                params = query;
+                // FROM can trigger a platform pull independently of the query on either store.
+                hold = Some("Classic build may replace image tags other clients use.");
+                Kind::Build
+            }
+            "/images/load" => {
+                req.check(&["quiet"], true, false)?;
+                names = crate::archive::inspect(&req.body)?;
+                hold = Some("Load an image archive. Embedded tags can replace other clients' images. No ownership is granted.");
+                if !matches!(req.param("quiet"), None | Some("true" | "false" | "1" | "0")) {
+                    return deny("unsupported load option");
+                }
+                params = req.query.clone();
+                Kind::Load
+            }
+            "/images/create" if req.param("fromImage").is_some() => {
+                req.check(&["fromImage", "tag", "platform"], false, false)?;
+                self.native(req)?;
+                let name = named(req, "fromImage")?;
+                let (repo, tag) = name.0.rsplit_once(':').unwrap();
+                // Never let an omitted tag become an all-tags pull.
+                params.push(("fromImage".into(), repo.into()));
+                params.push(("tag".into(), tag.into()));
+                if let Some(platform) = req.param("platform").filter(|s| !s.is_empty()) {
+                    params.push(("platform".into(), platform.to_ascii_lowercase()));
+                }
+                names.insert(name);
+                Kind::Pull
+            }
+            "/images/create" if req.param("fromSrc") == Some("-") => {
+                req.check(&["fromSrc", "repo", "tag", "platform", "message"], true, false)?;
+                if req.param("repo").is_some_and(|s| !s.is_empty()) {
+                    let name = named(req, "repo")?;
+                    let (repo, tag) = name.0.rsplit_once(':').unwrap();
+                    params.push(("repo".into(), repo.into()));
+                    params.push(("tag".into(), tag.into()));
+                    names.insert(name);
+                } else if req.param("tag").is_some() {
+                    return deny("missing repository");
+                }
+                params.extend(req.query.iter().filter(|(k, _)| matches!(k.as_str(), "fromSrc" | "message" | "platform")).cloned());
+                hold = Some("Import an uploaded filesystem as an image.");
+                Kind::Import
+            }
+            _ => return deny("unsupported image operation"),
+        };
+        let lease = self.reserve(names)?;
+        if let Some(description) = hold {
+            if req.body.is_empty() {
+                return deny("missing archive");
+            }
+            let hash = Sha256::digest(&req.body);
+            let details = Details {
+                target: if lease.names.is_empty() {
+                    "(untagged)".to_owned()
+                } else {
+                    lease.names.iter().map(|name| name.0.as_str()).collect::<Vec<_>>().join(", ")
+                },
+                ..Default::default()
+            };
+            control.hold(
+                client,
+                &config.environment,
+                vec![format!("{description} {} bytes, SHA-256 {hash:x}", req.body.len())],
+                details,
+            )?;
+            lease.check()?;
+        }
+        let query = form_urlencoded::Serializer::new(String::new()).extend_pairs(params).finish();
+        let response = Response::open(&self.engine, "POST", &format!("{}?{query}", req.path), &req.body, false)?;
+        Ok((response, Operation { kind, lease }))
+    }
+}
+
+type Query = Vec<(String, String)>;
+fn classic(req: &Request, network: &str) -> Result<(BTreeSet<Tag>, Query)> {
+    req.check(
+        &[
+            "version",
+            "t",
+            "networkmode",
+            "isolation",
+            "q",
+            "nocache",
+            "rm",
+            "forcerm",
+            "pull",
+            "dockerfile",
+            "buildargs",
+            "labels",
+            "target",
+            "platform",
+        ],
+        true,
+        false,
+    )?;
+    if req.body.is_empty() {
+        return deny("missing build context");
+    }
+    let mut names = BTreeSet::new();
+    let mut query = vec![("version".into(), "1".into()), ("rm".into(), "1".into()), ("forcerm".into(), "1".into())];
+    let mut mode = network;
+    for (key, value) in &req.query {
+        let value = match (key.as_str(), value.as_str()) {
+            ("t", name) => {
+                let tag = Tag::parse(name)?;
+                names.insert(tag.clone());
+                tag.0
+            }
+            ("version", "1") | ("isolation" | "networkmode", "default" | "") | ("networkmode", "bridge") => continue,
+            ("networkmode", "none") => {
+                mode = "none";
+                continue;
+            }
+            ("buildargs", s) => serde_json::to_string(&crate::strict::<BTreeMap<String, Option<String>>>(s.as_bytes())?)?,
+            ("labels", s) => {
+                let labels = crate::strict::<BTreeMap<String, String>>(s.as_bytes())?;
+                if labels.keys().any(|k| k.to_ascii_lowercase().starts_with("io.github.nrubinmosin.luna")) {
+                    return deny("reserved Luna label");
+                }
+                serde_json::to_string(&labels)?
+            }
+            ("platform", "") => continue,
+            ("platform", s) => s.to_ascii_lowercase(),
+            ("rm" | "forcerm", "0" | "1" | "false" | "true") => continue,
+            ("nocache" | "q", "0" | "1" | "false" | "true") | ("pull", "0" | "false") | ("target", _) => value.clone(),
+            ("dockerfile", file) if !file.contains('\\') && !file.split('/').any(|p| matches!(p, "" | ".." | ".")) => value.clone(),
+            _ => return deny("unsupported classic build option"),
+        };
+        query.push((key.clone(), value))
+    }
+    query.push(("networkmode".into(), mode.into()));
+    Ok((names, query))
+}
+
+enum Kind {
+    Build,
+    Load,
+    Import,
+    Pull,
+}
+pub struct Operation {
+    kind: Kind,
+    lease: Lease,
+}
+impl Operation {
+    pub fn stream(self, response: Response, client: &mut std::os::unix::net::UnixStream) {
+        let mut id = None;
+        let mut failed = false;
+        let mut progress = false;
+        let result = response.events(client, |event| {
+            progress |= event["status"].as_str().and_then(|s| s.strip_prefix("Digest: ")).is_some_and(digest);
+            failed |= event.get("error").is_some() || event.get("errorDetail").is_some();
+            let candidate = match self.kind {
+                Kind::Build => event["aux"]["ID"].as_str(),
+                Kind::Import => event["status"].as_str(),
+                Kind::Pull => None,
+                Kind::Load => None,
+            };
+            if let Some(s) = candidate.filter(|s| digest(s)) {
+                id = Some(s.to_owned())
+            }
+            true
+        });
+        if result.is_err() || failed || self.lease.names.is_empty() {
+            return;
+        }
+        if matches!(self.kind, Kind::Pull) && progress {
+            // The pull progress digest identifies the manifest. On the
+            // classic store the engine ID is the digest of the config.
+            if let Some(tag) = self.lease.names.first()
+                && let Ok(Some(v)) = self.lease.images.inspect(&tag.0)
+                && let Some(resolved) = v["Id"].as_str()
+            {
+                let _ = self.lease.save(resolved);
+            }
+        } else if let Some(id) = id {
+            let _ = self.lease.record(&id);
+        }
+    }
+}
+
+#[test]
+fn receipt_limit_counts_outstanding_reservations() {
+    let root = tempfile::tempdir().unwrap();
+    let images = Images::new(root.path().join("engine"), root.path().into(), "guest").unwrap();
+    {
+        let mut state = images.state.lock().unwrap();
+        for i in 1..MAX_RECEIPTS {
+            state.tags.insert(Tag::parse(&format!("image{i}")).unwrap(), format!("sha256:{i:064x}"));
+        }
+        state.pending.insert(Tag::parse("pending").unwrap());
+    }
+    let more = BTreeSet::from([Tag::parse("new").unwrap()]);
+    assert!(matches!(images.reserve(more), Err(Error::Denied("image receipt limit reached"))));
+}

@@ -946,9 +946,20 @@ process operation.
 | T, I, E | A guest with the raw socket acts as an independent engine client | **Current ADR-0039 exposure.** The socket gives access to other resources and Docker-shared host files. **Planned.** Remove the guest's engine mount and group 0. Only a separate, networkless sidecar with read-only root, dropped capabilities and no new privileges gets the raw socket. Refuse exposed TCP 2375. |
 | T, D | A UI reconnect starts work during maintenance or revives an obsolete layout | **Implemented in part.** The native core owns lifecycle and explicit preparation. UI relays only attach and recheck the original container ID from committed receipts. A changed ID ends retries. Detach and connection loss revoke pending preparations. Maintenance invalidates start claims after acquiring the target lock. **Planned.** Seal both independent links and pending starts per target with guest acknowledgment or sealed idle inspection (B10). Refuse legacy start and attach. Recreate only at idle with separate versioned volumes, validated copies, journaled receipts and retained archives. |
 | T, E | A session replaces the proxy or reaches the engine while it is down | **Planned.** Install into a private executable volume, verify the hash before each start and mount read-only. Expose only the filtered socket in a read-only guest mount. Require readiness before start, check and repair on adoption, report failure and deny access on loss. |
-| T, E | The proxy and daemon interpret a request differently | Mitigated in the standalone [proxy](../architecture/docker-proxy.md) for modeled v1.45 requests. Reject ambiguous framing, unknown, repeated or mis-cased fields. Serialize typed requests on fresh upstream connections. Relay upgraded attach and exec only. **Planned.** Model classic builds. Terminate h2c on `/grpc` and allow only checked Solve, Status, ListWorkers and required session, FileSync and LLBBridge operations. Reject engine-wide ListenBuildHistory, Prune and DiskUsage calls and the network.host and security.insecure entitlements. |
-| S, I, E | A client reads, modifies or impersonates another workload | Standalone proxy checks private receipts and ownership labels under a lock, resolves full IDs and refuses 64-hex names. It filters lists and events and deletes individual owned resources on prune. A network or volume event without labels uses the receipt ID alone. An external client reusing a volume name can cause a misattributed event. Image reads are shared. **Planned.** Validate Solve exporter names and classic build tags before forwarding, accepting only free names and names pointing to owned images. Use image events only for notices because they lack caller identity. Hold load and import. Image writes currently fail closed. |
-| T, E | A workload gains host privileges or mounts private data | Standalone proxy restricts options, namespaces, devices and capabilities. Require bridge networks and plain local volumes. Rewrite work and socket binds, check receipts for other volume sources in both mount forms. Refuse runtime roots, the WSL subtree and binds below approved writable host paths. B11 questions show the supplied host path and warn that the engine follows symlinks. Only modeled exceptions can go to B11. **Planned.** Provision separate work and socket volumes and a dedicated default bridge per environment and enforce proxy-only access. |
+| T, E | The proxy and daemon interpret a request differently | Mitigated in the standalone [proxy](../architecture/docker-proxy.md) for modeled v1.45 requests. Reject ambiguous framing, unknown, repeated or mis-cased fields. Serialize typed requests on fresh upstream connections. Relay upgraded attach and exec. Reframe tar uploads with explicit lengths. Model classic builds. Terminate h2c on `/grpc` and allow only checked Solve, scoped Status, ListWorkers, Info and required LLBBridge operations. Relay the reverse FileSync, auth and secrets channel on `/session`. Reject engine-wide ListenBuildHistory, Prune and DiskUsage calls and all entitlements, including network.host and security.insecure. |
+| S, I, E | A client reads, modifies or impersonates another workload | Standalone proxy checks private receipts and ownership labels under a lock, resolves full IDs and refuses 64-hex names. It filters lists and events and deletes individual owned resources on prune. A network or volume event without labels uses the receipt ID alone. An external client reusing a volume name can cause a misattributed event. Image reads are shared. Check every Solve exporter, classic tag, pull, named import and tag destination against free names or private name and digest receipts. Inspect results before recording ownership. Require owned sources for tag and deletion. Use image events only for notices because they lack caller identity. Hold load and import. Reserve Docker and OCI archive names before approval and recheck afterward. Restrict platform queries on classic builds and pulls to native values. Dockerfile FROM can independently request another platform. Hold every classic build because a platform pull can replace a shared base tag on both graph-driver and containerd stores. Record the inspected ID after a clean pull. Reject reserved image labels on create, preserve the requested name and verify the resulting image ID before granting ownership, including on recovery. Request removal on a create mismatch. |
+| T, E | A workload gains host privileges or mounts private data | Standalone proxy restricts options, namespaces, devices and capabilities. Scope session shared keys by environment. Prefix the ResolveImageConfig session ID and preserve the client's store ID within that session. Refuse oci.session and oci.store on ResolveSourceMeta and raw LLB sources. Other embedded session references rely on unguessable IDs. Reject cgroup parents, ulimits and shm-size frontend options. Check raw Solve definitions and frontend inputs for cgroup parents, ulimits and sized tmpfs at /dev/shm. This imposes no memory limit. Unsized tmpfs at /dev/shm and sized tmpfs at other unambiguous absolute paths remain allowed. Require bridge networks and plain local volumes. Rewrite work and socket binds, check receipts for other volume sources in both mount forms. Refuse runtime roots, the WSL subtree and binds below approved writable host paths. B11 questions show the supplied host path and warn that the engine follows symlinks. Only modeled exceptions can go to B11. **Planned.** Provision separate work and socket volumes and a dedicated default bridge per environment and enforce proxy-only access. |
+
+**BuildKit access to the default bridge is an accepted risk pending
+operator confirmation.** A default `RUN` on Docker VMM reached an HTTP
+listener on `docker0`. Refusing host networking and isolating workload
+bridges cannot redirect the engine's build network. Forcing offline
+builds would prevent ordinary package downloads.
+
+**Frontend-generated LLB remains a risk pending operator confirmation.**
+A frontend image chosen with `# syntax=` can set cgroup parents, ulimits
+or shared memory overrides in operations sent directly to BuildKit.
+Only client-supplied definitions cross the proxy.
 
 On Windows with WSL 2, Docker Desktop has no File sharing list. A client
 holding the socket can bind-mount from any Windows drive and from WSL
@@ -1024,9 +1035,15 @@ own work and carry no authority to operate the host or other targets.
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |
-| S, E | Guest code supplies an approval or misrepresents an exception | Standalone proxy checks the control peer UID on a private tmpfs socket outside the shared directory and supplies its own field descriptions, image, target, command and environment ID. **Planned.** Native exec connection and display independent of guest UI and control. |
+| S, E | Guest code supplies an approval or misrepresents an exception | Standalone proxy checks the control peer UID on a private tmpfs socket outside the shared directory and supplies its own field descriptions, image, target, command and environment ID. Archive questions include size, digest and normalized destinations. A foreign name blocks admission. Loads require manifest.json, forbid repositories and warn about embedded tag replacement. Every classic build requires approval with a warning that the build may replace image tags other clients use. **Planned.** Native exec connection and display independent of guest UI and control. |
 | T, R | An answer authorizes different bytes or a later retry | Standalone proxy binds the answer to the listing link, random ID and deadline, revalidates the prepared request and consumes approval once. No retry grant. **Planned.** Change Codex and headless guard hooks to explain only. Interactive Claude retains its own CLI prompt. |
 | D | Questions accumulate or survive a disconnect | Standalone proxy admits one hold per environment with a five-second interval, a 55-second deadline and per-peer-UID denial backoff up to five minutes. Denial, expiry, process exit or loss of the client or claiming link cancels it. **Planned.** Native link lifetime and recovery. |
+
+B11 does not prompt for the default build network. Access from
+BuildKit to services on `docker0` is an accepted risk pending operator
+confirmation, in the same class as `host.docker.internal` (B8).
+Build operations generated by a frontend inside the engine are also
+outside the approval path, pending operator confirmation (B8).
 
 ## 5. MCP authorization matrix
 
@@ -1310,6 +1327,12 @@ interfaces and workloads
 returning under restart policies. The driver must detect and refuse
 Docker Desktop's exposed TCP 2375 setting. Independent engine clients
 still control the resources and can race management operations (B8).
+BuildKit access to the default bridge is an accepted risk pending
+operator confirmation (B8, B11). Frontend-generated operations can also
+set resource overrides inside the engine, pending operator confirmation.
+The engine has no atomic check-and-set for image tags. Another client
+can move a checked name while a build or image operation is in progress,
+including between pull completion and receipt inspection.
 The Library lock cannot exclude an external writer between the final
 comparison and replacement (B5).
 

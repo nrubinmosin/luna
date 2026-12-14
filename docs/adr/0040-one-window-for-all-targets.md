@@ -224,15 +224,19 @@ status and fail closed on proxy loss. Apply these rules to all clients.
   `VolumesFrom`. Unknown options are refused outright.
 
 Use the engine's BuildKit without an extra builder. Terminate h2c on
-`/grpc` and forward only checked `Control.Solve`, `Status`, `ListWorkers`
-and required session, FileSync and LLBBridge operations. Reject engine-wide
+`/grpc`. Forward only checked `Control.Solve`, `Status`, `ListWorkers`,
+`Info` and required LLBBridge operations. Relay FileSync, auth
+and secrets on the reverse `/session` connection. The Docker driver
+uses unversioned paths for both h2c upgrades. Reject engine-wide
 calls including `ListenBuildHistory`, `Prune` and `DiskUsage`. Refuse
 `network.host` and `security.insecure` entitlements. Validate all Solve
 exporter names and classic builder tags before forwarding. Each must
 be free or point to an owned image. An independent client can race that
 check. Use image events only for notices. They lack caller identity and
 the engine offers no conditional restore, so undoing a tag change could
-overwrite another client's work.
+overwrite another client's work. Hold every classic build. A Dockerfile
+can select a different base platform independently of the query and
+replace a shared tag on both graph-driver and containerd stores.
 
 For exceptions the proxy holds one request per environment with a rate
 limit and 55-second deadline. Python SDK 7.2.0 disconnected at 60 seconds
@@ -310,6 +314,20 @@ published ports on all interfaces and workloads returning under restart policies
 Exposure on TCP 2375 precludes use. Independent engine clients retain the
 management races in the [threat model](../security/threat-model.md#8-accepted-risks).
 
+**BuildKit access to the default bridge is an accepted risk pending
+operator confirmation.** A default `RUN` on Docker VMM reached a
+listener on `docker0` over HTTP. Like `host.docker.internal`, this
+exposes services outside the environment's workload network even when
+`network.host` is refused. The engine driver cannot redirect builds to
+the environment bridge. Disabling networking would break ordinary
+builds that download packages.
+
+**Frontend-generated build operations remain a risk pending operator
+confirmation.** Check cgroup parents, ulimits and shared memory
+overrides in client-supplied build definitions. A frontend selected
+by `# syntax=` can still send these settings directly to BuildKit
+inside the engine.
+
 ## Later
 
 On Docker VMM (Desktop 4.102.0, Engine 29.10.1), directory and file
@@ -318,6 +336,8 @@ checked containment again at restart. No escape was observed in 600
 racing starts. The boundary is the whole volume. A privileged workload
 can remount a read-only mount. Read-only executable installation, socket
 directory sharing, unprivileged Ryuk 0.12.0 and engine BuildKit worked in
-the experiments. Repeat the measurements on WSL 2. Require integrated
-startup, recovery, proxy and acceptance tests on both backends with both
-providers. Track implementation in the [proxy model](../architecture/docker-proxy.md).
+the experiments. Through the standalone proxy, buildx 0.39.1 and
+Compose 5.8.1 built scratch images. The proxy refused a foreign tag,
+host networking and build history. Repeat the measurements on WSL 2.
+Require integrated startup, recovery, proxy and acceptance tests on
+both backends with both providers. Track implementation in the [proxy model](../architecture/docker-proxy.md).

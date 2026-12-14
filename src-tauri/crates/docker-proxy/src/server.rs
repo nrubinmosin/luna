@@ -84,6 +84,9 @@ pub fn strict<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     if bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
         return deny("expected JSON object");
     }
+    unique_json(bytes)
+}
+pub fn unique_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice::<Unique>(bytes)?;
     Ok(serde_json::from_slice(bytes)?)
 }
@@ -137,7 +140,29 @@ fn accept(listener: UnixListener, proxy: Arc<Proxy>, private: bool) {
 
 pub fn exchange(stream: UnixStream, proxy: &Proxy) {
     let mut client = BufReader::new(stream);
-    match wire::Request::read(&mut client).and_then(|req| proxy.dispatch(&mut client, req)) {
+    let request = wire::Request::read(&mut client);
+    if let Ok(req) = &request
+        && matches!(req.path.as_str(), "/grpc" | "/session")
+    {
+        match wire::Response::h2c(&proxy.engine, req, &proxy.images.prefix, &proxy.config.environment) {
+            Ok(response) if req.path == "/session" => {
+                let _ = response.relay(client);
+            }
+            Ok(response) => match response.into_h2(client.get_mut()) {
+                Ok(upstream) => {
+                    let _ = crate::grpc::run(client, upstream, proxy.images.clone());
+                }
+                Err(_) => {
+                    let _ = wire::error_response(client.get_mut(), 502);
+                }
+            },
+            Err(_) => {
+                let _ = wire::error_response(client.get_mut(), 403);
+            }
+        }
+        return;
+    }
+    match request.and_then(|req| proxy.dispatch(&mut client, req)) {
         Ok(Some(response)) => {
             let _ = response.relay(client);
         }
@@ -168,6 +193,13 @@ pub fn run() -> io::Result<()> {
     let control = listen(Path::new("/control/control.sock"), None)?;
     let socket = listen(Path::new("/shared/docker.sock"), Some(proxy.config.gid))?;
     proxy.reconcile().map_err(|_| io::Error::other("receipt reconciliation failed"))?;
+    let events = proxy.clone();
+    std::thread::Builder::new().spawn(move || {
+        loop {
+            let _ = events.images.watch(&events.control);
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    })?;
     let worker = proxy.clone();
     std::thread::Builder::new().spawn(move || accept(control, worker, true))?;
     let worker = proxy.clone();

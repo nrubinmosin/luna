@@ -20,6 +20,7 @@ const INTERVAL: Duration = Duration::from_secs(5);
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     List {},
+    Notices {},
     Approve { id: String },
     Deny { id: String },
 }
@@ -63,6 +64,7 @@ struct Hold {
 struct State {
     held: Option<Hold>,
     last: Option<Instant>,
+    notices: std::collections::VecDeque<String>,
     denied: std::collections::BTreeMap<u32, (Instant, Duration)>,
 }
 #[derive(Default)]
@@ -168,10 +170,26 @@ impl Control {
         result
     }
 
+    pub fn notice(&self, text: String) {
+        let mut state = self.0.lock().unwrap();
+        if state.notices.len() >= 16 {
+            state.notices.pop_front();
+        }
+        state.notices.push_back(text);
+    }
     fn handle(&self, link: u128, command: Command) -> Result<Vec<u8>> {
         let mut state = self.0.lock().unwrap();
         let mut answer = Answer { version: 1, held: None, accepted: false };
         match command {
+            Command::Notices {} => {
+                let mut line = serde_json::to_vec(&serde_json::json!({"version":1,"accepted":true,"notices":state.notices}))?;
+                line.push(b'\n');
+                if line.len() > REPLY_LIMIT {
+                    return deny("too many notices");
+                }
+                state.notices.clear();
+                return Ok(line);
+            }
             Command::List {} => {
                 answer.accepted = true;
                 if let Some(h) = state.held.as_mut().filter(|h| Instant::now() < h.deadline && h.link.is_none_or(|owner| owner == link)) {
@@ -305,6 +323,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn notices_are_bounded_and_do_not_claim_holds() {
+        let c = Arc::new(Control::default());
+        let (_client, handle, id) = pending(&c);
+        for i in 0..20 {
+            c.notice(i.to_string())
+        }
+        let drain = || serde_json::from_slice::<serde_json::Value>(&c.handle(51, Command::Notices {}).unwrap()).unwrap();
+        let reply = drain();
+        assert_eq!(reply["notices"].as_array().unwrap().len(), 16);
+        assert_eq!(reply["notices"][0], "4");
+        assert_eq!(drain()["notices"], serde_json::json!([]));
+        c.handle(42, Command::Approve { id }).unwrap();
+        handle.join().unwrap().unwrap()
+    }
     #[test]
     fn backoff_is_per_uid_and_resets() {
         let mut state = State::default();

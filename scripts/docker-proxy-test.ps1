@@ -78,7 +78,7 @@ done
 test "$ready" = 1
 exec timeout 60 docker create --cap-add NET_BIND_SERVICE --pull=never --label luna.test=w13a --label "luna.test.run=$RUN" --name "$RUN-held" --entrypoint /bin/true "$IMAGE"
 '@
-    $caller = Invoke-Engine run -d @labels --network none --user 1000:1000 @connection -e "RUN=$run" -e "IMAGE=$client" --entrypoint /bin/bash $client -c $request
+    $caller = Invoke-Engine run -d @labels --network none --user 1000:1000 @connection -e "RUN=$run" -e "IMAGE=$toolchain" --entrypoint /bin/bash $client -c $request
     $approve = ConvertTo-BashScript @'
 import json, socket, sys, time
 peer = socket.socket(socket.AF_UNIX)
@@ -108,7 +108,7 @@ for i in range(80):
 else:
     raise RuntimeError("no hold")
 '@
-    Invoke-Engine exec $proxy timeout 45 python3 -c $approve $run $client
+    Invoke-Engine exec $proxy timeout 45 python3 -c $approve $run $toolchain
     if ((Invoke-Engine wait $caller) -ne '0') {
         Invoke-Engine logs $caller
         throw 'Approved create failed'
@@ -127,10 +127,14 @@ docker version | tee /tmp/version
 grep -F '1.45 (minimum version 1.45)' /tmp/version
 docker compose version
 labels=(--label luna.test=w13a --label luna.test.run="$RUN")
+if docker create "${labels[@]}" --pull=never "$RESERVED" /bin/true >/tmp/error 2>&1; then exit 1; fi
+grep -F 'reserved image label' /tmp/error
 base=(--pull=never --entrypoint /bin/sh "$IMAGE")
 docker run --rm "${labels[@]}" "${base[@]}" -c 'echo attached' | grep -Fx attached
 docker run -d --name "$RUN-app" "${labels[@]}" "${base[@]}" -c 'echo launched; sleep 180'
 docker ps --format '{{.Names}}' | grep -Fx "$RUN-app"
+test "$(docker inspect -f '{{.Config.Image}}' "$RUN-app")" = "$IMAGE"
+docker ps --format '{{.Image}}' | grep -Fx "$IMAGE"
 test "$(docker ps -a -q | wc -l)" = 1
 for i in {1..30}; do
     if timeout 2 docker logs "$RUN-app" | grep -q launched; then break; fi
@@ -193,7 +197,7 @@ for option in --privileged --volume=/outside:/outside; do
     sleep 4
 done
 '@
-    Invoke-Engine run --rm @labels --network $network --user 1000:1000 -e "RUN=$run" -e "IMAGE=$client" -e "RYUK=$ryuk" `
+    Invoke-Engine run --rm @labels --network $network --user 1000:1000 -e "RUN=$run" -e "IMAGE=$toolchain" -e "RYUK=$ryuk" -e "RESERVED=$client" `
         @connection -v "${work}:/work" --entrypoint /usr/bin/timeout $client 180 /bin/bash -c $case
     if ((Invoke-Engine ps -aq @filter --filter "label=w13a.ryuk=$run")) {
         throw 'Ryuk left the target container on the engine.'

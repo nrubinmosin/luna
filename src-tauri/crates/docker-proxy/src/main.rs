@@ -1,11 +1,19 @@
 #[cfg(target_os = "linux")]
+mod archive;
+#[cfg(target_os = "linux")]
 mod control;
+#[cfg(target_os = "linux")]
+mod grpc;
+#[cfg(target_os = "linux")]
+mod images;
 #[cfg(target_os = "linux")]
 mod model;
 #[cfg(target_os = "linux")]
 mod proxy;
 #[cfg(target_os = "linux")]
 mod server;
+#[cfg(target_os = "linux")]
+mod solve;
 #[cfg(target_os = "linux")]
 mod wire;
 #[cfg(target_os = "linux")]

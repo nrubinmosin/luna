@@ -71,6 +71,8 @@ pub struct Receipts {
     #[serde(default)]
     pending_at: BTreeMap<String, u64>,
     #[serde(default)]
+    pending_images: BTreeMap<String, String>,
+    #[serde(default)]
     exec_at: BTreeMap<String, u64>,
     #[serde(default)]
     pub writable: BTreeSet<String>,
@@ -79,7 +81,8 @@ pub struct Proxy {
     pub config: Config,
     pub control: Control,
     pub work: PathBuf,
-    engine: PathBuf,
+    pub images: std::sync::Arc<crate::images::Images>,
+    pub engine: PathBuf,
     private: PathBuf,
     receipts: Mutex<Receipts>,
     buffered: AtomicUsize,
@@ -102,6 +105,16 @@ fn output(client: &mut Reader, (status, body): (u16, Value)) -> Result<Option<Re
 }
 fn not_found<T>() -> Result<T> {
     Err(Error::Missing)
+}
+
+pub fn save_file(private: &std::path::Path, name: &str, state: &impl Serialize) -> Result<()> {
+    let path = private.join(format!("{name}.new"));
+    let mut file = OpenOptions::new().mode(0o600).custom_flags(libc::O_NOFOLLOW).write(true).truncate(true).create(true).open(&path)?;
+    file.write_all(&serde_json::to_vec(state)?)?;
+    file.sync_all()?;
+    fs::rename(path, private.join(format!("{name}.json")))?;
+    fs::File::open(private)?.sync_all()?;
+    Ok(())
 }
 
 impl Proxy {
@@ -130,6 +143,7 @@ impl Proxy {
             return Err(io::Error::other("wrong environment"));
         }
         Ok(Self {
+            images: crate::images::Images::new(engine.clone(), private.clone(), &config.environment)?,
             config,
             engine,
             private,
@@ -140,13 +154,7 @@ impl Proxy {
         })
     }
     fn save(&self, state: &Receipts) -> Result<()> {
-        let path = self.private.join("receipts.new");
-        let mut file = OpenOptions::new().mode(0o600).custom_flags(libc::O_NOFOLLOW).write(true).truncate(true).create(true).open(&path)?;
-        file.write_all(&serde_json::to_vec(state)?)?;
-        file.sync_all()?;
-        fs::rename(path, self.private.join("receipts.json"))?;
-        fs::File::open(&self.private)?.sync_all()?;
-        Ok(())
+        save_file(&self.private, "receipts", state)
     }
     pub fn reserved(&self, v: &str) -> bool {
         v == self.config.work_volume || v == self.config.socket_volume || self.config.private_volumes.iter().any(|p| p == v)
@@ -323,11 +331,18 @@ impl Proxy {
                 serde_json::to_value(e)?
             }
         };
-        if !risks.is_empty() {
+        let mut expected_image = None;
+        if !risks.is_empty() || path == "/containers/create" {
             drop(r);
-            self.control.hold(client, &self.config.environment, risks, details)?;
+            if !risks.is_empty() {
+                self.control.hold(client, &self.config.environment, risks, details)?;
+            }
+            if path == "/containers/create" {
+                let source = body["Image"].as_str().ok_or(Error::Denied("missing image"))?;
+                expected_image = Some(self.images.container_image(source)?);
+            }
             r = self.receipts.lock().unwrap();
-            // The name might have moved while a question was on screen.
+            // Names might have moved during approval or image inspection.
             if let Some(key) = &exec {
                 if self.container(key, &r)? != *key {
                     return not_found();
@@ -343,30 +358,44 @@ impl Proxy {
         }
         // Persist a single-use creation stamp before sending. A timeout
         // can lose the response even though the engine created the object.
-        let stamp = if path == "/containers/create" {
+        if let Some(image) = &expected_image {
             if r.pending.len() >= MAX_PENDING {
                 return deny("too many pending creates");
             }
             let prepared: model::Create = serde_json::from_value(body.clone())?;
             prepared.materialize(self, &mut r)?;
+            r.pending_images.insert(stamp.clone(), image.clone());
             r.pending.insert(stamp.clone());
             r.pending_at.insert(stamp.clone(), now());
             self.save(&r)?;
-            Some(stamp)
-        } else {
-            None
-        };
+        }
         if exec.is_some() && r.execs.len() >= MAX_EXECS {
             return deny("too many pending execs");
         }
         let result = Response::json(&self.engine, "POST", &req.target(&path), &body)?;
-        if let Some(stamp) = stamp
+        if let Some(expected) = expected_image
             && result.0 < 500
         {
             r.pending.remove(&stamp);
             r.pending_at.remove(&stamp);
+            r.pending_images.remove(&stamp);
             if result.0 != 201 {
                 self.save(&r)?
+            } else {
+                // Preserve Config.Image for ps and Compose. No list or event
+                // can claim the new ID while the check is outstanding.
+                let key = id(&result.1)?;
+                drop(r);
+                let actual = self.get(&format!("/containers/{key}/json"));
+                if !matches!(actual,Ok(ref v) if v["Id"]==key && v["Image"]==expected) {
+                    let cleanup = Response::json(&self.engine, "DELETE", &format!("/containers/{key}?force=1&v=1"), &Value::Null);
+                    self.save(&self.receipts.lock().unwrap())?;
+                    if !matches!(cleanup, Ok((204 | 404, _))) {
+                        return Err(Error::Engine);
+                    }
+                    return deny("container image changed during creation");
+                }
+                r = self.receipts.lock().unwrap();
             }
         }
         if result.0 == 201 {
@@ -395,6 +424,19 @@ impl Proxy {
         let method = req.method.as_str();
         let route = (method, parts.as_slice());
         match route {
+            ("POST", ["build"] | ["images", "load" | "create"]) => {
+                let (response, operation) = self.images.begin(&req, client, &self.control, &self.config)?;
+                drop(permit);
+                drop(req);
+                operation.stream(response, client.get_mut());
+                return Ok(None);
+            }
+            ("POST", ["images", middle @ .., "tag"]) if !middle.is_empty() => {
+                return output(client, self.images.tag(&req, &middle.join("/"))?);
+            }
+            ("DELETE", ["images", middle @ ..]) if !middle.is_empty() => {
+                return output(client, self.images.remove(&req, &middle.join("/"))?);
+            }
             ("GET", ["events"]) => {
                 req.check(&["since", "until", "filters"], false, false)?;
                 let response = Response::open(&self.engine, method, &req.target("/events"), &[], false)?;
@@ -597,6 +639,7 @@ impl Receipts {
             time.saturating_sub(*at) < GRACE
         });
         self.pending_at.retain(|key, _| self.pending.contains(key));
+        self.pending_images.retain(|key, _| self.pending.contains(key));
         self.execs.retain(|key, _| {
             let at = self.exec_at.entry(key.clone()).or_insert_with(|| {
                 changed = true;
@@ -619,13 +662,15 @@ impl Receipts {
         }
     }
 
-    fn recover(&mut self, key: &str, labels: &Value) -> bool {
+    fn recover(&mut self, key: &str, labels: &Value, image: Option<&str>) -> bool {
         if hex_id(key)
             && labels[OWNER] == self.environment
             && let Some(stamp) = labels[STAMP].as_str()
+            && self.pending_images.get(stamp).is_none_or(|expected| Some(expected.as_str()) == image)
             && self.pending.remove(stamp)
         {
             self.pending_at.remove(stamp);
+            self.pending_images.remove(stamp);
             self.containers.insert(key.to_owned());
             return true;
         }
@@ -636,7 +681,7 @@ impl Receipts {
         let mut changed = false;
         for row in rows {
             if let Some(key) = row["Id"].as_str() {
-                changed |= self.recover(key, &row["Labels"])
+                changed |= self.recover(key, &row["Labels"], row["ImageID"].as_str())
             }
         }
         changed
@@ -665,11 +710,25 @@ impl Proxy {
         let mut r = self.receipts.lock().unwrap();
         let actor = &event["Actor"];
         if event["Type"] == "container"
-            && let Some(key) = actor["ID"].as_str()
-            && r.recover(key, &actor["Attributes"])
-            && self.save(&r).is_err()
+            && let Some(key) = actor["ID"].as_str().filter(|s| hex_id(s))
+            && let Some(stamp) = actor["Attributes"][STAMP].as_str()
+            && r.pending.contains(stamp)
         {
-            return false;
+            // Events have no trustworthy image ID. For lost replies the
+            // pending stamp must also match the originally inspected image.
+            let mut image = None;
+            if r.pending_images.contains_key(stamp) {
+                drop(r);
+                let Ok(v) = self.get(&format!("/containers/{key}/json")) else { return false };
+                if v["Id"] != key || v["Config"]["Labels"][STAMP] != stamp {
+                    return false;
+                }
+                image = v["Image"].as_str().map(str::to_owned);
+                r = self.receipts.lock().unwrap();
+            }
+            if r.recover(key, &actor["Attributes"], image.as_deref()) && self.save(&r).is_err() {
+                return false;
+            }
         }
         r.shows(event)
     }
@@ -745,7 +804,7 @@ impl Proxy {
         if kind == "containers" {
             query.push(("all".into(), "1".into()))
         }
-        let list = Request { method: "GET".into(), path: path.into(), query, body: vec![], upgrade: false };
+        let list = Request { method: "GET".into(), path: path.into(), query, body: vec![], upgrade: false, session: vec![], _upload: None };
         let mut r = self.receipts.lock().unwrap();
         let data = self.list(&list, &mut r)?;
         let values = if kind == "volumes" { &data["Volumes"] } else { &data };
@@ -820,6 +879,49 @@ mod tests {
             super::super::server::exchange(server, &proxy);
         });
     }
+    #[test]
+    fn image_checks_release_the_lock_and_withhold_ownership_until_verified() {
+        use std::{
+            io::{BufRead, Read},
+            os::unix::net::{UnixListener, UnixStream},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let config=strict(br#"{"environment":"guest","default_network":"guest-net","gid":1000,"control_uid":1001,"guest_work":"/work","work_volume":"work","socket_volume":"ipc","private_volumes":["state"]}"#).unwrap();
+        let socket = root.path().join("engine");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let proxy = Proxy::new(config, socket, root.path().into(), root.path().into()).unwrap();
+        let key = "d".repeat(64);
+        let image = format!("sha256:{}", "a".repeat(64));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for (status, reply) in
+                    [(200, json!({"Id":image,"Config":null})), (201, json!({"Id":key})), (200, json!({"Id":key,"Image":image}))]
+                {
+                    let mut reader = Reader::new(listener.accept().unwrap().0);
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut head).unwrap(), 0)
+                    }
+                    if status == 200 {
+                        assert!(head.starts_with("GET "));
+                        let state = proxy.receipts.try_lock().unwrap();
+                        assert!(state.pending.is_empty() && state.containers.is_empty());
+                    } else {
+                        let size = head.lines().find_map(|s| s.strip_prefix("Content-Length: ")).unwrap().parse::<usize>().unwrap();
+                        reader.read_exact(&mut vec![0; size]).unwrap();
+                    }
+                    wire::reply(reader.get_mut(), status, reply.to_string().as_bytes()).unwrap();
+                }
+            });
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client
+                .write_all(b"POST /v1.45/containers/create HTTP/1.1\r\nHost: test\r\nContent-Length: 13\r\n\r\n{\"Image\":\"i\"}")
+                .unwrap();
+            super::super::server::exchange(server, &proxy);
+        });
+        assert!(proxy.receipts.lock().unwrap().containers.contains(&key));
+    }
+
     #[test]
     fn pending_and_never_started_receipts_expire() {
         let mut r = Receipts::default();
