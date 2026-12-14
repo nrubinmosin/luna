@@ -774,6 +774,33 @@ fn exact_replay_preserves_history(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn codex_reflow_on_both_reattach_resizes_leaves_one_copy(cx: &mut TestAppContext) {
+    let mut p = open_with(cx, Provider::Codex, LinkState::Up, demo::attached("", 1));
+    let rows = p.screen().len();
+    let mut text = format!("history{}old", "\r\n".repeat(rows));
+    let cut = text.len();
+    p.reattach(demo::attached_at(&text, 7, cut as u64, ""));
+    let sizes = p.resizes();
+    let nudges = &sizes[sizes.len() - 2..];
+    assert_eq!(nudges[0]["rows"], rows - 1);
+    assert_eq!(nudges[1]["rows"], rows);
+    for (size, frame) in nudges.iter().zip(["short", "full"]) {
+        let height = size["rows"].as_u64().unwrap() as usize;
+        let repaint = format!("\x1b[2J\x1b[3J\x1b[Hhistory{}{frame}", "\r\n".repeat(height));
+        p.output(repaint.as_bytes());
+        text.push_str(&repaint);
+    }
+    assert_eq!(p.history(), ["history"]);
+    assert_eq!(p.screen().join(""), "full");
+
+    let mut next = demo::attached_at(&text, 7, text.len() as u64, "");
+    next["parts"] = json!([{"end": cut, "cols": 80, "rows": rows}, {"end": text.len(), "cols": 80, "rows": rows}]);
+    p.reattach(next);
+    assert_eq!(p.history(), ["history"]);
+    assert!(p.screen().iter().all(String::is_empty));
+}
+
+#[gpui::test]
 fn each_repaint_starts_at_a_blank_viewport_in_the_next_snapshot(cx: &mut TestAppContext) {
     let mut p = open_with(cx, Provider::Codex, LinkState::Up, demo::attached("", 1));
     let mut text = "A\r\nB\r\nC\r\nD".to_owned();

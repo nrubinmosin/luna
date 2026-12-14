@@ -1358,10 +1358,16 @@ already runs reattaches to it. The pane goes through
   `parts`, replay uses the current pane size and cannot reproduce earlier
   local clears. The parser restores the session's modes. To request a
   repaint the pane makes the PTY one row shorter, then restores its
-  current size 60 ms later. From a core that
-  numbers its output (`replay_at`), the answer carries the offset the
-  backlog ends at (`backlogEnd`) and the modes as of there (`modes`), and
-  the output from that offset on goes after the modes exactly
+  current size 60 ms later. If the host refuses the first resize, the
+  next accepted size carries the pending reattach acknowledgment. Ending
+  the session or binding a new relay drops that acknowledgment.
+  A program that repaints the primary screen with ED 2 on both resizes
+  can leave the first, shorter frame in history. Claude Code draws on
+  the alternate screen. Codex's inline resize reflow purges history
+  with ED 3 and redraws the transcript.
+  From a core that numbers its output (`replay_at`), the answer carries
+  the offset the backlog ends at (`backlogEnd`) and the modes as of there
+  (`modes`). The output from that offset on goes after the modes exactly
   (`Parser::attach_at`): a chunk held before the answer or come after it is
   dropped where the backlog has it, cut where it crosses the backlog's end,
   and parsed live after that, so nothing shows twice, nothing is missed and
@@ -2346,10 +2352,11 @@ and dropped, a bitmap per CLI, SGR mouse with overlapping buttons, selection
 and copy, the wheel and the scrollback, the IME, the size in cells and
 pixels and a size refused, a fresh start, a reattach and what came during
 it, an exact reattach by offsets (overlap cut, the tail and its query taken
-  once, an escape cut by the backlog finished), history across repeated
-  repaints (ED 2 and ED 3), alternate screens and a trimmed entry, older
-  fullscreen sessions, viewport cuts across wide characters, a change in
-  pane dimensions during replay and restored modes, output missed after the
+once, an escape cut by the backlog finished), history across repeated
+repaints (including Codex reflow on both resizes), a refused nudge
+retried on the same attachment, alternate screens and a trimmed entry, older
+fullscreen sessions, viewport cuts across wide characters, a change in
+pane dimensions during replay and restored modes, output missed after the
 backlog, a reattach past its bound, failed, or answered late, a core replaced
 between two states and the core's start-over, the exit and refused input,
 the wait for the core, focus reports, color queries and the reply lane,

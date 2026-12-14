@@ -362,7 +362,11 @@ configuration writes.
   the generation and offset on its repaint nudge (`resize_session`), so
   only a completed reattach contributes a previous viewport clear. The
   core reports up to 128 previous cuts still inside the retained text,
-  plus the current snapshot. Sizes between reattaches are not recorded.
+  plus the current snapshot. It filters cuts by raw byte offset before
+  replacing invalid UTF-8. Trimming keeps a split character whole. When
+  a cut falls out of the list, pane replay skips the stretch ending there
+  and starts on the screen active at that cut. The core's other readers
+  keep their full buffer. Sizes between reattaches are not recorded.
   A fresh session answers `backlogEnd: 0`.
   Everything sent before the backlog was taken is in it, everything after
   carries an offset at or past its end, so the native window's terminal takes

@@ -44,6 +44,9 @@ pub struct Io {
     /// The size the pane last laid out at, and the last one the host took.
     size: Cell<Option<PtySize>>,
     sent: Cell<Option<PtySize>>,
+    /// Generation and backlog end cleared by this attachment. A refused
+    /// nudge leaves them for the next resize the host accepts.
+    pending_reattach: Cell<Option<[u64; 2]>>,
     /// Told when a size was refused: the pane calls `flush_size` a moment later.
     retry: UnboundedSender<Option<u64>>,
     /// A divider is being dragged (`hold`), and when a size last went since.
@@ -60,6 +63,7 @@ impl Io {
             typing: Cell::new(false),
             size: Cell::new(None),
             sent: Cell::new(None),
+            pending_reattach: Cell::new(None),
             retry,
             held: Cell::new(false),
             held_sent: Cell::new(None),
@@ -67,6 +71,7 @@ impl Io {
     }
 
     pub fn bind(&self, host: Attachment) {
+        self.pending_reattach.set(None);
         *self.host.borrow_mut() = host;
     }
 
@@ -85,6 +90,7 @@ impl Io {
         } else {
             // A session started again is told its size afresh.
             self.sent.set(None);
+            self.pending_reattach.set(None);
         }
     }
 
@@ -188,11 +194,17 @@ impl Io {
             "pixelWidth": size.width,
             "pixelHeight": size.height,
         });
-        if let Some(snapshot) = reattach {
+        if reattach.is_some() {
+            self.pending_reattach.set(reattach);
+        }
+        if let Some(snapshot) = self.pending_reattach.get() {
             args["reattach"] = json!(snapshot);
         }
         match self.host.borrow().send(cmd::RESIZE_SESSION, args) {
-            Ok(()) => self.sent.set(Some(size)),
+            Ok(()) => {
+                self.sent.set(Some(size));
+                self.pending_reattach.set(None);
+            }
             Err(e) => {
                 log::warn!("resize_session: {e}");
                 // Whatever went before, the host does not have this one.
@@ -209,6 +221,46 @@ impl Io {
 mod tests {
     use super::*;
     use crate::demo::FakeHost;
+
+    #[test]
+    fn refused_reattach_goes_once_with_the_next_accepted_size_in_the_same_attachment() {
+        let host = FakeHost::new();
+        host.reconnect(1);
+        let h: std::sync::Arc<dyn crate::host::Host> = host.clone();
+        let (retry, _asked) = futures::channel::mpsc::unbounded();
+        let io = Io::new(Attachment::capture(&h), "c".into(), retry);
+        let full = PtySize { cols: 80, rows: 24, ..Default::default() };
+        let short = PtySize { rows: 23, ..full };
+        io.resize(full, Instant::now());
+        io.set_live(true);
+        let sent = || host.sends_of(cmd::RESIZE_SESSION).last().unwrap()["reattach"].clone();
+
+        host.refuse(cmd::RESIZE_SESSION, 1);
+        io.send_size(short, Some([7, 100]));
+        io.retry_size(Instant::now());
+        assert_eq!(sent(), json!([7, 100]));
+        io.send_size(full, None);
+        assert!(sent().is_null());
+
+        host.refuse(cmd::RESIZE_SESSION, 2);
+        io.send_size(short, Some([7, 200]));
+        io.retry_size(Instant::now());
+        io.send_size(full, None);
+        assert_eq!(sent(), json!([7, 200]));
+
+        host.refuse(cmd::RESIZE_SESSION, 1);
+        io.send_size(short, Some([7, 300]));
+        io.set_live(false);
+        io.set_live(true);
+        assert!(sent().is_null(), "a new generation on the same relay");
+
+        host.refuse(cmd::RESIZE_SESSION, 1);
+        io.send_size(short, Some([8, 400]));
+        host.reconnect(2);
+        io.bind(Attachment::capture(&h));
+        io.retry_size(Instant::now());
+        assert!(sent().is_null(), "a replacement relay");
+    }
 
     /// While held, a size refused and tried again keeps to `HELD_GAP` as a
     /// new one does; let go, the pane's size goes at once.
