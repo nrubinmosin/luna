@@ -668,14 +668,14 @@ pub(super) fn note_left(e: &mut Entry, read: Option<Vec<(crate::procs::ProcRead,
     changed
 }
 
-/// Every helper's record, for the board power/ follows: between turns what
-/// its turns left is read afresh from its job first. Each read lapses the
-/// openings the window never settled too.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub fn lives() -> Vec<(String, crate::activity::Life)> {
     lives_on(&Default::default())
 }
 
+/// Every helper's record, for the board power/ follows: between turns what
+/// its turns left is read afresh from its job first. Each read lapses the
+/// openings the window never settled too.
 pub(crate) fn lives_on(desktop: &crate::procs::Desktop) -> Vec<(String, crate::activity::Life)> {
     lapse_openings(std::time::Instant::now());
     let mut moved = false;
