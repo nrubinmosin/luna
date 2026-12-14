@@ -2,9 +2,9 @@
 //! guest frame can select a target, an executable, or a Docker resource.
 
 use super::{panels, state_file, NativeHost, Outputs, Writer};
-use crate::corelink::{self, GuestLink, ATTACHING, GUEST_PREPARE};
+use crate::corelink::{self, coordinate, GuestLink, ATTACHING};
 use crate::environments::driver::lifecycle::{self, Action};
-use crate::environments::{artifact, driver::Driver, image, update as maintenance, EnvironmentId, EnvironmentName, ImageDescriptor};
+use crate::environments::{coordinator::Operation, image, update as maintenance, EnvironmentId, EnvironmentName};
 use luna_window::{event, Mailbox};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,7 +22,7 @@ struct Selected {
 
 static SELECTED: Mutex<Selected> = Mutex::new(Selected { target: CoreTarget::ThisPc, generation: 0, guest: None, outputs: None });
 static INBOX: OnceLock<Mailbox> = OnceLock::new();
-static PROGRESS: Mutex<Option<(u64, EnvironmentId, maintenance::Progress)>> = Mutex::new(None);
+static MAINTAINING: Mutex<Vec<EnvironmentId>> = Mutex::new(Vec::new());
 /// Serializes a switch with native-only actions that have passed dispatch.
 pub(super) static ACTION: Mutex<()> = Mutex::new(());
 pub(super) static WRITES: Mutex<()> = Mutex::new(());
@@ -119,21 +119,6 @@ fn lifecycle_rejects_stale_requests_and_the_selected_target_even_without_a_link(
 }
 
 #[test]
-fn lifecycle_clears_only_the_guest_workspace() {
-    let dir = tempfile::tempdir().unwrap();
-    let id = EnvironmentId::try_from("b".repeat(32)).unwrap();
-    let window = dir.path().join(state_file::DIR);
-    let guest = window.join(format!("environment-{}", id.as_str()));
-    std::fs::create_dir_all(guest.join("window")).unwrap();
-    std::fs::write(window.join("chats.json"), "native").unwrap();
-    std::fs::write(guest.join("window/chats.json"), "guest").unwrap();
-    clear_workspace(dir.path(), &id).unwrap();
-    assert!(!guest.exists());
-    assert!(window.join("chats.json").exists());
-    clear_workspace(dir.path(), &id).unwrap();
-}
-
-#[test]
 fn keyless_environment_dispatch_refuses_every_command_before_admission() {
     // Neither malformed arguments nor a stale generation can reach the
     // handlers. Listing would otherwise try the registry or platform probe.
@@ -162,113 +147,35 @@ fn keyless_environment_dispatch_refuses_every_command_before_admission() {
 }
 
 fn list(args: Value) -> Result<Value, String> {
-    // A snapshot, an engine check and the image channel have separate
-    // deadlines. The window publishes each local result before asking for the offer.
-    let checking = args["checkStatus"] == true;
-    let probe = checking.then(Driver::probe).and_then(Result::ok);
-    let available = probe.is_some() || (!checking && cfg!(luna_test));
-    let mut rows = Driver::update_rows(probe.as_ref(), checking);
-    let offer = (args["checkUpdates"] == true && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_none())))
-        .then(image::update_offer);
-    if offer.is_some() && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_some())) {
-        // An accepted offer may have raised the floor for an interrupted creation.
-        rows = Driver::update_rows(None, false);
-    }
-    Ok(list_with_offer(available, rows, offer.as_ref().map(Result::as_ref).transpose().map_err(String::as_str)))
-}
-
-fn list_with_offer(available: bool, rows: Result<Vec<maintenance::Row>, String>, offer: Result<Option<&ImageDescriptor>, &str>) -> Value {
-    let s = selected();
-    let id = match &s.target {
-        CoreTarget::ThisPc => None,
-        CoreTarget::Docker(id) => Some(id),
+    let (generation, active, refresh) = {
+        let s = selected();
+        let active = match &s.target {
+            CoreTarget::ThisPc => None,
+            CoreTarget::Docker(id) => Some(id.clone()),
+        };
+        let refresh = active.clone().filter(|_| s.guest.as_ref().is_some_and(|link| link.state().state == "mismatch"));
+        (s.generation, active, refresh)
     };
-    json!({
-        "revision": s.generation, "activeId": id, "available": available, "canCreate": available && rows.is_ok(),
-        "registryError": rows.as_ref().err(),
-        "updateError": offer.err(),
-        "environments": rows.unwrap_or_default().iter().map(|row| {
-            let rec = &row.record;
-            let refresh = id == Some(&rec.id) && s.guest.as_ref().is_some_and(|link| link.state().state == "mismatch");
-            let offered = offered_update(row, offer.ok().flatten(), refresh);
-            json!({
-                "id":rec.id,"name":rec.name,"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
-                "status":row.status,"fingerprint":row.fingerprint,"volume":rec.volume,"removing":row.removing,"removable":row.removable,
-                "recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
-            })
-        }).collect::<Vec<_>>(),
-    })
-}
-
-fn offered_update<'a>(row: &maintenance::Row, offer: Option<&'a ImageDescriptor>, refresh: bool) -> Option<&'a str> {
-    if row.removing || !row.supported || row.recovery.is_some() || row.provisioning.is_some() {
-        return None;
+    // Keep This PC selectable even if the native core disappears while
+    // the guest transport is still healthy.
+    let mut rows = coordinate(Operation::List { status: args["checkStatus"] == true, updates: args["checkUpdates"] == true, refresh })
+        .unwrap_or_else(|why| json!({"available":false,"canCreate":false,"registryError":why,"environments":[]}));
+    if !current(generation) {
+        return Err("The selected environment changed.".into());
     }
-    let image = offer?;
-    let proposed = maintenance::offered_digest(&row.record, image, refresh)?;
-    if !maintenance::installer_advertised(image) {
-        crate::log::info("environment", "Ignoring the authenticated environment image offer: it does not advertise installer contract 1.");
-        return None;
-    }
-    Some(proposed)
-}
-
-#[cfg(test)]
-#[test]
-fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer() {
-    use crate::environments::EnvironmentRecord;
-    let record = EnvironmentRecord {
-        id: EnvironmentId::try_from("0".repeat(32)).unwrap(),
-        name: EnvironmentName::try_from("work".to_owned()).unwrap(),
-        engine_id: "test engine".into(),
-        volume: "work-luna".into(),
-        container_id: Some("a".repeat(64)),
-        image_digest: format!("sha256:{}", "a".repeat(64)),
-        image_version: 1,
-    };
-    let compatible = ImageDescriptor::update_test_offer(1);
-    let incompatible = ImageDescriptor::update_test_offer(0);
-    for (installed, offer, recreate, available) in
-        [(false, &compatible, true, false), (true, &incompatible, false, false), (true, &compatible, false, true)]
-    {
-        let rows = vec![maintenance::Row {
-            record: record.clone(),
-            supported: installed,
-            recovery: None,
-            provisioning: None,
-            fingerprint: String::new(),
-            removing: false,
-            status: "Checking",
-            removable: false,
-        }];
-        let value = list_with_offer(true, Ok(rows), Ok(Some(offer)));
-        let row = &value["environments"][0];
-        assert_eq!(row["recreate"], recreate);
-        assert_eq!(row["offeredDigest"].as_str().is_some(), available);
-    }
-    let rows = vec![maintenance::Row {
-        record,
-        supported: true,
-        recovery: None,
-        provisioning: None,
-        fingerprint: String::new(),
-        removing: false,
-        status: "Checking",
-        removable: false,
-    }];
-    let failed = list_with_offer(true, Ok(rows), Err("fixture channel signature failed"));
-    assert_eq!(failed["updateError"], "fixture channel signature failed");
-    assert!(failed["environments"][0]["offeredDigest"].is_null());
+    rows["revision"] = generation.into();
+    rows["activeId"] = json!(active);
+    Ok(rows)
 }
 
 fn update_for(generation: u64, args: Value) -> Result<Value, String> {
     let request: maintenance::Request = serde_json::from_value(args).map_err(|e| format!("Invalid environment update: {e}"))?;
-    maintain(generation, request.expected_revision, &request.id, |progress| Driver::new()?.update(&request, progress))
+    maintain(generation, request.expected_revision, request.id.clone(), false, || coordinate(Operation::Update { request }))
 }
 
 fn recover_for(generation: u64, args: Value) -> Result<Value, String> {
     let request: maintenance::Recover = serde_json::from_value(args).map_err(|e| format!("Invalid environment recovery: {e}"))?;
-    maintain(generation, request.expected_revision, &request.id, |progress| Driver::new()?.recover_update(&request, progress))
+    maintain(generation, request.expected_revision, request.id.clone(), false, || coordinate(Operation::Recover { request }))
 }
 
 fn admit_lifecycle(target: &CoreTarget, id: &EnvironmentId) -> Result<(), String> {
@@ -280,117 +187,56 @@ fn admit_lifecycle(target: &CoreTarget, id: &EnvironmentId) -> Result<(), String
 
 fn lifecycle_for(generation: u64, args: Value, action: Action) -> Result<Value, String> {
     let request: lifecycle::Request = serde_json::from_value(args).map_err(|why| format!("Invalid environment action: {why}"))?;
-    maintain(generation, request.expected_revision, &request.id, |progress| {
-        let admit = || {
-            let s = selected();
-            if s.generation != generation {
-                return Err("The selected environment changed.".into());
-            }
-            admit_lifecycle(&s.target, &request.id)
-        };
-        admit()?;
-        let deleting = matches!(action, Action::Remove | Action::Forget);
-        if deleting {
-            retire_workspace(&request.id)?;
+    let id = request.id.clone();
+    maintain(generation, request.expected_revision, id.clone(), true, || {
+        if matches!(action, Action::Remove | Action::Forget) {
+            retire_workspace(&id)?;
         }
-        lifecycle::run(action, &request, admit, progress)?;
-        if deleting {
-            clear_workspace(&crate::paths::data_dir(), &request.id)
-                .map_err(|why| format!("Environment removed, but the host chat list could not be deleted: {why}"))?;
-        }
-        Ok(())
+        coordinate(Operation::Lifecycle { action, request })
     })
 }
 
-fn maintain<T>(
+fn maintain(
     generation: u64,
     expected_revision: u64,
-    id: &EnvironmentId,
-    run: impl FnOnce(&dyn Fn(maintenance::Progress)) -> Result<T, String>,
+    id: EnvironmentId,
+    require_unselected: bool,
+    run: impl FnOnce() -> Result<Value, String>,
 ) -> Result<Value, String> {
-    if expected_revision != generation || !current(generation) {
-        return Err("The selected environment changed. Check Settings again.".into());
+    struct Clear(EnvironmentId);
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            MAINTAINING.lock().unwrap_or_else(|e| e.into_inner()).retain(|id| id != &self.0);
+        }
     }
-    let _prepare = GUEST_PREPARE.lock().unwrap_or_else(|e| e.into_inner());
-    let _action = ACTION.lock().unwrap_or_else(|e| e.into_inner());
+    let _clear = {
+        let _action = ACTION.lock().unwrap_or_else(|e| e.into_inner());
+        if expected_revision != generation || !current(generation) {
+            return Err("The selected environment changed. Check Settings again.".into());
+        }
+        if require_unselected {
+            admit_lifecycle(&selected().target, &id)?;
+        }
+        let mut busy = MAINTAINING.lock().unwrap_or_else(|e| e.into_inner());
+        if busy.contains(&id) {
+            return Err("The environment is already under maintenance.".into());
+        }
+        busy.push(id.clone());
+        Clear(id)
+    };
+    run()?;
     if !current(generation) {
         return Err("The selected environment changed. Check Settings again.".into());
     }
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        }
-    }
-    let _clear = Clear;
-    let result = run(&|phase| {
-        *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, id.clone(), phase));
-    });
-    match result {
-        Ok(_) => list(Value::Null),
-        Err(why) => Err(why),
-    }
+    list(Value::Null)
 }
 
 fn progress_for(generation: u64, args: Value) -> Result<Value, String> {
     if args["expectedRevision"].as_u64() != Some(generation) || !current(generation) {
         return Err("The selected environment changed.".into());
     }
-    let state = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
-    let phase = state.as_ref().filter(|(rev, id, _)| *rev == generation && args["id"].as_str() == Some(id.as_str()));
-    Ok(json!(phase.map(|(_, _, progress)| progress)))
-}
-
-#[cfg(luna_test)]
-fn fixture_image() -> Result<ImageDescriptor, String> {
-    let local_image = || {
-        let image = std::env::var("LUNA_TEST_ENVIRONMENT_IMAGE").map_err(|_| "Set LUNA_TEST_ENVIRONMENT_IMAGE to the test image ID")?;
-        ImageDescriptor::local_test_image(&image)
-    };
-    #[cfg(windows)]
-    {
-        match std::env::var("LUNA_TEST_SIGNED_CREATION") {
-            Ok(port) => {
-                crate::environments::provision_test::creation_fixture(port.parse().map_err(|_| "Invalid fixture registry port")?, 1)
-            }
-            Err(_) => local_image(),
-        }
-    }
-    #[cfg(not(windows))]
-    local_image()
-}
-
-fn create_with<T>(
-    name: EnvironmentName,
-    select: impl FnOnce(&EnvironmentName) -> Result<ImageDescriptor, String>,
-    create: impl FnOnce(EnvironmentName, &ImageDescriptor) -> Result<T, String>,
-) -> Result<T, String> {
-    let image = select(&name)?;
-    create(name, &image)
-}
-
-#[cfg(test)]
-#[test]
-fn creation_passes_only_the_selectors_image_to_the_driver() {
-    let name = || EnvironmentName::try_from("work".to_owned()).unwrap();
-    let selected = ImageDescriptor::update_test_offer(1);
-    let expected = format!("{selected:?}");
-    assert_eq!(
-        create_with(
-            name(),
-            |_| Ok(selected),
-            |name, image| {
-                assert_eq!(name.as_str(), "work");
-                Ok(format!("{image:?}"))
-            }
-        )
-        .unwrap(),
-        expected
-    );
-    assert_eq!(
-        create_with::<()>(name(), |_| Err("selector refused the image".into()), |_, _| panic!("unverified image reached the driver")),
-        Err("selector refused the image".into()),
-    );
+    let id = serde_json::from_value(args["id"].clone()).map_err(|_| "Invalid environment ID")?;
+    coordinate(Operation::Progress { id, revision: generation })
 }
 
 fn create_for(generation: u64, args: Value) -> Result<Value, String> {
@@ -400,29 +246,10 @@ fn create_for(generation: u64, args: Value) -> Result<Value, String> {
         name: EnvironmentName,
     }
     let Args { name } = serde_json::from_value(args).map_err(|e| format!("Invalid environment name: {e}"))?;
-    let _prepare = GUEST_PREPARE.lock().unwrap_or_else(|e| e.into_inner());
-    let _action = ACTION.lock().unwrap_or_else(|e| e.into_inner());
     if !current(generation) {
         return Err("the core attachment changed".into());
     }
-    create_with(
-        name,
-        |_name| {
-            #[cfg(luna_test)]
-            {
-                fixture_image()
-            }
-            #[cfg(not(luna_test))]
-            {
-                Driver::supported_engine()?;
-                image::for_creation(_name)
-            }
-        },
-        |name, image| {
-            let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?;
-            Driver::new()?.create(name, image, &core)
-        },
-    )?;
+    coordinate(Operation::Create { name })?;
     list(Value::Null)
 }
 
@@ -436,13 +263,6 @@ fn select_for(generation: u64, args: Value) -> Result<Value, String> {
     let Args { id, expected_revision } = serde_json::from_value(args).map_err(|e| format!("Invalid environment selection: {e}"))?;
     let _action = ACTION.lock().unwrap_or_else(|e| e.into_inner());
     let inbox = INBOX.get().ok_or("the Luna window is closed")?;
-    if let Some(id) = &id {
-        #[cfg(not(luna_test))]
-        Driver::supported_engine()?;
-        if !Driver::registered()?.iter().any(|row| row.id == *id) {
-            return Err("This Docker environment is not registered on This PC".into());
-        }
-    }
     let (old_target, old_guest) = {
         let s = selected();
         if expected_revision != s.generation || generation != s.generation {
@@ -464,15 +284,31 @@ fn select_for(generation: u64, args: Value) -> Result<Value, String> {
         super::state_writer().flush(super::QUIT_FLUSH)?;
     }
     panels::flush_drafts(panels::PREFS_DRAIN)?;
+    let attachment = if let Some(id) = &id {
+        if MAINTAINING.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
+            return Err("The environment is under maintenance.".into());
+        }
+        let response = coordinate(Operation::Attach { id: id.clone() })?;
+        let attachment = serde_json::from_value(response).map_err(|_| "Invalid environment attachment.")?;
+        Some((id.clone(), GuestLink::for_attachment(id.clone(), attachment)))
+    } else {
+        None
+    };
     if let Some(link) = old_guest {
         link.close();
     } else {
         let _attaching = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
-        corelink::detach_native()?;
+        let origin = corelink::detach_native(generation).inspect_err(|_| {
+            if let Some((_, link)) = &attachment {
+                link.close();
+            }
+        })?;
+        // Retire this UI reader now. The connection stays alive for
+        // coordinator replies while the guest is selected.
+        inbox.retire(&origin);
     }
     let generation = expected_revision + 1;
-    let guest = id.map(|id| {
-        let link = GuestLink::new(id.clone());
+    let guest = attachment.map(|(id, link)| {
         let request = link.clone();
         let send = link.clone();
         let binding = link.clone();
@@ -588,8 +424,11 @@ pub(crate) fn native_event(reader: &(Mailbox, super::Binding), revision: u64, na
         return true;
     }
     !event::wants(name)
-        || inbox
-            .scoped_event(origin.clone(), name, payload, bytes, move || current(generation) && corelink::core_state().revision == revision)
+        || corelink::enqueue_native(origin.epoch, || {
+            inbox.scoped_event(origin.clone(), name, payload, bytes, move || {
+                current(generation) && corelink::core_state().revision == revision
+            })
+        })
 }
 
 pub(super) fn close_guest() {
@@ -626,13 +465,6 @@ fn retire_workspace(id: &EnvironmentId) -> Result<(), String> {
         save.writer.flush(super::QUIT_FLUSH)?;
         save.writer.retire();
         map.remove(id.as_str());
-    }
-    Ok(())
-}
-
-fn clear_workspace(root: &std::path::Path, id: &EnvironmentId) -> std::io::Result<()> {
-    if let Some(window) = crate::held::Dir::open_itself(root)?.child_dir(state_file::DIR, false)? {
-        window.remove_tree(&format!("environment-{}", id.as_str()), None)?;
     }
     Ok(())
 }

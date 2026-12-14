@@ -5,6 +5,42 @@ Linux core and its sessions in a container on the local Docker Desktop Linux
 engine. Settings exposes the host-owned provisioner and one attachment at
 a time. There is no provisioner command available through MCP.
 
+## Native coordinator
+
+The native core owns the registry and lifecycle. Settings still selects
+one workspace at a time. Its host adapter in `native/environments.rs`
+checks selection revisions, handles guest workspace writers, and calls
+`coordinate_environment` on the native connection even while displaying
+a guest. The window retains that connection but invalidates the previous
+native epoch and filters events by selection. Only the typed
+`corelink::coordinate` adapter sends this protocol call. Generic command
+dispatch has no entry for it. The endpoint requires an admitted native
+`ui` window with matching version and fingerprint. The window checks the
+same pair before asking. An older core can continue to serve This PC
+when its fingerprint matches, but Docker operations require a restart
+into the window's release. This keeps provisioning and Refresh tied to
+the release the guest UI handshake expects.
+
+Explicit Attach reserves a generation and the recorded container ID for
+one target and one native connection. Prepare and Cancel carry the native
+core's incarnation so a reused generation after restart cannot authorize
+or revoke a new start. Prepare consumes the reservation before trying the
+driver or target lock. Under the target lock it checks
+that the container is running and verifies the guest executable. Detach
+cancels only its own generation. Disconnect, a newer Attach or maintenance
+that acquires the target lock also revokes permission. The coordinator
+checks again at spawn under the same mutex used for revocation. A short
+`relay` handshake can then start a missing guest core.
+
+The window opens its own attach-only `relay-ui` transport. Retries read
+committed receipts before and after Docker inspection without taking the
+maintenance lock. A changed container ID ends retries and requires a new
+Attach. A dropped link or
+failed UI handshake retries after 2, 4, 8, 16 and then 30 seconds. A stable
+connection of 30 seconds resets the delay. Detach cancels the wait.
+Preparation failure or build mismatch requires user action. There is
+no persistent guest control link or seed exchange yet.
+
 ## Host ownership
 
 The driver accepts an environment name made of lowercase letters, digits
@@ -16,6 +52,12 @@ registry in the host Luna data directory records the engine, volume
 creation stamp, container IDs, image identity and provisioning checkpoints.
 It is private, bounded and published atomically under an exclusive lock.
 Listing the registry does not require the engine to be running.
+`store::Target` holds the private per-ID maintenance lock through Docker
+operations. Each checkpoint briefly takes `registry.lock`, reloads all
+rows, checks the last committed receipt and changes only its own row.
+Insertion checks both ID and name. Competing registry commits have a
+300 ms grace period. A busy target fails immediately. Registry snapshots
+need neither lock.
 
 On Windows x64 the driver runs Docker Desktop's CLI from Program Files,
 without elevation, with a fixed local Linux named pipe and an empty Luna
@@ -70,12 +112,18 @@ start of the inspected container, not a recreation, migration or install.
 
 The host image selector authenticates the numbered descriptor before it
 reads the image claims. A separate locator names candidate releases only.
-Under the provisioner's lock, Luna atomically records the highest accepted
+Under the registry lock, Luna atomically records the highest accepted
 version and its signed descriptor in `docker-environments/image-selection.json`.
 New creation can use the compiled signed baseline offline unless that would
 roll back an accepted image. In that case it needs the last verified
 compatible descriptor or a valid newer one. Choosing the baseline writes
 the same high-water record before returning it, even offline.
+A separate shared lock on `image-floor.lock` pins that floor during
+creation and replacement. Advancing the floor requires exclusive access.
+An update rechecks the floor after downloading and before journaling.
+A check or Update that needs to persist a new offer while another target
+pins the floor reports a busy error. A later check revalidates the offer
+and retries publication. Already recorded offers need no exclusive lock.
 
 The provisioner pulls and creates from the exact authenticated
 `repository@digest`, with no implicit pull at create time. The daemon must
@@ -96,7 +144,7 @@ volume, and an unavailable daemon never means a resource is absent.
 
 Provisioning validates the first relay Welcome against the exact Luna
 version, build fingerprint and flavor. An attachment uses
-`docker exec -i -u agent <container-id> <absolute-path-to-luna> relay`
+`docker exec -i -u agent <container-id> <absolute-path-to-luna> relay-ui`
 without a TTY. The deferred relay launcher rechecks the registry, engine,
 mount and immutable container ID when spawned. It does not install or
 replace the guest executable.
@@ -119,7 +167,7 @@ questions even when it finds the same process. The relay shares the
 [window's budgets](native-window.md#the-crate-and-its-host) with other
 readers, with separate allowances per target for events and PTY output.
 Every reader exit, including EOF and event overflow, clears that exact
-binding's queued events before the relay's single retry. The replacement
+binding's queued events before the next retry. The replacement
 shares the target's one pending turn. PTY overflow counts the lost bytes
 in the affected pane and leaves the relay connected. The window still
 selects one target at a time.
@@ -131,8 +179,7 @@ window's expected environment, container ID, digest, and target generation
 do not grant permission to use a different offer or a different attachment.
 Update refuses any pending journal. Recover is a separate action bound to
 the displayed journal nonce and candidate digest.
-The host holds a private per-environment maintenance lock and the registry
-lock. Ordinary attach refuses a pending update rather than starting either
+The host holds the target lock through the download and swap. Ordinary attach refuses a pending update rather than starting either
 side. The journal's original record includes its container receipt, image
 digest, and volume creation stamp. The pending fields add the candidate
 image, executable hash, name, create receipt, and phase.
@@ -191,14 +238,14 @@ A mutation invalidates pending checks and triggers another read even on
 failure. Container state is independent of the selected target and relay
 connection.
 
-The four host commands in `native/environments.rs` take guest preparation
-and action locks, recheck the target generation and refuse the selected
-environment. Under the maintenance and registry locks,
+The window checks the selection revision for Start, Stop, Remove and
+Forget. It refuses the selected environment and blocks selection of the
+affected target until the operation ends. Under the target lock,
 `environments/lifecycle_driver.rs` checks the displayed entry's SHA-256
 fingerprint, including receipts and journals. Remove and Forget also
 require confirmation of the displayed volume. All targets come from the
 locked record. Start refuses an unsupported recorded maintenance version
-before calling Docker. It shares attach's admission, verifies the executable
+before calling Docker. It verifies the executable
 hash and uses a short ordinary relay to establish a matching core. Stop
 accepts a verified stopped container or requires the same idle maintenance
 as Update. An absent core cannot attest to idleness.
@@ -228,14 +275,16 @@ or an older recovery flag alone cannot authorize Forget.
 A different Docker Desktop engine ID also allows Forget, even if a
 journal belongs to the previous backend. Settings derives this status
 from a successful probe each time. The host checks the ID again under
-the registry lock before clearing the registration. A failed probe or
+the target lock before clearing the registration. A failed probe or
 a switch back to the original engine cannot establish a mismatch.
 Forget never modifies Docker resources on either backend.
 
-Both actions flush and retire the guest workspace writer and delete
-`window/environment-<id>` through a held directory only after publishing
-the registry without that row. A crash or file error after publication
-can leave that host folder behind.
+The window flushes and retires the guest workspace writer before sending
+either action. After the checks and any Docker removals, the native core
+deletes `window/environment-<id>` through a held directory before removing
+the row. Window exit cannot interrupt this step. A cleanup error retains
+the row for retry. A crash before publishing the registry can leave a row
+whose local chat list is already gone.
 
 ## Limits
 

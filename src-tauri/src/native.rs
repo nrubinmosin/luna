@@ -34,7 +34,7 @@ mod files;
 mod import;
 mod pane_folder;
 mod panels;
-mod state_file;
+pub(crate) mod state_file;
 mod target;
 
 use crate::corecmd::{self, Lane};
@@ -1093,6 +1093,13 @@ mod tests {
     }
 
     #[test]
+    fn generic_dispatch_refuses_the_coordinator_even_on_this_pc() {
+        let cmd = "coordinate_environment";
+        assert!(corecmd::lane(cmd).is_none());
+        assert!(dispatch(cmd, json!({"op":"List"})).unwrap_err().contains("no command"));
+    }
+
+    #[test]
     fn guest_paths_never_reach_local_openers() {
         let guest = target::Guest {
             id: "guest".into(),
@@ -1103,6 +1110,7 @@ mod tests {
             outputs: Arc::new(Outputs::default()),
         };
         for command in [
+            "coordinate_environment",
             "read_text_file",
             "open_text_file_editor",
             "open_text_file_folder",
@@ -1410,6 +1418,7 @@ mod tests {
             refused: Some("elevated".into()),
             guest: None,
             maintenance: 0,
+            environment_work: false,
         };
         for (state, seen) in [
             ("starting", Seen::Starting),

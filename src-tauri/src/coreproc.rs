@@ -18,6 +18,7 @@
 use crate::admit::{Deadline, Slot, Slots};
 use crate::corecmd::Lane;
 use crate::endpoint::{Listener, Stream};
+use crate::environments::coordinator;
 use crate::ipc::{self, Discovery, Event, Hello, Req, Res, Welcome};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -425,13 +426,14 @@ fn leave_when_alone() {
         let kept = !WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             || crate::pty::manager().live_count() > 0
             || crate::pty::manager().removals_pending() > 0
-            || crate::background::running() > 0;
+            || crate::background::running() > 0
+            || coordinator::busy();
         if kept {
             ALONE_SINCE.store(now_ms(), Ordering::SeqCst);
             continue;
         }
         if now_ms().saturating_sub(ALONE_SINCE.load(Ordering::SeqCst)) >= IDLE_EXIT.as_millis() as u64 {
-            if let Ok(_leaving) = crate::agents::admit_shutdown(None, false) {
+            if let (Ok(_work), Ok(_leaving)) = (coordinator::seal(), crate::agents::admit_shutdown(None, false)) {
                 leave("no window and no session for ten minutes");
             }
         }
@@ -442,7 +444,7 @@ fn leave_when_alone() {
 /// One still running cannot be deleted, and stays until a later sweep.
 fn sweep_old_copies() {
     let Ok(entries) = std::fs::read_dir(ipc::core_dir()) else { return };
-    let mine = env!("LUNA_CORE_FP");
+    let mine = ipc::copy_key();
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let is_copy = name.len() == 16 && name.chars().all(|c| c.is_ascii_hexdigit());
@@ -608,8 +610,11 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
     }
     let replies = Replies { tx, stream: Arc::new(stream.try_clone()?) };
     let newer = crate::agents::newer_build(hello.fingerprint.as_deref(), hello.version.as_deref());
-    let caller = Caller { process: caller, window, newer };
+    let caller = Caller { process: caller, window, newer, coordinator: coordinator::Connection::admitted(&hello, window.is_some()) };
     let result = requests(&mut stream, &replies, started, stop_only, &caller);
+    if let Some(connection) = &caller.coordinator {
+        connection.disconnect();
+    }
     WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.id != id);
     result
 }
@@ -679,6 +684,7 @@ fn left_only_given<T>(panes: impl Fn() -> bool, close: impl FnOnce() -> Option<T
 /// if a window's, and whether its hello names a newer build than this core's
 /// (`agents::newer_build`).
 struct Caller {
+    coordinator: Option<coordinator::Connection>,
     process: Option<crate::agents::Window>,
     window: Option<crate::agents::Window>,
     newer: bool,
@@ -698,7 +704,7 @@ fn frame_lane(kind: u8) -> Option<Lane> {
 /// The lane `cmd` comes on, the protocol's `info` and `shutdown` being
 /// calls; None for a name the core does not have.
 fn command_lane(cmd: &str) -> Option<Lane> {
-    if matches!(cmd, "info" | "shutdown") || fixture_idle_shutdown(cmd) {
+    if matches!(cmd, "info" | "shutdown" | coordinator::COMMAND) || fixture_idle_shutdown(cmd) {
         Some(Lane::Call)
     } else {
         crate::corecmd::lane(cmd)
@@ -768,6 +774,13 @@ fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: boo
                 // a window's Quit hears it at once and goes on without the
                 // core (corelink.rs `stop_as`). Admitted, it is held until the
                 // process ends: no update's stop begins meanwhile.
+                let _work = match coordinator::seal() {
+                    Ok(seal) => seal,
+                    Err(why) => {
+                        answer(replies, req.id, Err(why));
+                        continue;
+                    }
+                };
                 let leaving = match crate::agents::admit_shutdown(caller.process, caller.newer) {
                     Ok(leaving) => leaving,
                     Err(why) => {
@@ -798,6 +811,16 @@ fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: boo
                 let removing = |n: usize| answer(replies, req.id, Ok(serde_json::json!({ "removing": n })));
                 removing(crate::pty::manager().removals_pending());
                 leave_telling("the window asked it to stop", &removing);
+            }
+            coordinator::COMMAND => {
+                // Private to the native Settings adapter. No generic window
+                // command, guest UI or one-shot peer can reach this path.
+                if let Some(connection) = caller.coordinator.clone() {
+                    let replies = replies.clone();
+                    std::thread::spawn(move || answer(&replies, req.id, connection.dispatch(req.args)));
+                } else {
+                    answer(replies, req.id, Err("Docker environments require a matching This PC window connection.".into()));
+                }
             }
             cmd if kind == ipc::SEND => {
                 // Nobody waits for the answer to a keystroke.
@@ -1026,13 +1049,53 @@ mod tests {
         let (tx, rx) = Outbox::new(4);
         let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
         crate::elevation::refuse_here(why);
-        let caller = Caller { process: None, window: None, newer: false };
+        let caller = Caller { process: None, window: None, newer: false, coordinator: None };
         let _ = requests(&mut stream, &replies, 0, stop_only, &caller);
         crate::elevation::refuse_here(None);
         peer.join().unwrap();
         let frame = rx.recv_timeout(Duration::from_secs(10)).expect("an answer");
         let (_, payload) = ipc::read_frame(&mut io::Cursor::new(frame)).unwrap();
         serde_json::from_slice(&payload).unwrap()
+    }
+
+    #[test]
+    fn coordinator_endpoint_refuses_non_ui_guest_ui_stop_only_and_other_releases() {
+        for (role, stop_only, version) in [
+            ("ctl", false, env!("CARGO_PKG_VERSION")),
+            ("guest-ui", false, env!("CARGO_PKG_VERSION")),
+            ("ui", true, env!("CARGO_PKG_VERSION")),
+            ("ui", false, "0.0.0"),
+        ] {
+            let (_listener, mut client, mut stream) = crate::endpoint::tests::pair();
+            let peer = std::thread::spawn(move || {
+                let mut first = hello_req();
+                first.args = serde_json::json!({"proto":ipc::PROTO,"role":role,"fingerprint":env!("LUNA_CORE_FP"),"version":version});
+                ipc::send(&mut client, ipc::REQ, &first).unwrap();
+                let call = Req { id: 8, cmd: coordinator::COMMAND.into(), args: serde_json::json!({"op":"List"}) };
+                ipc::send(&mut client, ipc::REQ, &call).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+            });
+            let slots = Slots::new(1);
+            let (_, hello) = hello(&stream, slots.take().unwrap(), HELLO_DEADLINE).unwrap();
+            // Even grant guest-ui an accepted window here. Its role must
+            // still exclude host coordination.
+            let process = Some(crate::agents::Window::of(std::process::id()));
+            let window = process.filter(|_| role != "ctl" && !stop_only);
+            let coordinator = coordinator::Connection::admitted(&hello, window.is_some());
+            let caller = Caller { process, window, newer: false, coordinator };
+            let (tx, rx) = Outbox::new(4);
+            let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
+            assert!(caller.coordinator.is_none());
+            let _ = requests(&mut stream, &replies, 0, stop_only, &caller);
+            peer.join().unwrap();
+            let frame = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let res: Res = ipc::recv(&mut io::Cursor::new(frame), ipc::RES).unwrap();
+            assert_eq!(res.id, 8);
+            assert!(
+                res.err.unwrap().contains(if stop_only { STOP_ONLY } else { crate::elevation::refusal().unwrap_or("matching This PC") }),
+                "{role}"
+            );
+        }
     }
 
     /// Every command is taken on its own lane and on no other: the window's
@@ -1072,7 +1135,7 @@ mod tests {
             });
             let (tx, rx) = Outbox::new(4);
             let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
-            let caller = Caller { process: None, window: None, newer: false };
+            let caller = Caller { process: None, window: None, newer: false, coordinator: None };
             let ended = requests(&mut stream, &replies, 0, false, &caller).unwrap_err();
             assert_eq!(ended.kind(), io::ErrorKind::InvalidData, "kind {kind}");
             peer.join().unwrap();
@@ -1097,7 +1160,7 @@ mod tests {
         });
         let (tx, rx) = Outbox::new(8);
         let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
-        let caller = Caller { process: None, window: None, newer: false };
+        let caller = Caller { process: None, window: None, newer: false, coordinator: None };
         let _ = requests(&mut stream, &replies, 0, false, &caller);
         peer.join().unwrap();
         let mut answers = Vec::new();
@@ -1140,7 +1203,7 @@ mod tests {
         let _alone = crate::agents::stops_for_test();
         let asker = crate::agents::Window { pid: 4242, created_ms: Some(7) };
         let other = crate::agents::Window { pid: 4343, created_ms: Some(8) };
-        let by = |process: Option<crate::agents::Window>, newer: bool| Caller { process, window: process, newer };
+        let by = |process: Option<crate::agents::Window>, newer: bool| Caller { process, window: process, newer, coordinator: None };
         drop(crate::agents::freeze_for_update(Some(asker), crate::agents::update_call_offs()).unwrap());
         for caller in [by(Some(other), false), by(None, false)] {
             let (res, left) = shutdown_asked_by(caller);

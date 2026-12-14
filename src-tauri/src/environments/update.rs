@@ -4,7 +4,7 @@ use super::{digest, hex, EnvironmentId, EnvironmentRecord, ImageDescriptor};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Request {
     pub id: EnvironmentId,
@@ -29,7 +29,7 @@ impl Request {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Recover {
     pub id: EnvironmentId,
@@ -341,7 +341,9 @@ pub(crate) fn inspect_guest_process(
 
 #[cfg(any(test, target_os = "linux"))]
 fn verify_guest_relay(core: &std::path::Path, exe: &std::path::Path, argv: &[u8]) -> Result<(), String> {
-    if exe == core && matches!(argv.split(|&b| b == 0).collect::<Vec<_>>().as_slice(), [_, b"relay" | b"relay-maintenance", []]) {
+    if exe == core
+        && matches!(argv.split(|&b| b == 0).collect::<Vec<_>>().as_slice(), [_, b"relay" | b"relay-ui" | b"relay-maintenance", []])
+    {
         Ok(())
     } else {
         Err(BUSY.into())
@@ -381,6 +383,7 @@ mod tests {
         let core = Path::new("/guest/luna");
         assert_eq!(verify_guest_relay(core, core, b"luna\0relay\0"), Ok(()));
         assert_eq!(verify_guest_relay(core, core, b"luna\0relay-maintenance\0"), Ok(()));
+        assert_eq!(verify_guest_relay(core, core, b"luna\0relay-ui\0"), Ok(()));
         for (exe, argv) in [
             (core, b"luna-keeper\0--keep-ties\0".as_slice()),
             (Path::new("/usr/bin/sleep"), b"luna\0relay\0".as_slice()),

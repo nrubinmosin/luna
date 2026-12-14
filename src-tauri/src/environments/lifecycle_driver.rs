@@ -4,9 +4,10 @@ use crate::environments::{
     store::{Removal, RemovalPhase},
     update::{self as logic, Progress},
 };
+use crate::native::state_file;
 use serde::Deserialize;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, serde::Serialize)]
 pub(crate) enum Action {
     Start,
     Stop,
@@ -14,7 +15,7 @@ pub(crate) enum Action {
     Forget,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Request {
     pub id: EnvironmentId,
@@ -55,28 +56,18 @@ pub(super) fn status(engine: &mut Option<Engine<'_>>, e: &Entry, checking: bool)
     }
 }
 
-pub(crate) fn run(
-    action: Action,
-    request: &Request,
-    admit: impl Fn() -> Result<(), String>,
-    progress: &dyn Fn(Progress),
-) -> Result<(), String> {
-    apply(&crate::paths::data_dir(), || Driver::without_registry().map(|d| d.docker), action, request, admit, progress)
+pub(in crate::environments) fn run(target: Target, action: Action, request: &Request, progress: &dyn Fn(Progress)) -> Result<(), String> {
+    apply(target, || Driver::without_registry().map(|d| d.docker), action, request, progress)
 }
 
 pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
-    root: &std::path::Path,
+    mut store: Target,
     docker: impl FnOnce() -> Result<D, String>,
     action: Action,
     request: &Request,
-    admit: impl Fn() -> Result<(), String>,
     progress: &dyn Fn(Progress),
 ) -> Result<(), String> {
-    let _maintenance = Store::maintenance(root, &request.id)?;
-    let mut store = Store::open(root)?;
-    let i = store.entries.iter().position(|e| e.record.id == request.id).ok_or("Unknown Docker environment")?;
-    let e = &store.entries[i];
-    admit()?;
+    let e = &store.entry;
     let destructive = matches!(action, Action::Remove | Action::Forget);
     if request.fingerprint != fingerprint(e) || request.confirmed_volume.as_ref() != destructive.then_some(&e.record.volume) {
         return Err("The environment or confirmation changed. Check Settings again.".into());
@@ -103,7 +94,7 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
         match action {
             Action::Start => {
                 progress(Progress::Starting);
-                ensure_running_locked(&engine, &store, &request.id, admit)?;
+                engine.start(ready(e)?)?;
                 return handshake(&engine, e).map_err(|why| {
                     let state = match engine.existing(e) {
                         Ok(State::Running) => "running",
@@ -115,18 +106,42 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
             }
             Action::Stop => {
                 progress(Progress::CheckingActivity);
-                return stop(&engine, ready(&store, &request.id)?);
+                return stop(&engine, ready(e)?);
             }
             Action::Remove => {
                 progress(Progress::CheckingActivity);
-                remove(&engine, &mut store, i, progress)?;
+                remove(&engine, &mut store, progress)?;
             }
             Action::Forget => unreachable!(),
         }
     }
-    store.entries.remove(i);
     update::fault("before-registry-removal")?;
-    store.save()
+    // Settings retired the writer before sending this request. Finish
+    // even if the window exits, and leave the row retryable on I/O error.
+    clear_workspace(&store.root, &request.id).map_err(|why| format!("The host chat list could not be deleted: {why}"))?;
+    store.remove()
+}
+
+fn clear_workspace(root: &std::path::Path, id: &EnvironmentId) -> std::io::Result<()> {
+    if let Some(window) = crate::held::Dir::open_itself(root)?.child_dir(state_file::DIR, false)? {
+        window.remove_tree(&format!("environment-{}", id.as_str()), None)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn lifecycle_clears_only_the_guest_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = EnvironmentId::try_from("b".repeat(32)).unwrap();
+    let window = dir.path().join(state_file::DIR);
+    let guest = window.join(format!("environment-{}", id.as_str()));
+    std::fs::create_dir_all(guest.join("window")).unwrap();
+    std::fs::write(window.join("chats.json"), "native").unwrap();
+    std::fs::write(guest.join("window/chats.json"), "guest").unwrap();
+    clear_workspace(dir.path(), &id).unwrap();
+    assert!(!guest.exists());
+    assert!(window.join("chats.json").exists());
+    clear_workspace(dir.path(), &id).unwrap();
 }
 
 fn handshake(engine: &Engine<'_>, e: &Entry) -> Result<(), String> {
@@ -207,8 +222,8 @@ fn preflight(engine: &Engine<'_>, e: &Entry) -> Result<Option<State>, String> {
     Ok(management)
 }
 
-fn remove(engine: &Engine<'_>, store: &mut Store, i: usize, progress: &dyn Fn(Progress)) -> Result<(), String> {
-    let mut e = store.entries[i].clone();
+fn remove(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress)) -> Result<(), String> {
+    let mut e = store.entry.clone();
     if preflight(engine, &e)? == Some(State::Running) {
         stop(engine, &e)?;
     }
@@ -221,7 +236,7 @@ fn remove(engine: &Engine<'_>, store: &mut Store, i: usize, progress: &dyn Fn(Pr
         let phase = if e.seed_id.is_none() { RemovalPhase::RemovingVolume } else { RemovalPhase::RemovingContainers };
         e.removal = Some(Removal { nonce: crate::secret::random_hex(16), phase });
         update::fault("before-removal-journal")?;
-        checkpoint(store, i, &e)?;
+        checkpoint(store, &e)?;
     }
     if e.removal.as_ref().unwrap().phase == RemovalPhase::RemovingContainers {
         update::fault("removing-containers")?;
@@ -240,7 +255,7 @@ fn remove(engine: &Engine<'_>, store: &mut Store, i: usize, progress: &dyn Fn(Pr
         }
         e.removal.as_mut().unwrap().phase = RemovalPhase::RemovingVolume;
         update::fault("before-volume-journal")?;
-        checkpoint(store, i, &e)?;
+        checkpoint(store, &e)?;
     }
     update::fault("removing-volume")?;
     for (seed, id) in receipts(&e) {

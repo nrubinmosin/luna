@@ -1,0 +1,534 @@
+//! The native core owns environment changes. The UI supplies a registry
+//! ID and its displayed confirmation, never a Docker command or path.
+use super::{
+    artifact,
+    driver::{
+        lifecycle::{self, Action},
+        Driver,
+    },
+    image,
+    store::Target,
+    update as maintenance, EnvironmentId, EnvironmentName, ImageDescriptor,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, LazyLock, Mutex,
+};
+
+pub(crate) const COMMAND: &str = "coordinate_environment";
+const CHANGED: &str = "The environment attachment changed.";
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "op", deny_unknown_fields)]
+pub(crate) enum Operation {
+    List { status: bool, updates: bool, refresh: Option<EnvironmentId> },
+    Create { name: EnvironmentName },
+    Attach { id: EnvironmentId },
+    Prepare { id: EnvironmentId, generation: u64, incarnation: String },
+    Cancel { id: EnvironmentId, generation: u64, incarnation: String },
+    Lifecycle { action: Action, request: lifecycle::Request },
+    Update { request: maintenance::Request },
+    Recover { request: maintenance::Recover },
+    Progress { id: EnvironmentId, revision: u64 },
+}
+
+#[derive(Default)]
+struct State {
+    generation: u64,
+    reservation: Option<Reservation>,
+    busy: bool,
+    progress: Option<(u64, maintenance::Progress)>,
+}
+
+static TARGETS: LazyLock<Mutex<HashMap<EnvironmentId, State>>> = LazyLock::new(Default::default);
+// A stop must exclude both an operation already in flight and one arriving
+// between the last check and process exit. Never hold the mutex over I/O.
+#[derive(Default)]
+struct Activity {
+    count: usize,
+    closing: bool,
+}
+
+static WORK: Mutex<Activity> = Mutex::new(Activity { count: 0, closing: false });
+
+pub(crate) struct Ticket<'a> {
+    gate: &'a Mutex<Activity>,
+    closing: bool,
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closing {
+            state.closing = false;
+        } else {
+            state.count -= 1;
+        }
+    }
+}
+
+fn admit(gate: &Mutex<Activity>, closing: bool) -> Result<Ticket<'_>, String> {
+    let mut state = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if state.closing {
+        return Err("The core is stopping.".into());
+    }
+    if closing {
+        if state.count != 0 {
+            return Err("A Docker environment operation is still in progress.".into());
+        }
+        state.closing = true;
+    } else {
+        state.count += 1;
+    }
+    Ok(Ticket { gate, closing })
+}
+
+pub(crate) fn busy() -> bool {
+    WORK.lock().unwrap_or_else(|e| e.into_inner()).count != 0
+}
+
+pub(crate) fn seal() -> Result<Ticket<'static>, String> {
+    admit(&WORK, true)
+}
+
+// One connection owns each start reservation. A detached generation can
+// neither start a guest nor revoke a later attachment to the same target.
+#[derive(Clone, Default)]
+pub(crate) struct Connection {
+    closed: Arc<AtomicBool>,
+}
+
+struct Reservation {
+    owner: Connection,
+    pending: Option<String>,
+}
+
+impl State {
+    fn owned_by(&self, owner: &Connection) -> bool {
+        self.reservation.as_ref().is_some_and(|r| Arc::ptr_eq(&r.owner.closed, &owner.closed))
+    }
+}
+
+impl Connection {
+    pub(crate) fn admitted(hello: &crate::ipc::Hello, window: bool) -> Option<Self> {
+        (window
+            && hello.role == "ui"
+            && hello.version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+            && hello.fingerprint.as_deref() == Some(env!("LUNA_CORE_FP")))
+        .then(Self::default)
+    }
+
+    pub(crate) fn disconnect(&self) {
+        let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+        self.closed.store(true, Ordering::Release);
+        for state in targets.values_mut().filter(|s| s.owned_by(self)) {
+            state.reservation = None;
+        }
+    }
+
+    pub(super) fn reserve(&self, id: &EnvironmentId, container: String) -> Result<u64, String> {
+        let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return Err(CHANGED.into());
+        }
+        let state = targets.entry(id.clone()).or_default();
+        if state.busy {
+            return Err("The environment is under maintenance.".into());
+        }
+        state.generation += 1;
+        state.reservation = Some(Reservation { owner: self.clone(), pending: Some(container) });
+        Ok(state.generation)
+    }
+
+    pub(super) fn cancel(&self, id: &EnvironmentId, generation: u64) {
+        let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = targets.get_mut(id).filter(|s| s.generation == generation && s.owned_by(self)) {
+            state.reservation = None;
+        }
+    }
+
+    pub(super) fn prepare(
+        &self,
+        id: &EnvironmentId,
+        generation: u64,
+        driver: impl FnOnce() -> Result<Driver, String>,
+    ) -> Result<crate::ipc::Welcome, String> {
+        // Consume before any fallible setup, including the work and target
+        // locks. Only the first Prepare can claim this generation.
+        let container = TARGETS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(id)
+            .filter(|s| s.generation == generation && s.owned_by(self))
+            .and_then(|s| s.reservation.as_mut()?.pending.take())
+            .ok_or(CHANGED)?;
+        let result = (|| {
+            let _work = admit(&WORK, false)?;
+            driver()?.prepare(id, &container, || {
+                // Serialize detach with the actual spawn, never the Docker
+                // inspections before it or the handshake after it.
+                let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+                if !targets.get(id).is_some_and(|s| s.generation == generation && s.owned_by(self)) {
+                    return Err(CHANGED.into());
+                }
+                Ok(targets)
+            })
+        })();
+        self.cancel(id, generation);
+        result
+    }
+
+    pub(crate) fn dispatch(&self, args: Value) -> Result<Value, String> {
+        let op = serde_json::from_value(args).map_err(|_| "bad arguments for Docker environments")?;
+        if crate::core_volume::root().is_some() || !image::environments_enabled() {
+            return Err("Docker environments require a This PC window connection.".into());
+        }
+        self.run(op)
+    }
+
+    fn run(&self, op: Operation) -> Result<Value, String> {
+        match op {
+            Operation::List { status, updates, refresh } => list(status, updates, refresh.as_ref()),
+            Operation::Progress { id, revision } => {
+                let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+                let progress = targets.get(&id).and_then(|s| s.progress).filter(|(rev, _)| *rev == revision);
+                Ok(json!(progress.map(|(_, p)| p)))
+            }
+            Operation::Attach { id } => {
+                #[cfg(not(luna_test))]
+                Driver::supported_engine()?;
+                let container = registered(&id)?.container_id.ok_or("Environment creation is incomplete.")?;
+                let generation = self.reserve(&id, container.clone())?;
+                Ok(json!({"generation":generation,"container":container,"incarnation":crate::ipc::incarnation()}))
+            }
+            Operation::Prepare { id, generation, incarnation } => {
+                if incarnation != crate::ipc::incarnation() {
+                    return Err(CHANGED.into());
+                }
+                let welcome = self.prepare(&id, generation, Driver::new)?;
+                serde_json::to_value(welcome).map_err(|e| e.to_string())
+            }
+            Operation::Cancel { id, generation, incarnation } => {
+                if incarnation == crate::ipc::incarnation() {
+                    self.cancel(&id, generation);
+                }
+                Ok(Value::Null)
+            }
+            Operation::Create { name } => {
+                let _work = admit(&WORK, false)?;
+                create(name)?;
+                Ok(Value::Null)
+            }
+            Operation::Lifecycle { action, request } => {
+                maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, |target, progress| {
+                    lifecycle::run(target, action, &request, progress)
+                })?;
+                if matches!(action, Action::Remove | Action::Forget) {
+                    TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
+                }
+                Ok(Value::Null)
+            }
+            Operation::Update { request } => {
+                maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, |target, progress| {
+                    Driver::new()?.update(target, &request, progress)
+                })
+            }
+            Operation::Recover { request } => {
+                maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, |target, progress| {
+                    Driver::new()?.recover_update(target, &request, progress)
+                })
+            }
+        }
+    }
+}
+
+fn registered(id: &EnvironmentId) -> Result<super::EnvironmentRecord, String> {
+    Driver::registered()?.into_iter().find(|r| r.id == *id).ok_or_else(|| "This Docker environment is not registered on This PC".into())
+}
+
+fn maintain<T>(
+    root: &std::path::Path,
+    id: &EnvironmentId,
+    revision: u64,
+    run: impl FnOnce(Target, &dyn Fn(maintenance::Progress)) -> Result<T, String>,
+) -> Result<Value, String> {
+    let _work = admit(&WORK, false)?;
+    // A competing operation can refuse this lock. Leave the current
+    // attachment intact unless maintenance actually owns the target.
+    let target = Target::open(root, id)?;
+    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let state = targets.entry(id.clone()).or_default();
+    if state.busy {
+        return Err("The environment is already under maintenance.".into());
+    }
+    state.reservation = None;
+    state.busy = true;
+    state.generation += 1;
+    drop(targets);
+    struct Clear<'a>(&'a EnvironmentId);
+    impl Drop for Clear<'_> {
+        fn drop(&mut self) {
+            if let Some(state) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(self.0) {
+                state.busy = false;
+                state.progress = None;
+            }
+        }
+    }
+    let _clear = Clear(id);
+    run(target, &|phase| {
+        if let Some(state) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) {
+            state.progress = Some((revision, phase));
+        }
+    })?;
+    Ok(Value::Null)
+}
+
+fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>) -> Result<Value, String> {
+    // A snapshot, an engine check and the image channel have separate
+    // deadlines. The window publishes each local result before asking for the offer.
+    let probe = checking.then(Driver::probe).and_then(Result::ok);
+    let available = probe.is_some() || (!checking && cfg!(luna_test));
+    let mut rows = Driver::update_rows(probe.as_ref(), checking);
+    let offer = (updates && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_none()))).then(image::update_offer);
+    if offer.is_some() && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_some())) {
+        // An accepted offer may have raised the floor for an interrupted creation.
+        rows = Driver::update_rows(None, false);
+    }
+    Ok(list_with_offer(refresh, available, rows, offer.as_ref().map(Result::as_ref).transpose().map_err(String::as_str)))
+}
+
+fn list_with_offer(
+    id: Option<&EnvironmentId>,
+    available: bool,
+    rows: Result<Vec<maintenance::Row>, String>,
+    offer: Result<Option<&ImageDescriptor>, &str>,
+) -> Value {
+    let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    json!({
+        "available": available, "canCreate": available && rows.is_ok(),
+        "registryError": rows.as_ref().err(),
+        "updateError": offer.err(),
+        "environments": rows.unwrap_or_default().iter().map(|row| {
+            let rec = &row.record;
+            let refresh = id == Some(&rec.id);
+            let offered = offered_update(row, offer.ok().flatten(), refresh);
+            json!({
+                "id":rec.id,"name":rec.name,"generation":targets.get(&rec.id).map_or(0, |state| state.generation),"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
+                "status":row.status,"fingerprint":row.fingerprint,"volume":rec.volume,"removing":row.removing,"removable":row.removable,
+                "recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+fn offered_update<'a>(row: &maintenance::Row, offer: Option<&'a ImageDescriptor>, refresh: bool) -> Option<&'a str> {
+    if row.removing || !row.supported || row.recovery.is_some() || row.provisioning.is_some() {
+        return None;
+    }
+    let image = offer?;
+    let proposed = maintenance::offered_digest(&row.record, image, refresh)?;
+    if !maintenance::installer_advertised(image) {
+        crate::log::info("environment", "Ignoring the authenticated environment image offer: it does not advertise installer contract 1.");
+        return None;
+    }
+    Some(proposed)
+}
+
+#[cfg(test)]
+#[test]
+fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer() {
+    use crate::environments::EnvironmentRecord;
+    let record = EnvironmentRecord {
+        id: EnvironmentId::try_from("0".repeat(32)).unwrap(),
+        name: EnvironmentName::try_from("work".to_owned()).unwrap(),
+        engine_id: "test engine".into(),
+        volume: "work-luna".into(),
+        container_id: Some("a".repeat(64)),
+        image_digest: format!("sha256:{}", "a".repeat(64)),
+        image_version: 1,
+    };
+    let compatible = ImageDescriptor::update_test_offer(1);
+    let incompatible = ImageDescriptor::update_test_offer(0);
+    for (installed, offer, recreate, available) in
+        [(false, &compatible, true, false), (true, &incompatible, false, false), (true, &compatible, false, true)]
+    {
+        let rows = vec![maintenance::Row {
+            record: record.clone(),
+            supported: installed,
+            recovery: None,
+            provisioning: None,
+            fingerprint: String::new(),
+            removing: false,
+            status: "Checking",
+            removable: false,
+        }];
+        let value = list_with_offer(None, true, Ok(rows), Ok(Some(offer)));
+        let row = &value["environments"][0];
+        assert_eq!(row["recreate"], recreate);
+        assert_eq!(row["offeredDigest"].as_str().is_some(), available);
+    }
+    let rows = vec![maintenance::Row {
+        record,
+        supported: true,
+        recovery: None,
+        provisioning: None,
+        fingerprint: String::new(),
+        removing: false,
+        status: "Checking",
+        removable: false,
+    }];
+    let failed = list_with_offer(None, true, Ok(rows), Err("fixture channel signature failed"));
+    assert_eq!(failed["updateError"], "fixture channel signature failed");
+    assert!(failed["environments"][0]["offeredDigest"].is_null());
+}
+
+#[cfg(luna_test)]
+fn fixture_image() -> Result<ImageDescriptor, String> {
+    let local_image = || {
+        let image = std::env::var("LUNA_TEST_ENVIRONMENT_IMAGE").map_err(|_| "Set LUNA_TEST_ENVIRONMENT_IMAGE to the test image ID")?;
+        ImageDescriptor::local_test_image(&image)
+    };
+    #[cfg(windows)]
+    {
+        match std::env::var("LUNA_TEST_SIGNED_CREATION") {
+            Ok(port) => {
+                crate::environments::provision_test::creation_fixture(port.parse().map_err(|_| "Invalid fixture registry port")?, 1)
+            }
+            Err(_) => local_image(),
+        }
+    }
+    #[cfg(not(windows))]
+    local_image()
+}
+
+fn create_with<T>(
+    name: EnvironmentName,
+    select: impl FnOnce(&EnvironmentName) -> Result<ImageDescriptor, String>,
+    create: impl FnOnce(EnvironmentName, &ImageDescriptor) -> Result<T, String>,
+) -> Result<T, String> {
+    let image = select(&name)?;
+    create(name, &image)
+}
+
+#[cfg(test)]
+#[test]
+fn creation_passes_only_the_selectors_image_to_the_driver() {
+    let name = || EnvironmentName::try_from("work".to_owned()).unwrap();
+    let selected = ImageDescriptor::update_test_offer(1);
+    let expected = format!("{selected:?}");
+    assert_eq!(
+        create_with(
+            name(),
+            |_| Ok(selected),
+            |name, image| {
+                assert_eq!(name.as_str(), "work");
+                Ok(format!("{image:?}"))
+            }
+        )
+        .unwrap(),
+        expected
+    );
+    assert_eq!(
+        create_with::<()>(name(), |_| Err("selector refused the image".into()), |_, _| panic!("unverified image reached the driver")),
+        Err("selector refused the image".into()),
+    );
+}
+
+fn create(name: EnvironmentName) -> Result<super::EnvironmentRecord, String> {
+    create_with(
+        name,
+        |_name| {
+            #[cfg(luna_test)]
+            {
+                fixture_image()
+            }
+            #[cfg(not(luna_test))]
+            {
+                Driver::supported_engine()?;
+                image::for_creation(_name)
+            }
+        },
+        |name, image| {
+            let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?;
+            Driver::new()?.create(name, image, &core)
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_and_pending_operations_exclude_one_another() {
+        let gate = Mutex::new(Activity::default());
+        let a = admit(&gate, false).unwrap();
+        let b = admit(&gate, false).unwrap();
+        assert!(admit(&gate, true).is_err());
+        drop(a);
+        assert!(admit(&gate, true).is_err());
+        drop(b);
+        let stop = admit(&gate, true).unwrap();
+        assert!(admit(&gate, false).is_err());
+        drop(stop);
+        assert!(admit(&gate, false).is_ok());
+    }
+
+    #[test]
+    fn reservations_are_single_use_and_scoped_to_the_owner_and_generation() {
+        let _alone = crate::agents::stops_for_test();
+        let id = super::super::fresh_id();
+        let owner = Connection::default();
+        let other = Connection::default();
+        let old = owner.reserve(&id, "old".into()).unwrap();
+        let current = owner.reserve(&id, "new".into()).unwrap();
+        let stale = format!("another-{}", crate::ipc::incarnation());
+        owner.run(Operation::Cancel { id: id.clone(), generation: current, incarnation: stale.clone() }).unwrap();
+        assert_eq!(owner.run(Operation::Prepare { id: id.clone(), generation: current, incarnation: stale }).unwrap_err(), CHANGED);
+        owner.cancel(&id, old);
+        other.cancel(&id, current);
+        assert!(other.prepare(&id, current, || panic!("wrong owner")).is_err());
+        assert!(owner.prepare(&id, old, || panic!("stale generation")).is_err());
+        assert_eq!(owner.prepare(&id, current, || Err("setup failed".into())).unwrap_err(), "setup failed");
+        assert!(owner.prepare(&id, current, || panic!("second attempt")).is_err());
+        let next = owner.reserve(&id, "again".into()).unwrap();
+        owner.disconnect();
+        assert!(owner.prepare(&id, next, || panic!("window gone")).is_err());
+        assert!(owner.reserve(&id, "late".into()).is_err());
+    }
+
+    #[test]
+    fn maintenance_revokes_a_pending_attachment_only_after_taking_the_lock() {
+        let _alone = crate::agents::stops_for_test();
+        let root = tempfile::tempdir().unwrap();
+        let entry = super::super::driver::test_creation_entry("work");
+        let id = entry.record.id.clone();
+        let held = Target::insert(root.path(), entry).unwrap();
+        let owner = Connection::default();
+        let pending = owner.reserve(&id, "pending".into()).unwrap();
+        let run = || {
+            maintain(root.path(), &id, 1, |_, _| {
+                assert!(owner.reserve(&id, "busy".into()).is_err());
+                Ok(())
+            })
+        };
+        assert!(run().unwrap_err().contains("in progress"));
+        assert_eq!(owner.prepare(&id, pending, || Err("still current".into())).unwrap_err(), "still current");
+        drop(held);
+        let pending = owner.reserve(&id, "next".into()).unwrap();
+        run().unwrap();
+        assert!(owner.prepare(&id, pending, || panic!("maintenance invalidated the claim")).is_err());
+    }
+
+    #[test]
+    fn the_coordinator_refuses_caller_supplied_docker_targets() {
+        let id = "a".repeat(32);
+        for args in [json!({"op":"Attach","id":id,"container":"other"}), json!({"op":"Create","name":"../work"}), json!({"op":"shutdown"})]
+        {
+            assert!(Connection::default().dispatch(args).unwrap_err().contains("bad arguments"));
+        }
+    }
+}

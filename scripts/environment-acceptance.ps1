@@ -213,6 +213,12 @@ function Invoke-AcceptanceChats {
     Until 'only the selected relay to close' {
         (Test-Path -LiteralPath $log) -and (Select-String -Quiet -LiteralPath $log -SimpleMatch 'closed selected relay fixture')
     }
+    # Keep the fault active through the first retry. A single immediate
+    # retry would leave the link down after the fixture clears.
+    Until 'a refused reconnect before backoff' {
+        Select-String -Quiet -LiteralPath $log -SimpleMatch 'refused selected relay fixture'
+    }
+    Expect-Drive 'environment state' 'active_id: Some.* Down'
     [IO.File]::WriteAllText($fault, '')
     Expect-Drive 'environment state' 'active_id: Some.*\) Up error' 60
     Drive @('panel close')

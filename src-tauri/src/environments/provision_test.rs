@@ -106,7 +106,7 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
             let d = Driver::new()?;
             let id = EnvironmentId::try_from(id.clone())?;
             if op == "start" {
-                d.ensure_running(&id, || Ok(()))?;
+                d.start_fixture(&id)?;
             }
             let inspection = d.inspect(&id)?;
             if inspection.state != State::Running {

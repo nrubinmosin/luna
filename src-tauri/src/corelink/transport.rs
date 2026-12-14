@@ -12,6 +12,7 @@ const STDERR_MAX: usize = 4096;
 
 #[derive(Debug)]
 pub(super) enum AttachError {
+    Changed,
     Unavailable(String),
     Mismatch(Box<Welcome>),
 }

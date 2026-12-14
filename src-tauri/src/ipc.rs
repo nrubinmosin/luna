@@ -143,6 +143,8 @@ pub struct Welcome {
     pub guest: Option<GuestIdentity>,
     #[serde(default)]
     pub maintenance: u32,
+    #[serde(default)]
+    pub environment_work: bool,
 }
 
 /// One random value for discovery and every hello and info response.
@@ -171,6 +173,7 @@ impl Welcome {
             stopped_for_update: crate::agents::stopped_for_update(),
             refused: crate::elevation::refusal().map(String::from),
             guest: GuestIdentity::of_this_process(),
+            environment_work: crate::environments::coordinator::busy(),
             maintenance: crate::core_volume::root().map_or(0, |_| crate::environments::update::MAINTENANCE_VERSION),
         }
     }
@@ -258,6 +261,30 @@ impl Found {
 /// and on Windows the copies of the exe the core runs from.
 pub fn core_dir() -> PathBuf {
     crate::paths::data_dir().join("core")
+}
+
+/// Keep the 16-hex directory shape recognized by the old-copy sweep.
+/// A window-only update can keep a running native core, but the next
+/// launch must run the version that provisions this window's Linux exe.
+pub(crate) fn copy_key() -> String {
+    copy_key_for(env!("CARGO_PKG_VERSION"), crate::environments::image::environments_enabled())
+}
+
+fn copy_key_for(version: &str, docker: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let fingerprint = env!("LUNA_CORE_FP");
+    if docker {
+        format!("{:x}", Sha256::digest(format!("{fingerprint}:{version}")))[..16].to_owned()
+    } else {
+        fingerprint.to_owned()
+    }
+}
+
+#[test]
+fn docker_core_copy_tracks_the_release_even_with_the_same_fingerprint() {
+    assert_ne!(copy_key_for("1.0.0", true), copy_key_for("1.0.1", true));
+    assert_eq!(copy_key_for("1.0.1", true).len(), 16);
+    assert_eq!(copy_key_for("1.0.0", false), env!("LUNA_CORE_FP"));
 }
 
 pub(crate) fn prepare_core_dir() -> io::Result<PathBuf> {

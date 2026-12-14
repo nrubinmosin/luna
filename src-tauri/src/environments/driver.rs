@@ -2,7 +2,7 @@ use super::{
     artifact::{self, VerifiedCore},
     digest, hex, image,
     process::{Docker, Input, SHORT, WELCOME_MAX},
-    store::{Entry, RecoveryReason, Store, DIRECTORY},
+    store::{Entry, RecoveryReason, Store, Target, DIRECTORY},
     EnvironmentId, EnvironmentName, EnvironmentRecord, ImageDescriptor, FLAVOR, GUEST_ENV, GUEST_VOLUME, SUFFIX, VOLUME_PARENT,
 };
 use crate::ipc::{self, Hello, Req, Res, Welcome};
@@ -52,13 +52,39 @@ pub(crate) struct Inspection {
 pub(crate) struct RelayCommand<'a> {
     driver: &'a Driver,
     id: EnvironmentId,
+    container: String,
+}
+
+#[derive(Debug)]
+pub(crate) enum RelayError {
+    Changed,
+    Unavailable(String),
+}
+
+impl From<String> for RelayError {
+    fn from(why: String) -> Self {
+        Self::Unavailable(why)
+    }
 }
 
 impl RelayCommand<'_> {
-    /// Do not expose a raw, deferred Command whose admission cannot be checked
-    /// again. The transport owns the returned child's pipes and lifetime.
-    pub(crate) fn start<T>(self, launch: impl FnOnce(Command) -> Result<T, String>) -> Result<T, String> {
-        launch(self.driver.relay_at_launch(&self.id)?)
+    fn current(&self) -> Result<Entry, RelayError> {
+        let entry = Store::snapshot(&self.driver.root)?
+            .into_iter()
+            .find(|e| e.record.id == self.id && e.record.container_id.as_ref() == Some(&self.container))
+            .ok_or(RelayError::Changed)?;
+        ready(&entry)?;
+        Ok(entry)
+    }
+
+    /// The attach-only relay cannot start a core. Inspect the pinned ID
+    /// without competing with maintenance for the target lock. Recheck
+    /// the committed receipt and journals after slow Docker calls.
+    pub(crate) fn start<T>(self, launch: impl FnOnce(Command) -> Result<T, String>) -> Result<T, RelayError> {
+        let entry = self.current()?;
+        let command = self.driver.relay_at_launch(&entry)?;
+        self.current()?;
+        Ok(launch(command)?)
     }
 }
 
@@ -119,12 +145,15 @@ impl Driver {
         image: &ImageDescriptor,
         bytes_for_copy: impl FnOnce() -> Result<Vec<u8>, String>,
     ) -> Result<EnvironmentRecord, String> {
-        let mut store = Store::open(&self.root)?;
-        image::check_for_create(&store, image)?;
+        let _floor = image::pin(&self.root, image)?;
         let engine = Engine::new(&self.docker)?;
-        let found = store.entries.iter().position(|e| e.record.name == name);
-        if let Some(i) = found {
-            let e = &store.entries[i];
+        let found = Store::snapshot(&self.root)?
+            .into_iter()
+            .find(|e| e.record.name == name)
+            .map(|e| Target::open(&self.root, &e.record.id))
+            .transpose()?;
+        if let Some(target) = &found {
+            let e = &target.entry;
             engine.check_entry(e)?;
             if e.recovery || e.update.is_some() || e.removal.is_some() {
                 return Err(RECOVERY.into());
@@ -139,15 +168,15 @@ impl Driver {
         }
         let bytes = bytes_for_copy()?;
         let core_hash = format!("{:x}", Sha256::digest(&bytes));
-        let i = match found {
-            Some(i) => {
-                if store.entries[i].core_hash != core_hash {
+        let mut store = match found {
+            Some(target) => {
+                if target.entry.core_hash != core_hash {
                     return Err(
                         "The Linux executable differs from the interrupted creation. Create a new environment with a different name."
                             .into(),
                     );
                 }
-                i
+                target
             }
             None => {
                 let volume = name.volume();
@@ -164,35 +193,36 @@ impl Driver {
                     image_digest: image.digest.clone(),
                     image_version: image.image_version,
                 };
-                store.entries.push(Entry {
-                    record,
-                    image_id,
-                    core_hash,
-                    volume_created: None,
-                    seed_id: None,
-                    seeded: false,
-                    seed_removed: false,
-                    ready: false,
-                    recovery: false,
-                    recovery_reason: None,
-                    slot: None,
-                    named_core: false,
-                    maintenance: 0,
-                    update: None,
-                    removal: None,
-                });
-                store.save()?;
-                store.entries.len() - 1
+                Target::insert(
+                    &self.root,
+                    Entry {
+                        record,
+                        image_id,
+                        core_hash,
+                        volume_created: None,
+                        seed_id: None,
+                        seeded: false,
+                        seed_removed: false,
+                        ready: false,
+                        recovery: false,
+                        recovery_reason: None,
+                        slot: None,
+                        named_core: false,
+                        maintenance: 0,
+                        update: None,
+                        removal: None,
+                    },
+                )?
             }
         };
-        let mut e = store.entries[i].clone();
+        let mut e = store.entry.clone();
         if e.volume_created.is_none() {
             // Docker's create can return an existing volume's name. If the
             // previous attempt left us without a receipt, labels prove nothing.
             if let Some(volume) = engine.volume(&e.record.volume)? {
                 let reason =
                     if verify_volume(&e, &volume).is_ok() { RecoveryReason::MissingVolumeReceipt } else { RecoveryReason::WrongVolume };
-                return needs_recovery(&mut store, i, reason);
+                return needs_recovery(&mut store, reason);
             }
             let labels = labels(&e, "volume");
             engine.run(&[
@@ -209,48 +239,48 @@ impl Driver {
                 &e.record.volume,
             ])?;
             e.volume_created = Some(engine.owned_volume(&e)?);
-            checkpoint(&mut store, i, &e)?;
+            checkpoint(&mut store, &e)?;
             interrupt("after-volume")?;
         }
         if e.seed_id.is_none() {
             engine.owned_volume(&e)?;
             let holder = match engine.create_unclaimed(&e, image, true)? {
                 Claim::Created(id) => id,
-                Claim::Blocked(reason) => return needs_recovery(&mut store, i, reason),
+                Claim::Blocked(reason) => return needs_recovery(&mut store, reason),
             };
             e.seed_id = Some(holder);
-            checkpoint(&mut store, i, &e)?;
+            checkpoint(&mut store, &e)?;
         }
         let holder = e.seed_id.clone().expect("a seed holder creation receipt was recorded");
         if !e.seeded {
             match engine.initialize(&e, &holder) {
-                Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::WrongVolume),
-                Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::ReplacedVolume),
+                Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, RecoveryReason::WrongVolume),
+                Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, RecoveryReason::ReplacedVolume),
                 result => result?,
             }
             e.seeded = true;
-            checkpoint(&mut store, i, &e)?;
+            checkpoint(&mut store, &e)?;
         }
         if e.record.container_id.is_none() {
             match engine.pinned_volume(&e, &holder, true) {
-                Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::WrongVolume),
-                Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::ReplacedVolume),
+                Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, RecoveryReason::WrongVolume),
+                Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, RecoveryReason::ReplacedVolume),
                 result => result?,
             };
             let id = match engine.create_unclaimed(&e, image, false)? {
                 Claim::Created(id) => id,
-                Claim::Blocked(reason) => return needs_recovery(&mut store, i, reason),
+                Claim::Blocked(reason) => return needs_recovery(&mut store, reason),
             };
             e.record.container_id = Some(id);
-            checkpoint(&mut store, i, &e)?;
+            checkpoint(&mut store, &e)?;
             interrupt("after-create")?;
         }
         let id = e.record.container_id.as_deref().expect("a management container creation receipt was recorded");
         // The management container now holds the mount. Never rediscover a
         // cleanup target by name, even if a crash happened after removal.
         match engine.pinned_volume(&e, id, false) {
-            Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::WrongVolume),
-            Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::ReplacedVolume),
+            Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, RecoveryReason::WrongVolume),
+            Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, RecoveryReason::ReplacedVolume),
             result => result?,
         };
         if !e.seed_removed {
@@ -260,7 +290,7 @@ impl Driver {
             }
             interrupt("after-seed-removal")?;
             e.seed_removed = true;
-            checkpoint(&mut store, i, &e)?;
+            checkpoint(&mut store, &e)?;
         }
         engine.start(&e)?;
         let id = e.record.container_id.as_deref().unwrap();
@@ -273,14 +303,14 @@ impl Driver {
             e.maintenance = welcome.maintenance;
         }
         e.ready = true;
-        store.entries[i] = e.clone();
+        store.entry = e.clone();
         store.save()?;
         Ok(e.record)
     }
 
     pub(crate) fn inspect(&self, id: &EnvironmentId) -> Result<Inspection, String> {
-        let store = Store::open(&self.root)?;
-        let e = by_id(&store, id)?;
+        let store = Target::open(&self.root, id)?;
+        let e = &store.entry;
         if e.recovery || e.update.is_some() || e.removal.is_some() {
             return Ok(Inspection { record: e.record.clone(), state: State::Recovery });
         }
@@ -300,15 +330,37 @@ impl Driver {
         Ok(Inspection { record: e.record.clone(), state })
     }
 
-    pub(crate) fn ensure_running<G>(&self, id: &EnvironmentId, admit: impl FnOnce() -> Result<G, String>) -> Result<(), String> {
-        let store = Store::open(&self.root)?;
-        ensure_running_locked(&Engine::new(&self.docker)?, &store, id, admit)
+    #[cfg(all(windows, luna_test))]
+    pub(super) fn start_fixture(&self, id: &EnvironmentId) -> Result<(), String> {
+        let store = Target::open(&self.root, id)?;
+        Engine::new(&self.docker)?.start(ready(&store.entry)?)
     }
 
     /// The caller owns the long-lived relay child's streams, deadline and
     /// reaping. Creating a command does not start, install or replace a core.
-    pub(crate) fn relay_command(&self, id: &EnvironmentId) -> RelayCommand<'_> {
-        RelayCommand { driver: self, id: id.clone() }
+    pub(crate) fn relay_command(&self, id: &EnvironmentId, container: &str) -> RelayCommand<'_> {
+        RelayCommand { driver: self, id: id.clone(), container: container.into() }
+    }
+
+    /// One explicit attachment on a running container may bring up its
+    /// guest core. Retries of the UI transport never take this path.
+    pub(in crate::environments) fn prepare<G>(
+        &self,
+        id: &EnvironmentId,
+        container: &str,
+        admit: impl FnOnce() -> Result<G, String>,
+    ) -> Result<Welcome, String> {
+        let target = Target::open(&self.root, id)?;
+        let entry = ready(&target.entry)?;
+        if entry.record.container_id.as_deref() != Some(container) {
+            return Err("The environment attachment changed.".into());
+        }
+        let engine = Engine::new(&self.docker)?;
+        if engine.existing(entry)? != State::Running {
+            return Err("The Docker environment is stopped. Choose Start in Settings first.".into());
+        }
+        update::verify_core_file(&engine, entry)?;
+        engine.welcome_admitted(entry, false, admit)
     }
 
     #[cfg(all(luna_test, windows))]
@@ -325,40 +377,30 @@ impl Driver {
         self.docker.command(&args)
     }
 
-    fn relay_at_launch(&self, id: &EnvironmentId) -> Result<Command, String> {
-        let store = Store::open(&self.root)?;
-        let e = ready(&store, id)?;
+    fn relay_at_launch(&self, e: &Entry) -> Result<Command, String> {
+        let e = ready(e)?;
         let engine = Engine::new(&self.docker)?;
         if engine.existing(e)? != State::Running {
             return Err("the Docker environment is stopped".into());
         }
         let (id, exe) = relay_target(e)?;
         engine.check_current()?;
-        self.docker.command(&relay_args(id, &exe))
+        self.docker.command(&["exec", "-i", "-u", "agent", id, &exe, "relay-ui"])
     }
 
     #[cfg(all(luna_test, windows))]
     pub(super) fn test_welcome(&self, id: &EnvironmentId) -> Result<Welcome, String> {
         // Exercise the same admission path as a deferred relay launch.
-        self.relay_at_launch(id)?;
-        let store = Store::open(&self.root)?;
-        Engine::new(&self.docker)?.welcome(ready(&store, id)?)
+        let store = Target::open(&self.root, id)?;
+        self.relay_at_launch(&store.entry)?;
+        Engine::new(&self.docker)?.welcome(ready(&store.entry)?)
     }
 
     #[cfg(all(luna_test, windows))]
     pub(super) fn test_stop_idle(&self, id: &EnvironmentId) -> Result<(), String> {
-        let store = Store::open(&self.root)?;
-        update::stop_old(&Engine::new(&self.docker)?, ready(&store, id)?)
+        let store = Target::open(&self.root, id)?;
+        update::stop_old(&Engine::new(&self.docker)?, ready(&store.entry)?)
     }
-}
-
-fn ensure_running_locked<G>(
-    engine: &Engine<'_>,
-    store: &Store,
-    id: &EnvironmentId,
-    admit: impl FnOnce() -> Result<G, String>,
-) -> Result<(), String> {
-    engine.start_admitted(ready(store, id)?, admit)
 }
 
 fn interrupt(_point: &str) -> Result<(), String> {
@@ -369,8 +411,8 @@ fn interrupt(_point: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn checkpoint(store: &mut Store, i: usize, entry: &Entry) -> Result<(), String> {
-    store.entries[i] = entry.clone();
+fn checkpoint(store: &mut Target, entry: &Entry) -> Result<(), String> {
+    store.entry = entry.clone();
     store.save()
 }
 
@@ -379,19 +421,14 @@ enum Claim {
     Blocked(RecoveryReason),
 }
 
-fn needs_recovery<T>(store: &mut Store, i: usize, reason: RecoveryReason) -> Result<T, String> {
-    store.entries[i].recovery_reason = Some(reason);
-    store.entries[i].recovery = true;
+fn needs_recovery<T>(store: &mut Target, reason: RecoveryReason) -> Result<T, String> {
+    store.entry.recovery_reason = Some(reason);
+    store.entry.recovery = true;
     store.save()?;
     Err(RECOVERY.into())
 }
 
-fn by_id<'a>(store: &'a Store, id: &EnvironmentId) -> Result<&'a Entry, String> {
-    store.entries.iter().find(|e| e.record.id == *id).ok_or_else(|| "unknown Docker environment".into())
-}
-
-fn ready<'a>(store: &'a Store, id: &EnvironmentId) -> Result<&'a Entry, String> {
-    let entry = by_id(store, id)?;
+fn ready(entry: &Entry) -> Result<&Entry, String> {
     if entry.recovery || entry.update.is_some() || entry.removal.is_some() {
         return Err(RECOVERY.into());
     }
@@ -562,13 +599,8 @@ impl<'a> Engine<'a> {
     }
 
     fn start(&self, e: &Entry) -> Result<(), String> {
-        self.start_admitted(e, || Ok(()))
-    }
-
-    fn start_admitted<G>(&self, e: &Entry, admit: impl FnOnce() -> Result<G, String>) -> Result<(), String> {
         if self.existing(e)? == State::Stopped {
-            self.check_current()?;
-            self.docker.run_admitted(&["container", "start", e.record.container_id.as_deref().unwrap()], Input::None, SHORT, admit)?;
+            self.run(&["container", "start", e.record.container_id.as_deref().unwrap()])?;
             if self.existing(e)? != State::Running {
                 return Err("the Docker environment did not stay running".into());
             }
@@ -684,6 +716,10 @@ impl<'a> Engine<'a> {
     }
 
     fn welcome_mode(&self, e: &Entry, probe: bool) -> Result<Welcome, String> {
+        self.welcome_admitted(e, probe, || Ok(()))
+    }
+
+    fn welcome_admitted<G>(&self, e: &Entry, probe: bool, admit: impl FnOnce() -> Result<G, String>) -> Result<Welcome, String> {
         if self.existing(e)? != State::Running {
             return Err("the Docker environment is not running".into());
         }
@@ -702,7 +738,8 @@ impl<'a> Engine<'a> {
         if probe {
             args[6] = "relay-check";
         }
-        let response = self.call(&args, Input::Hello(bytes), Duration::from_secs(25))?;
+        self.check_current()?;
+        let response = self.docker.run_admitted(&args, Input::Hello(bytes), Duration::from_secs(25), admit)?;
         let mut input = response.as_slice();
         let (kind, body) = ipc::read_frame_within(&mut input, WELCOME_MAX).map_err(|e| e.to_string())?;
         let res: Res = parse(&body)?;
@@ -1048,7 +1085,27 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_during_inspection_never_starts_the_container() {
+    fn failed_target_lock_and_readiness_checks_consume_the_prepare_claim() {
+        let _alone = crate::agents::stops_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let e = entry("work");
+        let id = e.record.id.clone();
+        let held = Target::insert(tmp.path(), e).unwrap();
+        let owner = crate::environments::coordinator::Connection::default();
+        let check = |reason: &str| {
+            let generation = owner.reserve(&id, "fixture".into()).unwrap();
+            let driver = Driver { root: tmp.path().into(), docker: Docker::scripted(|_| panic!("not ready")) };
+            assert!(owner.prepare(&id, generation, || Ok(driver)).unwrap_err().contains(reason));
+            assert!(owner.prepare(&id, generation, || panic!("consumed claim")).is_err());
+        };
+        check("in progress");
+        drop(held);
+        check("incomplete");
+    }
+
+    #[test]
+    fn coordinator_detach_during_prepare_inspection_revokes_the_starting_relay() {
+        let _alone = crate::agents::stops_for_test();
         let tmp = tempfile::tempdir().unwrap();
         let mut e = entry("work");
         let id = "e".repeat(64);
@@ -1058,21 +1115,24 @@ mod tests {
         e.seed_removed = true;
         e.ready = true;
         resume_volume(&mut e, tmp.path());
-        let guest = crate::corelink::GuestLink::new(e.record.id.clone());
-        let inspecting = guest.clone();
+        let owner = crate::environments::coordinator::Connection::default();
+        let generation = owner.reserve(&e.record.id, id.clone()).unwrap();
+        let inspecting = owner.clone();
         let fixture = e.clone();
         let docker = Docker::scripted(move |args| match args {
             ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
             ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
             ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
             ["container", "inspect", ..] => {
-                inspecting.close();
-                Ok(container_fixture(&fixture, &id, false, false).to_string().into_bytes())
+                inspecting.cancel(&fixture.record.id, generation);
+                Ok(container_fixture(&fixture, &id, false, true).to_string().into_bytes())
             }
+            ["exec", "-u", "agent", _, "/usr/bin/sha256sum", "--", exe] => Ok(format!("{}  {exe}\n", fixture.core_hash).into_bytes()),
             _ => panic!("a canceled inspection must not send {args:?}"),
         });
         let driver = Driver { root: tmp.path().to_owned(), docker };
-        assert_eq!(driver.ensure_running(&e.record.id, || guest.admit_start()).unwrap_err(), "the environment was detached");
+        assert!(owner.prepare(&e.record.id, generation, || Ok(driver)).unwrap_err().contains("attachment changed"));
+        assert!(owner.prepare(&e.record.id, generation, || panic!("canceled claim")).is_err());
     }
 
     #[test]
@@ -1229,8 +1289,10 @@ mod tests {
             _ => panic!("a different engine must not receive relay commands"),
         });
         let d = Driver { root: tmp.path().to_owned(), docker };
-        let pending = d.relay_command(&e.record.id);
-        assert!(pending.start::<()>(|_| panic!("foreign engine reached spawn")).unwrap_err().contains("engine changed"));
+        let pending = d.relay_command(&e.record.id, e.record.container_id.as_ref().unwrap());
+        assert!(
+            matches!(pending.start::<()>(|_| panic!("foreign engine reached spawn")), Err(RelayError::Unavailable(why)) if why.contains("engine changed"))
+        );
     }
 
     #[test]
@@ -1331,15 +1393,15 @@ mod tests {
         a.save().unwrap();
         drop(a);
         let mut b = Store::open(tmp.path()).unwrap();
-        let resumed = by_id(&b, &e.record.id).unwrap();
+        let resumed = &b.entries[0];
         assert_eq!(resumed.record, e.record);
-        assert!(ready(&b, &e.record.id).is_err());
+        assert!(ready(resumed).is_err());
         b.entries[0].volume_created = Some(verify_volume(resumed, &v).unwrap());
         b.save().unwrap();
         drop(b);
         e.volume_created = verify_volume(&e, &v).ok();
         let c = Store::open(tmp.path()).unwrap();
-        assert_eq!(by_id(&c, &e.record.id).unwrap().volume_created, e.volume_created);
+        assert_eq!(c.entries[0].volume_created, e.volume_created);
     }
 
     #[cfg(target_os = "linux")]

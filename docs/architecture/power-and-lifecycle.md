@@ -462,6 +462,17 @@ another program's and is left alone.
   (`background::running`, `Life::active`). Leaving, it stops every helper's turn with its
   process tree (`background::stop_all`) and takes `core.json` (and off Windows
   its socket) along.
+- The native core also stays up during environment creation, guest
+  preparation and lifecycle operations. `Welcome.environmentWork` blocks
+  automatic replacement across builds. Idle exit and endpoint shutdown
+  take exclusive admission in `environments/coordinator.rs` so they cannot
+  race a newly admitted operation. This covers host operations only.
+  Guest activity and loss of guest contact still need the control link.
+  A window-only update can keep an older native core with the same
+  fingerprint. Docker operations require the exact release too. On
+  Windows the executable copy key for Docker-enabled builds hashes the
+  fingerprint and release version together so the next start loads the
+  updated core. Other builds use the fingerprint as their copy key.
 - **The endpoint** ([ADR-0021](../adr/0021-core-endpoint-by-os-identity.md)).
   The core listens on a name it draws afresh at each start (`endpoint/`): on
   Windows a named pipe, `\\.\pipe\rm-luna-core-<32 hex>`, made with

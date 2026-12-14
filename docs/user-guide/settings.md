@@ -35,6 +35,12 @@ The window shows one target at a time. Switching does not stop sessions
 on the old target. To return to them, select that target again. If Luna
 reports a version mismatch after an app upgrade, it leaves the guest core
 and its sessions alone. **Attach** never upgrades a guest core.
+Choose **Start** first for a stopped container. If the connection drops,
+Luna retries automatically while the environment is selected. Retries
+leave stopped containers and guest cores stopped. Choose **Attach** again
+to start a missing core in a running container. If **Update**, **Refresh**
+or **Recover** replaces the container, retries stop. Choose **Attach** to
+connect to the replacement.
 
 Settings lists saved environments even when Docker Desktop is unavailable.
 **Running** and **Stopped** describe the container. **Active** means the
@@ -80,6 +86,11 @@ without changing its accounts, projects, or volume. Let its chats, sign-ins,
 helpers, and pending removals finish first. An update does not close them
 for you. If an interruption leaves **Update needs recovery** on the row,
 choose **Recover** before attaching again.
+
+If an image check or **Update** reports another operation in progress
+while Luna is creating or updating a different environment, wait for that
+operation to finish and check again. Luna can save a new image offer
+once the other operation has finished using the previous one.
 
 Switch to **This PC** to install an app update or use the PC's power
 controls. The guest's own Claude Code and Codex updates remain separate.

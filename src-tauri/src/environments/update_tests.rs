@@ -288,7 +288,13 @@ impl Fixture {
     }
 
     fn run(&self) -> Result<EnvironmentRecord, String> {
-        self.driver.update_with(&self.request, &self.image, || Ok(b"core".to_vec()), |_| {})
+        self.driver.update_with(
+            Target::open(&self.driver.root, &self.request.id)?,
+            &self.request,
+            &self.image,
+            || Ok(b"core".to_vec()),
+            |_| {},
+        )
     }
 
     fn recovery(&self) -> Recover {
@@ -297,7 +303,7 @@ impl Fixture {
     }
 
     fn recover(&self) -> Result<EnvironmentRecord, String> {
-        self.driver.recover_update(&self.recovery(), |_| {})
+        self.driver.recover_update(Target::open(&self.driver.root, &self.request.id)?, &self.recovery(), |_| {})
     }
 
     fn interrupted(&self, point: &'static str) {
@@ -323,18 +329,44 @@ fn active_session_refuses_without_stop() {
 }
 
 #[test]
+fn neither_preparation_nor_relay_starts_a_stopped_container() {
+    let f = Fixture::new(Fault::None);
+    f.runtime.lock().unwrap().old = Some(false);
+    assert!(f.driver.prepare(&f.request.id, OLD, || Ok(())).unwrap_err().contains("stopped"));
+    let relay = f.driver.relay_command(&f.request.id, OLD);
+    // A retry can check the receipt while maintenance owns the target.
+    let _locked = Target::open(&f.driver.root, &f.request.id).unwrap();
+    assert!(matches!(relay.start::<()>(|_| panic!("stopped container")), Err(RelayError::Unavailable(why)) if why.contains("stopped")));
+    assert!(f.actions().is_empty());
+}
+
+#[test]
+fn attachment_cannot_follow_a_replacement_container() {
+    let f = Fixture::new(Fault::None);
+    assert!(f.driver.prepare(&f.request.id, NEW, || Ok(())).unwrap_err().contains("changed"));
+    assert!(matches!(f.driver.relay_command(&f.request.id, NEW).start::<()>(|_| panic!("wrong container")), Err(RelayError::Changed)));
+    assert!(f.actions().is_empty());
+}
+
+#[test]
 fn new_start_cannot_race_recreate() {
     let f = Fixture::new(Fault::None);
     f.driver
         .update_with(
+            Target::open(&f.driver.root, &f.request.id).unwrap(),
             &f.request,
             &f.image,
-            || Ok(b"core".to_vec()),
+            || {
+                assert!(Store::open(&f.driver.root).is_ok());
+                assert!(Target::open(&f.driver.root, &f.request.id).is_err());
+                Ok(b"core".to_vec())
+            },
             |step| {
                 if matches!(step, Progress::Replacing) {
+                    assert!(Store::open(&f.driver.root).is_ok());
                     assert!(Store::maintenance(&f.driver.root, &f.request.id).is_err());
-                    // The registry lock also excludes a second process trying to start/relay.
-                    assert!(f.driver.ensure_running::<()>(&f.request.id, || panic!("must not admit a start")).is_err());
+                    // The per-target lock still excludes a competing start.
+                    assert!(f.driver.prepare::<()>(&f.request.id, OLD, || panic!("must not admit a start")).is_err());
                 }
             },
         )
@@ -477,12 +509,24 @@ fn stale_update_and_stale_recover_cannot_finish_another_offer() {
     drop(store);
 
     let actions = f.actions();
-    assert!(f.driver.update(&f.request, |_| {}).unwrap_err().contains("already pending"));
+    assert!(f
+        .driver
+        .update(Target::open(&f.driver.root, &f.request.id).unwrap(), &f.request, |_| {})
+        .unwrap_err()
+        .contains("already pending"));
     assert!(f.run().unwrap_err().contains("already pending"));
-    assert!(f.driver.recover_update(&stale, |_| {}).unwrap_err().contains("recovery changed"));
+    assert!(f
+        .driver
+        .recover_update(Target::open(&f.driver.root, &f.request.id).unwrap(), &stale, |_| {})
+        .unwrap_err()
+        .contains("recovery changed"));
     let mut wrong_digest = f.recovery();
     wrong_digest.candidate_digest = stale.candidate_digest;
-    assert!(f.driver.recover_update(&wrong_digest, |_| {}).unwrap_err().contains("recovery changed"));
+    assert!(f
+        .driver
+        .recover_update(Target::open(&f.driver.root, &f.request.id).unwrap(), &wrong_digest, |_| {})
+        .unwrap_err()
+        .contains("recovery changed"));
     assert_eq!(f.actions(), actions);
     assert!(!actions.contains(&"rm old".into()));
 }
@@ -530,7 +574,11 @@ fn older_guest_refuses_same_digest_core_refresh() {
     f.image.digest.clone_from(&f.request.expected_digest);
     f.image.image_version = f.saved().record.image_version;
     f.request.offered_digest.clone_from(&f.image.digest);
-    assert!(f.driver.update_with(&f.request, &f.image, || Ok(b"next core".to_vec()), |_| {}).unwrap_err().contains("must be recreated"));
+    assert!(f
+        .driver
+        .update_with(Target::open(&f.driver.root, &f.request.id).unwrap(), &f.request, &f.image, || Ok(b"next core".to_vec()), |_| {})
+        .unwrap_err()
+        .contains("must be recreated"));
     assert!(f.actions().is_empty() && f.saved().update.is_none());
 }
 
@@ -555,7 +603,7 @@ impl Fixture {
     }
 
     fn lifecycle(&self, action: Action, request: &lifecycle::Request) -> Result<(), String> {
-        lifecycle::apply(&self.driver.root, || Ok(&self.driver.docker), action, request, || Ok(()), &|_| {})
+        lifecycle::apply(Target::open(&self.driver.root, &request.id)?, || Ok(&self.driver.docker), action, request, &|_| {})
     }
 
     fn act(&self, action: Action) -> Result<(), String> {
@@ -736,6 +784,19 @@ fn lifecycle_forget_wrong_volume_requires_an_absent_stamp_on_the_same_engine() {
     f.driver.docker = Docker::scripted(|args| panic!("unexpected Docker call: {args:?}"));
     f.act(Action::Forget).unwrap();
     assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+}
+
+#[test]
+fn lifecycle_removes_the_local_list_before_retiring_the_row_without_a_window() {
+    for (action, fault) in [(Action::Remove, Fault::None), (Action::Forget, Fault::OtherEngine)] {
+        let f = Fixture::new(fault);
+        let dir = f.driver.root.join(crate::native::state_file::DIR).join(format!("environment-{}", f.request.id.as_str()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chats.json"), "guest").unwrap();
+        f.act(action).unwrap();
+        assert!(!dir.exists());
+        assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+    }
 }
 
 #[test]

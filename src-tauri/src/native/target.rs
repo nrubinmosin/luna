@@ -24,7 +24,8 @@ pub(super) struct Guest {
 fn owns_desktop(cmd: &str) -> bool {
     matches!(
         cmd,
-        "read_text_file"
+        "coordinate_environment"
+            | "read_text_file"
             | "open_text_file_editor"
             | "open_text_file_folder"
             | "open_session_folder"

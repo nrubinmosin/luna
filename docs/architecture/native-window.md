@@ -78,15 +78,24 @@ Quit while attached to a guest closes the relay and leaves both cores alone.
 
 ### Selecting the core
 
-The window owns the selection and only attaches to one core at a time.
+The window displays one workspace at a time. While a guest is selected
+it keeps the native connection for Settings calls to the coordinator and
+uses a separate relay for the guest UI. The host rejects generic calls to
+the coordinator. Before queuing an ordinary native request, the window
+rechecks the selected epoch and connection under the detach lock. It
+releases the lock before waiting for a reply. The native reader checks
+the epoch under that same lock when queuing a scoped event. Detach can
+then retire the queue without a late event reclaiming its budget. Only
+coordinator calls keep using the connection. Returning to This PC closes
+it and attaches a fresh UI reader
+with its own connection serial, even if the core process stayed up.
 Before switching, it flushes the old target's chat list and editor drafts.
 This PC keeps the existing native files and legacy import. Guest workspace
 files and drafts use the registry's stable environment ID. On a target
 change the window rebuilds the session models in place, retaining its
 theme and placement. Old callbacks retain their original host binding.
-Settings reads the last committed registry even while the driver holds
-its writer lock, so the route back to This PC does not disappear during
-an inspection.
+Settings requests the last committed registry from the native core.
+The route back to This PC remains available if that connection fails.
 
 For a guest the driver checks the local Docker engine and the owned
 container, then supplies a piped Docker exec child without a terminal.

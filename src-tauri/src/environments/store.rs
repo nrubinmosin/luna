@@ -3,7 +3,7 @@ use crate::held::Dir;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) const DIRECTORY: &str = "docker-environments";
 const REGISTRY: &str = "registry.json";
@@ -81,6 +81,7 @@ impl Entry {
 pub(super) struct Store {
     pub(super) dir: Dir,
     _lock: StoreLock,
+    root: PathBuf,
     pub entries: Vec<Entry>,
 }
 
@@ -88,12 +89,26 @@ pub(super) struct StoreLock(File);
 
 impl StoreLock {
     fn take(path: &Path) -> Result<Self, String> {
+        Self::acquire(path, false)
+    }
+
+    fn acquire(path: &Path, shared: bool) -> Result<Self, String> {
         let lock = crate::secret::open_private(path).map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => "another Docker environment operation is in progress".into(),
-            std::fs::TryLockError::Error(e) => e.to_string(),
-        })?;
-        Ok(Self(lock))
+        // Let unrelated, short journal commits finish before failing a
+        // checkpoint. Never wait for a target lock while holding registry.lock.
+        let registry = path.file_name().is_some_and(|name| name == LOCK);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        loop {
+            let result = if shared { lock.try_lock_shared() } else { lock.try_lock() };
+            match result {
+                Ok(()) => return Ok(Self(lock)),
+                Err(std::fs::TryLockError::WouldBlock) if registry && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err("another Docker environment operation is in progress".into()),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
+            }
+        }
     }
 }
 
@@ -129,16 +144,21 @@ impl Store {
         let path = root.join(DIRECTORY);
         crate::secret::private_dir(&path).map_err(|e| e.to_string())?;
         let dir = Dir::open_itself(&path).map_err(|e| e.to_string())?;
-        // Never block the window on another process's pull or provisioning.
         let lock = StoreLock::take(&path.join(LOCK))?;
         let entries = Self::load(&dir)?;
         // Only this registry's interrupted writes, and only while locked.
         dir.sweep_temps(REGISTRY).map_err(|e| e.to_string())?;
-        Ok(Self { dir, _lock: lock, entries })
+        Ok(Self { dir, _lock: lock, root: root.into(), entries })
     }
 
     pub(super) fn maintenance(root: &Path, id: &super::EnvironmentId) -> Result<StoreLock, String> {
         StoreLock::take(&root.join(DIRECTORY).join(format!("maintenance-{}.lock", id.as_str())))
+    }
+
+    // A pull or swap must not hold registry.lock. Only advancing the
+    // signed image floor conflicts with creates, which can run together.
+    pub(super) fn image_lock(&self, shared: bool) -> Result<StoreLock, String> {
+        StoreLock::acquire(&self.root.join(DIRECTORY).join("image-floor.lock"), shared)
     }
 
     fn load(dir: &Dir) -> Result<Vec<Entry>, String> {
@@ -219,9 +239,110 @@ impl Store {
     }
 }
 
+/// Long operations keep just one receipt and its maintenance lock. Each
+/// checkpoint reloads the latest registry and edits only that receipt.
+/// A stale writer must never restore a deleted row or undo a sibling's work.
+pub(super) struct Target {
+    pub(super) root: PathBuf,
+    _maintenance: StoreLock,
+    committed: Vec<u8>,
+    pub entry: Entry,
+}
+
+impl Target {
+    pub fn open(root: &Path, id: &super::EnvironmentId) -> Result<Self, String> {
+        let store = Store::open(root)?;
+        let entry = store.entries.iter().find(|e| e.record.id == *id).ok_or("Unknown Docker environment")?;
+        Self::lock(root, entry.clone())
+    }
+
+    pub fn insert(root: &Path, entry: Entry) -> Result<Self, String> {
+        let mut store = Store::open(root)?;
+        if store.entries.iter().any(|e| e.record.name == entry.record.name || e.record.id == entry.record.id) {
+            return Err("The environment was already registered. Check Settings again.".into());
+        }
+        let target = Self::lock(root, entry)?;
+        store.entries.push(target.entry.clone());
+        store.save()?;
+        Ok(target)
+    }
+
+    fn lock(root: &Path, entry: Entry) -> Result<Self, String> {
+        let maintenance = Store::maintenance(root, &entry.record.id)?;
+        let committed = serde_json::to_vec(&entry).map_err(|e| e.to_string())?;
+        Ok(Self { root: root.into(), _maintenance: maintenance, committed, entry })
+    }
+
+    fn current(&self) -> Result<(Store, usize), String> {
+        let store = Store::open(&self.root)?;
+        let i = store.entries.iter().position(|e| e.record.id == self.entry.record.id).ok_or("The environment disappeared")?;
+        if serde_json::to_vec(&store.entries[i]).map_err(|e| e.to_string())? != self.committed {
+            return Err("The environment changed during maintenance.".into());
+        }
+        Ok((store, i))
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        let (mut store, i) = self.current()?;
+        store.entries[i] = self.entry.clone();
+        store.save()?;
+        self.committed = serde_json::to_vec(&self.entry).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn remove(self) -> Result<(), String> {
+        let (mut store, i) = self.current()?;
+        store.entries.remove(i);
+        store.save()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoints_merge_across_targets_even_after_a_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a = Target::insert(root, super::super::driver::test_creation_entry("a")).unwrap();
+        let mut b = Target::insert(root, super::super::driver::test_creation_entry("b")).unwrap();
+        assert!(Target::open(root, &a.entry.record.id).is_err());
+        assert!(Target::insert(root, super::super::driver::test_creation_entry("a")).is_err());
+        a.remove().unwrap();
+        b.entry.volume_created = Some("time".into());
+        b.save().unwrap();
+        let snapshot = Store::snapshot(root).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].record.id, b.entry.record.id);
+        assert_eq!(snapshot[0].volume_created.as_deref(), Some("time"));
+    }
+
+    #[test]
+    fn changed_receipt_is_never_overwritten_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = Target::insert(dir.path(), super::super::driver::test_creation_entry("work")).unwrap();
+        let mut other = Store::open(dir.path()).unwrap();
+        other.entries[0].core_hash = "e".repeat(64);
+        other.save().unwrap();
+        drop(other);
+        assert!(target.save().is_err());
+        assert!(target.remove().is_err());
+        assert_eq!(Store::snapshot(dir.path()).unwrap()[0].core_hash, "e".repeat(64));
+    }
+
+    #[test]
+    fn concurrent_creates_pin_the_floor_without_holding_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Store::open(dir.path()).unwrap().image_lock(true).unwrap();
+        let second = Store::open(dir.path()).unwrap().image_lock(true).unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.image_lock(false).is_err());
+        drop(first);
+        assert!(store.image_lock(false).is_err());
+        drop(second);
+        assert!(store.image_lock(false).is_ok());
+    }
 
     #[test]
     fn settings_can_read_the_committed_registry_while_attach_holds_the_lock() {

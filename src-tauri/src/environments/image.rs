@@ -109,8 +109,13 @@ fn check(image: &ImageDescriptor, accepted: Option<&Accepted>, baseline: Option<
     Ok(())
 }
 
-// Called again while the provisioning lock is held, so another process
-// cannot advance the accepted version between the check and container create.
+pub(super) fn pin(root: &Path, image: &ImageDescriptor) -> Result<super::store::StoreLock, String> {
+    let store = Store::open(root)?;
+    let pin = store.image_lock(true)?;
+    check_for_create(&store, image)?;
+    Ok(pin)
+}
+
 pub(super) fn check_for_create(store: &Store, image: &ImageDescriptor) -> Result<(), String> {
     #[cfg(luna_test)]
     if image.local {
@@ -146,6 +151,7 @@ fn accept_candidate(
 
 fn persist(store: &Store, image: &ImageDescriptor, envelope: String, previous: Option<&Accepted>) -> Result<(), String> {
     if !previous.is_some_and(|r| r.version == image.image_version && r.digest == image.digest && r.envelope == envelope) {
+        let _exclusive = store.image_lock(false)?;
         let record = Accepted { version: image.image_version, digest: image.digest.clone(), envelope };
         store.replace(STATE, &serde_json::to_vec(&record).map_err(|e| e.to_string())?)?;
     }

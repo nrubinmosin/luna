@@ -3,7 +3,8 @@
 
 pub(crate) fn from_args() -> bool {
     let arg = std::env::args_os().nth(1);
-    let Some(mode @ ("relay" | "relay-maintenance" | "relay-check" | "relay-readback")) = arg.as_deref().and_then(std::ffi::OsStr::to_str)
+    let Some(mode @ ("relay" | "relay-ui" | "relay-maintenance" | "relay-check" | "relay-readback")) =
+        arg.as_deref().and_then(std::ffi::OsStr::to_str)
     else {
         return false;
     };
@@ -75,6 +76,10 @@ mod linux {
         }
         crate::paths::set_data_dir(data.to_owned());
         ipc::prepare_core_dir()?;
+        if mode == "relay-ui" {
+            let stream = attach_ui(&ipc::discovery_file())?;
+            return forward(&stream);
+        }
         if mode == "relay-maintenance" {
             let mut stream = attach(&ipc::discovery_file(), || Err(io::Error::other("no running guest core could attest that it is idle")))
                 .map_err(|why| io::Error::other(format!("maintenance refused: {why}")))?;
@@ -108,6 +113,10 @@ mod linux {
         }
         let stream = attach(&ipc::discovery_file(), || start(data, log))?;
         forward(&stream)
+    }
+
+    fn attach_ui(file: &Path) -> io::Result<Stream> {
+        attach(file, || Err(io::Error::other("No running guest core. Select Attach in Settings.")))
     }
 
     fn forward(stream: &Stream) -> io::Result<()> {
@@ -1031,6 +1040,14 @@ mod linux {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
+        }
+
+        #[test]
+        fn the_ui_relay_refuses_missing_discovery_without_starting_a_core() {
+            let scratch = Scratch::new();
+            let discovery = scratch.0.join("core.json");
+            assert!(attach_ui(&discovery).err().unwrap().to_string().contains("No running guest core"));
+            assert!(!discovery.exists());
         }
 
         fn discovery(pid: u32) -> Discovery {

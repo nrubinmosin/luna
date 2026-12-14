@@ -19,7 +19,7 @@
 mod guest;
 mod transport;
 mod v1;
-pub(crate) use guest::{GuestLink, GUEST_PREPARE};
+pub(crate) use guest::GuestLink;
 
 use crate::backlog::Backlog;
 use crate::corecmd;
@@ -103,6 +103,7 @@ struct Conn {
     /// answers with and its install is held to (`stop_all_sessions`,
     /// `hold_for_install`).
     core: Option<CoreId>,
+    same_release: bool,
     close: Mutex<Option<Close>>,
 }
 
@@ -121,7 +122,7 @@ impl Conn {
     /// `over`, refusing past `max` bytes waiting.
     #[cfg(test)]
     fn over_bounded(stream: impl Write + Send + 'static, max: usize, core: Option<CoreId>) -> Arc<Conn> {
-        Self::on_target(stream, max, core, Default::default(), None)
+        Self::on_target(stream, max, core, Default::default(), None, false)
     }
 
     fn key(&self, id: u64) -> luna_window::identity::Qualified<u64> {
@@ -134,6 +135,7 @@ impl Conn {
         core: Option<CoreId>,
         target: luna_window::identity::Target,
         incarnation: Option<String>,
+        same_release: bool,
     ) -> Arc<Conn> {
         static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
         Arc::new_cyclic(|conn| {
@@ -155,6 +157,7 @@ impl Conn {
                 pending: Mutex::new(Some(HashMap::new())),
                 max,
                 core,
+                same_release,
                 close: Mutex::new(None),
             }
         })
@@ -226,6 +229,9 @@ fn writer(mut stream: impl Write, frames: std::sync::mpsc::Receiver<Vec<u8>>, co
 }
 
 static CURRENT: Mutex<Option<Arc<Conn>>> = Mutex::new(None);
+// While displaying a guest, only the coordinator can use the former
+// native connection. A new UI attachment always gets a new reader.
+static COORDINATOR: Mutex<Option<Arc<Conn>>> = Mutex::new(None);
 /// Which connection is the current one: a restart replaces it, and the old
 /// one's end must not then read as the new core going down.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -306,29 +312,63 @@ pub(crate) fn for_native<T>(epoch: u64, call: impl FnOnce() -> Result<T, String>
 }
 
 /// Called only under ATTACHING, before a guest transport is opened.
-pub(crate) fn detach_native() -> Result<(), String> {
+pub(crate) fn detach_native(generation: u64) -> Result<luna_window::identity::Binding, String> {
     let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
     let held = HELD.try_lock().map_err(|_| "Finish the app installation before switching")?;
     if held.is_some() || RESTARTING.load(Ordering::SeqCst) {
         return Err("Finish the core restart or app installation before switching".into());
     }
+    let origin = native_binding(generation, native_epoch());
     NATIVE_ENABLED.store(false, Ordering::Release);
     NATIVE_EPOCH.fetch_add(1, Ordering::AcqRel);
     GENERATION.fetch_add(1, Ordering::SeqCst);
     let conn = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(conn) = conn {
-        conn.close();
-    }
-    // On the next selection of This PC, calls may arrive before the new
-    // connector thread acquires ATTACHING. They should wait for it.
+    *COORDINATOR.lock().unwrap_or_else(|e| e.into_inner()) = conn;
     let mut state = link().lock().unwrap_or_else(|e| e.into_inner());
     *state = LinkState { state: "starting", revision: state.revision + 1, ..Default::default() };
-    Ok(())
+    Ok(origin)
+}
+
+/// The reader can pause after decoding an event. Either it enqueues
+/// before detach retires its budget, or the epoch has already changed.
+pub(crate) fn enqueue_native(epoch: u64, enqueue: impl FnOnce() -> bool) -> bool {
+    let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+    !native_current(epoch) || enqueue()
 }
 
 pub(crate) fn resume_native() {
+    let old = COORDINATOR.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(conn) = old {
+        conn.close();
+    }
     NATIVE_ENABLED.store(true, Ordering::Release);
     start();
+}
+
+/// The only operation the window can address to This PC while displaying
+/// a guest. Never route a guest command or retry a mutation here.
+pub(crate) fn coordinate(op: crate::environments::coordinator::Operation) -> Result<Value, String> {
+    use crate::environments::coordinator::{Operation, COMMAND};
+    let conn = if NATIVE_ENABLED.load(Ordering::Acquire) {
+        current_by(std::time::Instant::now() + LINK_WAIT)?.1
+    } else {
+        COORDINATOR.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("The native core is unavailable.")?
+    };
+    if !conn.same_release {
+        return Err("Docker environments need this version of the native core. Finish your sessions, quit Luna and reopen it.".into());
+    }
+    let cancel = matches!(op, Operation::Cancel { .. });
+    let args = serde_json::to_value(op).map_err(|e| e.to_string())?;
+    let result = ask(&conn, COMMAND.into(), args, cancel.then_some(Duration::from_secs(2)));
+    if cancel && result.is_err() {
+        // A lost cancellation must revoke the connection's reservations too.
+        conn.close();
+    }
+    result
+}
+
+fn same_release(core: &Welcome) -> bool {
+    core.fingerprint == env!("LUNA_CORE_FP") && core.version == env!("CARGO_PKG_VERSION")
 }
 
 fn link() -> &'static Mutex<LinkState> {
@@ -376,7 +416,14 @@ fn connect(epoch: u64) {
                     set(LinkState { state: "down", core: None, error: Some("cannot use the connection".into()), ..Default::default() });
                     return;
                 };
-                let conn = Conn::on_target(writer, OUT_MAX, Some(identity(&core)), Default::default(), core.incarnation.clone());
+                let conn = Conn::on_target(
+                    writer,
+                    OUT_MAX,
+                    Some(identity(&core)),
+                    Default::default(),
+                    core.incarnation.clone(),
+                    same_release(&core),
+                );
                 *conn.close.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || closer.shutdown()));
                 // A restart has taken over from here, or is stopping this core
                 // to start the next: no core for this connection to stand for.
@@ -473,7 +520,7 @@ fn make_current(conn: &Arc<Conn>, rejoined: bool) -> bool {
 /// and each reattaches from the scrollback (core.store.ts).
 fn rejoin(generation: u64) -> Option<(Stream, Welcome)> {
     let _attaching = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
-    if !NATIVE_ENABLED.load(Ordering::Acquire) || GENERATION.load(Ordering::Acquire) != generation {
+    if GENERATION.load(Ordering::Acquire) != generation {
         return None;
     }
     let Found::Current(found) = discover().filter(Found::running)? else { return None };
@@ -578,6 +625,9 @@ fn verdict(core: &Welcome, elevated: bool, v1: bool) -> Verdict {
     }
     if !v1 && core.fingerprint == env!("LUNA_CORE_FP") {
         return Verdict::Attach;
+    }
+    if core.environment_work {
+        return Verdict::Foreign;
     }
     if core.sessions == 0 {
         return Verdict::Replace;
@@ -892,20 +942,21 @@ pub(crate) fn request_within(
     selected: Option<&mut luna_window::identity::Binding>,
 ) -> Result<Value, String> {
     let started = std::time::Instant::now();
-    let conn = current_by(started + within.map_or(LINK_WAIT, |w| w.min(LINK_WAIT)))?;
+    let (epoch, conn) = current_by(started + within.map_or(LINK_WAIT, |w| w.min(LINK_WAIT)))?;
     // A reply may wait on the UI thread across a reconnect. Record the
     // connection that receives the request before waiting for its answer.
     if let Some(binding) = selected {
         binding.revision = Some(conn.serial);
         binding.incarnation.clone_from(&conn.incarnation);
     }
-    ask(&conn, cmd, args, within.map(|w| w.saturating_sub(started.elapsed())))
+    let asked = submit_native(epoch, &conn, cmd, args)?;
+    answer_to(&conn, asked, within.map(|w| w.saturating_sub(started.elapsed())))
 }
 
 /// The connection in use. The panes ask for their sessions as soon as the
 /// page is up, which can be before the core is: while it is being found,
 /// started or replaced, they wait rather than fail, until `deadline`.
-fn current_by(deadline: std::time::Instant) -> Result<Arc<Conn>, String> {
+fn current_by(deadline: std::time::Instant) -> Result<(u64, Arc<Conn>), String> {
     let epoch = REQUESTED_NATIVE_EPOCH.get().unwrap_or_else(native_epoch);
     loop {
         let taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
@@ -915,7 +966,7 @@ fn current_by(deadline: std::time::Instant) -> Result<Arc<Conn>, String> {
         let current = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         check_connection(current.as_deref())?;
         if let Some(conn) = current {
-            return Ok(conn);
+            return Ok((epoch, conn));
         }
         if REQUESTED_CONNECTION.get().is_some() {
             return Err("the core is not running".into());
@@ -952,11 +1003,12 @@ pub(crate) fn call_off_update(cmd: String, args: Value) -> Result<Value, String>
     let CallOff { core } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
     update_called_off();
     let Some(core) = core else { return Ok(Value::Null) };
-    let conn = current_by(std::time::Instant::now() + LINK_WAIT)?;
+    let (epoch, conn) = current_by(std::time::Instant::now() + LINK_WAIT)?;
     if conn.core.as_ref() != Some(&core) {
         return Err(CORE_CHANGED.to_owned());
     }
-    ask(&conn, cmd, json!({}), None)
+    let asked = submit_native(epoch, &conn, cmd, json!({}))?;
+    answer_to(&conn, asked, None)
 }
 
 /// The native window's stop of the sessions before an update
@@ -1000,7 +1052,7 @@ fn stop_for(args: Value) -> Result<(CoreId, Value), String> {
 fn stop_since(cmd: String, args: Value, called_off: u64) -> Result<Value, String> {
     let (confirmed, args) = stop_for(args)?;
     let deadline = std::time::Instant::now() + luna_window::status::STOP_LIMIT;
-    let mut conn = current_by(deadline)?;
+    let (epoch, mut conn) = current_by(deadline)?;
     let mut lost = None;
     loop {
         // The way back below is to the same core alone; the first
@@ -1015,7 +1067,7 @@ fn stop_since(cmd: String, args: Value, called_off: u64) -> Result<Value, String
             if *now != called_off {
                 return Err(lost.unwrap_or_else(|| "the update was called off".to_owned()));
             }
-            submit(&conn, cmd.clone(), args.clone())?
+            submit_native(epoch, &conn, cmd.clone(), args.clone())?
         };
         if let Some(why) = &lost {
             crate::log::warn("core", &format!("the sessions' stop lost its connection ({why}); asked the same core again"));
@@ -1028,7 +1080,7 @@ fn stop_since(cmd: String, args: Value, called_off: u64) -> Result<Value, String
         if !conn.ended() {
             return Err(why);
         }
-        match back_to(&conn, deadline) {
+        match back_to(epoch, &conn, deadline) {
             Some(again) => (conn, lost) = (again, Some(why)),
             None => return Err(why),
         }
@@ -1038,8 +1090,7 @@ fn stop_since(cmd: String, args: Value, called_off: u64) -> Result<Value, String
 /// The connection that took over from `old`, which has ended, where it is to
 /// the same core (`rejoin`), by `deadline`; None for another core's, or once
 /// there is none to wait for.
-fn back_to(old: &Arc<Conn>, deadline: std::time::Instant) -> Option<Arc<Conn>> {
-    let epoch = REQUESTED_NATIVE_EPOCH.get().unwrap_or_else(native_epoch);
+fn back_to(epoch: u64, old: &Arc<Conn>, deadline: std::time::Instant) -> Option<Arc<Conn>> {
     while std::time::Instant::now() < deadline {
         let taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
         if !native_current(epoch) {
@@ -1058,6 +1109,21 @@ fn back_to(old: &Arc<Conn>, deadline: std::time::Instant) -> Option<Arc<Conn>> {
         std::thread::sleep(Duration::from_millis(50));
     }
     None
+}
+
+/// A lookup alone cannot authorize an ordinary request. Detach keeps
+/// the pipe open for the coordinator, so validate and queue in one turn
+/// under the same lock as detach and rejoin. Wait for replies outside it.
+fn submit_native(epoch: u64, conn: &Arc<Conn>, cmd: String, args: Value) -> Result<Asked, String> {
+    let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if !native_current(epoch) {
+        return Err("the core target changed".into());
+    }
+    if !CURRENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
+        return Err("the core attachment changed".into());
+    }
+    check_connection(Some(conn))?;
+    submit(conn, cmd, args)
 }
 
 /// One request on `conn`, its answer waited for `within` at most where
@@ -1181,7 +1247,7 @@ fn spawn_detached(mut cmd: std::process::Command) -> io::Result<()> {
 }
 
 /// The exe the core runs from. On Windows a copy per build under
-/// `<data>/core/<fingerprint>/`: the installer replaces `luna.exe` while a
+/// `<data>/core/<copy key>/`: the installer replaces `luna.exe` while a
 /// core keeps running, which it could not do to a file in use. Elsewhere the
 /// running file can be replaced under a process, and the exe itself serves.
 fn core_exe() -> Result<std::path::PathBuf, String> {
@@ -1190,7 +1256,7 @@ fn core_exe() -> Result<std::path::PathBuf, String> {
         return Ok(exe);
     }
     let stem = exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "luna".into());
-    let dir = ipc::core_dir().join(env!("LUNA_CORE_FP"));
+    let dir = ipc::core_dir().join(ipc::copy_key());
     let copy = dir.join(format!("{stem}-core.exe"));
     if !copy.exists() {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1454,6 +1520,9 @@ pub(crate) mod test_link {
     }
 
     fn clear() {
+        NATIVE_ENABLED.store(true, Ordering::Release);
+        NATIVE_EPOCH.store(0, Ordering::Release);
+        *COORDINATOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
         RESTARTING.store(false, Ordering::SeqCst);
         *HELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1482,6 +1551,35 @@ mod tests {
             assert_eq!(futures::executor::block_on(result), expected);
         }
         link.state(None);
+    }
+
+    #[test]
+    fn detach_between_lookup_and_submit_leaves_the_coordinator_pipe_unused() {
+        let link = TestLink::new();
+        link.connect(Some(core_id(1)));
+        let (epoch, conn) = current_by(std::time::Instant::now()).unwrap();
+        let _attaching = ATTACHING.lock().unwrap();
+        detach_native(0).unwrap();
+        assert!(Arc::ptr_eq(COORDINATOR.lock().unwrap().as_ref().unwrap(), &conn));
+        let err = submit_native(epoch, &conn, "delete_session".into(), json!({"id":"same"})).unwrap_err();
+        assert_eq!(err, "the core target changed");
+        assert!(conn.pending.lock().unwrap().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn detach_retires_a_stalled_mailbox_even_with_a_reader_paused_before_enqueue() {
+        let link = TestLink::new();
+        let (mailbox, _inbox) = luna_window::mailbox();
+        link.connect(Some(core_id(1)));
+        let origin = native_binding(0, native_epoch());
+        let enqueue = || mailbox.scoped_event(origin.clone(), luna_window::event::PTY_EXIT, Value::Null, 1, || true);
+        assert!(enqueue());
+        // Pause the next event at the final handoff, after all reader checks.
+        let _attaching = ATTACHING.lock().unwrap();
+        mailbox.retire(&detach_native(0).unwrap());
+        assert!(enqueue_native(origin.epoch, enqueue));
+        let next = native_binding(1, native_epoch());
+        assert!(mailbox.scoped_event(next, luna_window::event::PTY_EXIT, Value::Null, 4 << 20, || true));
     }
 
     #[test]
@@ -1898,6 +1996,7 @@ mod tests {
             refused: refused.map(String::from),
             guest: None,
             maintenance: 0,
+            environment_work: false,
         }
     }
 
@@ -1944,6 +2043,23 @@ mod tests {
         let result = after_launch(&found, false);
         drop(server.join().unwrap());
         result
+    }
+
+    #[test]
+    fn coordinator_requires_the_windows_release_even_with_an_equal_fingerprint() {
+        let mut old = core(env!("LUNA_CORE_FP"), 2, None);
+        assert_eq!(verdict(&old, false, false), Verdict::Attach);
+        assert!(!same_release(&old));
+        old.version = env!("CARGO_PKG_VERSION").into();
+        assert!(same_release(&old));
+    }
+
+    #[test]
+    fn maintenance_prevents_automatic_replacement_even_without_sessions() {
+        let other = Welcome { environment_work: true, ..core("different", 0, None) };
+        assert_eq!(verdict(&other, false, false), Verdict::Foreign);
+        let leftovers = Welcome { sessions: 1, left_only: 1, stopped_for_update: true, ..other };
+        assert_eq!(verdict(&leftovers, false, false), Verdict::Foreign);
     }
 
     #[test]

@@ -63,7 +63,14 @@ Luna uses the Linux x86-64 core from its own release for a Docker environment.
 It verifies the signature before copying the executable into the guest and
 checks the version and build again when the guest connects. If Luna cannot
 verify that exact core, it does not substitute a different release or use
-an unsigned download. This does not change Windows updates.
+an unsigned download.
+
+A window-only update can leave the previous native core running with
+your sessions. If Settings says Docker environments need the new core,
+finish your sessions, choose **Quit** on **This PC**, then reopen Luna.
+If you open a different build during an environment operation, Luna
+leaves the busy core running. The version mismatch stays on screen after
+the operation finishes. Close and reopen the window to check again.
 
 Image maintenance is separate from the app installer. In **Settings →
 General → Environments**, **Update** uses the exact digest in the verified
