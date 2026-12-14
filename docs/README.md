@@ -86,7 +86,8 @@
 | [0035](adr/0035-slices-squashed-waves-merged.md) | Squash a slice into one commit; merge waves and releases | Accepted |
 | [0036](adr/0036-gruvbox-aqua-look.md) | Paint the window in Gruvbox with glossy, rounded chrome and event-driven motion | Accepted |
 | [0038](adr/0038-edit-cli-account-settings-in-luna.md) | Edit CLI account settings in Luna | Accepted |
-| [0039](adr/0039-docker-environments.md) | Run sessions in Docker environments, each with a Luna core inside | Proposed |
+| [0039](adr/0039-docker-environments.md) | Run sessions in Docker environments, each with a Luna core inside | Proposed, amended by 0040 |
+| [0040](adr/0040-one-window-for-all-targets.md) | Connect one window to This PC and all running environments | Proposed |
 
 New decisions start from the [template](adr/0000-template.md).
 
