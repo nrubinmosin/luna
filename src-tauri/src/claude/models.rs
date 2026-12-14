@@ -1229,19 +1229,17 @@ mod tests {
     /// would keep the ask's reader waiting for the end.
     #[test]
     fn what_a_cli_left_running_as_it_exited_is_taken_down() {
-        // A parent that starts a child sitting there for a minute, on the
-        // parent's stdout, says its pid and exits.
-        #[cfg(windows)]
-        let (exe, args): (&str, &[&str]) = (
-            "powershell",
-            &[
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "$p = Start-Process -FilePath ping -ArgumentList '-n','60','127.0.0.1' -NoNewWindow -PassThru; 'pid ' + $p.Id",
-            ],
-        );
-        #[cfg(not(windows))]
+        let (asked, stdin, child, check_eof) = parent_and_child();
+        assert!(crate::procs::alive(child), "its child runs");
+        assert!(let_go(asked, stdin, Duration::from_secs(30)), "the parent exits on its own");
+        assert!(gone_soon(child), "what it left running is taken down");
+        check_eof();
+    }
+
+    // A parent that starts a child sitting there for a minute, on the
+    // parent's stdout, says its pid and exits.
+    #[cfg(not(windows))]
+    fn parent_and_child() -> (Asked, Option<ChildStdin>, u32, impl FnOnce()) {
         let (exe, args): (&str, &[&str]) = ("sh", &["-c", "sleep 60 & echo \"pid $!\""]);
         let (mut asked, stdin) = started(exe, args, true);
         let out = asked.child.stdout.take().unwrap();
@@ -1256,10 +1254,102 @@ mod tests {
             let _ = said.send(None);
         });
         let child = heard.recv_timeout(Duration::from_secs(60)).unwrap().expect("the parent says its child's pid");
-        assert!(crate::procs::alive(child), "its child runs");
-        assert!(let_go(asked, stdin, Duration::from_secs(30)), "the parent exits on its own");
-        assert!(gone_soon(child), "what it left running is taken down");
-        assert_eq!(heard.recv_timeout(Duration::from_secs(5)), Ok(None), "its stdout reaches its end");
+        let check_eof = move || assert_eq!(heard.recv_timeout(Duration::from_secs(5)), Ok(None), "its stdout reaches its end");
+        (asked, stdin, child, check_eof)
+    }
+
+    #[cfg(windows)]
+    fn parent_and_child() -> (Asked, Option<ChildStdin>, u32, impl FnOnce()) {
+        use std::io::Read;
+        use std::sync::{mpsc, Arc};
+
+        struct Pipe {
+            log: Arc<Mutex<Vec<u8>>>,
+            end: mpsc::Receiver<std::io::Result<()>>,
+        }
+
+        // Keep a bounded sample even if the pipe never closes. Continue to
+        // drain it past the limit so only a real EOF counts as the end.
+        fn read_pipe(mut pipe: impl Read + Send + 'static, name: &'static str, said: mpsc::Sender<Result<u32, String>>) -> Pipe {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let output = log.clone();
+            let (done, end) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut wants_pid = name == "stderr";
+                let mut buf = [0; 1024];
+                let result = loop {
+                    let n = match pipe.read(&mut buf) {
+                        Ok(0) => break Ok(()),
+                        Ok(n) => n,
+                        Err(e) => break Err(e),
+                    };
+                    let mut bytes = output.lock().unwrap();
+                    let keep = n.min(4096 - bytes.len());
+                    bytes.extend_from_slice(&buf[..keep]);
+                    if wants_pid && bytes.contains(&b'\n') {
+                        let text = String::from_utf8_lossy(&bytes);
+                        let pid = text.lines().next().and_then(|line| line.trim().strip_prefix("pid ")?.parse::<u32>().ok());
+                        let _ = said.send(pid.ok_or_else(|| "missing pid".to_owned()));
+                        wants_pid = false;
+                    }
+                };
+                if let Err(e) = &result {
+                    let _ = said.send(Err(format!("{name}: {e}")));
+                } else if wants_pid {
+                    let _ = said.send(Err("stderr ended without a pid".to_owned()));
+                }
+                let _ = done.send(result);
+            });
+            Pipe { log, end }
+        }
+
+        // Ping must inherit stdout, but it can write a line in pieces with
+        // the pid in the middle. Give PowerShell stderr for the pid alone.
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$ErrorActionPreference = 'Stop'; \
+             $p = Start-Process -FilePath ping -ArgumentList '-n','60','127.0.0.1' -NoNewWindow -PassThru; \
+             [Console]::Error.WriteLine('pid ' + $p.Id)",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut asked = Asked::spawn(cmd).unwrap();
+        let stdin = asked.child.stdin.take();
+        let (said, heard) = mpsc::channel();
+        let stdout = read_pipe(asked.child.stdout.take().unwrap(), "stdout", said.clone());
+        let stderr = read_pipe(asked.child.stderr.take().unwrap(), "stderr", said);
+
+        // Ping can hold both pipes open. Only wait for their ends after
+        // the sweep, even when PowerShell failed to report the pid.
+        let pid = heard.recv_timeout(Duration::from_secs(60)).map_err(|e| e.to_string()).and_then(|p| p);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let status = loop {
+            match asked.child.try_wait() {
+                Ok(None) if pid.is_err() && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                status => break status,
+            }
+        };
+        let finish = move |result: Result<u32, String>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let out = stdout.end.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            let err = stderr.end.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            assert!(
+                result.is_ok() && matches!(out, Ok(Ok(()))) && matches!(err, Ok(Ok(()))),
+                "pid: {result:?}; PowerShell status before sweep: {status:?}\nstdout ({out:?}): {}\nstderr ({err:?}): {}",
+                String::from_utf8_lossy(&stdout.log.lock().unwrap()),
+                String::from_utf8_lossy(&stderr.log.lock().unwrap())
+            );
+        };
+        let Ok(child) = pid else {
+            asked.sweep();
+            finish(pid);
+            unreachable!()
+        };
+        (asked, stdin, child, move || finish(pid))
     }
 
     /// An ask the CLI did not answer in time is let go as an answered one
