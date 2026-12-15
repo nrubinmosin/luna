@@ -46,23 +46,22 @@ with its sessions. On macOS gpui ends the process as it quits.
 
 ### Linux guest relay
 
-`docker exec -i -u agent <container> <absolute exe> relay` runs the Linux
-executable without opening a window. The directory containing that executable
-is the guest data directory, with `luna.log` beside it. The relay reads private
-`core/core.json` there. It validates the endpoint name and matches a live
-process's boot ID and start ticks, then checks the socket's OS-reported
-server PID before forwarding any bytes. Missing or demonstrably stale
-discovery allows a start. Missing or unreadable identity for a live PID,
-or an invalid, unreachable, or mismatched endpoint, is an error, not a
-reason to replace the core. Concurrent starts use the
-same core singleton lock. The relay neither speaks protocol 1 nor retires
-a core.
+The window runs `docker exec -i -u agent <container> <absolute exe> relay-ui`
+to reach a running Linux core. The executable's directory holds the guest
+data, including `luna.log` and private `core/core.json`. The relay validates
+the endpoint name, matches the live process's boot ID and start ticks,
+and checks the socket's OS-reported server PID before forwarding any bytes.
+Neither the UI relay nor the native core's separate `relay-control` can
+start a missing core. An invalid or unreachable live endpoint fails closed.
 
-The new core inherits the guest identity and confinement. Its process group
-is separate, and all three standard streams go to the null device, so the
-core cannot hold the Docker exec pipes open. Relay stdout carries only the
-existing framed protocol, and errors go to stderr. The core applies its
-normal OS peer admission to the relay before reading the host's hello.
+The coordinator uses [a seeded launch](docker-environments.md#discovery-and-seeded-starts)
+for a missing or demonstrably stale core. Concurrent starters share the
+singleton lock. The new core inherits the guest identity and confinement.
+Its process group is separate. Its stdin is a private socket for the seed
+and acknowledgment, and stdout and stderr go to the null device. The
+core holds no Docker exec pipes. Relay stdout carries only framed messages,
+and errors go to stderr. The core applies its normal OS peer admission to
+the relay before reading the host's hello.
 Startup and the first response have finite deadlines, and the relay
 validates the first response header before writing it to stdout. The relay
 uses bounded buffers in both directions. On EOF it drains readable bytes

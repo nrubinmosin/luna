@@ -432,3 +432,19 @@ temporary files.
 | Token endpoint answers anything else | "token refresh failed"; retried after 5 minutes |
 | File unparseable | error shown; the editor requires explicit force to save invalid text |
 | CLI outside Luna writes concurrently | can race; documented in the row |
+
+## Luna settings in Docker
+
+The [guest launch transaction](docker-environments.md#discovery-and-seeded-starts)
+and later control updates share an allowlist. This PC supplies the blocked
+agent accounts, helper limit, delegate compaction setting, copy-on-select
+preference and library reach and audience choices. Claude Code and Codex
+continue to consume these through their existing launch paths.
+
+Account roots, Codex trust, account health, library source and per-folder
+paths remain local. The delivery report counts skipped host paths without
+naming them. The guest resolves its own volume paths. It disables
+keep-awake and account settings sync on startup. It receives no power
+rule, provider credential, account template or library file in this
+snapshot. A missing settings file uses defaults. A malformed or unreadable
+file fails the transaction.

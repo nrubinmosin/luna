@@ -48,6 +48,7 @@ pub(crate) struct RecoveryOffer {
 pub(crate) struct Row {
     pub record: EnvironmentRecord,
     pub supported: bool,
+    pub needs_seed_refresh: bool,
     pub fingerprint: String,
     pub removing: bool,
     pub status: &'static str,
@@ -120,7 +121,6 @@ impl Phase {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Journal {
     pub phase: Phase,
     pub was_running: bool,
@@ -132,6 +132,10 @@ pub(super) struct Journal {
     pub candidate: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub control: bool,
+    #[serde(default, skip_serializing_if = "super::store::no_seed")]
+    pub seed_version: u16,
+    #[serde(flatten)]
+    pub extra: super::store::Extra,
 }
 
 impl Journal {
@@ -228,20 +232,30 @@ impl Maintenance {
         super::inspect::no_ties(&crate::paths::data_dir()).map_err(|_| BUSY)?;
         crate::agents::save_chats();
         crate::background::save();
-        stop_container(true)?;
+        stop_container(Stop::Live)?;
         std::mem::forget(self);
         Ok(())
     }
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn stop_container(live: bool) -> Result<(), String> {
+pub(super) enum Stop<'a> {
+    Live,
+    Coreless,
+    TemporaryInspector(&'a std::path::Path),
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn stop_container(mode: Stop<'_>) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     let anchor = guest_anchor()?;
     // The verified entrypoint exiting takes this PID namespace with it.
     // Keep both locks through exit. Leave no stale discovery on next boot.
     let discovery = crate::ipc::discovery_file();
-    let saved = if live {
+    if let Stop::TemporaryInspector(data) = mode {
+        super::inspect::retire_inspector(data).map_err(unverified_process)?;
+    }
+    let saved = if matches!(mode, Stop::Live) {
         let bytes = crate::secret::read_private(&discovery, 4096).map_err(unverified_process)?.ok_or(BUSY)?;
         std::fs::remove_file(&discovery).map_err(unverified_process)?;
         Some(bytes)

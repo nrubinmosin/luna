@@ -191,6 +191,7 @@ function Invoke-Switch {
     $start.Environment['LUNA_TEST_ENVIRONMENT_FAULT'] = $fault
     if ($Case -in 'Update', 'EndToEnd') { $start.Environment['LUNA_TEST_UPDATE_REGISTRY'] = $port }
     if ($Case -ceq 'EndToEnd') { $start.Environment['LUNA_TEST_SIGNED_CREATION'] = $port }
+    if ($Case -ceq 'EndToEnd') { $null = Driver @('seed-settings', '7') }
     $window = [Diagnostics.Process]::Start($start)
     function Drive([string[]]$Lines) {
         foreach ($line in $Lines) {
@@ -372,16 +373,14 @@ function Invoke-Switch {
                     throw 'Compose bind result did not survive update'
                 }
                 Record-Acceptance 'recreatedWithSameVolume' @{ container = $after; image = $updateImageId }
-                # The validation probe has exited. No Attach or status
-                # fixture may start a core before the first idle stop.
+                # Discovery must start a seeded core after the probe.
+                # An orderly exit then leaves it down for coreless Stop.
                 Assert-CorelessReplacement $updated
                 Invoke-AcceptanceLifecycle @('stop', 'start')
                 Record-Acceptance 'corelessStop'
-            } else {
-                # Only the Update case still needs to start the probed core.
-                Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
-                Drive @("environment attach $name")
             }
+            # The coordinator starts the replacement and the window finds
+            # its new receipt without an explicit Attach.
             Expect-Drive 'links' "This PC Up, $name Up" 60
             # Restoring the saved board can resume its visible fake. End
             # it through the pane before asking cleanup to remove anything.
@@ -574,7 +573,7 @@ function Save-AcceptanceWorkloadReceipt([switch]$Required) {
 }
 function Remove-AcceptanceWorkload {
     Save-AcceptanceWorkloadReceipt
-    $receipt = $evidence.assertions.composeCreationReceipt
+    $receipt = $evidence.assertions['composeCreationReceipt']
     if (!$receipt) { return }
     $project = $evidence.composeProject
     $seen = Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$receipt")

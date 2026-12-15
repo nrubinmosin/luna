@@ -3,7 +3,7 @@
 
 pub(crate) fn from_args() -> bool {
     let arg = std::env::args_os().nth(1);
-    let Some(mode @ ("relay" | "relay-ui" | "relay-control" | "inspect" | "relay-check" | "relay-readback")) =
+    let Some(mode @ ("relay" | "relay-seeded" | "relay-ui" | "relay-control" | "inspect" | "relay-check" | "relay-readback")) =
         arg.as_deref().and_then(std::ffi::OsStr::to_str)
     else {
         return false;
@@ -76,22 +76,18 @@ mod linux {
         }
         crate::paths::set_data_dir(data.to_owned());
         ipc::prepare_core_dir()?;
-        if matches!(mode, "relay-ui" | "relay-control") {
+        if matches!(mode, "relay-ui" | "relay-control")
+            || (mode == "relay" && std::env::var_os(crate::environments::GUEST_VOLUME).is_some())
+        {
             let stream = attach_ui(&ipc::discovery_file())?;
             return forward(&stream, mode == "relay-control");
         }
         if mode == "inspect" {
-            let args = std::env::args_os().skip(2).collect::<Vec<_>>();
-            let stop = match args.as_slice() {
-                [] => false,
-                [flag] if flag == "--stop" => true,
-                _ => return Err(io::Error::other("invalid inspection mode")),
-            };
-            return crate::environments::inspect::run(data, stop).map_err(|why| io::Error::other(format!("maintenance refused: {why}")));
+            return crate::environments::inspect::run(data).map_err(|why| io::Error::other(format!("maintenance refused: {why}")));
         }
         let starting = crate::environments::inspect::start_gate(&ipc::core_dir(), true)?;
         if mode == "relay-check" {
-            let mut child = spawn_core(data, log, true)?;
+            let mut child = spawn_core(data, log, true, None)?;
             let result = attach(&ipc::discovery_file(), || Ok(())).and_then(|stream| {
                 if stream.server_pid()? != child.id() {
                     return Err(io::Error::other("the validation relay did not find its own probe core"));
@@ -103,7 +99,8 @@ mod linux {
             crate::environments::inspect::clear_probe(child.id())?;
             return result;
         }
-        let stream = attach(&ipc::discovery_file(), || start(data, log))?;
+        let seed = (mode == "relay-seeded").then(crate::environments::seed::incoming).transpose()?;
+        let stream = attach(&ipc::discovery_file(), || start(data, log, seed))?;
         drop(starting);
         forward(&stream, false)
     }
@@ -127,7 +124,7 @@ mod linux {
         }
     }
 
-    fn start(data: &Path, log: &Path) -> io::Result<()> {
+    fn start(data: &Path, log: &Path, seed: Option<crate::environments::seed::Envelope>) -> io::Result<()> {
         #[cfg(luna_test)]
         if std::env::var_os("LUNA_TEST_RELAY_START_GATE").as_deref() == Some(std::ffi::OsStr::new("1")) {
             // The Linux process test holds contenders here, after the absent
@@ -142,16 +139,22 @@ mod linux {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        let mut child = spawn_core(data, log, false)?;
-        // Reap a contender that loses core.lock without waiting for the
-        // winner here. If we leave first, the guest's init reaps our child.
+        let mut child = spawn_core(data, log, false, seed)?;
+        // A seeded child has acknowledged application or contention.
+        // In both cases attach waits for the singleton owner's discovery.
+        // If we leave first, the guest's init reaps our child.
         std::thread::spawn(move || {
             let _ = child.wait();
         });
         Ok(())
     }
 
-    fn spawn_core(data: &Path, log: &Path, probe: bool) -> io::Result<std::process::Child> {
+    fn spawn_core(
+        data: &Path,
+        log: &Path,
+        probe: bool,
+        seed: Option<crate::environments::seed::Envelope>,
+    ) -> io::Result<std::process::Child> {
         // Never consult PATH or ask for another identity. The core inherits
         // the relay's confinement, but none of the docker exec stdio.
         let mut cmd = Command::new(std::env::current_exe()?);
@@ -176,8 +179,11 @@ mod linux {
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        match seed {
+            Some(seed) => crate::environments::seed::spawn(&mut cmd, seed),
+            None => cmd.spawn(),
+        }
     }
 
     fn attach(file: &Path, start: impl FnOnce() -> io::Result<()>) -> io::Result<Stream> {

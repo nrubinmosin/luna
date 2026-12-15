@@ -28,6 +28,7 @@ enum Fault {
     WrongLabels,
     WrongMount,
     LostVolume,
+    LostCore,
     InUse,
     BadHash,
     None,
@@ -87,15 +88,24 @@ impl Fixture {
         if logic::guest_supports(&old.record.id, &welcome) {
             old.maintenance = welcome.maintenance;
         }
+        if fault == Fault::LostCore {
+            old.control = true;
+            old.seed_version = 0;
+        }
         old.core_hash = format!("{:x}", Sha256::digest(b"core"));
         let mut store = Store::open(root.path()).unwrap();
         store.entries.push(old.clone());
         store.save().unwrap();
         drop(store);
 
-        let offered = format!("sha256:{}", "9".repeat(64));
+        let (offered, version) = if fault == Fault::LostCore {
+            (old.record.image_digest.clone(), old.record.image_version)
+        } else {
+            (format!("sha256:{}", "9".repeat(64)), 2)
+        };
         let mut image =
-            ImageDescriptor::from_verified_manifest(crate::environments::REPOSITORY, &offered, 2, crate::environments::PLATFORM).unwrap();
+            ImageDescriptor::from_verified_manifest(crate::environments::REPOSITORY, &offered, version, crate::environments::PLATFORM)
+                .unwrap();
         image.installer_contract = logic::MAINTENANCE_VERSION;
         let request = Request {
             id: old.record.id.clone(),
@@ -110,6 +120,8 @@ impl Fixture {
             Arc::new(Mutex::new(Runtime { volume: true, seed: None, old: Some(true), new: None, renamed: false, fault, actions: vec![] }));
         let engine = runtime.clone();
         let path = root.path().to_owned();
+        let next_hash = format!("{:x}", Sha256::digest(b"next core"));
+        let named = format!("{}/luna/luna-{next_hash}", old.record.root());
         let docker = Docker::scripted(move |args| {
             let mut r = engine.lock().unwrap();
             let output = |v: Value| Ok(v.to_string().into_bytes());
@@ -119,6 +131,9 @@ impl Fixture {
                 ["info", ..] => output(engine_fixture(&old.record.engine_id)),
                 ["image", "inspect", .., find] if *find == reference => output(json!({
                     "Id": image_id, "Os": "linux", "Architecture": "amd64", "RepoDigests": [reference],
+                })),
+                ["image", "inspect", .., find] if *find == old.image_id => output(json!({
+                    "Id": old.image_id, "Config": {"Labels": { (logic::INSTALLER_LABEL): "1" }},
                 })),
                 ["image", "inspect", .., find] if *find == image_id => output(json!({
                     "Id": image_id, "Config": {"Labels": { (logic::INSTALLER_LABEL): if r.fault == Fault::OldInstaller { "" } else { "1" } }},
@@ -159,7 +174,7 @@ impl Fixture {
                 }
                 ["container", "inspect", .., NEW] => {
                     let snapshot = Store::snapshot(&path)?;
-                    let mut next = candidate(&old, snapshot[0].update.as_ref().unwrap());
+                    let mut next = snapshot[0].update.as_ref().map_or_else(|| snapshot[0].clone(), |journal| candidate(&old, journal));
                     if r.renamed {
                         next.slot = None;
                     }
@@ -171,6 +186,7 @@ impl Fixture {
                     r.actions.push("rm seed".into());
                     Ok(vec![])
                 }
+                ["container", "ls", .., "{{.ID}} {{.State}}"] if r.fault == Fault::LostCore => Ok(format!("{OLD} running").into_bytes()),
                 ["container", "ls", ..] => {
                     let filter = args[5];
                     let id = match filter {
@@ -190,7 +206,28 @@ impl Fixture {
                     Ok(id.as_bytes().to_vec())
                 }
                 ["exec", "-u", "agent", _, "/usr/bin/sha256sum", ..] if r.fault == Fault::BadHash => Ok(vec![]),
+                ["exec", "-i", "-u", "agent", _, "/usr/local/bin/install-core.sh", hash, "--named"] => {
+                    assert_eq!(*hash, next_hash);
+                    r.actions.push("install named".into());
+                    Ok(vec![])
+                }
+                ["exec", "-u", "agent", _, "/usr/bin/sha256sum", "--", exe] if *exe == named => {
+                    Ok(format!("{next_hash}  {exe}\n").into_bytes())
+                }
                 ["exec", "-u", "agent", _, "/usr/bin/sha256sum", "--", exe] => Ok(format!("{}  {exe}\n", old.core_hash).into_bytes()),
+                ["exec", "-u", "agent", OLD, _, "inspect"] if r.fault == Fault::LostCore => Ok(b"lost\n".to_vec()),
+                ["exec", "-u", "agent", OLD, exe, "inspect", "--stop-temporary"] => {
+                    assert_eq!(*exe, named);
+                    r.old = Some(false);
+                    r.actions.push("discard inspector".into());
+                    Ok(vec![])
+                }
+                ["exec", "-u", "agent", OLD, exe, "inspect", "--stop"] => {
+                    assert_eq!(*exe, named);
+                    r.old = Some(false);
+                    r.actions.push("inspect stop".into());
+                    Ok(vec![])
+                }
                 ["exec", "-u", "agent", OLD, _, "inspect"] => Err("inspection interrupted".into()),
                 ["exec", "-u", "agent", OLD, _, "relay-maintenance"] => match r.fault {
                     Fault::Busy => Err("luna relay: maintenance refused: work is still running".into()),
@@ -220,7 +257,7 @@ impl Fixture {
                     r.actions.push("start new".into());
                     Ok(vec![])
                 }
-                ["exec", "-i", "-u", "agent", NEW, _, "relay-check"] | ["exec", "-i", "-u", "agent", OLD, _, "relay"] => {
+                ["exec", "-i", "-u", "agent", NEW, _, "relay-check"] | ["exec", "-i", "-u", "agent", OLD | NEW, _, "relay-seeded", _] => {
                     let mut welcome = Welcome::of_this_process(0);
                     welcome.refused = None;
                     welcome.guest = Some(GuestIdentity::expected(old.record.id.clone().into()));
@@ -373,6 +410,28 @@ fn new_start_cannot_race_recreate() {
         )
         .unwrap();
     assert_eq!(f.actions(), ["stop old", "create new", "start new", "rm old", "rename new"]);
+}
+
+#[test]
+fn old_crashed_stop_and_remove_use_a_disposable_inspector() {
+    let f = Fixture::new(Fault::LostCore);
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    stop_after(&engine, &f.saved(), || Ok(b"next core".to_vec()), || Ok(())).unwrap();
+    assert_eq!(f.actions(), ["install named", "discard inspector"]);
+}
+
+#[test]
+fn old_crashed_core_refuses_attach_but_allows_verified_coreless_refresh() {
+    let f = Fixture::new(Fault::LostCore);
+    assert!(matches!(f.driver.prepare(&f.request.id, OLD, || Ok(())), Err(e) if e.contains("needs Refresh")));
+    assert!(matches!(f.driver.observe_entry(&f.saved(), true), Err(ObserveError::Control(e)) if e.contains("needs Refresh")));
+    assert!(f.actions().is_empty());
+    f.driver
+        .update_with(Target::open(&f.driver.root, &f.request.id).unwrap(), &f.request, &f.image, || Ok(b"next core".to_vec()), |_| {})
+        .unwrap();
+    assert!(f.actions().iter().any(|a| a == "inspect stop"));
+    assert_eq!(f.saved().seed_version, crate::environments::seed::VERSION);
+    f.driver.prepare(&f.request.id, NEW, || Ok(())).unwrap();
 }
 
 #[test]
@@ -896,7 +955,7 @@ fn lifecycle_status_checks_the_same_resources_as_removal() {
                         r.old = Some(false);
                         RemovalPhase::RemovingContainers
                     };
-                    e.removal = Some(Removal { nonce: "1".repeat(32), phase });
+                    e.removal = Some(Removal { extra: Default::default(), nonce: "1".repeat(32), phase });
                 }
                 "replaced" => {
                     e.recovery = true;
@@ -971,7 +1030,7 @@ fn lifecycle_registry_refuses_conflicting_or_malformed_journals() {
                 e.volume_created = Some(String::new());
             }
             let nonce = if case == "nonce" { "bad".into() } else { "1".repeat(32) };
-            e.removal = Some(Removal { nonce, phase: RemovalPhase::RemovingContainers });
+            e.removal = Some(Removal { extra: Default::default(), nonce, phase: RemovalPhase::RemovingContainers });
         });
         assert!(Store::snapshot(&f.driver.root).is_err());
     }

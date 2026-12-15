@@ -152,9 +152,19 @@ function Assert-CorelessReplacement($Updated) {
     $replacementExe = if ($Updated.Contains('named_core') -and $Updated.named_core) { "$guestExe-$($Updated.core_hash)" } else { $guestExe }
     Assert-Engine
     $null = Assert-Container $after $entry.record.id 'container' $updateImageId
-    if ((Docker-Checked @('exec', '-u', 'agent', $after, $replacementExe, 'inspect')) -cne 'idle') {
-        throw 'Expected an idle replacement without a guest core'
-    }
+    $inspectArgs = @('exec', '-u', 'agent', $after, $replacementExe, 'inspect')
+    Until 'seeded replacement with acknowledged settings before Attach' {
+        $delivery = (Driver @('SettingsDelivery', $Updated.record.id)).result
+        $delivery.state.status -ceq 'applied' -and (Docker-Checked $inspectArgs) -ceq 'live'
+    } 90
+    $guestSettings = Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/luna/settings.json") | ConvertFrom-Json
+    if ($guestSettings.maxHelpers -ne 9) { throw 'Replacement started with stale settings' }
+    Record-Acceptance 'seededDiscovery'
+    $null = Driver @('WindDown', $Updated.record.id)
+    Until 'orderly guest exit' { (Docker-Checked $inspectArgs) -ceq 'idle' } 45
+    Start-Sleep -Seconds 10
+    if ((Docker-Checked $inspectArgs) -cne 'idle') { throw 'A retry restarted the idle guest' }
+    Record-Acceptance 'orderlyExitStaysDown'
 }
 
 function Invoke-AcceptanceLifecycle([string[]]$Actions) {
@@ -177,6 +187,21 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions) {
 function Invoke-AcceptanceChats {
     Until 'one persistent guest control relay' { @(Get-GuestControlProcess).Count -eq 1 } 60
     $controlProcess = Get-GuestControlProcess
+    $guestSettings = Guest @('/usr/bin/cat', "$root/luna/settings.json") | ConvertFrom-Json
+    $guestLog = Guest @('/usr/bin/cat', "$root/luna/luna.log")
+    $verified = $guestLog.IndexOf('verified guest settings before restore, max helpers 7', [StringComparison]::Ordinal)
+    if ($guestSettings.maxHelpers -ne 7 -or $verified -lt 0 -or
+        $guestLog.IndexOf('starting luna core', [StringComparison]::Ordinal) -le $verified) {
+        throw 'Guest did not verify the This PC settings before automatic work'
+    }
+    Record-Acceptance 'settingsBeforeRestore'
+    $null = Driver @('seed-settings', '9')
+    Until 'guest applied the live settings revision' {
+        $delivery = (Driver @('SettingsDelivery', $entry.record.id)).result
+        $delivery.state.status -ceq 'applied' -and $delivery.desired.hash -ceq $delivery.applied.hash -and
+            (Guest @('/usr/bin/cat', "$root/luna/settings.json") | ConvertFrom-Json).maxHelpers -eq 9
+    } 60
+    Record-Acceptance 'liveSettings'
     $chats = @(Observe @{ op = 'list' } | Sort-Object provider)
     if ($chats.Count -ne 2 -or $chats[0].provider -cne 'claude' -or $chats[1].provider -cne 'codex' -or
         !$chats[0].pid -or !$chats[1].pid -or $chats[0].pid -eq $chats[1].pid) { throw 'Missing distinct guest chat PIDs' }
@@ -200,6 +225,11 @@ function Invoke-AcceptanceChats {
         }
         $seen = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
         $conversations += $seen.conversation
+        # This wait runs outside a real caller turn. Run it before the
+        # first prompt so a late Codex activity sample cannot publish
+        # the previous turn's end during the wait and signal a dropped call.
+        Observe @{ op = 'helper'; id = $chat.id } 40 | Out-Null
+        Record-Acceptance "$($chat.provider)HelperTurn"
         $fingerprints += @{ provider = $chat.provider; pid = $chat.pid; chat = $chat.id; conversation = $seen.conversation }
         $marker = New-AcceptanceMarker
         $markers += "LUNA-FAKE-SCROLL $($chat.id)"
@@ -226,8 +256,6 @@ function Invoke-AcceptanceChats {
         }
         Guest @('/bin/sh', '-ec', 'test ! -e luna-acceptance-escaped') | Out-Null
         Record-Acceptance "$($chat.provider)PtyHookMcp" @{ rows = $rows; cols = $cols; pid = $chat.pid; conversation = $seen.conversation }
-        Observe @{ op = 'helper'; id = $chat.id } 40 | Out-Null
-        Record-Acceptance "$($chat.provider)HelperTurn"
     }
     if ($conversations[0] -ceq $conversations[1]) { throw 'Both chats resolved to the same conversation' }
     Record-Acceptance 'uniqueGuestConversations' $fingerprints

@@ -1,0 +1,465 @@
+//! The same allowlisted settings document travels in a launch envelope
+//! and in bounded live transfers. No settings values go in argv or errors.
+use super::EnvironmentId;
+use crate::{
+    ipc,
+    settings::{self, CopyOnSelect, LibrarySettings, Settings},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::Mutex;
+
+pub(crate) const FRAME: u8 = 9;
+pub(crate) const MAX: usize = 512 << 10;
+pub(super) const VERSION: u16 = 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Failure {
+    Refresh,
+    Invalid,
+    Unreadable,
+    Busy,
+    Apply,
+    Stale,
+    TooLarge,
+}
+
+impl Failure {
+    /// Only known reasons may survive the Docker CLI's error wrapper.
+    pub(super) fn reported(error: &str) -> Option<Self> {
+        [Self::Refresh, Self::Invalid, Self::Unreadable, Self::Busy, Self::Apply, Self::Stale, Self::TooLarge]
+            .into_iter()
+            .find(|f| error.trim_end().ends_with(f.message()))
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Refresh => "This guest needs Refresh before it can receive Luna settings.",
+            Self::Invalid => "The guest settings envelope is incomplete or invalid.",
+            Self::Unreadable => "This PC could not read Luna settings.",
+            Self::Busy => "Guest settings are busy. Try again.",
+            Self::Apply => "The guest could not write and verify Luna settings.",
+            Self::Stale => "The settings revision has been superseded.",
+            Self::TooLarge => "The Luna settings snapshot exceeds the transfer limit.",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Shared {
+    agent_blocked_accounts: Vec<String>,
+    max_helpers: u32,
+    delegate_auto_compact_tokens: u32,
+    copy_on_select: CopyOnSelect,
+    library: LibrarySettings,
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Skipped {
+    accounts_root: bool,
+    trusted_roots: usize,
+    library_source: bool,
+    library_folders: usize,
+}
+
+impl Shared {
+    fn project(s: Settings) -> (Self, Skipped) {
+        // The guest already resolves its own accounts and Library under
+        // its private volume. There is no host project mount to map.
+        let library = s.library;
+        let skipped = Skipped {
+            accounts_root: s.accounts_root.is_some(),
+            trusted_roots: s.codex_trusted_roots.len(),
+            library_source: library.source.is_some(),
+            library_folders: library.folders.len(),
+        };
+        (
+            Self {
+                agent_blocked_accounts: s.agent_blocked_accounts,
+                max_helpers: s.max_helpers,
+                delegate_auto_compact_tokens: s.delegate_auto_compact_tokens,
+                copy_on_select: s.copy_on_select,
+                library: LibrarySettings {
+                    instructions: library.instructions,
+                    no_instructions: library.no_instructions,
+                    skills: library.skills,
+                    audience: library.audience,
+                    ..LibrarySettings::default()
+                },
+            },
+            skipped,
+        )
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn merge(self, local: &mut Settings) {
+        local.agent_blocked_accounts = self.agent_blocked_accounts;
+        local.max_helpers = self.max_helpers;
+        local.delegate_auto_compact_tokens = self.delegate_auto_compact_tokens;
+        local.copy_on_select = self.copy_on_select;
+        local.library.instructions = self.library.instructions;
+        local.library.no_instructions = self.library.no_instructions;
+        local.library.skills = self.library.skills;
+        local.library.audience = self.library.audience;
+        local.settings_parents = Default::default();
+        local.settings_sync_on_start = false;
+        local.keep_awake = false;
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Revision {
+    pub sequence: u64,
+    pub hash: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Desired {
+    settings: Revision,
+    templates: Option<u64>,
+    library: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Snapshot {
+    version: u16,
+    coordinator: String,
+    desired: Desired,
+    drain_epoch: Option<u64>,
+    payload: String,
+}
+
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+impl Snapshot {
+    pub fn revision(&self) -> &Revision {
+        &self.desired.settings
+    }
+
+    pub(super) fn from_settings(settings: Settings, current: &mut Option<Revision>) -> Result<(Self, Skipped), Failure> {
+        let (shared, skipped) = Shared::project(settings);
+        let payload = serde_json::to_string(&shared).map_err(|_| Failure::Invalid)?;
+        let hash = hash(payload.as_bytes());
+        let sequence = current.as_ref().map_or(1, |r| r.sequence + u64::from(hash != r.hash));
+        let settings = Revision { sequence, hash };
+        *current = Some(settings.clone());
+        let doc = Self {
+            version: VERSION,
+            coordinator: ipc::incarnation(),
+            desired: Desired { settings, templates: None, library: None },
+            drain_epoch: None,
+            payload,
+        };
+        // Leave room for launch and environment IDs on the same frame.
+        if doc.encode()?.len() > MAX - 512 {
+            return Err(Failure::TooLarge);
+        }
+        Ok((doc, skipped))
+    }
+
+    pub fn current() -> Result<(Self, Skipped), Failure> {
+        // Allocate revisions in read order, including edits by the
+        // window or another local writer. A failed read is never a reset.
+        static CURRENT: Mutex<Option<Revision>> = Mutex::new(None);
+        let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        let path = crate::paths::data_dir().join("settings.json");
+        let s = settings::snapshot(&path).map_err(|_| Failure::Unreadable)?;
+        Self::from_settings(s, &mut current)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, Failure> {
+        serde_json::to_vec(self).map_err(|_| Failure::Invalid)
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn validate(&self) -> Result<Shared, Failure> {
+        if self.version != VERSION || self.desired.templates.is_some() || self.desired.library.is_some() || self.drain_epoch.is_some() {
+            return Err(Failure::Refresh);
+        }
+        if !super::hex(&self.coordinator, 32) || self.revision().sequence == 0 || self.revision().hash != hash(self.payload.as_bytes()) {
+            return Err(Failure::Invalid);
+        }
+        let shared: Shared = serde_json::from_str(&self.payload).map_err(|_| Failure::Invalid)?;
+        if shared.library.source.is_some() || !shared.library.folders.is_empty() {
+            return Err(Failure::Invalid);
+        }
+        Ok(shared)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Envelope {
+    start_id: String,
+    environment: String,
+    snapshot: Snapshot,
+}
+
+impl Envelope {
+    pub(super) fn frame(id: &EnvironmentId) -> Result<(String, Vec<u8>), Failure> {
+        let (snapshot, _) = Snapshot::current()?;
+        let start_id = crate::secret::random_hex(16);
+        let seed = Self { start_id: start_id.clone(), environment: id.as_str().into(), snapshot };
+        let frame = ipc::encode(FRAME, &seed).map_err(|_| Failure::TooLarge)?;
+        Ok((start_id, frame))
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+struct Applied {
+    connection: u64,
+    coordinator: String,
+    revision: Option<Revision>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl Applied {
+    fn apply(
+        &mut self,
+        snapshot: &Snapshot,
+        connection: u64,
+        save: impl FnOnce(Shared) -> Result<(), Failure>,
+    ) -> Result<Revision, Failure> {
+        let revision = snapshot.revision();
+        if connection < self.connection
+            || (self.coordinator == snapshot.coordinator
+                && self
+                    .revision
+                    .as_ref()
+                    .is_some_and(|r| r.sequence > revision.sequence || r.sequence == revision.sequence && r != revision))
+        {
+            return Err(Failure::Stale);
+        }
+        let shared = snapshot.validate()?;
+        self.connection = connection;
+        self.coordinator.clone_from(&snapshot.coordinator);
+        // Even a busy writer supersedes older revisions on this stream.
+        self.revision = Some(revision.clone());
+        save(shared)?;
+        Ok(revision.clone())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply(snapshot: &Snapshot, connection: u64) -> Result<Revision, Failure> {
+    static APPLIED: std::sync::LazyLock<Mutex<Applied>> = std::sync::LazyLock::new(Default::default);
+    let _admission = super::update::guest_command().map_err(|_| Failure::Busy)?;
+    APPLIED.try_lock().map_err(|_| Failure::Busy)?.apply(snapshot, connection, |shared| {
+        settings::apply_snapshot(&crate::paths::data_dir().join("settings.json"), |s| shared.merge(s), crate::secret::write_private_synced)
+            .map_err(|e| if e.kind() == std::io::ErrorKind::WouldBlock { Failure::Busy } else { Failure::Apply })
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn live(bytes: &[u8], coordinator: &str, connection: u64) -> Result<Revision, Failure> {
+    let snapshot: Snapshot = serde_json::from_slice(bytes).map_err(|_| Failure::Invalid)?;
+    if snapshot.coordinator != coordinator {
+        return Err(Failure::Invalid);
+    }
+    apply(&snapshot, connection)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl Envelope {
+    fn check(&self, id: &str, environment: &str) -> Result<(), Failure> {
+        if !super::hex(id, 32) || self.start_id != id || self.environment != environment {
+            return Err(Failure::Invalid);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod launch {
+    use super::*;
+    use std::{
+        io,
+        os::{
+            fd::{AsFd, OwnedFd},
+            unix::net::UnixStream,
+        },
+        process::{Command, Stdio},
+        time::Duration,
+    };
+
+    const ACK: u8 = 10;
+    const WAIT: Duration = Duration::from_secs(8);
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        start: String,
+        result: Result<Started, Failure>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    enum Started {
+        Applied(Revision),
+        Contended,
+    }
+
+    fn failure(why: Failure) -> io::Error {
+        io::Error::other(why.message())
+    }
+
+    fn read(input: &mut impl io::Read) -> io::Result<Envelope> {
+        let (kind, body) = ipc::read_frame_within(input, MAX).map_err(|_| failure(Failure::Invalid))?;
+        if kind != FRAME {
+            return Err(failure(Failure::Refresh));
+        }
+        serde_json::from_slice(&body).map_err(|_| failure(Failure::Refresh))
+    }
+
+    pub(crate) fn incoming() -> io::Result<Envelope> {
+        let start = std::env::args_os().nth(2).and_then(|v| v.into_string().ok()).ok_or_else(|| failure(Failure::Invalid))?;
+        let guest = std::env::var(crate::environments::GUEST_ENV).map_err(|_| failure(Failure::Invalid))?;
+        if std::env::var_os(crate::environments::GUEST_VOLUME).is_none() {
+            return Err(failure(Failure::Invalid));
+        }
+        // Never buffer past the envelope: the relay pump owns the next frame.
+        let mut input = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let seed = read(&mut input)?;
+        seed.check(&start, &guest).map_err(failure)?;
+        Ok(seed)
+    }
+
+    pub(crate) fn spawn(cmd: &mut Command, seed: Envelope) -> io::Result<std::process::Child> {
+        let (mut parent, child) = UnixStream::pair()?;
+        parent.set_write_timeout(Some(WAIT))?;
+        parent.set_read_timeout(Some(WAIT))?;
+        let process = cmd.arg("--guest-start").arg(&seed.start_id).stdin(Stdio::from(OwnedFd::from(child))).spawn()?;
+        // Close the relay's duplicate too, so early child exit gives EOF.
+        cmd.stdin(Stdio::null());
+        ipc::send(&mut parent, FRAME, &seed)?;
+        let unconfirmed = || io::Error::other("Guest start outcome could not be confirmed.");
+        let (kind, bytes) = ipc::read_frame_within(&mut parent, 1024).map_err(|_| unconfirmed())?;
+        let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|_| unconfirmed())?;
+        if kind != ACK || receipt.start != seed.start_id {
+            return Err(unconfirmed());
+        }
+        match receipt.result.map_err(failure)? {
+            Started::Applied(revision) if &revision != seed.snapshot.revision() => return Err(unconfirmed()),
+            Started::Applied(_) | Started::Contended => {}
+        }
+        Ok(process)
+    }
+
+    /// The singleton winner must finish this exchange before automatic
+    /// services run. Neither a stale disk file nor discovery can supply it.
+    pub(crate) fn before_restore(winner: bool) -> io::Result<()> {
+        let id = std::env::args().skip_while(|a| a != "--guest-start").nth(1).ok_or_else(|| failure(Failure::Refresh))?;
+        let guest = ipc::GuestIdentity::of_this_process().ok_or_else(|| failure(Failure::Invalid))?;
+        let mut pipe = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+        pipe.set_read_timeout(Some(WAIT))?;
+        pipe.set_write_timeout(Some(WAIT))?;
+        let result = read(&mut pipe).map_err(|_| Failure::Invalid).and_then(|seed| {
+            seed.check(&id, &guest.environment_id)?;
+            if winner {
+                apply(&seed.snapshot, 0).map(Started::Applied)
+            } else {
+                Ok(Started::Contended)
+            }
+        });
+        let receipt = Receipt { start: id, result };
+        ipc::send(&mut pipe, ACK, &receipt)?;
+        receipt.result.map(drop).map_err(failure)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use launch::{before_restore, incoming, spawn};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret::{open_private, write_private_synced};
+
+    #[test]
+    fn only_a_complete_matching_envelope_can_be_applied() {
+        let (snapshot, _) = Snapshot::from_settings(Settings::default(), &mut None).unwrap();
+        let id = "b".repeat(32);
+        let mut envelope = Envelope { environment: "a".repeat(32), start_id: id.clone(), snapshot };
+        assert_eq!(envelope.check(&id, &envelope.environment), Ok(()));
+        assert_eq!(envelope.check(&id, &id), Err(Failure::Invalid));
+        assert_eq!(envelope.check("other", &envelope.environment), Err(Failure::Invalid));
+        let frame = ipc::encode(FRAME, &envelope).unwrap();
+        assert!(ipc::read_frame_within(&mut &frame[..frame.len() - 1], MAX).is_err());
+        let mut state = Applied::default();
+        envelope.snapshot.version += 1;
+        assert_eq!(state.apply(&envelope.snapshot, 0, |_| panic!()), Err(Failure::Refresh));
+        envelope.snapshot.version = VERSION;
+        envelope.snapshot.drain_epoch = Some(1);
+        assert!(matches!(envelope.snapshot.validate(), Err(Failure::Refresh)));
+        envelope.snapshot.drain_epoch = None;
+        envelope.snapshot.payload.push('x');
+        assert_eq!(state.apply(&envelope.snapshot, 0, |_| panic!()), Err(Failure::Invalid));
+    }
+
+    #[test]
+    fn verified_settings_preserve_local_paths_and_skip_host_power_and_trust() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let mut host = Settings {
+            accounts_root: Some("C:/private".into()),
+            max_helpers: 7,
+            keep_awake: true,
+            codex_trusted_roots: vec!["C:/private/project".into()],
+            ..Settings::default()
+        };
+        host.library.source = Some("C:/private/library".into());
+        let (doc, skipped) = Snapshot::from_settings(host, &mut None).unwrap();
+        assert!(skipped.library_source && skipped.accounts_root && skipped.trusted_roots == 1);
+        assert!(!doc.payload.contains("private"));
+        let local = Settings {
+            accounts_root: Some("/guest/accounts".into()),
+            codex_trusted_roots: vec!["/guest/project".into()],
+            ..Settings::default()
+        };
+        write_private_synced(&path, &serde_json::to_vec(&local).unwrap()).unwrap();
+        settings::apply_snapshot(&path, |s| doc.validate().unwrap().merge(s), write_private_synced).unwrap();
+        let saved = settings::snapshot(&path).unwrap();
+        assert_eq!(saved.accounts_root, local.accounts_root);
+        assert_eq!(saved.codex_trusted_roots, local.codex_trusted_roots);
+        assert_eq!(saved.max_helpers, 7);
+        assert!(!saved.keep_awake && !saved.settings_sync_on_start);
+    }
+
+    #[test]
+    fn busy_partial_or_failed_writes_never_verify() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let lock = open_private(&path.with_extension("json.lock")).unwrap();
+        lock.lock().unwrap();
+        assert_eq!(settings::apply_snapshot(&path, |_| panic!(), write_private_synced).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        drop(lock);
+        assert!(settings::apply_snapshot(&path, |_| {}, |_, _| Err(std::io::Error::other("full"))).is_err());
+        assert!(settings::apply_snapshot(&path, |_| {}, |p, bytes| write_private_synced(p, &bytes[..bytes.len() / 2])).is_err());
+        assert!(settings::snapshot(&path).is_err());
+        assert!(settings::apply_snapshot(&path, |_| panic!(), write_private_synced).is_err());
+    }
+
+    #[test]
+    fn superseded_and_reconnected_writers_cannot_undo_a_later_revision() {
+        let mut state = Applied::default();
+        let mut seq = None;
+        let (old, _) = Snapshot::from_settings(Settings::default(), &mut seq).unwrap();
+        let (new, _) = Snapshot::from_settings(Settings { max_helpers: 987, ..Settings::default() }, &mut seq).unwrap();
+        assert!(state.apply(&old, 0, |_| Ok(())).is_ok());
+        assert_eq!(state.apply(&new, 1, |_| Err(Failure::Busy)), Err(Failure::Busy));
+        assert_eq!(state.apply(&old, 1, |_| panic!()), Err(Failure::Stale));
+        assert_eq!(state.apply(&new, 1, |_| Ok(())), Ok(new.revision().clone()));
+        let mut next = old.clone();
+        next.coordinator = "e".repeat(32);
+        assert!(state.apply(&next, 2, |_| Ok(())).is_ok());
+        assert_eq!(state.apply(&new, 1, |_| panic!()), Err(Failure::Stale));
+    }
+}

@@ -33,6 +33,7 @@ pub(crate) enum Operation {
     Update { request: maintenance::Request },
     Recover { request: maintenance::Recover },
     WindDown { id: EnvironmentId },
+    SettingsDelivery { id: EnvironmentId },
     Progress { id: EnvironmentId, revision: u64 },
 }
 
@@ -85,6 +86,10 @@ fn admit(gate: &Mutex<Activity>, closing: bool) -> Result<Ticket<'_>, String> {
         state.count += 1;
     }
     Ok(Ticket { gate, closing })
+}
+
+pub(super) fn starting() -> Result<Ticket<'static>, String> {
+    admit(&WORK, false)
 }
 
 pub(crate) fn watch() {
@@ -229,6 +234,10 @@ impl Connection {
     fn run(&self, op: Operation) -> Result<Value, String> {
         match op {
             Operation::List { status, updates, refresh } => list(status, updates, refresh.as_ref()),
+            Operation::SettingsDelivery { id } => {
+                registered(&id)?;
+                serde_json::to_value(super::monitor::delivery(&id)).map_err(|e| e.to_string())
+            }
             Operation::WindDown { id } => {
                 let _work = admit(&WORK, false)?;
                 super::monitor::wind_down(&id)?;
@@ -375,7 +384,9 @@ fn list_with_offer(
         "updateError": offer.err(),
         "environments": rows.unwrap_or_default().iter().map(|row| {
             let rec = &row.record;
-            let refresh = id == Some(&rec.id);
+            // Old receipts cannot start even to produce a UI mismatch.
+            // Offer a same-image Refresh while the container is stopped.
+            let refresh = row.needs_seed_refresh || id == Some(&rec.id);
             let offered = offered_update(row, offer.ok().flatten(), refresh);
             json!({
                 "id":rec.id,"name":rec.name,"generation":targets.get(&rec.id).map_or(0, |state| state.generation),"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
@@ -404,6 +415,7 @@ fn offered_update<'a>(row: &maintenance::Row, offer: Option<&'a ImageDescriptor>
 fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer() {
     use crate::environments::EnvironmentRecord;
     let record = EnvironmentRecord {
+        extra: Default::default(),
         id: EnvironmentId::try_from("0".repeat(32)).unwrap(),
         name: EnvironmentName::try_from("work".to_owned()).unwrap(),
         engine_id: "test engine".into(),
@@ -420,6 +432,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         let rows = vec![maintenance::Row {
             record: record.clone(),
             supported: installed,
+            needs_seed_refresh: false,
             recovery: None,
             provisioning: None,
             fingerprint: String::new(),
@@ -435,6 +448,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
     let rows = vec![maintenance::Row {
         record,
         supported: true,
+        needs_seed_refresh: true,
         recovery: None,
         provisioning: None,
         fingerprint: String::new(),
@@ -442,6 +456,10 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         status: "Checking",
         removable: false,
     }];
+    let mut same = ImageDescriptor::update_test_offer(1);
+    same.image_version = rows[0].record.image_version;
+    same.digest.clone_from(&rows[0].record.image_digest);
+    assert!(offered_update(&rows[0], Some(&same), rows[0].needs_seed_refresh).is_some());
     let failed = list_with_offer(None, true, Ok(rows), Err("fixture channel signature failed"));
     assert_eq!(failed["updateError"], "fixture channel signature failed");
     assert!(failed["environments"][0]["offeredDigest"].is_null());

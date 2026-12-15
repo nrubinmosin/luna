@@ -13,6 +13,7 @@ mod monitor;
 mod process;
 #[cfg(luna_test)]
 pub(crate) mod provision_test;
+pub(crate) mod seed;
 mod store;
 pub(crate) mod update;
 pub(crate) use crate::core_volume::DRIVER_VOLUME as GUEST_VOLUME;
@@ -79,7 +80,7 @@ impl From<EnvironmentName> for String {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct EnvironmentRecord {
     pub id: EnvironmentId,
     pub name: EnvironmentName,
@@ -88,6 +89,8 @@ pub(crate) struct EnvironmentRecord {
     pub container_id: Option<String>,
     pub image_digest: String,
     pub image_version: u32,
+    #[serde(flatten)]
+    pub(super) extra: store::Extra,
 }
 
 impl EnvironmentRecord {

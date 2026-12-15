@@ -156,22 +156,28 @@ Linux artifact. The script refuses mismatched fingerprints.
 
 It uses a unique background test window, signed test fixtures on a local
 loopback registry, and new guest-local fake accounts. No host account is
-cloned or signed in. The checks cover Settings creation and mounts, distinct
+cloned or signed in. Each fake chat runs one helper before the first
+scripted prompt. This keeps a delayed Codex turn completion from making
+the synthetic wait look abandoned. The checks cover Settings creation and mounts, distinct
 guest PIDs and conversation IDs from Luna's readers, recognized composers,
 unique input and observed PTY sizes, actual authenticated hook and MCP
 receipts, and a denied shell fixture that must leave no sentinel. A real
 Compose service with a labeled container and a relative own-work bind copies
 a nonce from one file to another. The project creates no network, image or
-named volume. Loss of the selected relay and a separate switch to This PC
-exercise the repainted CLI screen, target isolation, unchanged guest identities
-and further input. Before the relay drops and after each reattach, both
+named volume. Loss of the guest UI relay and a separate board switch to
+This PC exercise the repainted CLI screen, target isolation, unchanged
+guest identities and further input. Both UI links stay up during the board
+switch. Before the relay drops and after each return to the guest, both
 chats' seeded markers must be in scrollback and absent from the viewport.
 The independent guest control relay keeps its PID across both UI changes.
 Both headless helpers finish once. Active work prevents an image update.
 After clean exits, update preserves the volume, both account
-sentinels, the repository and bind result. The test inspects and stops
-the coreless replacement before starting it and attaching again.
-Settings then switches back to This PC, stops, starts and stops the guest,
+sentinels, the repository and bind result. The test checks guest settings
+before restoration and a live revision change through guest control.
+It checks automatic startup of the replacement, asks the idle guest
+to wind down and verifies that retries leave it down. It then inspects
+and stops the coreless replacement before starting it and attaching again.
+From the This PC board, Settings stops, starts and stops the guest,
 and confirms removal of the disposable environment. The test checks Docker
 state at each step and verifies that the registry entry, host chat list,
 management container and volume are gone.
@@ -179,7 +185,8 @@ management container and volume are gone.
 The bounded `test-build/provision-*/acceptance.json` records results as they
 are checked, with the daemon identity, Docker kernel/backend and fixture
 resource IDs. Cleanup only addresses that run's receipts, verifies the
-labels again, and leaves any remaining named volumes in place. It does not prune.
+labels again, and leaves any remaining named volumes in place. A failure
+before Compose starts skips only the Compose cleanup. The test does not prune.
 Inspect the cleanup record if a workload or core was left running. A run
 with the fakes proves Luna and the Docker integration, not real provider
 permissions or login. Signing uses fixtures only, not the production key

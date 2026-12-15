@@ -188,11 +188,26 @@ fn run(probe: bool) {
         crate::log::error("core", "cannot open core.lock");
         return;
     };
-    if lock.try_lock().is_err() {
+    if let Err(_error) = lock.try_lock() {
+        #[cfg(target_os = "linux")]
+        if !probe && crate::core_volume::root().is_some() && matches!(_error, std::fs::TryLockError::WouldBlock) {
+            // Let this relay wait for the winner's discovery. Only the
+            // singleton owner applies a seed or starts services.
+            let _ = crate::environments::seed::before_restore(false);
+        }
         crate::log::info("core", "another core already runs for this data dir");
         return;
     }
 
+    #[cfg(target_os = "linux")]
+    if !probe && crate::core_volume::root().is_some() {
+        if let Err(why) = crate::environments::seed::before_restore(true) {
+            crate::log::error("core", &format!("guest start refused: {why}"));
+            return;
+        }
+        #[cfg(luna_test)]
+        crate::log::info("core", &format!("verified guest settings before restore, max helpers {}", crate::settings::get().max_helpers));
+    }
     let started = now_ms();
     crate::log::start(&format!(
         "starting luna core {} build {} core {}",

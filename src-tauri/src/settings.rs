@@ -551,6 +551,47 @@ pub fn get_checked() -> Result<Settings, String> {
     Ok(s)
 }
 
+/// Snapshot reads cannot follow a link or silently substitute defaults
+/// for an unreadable host or guest file. Do not copy parser errors into
+/// the control protocol, since they can quote the offending input.
+pub(crate) fn snapshot(path: &std::path::Path) -> std::io::Result<Settings> {
+    match crate::secret::read_private(path, 2 << 20)? {
+        None => Ok(Settings::default()),
+        Some(raw) => serde_json::from_slice(&raw).map_err(|_| std::io::Error::other("invalid settings")),
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn apply_snapshot(
+    path: &std::path::Path,
+    change: impl FnOnce(&mut Settings),
+    write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let lock = crate::secret::open_private(&path.with_extension("json.lock"))?;
+    lock.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => Error::from(ErrorKind::WouldBlock),
+        std::fs::TryLockError::Error(e) => e,
+    })?;
+    let mut local = snapshot(path)?;
+    change(&mut local);
+    let bytes = serde_json::to_vec_pretty(&local)?;
+    let invalid = || Error::other("settings verification failed");
+    if bytes.len() > 2 << 20 {
+        return Err(invalid());
+    }
+    write(path, &bytes)?;
+    let saved = crate::secret::read_private(path, 2 << 20)?.ok_or_else(invalid)?;
+    if saved != bytes {
+        return Err(invalid());
+    }
+    let verified: Settings = serde_json::from_slice(&saved).map_err(|_| invalid())?;
+    if path == file() {
+        *cache().lock().unwrap_or_else(|e| e.into_inner()) = (verified, stamp(path));
+    }
+    Ok(())
+}
+
 /// Changes one or more fields and writes the file. Under a lock file, and
 /// from what is on disk at that moment rather than from memory: two
 /// processes each writing back their own stale copy would undo each other.

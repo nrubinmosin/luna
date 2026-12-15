@@ -2,7 +2,8 @@
 //! can veto replacement. Only a fresh decision under admission permits it.
 use super::{
     control::{Link, Sealed},
-    driver::{Driver, LOST},
+    driver::{Driver, GuestState, ObserveError, LOST},
+    seed::{Failure, Revision, Skipped, Snapshot},
     store::{Entry, Store},
     EnvironmentId,
 };
@@ -49,9 +50,37 @@ struct Observation {
     valid_after: Option<Instant>,
     idle_until: Option<Instant>,
     reason: Option<&'static str>,
+    delivery: Delivery,
 }
 
 impl Observation {
+    fn disconnected(&mut self) {
+        self.idle_until = None;
+        self.delivery.disconnect();
+    }
+
+    fn failed(&mut self, id: &EnvironmentId, started: Instant, error: &ObserveError) {
+        self.disconnected();
+        let reason = match error {
+            ObserveError::Launch(why) => {
+                if let Some(failure) = Failure::reported(why) {
+                    // Report this launch's refusal even if an earlier
+                    // live transfer was backing off on the same revision.
+                    let mut failed = Delivery::default();
+                    let _ = failed.update(Snapshot::current(), |_| Ok(Err(failure)));
+                    self.delivery = failed;
+                    failure.message()
+                } else {
+                    reason_for(why)
+                }
+            }
+            // The delivery query retains the last settings error. The
+            // environment row shows the current problem, including a loss.
+            ObserveError::Control(why) => reason_for(why),
+        };
+        self.set(id, started, None, Some(reason));
+    }
+
     fn fresh_idle(&self) -> bool {
         self.idle_until.is_some_and(|until| Instant::now() < until)
     }
@@ -80,7 +109,9 @@ impl Target {
     fn failed(&mut self, id: &EnvironmentId) {
         self.delay = (self.delay * 2).clamp(RETRY, Duration::from_secs(60));
         self.retry = Some(Instant::now() + self.delay);
-        self.report().set(id, Instant::now(), None, Some(FAILED));
+        let mut report = self.report();
+        report.disconnected();
+        report.set(id, Instant::now(), None, Some(FAILED));
     }
 
     fn supervise(&mut self, id: &EnvironmentId, spawn: impl FnOnce() -> std::io::Result<Worker>) {
@@ -180,7 +211,7 @@ pub(super) fn refresh() {
     // Serialize only snapshots, never Docker I/O. A late snapshot must
     // not reintroduce a receipt after removal or replacement.
     let _scan = SCANNING.lock().unwrap_or_else(|e| e.into_inner());
-    let snapshot = Store::snapshot(&crate::paths::data_dir());
+    let snapshot = Store::monitored(&crate::paths::data_dir());
     let mut fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
     let Some(fleet) = fleet.as_mut() else { return };
     match snapshot {
@@ -216,7 +247,13 @@ pub(super) fn confirm() -> Result<Vec<Sealed>, String> {
         Some(fleet) => fleet.checks()?,
         None => return Ok(Vec::new()),
     };
-    decide(checks)
+    let revision = || Snapshot::current().map(|(doc, _)| doc.revision().clone());
+    let before = (!checks.live.is_empty()).then(revision);
+    let seals = decide(checks)?;
+    if before.is_some_and(|version| version != revision()) || !seals.iter().all(Sealed::valid) {
+        return Err(UNKNOWN.into());
+    }
+    Ok(seals)
 }
 
 fn decide(checks: Checks) -> Result<Vec<Sealed>, String> {
@@ -247,18 +284,202 @@ fn decide(checks: Checks) -> Result<Vec<Sealed>, String> {
 pub(super) fn invalidate(id: &EnvironmentId) {
     if let Some(target) = FLEET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|f| f.targets.get(id)) {
         let mut report = target.report();
+        report.disconnected();
         report.valid_after = Some(Instant::now());
-        report.idle_until = None;
         let _ = target.send(Command::Wake);
     }
 }
 
-fn poll(entry: &Entry, link: &mut Option<Link>) -> Result<bool, String> {
+// Scoped to this coordinator process and immutable container receipt.
+// A replacement gets a first contact. A rollback to a seen container
+// retains its history even if the worker has been replaced.
+#[derive(Default)]
+struct History {
+    observed: bool,
+    recovered: bool,
+    uncertain: bool,
+}
+impl History {
+    fn should_start(&self, state: GuestState) -> Result<bool, String> {
+        match state {
+            GuestState::Live => Ok(false),
+            GuestState::Lost if self.recovered => Err(LOST.into()),
+            GuestState::Lost => Ok(true),
+            GuestState::Idle if self.uncertain => Err(LOST.into()),
+            GuestState::Idle => Ok(!self.observed),
+        }
+    }
+
+    fn claim(&mut self, state: GuestState) -> Result<(), String> {
+        if !self.should_start(state)? {
+            return Err(UNKNOWN.into());
+        }
+        // A clean first contact is serialized by the target lock. Only
+        // a Welcome proves this coordinator observed a running core. A
+        // recovery with no reply, however, consumes the one attempt.
+        if state == GuestState::Lost {
+            self.uncertain = true;
+            self.recovered = true;
+        }
+        Ok(())
+    }
+
+    fn refused(&mut self, state: GuestState) {
+        if state == GuestState::Lost {
+            self.uncertain = false;
+            self.recovered = false;
+        }
+    }
+
+    fn live(&mut self) {
+        self.observed = true;
+        self.uncertain = false;
+    }
+}
+
+type Histories = HashMap<(EnvironmentId, String), History>;
+fn history<T>(entry: &Entry, f: impl FnOnce(&mut History) -> T) -> T {
+    static STARTS: LazyLock<Mutex<Histories>> = LazyLock::new(Default::default);
+    let key = (entry.record.id.clone(), entry.record.container_id.clone().expect("pinned container"));
+    f(STARTS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default())
+}
+
+pub(super) fn should_start(entry: &Entry, state: GuestState) -> Result<bool, String> {
+    history(entry, |h| h.should_start(state))
+}
+
+pub(super) fn claim_start(entry: &Entry, state: GuestState) -> Result<(), String> {
+    history(entry, |h| h.claim(state))
+}
+
+pub(super) fn refused(entry: &Entry, state: GuestState) {
+    history(entry, |h| h.refused(state));
+}
+
+pub(super) fn live(entry: &Entry) {
+    history(entry, History::live);
+}
+
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Delivery {
+    desired: Option<Revision>,
+    applied: Option<Revision>,
+    state: DeliveryState,
+    skipped: Skipped,
+    #[serde(skip)]
+    retry_after: Option<Instant>,
+    #[serde(skip)]
+    delay: Duration,
+}
+
+#[derive(Clone, Default, serde::Serialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase", tag = "status", content = "reason")]
+enum DeliveryState {
+    Applied,
+    #[default]
+    Pending,
+    Failed(Failure),
+}
+
+impl Delivery {
+    fn disconnect(&mut self) {
+        self.applied = None;
+        if self.state == DeliveryState::Applied {
+            self.state = DeliveryState::Pending;
+        }
+    }
+
+    fn settled(&self) -> bool {
+        // A terminal refusal is reported and retried with backoff. A
+        // busy writer still owes the latest revision an attempt.
+        self.state != DeliveryState::Pending
+    }
+
+    fn before_seal(
+        &mut self,
+        snapshot: Result<(Snapshot, Skipped), Failure>,
+        send: impl FnMut(&Snapshot) -> Result<Result<Revision, Failure>, String>,
+    ) -> Result<(), String> {
+        self.update(snapshot, send)?;
+        self.settled().then_some(()).ok_or_else(|| UNKNOWN.into())
+    }
+
+    fn update(
+        &mut self,
+        snapshot: Result<(Snapshot, Skipped), Failure>,
+        mut send: impl FnMut(&Snapshot) -> Result<Result<Revision, Failure>, String>,
+    ) -> Result<(), String> {
+        let (snapshot, skipped) = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.desired = None;
+                self.state = DeliveryState::Failed(error);
+                return Ok(());
+            }
+        };
+        if self.desired.as_ref() != Some(snapshot.revision()) {
+            self.delay = Duration::ZERO;
+        } else if self.retry_after.is_some_and(|t| t > Instant::now()) {
+            return Ok(());
+        }
+        self.retry_after = None;
+        self.desired = Some(snapshot.revision().clone());
+        self.skipped = skipped;
+        self.state = if self.applied == self.desired {
+            DeliveryState::Applied
+        } else {
+            match send(&snapshot)? {
+                Ok(rev) if &rev == snapshot.revision() => {
+                    self.applied = Some(rev);
+                    DeliveryState::Applied
+                }
+                Ok(_) | Err(Failure::Busy) => DeliveryState::Pending,
+                Err(why) => {
+                    self.delay = (self.delay * 2).clamp(Duration::from_secs(30), Duration::from_secs(300));
+                    self.retry_after = Some(Instant::now() + self.delay);
+                    DeliveryState::Failed(why)
+                }
+            }
+        };
+        Ok(())
+    }
+}
+
+pub(super) fn delivery(id: &EnvironmentId) -> Delivery {
+    let mut delivery = FLEET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|f| f.targets.get(id))
+        .map(|t| t.report().delivery.clone())
+        .unwrap_or_default();
+    match Snapshot::current() {
+        Ok((doc, skipped)) => {
+            if delivery.desired.as_ref() != Some(doc.revision()) {
+                delivery.desired = Some(doc.revision().clone());
+                delivery.state = DeliveryState::Pending;
+            }
+            delivery.skipped = skipped;
+        }
+        Err(e) => delivery.state = DeliveryState::Failed(e),
+    }
+    delivery
+}
+
+fn poll(entry: &Entry, link: &mut Option<Link>, delivery: &mut Delivery) -> Result<bool, ObserveError> {
     if link.is_none() {
-        *link = Driver::observe(entry)?;
+        delivery.disconnect();
+        *link = Driver::observe(entry, true)?;
     }
     match link {
-        Some(link) => Ok(link.status()?.free()),
+        Some(link) => {
+            let status = link.status()?;
+            if !status.sealed {
+                delivery.update(Snapshot::current(), |doc| link.sync(doc))?;
+            }
+            Ok(status.free() && delivery.settled())
+        }
         None => Ok(true),
     }
 }
@@ -267,8 +488,8 @@ fn poll(entry: &Entry, link: &mut Option<Link>) -> Result<bool, String> {
 fn reason_for(error: &str) -> &'static str {
     match error {
         LOST => LOST,
+        "Guest control needs Refresh." => "Guest control needs Refresh.",
         "Docker Desktop is unavailable." => "Docker Desktop is unavailable.",
-        _ if error.contains("needs Refresh") => "Guest control needs Refresh.",
         _ => "Unable to verify guest control. Check Docker Desktop and the environment in Settings.",
     }
 }
@@ -293,9 +514,12 @@ impl Backoff {
         }
     }
 
-    fn failure(&mut self) -> Duration {
+    fn failure(&mut self, error: &ObserveError) -> Duration {
+        // Retrying a launch, even after a busy writer, repeats the
+        // inspection and starts another process. A live sync does neither.
+        let limit = if matches!(error, ObserveError::Launch(_)) { 300 } else { 60 };
         self.healthy = None;
-        self.delay = (self.delay * 2).clamp(RETRY, Duration::from_secs(60));
+        self.delay = (self.delay * 2).clamp(RETRY, Duration::from_secs(limit));
         self.delay
     }
 }
@@ -313,6 +537,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
     let mut retry = Backoff::default();
     let mut inactive = Duration::ZERO;
     let mut wait = Duration::ZERO;
+    let mut delivery = Delivery::default();
     loop {
         let started;
         let result = match rx.recv_timeout(wait) {
@@ -321,15 +546,19 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 // Do not reconnect a lost live link under the last idle
                 // heartbeat. Stopped and coreless receipts need a new probe.
                 let decision = match (expected_live, link.take()) {
-                    (true, Some(live)) => live.seal().map(Some),
-                    (false, None) => Driver::observe(&entry).and_then(|found| match found {
+                    (true, Some(mut live)) => {
+                        // A local edit can race the last heartbeat. Offer
+                        // it before sealing and veto if the writer is busy.
+                        delivery.before_seal(Snapshot::current(), |doc| live.sync(doc)).and_then(|()| live.seal().map(Some))
+                    }
+                    (false, None) => Driver::observe(&entry, false).map_err(|_| UNKNOWN.to_string()).and_then(|found| match found {
                         None => Ok(None),
                         Some(_) => Err(UNKNOWN.into()),
                     }),
                     _ => Err(UNKNOWN.into()),
                 };
                 if !matches!(decision, Ok(None)) {
-                    report.lock().unwrap_or_else(|e| e.into_inner()).idle_until = None;
+                    report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();
                     wait = RETRY;
                 }
                 let _ = reply.send(decision);
@@ -340,7 +569,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                     link.take().ok_or_else(|| UNKNOWN.to_owned()).and_then(|mut live| live.wind_down())
                 }));
                 wait = RETRY;
-                report.lock().unwrap_or_else(|e| e.into_inner()).idle_until = None;
+                report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();
                 continue;
             }
             command => {
@@ -350,7 +579,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 }
                 started = Instant::now();
                 let previous = link.is_some();
-                let result = poll(&entry, &mut link);
+                let result = poll(&entry, &mut link, &mut delivery);
                 if result.is_ok() && !previous && link.is_some() {
                     crate::log::info("core", &format!("guest control connected for {}", id.as_str()));
                 }
@@ -364,13 +593,16 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 retry.success(record.connected);
                 inactive = if link.is_some() { Duration::ZERO } else { inactive_delay(id, inactive) };
                 wait = inactive.max(BEAT);
+                if record.valid_after.is_none_or(|t| t < started) {
+                    record.delivery = delivery.clone();
+                }
                 record.set(id, started, idle.then_some(inactive + FRESH), None);
             }
             Err(error) => {
-                record.set(id, started, None, Some(reason_for(&error)));
+                record.failed(id, started, &error);
                 drop(record);
                 link = None;
-                wait = retry.failure();
+                wait = retry.failure(&error);
             }
         }
     }
@@ -379,6 +611,89 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_contact_orderly_exit_and_one_recovery_per_container() {
+        let mut h = History::default();
+        assert!(!h.should_start(GuestState::Live).unwrap());
+        assert!(h.should_start(GuestState::Idle).unwrap());
+        h.claim(GuestState::Idle).unwrap();
+        assert!(h.should_start(GuestState::Idle).unwrap());
+        h.live();
+        assert!(!h.should_start(GuestState::Idle).unwrap());
+        h.claim(GuestState::Lost).unwrap();
+        h.refused(GuestState::Lost);
+        h.claim(GuestState::Lost).unwrap();
+        assert!(h.claim(GuestState::Lost).is_err());
+        assert!(h.should_start(GuestState::Idle).is_err());
+        h.live();
+        assert!(!h.should_start(GuestState::Idle).unwrap());
+        assert!(h.should_start(GuestState::Lost).is_err());
+        let mut found = History::default();
+        found.live();
+        assert!(!found.should_start(GuestState::Idle).unwrap());
+    }
+
+    #[test]
+    fn busy_writer_vetoes_automatic_shutdown_until_the_latest_attempt_settles() {
+        let doc = Snapshot::from_settings(crate::settings::Settings::default(), &mut None).unwrap();
+        let mut delivery = Delivery::default();
+        assert!(delivery.before_seal(Ok(doc.clone()), |_| Ok(Err(Failure::Busy))).is_err());
+        assert!(!delivery.settled());
+        delivery.before_seal(Ok(doc), |d| Ok(Ok(d.revision().clone()))).unwrap();
+        assert!(delivery.settled());
+    }
+
+    #[test]
+    fn hard_refusals_survive_disconnect_and_back_off_until_an_edit() {
+        assert_eq!(Failure::reported("Guest control needs Refresh."), None);
+        assert_eq!(reason_for("Guest control needs Refresh."), "Guest control needs Refresh.");
+        let mut settings = crate::settings::Settings::default();
+        let mut seq = None;
+        let doc = Snapshot::from_settings(settings.clone(), &mut seq).unwrap();
+        for why in [Failure::Apply, Failure::Invalid, Failure::Stale] {
+            let mut report = Observation::default();
+            report.delivery.update(Ok(doc.clone()), |_| Ok(Err(why))).unwrap();
+            report.disconnected();
+            assert_eq!(report.delivery.state, DeliveryState::Failed(why));
+            let id = super::super::fresh_id();
+            for error in [LOST, "Docker Desktop is unavailable."] {
+                report.failed(&id, Instant::now(), &ObserveError::Control(error.into()));
+                assert_eq!(report.reason, Some(error));
+                assert_eq!(report.delivery.state, DeliveryState::Failed(why));
+            }
+            report.delivery.update(Ok(doc.clone()), |_| panic!("sent too soon")).unwrap();
+            settings.max_helpers += 1;
+            let newer = Snapshot::from_settings(settings.clone(), &mut seq).unwrap();
+            report.delivery.update(Ok(newer), |d| Ok(Ok(d.revision().clone()))).unwrap();
+            assert_eq!(report.delivery.state, DeliveryState::Applied);
+        }
+    }
+
+    #[test]
+    fn busy_delivery_retries_only_the_latest_revision() {
+        let mut status = Delivery::default();
+        let mut seq = None;
+        let mut settings = crate::settings::Settings::default();
+        let first = Snapshot::from_settings(settings.clone(), &mut seq).unwrap();
+        let stale = first.0.revision().clone();
+        status.update(Ok(first), |_| Ok(Err(Failure::Busy))).unwrap();
+        assert_eq!(status.state, DeliveryState::Pending);
+        settings.max_helpers += 1;
+        let latest = Snapshot::from_settings(settings, &mut seq).unwrap();
+        status.update(Ok(latest.clone()), |_| Ok(Ok(stale.clone()))).unwrap();
+        assert_eq!(status.state, DeliveryState::Pending);
+        status
+            .update(Ok(latest.clone()), |s| {
+                assert!(s.revision().sequence > stale.sequence);
+                Ok(Ok(s.revision().clone()))
+            })
+            .unwrap();
+        assert_eq!(status.state, DeliveryState::Applied);
+        status.update(Ok(latest), |_| panic!("duplicate write")).unwrap();
+        status.update(Err(Failure::Unreadable), |_| panic!("read failed")).unwrap();
+        assert_eq!(status.state, DeliveryState::Failed(Failure::Unreadable));
+    }
 
     #[test]
     fn inactive_observations_clear_holds_until_invalidated_or_stale() {
@@ -452,15 +767,29 @@ mod tests {
     }
 
     #[test]
+    fn refused_starts_back_off_even_when_a_settings_writer_is_busy() {
+        for why in [Failure::Busy.message(), Failure::Apply.message(), "no reply"] {
+            let error = ObserveError::Launch(why.into());
+            let mut retry = Backoff::default();
+            for seconds in [2, 4, 8, 16, 32, 64, 128, 256, 300, 300] {
+                assert_eq!(retry.failure(&error), Duration::from_secs(seconds));
+            }
+            retry.success(false);
+            assert_eq!(retry.failure(&error), RETRY);
+        }
+    }
+
+    #[test]
     fn repeated_evictions_back_off_until_the_link_is_stable() {
+        let error = ObserveError::Control(LOST.into());
         let mut retry = Backoff::default();
         for seconds in [2, 4, 8, 16, 32, 60, 60] {
             retry.success(true);
-            assert_eq!(retry.failure(), Duration::from_secs(seconds));
+            assert_eq!(retry.failure(&error), Duration::from_secs(seconds));
         }
         retry.healthy = Some(Instant::now() - FRESH);
         retry.success(true);
-        assert_eq!(retry.failure(), RETRY);
+        assert_eq!(retry.failure(&error), RETRY);
     }
 
     #[test]

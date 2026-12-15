@@ -93,6 +93,7 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
         engine.check_entry(e)?;
         match action {
             Action::Start => {
+                seed_supported(e)?;
                 progress(Progress::Starting);
                 engine.start(ready(e)?)?;
                 return handshake(&engine, e).map_err(|why| {
@@ -161,13 +162,7 @@ fn stop(engine: &Engine<'_>, e: &Entry) -> Result<(), String> {
             return Err("This running environment cannot attest that it is idle.".into());
         }
         update::verify_core_file(engine, e)?;
-        update::stop_old(engine, e).map_err(|why| {
-            if why.contains("no running guest core") {
-                format!("{why}. Attach to the environment and try again.")
-            } else {
-                why
-            }
-        })?;
+        update::stop_old(engine, e)?;
     }
     update::stopped(engine, e)
 }
@@ -235,7 +230,7 @@ fn remove(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress)) 
     }
     if e.removal.is_none() {
         let phase = if e.seed_id.is_none() { RemovalPhase::RemovingVolume } else { RemovalPhase::RemovingContainers };
-        e.removal = Some(Removal { nonce: crate::secret::random_hex(16), phase });
+        e.removal = Some(Removal { extra: Default::default(), nonce: crate::secret::random_hex(16), phase });
         update::fault("before-removal-journal")?;
         checkpoint(store, &e)?;
     }

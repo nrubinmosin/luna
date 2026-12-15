@@ -469,21 +469,28 @@ another program's and is left alone.
   race a newly admitted operation. Unconsumed start reservations also
   hold the core open. The coordinator reads the registry before publishing
   discovery and rechecks it under shutdown admission. A new, changed,
-  recovering or unreadable receipt starts out unknown. Missing or
-  incompatible control links, live reports older than 20 seconds, active
-  guests, maintenance seals and pending launches prevent idle exit
-  and replacement. A verified stopped or missing container, a clean
-  coreless inspection or a fresh idle reply clears the preliminary hold.
+  recovering or unreadable receipt starts out unknown. A newer registry
+  schema of the same flavor is an exception. The old core refuses registry
+  operations and defers observation to a compatible build without holding
+  exit or replacement. Missing or incompatible control links, live reports
+  older than 20 seconds, active guests, maintenance seals and pending
+  launches prevent idle exit and replacement. A verified stopped or missing
+  container, a clean coreless inspection or a fresh idle reply clears the
+  preliminary hold.
   Inactive targets get up to five minutes between checks. Under exclusive
   admission, automatic shutdown rechecks inactive targets in parallel,
   then requests live guest seals in parallel so slow inspections cannot
   spend the six-second lease. Any refusal, lost reply, expired
   lease or timeout vetoes the decision. Admission holds the seals through
-  the decision. Explicit Quit, **Restart core** and `--stop-core` skip guest
-  confirmation. They still exclude in-flight
-  operations but can end the native core even if Docker is unavailable.
-  Guest wind-down is a separate, idle-only request. The PC power decision still uses
-  local activity. A control connection never counts as a guest window.
+  the decision. A busy settings writer holds automatic shutdown until
+  delivery settles. A revision change during the check vetoes shutdown.
+  Explicit Quit, **Restart core** and `--stop-core` skip guest
+  confirmation. They still exclude in-flight operations but can end the
+  native core even if Docker is unavailable. Discovery takes the same work
+  admission as explicit launches. An unconfirmed recovery holds the target
+  until Luna can confirm a live core or an inactive container. Guest
+  wind-down is a separate idle-only request without a product caller yet.
+  The PC power decision still uses local activity. A control connection never counts as a guest window.
   A window-only update can keep an older native core with the same
   fingerprint. Docker operations require the exact release too. On
   Windows the executable copy key for Docker-enabled builds hashes the

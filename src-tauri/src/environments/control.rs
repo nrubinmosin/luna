@@ -1,11 +1,12 @@
 //! Private, directional host-to-guest protocol. A fresh pipe binds one
 //! coordinator, one guest process and a strictly increasing request number.
 //! The application build and the ordinary command protocol play no part.
-use super::{hex, EnvironmentId};
+use super::{hex, seed, EnvironmentId};
 use crate::{
     corelink::transport::Relay,
     ipc::{self, GuestIdentity},
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 use std::process::{ChildStdin, ChildStdout, Command};
@@ -15,7 +16,9 @@ pub(crate) const OPEN: u8 = 6;
 const ASK: u8 = 7;
 const REPLY: u8 = 8;
 const LIMIT: usize = 4096;
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
+const MIN: u16 = 1;
+const CHUNK: usize = 2400;
 const REFRESH: &str = "The guest control protocol is incompatible. This environment needs Refresh.";
 const INVALID: &str = "Invalid guest control response.";
 
@@ -42,7 +45,7 @@ enum Welcome {
 
 impl Open {
     fn new(id: EnvironmentId) -> Self {
-        Self { role: Role::Control, min: VERSION, max: VERSION, coordinator: ipc::incarnation(), guest: GuestIdentity::expected(id.into()) }
+        Self { role: Role::Control, min: MIN, max: VERSION, coordinator: ipc::incarnation(), guest: GuestIdentity::expected(id.into()) }
     }
 
     #[cfg(any(test, target_os = "linux"))]
@@ -50,14 +53,15 @@ impl Open {
         if expected.as_ref() != Some(&self.guest) || !hex(&self.coordinator, 32) {
             return Err(invalid());
         }
-        Ok(if (self.min..=self.max).contains(&VERSION) {
-            Welcome::Accepted { version: VERSION, coordinator: self.coordinator, guest: self.guest, incarnation: ipc::incarnation() }
+        let version = self.max.min(VERSION);
+        Ok(if version >= MIN && version >= self.min {
+            Welcome::Accepted { version, coordinator: self.coordinator, guest: self.guest, incarnation: ipc::incarnation() }
         } else {
             Welcome::Incompatible
         })
     }
 
-    fn verify(&self, welcome: Welcome) -> Result<String, String> {
+    fn verify(&self, welcome: Welcome) -> Result<(String, u16), String> {
         match welcome {
             Welcome::Accepted { version, coordinator, guest, incarnation }
                 if (self.min..=self.max).contains(&version)
@@ -65,20 +69,22 @@ impl Open {
                     && self.guest == guest
                     && hex(&incarnation, 32) =>
             {
-                Ok(incarnation)
+                Ok((incarnation, version))
             }
             _ => Err(REFRESH.into()),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 enum Action {
     Status,
     Seal,
     Unseal,
     Stop,
     WindDown,
+    Settings { offset: usize, data: String, last: bool },
     // Reserved operations have no payload or authority in this version.
     Activity,
     Closure,
@@ -122,9 +128,35 @@ struct Response {
 #[derive(Serialize, Deserialize)]
 enum Outcome {
     State(Status),
+    More,
+    Applied(seed::Revision),
+    Rejected(seed::Failure),
     Stopping,
     Busy,
     Unsupported,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+struct Transfer {
+    bytes: Vec<u8>,
+    started: Option<std::time::Instant>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl Transfer {
+    fn append(&mut self, version: u16, offset: usize, data: String, last: bool) -> io::Result<Option<Vec<u8>>> {
+        let start = self.started.get_or_insert_with(std::time::Instant::now);
+        if version < 2 || start.elapsed() > Duration::from_secs(12) || offset != self.bytes.len() || data.len() > CHUNK * 4 / 3 {
+            return Err(invalid());
+        }
+        let bytes = STANDARD.decode(data).map_err(|_| invalid())?;
+        if bytes.is_empty() || (!last && bytes.len() != CHUNK) || offset + bytes.len() > seed::MAX {
+            return Err(invalid());
+        }
+        self.bytes.extend_from_slice(&bytes);
+        Ok(last.then(|| std::mem::take(self).bytes))
+    }
 }
 
 fn invalid() -> io::Error {
@@ -193,19 +225,32 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
     use crate::admit::Deadline;
     static PEERS: std::sync::LazyLock<std::sync::Mutex<Peers>> = std::sync::LazyLock::new(Default::default);
     let open: Open = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let coordinator = open.coordinator.clone();
     let welcome = open.accept(expected)?;
     let _peer =
         matches!(welcome, Welcome::Accepted { .. }).then(|| PEERS.lock().unwrap_or_else(|e| e.into_inner()).admit(stream)).transpose()?;
     let mut pipe = Deadline::new(stream, Duration::from_secs(3));
     ipc::send(&mut pipe, ipc::RES, &welcome)?;
-    if matches!(welcome, Welcome::Incompatible) {
-        return Ok(());
-    }
+    let Welcome::Accepted { version, .. } = welcome else { return Ok(()) };
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let connection = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut transfer = Transfer::default();
     let mut seal = None;
     for seq in 1..=u64::MAX {
         pipe.extend(Duration::from_secs(if seal.is_some() { 6 } else { 18 }));
         let action = request(&mut pipe, seq, seal.is_some())?;
+        let stop = action == Action::Stop;
+        if transfer.started.is_some() && !matches!(action, Action::Settings { .. }) {
+            return Err(invalid());
+        }
         let result = match action {
+            Action::Settings { offset, data, last } => match transfer.append(version, offset, data, last)? {
+                None => Outcome::More,
+                Some(bytes) => match seed::live(&bytes, &coordinator, connection) {
+                    Ok(r) => Outcome::Applied(r),
+                    Err(why) => Outcome::Rejected(why),
+                },
+            },
             Action::Status => Outcome::State(status()),
             Action::Seal => match Maintenance::take(dir) {
                 Ok(held) => {
@@ -239,7 +284,7 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
         };
         pipe.extend(Duration::from_secs(2));
         ipc::send(&mut pipe, REPLY, &Response { seq, result })?;
-        if action == Action::Stop {
+        if stop {
             break;
         }
     }
@@ -250,6 +295,7 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
 /// Drop closes and reaps this target's relay, including on a failed hello.
 pub(super) struct Link {
     relay: Relay,
+    version: u16,
     reader: ChildStdout,
     writer: ChildStdin,
     incarnation: String,
@@ -260,10 +306,10 @@ impl Link {
     pub fn connect(id: EnvironmentId, command: Command, gate: Option<super::store::StoreLock>) -> Result<Self, String> {
         let (relay, reader, writer) = Relay::spawn(command).map_err(|e| e.to_string())?;
         drop(gate);
-        let mut link = Self { relay, reader, writer, incarnation: String::new(), seq: 0 };
+        let mut link = Self { relay, reader, writer, version: 0, incarnation: String::new(), seq: 0 };
         let open = Open::new(id);
         let welcome = link.exchange(OPEN, &open, ipc::RES, 7)?;
-        link.incarnation = open.verify(welcome)?;
+        (link.incarnation, link.version) = open.verify(welcome)?;
         Ok(link)
     }
 
@@ -288,11 +334,33 @@ impl Link {
     fn ask(&mut self, action: Action) -> Result<Outcome, String> {
         self.seq = self.seq.checked_add(1).ok_or(INVALID)?;
         let req = Request { seq: self.seq, action };
-        let response: Response = self.exchange(ASK, &req, REPLY, if action == Action::Seal { 9 } else { 6 })?;
+        let response: Response = self.exchange(ASK, &req, REPLY, if req.action == Action::Seal { 9 } else { 6 })?;
         if response.seq != self.seq || matches!(&response.result, Outcome::State(s) if s.incarnation != self.incarnation) {
             return Err(INVALID.into());
         }
         Ok(response.result)
+    }
+
+    pub fn sync(&mut self, snapshot: &seed::Snapshot) -> Result<Result<seed::Revision, seed::Failure>, String> {
+        if self.version < 2 {
+            return Ok(Err(seed::Failure::Refresh));
+        }
+        let bytes = snapshot.encode().map_err(|e| e.message())?;
+        let started = std::time::Instant::now();
+        for (index, part) in bytes.chunks(CHUNK).enumerate() {
+            if started.elapsed() > Duration::from_secs(12) {
+                return Err(INVALID.into());
+            }
+            let offset = index * CHUNK;
+            let last = offset + part.len() == bytes.len();
+            match self.ask(Action::Settings { offset, data: STANDARD.encode(part), last })? {
+                Outcome::More if !last => continue,
+                Outcome::Applied(r) if last && &r == snapshot.revision() => return Ok(Ok(r)),
+                Outcome::Rejected(e) if last => return Ok(Err(e)),
+                _ => return Err(INVALID.into()),
+            }
+        }
+        Err(INVALID.into())
     }
 
     pub fn status(&mut self) -> Result<Status, String> {
@@ -362,7 +430,8 @@ mod tests {
     #[test]
     fn both_sides_check_the_protocol_range_and_process_binding_independently_of_the_ui_build() {
         let expected = open().guest;
-        for (min, max, compatible) in [(0, 0, false), (0, 1, true), (1, 1, true), (1, 9, true), (2, 9, false), (2, 1, false)] {
+        for (min, max, compatible) in [(0, 0, false), (0, 1, true), (1, 1, true), (1, 9, true), (2, 9, true), (3, 9, false), (2, 1, false)]
+        {
             let client = Open { min, max, ..open() };
             let server = Open { min, max, ..open() };
             let reply = server.accept(Some(expected.clone())).unwrap();
@@ -370,7 +439,7 @@ mod tests {
         }
         let reply =
             |version, coordinator| Welcome::Accepted { version, coordinator, guest: expected.clone(), incarnation: ipc::incarnation() };
-        assert!(open().verify(reply(2, ipc::incarnation())).is_err());
+        assert!(open().verify(reply(3, ipc::incarnation())).is_err());
         assert!(open().verify(reply(0, ipc::incarnation())).is_err());
         assert!(open().verify(reply(1, "wrong".into())).is_err());
         assert!(open().accept(None).is_err());
@@ -383,6 +452,21 @@ mod tests {
         assert!(client.verify(serde_json::from_value(answer).unwrap()).is_ok());
         hello["role"] = json!("guest-ui");
         assert!(serde_json::from_value::<Open>(hello).is_err());
+    }
+
+    #[test]
+    fn settings_are_complete_bounded_ordered_and_v2_only() {
+        let mut transfer = Transfer::default();
+        let data = STANDARD.encode(vec![1; CHUNK]);
+        assert!(transfer.append(1, 0, data.clone(), true).is_err());
+        assert!(transfer.append(2, 1, data.clone(), false).is_err());
+        assert!(transfer.append(2, 0, STANDARD.encode([1]), false).is_err());
+        assert!(transfer.append(2, 0, data.clone(), false).unwrap().is_none());
+        assert!(transfer.append(2, 0, data, true).is_err());
+        assert_eq!(transfer.append(2, CHUNK, STANDARD.encode([2]), true).unwrap().unwrap().len(), CHUNK + 1);
+        assert!(transfer.bytes.is_empty());
+        transfer.bytes.resize(seed::MAX, 0);
+        assert!(transfer.append(2, seed::MAX, STANDARD.encode([1]), true).is_err());
     }
 
     #[test]
@@ -514,7 +598,7 @@ mod tests {
         for action in [Action::Stop, Action::Unseal] {
             let frame = ipc::encode(ASK, &Request { seq: 2, action }).unwrap();
             assert!(request(&mut frame.as_slice(), 2, false).is_err());
-            let _ = ipc::send(&mut client, ASK, &Request { seq: 2, action });
+            let _ = io::Write::write_all(&mut client, &frame);
             assert!(receive::<Response>(&mut client, REPLY).is_err());
         }
     }

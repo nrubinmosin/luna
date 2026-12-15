@@ -23,6 +23,11 @@ pub(crate) fn creation_fixture(port: u16, version: u32) -> Result<super::ImageDe
 
 #[cfg(any(windows, target_os = "linux"))]
 fn ctl() -> Result<Option<(crate::endpoint::Stream, crate::ipc::Welcome)>, String> {
+    fixture_connection("ctl")
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn fixture_connection(role: &str) -> Result<Option<(crate::endpoint::Stream, crate::ipc::Welcome)>, String> {
     use std::io::Read;
     let bytes = match std::fs::File::open(crate::ipc::discovery_file()) {
         Ok(file) => {
@@ -36,7 +41,7 @@ fn ctl() -> Result<Option<(crate::endpoint::Stream, crate::ipc::Welcome)>, Strin
     let Some(crate::ipc::Found::Current(found)) = crate::ipc::Found::parse(&bytes) else {
         return Err("unrecognized fixture core discovery".into());
     };
-    crate::corelink::hello(&found, "ctl").map(Some).map_err(|e| e.to_string())
+    crate::corelink::hello(&found, role).map(Some).map_err(|e| e.to_string())
 }
 
 pub(crate) fn from_args() -> bool {
@@ -65,6 +70,46 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
     match args.as_slice() {
         [op, seconds, mode, rest @ ..] if op == "fixture-process" => fixture_process(mode, seconds, rest),
         [op] if op == "stop-native-idle" => stop_native_idle(),
+        [op, max] if op == "seed-settings" && matches!(max.as_str(), "7" | "9") => {
+            crate::paths::set_data_dir(crate::paths::exe_dir().ok_or("missing fixture data directory")?);
+            crate::settings::update(|s| s.max_helpers = if max == "7" { 7 } else { 9 })?;
+            Ok(serde_json::json!({"saved":true}))
+        }
+        [op, id] if matches!(op.as_str(), "SettingsDelivery" | "WindDown") => {
+            use crate::ipc;
+            crate::paths::set_data_dir(crate::paths::exe_dir().ok_or("missing fixture data directory")?);
+            let id = EnvironmentId::try_from(id.clone())?;
+            let (mut stream, welcome) = fixture_connection("ui")?.ok_or("missing native fixture core")?;
+            if welcome.guest.is_some() || welcome.fingerprint != env!("LUNA_CORE_FP") {
+                return Err("wrong native fixture core".into());
+            }
+            let args = serde_json::json!({"op":op,"id":id});
+            ipc::send(&mut stream, ipc::REQ, &ipc::Req { id: 2, cmd: super::coordinator::COMMAND.into(), args })
+                .map_err(|e| e.to_string())?;
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(18);
+            let reply = loop {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err("fixture reply timed out".into());
+                }
+                stream.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+                let (kind, body) = ipc::read_frame(&mut stream).map_err(|e| e.to_string())?;
+                if kind == ipc::EVENT {
+                    continue;
+                }
+                if kind != ipc::RES {
+                    return Err("wrong fixture response".into());
+                }
+                let reply: ipc::Res = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                if reply.id == 2 {
+                    break reply;
+                }
+            };
+            if let Some(why) = reply.err {
+                return Err(why);
+            }
+            Ok(serde_json::json!({"result":reply.ok}))
+        }
         [op, id] if op == "stop-idle" => {
             Driver::new()?.test_stop_idle(&EnvironmentId::try_from(id.clone())?)?;
             Ok(serde_json::json!({"stopped": true}))

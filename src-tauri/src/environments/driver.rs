@@ -67,6 +67,20 @@ impl From<String> for RelayError {
     }
 }
 
+/// A failed discovery launch can involve a complete inspect and a new
+/// process even when no typed seed refusal reaches the host.
+#[derive(Debug)]
+pub(super) enum ObserveError {
+    Launch(String),
+    Control(String),
+}
+
+impl From<String> for ObserveError {
+    fn from(why: String) -> Self {
+        Self::Control(why)
+    }
+}
+
 impl RelayCommand<'_> {
     fn current(&self) -> Result<Entry, RelayError> {
         let entry = Store::snapshot(&self.driver.root)?
@@ -186,6 +200,7 @@ impl Driver {
                 }
                 let image_id = engine.select_image(image)?;
                 let record = EnvironmentRecord {
+                    extra: Default::default(),
                     id: crate::environments::fresh_id(),
                     name,
                     engine_id: engine.id.clone(),
@@ -197,6 +212,7 @@ impl Driver {
                 Target::insert(
                     &self.root,
                     Entry {
+                        extra: Default::default(),
                         record,
                         image_id,
                         core_hash,
@@ -211,6 +227,7 @@ impl Driver {
                         named_core: false,
                         maintenance: 0,
                         control: false,
+                        seed_version: super::seed::VERSION,
                         update: None,
                         removal: None,
                     },
@@ -300,8 +317,10 @@ impl Driver {
         engine.call(&["exec", "-i", "-u", "agent", id, "/usr/local/bin/install-core.sh", &e.core_hash], Input::Copy(bytes), TRANSFER)?;
         // A crash before readiness can still leave an inspectable core.
         e.control = true;
+        e.seed_version = super::seed::VERSION;
         checkpoint(&mut store, &e)?;
         interrupt("after-exe-install")?;
+        update::verify_hash(&engine, &e)?;
         let welcome = engine.welcome(&e)?;
         artifact::check_guest(&welcome)?;
         if super::update::guest_supports(&e.record.id, &welcome) && engine.installer_supported(&e.image_id)? {
@@ -384,15 +403,18 @@ impl Driver {
 
     /// Every receipt is observed, including a half-finished swap. A
     /// candidate may be the only running container in the journal.
-    pub(super) fn observe(entry: &Entry) -> Result<Option<super::control::Link>, String> {
+    pub(super) fn observe(entry: &Entry, discover: bool) -> Result<Option<super::control::Link>, ObserveError> {
         if entry.record.container_id.is_none() && entry.update.as_ref().and_then(|j| j.candidate.as_ref()).is_none() {
             return Ok(None);
         }
-        let driver = Self::without_registry()?;
-        let engine = Engine::new(&driver.docker).map_err(|_| "Docker Desktop is unavailable.")?;
+        Self::without_registry()?.observe_entry(entry, discover)
+    }
+
+    fn observe_entry(&self, entry: &Entry, discover: bool) -> Result<Option<super::control::Link>, ObserveError> {
+        let engine = Engine::new(&self.docker).map_err(|_| "Docker Desktop is unavailable.".to_owned())?;
         let Some(running) = engine.running_receipt(entry)? else { return Ok(None) };
         if !running.control {
-            return Err("Guest control needs Refresh.".into());
+            return Err(ObserveError::Control("Guest control needs Refresh.".into()));
         }
         if engine.existing(&running)? != State::Running {
             return Ok(None);
@@ -400,24 +422,56 @@ impl Driver {
         let id = &entry.record.id;
         let current = || -> Result<(), String> {
             let before = serde_json::to_vec(entry).map_err(|e| e.to_string())?;
-            if !Store::snapshot(&driver.root)?.iter().any(|e| e.record.id == *id && serde_json::to_vec(e).ok().as_ref() == Some(&before)) {
+            if !Store::snapshot(&self.root)?.iter().any(|e| e.record.id == *id && serde_json::to_vec(e).ok().as_ref() == Some(&before)) {
                 return Err("The environment changed.".into());
             }
             Ok(())
         };
         // Foreground owners wait on inspection after taking maintenance.
         // Never block a UI retry or hold the relay gate across Docker calls.
-        let inspection = Store::observing(&driver.root, id)?;
+        let inspection = Store::observing(&self.root, id)?;
         current()?;
         update::verify_hash(&engine, &running)?;
-        if !engine.core_live(&running)? {
-            return Ok(None);
+        let state = engine.core_state(&running)?;
+        drop(inspection);
+        if state != GuestState::Live {
+            // An older but cleanly idle guest needs no work ticket. Its
+            // inspector still participates in shutdown and maintenance.
+            if seed_supported(&running).is_err() {
+                return if state == GuestState::Lost {
+                    Err(ObserveError::Control("Guest control needs Refresh.".into()))
+                } else {
+                    Ok(None)
+                };
+            }
+            if !(discover && ready(entry).is_ok() && super::monitor::should_start(entry, state)?) {
+                return if state == GuestState::Lost { Err(ObserveError::Control(LOST.into())) } else { Ok(None) };
+            }
+            // Foreground work may win between inspection and admission.
+            // Revalidate the exact receipt and never start the container.
+            let _work = super::coordinator::starting()?;
+            let _target = Target::open(&self.root, id)?;
+            current()?;
+            if engine.existing(entry)? != State::Running {
+                return Ok(None);
+            }
+            update::verify_hash(&engine, entry)?;
+            let state = engine.core_state(entry)?;
+            if super::monitor::should_start(entry, state)? {
+                if let Err(why) = engine.welcome_admitted(entry, false, || super::monitor::claim_start(entry, state)) {
+                    if super::seed::Failure::reported(&why).is_some() {
+                        super::monitor::refused(entry, state);
+                    }
+                    return Err(ObserveError::Launch(why));
+                }
+            }
         }
         let command = engine.control_command(&running)?;
-        let launch = Store::relay_gate(&driver.root, id, true)?;
+        let launch = Store::relay_gate(&self.root, id, true)?;
         current()?;
-        drop(inspection);
-        super::control::Link::connect(id.clone(), command, Some(launch)).map(Some)
+        let link = super::control::Link::connect(id.clone(), command, Some(launch))?;
+        super::monitor::live(&running);
+        Ok(Some(link))
     }
 
     fn relay_at_launch(&self, e: &Entry) -> Result<Command, String> {
@@ -436,7 +490,9 @@ impl Driver {
         // Exercise the same admission path as a deferred relay launch.
         let store = Target::open(&self.root, id)?;
         self.relay_at_launch(&store.entry)?;
-        Engine::new(&self.docker)?.welcome(ready(&store.entry)?)
+        let engine = Engine::new(&self.docker)?;
+        update::verify_core_file(&engine, ready(&store.entry)?)?;
+        engine.welcome(&store.entry)
     }
 
     #[cfg(all(luna_test, windows))]
@@ -769,12 +825,12 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    fn core_live(&self, entry: &Entry) -> Result<bool, String> {
+    fn core_state(&self, entry: &Entry) -> Result<GuestState, String> {
         let (id, exe) = relay_target(entry)?;
         match self.run(&["exec", "-u", "agent", id, &exe, "inspect"])?.as_slice() {
-            b"live\n" => Ok(true),
-            b"idle\n" => Ok(false),
-            b"lost\n" => Err(LOST.into()),
+            b"live\n" => Ok(GuestState::Live),
+            b"idle\n" => Ok(GuestState::Idle),
+            b"lost\n" => Ok(GuestState::Lost),
             _ => Err("Invalid response from guest inspection.".into()),
         }
     }
@@ -798,7 +854,12 @@ impl<'a> Engine<'a> {
             return Err("the Docker environment is not running".into());
         }
         let (id, exe) = relay_target(e)?;
-        let mut bytes = vec![];
+        let (start_id, mut bytes) = if probe {
+            (String::new(), Vec::new())
+        } else {
+            seed_supported(e)?;
+            super::seed::Envelope::frame(&e.record.id).map_err(|why| why.message())?
+        };
         let hello = Hello {
             proto: ipc::PROTO,
             role: if probe { "environment-probe" } else { "ctl" }.into(),
@@ -808,12 +869,22 @@ impl<'a> Engine<'a> {
         };
         let req = Req { id: 1, cmd: "hello".into(), args: serde_json::to_value(hello).map_err(|e| e.to_string())? };
         ipc::send(&mut bytes, ipc::REQ, &req).map_err(|e| e.to_string())?;
-        let mut args = relay_args(id, &exe);
+        let mut args = relay_args(id, &exe).to_vec();
         if probe {
             args[6] = "relay-check";
+        } else {
+            args.push(&start_id);
         }
         self.check_current()?;
-        let response = self.docker.run_admitted(&args, Input::Hello(bytes), Duration::from_secs(25), admit)?;
+        let launch = || {
+            self.docker.run_admitted(&args, Input::Hello(bytes), Duration::from_secs(25), || {
+                if !probe && !crate::starts::open_to_all() {
+                    return Err("Guest starts are paused.".into());
+                }
+                admit()
+            })
+        };
+        let response = if probe { launch()? } else { crate::power::admitted(launch)? };
         let mut input = response.as_slice();
         let (kind, body) = ipc::read_frame_within(&mut input, WELCOME_MAX).map_err(|e| e.to_string())?;
         let res: Res = parse(&body)?;
@@ -825,8 +896,18 @@ impl<'a> Engine<'a> {
         if welcome.refused.is_some() {
             return Err("the guest core refused to run as the environment user".into());
         }
+        if !probe {
+            super::monitor::live(e);
+        }
         Ok(welcome)
     }
+}
+
+fn seed_supported(e: &Entry) -> Result<(), String> {
+    if e.seed_version != super::seed::VERSION {
+        return Err(super::seed::Failure::Refresh.message().into());
+    }
+    Ok(())
 }
 
 fn same_engine(actual: &str, expected: &str) -> Result<(), String> {
@@ -834,6 +915,13 @@ fn same_engine(actual: &str, expected: &str) -> Result<(), String> {
         return Err("the Docker Desktop engine changed; refusing to use this environment".into());
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GuestState {
+    Live,
+    Idle,
+    Lost,
 }
 
 pub(super) const LOST: &str = "Unexplained loss of the guest core. Choose Attach to reconnect, let any work finish, then try again.";
@@ -867,7 +955,7 @@ fn relay_target(e: &Entry) -> Result<(&str, String), String> {
 }
 
 fn relay_args<'a>(id: &'a str, exe: &'a str) -> [&'a str; 7] {
-    ["exec", "-i", "-u", "agent", id, exe, "relay"]
+    ["exec", "-i", "-u", "agent", id, exe, "relay-seeded"]
 }
 
 fn parse<T: DeserializeOwned>(data: &[u8]) -> Result<T, String> {
@@ -1045,7 +1133,9 @@ mod tests {
     pub(super) fn entry(name: &str) -> Entry {
         let name = EnvironmentName::try_from(name.to_owned()).unwrap();
         Entry {
+            extra: Default::default(),
             record: EnvironmentRecord {
+                extra: Default::default(),
                 id: crate::environments::fresh_id(),
                 volume: name.volume(),
                 name,
@@ -1065,6 +1155,7 @@ mod tests {
             named_core: false,
             maintenance: 0,
             control: false,
+            seed_version: crate::environments::seed::VERSION,
             update: None,
             removal: None,
             image_id: format!("sha256:{}", "b".repeat(64)),
@@ -1201,6 +1292,82 @@ mod tests {
         check("in progress");
         drop(held);
         check("incomplete");
+    }
+
+    #[test]
+    fn discovery_retries_first_contact_but_attempts_only_one_unconfirmed_recovery() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let _turn = crate::agents::stops_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = entry("work");
+        let id = "e".repeat(64);
+        e.record.container_id = Some(id.clone());
+        e.seed_id = Some("d".repeat(64));
+        e.seeded = true;
+        e.seed_removed = true;
+        e.ready = true;
+        e.control = true;
+        resume_volume(&mut e, tmp.path());
+        let fixture = e.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let launches = Arc::clone(&calls);
+        let mode = Arc::new(AtomicUsize::new(0));
+        let state = Arc::clone(&mode);
+        let docker = Docker::scripted(move |args| match args {
+            ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
+            ["container", "ls", ..] => {
+                Ok(format!("{id} {}", if state.load(Ordering::SeqCst) == 0 { "exited" } else { "running" }).into_bytes())
+            }
+            ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
+            ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
+            ["container", "inspect", ..] => Ok(container_fixture(&fixture, &id, false, true).to_string().into_bytes()),
+            ["exec", "-u", "agent", _, "/usr/bin/sha256sum", "--", exe] => Ok(format!("{}  {exe}\n", fixture.core_hash).into_bytes()),
+            ["exec", "-u", "agent", _, _, "inspect"] => {
+                Ok(if state.load(Ordering::SeqCst) == 2 { b"lost\n".to_vec() } else { b"idle\n".to_vec() })
+            }
+            ["exec", "-i", "-u", "agent", _, _, "relay-seeded", start] => {
+                assert_eq!(start.len(), 32);
+                match launches.fetch_add(1, Ordering::SeqCst) {
+                    0 => Err(crate::environments::seed::Failure::Apply.message().into()),
+                    2 => Err(crate::environments::seed::Failure::Busy.message().into()),
+                    _ => Err("launch attempted".into()),
+                }
+            }
+            _ => panic!("unexpected Docker call {args:?}"),
+        });
+        let driver = Driver { root: tmp.path().into(), docker };
+        assert!(driver.observe_entry(&e, true).unwrap().is_none());
+        mode.store(1, Ordering::SeqCst);
+        let mut legacy = e.clone();
+        legacy.seed_version = 0;
+        let save = |receipt: &Entry| {
+            let mut store = Store::open(tmp.path()).unwrap();
+            store.entries[0] = receipt.clone();
+            store.save().unwrap();
+        };
+        save(&legacy);
+        assert!(driver.observe_entry(&legacy, true).unwrap().is_none());
+        assert!(driver.observe_entry(&legacy, false).unwrap().is_none());
+        save(&e);
+        assert!(driver.observe_entry(&e, false).unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        for _ in 0..2 {
+            assert!(matches!(driver.observe_entry(&e, true), Err(ObserveError::Launch(_))));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        crate::environments::monitor::live(&e);
+        assert!(driver.observe_entry(&e, true).unwrap().is_none());
+        mode.store(2, Ordering::SeqCst);
+        assert!(matches!(driver.observe_entry(&e, true), Err(ObserveError::Launch(e)) if e.contains("busy")));
+        assert!(driver.observe_entry(&e, true).is_err());
+        assert!(driver.observe_entry(&e, true).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        save(&legacy);
+        assert!(matches!(driver.observe_entry(&legacy, true), Err(ObserveError::Control(e)) if e.contains("needs Refresh")));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
     #[test]
@@ -1540,7 +1707,7 @@ mod tests {
         e.record.container_id = Some(container.clone());
         let (id, exe) = relay_target(&e).unwrap();
         assert_eq!(id, container);
-        assert_eq!(relay_args(id, &exe), ["exec", "-i", "-u", "agent", id, &exe, "relay"]);
+        assert_eq!(relay_args(id, &exe), ["exec", "-i", "-u", "agent", id, &exe, "relay-seeded"]);
         assert_eq!(exe, format!("{}/luna/luna", e.record.root()));
     }
 

@@ -90,7 +90,7 @@ function Invoke-FixtureCleanup {
     # compare-and-delete, so even these disposable named volumes stay.
     try {
         Assert-Engine
-        if ($Case -ceq 'EndToEnd') {
+        if ($Case -ceq 'EndToEnd' -and $evidence.Contains('composeProject')) {
             try { Remove-AcceptanceWorkload } catch { $cleanup.Add("Compose $($evidence.composeProject): $_") }
         }
         if ($partialId -cmatch '^[0-9a-f]{64}$') {

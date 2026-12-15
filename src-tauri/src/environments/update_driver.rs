@@ -22,6 +22,7 @@ fn settings_row(e: Entry, image_usable: bool) -> Row {
     Row {
         record: e.record,
         supported,
+        needs_seed_refresh: e.seed_version != crate::environments::seed::VERSION,
         recovery,
         provisioning,
         fingerprint,
@@ -136,6 +137,7 @@ impl Driver {
         let state = engine.existing(&old)?;
         let _floor = image::pin(&self.root, image)?;
         store.entry.update = Some(Journal {
+            extra: Default::default(),
             phase: Phase::Planned,
             was_running: state == State::Running,
             nonce: crate::secret::random_hex(16),
@@ -145,6 +147,7 @@ impl Driver {
             core_hash,
             candidate: None,
             control: true,
+            seed_version: crate::environments::seed::VERSION,
         });
         fault("before-journal")?;
         store.save()?;
@@ -188,6 +191,7 @@ pub(super) fn candidate(old: &Entry, journal: &Journal) -> Entry {
     next.core_hash.clone_from(&journal.core_hash);
     next.slot = Some(journal.nonce.clone());
     next.control = journal.control;
+    next.seed_version = journal.seed_version;
     next.update = None;
     next
 }
@@ -201,19 +205,27 @@ fn replace(
 ) -> Result<EnvironmentRecord, String> {
     let old = store.entry.clone();
     let journal = old.update.as_ref().unwrap();
+    // An inspector staged for recovery already lives in the candidate's
+    // shared volume. Verify it there instead of copying the binary twice.
+    let mut install = Some(bytes);
     progress(Progress::CheckingActivity);
     if engine.existing(&old)? == State::Running {
         verify_core_file(engine, &old)?;
-        if let Err(why) = stop_after(engine, &old, || {
-            // Discovery, control admission and sealing can all fail before
-            // any stop was sent. Keep those failures safe to retry.
-            store.entry.update.as_mut().unwrap().phase = Phase::Stopping;
-            if let Err(e) = store.save() {
-                store.entry.update.as_mut().unwrap().phase = Phase::Planned;
-                return Err(e);
-            }
-            Ok(())
-        }) {
+        if let Err(why) = stop_after(
+            engine,
+            &old,
+            || Ok(install.take().expect("single inspector request")),
+            || {
+                // Discovery, control admission and sealing can all fail before
+                // any stop was sent. Keep those failures safe to retry.
+                store.entry.update.as_mut().unwrap().phase = Phase::Stopping;
+                if let Err(e) = store.save() {
+                    store.entry.update.as_mut().unwrap().phase = Phase::Planned;
+                    return Err(e);
+                }
+                Ok(())
+            },
+        ) {
             if why.contains("luna relay: maintenance refused: ") {
                 store.entry.update.as_mut().unwrap().phase = Phase::Planned;
                 store.save()?;
@@ -236,7 +248,7 @@ fn replace(
     fault("after-create")?;
     stopped(engine, &old)?;
     engine.start(&next)?;
-    if next.named_core && old.core_hash != next.core_hash {
+    if let Some(bytes) = install.filter(|_| next.named_core && old.core_hash != next.core_hash) {
         let (id, _) = relay_target(&next)?;
         engine.existing(&next)?;
         engine.call(
@@ -391,18 +403,45 @@ pub(super) fn verify_hash(engine: &Engine<'_>, entry: &Entry) -> Result<(), Stri
 }
 
 pub(super) fn stop_old(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
-    stop_after(engine, entry, || Ok(()))
+    stop_after(engine, entry, || artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy(), || Ok(()))
 }
 
-fn stop_after(engine: &Engine<'_>, entry: &Entry, checkpoint: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+// A pre-seed inspector treats stale discovery as a live-work veto even
+// under both locks. Stage the verified current inspector side by side.
+// Keep the registered executable intact until replacement commits.
+fn recovery_inspector(engine: &Engine<'_>, entry: &Entry, bytes: Vec<u8>) -> Result<String, String> {
+    if !engine.installer_supported(&entry.image_id)? {
+        return Err(logic::RECREATE.into());
+    }
+    let mut inspector = entry.clone();
+    inspector.named_core = true;
+    inspector.core_hash = format!("{:x}", Sha256::digest(&bytes));
+    let (id, exe) = relay_target(&inspector)?;
+    engine.existing(entry)?;
+    engine.call(
+        &["exec", "-i", "-u", "agent", id, "/usr/local/bin/install-core.sh", &inspector.core_hash, "--named"],
+        Input::Copy(bytes),
+        TRANSFER,
+    )?;
+    verify_core_file(engine, &inspector)?;
+    Ok(exe)
+}
+
+fn stop_after(
+    engine: &Engine<'_>,
+    entry: &Entry,
+    inspector: impl FnOnce() -> Result<Vec<u8>, String>,
+    checkpoint: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let (id, exe) = relay_target(entry)?;
     engine.existing(entry)?;
+    let state = entry.control.then(|| engine.core_state(entry)).transpose()?;
     let admitted = if !entry.control {
         // Only receipts predating guest control can use the old guest's
         // fixed stop verb. Never downgrade a failed control exchange.
         checkpoint()?;
         engine.call(&["exec", "-u", "agent", id, &exe, "relay-maintenance"], Input::None, Duration::from_secs(30)).map(drop)
-    } else if engine.core_live(entry)? {
+    } else if state == Some(GuestState::Live) {
         let command = engine.control_command(entry)?;
         let sealed = crate::environments::control::Link::connect(entry.record.id.clone(), command, None)?.seal()?;
         checkpoint()?;
@@ -410,8 +449,17 @@ fn stop_after(engine: &Engine<'_>, entry: &Entry, checkpoint: impl FnOnce() -> R
     } else {
         // The first inspection cannot authorize a stop. The second holds
         // both locks through namespace exit and checks processes again.
+        let (inspector, mode) = if state == Some(GuestState::Lost) && seed_supported(entry).is_err() {
+            let staged = recovery_inspector(engine, entry, inspector()?)?;
+            // Refresh reuses the staged executable in the replacement.
+            // Stop and Remove need it only until the namespace exits.
+            let temporary = entry.update.is_none() && staged != exe;
+            (staged, if temporary { "--stop-temporary" } else { "--stop" })
+        } else {
+            (exe, "--stop")
+        };
         checkpoint()?;
-        engine.call(&["exec", "-u", "agent", id, &exe, "inspect", "--stop"], Input::None, Duration::from_secs(12)).map(drop)
+        engine.call(&["exec", "-u", "agent", id, &inspector, "inspect", mode], Input::None, Duration::from_secs(12)).map(drop)
     };
     // The verified guest init can close docker exec's connection before it
     // writes an answer. Its observed exit is authoritative, not CLI EOF.

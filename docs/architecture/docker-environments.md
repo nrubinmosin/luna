@@ -38,7 +38,7 @@ cancels only its own generation. A Cancel timeout leaves the native
 connection up. A late reply has no waiting request. Disconnect, a newer Attach or maintenance
 that acquires the target lock also revokes permission. The coordinator
 checks again at spawn under the same mutex used for revocation. A short
-`relay` handshake can then start a missing guest core.
+`relay-seeded` handshake can then start a missing guest core.
 
 The window opens its own attach-only `relay-ui` transport. Retries read
 committed receipts before and after Docker inspection without taking the
@@ -61,7 +61,9 @@ survives a UI disconnect and never starts a guest core. The worker polls
 status every four seconds and backs off independently on failure, from
 two seconds up to a minute. Spawn failures and terminated workers use
 the same bounded backoff. The log and the row's `controlError` give the
-reason for an unknown state without echoing guest output.
+current reason for an unknown state without echoing guest output. A new
+connection failure or loss takes precedence over an earlier settings
+failure. The delivery query retains the settings result separately.
 
 A stopped or missing container or a clean coreless inspection needs no
 pipe. The next check is staggered by ID, initially after 60 to 74 seconds
@@ -74,7 +76,9 @@ receipt revalidation and spawn.
 
 After OS peer verification, a dedicated opening frame selects the
 `guest-control` role. `environments/control.rs` checks the guest identity
-and negotiates version 1 independently of the app release. Opening
+and negotiates versions 1 to 2 independently of the app release. Version
+1 retains status and maintenance across builds. Version 2 adds live
+settings. Opening
 messages ignore extra fields. Requests after admission are strict. The reply
 echoes the native incarnation and names the guest incarnation. A scoped
 pipe carries one numbered request at a time, with distinct request and
@@ -83,14 +87,82 @@ enters ordinary command dispatch. Status reports the guest incarnation,
 idle state, pending launches and seal. The coordinator can request
 wind-down of an idle guest. This requires a fresh maintenance seal and
 leaves its container running. No product action requests wind-down yet.
-Queued requests expire after twelve seconds. Activity, closure, library and seed requests
-are reserved and return Unsupported.
+Queued requests expire after twelve seconds. Activity, closure, library and the in-band
+Seed verb are reserved and return Unsupported. A launch envelope travels
+on the starting exec before a control connection exists.
 
 A guest still needs Refresh when its UI build differs. A receipt from
 before control support can use only its recorded maintenance contract's
 fixed stop verb during migration. A failed control handshake never
 selects that path. Unknown state holds the native core open
 ([lifetime rules](power-and-lifecycle.md)).
+
+## Discovery and seeded starts
+
+When the native core starts, each ready running container gets a control
+connection, even if the window shows This PC. A worker only observes
+stopped containers, missing containers and unfinished operations. For each
+environment and full container ID the coordinator remembers whether it
+has seen a core. On first contact a clean coreless container gets a seeded
+start so helpers configured to resume can do so. Once seen, a clean
+exit (free singleton, no discovery and no keeper ties) leaves the core
+down until an explicit Attach or Start, or until the next native core
+starts. Stale discovery or keeper ties with a free singleton indicate
+loss. The coordinator counts the target
+as active and allows one recovery launch per container in its lifetime.
+An unconfirmed recovery remains uncertain until a live core is confirmed.
+A clean first contact can retry after another inspection. An explicit
+refusal before restore also permits retry, even during recovery. Failed
+discovery launches back off from two seconds to five minutes, doubling
+after each failure. This includes a busy settings writer because each
+attempt requires a new process. No automatic start is attempted on an
+older receipt that lacks seed support. A clean inspection clears its hold.
+An unavailable engine, invalid inspection or broken transport alone
+cannot authorize a launch.
+
+The coordinator rechecks the receipt, running state and recorded executable
+under the target lock. Start and shutdown admission cover the launch. The
+window relay, control relay and shutdown inspections never start cores.
+An old receipt without the supported seed version requires Refresh.
+Settings can offer a same-image refresh for that receipt even while
+the container is stopped, before any UI handshake. With development
+receipts that predate seeding, an older running guest can remain
+unreachable from the window until it goes idle and the operator runs
+Refresh.
+Creation, Start, Prepare and discovery share the launch transaction.
+
+1. `environments/seed.rs` projects This PC settings, assigns a sequence
+   and hashes the serialized payload. Envelope v1 includes the coordinator
+   incarnation, environment ID, random start ID and desired revision.
+   Template and library revisions and the drain epoch are reserved and
+   must be absent. The native core writes this frame before the hello on
+   `docker exec -i -u agent <id> <exe> relay-seeded <start ID>`.
+2. The relay checks the IDs and forwards the bounded envelope to the
+   child on a private socket. Only the singleton winner applies it.
+   A contender losing the lock acknowledges contention with the start
+   ID and its relay waits for the winner's discovery. EOF cannot stand
+   in for that acknowledgment.
+   Under the settings lock the winner merges the allowed fields, writes atomically,
+   reads back the complete file, compares bytes and decodes the saved
+   settings before returning the start ID and revision on the same socket.
+   A failed start returns the reason through the original exec. No settings
+   values appear in arguments or diagnostics.
+3. Only a verified start can publish discovery, restore chats and helpers,
+   take pending spawns or start the notifier. A validation probe skips
+   both seeding and automatic work.
+
+While connected the worker samples This PC settings on each heartbeat.
+Control v2 carries one ordered transfer at a time in chunks of at most
+2,400 bytes, with a 512 KiB total limit. Partial transfers disappear
+with the link. A busy writer retries the newest revision on the next
+heartbeat. Other refusals delay retries of the same revision for 30
+seconds, doubling up to five minutes. A new revision bypasses the delay.
+Automatic shutdown offers the current revision again if needed, waits
+for pending delivery and vetoes changes during confirmation. Explicit
+shutdown skips this check. The guest rejects older revisions from the
+same coordinator and superseded connections. `SettingsDelivery` reports desired and applied
+revisions, pending or failed delivery, and counts of skipped machine-local
+settings. It has no window UI yet. See [settings scope](accounts.md).
 
 ## Host ownership
 
@@ -103,6 +175,18 @@ registry in the host Luna data directory records the engine, volume
 creation stamp, container IDs, image identity and provisioning checkpoints.
 It is private, bounded and published atomically under an exclusive lock.
 Listing the registry does not require the engine to be running.
+Schema 3 omits absent control and seed capabilities so an older release
+can read untouched receipts. Version 0.27.1 rejects extended receipts on
+decode. Within one schema, new fields may only add optional metadata.
+Readers validate known fields and preserve unknown fields on the registry,
+entries, environment records and both journals across checkpoints. A field
+that changes the meaning of existing data requires a schema bump. Readers
+check the schema and flavor before decoding the entries. A newer schema
+of the same flavor disables registry operations with a version error and
+leaves the file untouched. The old core skips observation so it can exit
+or be replaced by a compatible build. An unreadable current registry or
+a flavor mismatch still holds automatic shutdown.
+
 `store::Target` holds the private per-ID maintenance lock through Docker
 operations. Each checkpoint briefly takes `registry.lock`, reloads all
 rows, checks the last committed receipt and changes only its own row.
@@ -256,7 +340,15 @@ A held `core.lock` requires a live handshake. With the singleton free,
 stale `core.json`, keeper records or unreadable evidence prevent an idle
 verdict. A replacement probe removes only its own discovery under that
 singleton. To stop a coreless guest, `inspect --stop` repeats the checks
-and holds both locks through namespace exit.
+and holds both locks through namespace exit. Only under those locks can
+a regular stale discovery file be disregarded. Keeper ties still veto
+the stop. For a crashed control-capable guest without seed support, Luna
+stages a verified current inspector by hash alongside the old executable.
+It verifies the installed hash and leaves the original receipt intact.
+For Stop and Remove, a separately staged inspector uses
+`inspect --stop-temporary`. Under both locks, after checking the namespace,
+it unlinks only the hash-named file matching its running executable before
+signaling init. Refresh keeps the executable for the replacement.
 
 Both paths verify the process namespace under the seal, refuse unexpected
 processes and signal only the verified init child through a Linux pidfd.
@@ -320,8 +412,8 @@ and invalidates the serial on any late saves. Under the target lock,
 fingerprint, including receipts and journals. Remove and Forget also
 require confirmation of the displayed volume. All targets come from the
 locked record. Start refuses an unsupported recorded maintenance version
-before calling Docker. It verifies the executable
-hash and uses a short ordinary relay to establish a matching core. Stop
+or seed version before starting the container. It verifies the executable
+hash and uses `relay-seeded` to establish a matching core. Stop
 accepts a verified stopped container or requires the same idle maintenance
 as Update, including sealed inspection when the guest core has exited.
 

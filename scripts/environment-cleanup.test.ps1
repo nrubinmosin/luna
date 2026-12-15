@@ -36,7 +36,7 @@ function Docker-Checked([string[]]$Arguments, [int]$Seconds, [switch]$AllowFailu
     $script:calls.Add(($Arguments -join ' '))
     switch ($Arguments[0..1] -join ' ') {
         'container inspect' {
-            @{ Id = $registryContainer; Image = $registryImage; Config = @{ Labels = @{ $testLabel = $nonce } }; Name = "/$registryName" } |
+            @{ Id = $registryContainer; Image = $registryImage; Mounts = @(); Config = @{ Labels = @{ $testLabel = $nonce } }; Name = "/$registryName" } |
                 ConvertTo-Json -Depth 4 -Compress
         }
         'container rm' {}
@@ -83,7 +83,15 @@ $retainedImages = [Collections.Generic.List[string]]::new()
 
 & {
     Set-StrictMode -Version Latest
-    $evidence = @{ assertions = [ordered]@{} }
+    $evidence = [ordered]@{ assertions = [ordered]@{}; backend = 'fixture'; kernel = 'fixture' }
+    # An early failure has neither a Compose project nor a creation receipt.
+    Must-Refuse { Invoke-FixtureCleanup } 'invalid checkpoint'
+    if ($calls -cnotcontains "container rm -f $registryContainer" -or ($cleanup -join ' ') -match 'Compose|engine:') {
+        throw 'Missing Compose evidence blocked independent cleanup'
+    }
+    $calls.Clear()
+    $cleanup.Clear()
+    $retainedVolumes.Clear()
     Must-Refuse { Remove-ManagementFixtures } 'invalid checkpoint'
     $evidence.assertions.confirmedRemoval = $true
     Remove-ManagementFixtures

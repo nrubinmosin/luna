@@ -40,6 +40,21 @@ guest's work and choose **Refresh** when offered. Attach never upgrades
 a core. Settings can list saved environments even with Docker Desktop down.
 Control errors and recovery steps appear under the affected environment.
 
+When Luna starts, it checks running containers and starts missing guest
+cores so helpers can resume. A guest that exits normally stays down until
+needed or until the next time the native Luna core starts. After an
+unexpected loss Luna tries one recovery start. Choose **Attach** to try
+again. Luna connects to a replacement container automatically.
+
+Before resuming work, each guest checks the settings it receives from
+**This PC**. Changes to helper limits, delegate compaction, blocked agent
+accounts, copy-on-select and shared library choices also reach running
+guests. Account locations, trust, folder paths and power settings stay
+local. If **Attach** reports that the guest needs **Refresh**, choose
+**Refresh** for that environment. Luna can check an older crashed guest
+without starting helpers. Signs of unfinished sessions or unexpected
+processes still prevent maintenance.
+
 - **Start** starts the container and checks the guest core without switching
   windows. It requires an environment that supports idle shutdown.
   **Stop** works only when the guest confirms it is idle. Finish chats,

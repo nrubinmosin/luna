@@ -12,9 +12,19 @@ const MAX: u64 = 1 << 20;
 // Older journals could have recorded IDs recovered by name. Do not trust
 // those receipts under the create-output-only rule.
 const SCHEMA: u32 = 3;
+const NEWER: &str = "This Docker environment registry needs a newer version of Luna.";
+
+// An additive field must survive another build's checkpoint. Sorted keys
+// also keep the serialized receipt stable across independent reads.
+pub(super) type Extra = std::collections::BTreeMap<String, serde_json::Value>;
+
+// Keep pre-control receipts readable by the strict schema-3 decoder.
+// A receipt requiring control must still fail closed on that build.
+pub(super) fn no_seed(version: &u16) -> bool {
+    *version == 0
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Entry {
     pub record: EnvironmentRecord,
     pub image_id: String,
@@ -28,6 +38,8 @@ pub(super) struct Entry {
     pub maintenance: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub control: bool,
+    #[serde(default, skip_serializing_if = "no_seed")]
+    pub seed_version: u16,
     pub recovery: bool,
     // Schema 3 also has entries that predate recording why creation stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,13 +52,16 @@ pub(super) struct Entry {
     pub update: Option<super::update::Journal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal: Option<Removal>,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Removal {
     pub nonce: String,
     pub phase: RemovalPhase,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -85,6 +100,7 @@ pub(super) struct Store {
     _lock: StoreLock,
     root: PathBuf,
     pub entries: Vec<Entry>,
+    extra: Extra,
 }
 
 pub(super) struct StoreLock(File);
@@ -121,11 +137,30 @@ impl Drop for StoreLock {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Registry {
     schema: u32,
     flavor: String,
     entries: Vec<Entry>,
+    #[serde(flatten)]
+    extra: Extra,
+}
+
+enum Loaded {
+    Current(Registry),
+    Newer,
+}
+
+impl Loaded {
+    fn empty() -> Self {
+        Self::Current(Registry { schema: SCHEMA, flavor: FLAVOR.into(), entries: Vec::new(), extra: Extra::new() })
+    }
+
+    fn current(self) -> Result<Registry, String> {
+        match self {
+            Self::Current(registry) => Ok(registry),
+            Self::Newer => Err(NEWER.into()),
+        }
+    }
 }
 
 impl Store {
@@ -133,8 +168,22 @@ impl Store {
     /// whole files into place, so an attach holding the lock cannot hide
     /// either the selected target or the route back to This PC.
     pub fn snapshot(root: &Path) -> Result<Vec<Entry>, String> {
+        Ok(Self::read(root)?.current()?.entries)
+    }
+
+    // Only the compatible core can observe a newer registry. Let it
+    // replace us. Missing or corrupt evidence within our schema still
+    // holds automatic shutdown.
+    pub fn monitored(root: &Path) -> Result<Vec<Entry>, String> {
+        match Self::read(root)? {
+            Loaded::Current(registry) => Ok(registry.entries),
+            Loaded::Newer => Ok(Vec::new()),
+        }
+    }
+
+    fn read(root: &Path) -> Result<Loaded, String> {
         let root = Dir::open_itself(root).map_err(|e| e.to_string())?;
-        let Some(dir) = root.read_child(DIRECTORY).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
+        let Some(dir) = root.read_child(DIRECTORY).map_err(|e| e.to_string())? else { return Ok(Loaded::empty()) };
         Self::load(&dir)
     }
 
@@ -146,10 +195,10 @@ impl Store {
         // Only short registry transactions wait for another commit.
         // Never wait on a target lock while holding registry.lock.
         let lock = StoreLock::acquire(&path.join(LOCK), false, 300)?;
-        let entries = Self::load(&dir)?;
+        let Registry { entries, extra, .. } = Self::load(&dir)?.current()?;
         // Only this registry's interrupted writes, and only while locked.
         dir.sweep_temps(REGISTRY).map_err(|e| e.to_string())?;
-        Ok(Self { dir, _lock: lock, root: root.into(), entries })
+        Ok(Self { dir, _lock: lock, root: root.into(), entries, extra })
     }
 
     pub(super) fn maintenance(root: &Path, id: &super::EnvironmentId) -> Result<StoreLock, String> {
@@ -184,18 +233,29 @@ impl Store {
         StoreLock::acquire(&self.root.join(DIRECTORY).join("image-floor.lock"), shared, 0)
     }
 
-    fn load(dir: &Dir) -> Result<Vec<Entry>, String> {
-        let Some(file) = dir.open_file(REGISTRY).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
+    fn load(dir: &Dir) -> Result<Loaded, String> {
+        let Some(file) = dir.open_file(REGISTRY).map_err(|e| e.to_string())? else { return Ok(Loaded::empty()) };
         crate::secret::private_file(&file).map_err(|e| e.to_string())??;
         let mut bytes = Vec::new();
         file.take(MAX + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX {
             return Err("Docker environment registry exceeds its size limit".into());
         }
-        let registry: Registry = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        if registry.schema != SCHEMA || registry.flavor != FLAVOR {
+        // A future schema may also change the shape of entries or
+        // introduce unknown enum variants. Read the header independently.
+        #[derive(Deserialize)]
+        struct Header {
+            schema: u32,
+            flavor: String,
+        }
+        let header: Header = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if header.flavor == FLAVOR && header.schema > SCHEMA {
+            return Ok(Loaded::Newer);
+        }
+        if header.schema != SCHEMA || header.flavor != FLAVOR {
             return Err("wrong Docker environment registry schema or build flavor".into());
         }
+        let registry: Registry = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         for (i, entry) in registry.entries.iter().enumerate() {
             let r = &entry.record;
             if r.volume != r.name.volume()
@@ -230,12 +290,17 @@ impl Store {
                 return Err("invalid Docker environment registry entry".into());
             }
         }
-        Ok(registry.entries)
+        Ok(Loaded::Current(registry))
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let bytes = serde_json::to_vec(&Registry { schema: SCHEMA, flavor: FLAVOR.into(), entries: self.entries.clone() })
-            .map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(&Registry {
+            schema: SCHEMA,
+            flavor: FLAVOR.into(),
+            entries: self.entries.clone(),
+            extra: self.extra.clone(),
+        })
+        .map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX {
             return Err("Docker environment registry is full".into());
         }
@@ -331,6 +396,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_receipts_omit_new_fields_and_checkpoints_keep_extensions() {
+        let mut entry = super::super::driver::test_creation_entry("a");
+        entry.control = false;
+        entry.seed_version = 0;
+        entry.record.container_id = Some("d".repeat(64));
+        entry.volume_created = Some("then".into());
+        entry.seed_id = Some("e".repeat(64));
+        entry.seeded = true;
+        entry.seed_removed = true;
+        entry.ready = true;
+        entry.update = Some(super::super::update::Journal {
+            phase: super::super::update::Phase::Planned,
+            was_running: true,
+            nonce: "f".repeat(32),
+            image_id: entry.image_id.clone(),
+            digest: entry.record.image_digest.clone(),
+            version: 1,
+            core_hash: entry.core_hash.clone(),
+            candidate: None,
+            control: false,
+            seed_version: 0,
+            extra: Extra::new(),
+        });
+        let id = entry.record.id.clone();
+        let mut other = super::super::driver::test_creation_entry("b");
+        other.volume_created = Some("then".into());
+        other.removal = Some(Removal { nonce: "a".repeat(32), phase: RemovalPhase::RemovingVolume, extra: Extra::new() });
+        let mut doc =
+            serde_json::to_value(Registry { schema: SCHEMA, flavor: FLAVOR.into(), entries: vec![entry, other], extra: Extra::new() })
+                .unwrap();
+        let row = &mut doc["entries"][0];
+        for field in ["control", "seed_version"] {
+            assert!(row.get(field).is_none());
+            assert!(row["update"].get(field).is_none());
+        }
+        row["future"] = serde_json::json!({"flag":false, "parts":[1, null]});
+        row["record"]["future"] = "value".into();
+        row["update"]["future"] = 42.into();
+        doc["entries"][1]["removal"]["future"] = true.into();
+        doc["future"] = serde_json::json!([{}, 2]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        Store::open(root).unwrap().replace(REGISTRY, &serde_json::to_vec(&doc).unwrap()).unwrap();
+        let mut target = Target::open(root, &id).unwrap();
+        assert_eq!(target.entry.seed_version, 0);
+        let update = target.entry.update.as_mut().unwrap();
+        assert_eq!(update.seed_version, 0);
+        update.was_running = false;
+        target.save().unwrap();
+        doc["entries"][0]["update"]["was_running"] = false.into();
+        let saved = std::fs::read(root.join(DIRECTORY).join(REGISTRY)).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&saved).unwrap(), doc);
+    }
+
+    #[test]
+    fn only_a_newer_same_flavor_registry_can_defer_observation_to_a_newer_core() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = Store::open(root).unwrap();
+        let write = |schema, flavor| {
+            let bytes = serde_json::to_vec(&serde_json::json!({"schema":schema,"flavor":flavor,"entries":{"newShape":true}})).unwrap();
+            store.replace(REGISTRY, &bytes).unwrap();
+        };
+        write(SCHEMA, FLAVOR);
+        assert!(Store::monitored(root).is_err());
+        write(SCHEMA + 1, "other");
+        assert!(Store::monitored(root).is_err());
+        write(SCHEMA + 1, FLAVOR);
+        drop(store);
+        assert_eq!(Store::snapshot(root).unwrap_err(), NEWER);
+        assert_eq!(Store::open(root).err().unwrap(), NEWER);
+        assert!(Store::monitored(root).unwrap().is_empty());
+    }
+
+    #[test]
     fn checkpoints_merge_across_targets_even_after_a_removal() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -423,6 +563,7 @@ mod tests {
                 engine_id: "engine".into(),
                 image_digest: digest.clone(),
                 image_version: 1,
+                extra: Extra::new(),
                 container_id: None,
             },
             image_id: digest,
@@ -438,6 +579,8 @@ mod tests {
             named_core: false,
             maintenance: 0,
             control: false,
+            seed_version: 0,
+            extra: Extra::new(),
             update: None,
             removal: None,
         });
@@ -452,7 +595,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
         let mut file = store.dir.create_new(REGISTRY, true).unwrap();
-        serde_json::to_writer(&mut file, &Registry { schema: 2, flavor: FLAVOR.into(), entries: Vec::new() }).unwrap();
+        serde_json::to_writer(&mut file, &Registry { schema: 2, flavor: FLAVOR.into(), entries: Vec::new(), extra: Extra::new() }).unwrap();
         drop(file);
         drop(store);
         assert_eq!(Store::open(root.path()).err().unwrap(), "wrong Docker environment registry schema or build flavor");
