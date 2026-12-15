@@ -179,10 +179,8 @@ fn viewer_opening_keeps_focus_and_escape_and_close_restore_it(cx: &mut TestAppCo
         cx.run_until_parked();
         assert!(cx.update(|window, _| home.is_focused(window)));
         cx.update(|window, cx| {
-            workspace.update(cx, |state, cx| {
-                state.set_board(0, cx);
-                pane.update(cx, |pane, cx| pane.focus(window, cx));
-            })
+            workspace.update(cx, |state, cx| state.set_board(0, cx));
+            pane.update(cx, |pane, cx| pane.focus(window, cx));
         });
         cx.run_until_parked();
     }

@@ -199,7 +199,7 @@ impl Sidebar {
         if self.focus.contains_focused(window, cx) {
             self.models.home.focus(window, cx);
             self.workspace().update(cx, |ws, cx| {
-                ws.focus_home();
+                ws.focus_home(cx);
                 cx.notify();
             });
         } else {
@@ -369,15 +369,19 @@ impl Sidebar {
 
     fn row(&self, p: &Palette, chat: &Chat, number: Option<usize>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let ws = self.workspace().read(cx);
-        let state = &ws.state;
+        let state = ws.boards(cx);
+        let place = ws.place(&chat.id, cx);
         let live = ws.live(&chat.id);
         let status = ws.shown_status(chat, cx);
-        let active = state.active.as_deref() == Some(chat.id.as_str());
+        let active = match place.local() {
+            Some(id) => state.active.as_deref() == Some(id),
+            None => state.home_chat() == Some(&place),
+        };
         // A board of panes numbers them; a board of one, the list.
         let (shown_as, on_screen) = if state.layout() > 1 {
-            (state.pane_of(&chat.id).map(|i| i + 1), state.pane_of(&chat.id).is_some())
+            (state.pane_of(&place).map(|i| i + 1), state.pane_of(&place).is_some())
         } else {
-            (number.filter(|n| *n <= 9), state.seat(0) == Some(chat.id.as_str()))
+            (number.filter(|n| *n <= 9), state.seat(0) == Some(&place))
         };
         let id = chat.id.clone();
         let focus = &self.rows[&id].row;
@@ -573,7 +577,7 @@ impl Sidebar {
 
     fn strip(&self, p: &Palette, folders: &[(Folder, Vec<Chat>)], cx: &App) -> impl IntoElement {
         let ws = self.workspace().read(cx);
-        let active = ws.state.active.as_deref();
+        let active = ws.boards(cx).home_chat().filter(|p| **p == ws.place(p.id(), cx)).map(|p| p.id());
         let mut rows = Vec::new();
         for (i, (_, chats)) in folders.iter().enumerate() {
             if i > 0 {
@@ -655,8 +659,8 @@ impl Render for Sidebar {
         }
         let p = self.models.shell.read(cx).palette();
         let state = &self.workspace().read(cx).state;
-        let board = state.board;
-        let pinned = state.sidebar.pinned;
+        let board = self.workspace().read(cx).boards(cx).board;
+        let pinned = self.workspace().read(cx).boards(cx).sidebar.pinned;
         let numbers = state.numbered(board);
         let folders: Vec<(Folder, Vec<Chat>)> =
             state.folders_of_board(board).into_iter().map(|(f, chats)| (f.clone(), chats.into_iter().cloned().collect())).collect();
@@ -681,7 +685,7 @@ impl Render for Sidebar {
             .on(pinned)
             .w(u(22.))
             .on_click({
-                let ws = self.workspace().clone();
+                let ws = crate::workspace::preferences(self.workspace(), cx);
                 move |_, cx| ws.update(cx, |w, cx| w.toggle_sidebar(cx))
             })
             .render(&p)
@@ -732,7 +736,7 @@ impl Render for Sidebar {
                             .text_color(if current { p.text } else { p.text_dim })
                             .truncate()
                             .cursor_pointer()
-                            .on_click(move |_, window, cx| crate::focus_board(board.clone(), None, window, cx))
+                            .on_click(move |_, window, cx| crate::focus_target(board.clone(), None, window, cx))
                             .child(title)
                             .into_any_element(),
                     );
@@ -751,7 +755,7 @@ impl Render for Sidebar {
                                     .truncate()
                                     .cursor_pointer()
                                     .hover(|d| d.bg(p.raise))
-                                    .on_click(move |_, window, cx| crate::focus_board(board.clone(), Some(&id), window, cx))
+                                    .on_click(move |_, window, cx| crate::focus_target(board.clone(), Some(&id), window, cx))
                                     .child(chat.name.clone())
                                     .into_any_element(),
                             );

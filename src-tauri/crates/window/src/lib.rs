@@ -156,7 +156,6 @@ pub fn run(host: Arc<dyn Host>, inbox: Inbox, options: Options) -> Result<(), St
         };
         match open(&models, &title, bounds, display, background, cx) {
             Ok((_window, _view)) => {
-                cx.set_global(AttachmentWindow { window: _window, view: _view.downgrade() });
                 #[cfg(windows)]
                 watch_digits(&models, cx);
                 #[cfg(luna_test)]
@@ -244,17 +243,40 @@ fn pump(models: Models, mut inbox: Inbox, cx: &mut App) {
                             if !host.attachment_current() || target_models(&host.binding().target, cx).is_some() {
                                 continue;
                             }
-                            let guest = Models::with_shell(host, models.shell.clone(), cx);
+                            if let identity::Target::Docker(id) = host.binding().target
+                                && cx.try_global::<Registry>().is_some()
+                            {
+                                let ids = &mut cx.global_mut::<Registry>().0;
+                                if !ids.contains(&id) {
+                                    ids.push(id);
+                                }
+                            }
+                            let guest = Models::with_shell(host, models.shell.clone(), models.home.clone(), cx);
                             let targets = &mut cx.global_mut::<Targets>().0;
                             targets.insert(position.clamp(1, targets.len()), (name, guest.clone()));
                             watch_target(&guest, cx);
+                            dialogs::bind_guest(&guest, cx);
                             models.shell.update(cx, |_, cx| cx.notify());
                             begin(&guest, cx);
                         }
+                        host::Message::Registry(ids) => {
+                            cx.set_global(Registry(ids));
+                            sync_boards(cx);
+                        }
                         host::Message::Removed(target) => {
+                            if let identity::Target::Docker(id) = &target
+                                && cx.try_global::<Registry>().is_some()
+                            {
+                                cx.global_mut::<Registry>().0.retain(|env| env != id);
+                            }
                             cx.global_mut::<Targets>().0.retain(|(_, m)| m.host.binding().target != target);
                             models.shell.update(cx, |_, cx| cx.notify());
-                            show_native(&models, Some(target), cx);
+                            models.workspace.update(cx, |w, cx| {
+                                if w.state.forget_target(&target) {
+                                    w.changed(cx);
+                                }
+                                cx.notify();
+                            });
                         }
                         host::Message::Local(target, name, payload) => {
                             if let Some(m) = target_models(&target, cx) {
@@ -293,20 +315,63 @@ fn watch_target(models: &Models, cx: &mut App) {
     let shell = models.shell.clone();
     cx.observe(&models.core, move |_, cx| shell.update(cx, |_, cx| cx.emit(TargetsChanged))).detach();
     let shell = models.shell.clone();
-    cx.observe(&models.workspace, move |_, cx| shell.update(cx, |_, cx| cx.emit(TargetsChanged))).detach();
+    let mut loaded = false;
+    cx.observe(&models.workspace, move |ws, cx| {
+        if !loaded && ws.read(cx).loaded_yet() {
+            loaded = true;
+            sync_boards(cx);
+        }
+        shell.update(cx, |_, cx| cx.emit(TargetsChanged));
+    })
+    .detach();
 }
 
-struct AttachmentWindow {
-    window: WindowHandle<Root>,
-    view: gpui::WeakEntity<root::LunaWindow>,
-}
+/// Only a complete, authoritative registry can invalidate saved places
+/// before the corresponding catalog has even had a chance to load.
+struct Registry(Vec<identity::EnvironmentId>);
+impl gpui::Global for Registry {}
 
-impl gpui::Global for AttachmentWindow {}
+fn sync_boards(cx: &mut App) {
+    let targets = cx.global::<Targets>().0.clone();
+    let Some(((_, native), guests)) = targets.split_first() else { return };
+    native.workspace.update(cx, |w, cx| {
+        if !w.loaded_yet() || w.frozen() {
+            return;
+        }
+        let mut changed = false;
+        if let Some(registry) = cx.try_global::<Registry>() {
+            changed |= w.state.retain_registered(&registry.0);
+        }
+        for (_, models) in guests {
+            let identity::Target::Docker(id) = models.host.binding().target else { continue };
+            if !models.host.attachment_current() || cx.try_global::<Registry>().is_some_and(|r| !r.0.contains(&id)) {
+                continue;
+            }
+            let guest = models.workspace.read(cx);
+            if guest.loaded_yet() {
+                changed |= w.state.merge(&id, &guest.state);
+            }
+        }
+        if changed {
+            w.changed(cx);
+        }
+    });
+}
 
 /// One inbox and a common shell. Model entities, polls, output sinks and
-/// outstanding calls stay with their own host even on a hidden board.
+/// outstanding calls stay with their own host on a mixed board.
 pub(crate) struct Targets(pub Vec<(String, Models)>);
 impl gpui::Global for Targets {}
+
+/// Missing models for a saved place are a pending attachment, never
+/// permission to launch a chat on the desktop.
+pub(crate) fn focused_models(cx: &App) -> Option<Models> {
+    let (_, native) = cx.try_global::<Targets>()?.0.first()?;
+    match native.workspace.read(cx).state.focus_target() {
+        None | Some(identity::Target::ThisPc) => Some(native.clone()),
+        Some(target) => target_models(&target, cx),
+    }
+}
 
 pub(crate) fn target_models(target: &identity::Target, cx: &App) -> Option<Models> {
     cx.try_global::<Targets>()?.0.iter().find(|(_, m)| m.host.binding().target == *target).map(|(_, m)| m.clone())
@@ -322,39 +387,21 @@ pub(crate) fn link_label(models: &Models, cx: &App) -> &'static str {
     }
 }
 
-/// A native toast can bring the chat into view without dismissing a
-/// panel someone is editing. Removal must always leave the retired board.
-fn show_native(models: &Models, removed: Option<identity::Target>, cx: &mut App) {
-    let Some(place) = cx.try_global::<AttachmentWindow>() else { return };
-    let (handle, view) = (place.window, place.view.clone());
-    let _ = handle.update(cx, |_, window, cx| {
-        let show = view.update(cx, |v, cx| match &removed {
-            Some(target) => {
-                v.hidden.remove(target);
-                v.target() == *target
-            }
-            None => v.panels.read(cx).shown().is_none() && v.dialogs.read(cx).shown().is_none(),
-        });
-        if show.unwrap_or_default() {
-            focus_board(models.clone(), None, window, cx);
-        }
-    });
-}
-
-pub(crate) fn focus_board(models: Models, chat: Option<&str>, window: &mut Window, cx: &mut App) {
-    let Some(view) = cx.try_global::<AttachmentWindow>().and_then(|a| a.view.upgrade()) else { return };
+/// A target header focuses a pane already on this board or an empty
+/// pane for its first chat. Selecting a row opens the actual chat.
+pub(crate) fn focus_target(models: Models, chat: Option<&str>, window: &mut Window, cx: &mut App) {
     if !models.host.attachment_current() {
         return;
     }
-    if view.read(cx).target() != models.host.binding().target {
-        // Accounts may have changed while the board was hidden.
-        models.workspace.update(cx, |w, cx| w.reload_accounts(cx));
-        view.update(cx, |v, cx| v.focus_board(models.clone(), window, cx));
-        #[cfg(windows)]
-        watch_digits(&models, cx);
-    }
     if let Some(id) = chat {
         models.workspace.update(cx, |w, cx| w.open_chat(id, cx));
+        return;
+    }
+    let target = models.host.binding().target;
+    let owner = workspace::preferences(&models.workspace, cx);
+    owner.update(cx, |w, cx| w.focus_target(target, cx));
+    if !dialogs::showing(cx) {
+        window.focus(&models.home, cx);
     }
 }
 

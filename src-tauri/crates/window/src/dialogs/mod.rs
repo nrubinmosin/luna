@@ -4,7 +4,7 @@
 //! closes it, Enter does what its main button does. They plug into the
 //! window through `Workspace::seams` (the New chat button and Ctrl+N, Ctrl+
 //! Shift+N, a chat's Delete, the status bar's Background count), a pane's
-//! helpers badge through `open_helpers_from`, and the crash screen opens
+//! helpers badge through `helpers_from_pane`, and the crash screen opens
 //! itself at start when the host
 //! says the run before did not end by itself. Each asks the host for what the
 //! page's dialog asks for, by the same commands (`cmd`).
@@ -156,7 +156,7 @@ pub struct DialogLayer {
     /// gives it back (a peek's frame, where Esc still closes the peek).
     before: Option<WeakFocusHandle>,
     /// The chat the Delete up asks about.
-    deleting: Option<String>,
+    deleting: Option<(Entity<crate::workspace::Workspace>, String)>,
     window: gpui::AnyWindowHandle,
     docker_asks: std::collections::VecDeque<(std::time::Instant, docker_guard::Ask, crate::host::Attachment)>,
 }
@@ -194,7 +194,9 @@ impl DialogLayer {
 
     fn bind(models: &Models, cx: &mut Context<Self>) {
         let me = cx.weak_entity();
-        let (new, quick, delete, helpers) = (me.clone(), me.clone(), me.clone(), me);
+        let (new, delete, helpers) = (me.clone(), me.clone(), me);
+        let owner = models.workspace.downgrade();
+        let target = models.host.binding().target;
         models.workspace.update(cx, |w, _| {
             w.seams.new_chat = Some(Rc::new(move |window, cx| {
                 let _ = new.update(cx, |l, cx| l.open_new_chat(None, window, cx));
@@ -202,11 +204,14 @@ impl DialogLayer {
             w.seams.quick_chat = Some(Rc::new(move |window, cx| {
                 // Read out first: the quick chat may open the dialog itself,
                 // and the layer must not be borrowed then.
-                let Ok(models) = quick.read_with(cx, |l, _| l.models.clone()) else { return };
-                create::quick_chat(&models, window, cx);
+                create::quick_chat(window, cx);
             }));
             w.seams.delete_chat = Some(Rc::new(move |id, window, cx| {
-                let _ = delete.update(cx, |l, cx| l.open_delete(&id, window, cx));
+                if let Some(models) = crate::target_models(&target, cx)
+                    && Some(models.workspace.clone()) == owner.upgrade()
+                {
+                    let _ = delete.update(cx, |l, cx| l.delete_for(models, &id, window, cx));
+                }
             }));
             // The status bar's Background count: every chat's helpers, over
             // the count.
@@ -217,12 +222,10 @@ impl DialogLayer {
     }
 
     /// Existing dialogs keep the models they captured when opened.
-    /// New requests and keyboard focus follow the displayed board.
-    pub(crate) fn focus_board(&mut self, models: Models, cx: &mut Context<Self>) {
+    /// New requests follow the focused pane.
+    pub(crate) fn focus_target(&mut self, models: Models, cx: &mut Context<Self>) {
         Self::bind(&models, cx);
         self.models = models;
-        self.before = None;
-        self.deleting = None;
     }
 
     pub fn shown(&self) -> Option<&'static str> {
@@ -241,43 +244,51 @@ impl DialogLayer {
 
     /// The new-chat dialog, on `folder` where it was asked for one.
     pub fn open_new_chat(&mut self, folder: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let (models, layer) = (self.models.clone(), cx.weak_entity());
+        let Some(models) = crate::focused_models(cx) else { return };
+        self.open_new_chat_for(models, folder, window, cx);
+    }
+
+    fn open_new_chat_for(&mut self, models: Models, folder: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let layer = cx.weak_entity();
         let dialog = cx.new(|cx| NewChat::new(models, layer, folder, cx));
         self.show(Dialog::NewChat(dialog), window, cx);
     }
 
     /// The question before a chat is deleted; nothing for a chat that is not
     /// listed.
-    pub fn open_delete(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(chat) = self.models.workspace.read(cx).state.find(id).cloned() else { return };
-        let (models, layer) = (self.models.clone(), cx.weak_entity());
+    fn delete_for(&mut self, models: Models, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = models.workspace.read(cx).state.find(id).cloned() else { return };
+        let layer = cx.weak_entity();
+        let workspace = models.workspace.clone();
         let dialog = cx.new(|cx| DeleteChat::new(models, layer, chat, cx));
         self.show(Dialog::Delete(dialog), window, cx);
-        self.deleting = Some(id.to_owned());
+        self.deleting = Some((workspace, id.to_owned()));
     }
 
     /// The helpers popover: `chat`'s helpers (its helpers' helpers with them),
     /// or all of them; hung from the control it was opened from (`opener`,
     /// as that noted itself), else in the bottom right corner.
     pub fn open_helpers(&mut self, chat: Option<String>, opener: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_helpers_on(chat, opener, None, window, cx);
+        self.open_helpers_on(self.models.clone(), chat, opener, None, window, cx);
     }
 
     fn open_helpers_on(
         &mut self,
+        models: Models,
         chat: Option<String>,
         opener: Option<String>,
         tab: Option<rows::Tab>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (models, layer) = (self.models.clone(), cx.weak_entity());
+        let layer = cx.weak_entity();
         let dialog = cx.new(|cx| HelpersView::new(models, layer, chat, opener, tab, cx));
         self.show(Dialog::Helpers(dialog), window, cx);
     }
 
     pub fn open_crash(&mut self, report: Report, window: &mut Window, cx: &mut Context<Self>) {
-        let (models, layer) = (self.models.clone(), cx.weak_entity());
+        let models = crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap_or_else(|| self.models.clone());
+        let layer = cx.weak_entity();
         let dialog = cx.new(|_| CrashView::new(models, layer, report));
         self.show(Dialog::Crash(dialog), window, cx);
     }
@@ -307,13 +318,13 @@ impl DialogLayer {
         let before = self.before.take().and_then(|f| f.upgrade());
         // Read here, not from the dialog: its own Cancel and Delete close it
         // while it is being updated.
-        let kept = self.deleting.take().is_some_and(|id| self.models.workspace.read(cx).state.find(&id).is_some());
+        let kept = self.deleting.take().is_some_and(|(workspace, id)| workspace.read(cx).state.find(&id).is_some());
         match before.filter(|_| kept) {
             Some(before) => window.focus(&before, cx),
             None => {
                 window.focus(&self.models.home, cx);
                 self.models.workspace.update(cx, |w, cx| {
-                    w.focus_home();
+                    w.focus_home(cx);
                     cx.notify();
                 });
             }
@@ -368,16 +379,26 @@ pub(crate) fn docker_ask(payload: serde_json::Value, scope: crate::host::Attachm
     });
 }
 
-/// The helpers popover: `chat`'s helpers, or all of them, in the bottom
-/// right corner. Opens in the window whose layer this is.
-pub fn open_helpers(chat: Option<&str>, window: &mut Window, cx: &mut App) {
-    open_helpers_at(chat, None, None, window, cx);
+pub(crate) fn showing(cx: &App) -> bool {
+    cx.try_global::<Layer>().and_then(|l| l.0.upgrade()).is_some_and(|layer| layer.read(cx).open.is_some())
 }
 
-/// The same, hung from the control that opened it, which notes where it is
-/// as `opener` (a pane's helpers badge).
-pub fn open_helpers_from(chat: Option<&str>, opener: &str, window: &mut Window, cx: &mut App) {
-    open_helpers_at(chat, Some(opener), None, window, cx);
+pub(crate) fn bind_guest(models: &Models, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |_, cx| DialogLayer::bind(models, cx));
+    }
+}
+
+pub(crate) fn helpers_from_pane(models: Models, id: &str, opener: &str, waiting: bool, window: &mut Window, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |l, cx| {
+            l.open_helpers_on(models, Some(id.into()), Some(opener.into()), waiting.then_some(rows::Tab::Waiting), window, cx);
+        });
+    }
+}
+
+pub fn open_helpers(chat: Option<&str>, window: &mut Window, cx: &mut App) {
+    open_helpers_at(chat, None, None, window, cx);
 }
 
 pub fn open_waiting_helpers_from(chat: Option<&str>, opener: &str, window: &mut Window, cx: &mut App) {
@@ -387,7 +408,7 @@ pub fn open_waiting_helpers_from(chat: Option<&str>, opener: &str, window: &mut 
 fn open_helpers_at(chat: Option<&str>, opener: Option<&str>, tab: Option<rows::Tab>, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         let (chat, opener) = (chat.map(str::to_owned), opener.map(str::to_owned));
-        layer.update(cx, |l, cx| l.open_helpers_on(chat, opener, tab, window, cx));
+        layer.update(cx, |l, cx| l.open_helpers_on(l.models.clone(), chat, opener, tab, window, cx));
     }
 }
 
@@ -400,8 +421,11 @@ pub const STATUS: &str = "status";
 
 /// The name a pane's helpers badge notes itself under: its pane's and its
 /// chat's, so a badge that now shows another chat is not the one opened from.
-pub fn pane_opener(key: &str, chat: &str) -> String {
-    format!("{key}-helpers/{chat}")
+pub fn pane_opener(key: &str, chat: &crate::state::Place) -> String {
+    match chat {
+        crate::state::Place::Local(id) => format!("{key}-helpers/{id}"),
+        crate::state::Place::Guest { environment, chat } => format!("{key}-guest-helpers/{}/{chat}", environment.as_str()),
+    }
 }
 
 /// A control the helpers popover may hang from: the view it is drawn in,
@@ -492,6 +516,14 @@ pub(crate) fn opener_bounds(name: &str) -> Option<Bounds<Pixels>> {
     OPENERS.with(|o| o.borrow().get(name).filter(|n| n.there).and_then(|n| n.bounds))
 }
 
+/// The trust check can outlive a change of focus. Its folder and the
+/// workspace that checked it must travel together.
+fn quick_fallback(models: Models, folder: Option<String>, window: &mut Window, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |l, cx| l.open_new_chat_for(models, folder, window, cx));
+    }
+}
+
 /// The new-chat dialog, on `folder` where one is asked for.
 pub(crate) fn open_new_chat(folder: Option<String>, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
@@ -573,20 +605,17 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             let (what, arg) = rest.split_once(' ').map_or((rest, ""), |(a, b)| (a, b.trim()));
             match what {
                 "new-chat" => layer.update(cx, |l, cx| l.open_new_chat((!arg.is_empty()).then(|| arg.to_owned()), window, cx)),
-                "quick" => {
-                    let models = layer.read(cx).models.clone();
-                    create::quick_chat(&models, window, cx);
-                }
+                "quick" => create::quick_chat(window, cx),
                 "delete" => {
                     let ws = layer.read(cx).models.workspace.clone();
                     let id = {
                         let ws = ws.read(cx);
                         arg.parse::<usize>()
                             .ok()
-                            .and_then(|n| ws.state.numbered(ws.state.board).get(n.wrapping_sub(1)).cloned())
+                            .and_then(|n| ws.state.numbered(ws.boards(cx).board).get(n.wrapping_sub(1)).cloned())
                             .unwrap_or_else(|| arg.to_owned())
                     };
-                    layer.update(cx, |l, cx| l.open_delete(&id, window, cx));
+                    layer.update(cx, |l, cx| l.delete_for(l.models.clone(), &id, window, cx));
                 }
                 "helpers" => {
                     let ws = layer.read(cx).models.workspace.clone();
@@ -595,7 +624,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                         let ws = ws.read(cx);
                         arg.parse::<usize>()
                             .ok()
-                            .and_then(|n| ws.state.numbered(ws.state.board).get(n.wrapping_sub(1)).cloned())
+                            .and_then(|n| ws.state.numbered(ws.boards(cx).board).get(n.wrapping_sub(1)).cloned())
                             .or_else(|| (!arg.is_empty() && arg != "all").then(|| arg.to_owned()))
                     };
                     layer.update(cx, |l, cx| l.open_helpers(chat, opener, window, cx));

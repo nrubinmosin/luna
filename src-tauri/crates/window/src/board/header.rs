@@ -161,7 +161,7 @@ impl Board {
             self.repositories.clear();
             return;
         }
-        let folders = state.shown().into_iter().filter_map(|id| FolderKey::for_chat(state, &id)).collect::<Vec<_>>();
+        let folders = state.shown().into_iter().filter_map(|p| FolderKey::for_chat(state, p.local()?)).collect::<Vec<_>>();
         let workspace = self.workspace().read(cx);
         let saved = workspace.saved_sequence();
         let retry_after = (!workspace.saved_all()).then_some(saved);
@@ -236,7 +236,16 @@ impl Board {
         .detach();
     }
 
-    fn helpers(&self, p: &Palette, key: &str, id: &str, compact: bool, counts: HelperCounts, tab_stops: bool) -> Vec<AnyElement> {
+    fn helpers(
+        &self,
+        p: &Palette,
+        key: &str,
+        source: (&super::Place, &crate::Models),
+        compact: bool,
+        counts: HelperCounts,
+        tab_stops: bool,
+    ) -> Vec<AnyElement> {
+        let (place, owner) = source;
         let (working, waiting) = counts.labels(compact);
         let (working_tip, waiting_tip) = counts.labels(false);
         let (working, waiting) = helper_pills(p, text(&working), waiting.as_deref().map(text), false);
@@ -246,8 +255,9 @@ impl Board {
             .map(|(suffix, face, tip)| {
                 let selector = format!("{key}-{suffix}");
                 let anchor = if suffix == "helpers" { key.to_owned() } else { format!("{key}-waiting") };
-                let opener = crate::dialogs::pane_opener(&anchor, id);
-                let chat = id.to_owned();
+                let opener = crate::dialogs::pane_opener(&anchor, place);
+                let place = place.clone();
+                let owner = owner.clone();
                 face.h(u(19.))
                     .text_size(u(11.))
                     .max_w(u(128.))
@@ -258,11 +268,7 @@ impl Board {
                     .tip(self.tips, p, vec![tip.into()])
                     .child(crate::dialogs::opener(crate::dialogs::BOARD, opener.clone()))
                     .on_click(move |_, window, cx| {
-                        if suffix == "helpers-waiting" {
-                            crate::dialogs::open_waiting_helpers_from(Some(&chat), &opener, window, cx)
-                        } else {
-                            crate::dialogs::open_helpers_from(Some(&chat), &opener, window, cx)
-                        }
+                        crate::dialogs::helpers_from_pane(owner.clone(), place.id(), &opener, suffix == "helpers-waiting", window, cx);
                     })
                     .into_any_element()
             })
@@ -274,27 +280,36 @@ impl Board {
         p: &Palette,
         state: &WindowState,
         at: MenuAt,
-        id: &str,
+        place: &super::Place,
         look: BarLook,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let ws = self.workspace().read(cx);
-        let Some(chat) = state.find(id) else { return div().into_any_element() };
+        let Some(owner) = self.owner(place, cx) else {
+            return div().text_color(p.text_dim).child("Environment unavailable").into_any_element();
+        };
+        let ws = owner.workspace.read(cx);
+        let id = place.id();
+        let Some(chat) = ws.state.find(id).cloned() else {
+            return div().text_color(p.text_dim).child("Waiting for the chat list…").into_any_element();
+        };
         let live: Live = ws.live(id);
-        let status = ws.shown_status(chat, cx);
+        let status = ws.shown_status(&chat, cx);
         let counts = ws.helper_counts(Some(id));
         let key = match (at, look.peek) {
             (MenuAt::Pane(i), false) => format!("pane-{}", i + 1),
             _ => "peek".into(),
         };
-        let editor = self.renaming.as_ref().filter(|r| r.chat == id);
+        let editor = self.renaming.as_ref().filter(|r| r.chat == id && r.workspace == owner.workspace);
         let renaming = editor.is_some();
         let tab_stops = look.peek || state.peek.is_none();
-        let title = cx
+        let target = cx
             .try_global::<crate::Targets>()
             .filter(|targets| targets.0.len() > 1)
-            .and_then(|targets| targets.0.iter().find(|(_, m)| m.workspace == self.models.workspace))
-            .map_or_else(|| chat.name.clone(), |(target, _)| format!("{} · {target}", chat.name));
+            .and_then(|targets| targets.0.iter().find(|(_, m)| m.workspace == owner.workspace))
+            .map(|(target, _)| target);
+        // Allow for the label before deciding which details fit on the bar.
+        let look = BarLook { width: look.width - if target.is_some() { 112. } else { 0. }, ..look };
+        let title = target.map_or_else(|| chat.name.clone(), |t| format!("{t} · {}", chat.name));
         let name = match editor {
             Some(r) => div()
                 .debug_selector(|| format!("{key}-rename"))
@@ -313,8 +328,8 @@ impl Board {
                 .into_any_element(),
         };
 
-        let folder = FolderKey::for_chat(state, id);
-        let paths = self.models.host.session_paths();
+        let folder = FolderKey::for_chat(&ws.state, id);
+        let paths = owner.host.session_paths();
         let folder_label = folder.as_ref().map(|key| {
             if paths.is_guest() {
                 let path = key.reported.as_deref().unwrap_or(&key.saved);
@@ -447,7 +462,7 @@ impl Board {
                     .tip(self.tips, p, vec![label.clone().into()])
             }))
             .child(name)
-            .children(self.helpers(p, &key, id, look.compact() || renaming, counts, tab_stops))
+            .children(self.helpers(p, &key, (place, &owner), look.compact() || renaming, counts, tab_stops))
             .children(folder_pill)
             .children(detail_pills)
             .child(div().flex_1().min_w_0())
@@ -483,7 +498,7 @@ impl Board {
             );
         }
         if show_close {
-            let id = id.to_owned();
+            let id = place.clone();
             bar = bar.child(
                 control("delete")
                     .tab_stop(tab_stops)
@@ -530,19 +545,19 @@ impl Board {
             lines.push(Line::Rule);
         }
         let copy_label = chat.session_id.as_ref().map_or_else(|| "Copy ID".to_owned(), |id| format!("Copy ID  {id}"));
-        let copied = id.to_owned();
+        let copied = place.clone();
         if chat.session_id.is_some() {
             lines.push(self.action("copy-id", copy_label, vec![], cx, move |b, _, cx| b.copy_id(&copied, cx)));
         } else {
             lines.push(Line::Item(MenuItem::new("menu-copy-id", copy_label, Rc::new(|_, _| {})).enabled(false)));
         }
-        let session = id.to_owned();
+        let session = place.clone();
         lines.push(self.action("properties", "Properties…".into(), vec![], cx, move |_, window, cx| {
-            crate::panels::open_properties(&session, window, cx);
+            crate::panels::properties_from_pane(owner.clone(), session.id(), window, cx);
         }));
-        let renamed = id.to_owned();
+        let renamed = place.clone();
         lines.push(self.action("rename", "Rename…".into(), vec![], cx, move |b, window, cx| b.start_rename(&renamed, window, cx)));
-        let deleted = id.to_owned();
+        let deleted = place.clone();
         lines.push(self.action("delete", "Delete…".into(), vec![], cx, move |b, window, cx| b.ask_delete(&deleted, window, cx)));
         let layout = state.layout();
         if at == MenuAt::Peek || layout > 1 {
@@ -551,7 +566,7 @@ impl Board {
         match at {
             MenuAt::Pane(i) => {
                 for n in (0..layout).filter(|n| *n != i) {
-                    let chat = id.to_owned();
+                    let chat = place.clone();
                     lines.push(self.action(&format!("move-{}", n + 1), format!("Move to pane {}", n + 1), vec![], cx, move |b, _, cx| {
                         b.workspace().update(cx, |w, cx| w.put(n, &chat, cx))
                     }));
@@ -568,7 +583,7 @@ impl Board {
             }
             MenuAt::Peek => {
                 for n in 0..layout {
-                    let chat = id.to_owned();
+                    let chat = place.clone();
                     lines.push(self.action(&format!("put-{}", n + 1), format!("Put in pane {}", n + 1), vec![], cx, move |b, _, cx| {
                         b.workspace().update(cx, |w, cx| w.put(n, &chat, cx))
                     }));

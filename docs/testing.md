@@ -102,6 +102,9 @@ ending in LF or CRLF. Run the test executable with
 `fake-cli-provision codex <new-account-name>` to create a fresh account.
 The command refuses existing accounts and records the new directory's
 identity outside the accounts tree. The smoke runners do this themselves.
+On Windows the fake recognizes the running core copy under the same
+`core/<copy key>` directory the launcher chooses. A different copy
+directory cannot select the original provisioned root.
 A copied `luna-test-fake-cli.json` marker never qualifies an account, and
 neither provider's credential file may be present.
 
@@ -164,12 +167,11 @@ unique input and observed PTY sizes, actual authenticated hook and MCP
 receipts, and a denied shell fixture that must leave no sentinel. A real
 Compose service with a labeled container and a relative own-work bind copies
 a nonce from one file to another. The project creates no network, image or
-named volume. Loss of the guest UI relay and a separate board switch to
-This PC exercise the repainted CLI screen, target isolation, unchanged
-guest identities and further input. Both UI links stay up during the board
-switch. Before the relay drops and after each return to the guest, both
-chats' seeded markers must be in scrollback and absent from the viewport.
-The independent guest control relay keeps its PID across both UI changes.
+named volume. The test drops the guest UI relay, checks both CLI screens
+after reconnecting and opens a third pane on This PC beside both guest
+chats. After the native fake exits the guests must keep their identities,
+accept further input and retain their seeded markers in scrollback outside
+the viewport. The independent guest control relay keeps its PID throughout.
 Both headless helpers finish once. Active work prevents an image update.
 After clean exits, update preserves the volume, both account
 sentinels, the repository and bind result. The test checks guest settings
@@ -177,8 +179,9 @@ before restoration and a live revision change through guest control.
 It checks automatic startup of the replacement, asks the idle guest
 to wind down and verifies that retries leave it down. It then inspects
 and stops the coreless replacement before starting it and attaching again.
-From the This PC board, Settings stops, starts and stops the guest,
-and confirms removal of the disposable environment. The test checks Docker
+With This PC focused, Settings stops and starts the guest. The test checks
+that the visible Codex pane resumes, exits it, stops the guest again and
+confirms removal of the disposable environment. The test checks Docker
 state at each step and verifies that the registry entry, host chat list,
 management container and volume are gone.
 

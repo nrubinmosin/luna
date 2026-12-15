@@ -486,6 +486,7 @@ pub(crate) enum Message {
     },
     Attachment(usize, String, Arc<dyn Host>),
     Removed(Target),
+    Registry(Vec<crate::identity::EnvironmentId>),
     Local(Target, String, Value),
     Run(Box<dyn FnOnce() + Send>),
     Request(crate::desktop::Request),
@@ -664,6 +665,11 @@ impl Mailbox {
     /// queue must not suppress the host's report that it closed the link.
     pub fn local(&self, target: Target, name: &str, payload: Value) -> bool {
         self.tx.unbounded_send(Message::Local(target, name.to_owned(), payload)).is_ok()
+    }
+
+    /// A successful native inspection, including stopped registrations.
+    pub fn registry(&self, ids: Vec<crate::identity::EnvironmentId>) {
+        let _ = self.tx.unbounded_send(Message::Registry(ids));
     }
 
     pub fn removed(&self, target: Target) {
@@ -1019,7 +1025,7 @@ mod tests {
                 }
                 Message::Run(_) => ("run".into(), Value::Null),
                 Message::Request(_) => ("request".into(), Value::Null),
-                Message::Scoped { .. } | Message::Attachment(..) | Message::Removed(_) | Message::Local(..) => {
+                Message::Scoped { .. } | Message::Attachment(..) | Message::Removed(_) | Message::Registry(_) | Message::Local(..) => {
                     panic!("not an ordinary event")
                 }
             })

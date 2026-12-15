@@ -66,6 +66,12 @@ fn open_with(cx: &mut TestAppContext, provider: Provider, first: LinkState, atta
     let host = FakeHost::new();
     host.answer(cmd::CORE_STATE, link(first, 1));
     host.answer(spec(provider).start, attached);
+    let mut state = demo::term_state();
+    let chat = &mut state.folders[0].chats[0];
+    chat.id = "s1".into();
+    chat.provider = provider;
+    state.put(0, "s1");
+    host.answer(cmd::WINDOW_STATE, demo::kept(&state));
     let (mailbox, inbox) = mailbox();
     let pane_models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
     let (view, cx) = cx.add_window_view(move |window, cx| {

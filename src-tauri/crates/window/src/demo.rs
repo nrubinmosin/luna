@@ -25,6 +25,8 @@ pub struct FakeHost {
     calls: Mutex<Vec<(String, Value)>>,
     sends: Mutex<Vec<(String, Value)>>,
     outputs: Mutex<HashMap<String, Arc<dyn OutputSink>>>,
+    #[cfg(feature = "shots")]
+    pub(crate) guest: std::sync::OnceLock<Arc<FakeHost>>,
     /// Sends of a command it refuses yet, by name (`refuse`).
     refusals: Mutex<HashMap<String, usize>>,
     /// Answers worked out from a call's arguments (`respond`), asked before
@@ -390,16 +392,33 @@ impl Scene {
             host.fail(command, Some(why));
         }
         let (mailbox, inbox) = mailbox();
-        if matches!(self.name, "chats-targets" | "settings-environments" | "settings-environments-remove") {
+        if matches!(
+            self.name,
+            "chats-targets" | "chats-targets-notices" | "chats-targets-empty" | "settings-environments" | "settings-environments-remove"
+        ) {
             let guest = FakeHost::new();
             guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
             *guest.target.lock().unwrap() = crate::identity::Target::Docker(
                 crate::identity::EnvironmentId::try_from("0123456789abcdef0123456789abcdef".to_owned()).unwrap(),
             );
             guest.answer(cmd::CORE_STATE, json!({"state":"up","core":core(),"revision":1}));
-            guest.answer(cmd::WINDOW_STATE, kept(&chats_state(1, true)));
+            let mut catalog = chats_state(1, true);
+            catalog.folders[0].path = "/work/parser".into();
+            let parser = catalog.find_mut("c-parser").unwrap();
+            parser.worktree_path = None;
+            parser.worktree = false;
+            parser.provider = Provider::Codex;
+            parser.account = "personal".into();
+            if self.name == "chats-targets-empty" {
+                catalog = Default::default();
+            }
+            let saved = if self.name == "chats-targets-notices" { json!({"readError": "Access denied."}) } else { kept(&catalog) };
+            guest.answer(cmd::WINDOW_STATE, saved);
             guest.answer(cmd::LIST_ACCOUNTS, accounts());
             guest.answer(cmd::SESSIONS_META, looks());
+            guest.answer(cmd::ENSURE_CODEX_SESSION, attached("", 1));
+            #[cfg(feature = "shots")]
+            let _ = host.guest.set(guest.clone());
             mailbox.attachment(1, "work".into(), guest);
         }
         (host, mailbox, inbox)
@@ -479,7 +498,7 @@ pub fn chats_state(layout: usize, pinned: bool) -> crate::state::WindowState {
     state.clear_board(0);
     state.set_layout(layout);
     for (i, id) in ["c-parser", "c-codex", "c-notes", "c-old"].iter().take(layout).enumerate() {
-        state.put(i, id);
+        state.put(i, *id);
     }
     state.active = Some("c-parser".into());
     state.active_pane = 0;
@@ -714,6 +733,11 @@ pub fn scenes() -> Vec<Scene> {
             #[cfg(not(feature = "shots"))]
             let _ = (w, cx);
         });
+        let mut empty_target = chats("chats-targets-empty", chats_state(1, true));
+        empty_target.window_act = Some(|_, window, cx| {
+            let guest = cx.global::<crate::Targets>().0[1].1.clone();
+            crate::focus_target(guest, None, window, cx);
+        });
         let mut sidebar_state = chats_state(2, true);
         sidebar_state.find_mut("c-parser").unwrap().name = "A long chat title that should show an ellipsis in the sidebar".into();
         let mut sidebar_overlay = chats("sidebar-overlay", chats_state(2, false));
@@ -753,7 +777,10 @@ pub fn scenes() -> Vec<Scene> {
         part.kept = json!({ "saved": newer, "kept": r"C:\Luna\window\chats.kept-20261119-101500.json" });
         let mut aside = one("notice-aside", up.clone(), vec![]);
         aside.kept = json!({ "saved": null, "aside": r"C:\Luna\window\chats.unreadable-20261119-101500.json" });
+        let mut notices = chats("chats-targets-notices", chats_state(2, true));
+        notices.kept = part.kept.clone();
         out.extend([
+            notices,
             one("board", up.clone(), vec![]),
             one("core-starting", link(LinkState::Starting, None, None), vec![]),
             one("core-replacing", up.clone(), vec![up.clone(), link(LinkState::Starting, None, None)]),
@@ -771,7 +798,8 @@ pub fn scenes() -> Vec<Scene> {
             term("term-exited", TermDemo::Exited),
             term("term-waiting", TermDemo::Waiting),
             chats("chats-1", chats_state(1, true)),
-            chats("chats-targets", chats_state(2, true)),
+            chats("chats-targets", chats_state(1, true)),
+            empty_target,
             chats("chats-2", chats_state(2, true)),
             overflow,
             chats("chats-3", chats_state(3, true)),

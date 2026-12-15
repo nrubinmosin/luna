@@ -312,14 +312,16 @@ function Invoke-AcceptanceChats {
     Expect-Drive 'links' "This PC Up, $name Up board ThisPc"
     Record-Acceptance 'simultaneousUiLinks'
     Expect-Drive 'dump' 'chats 0 folders 0'
-    foreach ($marker in $markers) {
-        Expect-Drive "term-marker $marker" "term-marker $([regex]::Escape($marker)) present false"
-    }
-    foreach ($chat in $chats) {
-        $marker = "LUNA-FAKE-REPAINT $($chat.id)"
-        Expect-Drive "term-visible $marker" "term-visible $([regex]::Escape($marker)) present false"
-    }
-    Drive @("board-target $name")
+    # A native pane joins both live guest panes. Input and the exit go
+    # to that pane alone, with both guests' scrollback still on the board.
+    Start-Chat $nativeWork 1
+    Until 'native fake on the mixed board' { @(Native-Fakes).Count -eq 1 }
+    Expect-Drive 'dump' 'layout 3 .*active pane 3 chats 1 folders 1'
+    foreach ($marker in $markers) { Check-Marker $marker -History }
+    Drive @('focus 3', 'text exit', 'keys enter')
+    Until 'native fake to exit' { @(Native-Fakes).Count -eq 0 }
+    Drive @('unseat 3', "board-target $name")
+    Record-Acceptance 'mixedBoardNativeAndGuestPanes'
     Expect-Drive 'links' "This PC Up, $name Up"
     Expect-Drive 'dump' "$seats.*chats 2 folders 1"
     $again = (Driver @('status', $entry.record.id)).welcome
@@ -328,16 +330,16 @@ function Invoke-AcceptanceChats {
     for ($i = 0; $i -lt 2; $i++) {
         if ($reattached[$i].pid -ne $chats[$i].pid -or $reattached[$i].id -cne $chats[$i].id -or
             (Observe @{ op = 'inspect'; id = $chats[$i].id; marker = '' }).conversation -cne $conversations[$i]) {
-            throw 'A PTY process or conversation changed during reattachment'
+            throw 'A PTY process or conversation changed while using the native pane'
         }
         Check-Repaint $chats[$i].id
         Check-Marker $markers[$i] -History
         Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
     }
-    Record-Acceptance 'scrollbackAfterTargetSwitch' $markers
+    Record-Acceptance 'scrollbackAfterNativePane' $markers
     if ((@(Get-GuestControlProcess) -join ',') -cne $controlProcess) { throw 'The UI reconnect replaced guest control' }
     Record-Acceptance 'persistentControlRelay' $controlProcess
-    Record-Acceptance 'isolatedTargetAndRepaintedLiveSessions' @{ pid = $again.pid; started = $again.started }
+    Record-Acceptance 'mixedBoardAndRepaintedLiveSessions' @{ pid = $again.pid; started = $again.started }
     $chats
 }
 

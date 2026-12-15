@@ -1,9 +1,13 @@
 # The window and panes
 
 Luna stays connected to **This PC** and all running Docker environments.
-Use the sidebar to show a target's board. A disconnected guest link does
-not mean its sessions stopped. Only This PC can open files on the desktop,
+A single board can hold panes from several targets. A disconnected
+environment can still have running sessions. Only This PC can open files on the desktop,
 install app updates or control power.
+
+Notices above the board name the target they belong to. If Luna cannot
+read an environment's chat list, restore the file and click **Retry**
+on that line. You can do this while working in another pane.
 
 Luna's native window has a sidebar of chats, a board of terminal panes and a
 status bar. The title bar holds the board controls, Menu and the theme switch. Drag it
@@ -156,6 +160,19 @@ that is not a window's place is put aside as
 cannot be read at all is left alone and the window's place not saved that
 run.
 
+**Shared boards.** The five boards and their dividers belong to the
+window. Open a chat from any target in the sidebar. If it opens over the
+board, use **To board** to give it a pane. Switching focus leaves the
+other terminals running. Stopping an environment leaves its places on
+the board. Removing the environment clears just its places in every layout.
+
+On the first start with saved layouts for separate targets, Luna combines
+them board by board. It keeps existing positions and divider sizes where
+they conflict, then fills free places. Chats that do not fit remain in the
+sidebar. An empty window can inherit an environment's layout and focus.
+Older versions ignore environment panes and can lose their positions if
+they save the board again.
+
 **Title bar.** Five fixed boards, I to V (the 0.19 window's groups, no more
 added or removed), the layouts 1 to 4 (panes), **Clear board** (empties the
 board's panes and evens out its dividers, every chat stays listed), **Auto-tile** (on: a new chat with
@@ -243,7 +260,7 @@ peek whatever has the keyboard. The peek's top line says which it is now.
 | Ctrl+1..4 | the keyboard into that pane; with one pane, that chat of the list |
 | Alt+1..4 | hold the chat in that pane up over the board (the peek); the same key again puts it back |
 | Ctrl+Shift+W | the next chat waiting for you |
-| Ctrl+Tab | the next board with chats in its sidebar, wrapping from V to I. Chats in folded folders count. If no other board has chats, stay on the current board. Ctrl+Shift+Tab is Claude Code's. |
+| Ctrl+Tab | the next board with chats on any target, wrapping from V to I. Chats in folded folders count. If no other board has chats, stay on the current board. Ctrl+Shift+Tab is Claude Code's. |
 | Esc | close a menu, a rename, or a peek whose terminal you have not clicked or typed in; otherwise it goes to the CLI |
 | Shift+Esc | close the peek |
 | Ctrl+= or Ctrl++ / Ctrl+- / Ctrl+0 (Cmd on macOS) | window scale a step up / a step down / back to 100% |
@@ -277,9 +294,10 @@ and the CLIs' chips gather under a **...** button.
   the count is positive. A chat counts as background when its turn has ended
   and its CLI still has a background job running. The counts follow the core:
   a session whose state is unknown (such as a shell with no hooks) counts as
-  working, as it keeps the PC awake. While the core is disconnected, the
-  visible counts show zero. When there are waiting chats, click **waiting**
-  or press Ctrl+Shift+W to go to the next one.
+  working, as it keeps the PC awake. **Waiting** counts chats across all
+  connected targets. Click it or press Ctrl+Shift+W to go to the next one,
+  even on another target. The other chat counts follow the focused target
+  and show zero while it is disconnected.
 - **Helpers**: the aqua **N helpers** pill counts the helpers with a turn
   running and opens the list for all chats. The yellow **waiting for you**
   pill appears when a helper needs an answer or permission. Click it to

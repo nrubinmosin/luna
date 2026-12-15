@@ -1,13 +1,22 @@
 # Chats
 
-The sidebar lists chats from **This PC** and connected environments.
-Click a chat to show its board, or click the target name to work there
-before you have any chats. **New chat**, quick chat and Accounts use
-that board's target. Matching chat IDs or account names on different
-targets are separate. Changing boards leaves the other sessions running.
+A board can show chats from **This PC** and Docker environments side by
+side. When you have more than one target, each pane shows the target name
+before the chat title. Click a pane to work in that target. **New chat**,
+quick chat and **Accounts** follow the focused pane. With no target in
+focus they use **This PC**. If the window is still loading a saved
+environment pane, wait for that target or select a connected pane.
+If quick chat opens a dialog after you switch panes, the dialog still
+uses the folder and accounts of the target where you started it.
+
+To start your first chat on a target, click its name in the sidebar. If
+there is no pane for it on the board yet, Luna opens an empty pane over
+the board. Choose **New chat** or **Accounts** there. Press **Esc** to go
+back. Each target has its own chats and accounts, even when names match.
 
 If a target becomes unavailable, its listed chats stay visible. Its
-panes block input until the connection returns. Other targets keep working.
+panes block input until the connection returns. Typing in a disconnected
+pane never sends text to a neighboring chat. Other targets keep working.
 
 When a pane reconnects to a running chat, you can scroll back through up
 to 5,000 lines of earlier output still in the core's buffer. The CLI can

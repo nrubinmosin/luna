@@ -84,6 +84,10 @@ pub struct AccountsPanel {
 }
 
 impl AccountsPanel {
+    pub(crate) fn belongs_to(&self, models: &Models) -> bool {
+        self.models.workspace == models.workspace
+    }
+
     pub fn new(models: Models, layer: WeakEntity<PanelLayer>, window: &mut Window, cx: &mut Context<Self>) -> AccountsPanel {
         let add_name = cx.new(|cx| InputState::new(window, cx).placeholder("Account name, e.g. work"));
         let subs = vec![

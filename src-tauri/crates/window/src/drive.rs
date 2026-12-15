@@ -10,7 +10,7 @@
 //! - `keys ctrl-c enter shift-pageup`: keystrokes, in gpui's notation.
 //! - `text some words`: each character typed.
 //! - `links`: the UI links and current board target in the log.
-//! - `board-target this-pc` or `board-target work`: show that target's board.
+//! - `board-target this-pc` or `board-target work`: focus that target on the board.
 //! - `focus 2`: the keyboard into the terminal of the board's second pane.
 //! - `row 3`: a click on the third chat of the list (the numbers Ctrl+digit
 //!   counts by), as on its row.
@@ -118,7 +118,7 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
             "board-target" => {
                 let name = if rest == "this-pc" { "This PC" } else { rest };
                 if let Some((_, models)) = cx.global::<crate::Targets>().0.iter().find(|(n, _)| n == name).cloned() {
-                    crate::focus_board(models, None, window, cx);
+                    crate::focus_target(models, None, window, cx);
                 }
             }
             "links" => {
@@ -148,38 +148,46 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     "window"
                 };
                 let nums: Vec<usize> = rest.split_whitespace().filter_map(|n| n.parse().ok()).collect();
-                let listed = |ws: &crate::workspace::Workspace, n: usize| ws.state.numbered(ws.state.board).get(n.wrapping_sub(1)).cloned();
-                ws.update(cx, |w, cx| match (verb, nums.as_slice()) {
+                let owner = crate::workspace::preferences(&ws, cx);
+                let catalog = ws.read(cx);
+                let listed = catalog.state.numbered(owner.read(cx).state.board);
+                let listed = |n: usize| listed.get(n.wrapping_sub(1)).cloned();
+                let target = view.read(cx).target();
+                let chats = catalog.state.chats().count();
+                let folders = catalog.state.folders.len();
+                let statuses = catalog.state.chats().map(|c| c.status.word()).collect::<Vec<_>>();
+                let editing = if verb == "row" { ws } else { owner };
+                editing.update(cx, |w, cx| match (verb, nums.as_slice()) {
                     ("row", [n]) => {
-                        if let Some(id) = listed(w, *n) {
+                        if let Some(id) = listed(*n) {
                             w.show_chat(&id, cx);
                         }
                     }
                     ("put", [pane, n]) => {
-                        if let Some(id) = listed(w, *n) {
-                            w.put(pane.wrapping_sub(1), &id, cx);
+                        if let Some(id) = listed(*n) {
+                            w.put(pane.wrapping_sub(1), crate::state::Place::new(&target, &id), cx);
                         }
                     }
                     ("swap", [a, b]) => w.swap(a.wrapping_sub(1), b.wrapping_sub(1), cx),
                     ("unseat", [pane]) => w.unseat(pane.wrapping_sub(1), cx),
                     ("toboard", []) => {
-                        if let Some(id) = w.state.peeked_chat().map(str::to_owned) {
+                        if let Some(id) = w.state.peeked_chat().cloned() {
                             w.to_board(&id, cx);
                         }
                     }
                     ("dump", []) => {
                         let s = &w.state;
-                        let seats: Vec<Option<&str>> = (0..s.layout()).map(|i| s.seat(i)).collect();
+                        let seats: Vec<Option<&str>> = (0..s.layout()).map(|i| s.seat(i).map(|p| p.id())).collect();
                         log::warn!(
                             "drive: board {} layout {} seats {:?} peek {:?} keyboard {keyboard} active pane {} chats {} folders {} statuses {:?}",
                             s.board + 1,
                             s.layout(),
                             seats,
-                            s.peeked_chat(),
+                            s.peeked_chat().map(|p| p.id()),
                             s.active_pane + 1,
-                            s.chats().count(),
-                            s.folders.len(),
-                            s.chats().map(|c| c.status.word()).collect::<Vec<_>>()
+                            chats,
+                            folders,
+                            statuses
                         );
                     }
                     _ => log::warn!("drive: {line}: not understood"),

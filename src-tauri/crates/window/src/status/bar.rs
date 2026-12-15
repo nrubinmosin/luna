@@ -53,6 +53,12 @@ enum More {
 impl StatusBar {
     pub fn new(models: Models, cx: &mut Context<Self>) -> StatusBar {
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&models.shell, |_, _, _: &crate::TargetsChanged, cx| {
+            if cx.global::<crate::Targets>().0.len() > 1 {
+                cx.notify();
+            }
+        })
+        .detach();
         let vitals = models.status.clone();
         cx.observe(&vitals, |_, _, cx| cx.notify()).detach();
         StatusBar { models, vitals, renders: 0, more: None }
@@ -144,7 +150,8 @@ impl Render for StatusBar {
         crate::dialogs::openers_of(crate::dialogs::STATUS, cx);
         let p = self.models.shell.read(cx).palette();
         let v = self.vitals.read(cx);
-        let counts = v.counts();
+        let mut counts = v.counts();
+        counts.waiting = self.models.workspace.read(cx).waiting(cx).len();
         let now = v.now_ms();
         let seams = self.models.workspace.read(cx).seams.clone();
         let vitals = self.vitals.clone();

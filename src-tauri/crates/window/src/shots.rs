@@ -231,8 +231,12 @@ async fn show(scene: &Scene, opened: &Opened, scale: Option<u16>, cx: &mut Async
     }
     let Some(demo) = scene.terminal else {
         let shown = cx.update(|cx| models.workspace.read(cx).state.shown());
-        for id in shown {
-            host.output(&id, demo::term_output(TermDemo::Selection).as_bytes());
+        for place in shown {
+            if let Some(id) = place.local() {
+                host.output(id, demo::term_output(TermDemo::Selection).as_bytes());
+            } else if let Some(guest) = host.guest.get() {
+                guest.output(place.id(), b"> Run the parser tests\r\n\r\nWorking in /work/parser\r\n12 tests passed.\r\n\r\n> ");
+            }
         }
         return;
     };

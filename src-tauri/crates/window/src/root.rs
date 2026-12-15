@@ -8,7 +8,7 @@
 //! its scale (scale.rs) is applied from here as it changes.
 
 use crate::banner::Banner;
-use crate::board::{Board, Panes};
+use crate::board::Board;
 use crate::dialogs::DialogLayer;
 use crate::font::FAMILY;
 use crate::identity::Target;
@@ -30,7 +30,7 @@ use gpui::{
 
 pub struct LunaWindow {
     models: Models,
-    pub(crate) hidden: std::collections::HashMap<Target, Panes>,
+    primary: Models,
     pub(crate) title_bar: Entity<TitleBar>,
     pub(crate) banner: Entity<Banner>,
     pub(crate) sidebar: Entity<Sidebar>,
@@ -55,11 +55,11 @@ pub fn is_dark(appearance: WindowAppearance) -> bool {
 impl LunaWindow {
     pub fn new(models: Models, window: &mut Window, cx: &mut Context<Self>) -> LunaWindow {
         let dialogs = cx.new(|cx| DialogLayer::new(models.clone(), window, cx));
-        Self::with_dialogs(models, dialogs, window, cx)
-    }
-
-    fn with_dialogs(models: Models, dialogs: Entity<DialogLayer>, window: &mut Window, cx: &mut Context<Self>) -> LunaWindow {
-        let mut attachment = vec![cx.observe(&models.shell, |_, _, cx| cx.notify()), cx.observe(&models.workspace, |_, _, cx| cx.notify())];
+        let mut attachment = vec![
+            cx.observe(&models.shell, |_, _, cx| cx.notify()),
+            cx.subscribe(&models.shell, |this, _, _: &crate::TargetsChanged, cx| this.follow_focus(cx)),
+            cx.observe(&models.workspace, |this, _, cx| this.follow_focus(cx)),
+        ];
         if dialogs.read(cx).shown().is_none() {
             window.focus(&models.home, cx);
         }
@@ -90,7 +90,7 @@ impl LunaWindow {
             }
         }));
         let mut this = LunaWindow {
-            hidden: Default::default(),
+            primary: models.clone(),
             title_bar: cx.new(|cx| TitleBar::new(models.clone(), cx)),
             banner: cx.new(|cx| Banner::new(models.clone(), cx)),
             sidebar: cx.new(|cx| Sidebar::new(models.clone(), cx)),
@@ -104,27 +104,32 @@ impl LunaWindow {
             #[cfg(feature = "shots")]
             gallery: false,
         };
+        this.follow_focus(cx);
         this.rescale(window, cx);
         this
     }
 
+    #[cfg(any(test, luna_test))]
     pub(crate) fn target(&self) -> Target {
         self.models.host.binding().target
     }
 
-    pub(crate) fn focus_board(&mut self, models: Models, window: &mut Window, cx: &mut Context<Self>) {
-        let keeper = self.title_bar.read(cx).keeper.clone();
-        let mut hidden = std::mem::take(&mut self.hidden);
-        if self.models.host.attachment_current() {
-            hidden.insert(self.target(), self.board.update(cx, |b, cx| b.take_panes(cx)));
+    /// Only the surrounding controls follow the focused pane. The board,
+    /// its terminals, open dialogs and panels retain their own models.
+    fn follow_focus(&mut self, cx: &mut Context<Self>) {
+        let Some(models) = crate::focused_models(cx) else {
+            cx.notify();
+            return;
+        };
+        if models.workspace != self.models.workspace {
+            self.dialogs.update(cx, |layer, cx| layer.focus_target(models.clone(), cx));
+            self.panels.update(cx, |layer, _| layer.focus_target(models.clone()));
+            self.sidebar = cx.new(|cx| Sidebar::new(models.clone(), cx));
+            self.banner = cx.new(|cx| Banner::new(models.clone(), cx));
+            self.orphans = cx.new(|cx| OrphanLine::new(models.clone(), cx));
+            self.status_bar = cx.new(|cx| StatusBar::new(models.clone(), cx));
+            self.models = models;
         }
-        self.dialogs.update(cx, |layer, cx| layer.focus_board(models.clone(), cx));
-        *self = Self::with_dialogs(models, self.dialogs.clone(), window, cx);
-        if let Some(panes) = hidden.remove(&self.target()) {
-            self.board.update(cx, |b, cx| b.put_panes(panes, cx));
-        }
-        self.hidden = hidden;
-        self.title_bar.update(cx, |bar, _| bar.keeper = keeper);
         cx.notify();
     }
 
@@ -150,7 +155,7 @@ impl LunaWindow {
 
     /// Alt+digit: a key that means nothing here goes on to the terminal.
     fn peek(&mut self, n: usize, cx: &mut Context<Self>) {
-        if !self.models.workspace.update(cx, |w, cx| w.peek_pane(n, cx)) {
+        if !self.primary.workspace.update(cx, |w, cx| w.peek_pane(n, cx)) {
             cx.propagate();
         }
     }
@@ -171,12 +176,12 @@ impl LunaWindow {
     }
 
     fn layout(&mut self, n: usize, cx: &mut Context<Self>) {
-        self.models.workspace.update(cx, |w, cx| w.set_layout(n, cx));
+        self.primary.workspace.update(cx, |w, cx| w.set_layout(n, cx));
     }
 
     /// Ctrl+digit: a key that means nothing here goes on to the terminal.
     fn digit(&mut self, n: usize, cx: &mut Context<Self>) {
-        if !self.models.workspace.update(cx, |w, cx| w.digit(n, cx)) {
+        if !self.primary.workspace.update(cx, |w, cx| w.digit(n, cx)) {
             cx.propagate();
         }
     }
@@ -203,7 +208,7 @@ impl LunaWindow {
             return;
         }
         let terminal = self.board.read(cx).terminal_has_keyboard(window, cx);
-        if (force || !terminal) && self.models.workspace.update(cx, |w, cx| w.close_peek(cx)) {
+        if (force || !terminal) && self.primary.workspace.update(cx, |w, cx| w.close_peek(cx)) {
             return;
         }
         cx.propagate();
@@ -222,7 +227,8 @@ impl LunaWindow {
     }
 
     fn seam(&mut self, quick: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let seams = self.models.workspace.read(cx).seams.clone();
+        let Some(models) = crate::focused_models(cx) else { return };
+        let seams = models.workspace.read(cx).seams.clone();
         match if quick { seams.quick_chat } else { seams.new_chat } {
             Some(seam) => seam(window, cx),
             None if quick => log::warn!("quick chat: not in this build yet"),
@@ -235,8 +241,8 @@ impl Render for LunaWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.models.shell.read(cx).palette();
         let ws = self.models.workspace.read(cx);
-        let notices = ws.notices();
-        let side = self.sidebar.read(cx).reserved_width(ws.state.sidebar.pinned);
+        let targets = &cx.global::<crate::Targets>().0;
+        let side = self.sidebar.read(cx).reserved_width(ws.boards(cx).sidebar.pinned);
         // Laid out at these sizes rather than measured: a cached view needs
         // a definite size.
         let bar = StyleRefinement::default().w_full().h(title_bar::height()).flex_none();
@@ -244,8 +250,14 @@ impl Render for LunaWindow {
         let board = StyleRefinement::default().h_full().flex_1().min_w_0();
         let status = StyleRefinement::default().w_full().h(status::height()).flex_none();
         let controls = &self.title_bar.read(cx).controls;
-        let frosted = ws.prefs().frosted_title_bar && self.models.host.supports_frosted_title_bar();
-        let notices: Vec<_> = notices.into_iter().map(|n| notice(&p, &self.models, n)).collect();
+        let frosted = self.primary.workspace.read(cx).prefs().frosted_title_bar && self.primary.host.supports_frosted_title_bar();
+        let mut notices = Vec::new();
+        for (name, models) in targets {
+            for n in models.workspace.read(cx).notices() {
+                notices.push(notice(&p, models, name, n));
+            }
+        }
+        let unavailable = crate::focused_models(cx).is_none();
         // GPUI paints a div's border after its children. Finish the frame
         // together with the main content, then paint overlays above both.
         let body = div()
@@ -258,8 +270,20 @@ impl Render for LunaWindow {
             .border_color(p.raise)
             .child(self.title_bar.clone().cached(bar))
             // Uncached: the bar's control areas, in every frame (title_bar.rs).
-            .child(title_bar::ControlAreas { controls: controls.clone(), host: self.models.host.clone(), frosted })
+            .child(title_bar::ControlAreas { controls: controls.clone(), host: self.primary.host.clone(), frosted })
             .child(self.banner.clone())
+            .when(unavailable, |body| {
+                body.child(
+                    div()
+                        .id("target-unavailable")
+                        .selector(|| "target-unavailable".into())
+                        .px(u(6.))
+                        .py(u(3.))
+                        .bg(crate::kit::bar(p.attention))
+                        .text_color(p.on_status)
+                        .child("Focused environment unavailable. Select a connected pane to use New chat or Accounts."),
+                )
+            })
             .children(notices)
             .child(
                 div()
@@ -296,8 +320,9 @@ impl Render for LunaWindow {
                     crate::kit::tab_controls(event, window, cx);
                 }
             }))
-            .on_modifiers_changed(cx.listener(|this, _, window, cx| {
-                for pane in this.models.all_panes() {
+            .on_modifiers_changed(cx.listener(|_, _, window, cx| {
+                let panes = cx.global::<crate::Targets>().0.iter().flat_map(|(_, m)| m.all_panes()).collect::<Vec<_>>();
+                for pane in panes {
                     pane.update(cx, |pane, cx| pane.link_pointer_changed(window, cx));
                 }
             }))
@@ -319,7 +344,7 @@ impl Render for LunaWindow {
             .on_action(cx.listener(|this, _: &keys::ZoomOut, _, cx| this.zoom(Some(false), cx)))
             .on_action(cx.listener(|this, _: &keys::ZoomReset, _, cx| this.zoom(None, cx)))
             .on_action(cx.listener(|this, _: &keys::NextWaiting, _, cx| this.models.workspace.update(cx, |w, cx| w.next_waiting(cx))))
-            .on_action(cx.listener(|this, _: &keys::NextBoard, _, cx| this.models.workspace.update(cx, |w, cx| w.next_board(cx))))
+            .on_action(cx.listener(|this, _: &keys::NextBoard, _, cx| this.primary.workspace.update(cx, |w, cx| w.next_board(cx))))
             .on_action(cx.listener(|this, _: &keys::FocusPaneControls, window, cx| {
                 if this.panels.read(cx).shown().is_none() && this.dialogs.read(cx).shown().is_none() {
                     window.focus_next(cx);
@@ -364,13 +389,18 @@ impl Render for LunaWindow {
 
 /// One notice's line: its words, and Retry, OK, Quit anyway and its own
 /// choices where it offers them.
-fn notice(p: &crate::theme::Palette, models: &Models, n: StateNotice) -> gpui::Stateful<gpui::Div> {
+fn notice(p: &crate::theme::Palette, models: &Models, name: &str, n: StateNotice) -> gpui::Stateful<gpui::Div> {
     let key = n.key;
+    let id = match models.host.binding().target {
+        Target::ThisPc => format!("{key}-notice"),
+        Target::Docker(id) => format!("{}-{key}-notice", id.as_str()),
+    };
     let action = |what: &'static str, label: &'static str| {
         let ws = models.workspace.clone();
+        let button = format!("{id}-{what}");
         div()
-            .id(SharedString::from(format!("{key}-notice-{what}")))
-            .selector(move || format!("{key}-notice-{what}"))
+            .id(SharedString::from(button.clone()))
+            .selector(move || button.clone())
             .on_click(move |_, _, cx| {
                 ws.update(cx, |w, cx| match what {
                     "retry" => w.retry(key, cx),
@@ -382,8 +412,11 @@ fn notice(p: &crate::theme::Palette, models: &Models, n: StateNotice) -> gpui::S
             .child(face(p, label))
     };
     div()
-        .id(SharedString::from(format!("{key}-notice")))
-        .selector(move || format!("{key}-notice"))
+        .id(SharedString::from(id.clone()))
+        .selector({
+            let id = id.clone();
+            move || id.clone()
+        })
         .flex()
         .flex_none()
         .items_center()
@@ -392,7 +425,7 @@ fn notice(p: &crate::theme::Palette, models: &Models, n: StateNotice) -> gpui::S
         .py(u(3.))
         .bg(crate::kit::bar(p.attention))
         .text_color(p.on_status)
-        .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(n.text))
+        .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(format!("{name} · {}", n.text)))
         .children(n.retry.then(|| action("retry", "Retry")))
         .children(n.ok.then(|| action("ok", "OK")))
         .children(n.quit_anyway.then(|| action("quit", "Quit anyway")))

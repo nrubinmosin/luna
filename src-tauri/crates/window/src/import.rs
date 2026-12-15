@@ -327,7 +327,7 @@ fn board(g: &Value) -> Board {
     for (n, slots) in slots.iter_mut().enumerate() {
         let stored = g.get("boards").and_then(|b| b.get((n + 1).to_string())).and_then(Value::as_array);
         for (i, s) in stored.into_iter().flatten().take(4).enumerate() {
-            slots[i] = s.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+            slots[i] = s.as_str().filter(|s| !s.is_empty()).map(Into::into);
         }
     }
     // The dividers start even: the import lets 0.19's go.
@@ -404,7 +404,7 @@ mod tests {
         assert_eq!(state.find("c-far").unwrap().board, 4);
         // Group I's panes, layout 2; a pane naming a chat not listed is empty.
         assert_eq!(state.boards[0].layout, 2);
-        assert_eq!(state.boards[0].live()[..2], [Some("c-parser".to_string()), Some("c-codex".to_string())]);
+        assert_eq!(state.boards[0].live()[..2], [Some("c-parser".into()), Some("c-codex".into())]);
         assert_eq!(state.boards[1].live()[0], None, "c-gone is not listed");
         assert_eq!(state.board, 0);
         assert!(!state.auto_tile);

@@ -253,7 +253,7 @@ fn changing_boards_keeps_open_dialogs_and_reserves_questions_per_target(cx: &mut
     d.mailbox.event(crate::event::DOCKER_GUARD_ASK, ask);
     d.settle();
     let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
-    d.cx.update(|window, cx| d.view.update(cx, |v, cx| v.focus_board(models, window, cx)));
+    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
     d.settle();
     assert_eq!(d.name(), Some("new-chat"));
     assert_eq!(d.view.read_with(d.cx, |v, cx| v.dialogs.read(cx).docker_asks.len()), 33);
@@ -327,7 +327,7 @@ fn create_makes_the_chat_through_the_one_path_and_remembers_where(cx: &mut TestA
     // The check at creation names the flag the CLI is given.
     assert_eq!(d.calls(cmd::CHAT_FOLDER_CHECK).last(), Some(&json!({ "folder": "C:\\work\\parser", "worktree": true })));
     // Seated where it will be seen, and the folder and account kept.
-    assert!(state.shown().contains(&chat.id));
+    assert!(state.shown().contains(&chat.id.clone().into()));
     assert_eq!(state.new_chat.last_folder.as_deref(), Some("C:\\work\\parser"));
     // No trust was written: it was never asked for.
     assert!(d.calls(cmd::CLAUDE_TRUST_FOLDER).is_empty());
@@ -1104,6 +1104,48 @@ fn a_quick_chat_in_git_takes_the_saved_worktree_start(cx: &mut TestAppContext) {
     assert_eq!(last_check["worktree"], json!(true));
 }
 
+#[gpui::test]
+fn quick_fallback_keeps_the_catalog_that_checked_trust(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |host| host.defer(cmd::CLAUDE_FOLDER_TRUSTED));
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+    guest.answer(crate::cmd::LIST_ACCOUNTS, json!([]));
+    d.mailbox.attachment(1, "guest".into(), guest.clone());
+    d.settle();
+    d.cx.dispatch_action(crate::keys::QuickChat);
+    d.settle();
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
+    d.settle();
+    assert_eq!(d.state().focus_target(), Some(guest.binding().target));
+    assert!(d.host.resolve(cmd::CLAUDE_FOLDER_TRUSTED, Ok(json!(false))));
+    d.settle();
+    let Some(Dialog::NewChat(dialog)) = d.dialog() else { panic!("no fallback") };
+    assert!(dialog.read_with(d.cx, |v, cx| !v.accounts(cx).is_empty()));
+    assert!(guest.calls_of(cmd::CLAUDE_FOLDER_TRUSTED).is_empty());
+}
+
+#[gpui::test]
+fn saved_guest_focus_without_models_blocks_both_new_chat_commands(cx: &mut TestAppContext) {
+    let mut saved = crate::demo::chats_state(1, true);
+    let target = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+    saved.boards[0].slots[0][0] = Some(crate::state::Place::new(&target, "c-parser"));
+    let mut d = open_as(cx, |host| host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&saved)));
+    assert_eq!(d.state().focus_target(), Some(target));
+    #[cfg(debug_assertions)]
+    assert!(d.drawn("target-unavailable"));
+    d.cx.dispatch_action(crate::keys::NewChat);
+    d.settle();
+    assert_eq!(d.name(), None);
+    d.cx.dispatch_action(crate::keys::QuickChat);
+    d.settle();
+    assert_eq!(d.name(), None);
+    assert!(d.calls(cmd::CLAUDE_FOLDER_TRUSTED).is_empty());
+    assert_eq!(chat_ids(&d.state()), chat_ids(&saved));
+}
+
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn the_quick_chat_leaves_trust_to_the_dialog(cx: &mut TestAppContext) {
@@ -1499,7 +1541,7 @@ fn a_popover_whose_badge_went_stands_in_the_corner(cx: &mut TestAppContext) {
     let badge = d.cx.debug_bounds("pane-1-helpers").expect("the badge");
     let frame = d.cx.debug_bounds("helpers").expect("the popover");
     assert!(frame.top() > badge.bottom() && frame.top() <= badge.bottom() + px(8.), "under the badge: {frame:?} {badge:?}");
-    let noted = super::pane_opener("pane-1", "c-parser");
+    let noted = super::pane_opener("pane-1", &"c-parser".into());
     assert!(super::opener_noted(&noted));
     let corner = |d: &mut D<'_>| {
         let window = d.cx.update(|window, _| window.viewport_size());
@@ -1643,7 +1685,7 @@ fn a_helper_opened_as_a_chat_is_the_persons_for_good(cx: &mut TestAppContext) {
     );
     // The core is told the row is made, and then it is seated.
     assert_eq!(d.calls(cmd::BACKGROUND_PROMOTED), vec![json!({ "id": "h-done", "error": null })]);
-    assert!(state.shown().contains(&"h-done".to_owned()));
+    assert!(state.shown().contains(&"h-done".into()));
     // A helper that is not a person's own is never remembered as their last choice.
     assert_ne!(state.new_chat.last_account.as_ref().map(|a| a.name.as_str()), Some("personal"));
 }
@@ -1750,7 +1792,7 @@ fn openings_left_unsettled_are_settled_as_the_window_starts(cx: &mut TestAppCont
     assert!(told.contains(&json!({ "id": "h-done", "error": null })));
     assert!(told.contains(&json!({ "id": "h-half", "error": "the window that was opening it as a chat went away" })));
     let state = d.state();
-    assert!(state.find("h-done").is_some() && state.shown().contains(&"h-done".to_owned()), "seated once the core let go");
+    assert!(state.find("h-done").is_some() && state.shown().contains(&"h-done".into()), "seated once the core let go");
 }
 
 /// A row made for an opening the core has given up since (the helper back
@@ -1795,7 +1837,7 @@ fn an_opening_the_core_never_answered_is_settled_by_the_next_core(cx: &mut TestA
     let tries = d.calls(cmd::BACKGROUND_PROMOTED).len();
     assert_eq!(tries, 9, "every try of SETTLE_RETRY");
     let state = d.state();
-    assert!(state.find("h-done").is_some() && !state.shown().contains(&"h-done".to_owned()), "kept, listed and not seated");
+    assert!(state.find("h-done").is_some() && !state.shown().contains(&"h-done".into()), "kept, listed and not seated");
     assert!(!d.models.workspace.read_with(d.cx, |w, _| w.is_opening("h-done")));
     // The core back, still holding it: told now, and seated.
     d.host.fail(cmd::BACKGROUND_PROMOTED, None);
@@ -1803,7 +1845,7 @@ fn an_opening_the_core_never_answered_is_settled_by_the_next_core(cx: &mut TestA
     d.host.answer(cmd::BACKGROUND_HELPERS, helpers_opening());
     new_core(&mut d, 2);
     assert_eq!(d.calls(cmd::BACKGROUND_PROMOTED)[tries], json!({ "id": "h-done", "error": null }));
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 /// While this window is opening a helper, a core coming up settles nothing
@@ -1829,7 +1871,7 @@ fn a_core_coming_up_leaves_an_opening_under_way_to_it(cx: &mut TestAppContext) {
     assert_eq!(told.iter().filter(|t| t["id"] == "h-done").count(), 1, "{told:?}");
     assert!(d.host.resolve(cmd::BACKGROUND_PROMOTED, Ok(json!(true))));
     d.settle();
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 fn promote_h_done(host: &FakeHost) {
@@ -1880,7 +1922,7 @@ fn promotion_does_not_settle_on_the_replacement_relay_after_its_write(cx: &mut T
     assert!(d.host.resolve(crate::cmd::FLUSH_WINDOW_STATE, Ok(json!({ "seq": seq }))));
     d.settle();
     assert!(d.calls(cmd::BACKGROUND_PROMOTED).is_empty());
-    assert!(!d.state().shown().contains(&"h-done".to_owned()));
+    assert!(!d.state().shown().contains(&"h-done".into()));
 }
 
 #[gpui::test]
@@ -1899,7 +1941,7 @@ fn promotion_does_not_retry_settlement_on_the_replacement_relay(cx: &mut TestApp
     d.cx.executor().advance_clock(std::time::Duration::from_secs(30));
     d.settle();
     assert_eq!(d.calls(cmd::BACKGROUND_PROMOTED).len(), 1);
-    assert!(!d.state().shown().contains(&"h-done".to_owned()));
+    assert!(!d.state().shown().contains(&"h-done".into()));
 }
 
 /// The core hears the row is made only once the host says the list holding
@@ -1920,7 +1962,7 @@ fn an_opening_is_said_made_only_once_its_row_is_written(cx: &mut TestAppContext)
     assert!(d.host.resolve(crate::cmd::FLUSH_WINDOW_STATE, Ok(json!({ "seq": seq }))));
     d.settle();
     assert_eq!(d.calls(cmd::BACKGROUND_PROMOTED), vec![json!({ "id": "h-done", "error": null })]);
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 #[gpui::test]
@@ -2058,7 +2100,7 @@ fn delete_closes_the_dialog_and_unlists_the_chat_before_the_core_answers(cx: &mu
     assert!(!d.drawn("row-c-parser"));
     let state = d.state();
     assert!(state.find("c-parser").is_none());
-    assert!(state.boards.iter().flat_map(|b| b.slots.iter().flatten().flatten()).all(|id| id != "c-parser"));
+    assert!(state.boards.iter().flat_map(|b| b.slots.iter().flatten().flatten()).all(|id| id.local() != Some("c-parser")));
     assert_eq!(d.calls(cmd::DELETE_SESSION), vec![json!({ "id": "c-parser" })]);
     assert_eq!(d.models.workspace.read_with(d.cx, |w, _| w.admitted_for_tests()), 1);
     let names = || d.calls(crate::host::cmd::CHAT_NAMES);
@@ -2304,7 +2346,7 @@ fn openings_held_off_by_an_update_are_settled_when_it_is_called_off(cx: &mut Tes
     d.models.workspace.update(d.cx, |w, cx| w.thaw(cx));
     d.settle();
     assert!(d.calls(cmd::BACKGROUND_PROMOTED).contains(&json!({ "id": "h-done", "error": null })));
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 /// A row every word of whose opening went unanswered, the core up all the
@@ -2319,12 +2361,12 @@ fn an_unsettled_row_is_settled_by_a_later_list(cx: &mut TestAppContext) {
     d.escape();
     d.cx.executor().advance_clock(std::time::Duration::from_secs(130));
     d.settle();
-    assert!(!d.state().shown().contains(&"h-done".to_owned()), "not yet");
+    assert!(!d.state().shown().contains(&"h-done".into()), "not yet");
     d.host.fail(cmd::BACKGROUND_PROMOTED, None);
     d.host.answer(cmd::BACKGROUND_PROMOTED, json!(true));
     assert!(d.mailbox.event(crate::host::event::HELPERS, helpers_opening()));
     d.settle();
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 /// Past VIEW_KEEP the oldest messages go; a reader away from the end keeps
@@ -2442,7 +2484,7 @@ fn a_settling_under_way_holds_the_updates_last_write(cx: &mut TestAppContext) {
     assert!(d.host.resolve(cmd::BACKGROUND_PROMOTED, Ok(json!(false))));
     d.settle();
     assert_eq!(admitted(&mut d), 0);
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 /// With the core quiet, the helpers popover's own looks settle what is
@@ -2456,12 +2498,12 @@ fn the_popovers_looks_settle_what_is_left_of_an_opening(cx: &mut TestAppContext)
     });
     d.cx.executor().advance_clock(std::time::Duration::from_secs(30));
     d.settle();
-    assert!(!d.state().shown().contains(&"h-done".to_owned()), "the start's tries went unanswered");
+    assert!(!d.state().shown().contains(&"h-done".into()), "the start's tries went unanswered");
     d.host.fail(cmd::BACKGROUND_PROMOTED, None);
     d.host.answer(cmd::BACKGROUND_PROMOTED, json!(true));
     d.cx.update(|window, cx| super::open_helpers(Some("c-parser"), window, cx));
     d.settle();
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 /// Until the core has listed its helpers, no chat is deleted: a row a window

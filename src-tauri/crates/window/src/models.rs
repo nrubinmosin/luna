@@ -194,15 +194,14 @@ impl Models {
     /// system's appearance as the window starts.
     pub fn new(host: Arc<dyn Host>, theme: ThemePref, system_dark: bool, cx: &mut App) -> Models {
         let shell = cx.new(|_| Shell { pref: theme, system_dark, cycled: false, active: true });
-        Self::with_shell(host, shell, cx)
+        Self::with_shell(host, shell, cx.focus_handle(), cx)
     }
 
-    pub(crate) fn with_shell(host: Arc<dyn Host>, shell: Entity<Shell>, cx: &mut App) -> Models {
+    pub(crate) fn with_shell(host: Arc<dyn Host>, shell: Entity<Shell>, home: gpui::FocusHandle, cx: &mut App) -> Models {
         let core = cx.new(|_| CoreLink { link: CoreState::default(), was_up: false, epoch: 0, last_up: None, left: false });
         let workspace = cx.new(|cx| Workspace::new(host.clone(), core.clone(), cx));
         let panes: Rc<RefCell<Vec<WeakEntity<TermPane>>>> = Rc::default();
         let status = cx.new(|cx| Vitals::new(host.clone(), workspace.clone(), core.clone(), panes.clone(), cx));
-        let home = cx.focus_handle();
         let viewer = cx.new(|cx| crate::viewer::Viewer::new(host.clone(), shell.clone(), workspace.clone(), home.clone(), cx));
         let to = shell.clone();
         cx.subscribe(&workspace, move |_, ThemeTaken(theme), cx| to.update(cx, |s, cx| s.take_imported(*theme, cx))).detach();
@@ -274,9 +273,6 @@ pub(crate) fn deliver(models: &Models, message: Message, cx: &mut App) {
             if current()
                 && let Some(scope) = crate::host::Attachment::for_event(&models.host, origin.as_ref())
             {
-                if origin.is_none() && name == crate::desktop::event::OPEN_CHAT {
-                    crate::show_native(models, None, cx);
-                }
                 if name == event::DOCKER_GUARD_ASK {
                     crate::dialogs::docker_ask(payload, scope, cx);
                 } else {
@@ -291,6 +287,7 @@ pub(crate) fn deliver(models: &Models, message: Message, cx: &mut App) {
         | Message::Latest(_)
         | Message::TrustedLatest(_)
         | Message::Attachment(..)
+        | Message::Registry(_)
         | Message::Removed(_)
         | Message::Local(..) => {}
     }

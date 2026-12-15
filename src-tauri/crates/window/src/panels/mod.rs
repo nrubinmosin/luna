@@ -225,10 +225,9 @@ pub mod event {
 pub(crate) fn on_event(models: &Models, name: &str, payload: &Value, cx: &mut App) {
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
     if name == event::ACCOUNT_HEALTH {
-        if layer.read(cx).models.workspace != models.workspace {
-            return;
-        }
-        if let Some(Open::Accounts(a)) = layer.read(cx).open.clone() {
+        if let Some(Open::Accounts(a)) = layer.read(cx).open.clone()
+            && a.read(cx).belongs_to(models)
+        {
             a.update(cx, |a, cx| a.reload_accounts(cx));
         }
         return;
@@ -443,6 +442,9 @@ struct Layer(gpui::WeakEntity<PanelLayer>);
 impl gpui::Global for Layer {}
 
 impl PanelLayer {
+    pub(crate) fn focus_target(&mut self, models: Models) {
+        self.models = models;
+    }
     pub fn new(models: Models, cx: &mut Context<Self>) -> PanelLayer {
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
         let layer = Layer(cx.weak_entity());
@@ -460,7 +462,10 @@ impl PanelLayer {
         if self.shown() == Some(panel) {
             return;
         }
-        let models = if matches!(panel, Panel::Settings | Panel::Library) {
+        let models = if panel == Panel::Accounts {
+            let Some(models) = crate::focused_models(cx) else { return };
+            models
+        } else if matches!(panel, Panel::Settings | Panel::Library) {
             crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap_or_else(|| self.models.clone())
         } else {
             self.models.clone()
@@ -471,7 +476,14 @@ impl PanelLayer {
             Panel::Settings => Open::Settings(cx.new(|cx| SettingsPanel::new(models, layer, window, cx))),
             Panel::Accounts => Open::Accounts(cx.new(|cx| AccountsPanel::new(models, layer, window, cx))),
             Panel::Properties => {
-                if let Some(id) = models.workspace.read(cx).state.active.clone() {
+                if let Some(id) = models
+                    .workspace
+                    .read(cx)
+                    .boards(cx)
+                    .home_chat()
+                    .filter(|p| p.target() == models.host.binding().target)
+                    .map(|p| p.id().to_owned())
+                {
                     self.open_properties(&id, window, cx);
                 }
                 return;
@@ -486,7 +498,10 @@ impl PanelLayer {
     }
 
     fn open_properties(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let models = self.models.clone();
+        self.properties_for(self.models.clone(), id, window, cx);
+    }
+
+    fn properties_for(&mut self, models: Models, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let layer = cx.weak_entity();
         self.open = Some(Open::Properties(cx.new(|cx| properties::PropertiesPanel::new(id, models, layer, cx))));
         self.focus.focus(window, cx);
@@ -534,6 +549,12 @@ impl PanelLayer {
 pub fn open(panel: Panel, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| l.open(panel, window, cx));
+    }
+}
+
+pub(crate) fn properties_from_pane(models: Models, id: &str, window: &mut Window, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |l, cx| l.properties_for(models, id, window, cx));
     }
 }
 

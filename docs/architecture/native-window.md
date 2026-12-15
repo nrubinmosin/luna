@@ -86,15 +86,20 @@ prepare a missing guest core. No automatic UI retry can start one.
 The inbox routes each frame by the receiving link's target. `Targets`
 keeps one `Models` per target with its own workspace, link, status,
 account and session polls, helper and worktree snapshots, pane routes
-and writer acknowledgments. They share the shell and inbox. The sidebar
-can focus a different board without moving any transport. The window
-keeps the outgoing board's visible panes and parsers, drops other cached
-panes and resumes the same ones on return. A disconnected pane waits for
-a live reader before restoring its backlog. Settings and
-Library use This PC. Accounts and chat dialogs use the displayed board.
+and writer acknowledgments. They share the shell, inbox and board. The
+window keeps one terminal cache keyed by target and chat ID. Each pane
+uses its own model for session control, PTY output and chat actions.
+A disconnected pane waits for a live reader before restoring its backlog.
+Settings and Library use This PC. Accounts, New chat and quick chat follow
+the focused pane. Only an empty focus defaults to This PC. A saved
+guest place awaiting its models blocks these commands. A quick chat
+that needs the dialog keeps the folder and models that checked trust,
+even after a focus change. A target header focuses a pane
+on that target or opens a temporary empty one for the first chat.
 The window keeps its dialog layer across boards, including open dialogs
 and up to 32 queued guard questions per target. Guard questions retain
-the incoming link. Scale and New Chat defaults follow This PC's workspace.
+the incoming link. Notices from all catalogs carry the target name,
+and each Retry belongs to the workspace that failed. Scale and New Chat defaults follow This PC's workspace.
 This PC keeps the native files and legacy import. Each guest reads its
 existing `window/environment-<id>` list. No saved selection is required
 or used. Removing a registration retires that workspace.
@@ -422,8 +427,8 @@ on from it. Views observe the models they show:
 | `term/` `TermPane` | one session's terminal (below) | `CoreLink`, `Shell`; its parser |
 | `panels/` `PanelLayer` | the library, settings or accounts window up, over a scrim | `Shell`; each panel what it shows |
 
-Ctrl+Tab uses `WindowState::folders_of_board`, the sidebar's source in both
-modes, to find the next board with chats. `Workspace` selects that board
+Ctrl+Tab checks `WindowState::folders_of_board` in every catalog to find
+the next board with chats. `Workspace` selects that board
 through the same method as the title bar buttons. With no other board to
 select, the current peek and focus stay in place.
 
@@ -562,7 +567,10 @@ is never told as a failure. `up` has no banner.
 
 `Workspace` (`workspace.rs`) holds the window's state (`state.rs`
 `WindowState`) and what is only this run's beside it. The state is plain
-data with the rules that change it.
+data with the rules that change it. This PC's workspace owns the five
+boards, the selected board, the sidebar pin and the active pane. The
+other workspaces supply their own chat lists, including stopped targets
+whose lists are available locally without opening a guest reader.
 
 - **Chats and folders.** A folder is a path chats were started from, kept
   when it empties (the new-chat dialog offers its `picked` ones). A chat has
@@ -606,6 +614,42 @@ data with the rules that change it.
   worked in). Switching board or layout drops the peek and the active pane.
 - `put`, `swap` and `unseat` are the pane menu's moves; `evict` takes a
   deleted chat off every layout of every board, auto-tile closing each gap.
+
+**Mixed layouts and migration.** `state/places.rs` represents each
+place as the chat ID string for This PC or an object with `environment`
+(the stable ID) and `chat` for Docker. The saved `activePane` indexes
+the active layout. Older lists use the saved active chat when seated.
+The v0.27.1 host accepts the same list envelope and its `read_board`
+reads only strings, so it leaves guest slots empty even on an ID
+collision. A downgrade that writes the list can lose the mixed layout.
+
+As both lists become readable, the window imports each environment's
+original layouts once. It qualifies only local chat IDs from that list.
+For each board and layout it first fills exact positions, then free
+positions. It takes the source splits for unused layouts and can grow
+the live layout to fit both sets without displacing remembered places.
+An empty window can take the guest's board, focus and auto-tile setting.
+Conflicting layouts and their sizes stay in the original guest files.
+Every chat stays listed. The native list records the imported environment
+IDs in `merged` alongside the places, so a later clear stays cleared.
+Every successful catalog load also checks the shared board for missing
+chats on that target, including layouts already imported. The board
+owner queues guest deletions until its own state has loaded. A read
+failure leaves that catalog pending until a successful retry. A guest
+list with lost chat, folder or board records also stays pending. The
+window neither writes over it nor uses it to prune or mark a migration
+complete.
+
+When a late import changes the layout, the window tracks both the active
+pane and the peek by place. The keyboard can stay in the same terminal
+when it moves. Focusing a place with no terminal returns the keyboard to
+the window. A board terminal checks the active place again before taking
+keys, text or a paste, including after a dialog restores an old focus.
+Focusing a terminal synchronously activates its place so that a file
+dropped onto another native pane goes to that pane on the same event.
+
+Removal clears only the matching places and marker. A complete registry
+snapshot also covers removals that happened while the window was closed.
 
 **Persistence.** The chat list is the only copy of the person's chats, so
 every way it could be lost is answered (native/state_file.rs). The window
@@ -683,9 +727,11 @@ oldError }`):
   changed since it was asked; one that comes after a change is let go of,
   logged, and Retry is there to ask again. The host serializes reads too
   (`window_state`), so an import's copy never runs beside another.
-- A file that is no JSON, or no list by its shape, is renamed
-  `chats.unreadable-<secs>-<hex>.json` beside it (`aside`), never deleted;
-  the list starts empty, written at once, and a line names the file.
+- For invalid JSON or a file with no list, This PC renames its file
+  `chats.unreadable-<secs>-<hex>.json` beside it (`aside`), starts an empty
+  list and names the file. For a guest, `state_file::load_guest` returns
+  `readError` and leaves the file in place. Treating a failed read as an
+  empty catalog could erase guest places or mark migration complete.
 - A list is read piece by piece (`WindowState::read`): a chat or a folder
   that does not read (a CLI this build does not know, no path) is left out
   and counted, a status or a name's source it does not know reads as none,
@@ -975,7 +1021,7 @@ black text; a count with nothing in it is a plain sunken reading.
 
 | Surface | From the host | Does |
 | --- | --- | --- |
-| Chat counts | `Workspace::shown_status`, using the core's session lifecycle where available | Dots count working, waiting, idle, and background chats. Waiting calls `Workspace::next_waiting` when the count is positive, as Ctrl+Shift+W does. |
+| Chat counts | `Workspace::shown_status`, using the core's session lifecycle where available | Dots count working, waiting, idle, and background chats. Waiting and Ctrl+Shift+W use the same list of waiting chats across connected targets in sidebar order, including when the focused target is offline. |
 | Helper pills | `Workspace::helper_counts` over the core's helper list | The working pill opens the helpers popover for every chat. The waiting pill appears for pending questions and permissions and opens the Waiting tab. `kit::helper_pills` draws the two faces for the status bar and pane headers. |
 | Accounts | `list_accounts`, `account_limits` and `codex_limits`, and the Accounts window's refreshes (`Vitals::took_limits`). `agent_blocked_accounts` is read each round. The Accounts switch supplies its answer immediately and supersedes a pending poll. | Each provider gel holds the name, status dot and fullest reported limit. The bounded name uses an ellipsis. GPUI tooltips show every reported window as text lines. A width budget keeps whole pills in the bar and puts the remainder in a scrollable **+N** popover. |
 | Luna update | `update_check` once at start, `update://progress`, `update_download`, `update_install { generation, reason, anyway, core }`, `stop_all_sessions { core, confirmed }`, `update_called_off` | the chip and its confirmation, the bar's own panel, which the Settings' Update... opens too |

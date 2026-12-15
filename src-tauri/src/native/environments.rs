@@ -242,6 +242,9 @@ fn reconcile(inbox: &Mailbox, authority: &Binding, changes: u64, snapshot: &Valu
             inbox.removed(Target::Docker(id.clone()));
         }
     }
+    if all.busy.is_empty() && pending.is_empty() {
+        inbox.registry(ids.clone());
+    }
     let mut next = 1;
     for (row, id) in rows.iter().zip(ids) {
         if all.busy.contains_key(&id) || pending.contains(&id) {
@@ -250,9 +253,8 @@ fn reconcile(inbox: &Mailbox, authority: &Binding, changes: u64, snapshot: &Valu
         }
         let status = row["status"].as_str().unwrap_or_default();
         let running = status == "Running" && row["recovery"].is_null() && row["provisioning"].is_null() && row["removing"] != true;
-        if !running && !all.workspaces.contains_key(&id) {
-            continue;
-        }
+        // Even a stopped registration may have saved places. Its local
+        // catalog can load without opening a guest connection.
         let w = all
             .workspaces
             .entry(id.clone())
@@ -792,7 +794,7 @@ fn workspace_writer(id: &str) -> Arc<GuestSave> {
 
 pub(super) fn workspace_call(id: &str, generation: u64, cmd: &str) -> Option<Result<Value, String>> {
     Some(match cmd {
-        "window_state" => Ok(state_file::load(&workspace_data(id), || Ok(None))),
+        "window_state" => Ok(state_file::load_guest(&workspace_data(id))),
         "flush_window_state" => {
             let _writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(why) = check_workspace(id, generation) {

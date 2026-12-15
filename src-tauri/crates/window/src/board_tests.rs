@@ -133,7 +133,7 @@ fn environments_keep_identical_ids_in_separate_workspaces(cx: &mut TestAppContex
     host.answer(cmd::LIST_ACCOUNTS, json!([]));
     let shell = w.models.shell.clone();
     let guest = w.cx.update(|_, cx| {
-        let guest = Models::with_shell(host, shell, cx);
+        let guest = Models::with_shell(host, shell, w.models.home.clone(), cx);
         crate::begin(&guest, cx);
         guest
     });
@@ -141,9 +141,9 @@ fn environments_keep_identical_ids_in_separate_workspaces(cx: &mut TestAppContex
     let pc = w.state();
     let guest_state = guest.workspace.read_with(w.cx, |v, _| v.state.clone());
     assert_eq!(pc.chats().map(|c| &c.id).collect::<Vec<_>>(), guest_state.chats().map(|c| &c.id).collect::<Vec<_>>());
-    guest.workspace.update(w.cx, |v, cx| v.set_layout(2, cx));
-    assert_eq!(w.state().layout(), 1);
-    assert_eq!(guest.workspace.read_with(w.cx, |v, _| v.state.layout()), 2);
+    guest.workspace.update(w.cx, |v, cx| v.rename("c-parser", "Guest rename", cx));
+    assert_eq!(w.state().find("c-parser").unwrap().name, pc.find("c-parser").unwrap().name);
+    assert_eq!(guest.workspace.read_with(w.cx, |v, _| v.state.find("c-parser").unwrap().name.clone()), "Guest rename");
 }
 
 #[gpui::test]
@@ -262,9 +262,204 @@ fn guest_rebind_retries_an_unfinished_mode_read(cx: &mut TestAppContext) {
     assert_eq!(pane.read_with(w.cx, |p, _| p.phase()), crate::term::Phase::Live(1));
 }
 
+fn attach_catalog(w: &mut W<'_>, catalog: &WindowState, core: Value) -> (Models, Arc<FakeHost>) {
+    let guest = FakeHost::new();
+    let target = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = target.clone();
+    guest.answer(cmd::CORE_STATE, core);
+    guest.answer(cmd::WINDOW_STATE, demo::kept(catalog));
+    guest.answer(cmd::LIST_ACCOUNTS, demo::accounts());
+    guest.answer(cmd::SESSIONS_META, json!([]));
+    guest.answer(cmd::ENSURE_CLAUDE_SESSION, demo::attached("", 1));
+    assert!(w.mailbox.attachment(1, "guest".into(), guest.clone()));
+    w.cx.run_until_parked();
+    (w.cx.update(|_, cx| crate::target_models(&target, cx).unwrap()), guest)
+}
+
 #[gpui::test]
-fn returning_to_a_target_keeps_its_live_terminal_and_parser(cx: &mut TestAppContext) {
-    let w = chats(cx, 1);
+fn inactive_pane_drop_activates_before_pasting_and_keeps_the_keyboard(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 2);
+    w.focus("c-parser");
+    w.keys("x");
+    let g = w.view.read_with(w.cx, |v, cx| v.board.read(cx).terminal_in(1, cx).unwrap().read(cx).geom());
+    let position = gpui::point(g.origin.x + g.cell_w * 2.5, g.origin.y + g.line_h * 2.5);
+    let path = if cfg!(windows) { r"C:\shots\a b.png" } else { "/shots/a b.png" };
+    w.cx.simulate_event(gpui::FileDropEvent::Entered { position, paths: gpui::ExternalPaths(vec![path.into()].into()) });
+    w.cx.simulate_event(gpui::FileDropEvent::Submit { position });
+    w.cx.run_until_parked();
+    assert_eq!(w.state().active_pane, 1);
+    assert_eq!(w.focused_terminal().as_deref(), Some("c-codex"));
+    assert!(w.typed("c-codex").join("").contains("a b.png"));
+    w.keys("y");
+    assert_eq!(w.typed("c-codex").last().unwrap(), "y");
+    assert_eq!(w.typed("c-parser"), ["x"]);
+}
+
+#[gpui::test]
+fn partial_guest_read_cannot_prune_or_complete_migration(cx: &mut TestAppContext) {
+    let id = crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap();
+    let target = crate::identity::Target::Docker(id.clone());
+    let mut saved = demo::chats_state(2, true);
+    let place = crate::state::Place::new(&target, "c-parser");
+    saved.boards[0].slots[1][1] = Some(place.clone());
+    saved.boards[3].slots[3][2] = Some(place.clone());
+    let mut w = open(cx, demo::kept(&saved));
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = target.clone();
+    let clean = demo::kept(&demo::chats_state(1, true));
+    let mut partial = clean.clone();
+    partial["saved"]["folders"][0]["chats"][0]["provider"] = json!("unknown");
+    guest.answer(cmd::WINDOW_STATE, partial);
+    w.mailbox.attachment(1, "work".into(), guest.clone());
+    w.cx.run_until_parked();
+    w.mailbox.registry(vec![id.clone()]);
+    w.cx.run_until_parked();
+    assert_eq!(w.state().seat(1), Some(&place));
+    assert_eq!(w.state().boards[3].slots[3][2], Some(place.clone()));
+    assert!(w.state().merged.is_empty());
+    assert!(guest.sends_of(cmd::SAVE_WINDOW_STATE).is_empty());
+    guest.answer(cmd::WINDOW_STATE, clean);
+    let m = w.cx.update(|_, cx| crate::target_models(&target, cx).unwrap());
+    m.workspace.update(w.cx, |ws, cx| ws.retry("read", cx));
+    w.cx.run_until_parked();
+    assert_eq!(w.state().merged, vec![id]);
+    assert_eq!(w.state().seat(1), Some(&place));
+    assert_eq!(w.state().boards[3].slots[3][2], Some(place));
+}
+
+#[gpui::test]
+fn cold_guest_pane_cannot_type_into_the_visible_native_terminal(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    let (guest, host) = attach_catalog(&mut w, &demo::chats_state(1, true), json!({"state":"stopped","revision":1}));
+    w.focus("c-parser");
+    w.keys("a");
+    assert_eq!(w.typed("c-parser"), ["a"]);
+    w.keys("ctrl-2");
+    assert_eq!(w.state().focus_target(), Some(guest.host.binding().target));
+    assert_eq!(w.focused_terminal(), None);
+    w.keys("x enter");
+    assert_eq!(w.typed("c-parser"), ["a"]);
+    assert!(host.sends_of(cmd::WRITE_SESSION).is_empty());
+}
+
+#[gpui::test]
+fn late_guest_merge_keeps_the_peek_and_its_keyboard_on_the_same_chat(cx: &mut TestAppContext) {
+    let mut native = demo::chats_state(2, true);
+    native.boards[0].slots[2][0] = Some("c-parser".into());
+    let mut w = open(cx, demo::kept(&native));
+    w.keys("alt-2 x");
+    assert_eq!(w.typed("c-codex"), ["x"]);
+    let mut guest = demo::chats_state(1, true);
+    guest.boards[0].slots[2][1] = Some("c-parser".into());
+    let (_, host) = attach_catalog(&mut w, &guest, up());
+    assert_eq!(w.state().layout(), 3);
+    assert_eq!(w.state().peek, Some(Peek::Pane(2)));
+    assert_eq!(w.state().active_pane, 2);
+    assert_eq!(w.state().home_chat(), Some(&"c-codex".into()));
+    assert_eq!(w.focused_terminal().as_deref(), Some("c-codex"));
+    w.keys("y");
+    assert_eq!(w.typed("c-codex"), ["x", "y"]);
+    assert!(host.sends_of(cmd::WRITE_SESSION).is_empty());
+}
+
+#[gpui::test]
+fn late_native_read_prunes_missing_and_early_unlisted_guest_places(cx: &mut TestAppContext) {
+    let mut w = open_as(cx, json!({}), up(), json!([]), |host| host.defer(cmd::WINDOW_STATE));
+    let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
+    let target = guest.host.binding().target;
+    let crate::identity::Target::Docker(id) = &target else { unreachable!() };
+    let mut native = demo::chats_state(2, true);
+    native.merged.push(id.clone());
+    native.auto_tile = false;
+    native.boards[0].slots[1][1] = Some(crate::state::Place::new(&target, "c-parser"));
+    native.boards[1].slots[2][1] = Some(crate::state::Place::new(&target, "gone"));
+    native.boards[1].slots[2][2] = Some(crate::state::Place::new(&target, "c-codex"));
+    guest.workspace.update(w.cx, |w, cx| w.unlist_promoted("c-parser", cx));
+    w.cx.run_until_parked();
+    assert!(w.host.resolve(cmd::WINDOW_STATE, Ok(demo::kept(&native))));
+    w.cx.run_until_parked();
+    let state = w.state();
+    assert_eq!(state.seat(0), Some(&"c-parser".into()));
+    assert_eq!(state.seat(1), None);
+    assert_eq!(state.boards[1].slots[2][1], None);
+    assert_eq!(state.boards[1].slots[2][2], native.boards[1].slots[2][2]);
+}
+
+#[gpui::test]
+fn guest_open_and_show_respect_the_shared_board_freeze(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
+    w.ws(|w, cx| w.freeze(cx));
+    let before = w.state();
+    guest.workspace.update(w.cx, |w, cx| {
+        w.show_chat("c-notes", cx);
+        w.open_chat("c-site", cx);
+    });
+    w.cx.run_until_parked();
+    let after = w.state();
+    assert_eq!(after.to_text(), before.to_text());
+    assert_eq!(after.peek, before.peek);
+}
+
+#[gpui::test]
+fn empty_pane_keeps_the_last_active_chat(cx: &mut TestAppContext) {
+    let mut saved = demo::chats_state(2, true);
+    saved.boards[0].slots[1][1] = None;
+    let mut w = open(cx, demo::kept(&saved));
+    w.ws(|w, cx| w.set_active_pane(1, cx));
+    assert_eq!(w.state().active, Some("c-parser".into()));
+    w.keys("ctrl-1 ctrl-2");
+    assert_eq!(w.state().active_pane, 1);
+    assert_eq!(w.state().active, Some("c-parser".into()));
+    assert_eq!(w.state().home_chat(), None);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn guest_read_retry_is_available_with_native_focus(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+    guest.answer(cmd::WINDOW_STATE, json!({"readError": "in use"}));
+    w.mailbox.attachment(1, "work".into(), guest.clone());
+    w.cx.run_until_parked();
+    assert_eq!(w.state().focus_target(), Some(crate::identity::Target::ThisPc));
+    let retry = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-read-notice-retry";
+    let at = w.cx.debug_bounds(retry).expect("guest Retry").center();
+    guest.answer(cmd::WINDOW_STATE, demo::kept(&demo::chats_state(1, true)));
+    w.cx.simulate_click(at, gpui::Modifiers::none());
+    w.cx.run_until_parked();
+    assert_eq!(w.host.calls_of(cmd::WINDOW_STATE).len(), 1);
+    assert_eq!(guest.calls_of(cmd::WINDOW_STATE).len(), 2);
+    assert!(w.cx.debug_bounds(retry).is_none());
+    assert_eq!(w.state().layout(), 2);
+}
+
+#[gpui::test]
+fn waiting_cycles_across_attached_targets_with_identical_ids(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    let (guest, host) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
+    let waiting = json!([{ "id": "c-parser", "meta": { "status": "waiting" } }]);
+    w.host.answer(cmd::SESSIONS_META, waiting.clone());
+    host.answer(cmd::SESSIONS_META, waiting);
+    w.tick();
+    assert_eq!(w.ws(|w, cx| w.waiting(cx).len()), 2);
+    w.keys("ctrl-shift-w");
+    assert_eq!(w.state().focus_target(), Some(guest.host.binding().target));
+    w.keys("ctrl-shift-w");
+    assert_eq!(w.state().focus_target(), Some(crate::identity::Target::ThisPc));
+    w.core(down(2));
+    assert_eq!(w.ws(|w, cx| w.waiting(cx).len()), 1);
+    w.keys("ctrl-shift-w");
+    assert_eq!(w.state().focus_target(), Some(guest.host.binding().target));
+}
+
+#[gpui::test]
+fn mixed_board_keeps_colliding_terminals_separate_through_loss_and_removal(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
     let guest = FakeHost::new();
     guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
     *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
@@ -273,21 +468,48 @@ fn returning_to_a_target_keeps_its_live_terminal_and_parser(cx: &mut TestAppCont
     guest.answer(cmd::LIST_ACCOUNTS, demo::accounts());
     guest.answer(cmd::SESSIONS_META, json!([]));
     guest.answer(cmd::ENSURE_CLAUDE_SESSION, demo::attached("", 1));
-    assert!(w.mailbox.attachment(1, "guest".into(), guest));
+    assert!(w.mailbox.attachment(1, "guest".into(), guest.clone()));
     w.cx.run_until_parked();
     let targets = w.cx.update(|_, cx| cx.global::<crate::Targets>().0.clone());
-    let pane = |cx: &mut VisualTestContext| cx.update(|_, cx| w.view.read(cx).board.read(cx).terminal_in(0, cx).unwrap().entity_id());
-    let before = pane(w.cx);
-    let mut ids = Vec::new();
-    for index in [1, 0, 1] {
-        let models = targets[index].1.clone();
-        w.cx.update(|window, cx| w.view.update(cx, |v, cx| v.focus_board(models, window, cx)));
-        w.cx.run_until_parked();
-        ids.push(pane(w.cx));
-    }
-    assert_eq!(before, ids[1]);
-    assert_ne!(before, ids[0]);
-    assert_eq!(ids[0], ids[2]);
+    let target = targets[1].1.host.binding().target;
+    let board = w.view.read_with(w.cx, |v, _| v.board.clone());
+    let pane = |cx: &mut VisualTestContext, i| cx.update(|_, cx| board.read(cx).terminal_in(i, cx).unwrap());
+    let local = pane(w.cx, 0);
+    let remote = pane(w.cx, 1);
+    assert_ne!(local, remote);
+    assert_eq!(local.read_with(w.cx, |t, _| t.id().to_owned()), "c-parser");
+    assert_eq!(remote.read_with(w.cx, |t, _| t.id().to_owned()), "c-parser");
+    assert_eq!(guest.calls_of(cmd::ENSURE_CLAUDE_SESSION).len(), 1);
+    assert!(w.host.output("c-parser", b"P"));
+    assert!(guest.output("c-parser", b"G"));
+    let first = |pane: &Entity<crate::term::TermPane>, cx: &mut VisualTestContext| {
+        pane.read_with(cx, |p, _| {
+            use alacritty_terminal::index::{Column, Line};
+            p.parser().settle();
+            p.parser().term.lock().grid()[Line(0)][Column(0)].c
+        })
+    };
+    assert_eq!(first(&local, w.cx), 'P');
+    assert_eq!(first(&remote, w.cx), 'G');
+    w.cx.update(|window, cx| remote.update(cx, |p, cx| p.focus(window, cx)));
+    w.cx.run_until_parked();
+    assert_eq!(w.state().active_pane, 1);
+    assert_eq!(w.view.read_with(w.cx, |v, _| v.target()), target);
+    w.ws(|ws, cx| ws.swap(1, 0, cx));
+    assert_eq!(pane(w.cx, 0), remote);
+    assert_eq!(pane(w.cx, 1), local);
+    w.mailbox.local(target.clone(), event::CORE_STATE, json!({"state":"down","revision":2,"error":"relay ended"}));
+    w.cx.run_until_parked();
+    assert_eq!(remote.read_with(w.cx, |p, _| p.phase()), crate::term::Phase::Waiting);
+    assert_eq!(local.read_with(w.cx, |p, _| p.phase()), crate::term::Phase::Live(1));
+    assert!(w.host.output("c-parser", b" still working"));
+    assert!(guest.calls_of(cmd::PANE_REPOSITORY).is_empty());
+    w.mailbox.removed(target);
+    w.cx.run_until_parked();
+    assert_eq!(pane(w.cx, 1), local);
+    assert_eq!(w.view.read_with(w.cx, |v, _| v.target()), crate::identity::Target::ThisPc);
+    assert!(w.state().seat(0).is_none());
+    assert_eq!(w.host.calls_of(cmd::ENSURE_CLAUDE_SESSION).len(), 1);
 }
 
 #[gpui::test]
@@ -311,6 +533,37 @@ fn removing_a_registration_drops_only_that_guest_model(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn retrying_an_unreadable_catalog_merges_once_and_registry_removal_forgets_all_layouts(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    let guest = FakeHost::new();
+    let env = crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap();
+    let target = crate::identity::Target::Docker(env.clone());
+    *guest.target.lock().unwrap() = target.clone();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    guest.answer(cmd::CORE_STATE, json!({"state":"stopped","revision":1}));
+    guest.answer(cmd::WINDOW_STATE, json!({"readError":"busy"}));
+    w.mailbox.attachment(1, "work".into(), guest.clone());
+    w.cx.run_until_parked();
+    assert!(w.state().merged.is_empty());
+    assert_eq!(w.state().layout(), 1);
+    guest.answer(cmd::WINDOW_STATE, demo::kept(&demo::chats_state(1, true)));
+    let m = w.cx.update(|_, cx| crate::target_models(&target, cx).unwrap());
+    m.workspace.update(w.cx, |ws, cx| ws.retry("read", cx));
+    w.cx.run_until_parked();
+    assert_eq!(w.state().seat(1).unwrap().target(), target);
+    assert!(guest.calls_of(cmd::ENSURE_CLAUDE_SESSION).is_empty());
+    w.ws(|ws, cx| ws.unseat(1, cx));
+    w.mailbox.registry(vec![env]);
+    w.cx.run_until_parked();
+    assert!(w.state().seat(1).is_none());
+    w.mailbox.removed(target.clone());
+    w.mailbox.registry(Vec::new());
+    w.cx.run_until_parked();
+    assert!(w.state().merged.is_empty());
+    assert!(w.state().boards.iter().flat_map(|b| b.slots.iter().flatten().flatten()).all(|p| p.target() != target));
+}
+
+#[gpui::test]
 fn guest_board_uses_native_zoom_and_new_chat_defaults(cx: &mut TestAppContext) {
     let mut w = chats(cx, 1);
     let guest = FakeHost::new();
@@ -323,7 +576,7 @@ fn guest_board_uses_native_zoom_and_new_chat_defaults(cx: &mut TestAppContext) {
     w.mailbox.attachment(1, "guest".into(), guest);
     w.cx.run_until_parked();
     let models = w.cx.update(|_, cx| cx.global::<crate::Targets>().0[1].1.clone());
-    w.cx.update(|window, cx| w.view.update(cx, |v, cx| v.focus_board(models.clone(), window, cx)));
+    w.cx.update(|window, cx| crate::focus_target(models.clone(), None, window, cx));
     w.ws(|ws, cx| {
         let mut prefs = ws.prefs().clone();
         prefs.new_chat.worktree = false;
@@ -349,13 +602,17 @@ fn three_links_keep_equal_chats_helpers_accounts_and_polls_separate(cx: &mut Tes
         host.answer(cmd::WINDOW_STATE, demo::kept(&demo::chats_state(1, true)));
         host.answer(cmd::LIST_ACCOUNTS, demo::accounts());
         host.answer(cmd::SESSIONS_META, json!([]));
+        host.answer(cmd::ENSURE_CLAUDE_SESSION, demo::attached("", 1));
         assert!(w.mailbox.attachment(hosts.len(), digit.into(), host.clone()));
         hosts.push(host);
     }
     w.cx.run_until_parked();
     let targets = w.cx.update(|_, cx| cx.global::<crate::Targets>().0.clone());
     assert_eq!(targets.len(), 3);
+    let places = w.models.workspace.read_with(w.cx, |ws, _| ws.state.shown());
+    assert_eq!(places.len(), 3);
     for (_, m) in &targets {
+        assert!(places.contains(&crate::state::Place::new(&m.host.binding().target, "c-parser")));
         m.workspace.update(w.cx, |ws, _| {
             assert!(ws.state.find("c-parser").is_some());
             assert!(!ws.accounts().unwrap().is_empty());
@@ -583,7 +840,7 @@ impl W<'_> {
 
     fn seats(&mut self) -> Vec<Option<String>> {
         let s = self.state();
-        (0..s.layout()).map(|i| s.seat(i).map(str::to_owned)).collect()
+        (0..s.layout()).map(|i| s.seat(i).map(|p| p.id().to_owned())).collect()
     }
 
     fn renders(&mut self) -> (usize, usize, usize) {

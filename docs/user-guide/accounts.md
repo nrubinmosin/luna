@@ -1,8 +1,8 @@
 # Accounts
 
-The accounts list belongs to the target shown on the board. A Docker environment
+The accounts list belongs to the target of the focused pane. A Docker environment
 keeps its accounts in its own volume. Create or sign into guest accounts
-with that environment's board open. Accounts on **This PC** are not shared
+after focusing its pane or choosing its name in the sidebar. Accounts on **This PC** are not shared
 with it.
 
 In a Docker environment, **Sign in** starts `codex login --device-auth` for

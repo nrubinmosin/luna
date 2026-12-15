@@ -49,7 +49,7 @@ the account's a link or junction, and inside the root once resolved), and
 the native window's is bound to the folder its question named, by path and
 identity on the drive (`account_identity`, `delete_account_checked`).
 
-Accounts uses the displayed board's core. Each core lists, validates and
+Accounts uses the focused pane's core, defaulting to This PC. Each core lists, validates and
 changes its own accounts. Sign-in cleanup is keyed by target and login
 session ID, so another target can sign in to a same-named account while
 the first one closes. A Docker

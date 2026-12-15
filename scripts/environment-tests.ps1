@@ -314,7 +314,11 @@ function Invoke-Switch {
             Until 'first guest fake to exit' { @(Guest-Fakes $id).Count -eq 1 }
             Drive @('put 1 2', 'focus 1', 'text exit', 'keys enter')
             Until 'second guest fake to exit' { @(Guest-Fakes $id).Count -eq 0 }
-            if ($Case -ceq 'EndToEnd') { Assert-AcceptanceExit }
+            if ($Case -ceq 'EndToEnd') {
+                Assert-AcceptanceExit
+                # Keep discovery idle for the coreless maintenance check.
+                Drive @('unseat 1')
+            }
             Drive @('board-target this-pc')
             Expect-Drive 'links' 'This PC Up.*board ThisPc'
             Drive @('panel close', 'panel settings')
@@ -385,6 +389,10 @@ function Invoke-Switch {
             # Restoring the saved board can resume its visible fake. End
             # it through the pane before asking cleanup to remove anything.
             Drive @('panel close', "board-target $name")
+            if ($Case -ceq 'EndToEnd') {
+                Drive @('row 2')
+                Until 'Codex pane on the replacement' { (@(Guest-Fakes $after) -join ',') -match '^codex:[0-9]+$' }
+            }
             foreach ($fake in @(Guest-Fakes $after)) {
                 $chat = if ($fake -like 'claude:*') { 1 } else { 2 }
                 Drive @("put 1 $chat", 'focus 1', 'text exit', 'keys enter')
@@ -396,7 +404,17 @@ function Invoke-Switch {
                 Expect-Drive 'links' 'This PC Up.*board ThisPc'
                 Drive @('panel close', 'panel settings')
                 Expect-Drive 'environment state' 'status: "Running".*\) Up error'
-                Invoke-AcceptanceLifecycle @('stop', 'start', 'stop')
+                Invoke-AcceptanceLifecycle @('stop', 'start')
+                # A fresh guest core resumes the visible pane even with This PC focused.
+                Until 'visible Codex chat after Start' { (@(Guest-Fakes $after) -join ',') -match '^codex:[0-9]+$' }
+                Drive @('panel close', "board-target $name")
+                Expect-Drive 'dump' ('seats \[Some\("' + $acceptanceChats[1].id + '"\)')
+                Drive @('focus 1', 'text exit', 'keys enter')
+                Until 'resumed chat to exit' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
+                Record-Acceptance 'visiblePaneResumedAfterStart'
+                Drive @('board-target this-pc', 'panel settings')
+                Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
+                Invoke-AcceptanceLifecycle @('stop')
                 Record-Acceptance 'stopStartStop'
                 $workspace = Join-Path $stage "window/environment-$($entry.record.id)"
                 if (!(Test-Path -LiteralPath $workspace)) { throw 'No saved guest workspace to remove' }
@@ -488,7 +506,14 @@ function Invoke-Switch {
         if ($Case -ceq 'EndToEnd' -and (Get-Command Observe -ErrorAction SilentlyContinue) -and $id -and $entry.ready) {
             try {
                 Assert-Engine
-                $null = Assert-Container $id $entry.record.id 'container'
+                $fixtureImage = $imageId
+                if ($evidence.assertions.Contains('recreatedWithSameVolume')) {
+                    $receipt = $evidence.assertions['recreatedWithSameVolume']
+                    $id = $receipt.container
+                    $fixtureImage = $receipt.image
+                }
+                Assert-RemovalReceipt $id (Checkpoint).record.containerId
+                $null = Assert-Container $id $entry.record.id 'container' $fixtureImage
                 Observe @{ op = 'end-fakes' } | Out-Null
                 Until 'remaining disposable fakes to exit' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 } 15
             } catch { Write-Warning 'Normal cleanup exit could not be verified; idle maintenance will recheck before stopping the guest' }

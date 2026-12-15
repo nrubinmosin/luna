@@ -319,8 +319,10 @@ pub struct Workspace {
     title_looked: HashSet<String>,
     /// A notification's chat, come before the state.
     pending_open: Option<String>,
+    /// Catalog edits can arrive before the shared board's read completes.
+    pending_evictions: HashSet<crate::state::Place>,
     /// The chat whose terminal should take the keyboard, for the board.
-    pub(crate) focus_request: Option<String>,
+    pub(crate) focus_request: Option<crate::state::Place>,
     saver: Saver,
     pub seams: Seams,
     /// Times the meta was asked, for the tests.
@@ -520,6 +522,7 @@ impl Workspace {
             ended: HashSet::new(),
             title_looked: HashSet::new(),
             pending_open: None,
+            pending_evictions: HashSet::new(),
             focus_request: None,
             saver: Saver::default(),
             seams: Seams::default(),
@@ -676,6 +679,14 @@ impl Workspace {
                     cx.notify();
                     return;
                 };
+                // A missing guest record is not proof of deletion. Keep
+                // the source intact across restarts and let Retry complete
+                // migration only once both chats and layouts can be read.
+                if self.host.session_paths().is_guest() && (lost.chats > 0 || lost.folders > 0 || lost.twice > 0 || lost.boards) {
+                    self.notices.read_error = Some(format!("{}. Restore the environment list and retry", lost.words()));
+                    cx.notify();
+                    return;
+                }
                 if lost.any() {
                     let what = lost.words();
                     log::warn!("the chat list did not all read: {what}");
@@ -710,6 +721,10 @@ impl Workspace {
         // What was done before the state came (a board chosen) gives way to
         // it: nothing of it was kept.
         state.session_paths = self.host.session_paths();
+        let write = write || !self.pending_evictions.is_empty();
+        for place in self.pending_evictions.drain() {
+            state.evict(place);
+        }
         self.state = state;
         // The host keeps the move's mark beside the list too, where 0.20.0,
         // which rewrites the list without it, does not reach.
@@ -1886,17 +1901,54 @@ impl Workspace {
 
     // -------------------------------------------------------- the person's
 
+    // The native workspace owns every layout. Guest catalogs keep their
+    // old layouts for migration only. No chat data crosses this boundary.
+    fn board_owner(&self, cx: &App) -> Option<Entity<Workspace>> {
+        if self.host.session_paths().is_guest() { cx.try_global::<Current>().and_then(|c| c.0.upgrade()) } else { None }
+    }
+
+    pub(crate) fn boards<'a>(&'a self, cx: &'a App) -> &'a WindowState {
+        self.board_owner(cx).map_or(&self.state, |owner| &owner.read(cx).state)
+    }
+
+    pub(crate) fn place(&self, id: &str, cx: &App) -> crate::state::Place {
+        if self.board_owner(cx).is_some() { crate::state::Place::new(&self.host.binding().target, id) } else { id.into() }
+    }
+
+    fn edit_board<R>(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Workspace, &mut Context<Workspace>) -> R) -> R {
+        if let Some(owner) = self.board_owner(cx) { owner.update(cx, edit) } else { edit(self, cx) }
+    }
+
+    pub(crate) fn focus_target(&mut self, target: crate::identity::Target, cx: &mut Context<Self>) {
+        if self.frozen {
+            return;
+        }
+        self.state.peek = None;
+        let pane = (0..self.state.layout()).find(|&i| self.state.seat(i).is_some_and(|p| p.target() == target));
+        if let Some(i) = pane {
+            self.state.active_pane = i;
+            self.state.active = self.state.seat(i).and_then(|p| p.local()).map(str::to_owned);
+        } else {
+            self.state.peek = Some(crate::state::Peek::Vacant(target));
+        }
+        self.focus_home(cx);
+        self.changed(cx);
+    }
+
     pub fn set_board(&mut self, board: usize, cx: &mut Context<Self>) {
         if self.frozen {
             return;
         }
         self.state.set_board(board);
-        self.focus_home();
+        self.focus_home(cx);
         self.changed(cx);
     }
 
     pub fn next_board(&mut self, cx: &mut Context<Self>) {
-        if let Some(board) = self.state.next_board() {
+        if let Some(board) = self.state.next_board(|n| {
+            cx.try_global::<crate::Targets>()
+                .is_some_and(|targets| targets.0.iter().skip(1).any(|(_, m)| !m.workspace.read(cx).state.folders_of_board(n).is_empty()))
+        }) {
             self.set_board(board, cx);
         }
     }
@@ -1906,7 +1958,7 @@ impl Workspace {
             return;
         }
         self.state.set_layout(n);
-        self.focus_home();
+        self.focus_home(cx);
         self.changed(cx);
     }
 
@@ -1977,9 +2029,15 @@ impl Workspace {
         if self.frozen {
             return;
         }
-        self.state.show_chat(id);
-        self.focus_home();
-        self.changed(cx);
+        let place = self.place(id, cx);
+        self.edit_board(cx, |w, cx| {
+            if w.frozen {
+                return;
+            }
+            w.state.show_chat(place);
+            w.focus_home(cx);
+            w.changed(cx);
+        });
     }
 
     /// A notification's click, or the host's `ui://open-chat`.
@@ -1996,18 +2054,25 @@ impl Workspace {
         }
         // Its own board, so the sidebar lists it.
         let board = self.state.find(id).map_or(self.state.board, |c| c.board);
-        self.state.set_board(board);
-        self.state.open_chat(id);
-        self.focus_request = Some(id.to_owned());
-        self.changed(cx);
+        let place = self.place(id, cx);
+        self.edit_board(cx, |w, cx| {
+            if w.frozen {
+                return;
+            }
+            w.state.set_board(board);
+            w.state.open_chat(&place);
+            w.focus_request = Some(place);
+            w.changed(cx);
+        });
     }
 
-    pub fn put(&mut self, pane: usize, id: &str, cx: &mut Context<Self>) {
+    pub fn put(&mut self, pane: usize, id: impl Into<crate::state::Place>, cx: &mut Context<Self>) {
         if self.frozen {
             return;
         }
-        self.state.put(pane, id);
-        self.focus_request = Some(id.to_owned());
+        let place = id.into();
+        self.state.put(pane, &place);
+        self.focus_request = Some(place);
         self.changed(cx);
     }
 
@@ -2016,7 +2081,7 @@ impl Workspace {
             return;
         }
         self.state.swap(a, b);
-        self.focus_home();
+        self.focus_home(cx);
         self.changed(cx);
     }
 
@@ -2025,17 +2090,18 @@ impl Workspace {
             return;
         }
         self.state.unseat(pane);
-        self.focus_home();
+        self.focus_home(cx);
         self.changed(cx);
     }
 
     /// "To board" on the peek.
-    pub fn to_board(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn to_board(&mut self, id: impl Into<crate::state::Place>, cx: &mut Context<Self>) {
         if self.frozen {
             return;
         }
-        self.state.to_board(id);
-        self.focus_request = Some(id.to_owned());
+        let place = id.into();
+        self.state.to_board(&place);
+        self.focus_request = Some(place);
         self.changed(cx);
     }
 
@@ -2044,20 +2110,28 @@ impl Workspace {
         if self.frozen || self.state.peek.take().is_none() {
             return false;
         }
-        self.focus_home();
+        self.focus_home(cx);
         self.changed(cx);
         true
+    }
+
+    pub(crate) fn focus_terminal(&mut self, id: &str, cx: &mut Context<Self>) {
+        let place = self.place(id, cx);
+        self.edit_board(cx, |w, cx| {
+            if w.state.peek.is_none()
+                && let Some(pane) = w.state.pane_of(place)
+            {
+                w.set_active_pane(pane, cx);
+            }
+        });
     }
 
     /// The pane a click or a key put the keyboard in. Not while the list is
     /// frozen for an update: the chat that is active is written with it.
     pub fn set_active_pane(&mut self, pane: usize, cx: &mut Context<Self>) {
         if !self.frozen && self.state.active_pane != pane {
-            self.state.active_pane = pane;
-            if let Some(id) = self.state.seat(pane) {
-                self.state.active = Some(id.to_owned());
-            }
-            cx.notify();
+            self.state.activate_pane(pane);
+            self.changed(cx);
         }
     }
 
@@ -2069,11 +2143,28 @@ impl Workspace {
             return true;
         }
         let layout = self.state.layout();
-        if digit == 0 || (layout > 1 && digit > layout) || (layout == 1 && self.state.numbered(self.state.board).len() < digit) {
+        if digit == 0 || (layout > 1 && digit > layout) {
             return false;
         }
-        let chat = self.state.digit(digit);
-        self.focus_request = chat;
+        if layout == 1
+            && let Some(target @ crate::identity::Target::Docker(_)) = self.state.focus_target()
+        {
+            let Some(owner) = crate::target_models(&target, cx) else {
+                return false;
+            };
+            let Some(id) = owner.workspace.read(cx).state.numbered(self.state.board).get(digit - 1).cloned() else {
+                return false;
+            };
+            let place = crate::state::Place::new(&target, &id);
+            self.state.show_chat(&place);
+            self.focus_request = Some(place);
+        } else {
+            let chat = self.state.digit(digit);
+            if layout == 1 && chat.is_none() {
+                return false;
+            }
+            self.focus_request = chat;
+        }
         self.changed(cx);
         true
     }
@@ -2089,22 +2180,37 @@ impl Workspace {
         if self.state.toggle_peek(digit).is_none() {
             return false;
         }
-        self.focus_home();
+        self.focus_home(cx);
         self.changed(cx);
         true
     }
 
-    /// Ctrl+Shift+W. Not while the core is not up: no chat is known to wait
-    /// then (`shown_status`).
+    /// Same order and same live status for the count and the shortcut,
+    /// even if the currently focused pane has lost its own connection.
+    pub(crate) fn waiting(&self, cx: &App) -> Vec<(crate::state::Place, usize)> {
+        let own = self.host.binding().target;
+        let mut waiting = Vec::new();
+        for (_, models) in &cx.global::<crate::Targets>().0 {
+            let target = models.host.binding().target;
+            let ws = if target == own { self } else { models.workspace.read(cx) };
+            if ws.core_up(cx) {
+                waiting.extend(ws.state.waiting(&target, |c| ws.shown_status(c, cx)));
+            }
+        }
+        waiting
+    }
+
+    /// Ctrl+Shift+W.
     pub fn next_waiting(&mut self, cx: &mut Context<Self>) {
-        if self.frozen || !self.core_up(cx) {
-            return;
-        }
-        let lives = &self.lives;
-        if let Some(id) = self.state.next_waiting(|c| lives.get(&c.id).copied().unwrap_or(c.status)) {
-            self.focus_request = Some(id);
-            self.changed(cx);
-        }
+        let waiting = self.waiting(cx);
+        self.edit_board(cx, |w, cx| {
+            if !w.frozen
+                && let Some(place) = w.state.next_waiting(&waiting)
+            {
+                w.focus_request = Some(place);
+                w.changed(cx);
+            }
+        });
     }
 
     /// A rename from the sidebar or a pane's menu: final.
@@ -2128,10 +2234,10 @@ impl Workspace {
         let id = chat.id.clone();
         let n = self.state.folders.len();
         self.state.add_chat(folder, chat, by_person, || new_id("f", n));
-        let placed = self.state.auto_place(&id);
-        self.focus_request = Some(id);
-        self.changed(cx);
-        Some(placed)
+        if self.board_owner(cx).is_some() {
+            self.changed(cx);
+        }
+        self.place_chat(&id, cx)
     }
 
     /// Unlist at once, but hold the update's last write until the core replies.
@@ -2223,6 +2329,17 @@ impl Workspace {
 
     fn unlist(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.state.delete_chat(id) {
+            if let Some(owner) = self.board_owner(cx) {
+                let place = self.place(id, cx);
+                owner.update(cx, |w, cx| {
+                    if w.loaded {
+                        w.state.evict(place);
+                        w.changed(cx);
+                    } else {
+                        w.pending_evictions.insert(place);
+                    }
+                });
+            }
             self.live.remove(id);
             self.ended.remove(id);
             self.changed(cx);
@@ -2230,8 +2347,27 @@ impl Workspace {
     }
 
     /// The keyboard goes back to the terminal it belongs in.
-    pub(crate) fn focus_home(&mut self) {
-        self.focus_request = self.state.home_chat().map(str::to_owned);
+    pub(crate) fn focus_home(&mut self, cx: &mut Context<Self>) {
+        self.edit_board(cx, |w, cx| {
+            w.focus_request = w.state.home_chat().cloned();
+            cx.notify();
+        });
+    }
+
+    pub(crate) fn place_chat(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Placed> {
+        if self.frozen {
+            return None;
+        }
+        let place = self.place(id, cx);
+        self.edit_board(cx, |w, cx| {
+            if w.frozen || !w.loaded {
+                return None;
+            }
+            let placed = w.state.auto_place(&place);
+            w.focus_request = Some(place);
+            w.changed(cx);
+            Some(placed)
+        })
     }
 
     // ------------------------------------------------------------- sessions
@@ -2239,6 +2375,9 @@ impl Workspace {
     /// The session a chat's pane starts or reattaches to, as the page's
     /// `startSession` asked for it; the reason when it cannot yet.
     pub fn spec_of(&self, id: &str) -> Result<SessionSpec, Why> {
+        if let Some(reason) = self.list_wait() {
+            return Err(reason);
+        }
         let chat = self.state.find(id).ok_or_else(|| "This chat is no longer listed.".to_string())?;
         let folder = self.state.folder_of(id).map(|f| f.path.clone()).unwrap_or_default();
         let Some(accounts) = &self.accounts else {

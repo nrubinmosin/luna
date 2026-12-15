@@ -479,6 +479,11 @@ impl TermPane {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        // A drop can type immediately, before the next focus event.
+        // Sign-in windows have no board place.
+        if self.login_scope.is_none() {
+            self.models.workspace.update(cx, |ws, cx| ws.focus_terminal(&self.spec.id, cx));
+        }
         window.focus(&self.focus, cx);
     }
 
@@ -1042,7 +1047,7 @@ impl TermPane {
     /// paste waits for the clipboard, after it; dropped while the session
     /// takes none.
     fn send_input(&mut self, text: &str, cx: &mut Context<Self>) {
-        if !self.io.takes_input() {
+        if !self.accepts_input(cx) {
             return;
         }
         if self.queue.is_empty() {
@@ -1105,6 +1110,19 @@ impl TermPane {
         cx.notify();
     }
 
+    // A deferred focus restoration or a stale input handler must never
+    // send a key, IME commit or paste into another visible pane.
+    fn accepts_input(&self, cx: &App) -> bool {
+        if !self.io.takes_input() {
+            return false;
+        }
+        if self.login_scope.is_some() {
+            return true;
+        }
+        let ws = self.models.workspace.read(cx);
+        ws.boards(cx).home_chat() == Some(&ws.place(&self.spec.id, cx))
+    }
+
     fn key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.take_key(ev, cx) {
             cx.stop_propagation();
@@ -1115,7 +1133,7 @@ impl TermPane {
     /// keyboard comes here, and the key is taken as if typed here, text and
     /// all.
     pub(crate) fn forward_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus, cx);
+        self.focus(window, cx);
         if !self.take_key(ev, cx)
             && let Some(text) = ev.keystroke.key_char.as_deref().filter(|_| !ev.keystroke.modifiers.control)
         {
@@ -1146,7 +1164,7 @@ impl TermPane {
         // Encoded only by modes known: while the session takes no input (a
         // reattach before its modes are parsed) the key goes nowhere, and
         // behind a paste it waits as a key, encoded as it goes.
-        if !self.io.takes_input() {
+        if !self.accepts_input(cx) {
             return true;
         }
         if !self.queue.is_empty() {
@@ -1196,7 +1214,7 @@ impl TermPane {
     /// not back within `CLIPBOARD_WAIT` is given up on: its answer, if it
     /// ever comes, is dropped with it.
     fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.io.takes_input() {
+        if !self.accepts_input(cx) {
             return;
         }
         self.pastes += 1;
@@ -1303,8 +1321,8 @@ impl TermPane {
     /// dragged over the pane and let go `inside` it are typed in.
     pub(crate) fn drag_released(&mut self, inside: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(paths) = self.dragging.take() else { return };
-        if inside {
-            window.focus(&self.focus, cx);
+        if inside && !self.models.host.session_paths().is_guest() && self.io.takes_input() {
+            self.focus(window, cx);
             self.paste_paths(&paths, cx);
         }
         cx.notify();
@@ -1375,7 +1393,7 @@ impl TermPane {
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus, cx);
+        self.focus(window, cx);
         if ev.button == MouseButton::Left
             && let Some(link) = self.file_at(ev.position, ev.modifiers)
         {

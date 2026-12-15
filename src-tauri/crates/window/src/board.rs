@@ -106,15 +106,15 @@ pub enum MenuAt {
     Peek,
 }
 
-pub(crate) type Panes = HashMap<String, Entity<TermPane>>;
+use crate::state::Place;
 
 pub struct Board {
     models: Models,
     /// Each chat's terminal, by chat id.
-    terms: Panes,
+    terms: HashMap<Place, Entity<TermPane>>,
     /// Chats shown, the latest last.
-    recent: Vec<String>,
-    shown_last: HashSet<String>,
+    recent: Vec<Place>,
+    shown_last: HashSet<Place>,
     pub(crate) menu: Option<MenuAt>,
     menu_return: Option<FocusHandle>,
     menu_first: FocusHandle,
@@ -142,6 +142,12 @@ pub struct Board {
 
 impl Board {
     pub fn new(models: Models, window: &mut Window, cx: &mut Context<Self>) -> Board {
+        cx.subscribe(&models.shell, |_, _, _: &crate::TargetsChanged, cx| {
+            if cx.global::<crate::Targets>().0.len() > 1 {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
         cx.observe_in(&models.workspace, window, |this: &mut Board, ws, window, cx| {
             // The terminals first: one made anew (its session ended) is the
@@ -150,11 +156,18 @@ impl Board {
             let dropped = this.sync(&state, cx);
             this.drop_stale_hold(state.board, state.layout());
             let request = ws.update(cx, |w, _| w.focus_request.take());
-            let opened = state.peek.is_some() && state.peek != this.peek_seen;
-            this.peek_seen = state.peek.clone();
+            // A late catalog can move the same peek to another pane.
+            // Keep its keyboard, including a CLI already taking input.
+            let peek = state.peeked_chat().cloned().map(Peek::Chat).or_else(|| state.peek.clone());
+            let opened = peek.is_some() && peek != this.peek_seen;
+            this.peek_seen = peek;
+            if crate::dialogs::showing(cx) {
+                cx.notify();
+                return;
+            }
             if opened {
                 window.focus(&this.peek_focus, cx);
-            } else if let Some(id) = request {
+            } else if let Some(id) = request.filter(|id| state.home_chat() == Some(id)) {
                 this.focus_chat(&id, window, cx);
             }
             this.keep_keyboard(&dropped, window, cx);
@@ -187,29 +200,19 @@ impl Board {
         }
     }
 
-    /// Switching targets keeps the visible PTYs and their parsers warm.
-    /// Drop any other cached terminals so hidden boards stay bounded.
-    pub(crate) fn take_panes(&mut self, cx: &mut Context<Self>) -> Panes {
-        self.drop_hidden(cx);
-        let panes = std::mem::take(&mut self.terms);
-        for term in panes.values() {
-            term.update(cx, |t, cx| t.set_shown(false, cx));
+    fn owner(&self, place: &Place, cx: &App) -> Option<Models> {
+        match place {
+            Place::Local(_) => Some(self.models.clone()),
+            Place::Guest { .. } => crate::target_models(&place.target(), cx),
         }
-        panes
-    }
-
-    pub(crate) fn put_panes(&mut self, panes: Panes, cx: &mut Context<Self>) {
-        self.terms = panes;
-        let state = self.workspace().read(cx).state.clone();
-        self.sync(&state, cx);
     }
 
     /// A new core: the terminals not shown are let go, not started again
     /// there (term/ `TermPane::on_core`); showing one again makes it anew.
     fn drop_hidden(&mut self, cx: &mut Context<Self>) {
         let shown = self.workspace().read(cx).state.shown();
-        self.terms.retain(|id, _| shown.contains(id));
-        self.recent.retain(|id| shown.contains(id));
+        self.terms.retain(|id, _| id.local().is_none() || shown.contains(id));
+        self.recent.retain(|id| id.local().is_none() || shown.contains(id));
     }
 
     /// A terminal has the keyboard: Esc is its CLI's (root.rs).
@@ -223,12 +226,15 @@ impl Board {
 
     /// The terminal of chat `id`, made if it has none; why there is none
     /// yet otherwise.
-    fn terminal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<Entity<TermPane>, String> {
+    fn terminal(&mut self, id: &Place, window: &mut Window, cx: &mut Context<Self>) -> Result<Entity<TermPane>, String> {
         if let Some(t) = self.terms.get(id) {
             return Ok(t.clone());
         }
-        let spec = self.workspace().read(cx).spec_of(id)?;
-        let models = self.models.clone();
+        let models = self.owner(id, cx).ok_or("No connection. Input is blocked until the environment is available.")?;
+        if models.host.session_paths().is_guest() && models.core.read(cx).link().state != crate::dto::LinkState::Up {
+            return Err(format!("No connection. {}. Input is blocked until Luna reconnects.", crate::link_label(&models, cx)));
+        }
+        let spec = models.workspace.read(cx).spec_of(id.id())?;
         let term = cx.new(|cx| TermPane::new(models, spec, window, cx));
         self.terms.insert(id.to_owned(), term.clone());
         Ok(term)
@@ -244,35 +250,37 @@ impl Board {
     /// The terminal of chat `id`, if one is made.
     #[cfg(any(test, feature = "shots"))]
     pub(crate) fn terminal_of(&self, id: &str) -> Option<Entity<TermPane>> {
-        self.terms.get(id).cloned()
+        self.terms.get(&Place::from(id)).cloned()
     }
 
     /// Every terminal made, by chat id.
     #[cfg(test)]
     pub(crate) fn terms_for_tests(&self) -> Vec<(String, Entity<TermPane>)> {
-        self.terms.iter().map(|(id, t)| (id.clone(), t.clone())).collect()
+        self.terms.iter().map(|(id, t)| (id.id().to_owned(), t.clone())).collect()
     }
 
     /// The keyboard into chat `id`'s terminal.
-    pub fn focus_chat(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(term) = self.terminal(id, window, cx) {
+    pub fn focus_chat(&mut self, id: impl Into<Place>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(term) = self.terminal(&id.into(), window, cx) {
             term.update(cx, |t, cx| t.focus(window, cx));
+        } else {
+            window.focus(&self.models.home, cx);
         }
     }
 
-    /// The keyboard in a terminal the board no longer shows, one `sync` just
+    /// The keyboard in any terminal except the active place, one `sync` just
     /// let go of (`dropped`) included, or nowhere, goes back to the window's
     /// own focus, so the window's keys still reach it. Left in a terminal
     /// that is gone, gpui would send every key from the window's root, above
     /// the window's key context, and none of its keys would work.
     fn keep_keyboard(&mut self, dropped: &[Entity<TermPane>], window: &mut Window, cx: &mut Context<Self>) {
         let state = &self.workspace().read(cx).state;
-        let shown = state.shown();
-        let hidden = self.terms.iter().any(|(id, t)| !shown.contains(id) && t.read(cx).focus_handle(cx).is_focused(window))
+        let active = state.home_chat();
+        let misplaced = self.terms.iter().any(|(id, t)| active != Some(id) && t.read(cx).focus_handle(cx).is_focused(window))
             || dropped.iter().any(|t| t.read(cx).focus_handle(cx).is_focused(window));
         // A peek closed, or one of a pane left empty, holds nothing up.
-        let peek_gone = state.peeked_chat().is_none() && self.peek_focus.is_focused(window);
-        if hidden || peek_gone || window.focused(cx).is_none() {
+        let peek_gone = state.peek.is_none() && self.peek_focus.is_focused(window);
+        if misplaced || peek_gone || window.focused(cx).is_none() {
             window.focus(&self.models.home, cx);
         }
     }
@@ -300,19 +308,23 @@ impl Board {
     /// let go of, for the caller to see whether one had the keyboard.
     fn sync(&mut self, state: &WindowState, cx: &mut Context<Self>) -> Vec<Entity<TermPane>> {
         let shown = state.shown();
-        let ws = self.workspace().clone();
         let mut dropped = Vec::new();
         for id in &shown {
-            if !self.shown_last.contains(id) && ws.update(cx, |w, _| w.take_ended(id)) {
+            if !self.shown_last.contains(id) && self.owner(id, cx).is_some_and(|m| m.workspace.update(cx, |w, _| w.take_ended(id.id()))) {
                 dropped.extend(self.terms.remove(id));
             }
             self.recent.retain(|r| r != id);
             self.recent.push(id.clone());
         }
-        self.recent.retain(|id| state.find(id).is_some());
-        let warm: Vec<&String> = self.recent.iter().rev().filter(|id| !shown.contains(id)).take(WARM).collect();
-        let keep: HashSet<String> = shown.iter().cloned().chain(warm.into_iter().cloned()).collect();
-        let gone: Vec<String> = self.terms.keys().filter(|id| !keep.contains(*id)).cloned().collect();
+        self.recent.retain(|p| match p {
+            Place::Local(id) => state.find(id).is_some(),
+            Place::Guest { chat, .. } => {
+                crate::target_models(&p.target(), cx).is_some_and(|m| m.workspace.read(cx).state.find(chat).is_some())
+            }
+        });
+        let warm: Vec<&Place> = self.recent.iter().rev().filter(|id| !shown.contains(id)).take(WARM).collect();
+        let keep: HashSet<Place> = shown.iter().cloned().chain(warm.into_iter().cloned()).collect();
+        let gone: Vec<Place> = self.terms.keys().filter(|id| !keep.contains(*id)).cloned().collect();
         dropped.extend(gone.iter().filter_map(|id| self.terms.remove(id)));
         for (id, term) in &self.terms {
             let on = shown.contains(id);
@@ -324,17 +336,21 @@ impl Board {
         dropped
     }
 
-    pub(crate) fn start_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.workspace().read(cx).state.find(id).map(|c| c.name.clone()) else { return };
+    pub(crate) fn start_rename(&mut self, place: impl Into<Place>, window: &mut Window, cx: &mut Context<Self>) {
+        let place = place.into();
+        let Some(owner) = self.owner(&place, cx) else { return };
+        let id = place.id();
+        let Some(name) = owner.workspace.read(cx).state.find(id).map(|c| c.name.clone()) else { return };
         self.menu = None;
-        let (ws, home) = (self.workspace().clone(), self.models.home.clone());
+        let (ws, home) = (owner.workspace, self.models.home.clone());
         self.renaming = Some(Renaming::start(id, &name, ws, home, |b: &mut Board| &mut b.renaming, window, cx));
         cx.notify();
     }
 
-    fn copy_id(&self, id: &str, cx: &mut Context<Self>) {
-        let Some(session) = self.workspace().read(cx).state.find(id).and_then(|c| c.session_id.clone()) else { return };
-        let written = self.models.host.write_clipboard_text(session);
+    fn copy_id(&self, id: &Place, cx: &mut Context<Self>) {
+        let Some(owner) = self.owner(id, cx) else { return };
+        let Some(session) = owner.workspace.read(cx).state.find(id.id()).and_then(|c| c.session_id.clone()) else { return };
+        let written = owner.host.write_clipboard_text(session);
         cx.background_spawn(async move {
             if let Err(e) = written.await {
                 log::warn!("copy the session id: {e}");
@@ -345,19 +361,19 @@ impl Board {
 
     /// The delete dialog's question for chat `id`, the one gate a Delete
     /// goes through: nothing goes before it is answered.
-    fn ask_delete(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_delete(&self, id: &Place, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace().read(cx).state.peeked_chat() == Some(id) {
             window.focus(&self.peek_focus, cx);
         }
-        let seam = self.workspace().read(cx).seams.delete_chat.clone();
-        match seam {
-            Some(seam) => seam(id.to_owned(), window, cx),
-            None => log::warn!("delete chat: the delete dialog is not in this build"),
+        if let Some(owner) = self.owner(id, cx)
+            && let Some(delete) = owner.workspace.read(cx).seams.delete_chat.clone()
+        {
+            delete(id.id().to_owned(), window, cx);
         }
     }
 
     /// A terminal's place: the terminal, or why there is none yet.
-    fn body(&mut self, p: &Palette, id: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn body(&mut self, p: &Palette, id: &Place, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.terminal(id, window, cx) {
             // Not a cached view of its own: one reused from an earlier frame
             // under a board laid out anew lost its place on the keyboard's
@@ -577,7 +593,7 @@ impl Board {
             .bg(p.surface)
             .shadow(card_shadow(p))
             .capture_any_mouse_down(move |_, _, cx| ws.update(cx, |w, cx| w.set_active_pane(i, cx)));
-        let Some(id) = state.seat(i).map(str::to_owned) else {
+        let Some(id) = state.seat(i).cloned() else {
             // The hint wraps within its pane: a narrow pane would otherwise
             // push it out over its neighbors.
             let hint = format!("Pane {} of {}: empty. A chat's row shows it; a pane's menu moves one here.", i + 1, state.layout());
@@ -618,6 +634,42 @@ impl Board {
     fn peek(&mut self, p: &Palette, state: &WindowState, peek: Peek, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let ws = self.workspace().clone();
         let (id, at) = match &peek {
+            Peek::Vacant(target) => {
+                let name = cx
+                    .global::<crate::Targets>()
+                    .0
+                    .iter()
+                    .find(|(_, m)| &m.host.binding().target == target)
+                    .map_or("This PC", |(name, _)| name);
+                return div()
+                    .id("empty-target")
+                    .selector(|| "empty-target".into())
+                    .occlude()
+                    .track_focus(&self.peek_focus)
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .bg(p.surface)
+                    .text_color(p.text)
+                    .p(u(10.))
+                    .gap(u(8.))
+                    .child(div().font_weight(FontWeight::BOLD).child(name.to_owned()))
+                    .child("Choose New chat or Accounts for this target.")
+                    .child(
+                        div()
+                            .id("close-empty-target")
+                            .selector(|| "close-empty-target".into())
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                ws.update(cx, |w, cx| w.close_peek(cx));
+                            })
+                            .child(crate::kit::Button::new("", "Back to board  Esc").face(p)),
+                    )
+                    .into_any_element();
+            }
             Peek::Chat(id) => (id.clone(), MenuAt::Peek),
             Peek::Pane(i) => match state.seat(*i) {
                 Some(id) => (id.to_owned(), MenuAt::Pane(*i)),
@@ -663,6 +715,7 @@ impl Board {
                 .child(SharedString::from(text))
         };
         let strip = match &peek {
+            Peek::Vacant(_) => unreachable!(),
             Peek::Chat(_) => {
                 let to_board = {
                     let (ws, id) = (ws.clone(), id.clone());
