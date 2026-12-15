@@ -1,4 +1,4 @@
 ### Fixed
 
-- Clearing a draft in Codex no longer leaves a draft tag that holds up
-  messages and helper reports indefinitely.
+- Luna no longer holds back messages and helper reports after mistaking
+  the footer below an empty Codex 0.177.4 composer for a draft.

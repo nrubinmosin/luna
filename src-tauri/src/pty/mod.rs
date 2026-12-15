@@ -304,8 +304,6 @@ struct Session {
     /// keys tell (see `draft_after`): a notice typed on top of a draft would
     /// go out with it.
     draft: Arc<AtomicU64>,
-    /// An idle Codex chat whose draft only the keys can vouch for.
-    unreadable_draft: Option<screen::UnreadableDraft>,
     /// A person's keys, kept back while Luna types into the composer around
     /// their draft (see `hold_keys`); None the rest of the time.
     held_keys: Arc<Mutex<Option<Vec<String>>>>,

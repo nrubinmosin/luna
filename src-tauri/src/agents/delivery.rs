@@ -611,7 +611,7 @@ pub(super) fn type_text(
     baseline: u32,
 ) -> Result<Option<bool>, String> {
     let hold = pty.hold_keys(id).ok_or("no such session")?;
-    if !pty.has_draft(id) {
+    if pty.can_type(id) {
         return type_in(pty, id, &fresh_jobs(text, jobs), turn_before, baseline, hold).map(Some);
     }
     if !puts_draft_aside(pty.provider(id)) {

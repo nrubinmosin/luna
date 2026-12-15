@@ -150,10 +150,13 @@ pub(in crate::agents) fn ready_for_notice(pty: &crate::pty::PtyManager, caller: 
         && drawn_for_notice(pty, caller)
 }
 
-/// A CLI just started has drawn something, and may not be taking text yet: its
-/// prompt says it is. For its first minute only: a prompt Luna cannot read (a mode
-/// with a mark of its own, a CLI that draws it differently) must not silence notices.
+/// Codex can hide the composer behind an overlay at any age. Claude Code
+/// can keep its cursor hidden even at the prompt, so for it the startup
+/// check ends after the first minute.
 fn drawn_for_notice(pty: &crate::pty::PtyManager, id: &str) -> bool {
+    if pty.provider(id) == Some(Provider::Codex) {
+        return pty.can_type(id);
+    }
     let long_up = pty.probe(id).is_none_or(|p| (now_ms() as u128).saturating_sub(p.spawned_at_ms) >= SESSION_RETURN_MS as u128);
     long_up || pty.at_prompt(id) || pty.has_draft(id)
 }
@@ -2046,6 +2049,29 @@ mod tests {
     }
 
     #[test]
+    fn codex_accepts_no_text_behind_an_overlay_or_during_a_repaint_even_without_a_draft() {
+        let id = "codex-covered";
+        let terminal = crate::pty::notice_terminal(id, Provider::Codex, false);
+        let pty = crate::pty::manager();
+        let blocked = || {
+            assert!(!pty.has_draft(id));
+            assert!(!ready_for_notice(pty, id));
+            assert_eq!(type_text(pty, id, "held", &[], None, 1).unwrap(), None);
+            assert!(terminal.input.try_recv().is_err());
+        };
+        assert!(ready_for_notice(pty, id));
+        terminal.show_output("\x1b[?1049h\x1b[H› ");
+        blocked();
+        terminal.show_output("\x1b[?1049l\x1b[?25l\x1b[H──────\r\n› \r\n──────\x1b[2;3H");
+        blocked();
+        terminal.show_output("\x1b[?2026h\x1b[?25h");
+        blocked();
+        terminal.show_output("\x1b[?2026l");
+        assert!(ready_for_notice(pty, id));
+        crate::activity::forget(id);
+    }
+
+    #[test]
     fn a_restart_notice_and_its_rider_survive_a_draft_and_a_closed_write_gate() {
         let _alone = crate::agents::stops_for_test();
         let (caller, id) = ("resumed-draft-caller", "resumed-draft-helper");
@@ -2071,7 +2097,7 @@ mod tests {
         };
         assert!(pending());
         assert!(terminal.input.try_recv().is_err());
-        crate::pty::manager().set_draft(caller, 0);
+        terminal.show_output("\r\x1b[K› ");
         crate::starts::under_update_for_test(caller);
         run_between(caller, Box::new(|| crate::starts::set_update(true)));
         tick_for_test(caller);
@@ -2414,7 +2440,7 @@ mod tests {
                 assert_eq!(terminal.input.try_iter().collect::<String>().matches(NOTICE_TAG).count(), 1);
             }
             assert!(terminals[size - 1].input.try_recv().is_err(), "the draft gets no keys");
-            pty.set_draft(&ids[size - 1], 0);
+            terminals[size - 1].show_output("\r\x1b[K› ");
             tick();
             assert_eq!(terminals[size - 1].input.try_iter().collect::<String>().matches(NOTICE_TAG).count(), 1);
             tick();

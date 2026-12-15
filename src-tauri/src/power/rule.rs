@@ -485,23 +485,23 @@ mod tests {
         let fresh = || {
             refusal_for_power_test(lead);
             claim = Some(claim_refusal_for_test(chat));
-            crate::pty::manager().set_draft(chat, 1);
+            terminal.show_output("\r› x");
             summary.clone()
         };
         let (state, _, result) = barrier(lock.lock().unwrap(), &lock, &gate, fresh, || at(0), || clock);
         assert_eq!(result, Effect::Canceled, "the notifier claimed the refusal but has not entered power admission");
         drop(state);
-        crate::pty::manager().set_draft(chat, 0);
+        terminal.show_output("\r\x1b[K› ");
         drop(claim);
         assert!(!countdown(), "a live top chat can still take the refusal");
         notifier_tick_for_test(chat);
         assert!(terminal.input.try_iter().collect::<String>().contains("No place was left"));
         assert!(countdown(), "the notifier delivered it");
         refusal_for_power_test(lead);
-        crate::pty::manager().set_draft(chat, 1);
+        terminal.show_output("\r› x");
         notifier_tick_for_test(chat);
         assert!(terminal.input.try_recv().is_err() && countdown(), "the draft holds the notice only");
-        crate::pty::manager().set_draft(chat, 0);
+        terminal.show_output("\r\x1b[K› ");
         expire_refusal_for_test(chat);
         assert!(countdown(), "the hold has a deadline");
         drop(terminal);

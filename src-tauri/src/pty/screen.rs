@@ -294,6 +294,9 @@ pub(super) fn backlog_at(scrollback: &Mutex<Scrollback>, sent: &Mutex<Sent>, siz
 #[derive(Default)]
 pub(super) struct Drawn {
     parser: Option<vt100::Parser>,
+    /// vt100 does not track synchronized output. Read its boundaries from
+    /// exactly the bytes drawn, even when a read splits an escape sequence.
+    modes: Modes,
     /// The generation (`Scrollback::written`) it is drawn to.
     at: u64,
     size: (u16, u16),
@@ -318,6 +321,15 @@ pub(super) fn drawn_screen<R>(
     size: (u16, u16),
     f: impl FnOnce(&vt100::Screen) -> R,
 ) -> R {
+    drawn_with_modes(drawn, scrollback, size, |screen, _| f(screen))
+}
+
+fn drawn_with_modes<R>(
+    drawn: &Mutex<Drawn>,
+    scrollback: &Mutex<Scrollback>,
+    size: (u16, u16),
+    f: impl FnOnce(&vt100::Screen, &Modes) -> R,
+) -> R {
     let mut d = drawn.lock().unwrap_or_else(|e| e.into_inner());
     let d = &mut *d;
     let (anew, bytes, written) = {
@@ -325,7 +337,10 @@ pub(super) fn drawn_screen<R>(
         let behind = sb.written.checked_sub(d.at).and_then(|n| usize::try_from(n).ok());
         match behind.filter(|n| d.parser.is_some() && d.size == size && *n <= sb.bytes.len()) {
             Some(n) => (false, sb.last(n), sb.written),
-            None => (true, sb.all(), sb.written),
+            None => {
+                d.modes = sb.trimmed.clone();
+                (true, sb.all(), sb.written)
+            }
         }
     };
     (d.at, d.size) = (written, size);
@@ -342,7 +357,8 @@ pub(super) fn drawn_screen<R>(
             replay(&bytes, size.0, size.1)
         }
     };
-    f(d.parser.insert(parser).screen())
+    d.modes.feed(&bytes);
+    f(d.parser.insert(parser).screen(), &d.modes)
 }
 
 /// Replays raw pty output through a terminal emulator and returns the visible
@@ -454,18 +470,6 @@ pub(super) const DRAFT_FLAGS: u64 = DRAFT_BACKSLASH | DRAFT_PASTE;
 /// keys' word on a draft stands (see `has_draft`).
 const DRAFT_SETTLE_MS: u64 = 1_500;
 
-/// Give an unreadable composer the same quiet window as a notice (20 s):
-/// ample time for a slow repaint or a transient picker to go away. Count
-/// from the first idle look, never from a key typed during a long turn.
-const UNREADABLE_MS: u64 = 20_000;
-
-pub(super) struct UnreadableDraft {
-    count: u64,
-    typed_ms: u64,
-    turns: u32,
-    since: u64,
-}
-
 /// What a CLI's composer holds, read off its screen.
 #[derive(Debug, PartialEq)]
 pub struct Composer {
@@ -487,34 +491,17 @@ pub struct Composer {
 /// with a mark of its own (`!`), a screen not drawn yet.
 #[cfg(test)]
 pub fn read_composer(bytes: &[u8], rows: u16, cols: u16, provider: Provider) -> Option<Composer> {
-    composer_on(replay(bytes, rows, cols).screen(), rows, cols, provider)
+    let mut modes = Modes::default();
+    modes.feed(bytes);
+    composer_on(replay(bytes, rows, cols).screen(), rows, cols, provider, &modes)
 }
 
 /// `read_composer` of a screen drawn already.
-fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider) -> Option<Composer> {
-    if screen.hide_cursor() {
+fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider, modes: &Modes) -> Option<Composer> {
+    if screen.hide_cursor() || (provider == Provider::Codex && modes.synchronized) {
         return None;
     }
-    composer_at(screen, rows, cols, provider, screen.cursor_position().0)
-}
-
-/// A framed Codex draft can still be seen when a picker takes the
-/// cursor. Protect the text without declaring the CLI ready for input.
-fn draft_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider) -> Option<Composer> {
-    composer_on(screen, rows, cols, provider).or_else(|| {
-        if provider != Provider::Codex {
-            return None;
-        }
-        let first = |r| screen.cell(r, 0).map_or("", |c| c.contents());
-        let top = (1..rows).rev().find(|&r| first(r) == "›")?;
-        if first(top - 1) != "─" || !(top + 1..rows).any(|r| first(r) == "─") {
-            return None;
-        }
-        composer_at(screen, rows, cols, provider, top)
-    })
-}
-
-fn composer_at(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider, cursor: u16) -> Option<Composer> {
+    let (cursor, _) = screen.cursor_position();
     let first = |r: u16| screen.cell(r, 0).map_or("", |c| c.contents());
     let rule = |r: u16| first(r) == "─";
     let blank = |r: u16| (0..cols).all(|c| screen.cell(r, c).is_none_or(|x| x.contents().trim().is_empty()));
@@ -537,8 +524,16 @@ fn composer_at(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
             }
             // 0.177.4 frames the composer with rules. The footer follows
             // immediately, and a blank line inside the rules is still input.
-            let framed = top > 0 && rule(top - 1);
-            (top + 1..rows).find(|&r| rule(r) || (!framed && blank(r))).unwrap_or(rows)
+            // An older "─ Worked for ..." divider is not a frame.
+            let full_rule = |r| (0..cols).all(|c| screen.cell(r, c).is_some_and(|x| x.contents() == "─"));
+            let framed = top > 0 && full_rule(top - 1);
+            let end = (top + 1..rows).find(|&r| rule(r) || (!framed && blank(r))).unwrap_or(rows);
+            // 0.177.4 runs even its ordinary prompt on the alternate
+            // screen. Require its complete frame there, never a lone mark.
+            if (screen.alternate_screen() || modes.alternate) && (!framed || end == rows || !full_rule(end)) {
+                return None;
+            }
+            end
         }
     };
     if cursor >= end {
@@ -596,12 +591,14 @@ fn composer_at(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
 /// a dim placeholder after it. A dialog's `❯` picks a line with words on it.
 #[cfg(test)]
 pub fn at_empty_prompt(bytes: &[u8], rows: u16, cols: u16, provider: Provider) -> bool {
-    at_empty_prompt_on(replay(bytes, rows, cols).screen(), rows, cols, provider)
+    let mut modes = Modes::default();
+    modes.feed(bytes);
+    at_empty_prompt_on(replay(bytes, rows, cols).screen(), rows, cols, provider, &modes)
 }
 
 /// `at_empty_prompt` of a screen drawn already.
-fn at_empty_prompt_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider) -> bool {
-    if let Some(c) = composer_on(screen, rows, cols, provider) {
+fn at_empty_prompt_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider, modes: &Modes) -> bool {
+    if let Some(c) = composer_on(screen, rows, cols, provider, modes) {
         return c.text.is_empty();
     }
     if provider != Provider::Claude {
@@ -780,10 +777,11 @@ fn thread_in_title(title: &str) -> Option<&str> {
 /// so the scrollback cap cannot take it away, and the window title the CLI last
 /// set (OSC 0 or 2), which no pane shows. The scanner keeps its place between
 /// reads, so a sequence split across two of them still counts.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Modes {
     pub(super) on: std::collections::BTreeMap<u16, bool>,
     alternate: bool,
+    synchronized: bool,
     /// 0 ground, 1 after ESC, 2 after ESC [, 3 in the parameters of ESC [ ?,
     /// 4 in the number of ESC ], 5 in the text of a title.
     state: u8,
@@ -817,6 +815,7 @@ impl Modes {
                 (_, 0x1b) => 1,
                 (1, b'c') => {
                     self.alternate = false;
+                    self.synchronized = false;
                     self.on.clear();
                     0
                 }
@@ -855,6 +854,8 @@ impl Modes {
             let n = std::str::from_utf8(p).ok().and_then(|p| p.parse::<u16>().ok());
             if n == Some(1049) {
                 self.alternate = set;
+            } else if n == Some(2026) {
+                self.synchronized = set;
             } else if let Some(n) = n.filter(|n| KEPT_MODES.contains(n)) {
                 // Alacritty keeps just the last reporting mode and the
                 // last encoding enabled, regardless of numeric order.
@@ -895,80 +896,64 @@ pub fn session_modes(id: String) -> String {
 }
 
 impl PtyManager {
-    /// Whether a person has left something typed and not sent in the
-    /// session's composer. The keys say whether there may be (`draft_after`);
-    /// the screen, where the composer can be read, says whether there is: a
-    /// draft cleared in a way the keys do not tell (Esc Esc, a word deleted)
-    /// or one of nothing but spaces is none, and the count starts over. Keys
-    /// just typed may not be drawn yet, so the screen is asked only once
-    /// they have settled. A person who has stashed a draft in Claude Code
-    /// (Ctrl+S) gets it back from the CLI with the next prompt, theirs or
-    /// Luna's, with no key that says so: while one may be stashed, an empty
-    /// count is asked about too. So is it for Codex always: its Up and Ctrl+R
-    /// recall a line of history into the composer with no typing to count,
-    /// and a notice pasted there would be sent along with it. Its composer
-    /// leaves the dim placeholder out (`composer_on`), so an empty one reads
-    /// as empty; Claude Code's placeholder cannot be told from text while its
-    /// cursor is hidden, so it is asked only on the keys' word.
+    /// Whether to show a draft tag. An unreadable Codex screen with no
+    /// counted keys gives no evidence for a tag or permission to type.
     pub fn has_draft(&self, id: &str) -> bool {
-        self.has_draft_at(id, now_ms())
+        self.has_draft_at(id, now_ms()).unwrap_or(false)
     }
 
-    pub(super) fn has_draft_at(&self, id: &str, now: u64) -> bool {
-        let (generation, provider, n, typed_ms) = {
+    /// Whether Luna may type directly into the composer. Codex requires a
+    /// positively empty prompt even when there were no keys to count.
+    pub(crate) fn can_type(&self, id: &str) -> bool {
+        self.has_draft_at(id, now_ms()) == Some(false)
+    }
+
+    /// Recheck the screen on every look once keys have settled. Codex can
+    /// recall history with no typing. Claude Code can restore a stash, so
+    /// check it on an empty count only when Ctrl+S may have put text aside.
+    /// An unreadable screen preserves any count indefinitely. None means
+    /// Codex is unreadable with no count, or the session has gone away.
+    pub(super) fn has_draft_at(&self, id: &str, now: u64) -> Option<bool> {
+        let (generation, n, typed_ms) = {
             let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(s) = sessions.get(id) else { return false };
+            let s = sessions.get(id)?;
             let n = s.draft.load(Ordering::Relaxed);
             let stashing = s.stashing.load(Ordering::Relaxed);
             let typed = n & !DRAFT_FLAGS > 0;
             if !typed && !stashing && s.provider != Provider::Codex {
-                return false;
+                return Some(false);
             }
             let typed_ms = s.typed_ms.load(Ordering::Relaxed);
             if typed && now.saturating_sub(typed_ms) < DRAFT_SETTLE_MS {
-                return true;
+                return Some(true);
             }
-            (s.generation, s.provider, n, typed_ms)
+            (s.generation, n, typed_ms)
         };
         // Drawn already caches by bytes appended. Two pieces of a repaint
         // can arrive in one millisecond, with the cursor hidden in between.
-        let composer = self.with_screen(id, draft_on).flatten();
-        let idle = if composer.is_none() && provider == Provider::Codex && n & !DRAFT_FLAGS > 0 {
-            crate::activity::turn_state(id).filter(|t| t.turn == crate::activity::Turn::Idle)
-        } else {
-            None
-        };
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(s) = sessions.get_mut(id) else { return false };
+        let composer = self.composer(id);
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let s = sessions.get(id)?;
         // A key or a replacement session while we read gets its own look.
         if s.generation != generation || s.draft.load(Ordering::Relaxed) != n || s.typed_ms.load(Ordering::Relaxed) != typed_ms {
-            return true;
+            return Some(true);
         }
-        let previous = s.unreadable_draft.take();
         match composer {
             Some(c) if c.text.is_empty() => {
                 s.draft.store(0, Ordering::Relaxed);
                 if !c.stashed {
                     s.stashing.store(false, Ordering::Relaxed);
                 }
-                false
+                Some(false)
             }
             Some(c) => {
                 // A stashed draft back in place counts as typed.
                 s.draft.store(n.max(c.text.chars().count() as u64), Ordering::Relaxed);
-                true
+                Some(true)
             }
-            None => {
-                let Some(turn) = idle else { return n & !DRAFT_FLAGS > 0 };
-                let turns = turn.turns_ended;
-                let since = previous.filter(|d| d.count == n && d.typed_ms == typed_ms && d.turns == turns).map_or(now, |d| d.since);
-                if now.saturating_sub(since) >= UNREADABLE_MS {
-                    s.draft.store(0, Ordering::Relaxed);
-                    return false;
-                }
-                s.unreadable_draft = Some(UnreadableDraft { count: n, typed_ms, turns, since });
-                true
-            }
+            None if n & !DRAFT_FLAGS > 0 => Some(true),
+            None if s.provider == Provider::Claude => Some(false),
+            None => None,
         }
     }
 
@@ -980,9 +965,8 @@ impl PtyManager {
     }
 
     pub fn set_draft(&self, id: &str, n: u64) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = sessions.get_mut(id) {
-            s.unreadable_draft = None;
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = sessions.get(id) {
             s.draft.store(n, Ordering::Relaxed);
         }
     }
@@ -995,14 +979,14 @@ impl PtyManager {
 
     /// `f` on the session's screen as it stands now, at the pty's size
     /// (`drawn_screen`); None for a session that is not there.
-    fn with_screen<R>(&self, id: &str, f: impl FnOnce(&vt100::Screen, u16, u16, Provider) -> R) -> Option<R> {
+    fn with_screen<R>(&self, id: &str, f: impl FnOnce(&vt100::Screen, u16, u16, Provider, &Modes) -> R) -> Option<R> {
         let (provider, scrollback, size, drawn) = {
             let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let s = sessions.get(id)?;
             (s.provider, Arc::clone(&s.scrollback), Arc::clone(&s.size), Arc::clone(&s.drawn))
         };
         let (rows, cols) = *size.lock().unwrap_or_else(|e| e.into_inner());
-        Some(drawn_screen(&drawn, &scrollback, (rows, cols), |screen| f(screen, rows, cols, provider)))
+        Some(drawn_with_modes(&drawn, &scrollback, (rows, cols), |screen, modes| f(screen, rows, cols, provider, modes)))
     }
 
     /// The thread a Codex session's TUI says it is on now (`CODEX_TITLE`), by
@@ -1029,7 +1013,7 @@ impl PtyManager {
     /// stuck on — a first-run notice, a picker, an error the transcript will
     /// never carry — and what a person would see in the pane.
     pub fn screen(&self, id: &str) -> Option<String> {
-        self.with_screen(id, |screen, _, _, _| screen_text(screen))
+        self.with_screen(id, |screen, _, _, _, _| screen_text(screen))
     }
 }
 
@@ -1475,6 +1459,7 @@ mod tests {
             let prompt = format!("\x1b[1m›\x1b[C{input}\x1b[0m");
             let bytes = drawn(
                 &[
+                    (1, 1, "\x1b[?1049h"),
                     (24, 66, "\x1b[38;5;179m⚠ weekly limit: 14% left · /status\x1b[0m"),
                     (25, 1, &rule),
                     (26, 1, &prompt),
@@ -1490,7 +1475,20 @@ mod tests {
         };
         assert_eq!(read("\x1b[2mAsk Codex to do anything", (26, 3)).as_deref(), Some(""));
         assert_eq!(read("\x1b[mdraft191", (26, 11)).as_deref(), Some("draft191"));
+        assert_eq!(read("\x1b[36;22m[Pasted Content 3500 chars]", (26, 30)).as_deref(), Some("[Pasted Content 3500 chars]"));
         assert_eq!(read("\x1b[mdraft191", (30, 3)), None);
+        assert_eq!(read("\x1b[2mAsk Codex to do anything", (30, 21)), None, "Ctrl+R search has the cursor");
+    }
+
+    #[test]
+    fn a_blank_row_ends_only_an_unframed_codex_composer() {
+        let rule = "─".repeat(60);
+        let read = |above: &str, cursor| {
+            let rows = [(4, 1, above), (5, 1, "› first"), (7, 3, "second"), (8, 1, rule.as_str()), (9, 3, "footer")];
+            read_composer(&drawn(&rows, cursor), 10, 60, Provider::Codex).map(|c| c.text)
+        };
+        assert_eq!(read(&rule, (7, 9)).as_deref(), Some("first\n\nsecond"));
+        assert_eq!(read("─ Worked for 1m 22s ─────────", (5, 8)).as_deref(), Some("first"));
     }
 
     #[test]

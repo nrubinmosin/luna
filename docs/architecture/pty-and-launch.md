@@ -426,8 +426,11 @@ configuration writes.
 - The composer and draft are read off the screen (`pty::read_composer`): the
   cursor stands at the caret in both CLIs. Claude Code's `❯` and Codex's
   `›` sit between rules. Older Codex draws a blank row below the composer
-  instead. For draft checks alone, the two rules also identify the Codex
-  composer when the cursor is hidden or elsewhere.
+  instead. Codex requires a visible cursor in the composer outside
+  synchronized output (`?2026`). On the alternate screen even an ordinary
+  Codex prompt needs both full-width rules to identify it. The mode scanner
+  follows the same bytes as the emulator so a partial repaint cannot clear
+  a draft.
 
 ## Invariants
 
