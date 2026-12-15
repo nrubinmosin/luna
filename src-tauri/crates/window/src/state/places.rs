@@ -142,6 +142,7 @@ impl WindowState {
         let missing: std::collections::HashSet<_> = self
             .merged
             .iter()
+            .chain(self.new_chat.last_environment.as_ref())
             .chain(self.boards.iter().flat_map(|b| b.slots.iter().flatten().flatten()).filter_map(|place| match place {
                 Place::Guest { environment, .. } => Some(environment),
                 _ => None,
@@ -161,6 +162,10 @@ impl WindowState {
         let before = self.merged.len();
         self.merged.retain(|e| e != id);
         let mut changed = before != self.merged.len();
+        if self.new_chat.last_environment.as_ref() == Some(id) {
+            self.new_chat.last_environment = None;
+            changed = true;
+        }
         if matches!(&self.peek, Some(Peek::Vacant(t)) if t == target) {
             self.peek = None;
             changed = true;

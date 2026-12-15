@@ -1,11 +1,5 @@
 //! A group always owns the same catalog, including while its link is down.
 use super::*;
-use crate::{
-    host::Attachment,
-    panels::{ask, cmd},
-    settings::Environments,
-};
-use serde_json::json;
 
 pub(super) const OFFLINE: &str = "This action needs a connection to this target.";
 
@@ -57,80 +51,20 @@ impl Group {
     }
 }
 
-pub(super) enum Start {
-    Pending,
-    Failed(String),
-}
-
 impl Sidebar {
-    /// Ask This PC for a fresh fingerprint, with the same status, revision
-    /// and workspace write fence as Settings. No implicit start on focus.
-    fn start(&mut self, guest: Models, cx: &mut Context<Self>) {
-        let target = guest.host.binding().target;
-        let Target::Docker(id) = target.clone() else { return };
-        if !guest.host.attachment_current()
-            || guest.core.read(cx).link().state != LinkState::Stopped
-            || guest.workspace.read(cx).frozen()
-            || self.workspace().read(cx).frozen()
-            || matches!(self.starts.get(&target), Some(Start::Pending))
-        {
-            return;
-        }
-        let coordinator = Attachment::capture(&self.models.host);
-        if coordinator.target() != &Target::ThisPc {
-            return;
-        }
-        self.starts.insert(target.clone(), Start::Pending);
-        cx.notify();
-        let (ready, saved) = futures::channel::oneshot::channel();
-        guest.workspace.update(cx, |w, cx| {
-            w.save_for_maintenance(
-                move |result, _| {
-                    let _ = ready.send(result);
-                },
-                cx,
-            )
-        });
-        cx.spawn(async move |this, cx| {
-            let result: Result<(), String> = async {
-                saved.await.map_err(|_| "The workspace closed.")??;
-                let rows = ask::<Environments>(&coordinator, cmd::ENVIRONMENT_LIST, json!({"checkStatus":true})).await?;
-                if let Some(why) = rows.registry_error {
-                    return Err(why);
-                }
-                let args = rows
-                    .environments
-                    .iter()
-                    .find(|r| r.id == id.as_str())
-                    .and_then(|row| row.lifecycle(rows.revision, cmd::ENVIRONMENT_START))
-                    .filter(|_| guest.host.attachment_current() && rows.available)
-                    .ok_or("The environment changed. Check Settings.")?;
-                ask::<Environments>(&coordinator, cmd::ENVIRONMENT_START, args).await?;
-                Ok(())
-            }
-            .await;
-            if guest.host.attachment_current() {
-                guest.workspace.update(cx, |w, cx| w.thaw(cx));
-            }
-            let _ = this.update(cx, |s, cx| {
-                s.starts.remove(&target);
-                if let Err(why) = result {
-                    s.starts.insert(target, Start::Failed(why));
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    pub(crate) fn start_click(guest: Models) -> crate::kit::OnClick {
+        Rc::new(move |_, cx| crate::settings::start_environment(guest.clone(), cx, |_| true))
     }
 
     pub(super) fn group_header(&self, p: &Palette, group: &Group, cx: &mut Context<Self>) -> AnyElement {
         let target = &group.target;
         let models = &group.models;
         let link = models.core.read(cx).link();
-        let pending = matches!(self.starts.get(target), Some(Start::Pending));
+        let start = &models.workspace.read(cx).environment_start;
+        let pending = start.pending();
         let status = if pending { "Starting…" } else { crate::link_label(models, cx) };
-        let reason = match self.starts.get(target) {
-            Some(Start::Failed(why)) => Some(format!("Start failed. {why}")),
+        let reason = match start {
+            crate::workspace::EnvironmentStart::Failed(why) => Some(format!("Start failed. {why}")),
             _ if !pending && !matches!(link.state, LinkState::Up | LinkState::Stopped | LinkState::Starting) => link.error.clone(),
             _ => None,
         };
@@ -184,26 +118,20 @@ impl Sidebar {
                     .flex_none()
                     .text_size(u(11.))
                     .text_color(if connected(models, cx) { p.text_dim } else { p.text })
-                    .child(if link.state == LinkState::Mismatch { "Refresh required" } else { status }),
+                    .when(pending, |d| {
+                        let id = key(target, "group-starting".into());
+                        d.selector(move || id)
+                    })
+                    .child(if !pending && link.state == LinkState::Mismatch { "Refresh required" } else { status }),
             )
             .when(!pending && link.state == LinkState::Stopped && matches!(target, Target::Docker(_)), |d| {
                 let owner = models.clone();
                 let id = key(target, "group-start".into());
-                let sidebar = cx.weak_entity();
-                d.child(
-                    Button::new(id, "Start")
-                        .small()
-                        .enabled(can_start)
-                        .on_click(move |_, cx| {
-                            let _ = sidebar.update(cx, |s, cx| s.start(owner.clone(), cx));
-                        })
-                        .render(p)
-                        .tip(
-                            self.tips,
-                            p,
-                            vec![if can_start { "Start this environment" } else { "Wait for This PC and maintenance to finish." }.into()],
-                        ),
-                )
+                d.child(Button::new(id, "Start").small().enabled(can_start).on_click_rc(Self::start_click(owner)).render(p).tip(
+                    self.tips,
+                    p,
+                    vec![if can_start { "Start this environment" } else { "Wait for This PC and maintenance to finish." }.into()],
+                ))
             });
         div()
             .flex()

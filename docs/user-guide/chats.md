@@ -2,12 +2,14 @@
 
 A board can show chats from **This PC** and Docker environments side by
 side. When you have more than one target, each pane shows the target name
-before the chat title. Click a pane to work in that target. **New chat**,
-quick chat and **Accounts** follow the focused pane. With no target in
-focus they use **This PC**. If the window is still loading a saved
+before the chat title. Click a pane to work in that target. Quick chat
+and **Accounts** follow the focused pane. With no target in focus they
+use **This PC**. If the window is still loading a saved
 environment pane, wait for that target or select a connected pane.
 If quick chat opens a dialog after you switch panes, the dialog still
 uses the folder and accounts of the target where you started it.
+If that target is offline, quick chat opens **New chat** there. You can
+start a stopped environment or wait for the connection.
 
 The sidebar lists **This PC** first, then environments in the order you
 added them. Each group shows its connection state and the current board's
@@ -69,7 +71,23 @@ Hand-edited account files have no Library entry.
 
 ## Creating a chat
 
-**New chat** (Ctrl+N) asks for a folder and an account, plus the **Git worktree**
+**New chat** (Ctrl+N) shows **Target** first when you have environments.
+Luna selects the focused pane's target. With no target in focus it uses
+the last one where you created a chat, or **This PC** for your first chat.
+A folder's **+** opens on that folder and its target. Luna keeps the
+opening folder if that target reconnects. Choosing a different
+target loads its folders, accounts and models. Check the settings again
+and confirm any trust choices for that target.
+
+Choose **Start** beside a dimmed environment to start it here. Wait for
+the connection, choose a folder and account, then click **Create**.
+Opening the dialog alone leaves a stopped environment stopped. If you
+already chose **Start** in Settings or the sidebar, the dialog follows
+that start. The sidebar shows **Starting…** whichever control you used.
+If Start fails, the dialog explains why and recovers when the connection
+returns. Canceling leaves no chat, even if the environment finishes starting.
+
+The dialog asks for a folder and an account, plus the **Git worktree**
 and **Luna tools** checkboxes. **Luna tools** asks for Luna's MCP tools at the chat's launch
 ([agents](agents.md)), which it gets where Luna can set them up then; a chat without them can still be typed into, and have
 its model's questions answered, by another of your chats that has them

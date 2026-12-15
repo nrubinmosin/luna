@@ -188,7 +188,9 @@ one whose sidebar is empty.
 **Sidebar.** The current board's chats are grouped by target, then launch
 folder. Use the arrow beside a target to fold its list. A stopped
 environment has a **Start** button. Click a folder header to fold it or open it. Its **+** starts a
-new chat in that folder. The pin beside **+ New chat** keeps the list
+new chat in that folder on that target. **+ New chat** lets you
+[choose the target](chats.md#creating-a-chat) and start a stopped
+environment. The pin beside it keeps the list
 open. Unpin it for a narrow strip of status dots, with a marker on the
 selected chat. Hover over the strip to open the list across the board,
 then move away to close it. Green dots pulse while a chat is working.

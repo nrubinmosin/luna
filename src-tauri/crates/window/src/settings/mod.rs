@@ -6,7 +6,10 @@
 //! Long work (a CLI's check, an update's download) says where it is in
 //! words; nothing spins.
 
+mod start;
 mod view;
+
+pub(crate) use start::start_environment;
 
 pub use view::SettingsPanel;
 #[cfg(test)]

@@ -116,7 +116,6 @@ pub struct Sidebar {
     focus: FocusHandle,
     pin: FocusHandle,
     rows: HashMap<Place, RowFocus>,
-    starts: HashMap<Target, groups::Start>,
     tab_stops: bool,
     scroll: ScrollHandle,
     #[cfg(any(test, feature = "shots"))]
@@ -143,7 +142,6 @@ impl Sidebar {
             focus: cx.focus_handle(),
             pin: cx.focus_handle(),
             rows: HashMap::new(),
-            starts: HashMap::new(),
             tab_stops: false,
             scroll: ScrollHandle::new(),
             #[cfg(any(test, feature = "shots"))]
@@ -688,9 +686,6 @@ impl Render for Sidebar {
         let groups = Group::all(board, cx);
         let headings = groups.len() > 1;
         let mut visible = std::collections::HashSet::new();
-        self.starts.retain(|target, state| {
-            groups.iter().any(|g| &g.target == target && (matches!(state, groups::Start::Pending) || !connected(&g.models, cx)))
-        });
         for group in &groups {
             if group.folded && headings {
                 continue;
@@ -726,7 +721,7 @@ impl Render for Sidebar {
             .track_focus(&self.pin)
             .focus_visible(|s| s.border_1().border_color(p.info).rounded(u(5.)))
             .tip(self.tips, &p, vec![pin_tip.into()]);
-        let online = crate::focused_models(cx).is_some_and(|m| connected(&m, cx));
+        let ready = crate::focused_models(cx).is_some();
         let header = div().flex().flex_none().items_center().h(u(28.)).gap(u(4.)).pl(u(2.)).pr(u(2.)).child(pin).when(full, |d| {
             d.pr(u(4.)).child(
                 div()
@@ -734,12 +729,12 @@ impl Render for Sidebar {
                     .selector(|| "new-chat".into())
                     .flex_1()
                     .min_w_0()
-                    .when(!online, |d| d.opacity(0.45))
-                    .tip(self.tips, &p, vec![if online { "New chat" } else { OFFLINE }.into()])
+                    .when(!ready, |d| d.opacity(0.45))
+                    .tip(self.tips, &p, vec![if ready { "New chat" } else { OFFLINE }.into()])
                     .on_click({
                         let ws = self.workspace().clone();
                         move |_, window, cx| {
-                            if !crate::focused_models(cx).is_some_and(|m| connected(&m, cx)) {
+                            if crate::focused_models(cx).is_none() {
                                 return;
                             }
                             let seam = ws.read(cx).seams.new_chat.clone();

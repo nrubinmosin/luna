@@ -227,9 +227,6 @@ impl LunaWindow {
 
     fn seam(&mut self, quick: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(models) = crate::focused_models(cx) else { return };
-        if models.core.read(cx).link().state != crate::dto::LinkState::Up {
-            return;
-        }
         let seams = models.workspace.read(cx).seams.clone();
         match if quick { seams.quick_chat } else { seams.new_chat } {
             Some(seam) => seam(window, cx),

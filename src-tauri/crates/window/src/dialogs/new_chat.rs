@@ -1,10 +1,15 @@
-//! The new-chat dialog (src/features/new-chat/NewChatDialog.tsx): folder,
+//! The new-chat dialog: target, folder,
 //! account (which says the CLI), model, effort, the CLI's modes, Luna's tools,
 //! trust, and a worktree where the folder is in git. Everything opens on what
 //! the CLI's own settings files say for the account in that folder, asked of
 //! the core as the page asked (`claude_defaults`, `codex_defaults`); a value
 //! changed here is for this chat only. Create goes through create.rs, the
 //! path the quick chat takes too.
+
+mod targets;
+
+use targets::Stage;
+pub(super) use targets::initial_target;
 
 use super::choice::{
     self, AUTO_REVIEW_SANDBOX, CODEX_APPROVALS, CODEX_EFFORTS, CODEX_SANDBOXES, ClaudeDefaults, ClaudeModel, ClaudeSettings, CodexDefaults,
@@ -100,6 +105,7 @@ struct Check {
 }
 
 pub struct NewChat {
+    stage: Stage,
     origin: Attachment,
     models: Models,
     layer: WeakEntity<DialogLayer>,
@@ -141,6 +147,7 @@ impl NewChat {
     pub fn new(models: Models, layer: WeakEntity<DialogLayer>, folder: Option<String>, cx: &mut Context<Self>) -> NewChat {
         let mut subs = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
+            cx.subscribe(&models.shell, |v, _, _: &crate::TargetsChanged, cx| v.target_changed(cx)),
             cx.observe(&models.workspace, |this, _, cx| this.accounts_came(cx)),
             // Which accounts are signed out, as the status bar learns it.
             cx.observe(&models.status, |_, _, cx| cx.notify()),
@@ -158,6 +165,7 @@ impl NewChat {
         let (worktree, tools) = models.workspace.read(cx).start_in(&start);
         let account = models.workspace.read(cx).new_chat_account(last.as_ref());
         let mut dialog = NewChat {
+            stage: Stage::of(&models, cx),
             origin: Attachment::capture(&models.host),
             models,
             layer,
@@ -185,7 +193,9 @@ impl NewChat {
             _subs: subs,
         };
         dialog.list_wait = dialog.models.workspace.read(cx).creation_wait(cx);
-        dialog.refresh(cx);
+        if dialog.stage == Stage::Ready {
+            dialog.refresh(cx);
+        }
         dialog
     }
 
@@ -200,6 +210,9 @@ impl NewChat {
     /// account taken, and the last chat's folder, as a dialog opened with
     /// them would.
     fn accounts_came(&mut self, cx: &mut Context<Self>) {
+        if self.stage != Stage::Ready {
+            return;
+        }
         let wait = self.models.workspace.read(cx).creation_wait(cx);
         let list_came = self.list_wait.is_some() && wait.is_none();
         if list_came && self.folder.is_empty() {
@@ -254,6 +267,9 @@ impl NewChat {
 
     /// Asks again for everything that depends on the account and the folder.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.stage != Stage::Ready {
+            return;
+        }
         let (folder, Some(account)) = (self.folder.clone(), self.account.clone()) else {
             self.trust = Some((self.key(), CodexFolderTrust { trusted: true, project: None }));
             self.check = Some((self.key(), Check { refusal: None, worktree_ok: false }));
@@ -601,6 +617,9 @@ impl NewChat {
     }
 
     pub(super) fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stage != Stage::Ready {
+            return;
+        }
         if self.browser.take().is_some() {
             cx.notify();
             return;
@@ -611,7 +630,7 @@ impl NewChat {
             if !self.models.host.attachment_current() || self.creating {
                 return;
             }
-            *self = Self::new(self.models.clone(), self.layer.clone(), None, cx);
+            *self = Self::new(self.models.clone(), self.layer.clone(), self.also.clone(), cx);
         }
         let target = self.origin.clone();
         if target.session_paths().is_guest() {
@@ -631,7 +650,7 @@ impl NewChat {
         cx.spawn_in(window, async move |this, cx| match picked.await {
             Ok(Some(path)) => {
                 let _ = this.update(cx, |v, cx| {
-                    if target.ensure_current().is_ok() {
+                    if v.stage == Stage::Ready && target.ensure_current().is_ok() {
                         v.picked(&path.to_string_lossy(), cx);
                     }
                 });
@@ -708,7 +727,8 @@ impl NewChat {
     }
 
     pub fn can_create(&self) -> bool {
-        self.origin.ensure_current().is_ok()
+        self.stage == Stage::Ready
+            && self.origin.ensure_current().is_ok()
             && !self.folder.is_empty()
             && self.account.is_some()
             && self.trusted().is_some()
@@ -753,7 +773,7 @@ impl NewChat {
     }
 
     pub fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_create() {
+        if !self.can_create() || !self.connected(cx) {
             return;
         }
         let Some(account) = self.account.clone() else { return };
@@ -838,19 +858,25 @@ impl Render for NewChat {
             }
         });
         let provider = self.provider();
-        let mut body = div().flex().flex_col().gap(u(8.)).p(u(8.)).child(ui::note(
-            &p,
-            match provider {
-                Provider::Claude => "Opens on this account's Claude Code settings; anything changed here applies to this chat only",
-                Provider::Codex => "Opens on this account's Codex config.toml; anything changed here applies to this chat only",
-            },
-        ));
-        body = body.child(self.folders(&p, cx)).child(self.account_row(&p, cx));
-        body = match provider {
-            Provider::Claude => body.child(self.claude_fields(&p, tips, cx)),
-            Provider::Codex => body.child(self.codex_fields(&p, tips, cx)),
-        };
-        let can = self.can_create();
+        let mut body = div().flex().flex_col().gap(u(8.)).p(u(8.)).children(self.targets(&p, tips, cx));
+        let ready = self.stage == Stage::Ready && self.connected(cx);
+        if ready {
+            body = body.child(ui::note(
+                &p,
+                match provider {
+                    Provider::Claude => "Opens on this account's Claude Code settings; anything changed here applies to this chat only",
+                    Provider::Codex => "Opens on this account's Codex config.toml; anything changed here applies to this chat only",
+                },
+            ));
+            body = body.child(self.folders(&p, cx)).child(self.account_row(&p, cx));
+            body = match provider {
+                Provider::Claude => body.child(self.claude_fields(&p, tips, cx)),
+                Provider::Codex => body.child(self.codex_fields(&p, tips, cx)),
+            };
+        } else {
+            body = body.child(self.progress(&p, cx));
+        }
+        let can = ready && self.can_create();
         let foot = div()
             .flex()
             .flex_none()

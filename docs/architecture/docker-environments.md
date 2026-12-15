@@ -398,6 +398,12 @@ retires the reader and shows the target as stopped or unavailable.
 A mutation invalidates pending checks and triggers another read even on
 failure. Container state is independent of the relay connection.
 
+Start in the sidebar and New chat shares `settings/start.rs`. It flushes
+the selected workspace and asks This PC for fresh status and an entry
+fingerprint. Closing New chat or switching targets before submission
+cancels the request. After submission, only the native coordinator
+starts the container and core. The window waits for the UI link to attach.
+
 The window checks the coordinator connection revision for Start, Stop,
 Remove and Forget. It freezes workspace writes for that target while
 the request runs. A refusal preserves the UI reader and the writer's

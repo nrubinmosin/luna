@@ -328,11 +328,12 @@ impl SettingsPanel {
             .map(|m| (m.workspace, m.host));
         let (ready, saved) = futures::channel::oneshot::channel();
         if let Some((ws, _)) = &workspace {
-            if ws.read(cx).frozen() {
+            if ws.read(cx).frozen() || (command == cmd::ENVIRONMENT_START && ws.read(cx).environment_start.pending()) {
                 return;
             }
             ws.update(cx, |w, cx| {
                 w.save_for_maintenance(
+                    command,
                     move |result, _| {
                         let _ = ready.send(result);
                     },
@@ -389,7 +390,12 @@ impl SettingsPanel {
                     })
                     .detach();
                 } else if host.attachment_current() {
-                    ws.update(cx, |w, cx| w.thaw(cx));
+                    ws.update(cx, |w, cx| {
+                        if command == cmd::ENVIRONMENT_START {
+                            w.finish_start(reply.as_ref().err().cloned(), cx);
+                        }
+                        w.thaw(cx);
+                    });
                 }
             }
             #[cfg(luna_test)]
@@ -1459,7 +1465,6 @@ impl SettingsPanel {
     }
 
     fn updates(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let desktop = !self.models.host.session_paths().is_guest();
         let vitals = self.models.status.read(cx);
         let phase = vitals.phase();
         let checking = vitals.checking();
@@ -1491,20 +1496,8 @@ impl SettingsPanel {
             .flex()
             .gap(u(4.))
             .items_center()
-            .child(ui::button(
-                "settings-update-check",
-                p,
-                "Check",
-                desktop && !checking && !phase.busy(),
-                self.act(cx, |v, _, cx| v.check_update(cx)),
-            ))
-            .child(ui::primary(
-                "settings-update-install",
-                p,
-                update_label,
-                desktop && can_install,
-                self.act(cx, |v, _, cx| v.open_update(cx)),
-            ));
+            .child(ui::button("settings-update-check", p, "Check", !checking && !phase.busy(), self.act(cx, |v, _, cx| v.check_update(cx))))
+            .child(ui::primary("settings-update-install", p, update_label, can_install, self.act(cx, |v, _, cx| v.open_update(cx))));
         let core = self.models.core.read(cx).link();
         let core_status = match (&core.state, &core.core) {
             (LinkState::Up, Some(c)) => {
@@ -1531,7 +1524,7 @@ impl SettingsPanel {
                 p,
                 tips,
                 format!("Version {}", self.version.as_deref().unwrap_or("-")),
-                if desktop { status } else { "Switch to This PC to install Luna updates.".into() },
+                status,
                 buttons,
             ))
             .child(ui::setting_row(
@@ -1544,15 +1537,11 @@ impl SettingsPanel {
                     "settings-core-restart",
                     p,
                     if up { "Restart" } else { "Start" },
-                    desktop && !starting && !held,
+                    !starting && !held,
                     self.act(cx, |v, _, cx| v.models.restart_core(cx)),
                 ),
             ))
-            .child(note(p, if desktop {
-                "Restarting the core ends its sessions. Chats resume from their transcripts."
-            } else {
-                "Attaching again does not restart or replace the environment's core."
-            }))
+            .child(note(p, "Restarting the core ends its sessions. Chats resume from their transcripts."))
             .children(Provider::ALL.map(|provider| self.cli_group(provider, p, tips, cx)))
             .child(note(p, "Luna watches the first three sessions on a new CLI version. Two early failures trigger an automatic rollback. Rolling back uses the previous version and checks its files and minimum supported version. Running sessions keep the version they started with."))
     }

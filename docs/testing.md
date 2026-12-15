@@ -161,7 +161,9 @@ It uses a unique background test window, signed test fixtures on a local
 loopback registry, and new guest-local fake accounts. No host account is
 cloned or signed in. Each fake chat runs one helper before the first
 scripted prompt. This keeps a delayed Codex turn completion from making
-the synthetic wait look abandoned. The checks cover Settings creation and mounts, distinct
+the synthetic wait look abandoned. The test stops the new environment,
+starts it from New chat and verifies the first guest Claude session before
+adding Codex. The checks cover Settings creation and mounts, distinct
 guest PIDs and conversation IDs from Luna's readers, recognized composers,
 unique input and observed PTY sizes, actual authenticated hook and MCP
 receipts, and a denied shell fixture that must leave no sentinel. A real

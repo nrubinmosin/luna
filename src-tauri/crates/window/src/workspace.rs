@@ -292,6 +292,20 @@ struct DeletingChat {
     interrupted: bool,
 }
 
+/// Start belongs to the target, even after the initiating view closes.
+pub(crate) enum EnvironmentStart {
+    Idle,
+    Starting,
+    Attaching { _timeout: Task<()> },
+    Failed(String),
+}
+
+impl EnvironmentStart {
+    pub(crate) fn pending(&self) -> bool {
+        matches!(self, Self::Starting | Self::Attaching { .. })
+    }
+}
+
 pub struct Workspace {
     host: Arc<dyn Host>,
     core: Entity<CoreLink>,
@@ -398,6 +412,7 @@ pub struct Workspace {
     /// An update is being installed: the person's changes are refused.
     frozen: bool,
     maintenance: bool,
+    pub(crate) environment_start: EnvironmentStart,
     /// The list's last write for an update is acknowledged
     /// (`save_for_install`): what changes after it, the core's looks
     /// included, is kept in memory only, so that nothing is written after
@@ -442,6 +457,10 @@ type Then = Box<dyn FnOnce(&mut Workspace, Result<(), String>, &mut Context<Work
 impl Workspace {
     fn on_core(&mut self, cx: &mut Context<Self>) {
         let (up, epoch) = (self.core.read(cx).link().state == LinkState::Up, self.core.read(cx).epoch());
+        if up && matches!(self.environment_start, EnvironmentStart::Failed(_) | EnvironmentStart::Attaching { .. }) {
+            self.environment_start = EnvironmentStart::Idle;
+            cx.notify();
+        }
         let came_up = up && (!self.core_was_up || epoch != self.names_epoch);
         if up != self.core_was_up {
             self.core_was_up = up;
@@ -558,6 +577,7 @@ impl Workspace {
             quitting: false,
             frozen: false,
             maintenance: false,
+            environment_start: EnvironmentStart::Idle,
             sealed: false,
             admitted: 0,
             titles: 0,
@@ -1819,13 +1839,40 @@ impl Workspace {
 
     /// Finish admitted changes before retiring the workspace.
     /// This does not hold the native window's placement or stop its sessions.
-    pub(crate) fn save_for_maintenance(&mut self, then: impl FnOnce(Result<(), String>, &mut App) + 'static, cx: &mut Context<Self>) {
+    pub(crate) fn save_for_maintenance(
+        &mut self,
+        command: &str,
+        then: impl FnOnce(Result<(), String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if let Err(why) = self.unfrozen() {
             return then(Err(why), cx);
         }
+        self.environment_start = if command == panels_cmd::ENVIRONMENT_START { EnvironmentStart::Starting } else { EnvironmentStart::Idle };
         self.maintenance = true;
         self.freeze(cx);
         self.save_and_seal(then, cx);
+    }
+
+    /// Either the coordinator reply or the UI link can arrive first.
+    /// Replacing Attaching drops its timer, including on a later retry.
+    pub(crate) fn finish_start(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        self.environment_start = if self.core_up(cx) {
+            EnvironmentStart::Idle
+        } else if let Some(why) = error {
+            EnvironmentStart::Failed(why)
+        } else {
+            let timeout = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(60)).await;
+                let _ = this.update(cx, |w, cx| {
+                    if matches!(w.environment_start, EnvironmentStart::Attaching { .. }) {
+                        w.finish_start(Some("Timed out waiting for the connection.".into()), cx);
+                    }
+                });
+            });
+            EnvironmentStart::Attaching { _timeout: timeout }
+        };
+        cx.notify();
     }
 
     fn save_and_seal(&mut self, then: impl FnOnce(Result<(), String>, &mut App) + 'static, cx: &mut Context<Self>) {
@@ -1941,6 +1988,19 @@ impl Workspace {
 
     pub(crate) fn place(&self, id: &str, cx: &App) -> crate::state::Place {
         if self.board_owner(cx).is_some() { crate::state::Place::new(&self.host.binding().target, id) } else { id.into() }
+    }
+
+    pub(crate) fn remember_chat_target(&mut self, cx: &mut Context<Self>) {
+        let last = match self.host.binding().target {
+            crate::identity::Target::ThisPc => None,
+            crate::identity::Target::Docker(id) => Some(id),
+        };
+        self.edit_board(cx, |board, cx| {
+            if board.state.new_chat.last_environment != last {
+                board.state.new_chat.last_environment = last;
+                board.changed(cx);
+            }
+        });
     }
 
     fn edit_board<R>(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Workspace, &mut Context<Workspace>) -> R) -> R {

@@ -90,9 +90,11 @@ and writer acknowledgments. They share the shell, inbox and board. The
 window keeps one terminal cache keyed by target and chat ID. Each pane
 uses its own model for session control, PTY output and chat actions.
 A disconnected pane waits for a live reader before restoring its backlog.
-Settings and Library use This PC. Accounts, New chat and quick chat follow
-the focused pane. Only an empty focus defaults to This PC. A saved
-guest place awaiting its models blocks these commands. A quick chat
+Settings and Library use This PC. Accounts and quick chat follow the
+focused pane, defaulting to This PC when there is no target in focus.
+New chat preselects the focused target, then the last creation target,
+then This PC. A saved guest place awaiting its models blocks these
+commands. A quick chat
 that needs the dialog keeps the folder and models that checked trust,
 even after a focus change. A target header focuses a pane
 on that target or opens a temporary empty one for the first chat.
@@ -2005,7 +2007,26 @@ window through `Workspace::seams` (workspace.rs): the New chat button and
 Ctrl+N, Ctrl+Shift+N and a chat's Delete, set when the layer is made. When
 it closes, the keyboard goes back to the terminal it belongs in.
 
-- **New chat** (`new_chat.rs`). Folder (the ones a person launched in, a
+- **New chat** (`new_chat.rs`, `new_chat/targets.rs`). With multiple targets,
+  the first row offers them in sidebar order. An explicit folder carries
+  its target. This PC's `newChat.lastEnvironment` records only the last
+  successful human creation, including quick chat. Native creation and
+  confirmed removal clear that ID. Folder and account history stay in
+  each target's catalog.
+  Switching targets replaces the entire dialog entity. Old subscriptions,
+  pickers, drafts, trust answers and consent cannot populate the new one,
+  even on a round trip to the same target. A rebuild on the same target
+  keeps the folder supplied by its **+** button.
+  Settings, the sidebar and New chat observe one `EnvironmentStart` in
+  the target workspace. A stale click rechecks registration, link state
+  and write access without calling back into the initiating view.
+  Choosing a target already starting follows that operation. Once Start
+  settles, a connected UI link opens a fresh draft even if the command
+  lost its reply. A failed or timed-out start shows its reason until
+  a retry or connection. Closing or switching before submission cancels
+  the dialog's request. A submitted Start finishes independently and
+  cannot create a chat. Create still requires the current attachment.
+  The remaining controls cover the folder (the ones a person launched in, a
   picker for others, remembered once browsed to, Forget for one holding no
   chats), account (which says the CLI), Luna's tools, a worktree box, trust,
   then the CLI's own settings: model, effort and permission mode for Claude
@@ -2054,7 +2075,9 @@ it closes, the keyboard goes back to the terminal it belongs in.
   a person launched in; the files' settings; the folder's start, its
   worktree box only where the folder check says it is in git (the dialog's
   box is shown only there too, and a hidden one carries no value into a chat).
-  It opens the new-chat dialog instead where it has nothing to go on, where the folder is
+  With the focused target offline, it opens New chat on that target
+  without sending a command. It also opens the dialog where it has
+  nothing to go on, where the folder is
   not trusted in the account (whether to trust is the person's to say) or
   where creating fails, so the reason has a place to be said.
 - **Delete chat** (`delete.rs`): the question
@@ -2172,7 +2195,7 @@ The defaults, models, trust read and folder check go to the board's core
 alongside the sessions' and helpers' commands. The recovery dialog's
 `crash_report` and `restart_window` stay in `native/dialogs.rs`. The test
 build's driver takes lines for them
-(`dialog new-chat`, `newchat folder <path>`, `newchat account <n>`, `newchat
+(`dialog new-chat`, `newchat target <name>`, `newchat folder <path>`, `newchat account <n>`, `newchat
 create`, `dialog quick`, `dialog delete <n or id>`, `deletechat yes`, `dialog
 helpers <n or id>`, `helpers watch|stop|delete|open <id>`, `dialog crash`,
 `dialogs`; `dialogs::drive`), so a smoke run drives the background window
@@ -2337,7 +2360,8 @@ carries it. A new surface adds its scenes to `demo.rs` (or its own module's, as
 the events told once the window is up, an `act` on the status bar's
 model, and a `window_act` on the window's own views: `title-menu` opens the
 title bar's Menu, `sidebar-rename` puts a row's name in edit). The dialogs'
-scenes include the new chat with its worktree box ticked
+scenes include New chat with three targets and a stopped environment
+(`dialog-new-chat-targets`), with its worktree box ticked
 (`dialog-new-chat-worktree`), without it for a folder not in git
 (`dialog-new-chat-no-git`), with its account or model list open
 (`dialog-new-chat-accounts`, `dialog-new-chat-models`, driver line `newchat

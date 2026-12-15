@@ -25,7 +25,8 @@ Luna does not use a per-user Docker Desktop installation.
 On supported builds for Windows x64, **Settings → General → Environments**
 shows the state of each environment alongside **This PC**. Enter a name
 and choose **Create** to add one. Luna connects to running environments
-automatically. A stopped one stays stopped until you choose **Start**.
+automatically. A stopped one stays stopped until you choose **Start** in
+Settings, the sidebar or [New chat](chats.md#creating-a-chat).
 Each environment keeps its own accounts and projects in a Docker volume.
 It does not share Windows account credentials or synchronize the host
 library. Release builds do not offer environments until Luna ships a

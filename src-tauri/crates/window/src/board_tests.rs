@@ -645,6 +645,33 @@ fn three_links_keep_equal_chats_helpers_accounts_and_polls_separate(cx: &mut Tes
 }
 
 #[gpui::test]
+fn stale_start_click_after_disconnect_freeze_or_removal_cannot_reenter_the_sidebar(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    let (guest, host) = attach_catalog(&mut w, &demo::chats_state(1, true), json!({"state":"stopped","revision":1}));
+    let sidebar = w.view.read_with(w.cx, |view, _| view.sidebar.clone());
+    // Keep the enabled button's actual click handler across redraws. Deliver
+    // it inside an update, where a synchronous callback would borrow twice.
+    let action = crate::sidebar::Sidebar::start_click(guest.clone());
+    let click = |w: &mut W| {
+        w.cx.update(|window, cx| sidebar.update(cx, |_, cx| action(window, cx)));
+        w.cx.run_until_parked();
+        assert!(w.host.calls_of(panels_cmd::ENVIRONMENT_START).is_empty());
+        assert!(w.host.calls_of(panels_cmd::ENVIRONMENT_LIST).is_empty());
+        assert!(host.calls_of(cmd::FLUSH_WINDOW_STATE).is_empty());
+    };
+    w.core(down(2));
+    click(&mut w);
+    w.core(replaced(3));
+    guest.workspace.update(w.cx, |ws, cx| ws.freeze(cx));
+    click(&mut w);
+    assert!(guest.workspace.read_with(w.cx, |ws, _| ws.frozen()));
+    guest.workspace.update(w.cx, |ws, cx| ws.thaw(cx));
+    w.mailbox.removed(guest.host.binding().target);
+    w.cx.run_until_parked();
+    click(&mut w);
+}
+
+#[gpui::test]
 fn failed_guest_attach_leaves_the_native_workspace_editable(cx: &mut TestAppContext) {
     let kept = demo::kept(&demo::chats_state(1, true));
     let mut w = open_as(cx, kept, up(), json!([]), |host| {

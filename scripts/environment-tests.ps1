@@ -286,10 +286,14 @@ function Invoke-Switch {
         # No Attach click. The window discovers the new running guest
         # while the native reader continues to serve This PC.
         Expect-Drive 'links' "This PC Up, $name Up" 60
-        Drive @('panel close', "board-target $name")
-        Expect-Drive 'links' "This PC Up, $name Up board Docker"
-        Start-Chat "$root/work" 1
-        Until 'first guest fake' { @(Guest-Fakes $id).Count -eq 1 }
+        if ($Case -ceq 'EndToEnd') {
+            Start-ChatOnStoppedEnvironment
+        } else {
+            Drive @('panel close', "board-target $name")
+            Expect-Drive 'links' "This PC Up, $name Up board Docker"
+            Start-Chat "$root/work" 1
+            Until 'first guest fake' { @(Guest-Fakes $id).Count -eq 1 }
+        }
         Start-Chat "$root/work" 2
         Until 'both guest fakes' {
             $p = @(Guest-Fakes $id)

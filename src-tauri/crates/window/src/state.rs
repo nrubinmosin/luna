@@ -422,6 +422,9 @@ pub struct AccountRef {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct NewChatPrefs {
+    /// This PC remembers where the last human chat was created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_environment: Option<crate::identity::EnvironmentId>,
     pub last_folder: Option<String>,
     pub last_account: Option<AccountRef>,
 }

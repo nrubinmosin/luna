@@ -208,6 +208,7 @@ pub(crate) async fn create(models: &Models, host: &Attachment, make: Make, cx: &
             } else {
                 w.add_chat(&make.folder, chat, true, cx)?;
                 w.remember_start(&make.folder, &make.account, cx);
+                w.remember_chat_target(cx);
             }
             Ok(id)
         })
@@ -430,6 +431,12 @@ impl Workspace {
 /// creating fails and the reason wants showing.
 pub fn quick_chat(window: &mut gpui::Window, cx: &mut App) {
     let Some(models) = crate::focused_models(cx) else { return };
+    if !models.host.attachment_current()
+        || models.core.read(cx).link().state != crate::dto::LinkState::Up
+        || models.workspace.read(cx).environment_start.pending()
+    {
+        return super::new_chat_for(models, None, window, cx);
+    }
     let handle = window.window_handle();
     let ws = models.workspace.read(cx);
     let near = ws.working_on(cx).cloned();

@@ -466,7 +466,8 @@ impl PanelLayer {
             let Some(models) = crate::focused_models(cx) else { return };
             models
         } else if matches!(panel, Panel::Settings | Panel::Library) {
-            crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap_or_else(|| self.models.clone())
+            let Some(native) = crate::target_models(&crate::identity::Target::ThisPc, cx) else { return };
+            native
         } else {
             self.models.clone()
         };

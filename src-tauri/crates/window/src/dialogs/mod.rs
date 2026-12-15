@@ -244,7 +244,7 @@ impl DialogLayer {
 
     /// The new-chat dialog, on `folder` where it was asked for one.
     pub fn open_new_chat(&mut self, folder: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(models) = crate::focused_models(cx) else { return };
+        let Some(models) = new_chat::initial_target(folder.is_some(), cx) else { return };
         self.open_new_chat_for(models, folder, window, cx);
     }
 
@@ -568,14 +568,15 @@ pub(crate) fn describe(cx: &App) -> String {
         Some(Dialog::NewChat(v)) => {
             let v = v.read(cx);
             format!(
-                "new-chat up, folder {:?}, account {:?}, worktree {}, tools {}, can create {}, creating {}, error {:?}",
+                "new-chat up, folder {:?}, account {:?}, worktree {}, tools {}, can create {}, creating {}, error {:?}, target {}",
                 v.folder,
                 v.account.as_ref().map(|a| &a.name),
                 v.worktree,
                 v.tools,
                 v.can_create(),
                 v.creating,
-                v.error
+                v.error,
+                v.target_description(cx)
             )
         }
         Some(d) => format!("{} up", d.name()),
@@ -585,7 +586,7 @@ pub(crate) fn describe(cx: &App) -> String {
 /// The driver's lines for the dialogs (drive.rs, and the shots' scenes):
 /// `dialog new-chat [folder]|quick|delete <n>|helpers [<n>|<chat>|all
 /// [<opener>]]|crash|none` (the nth chat of the list, as `row` counts; the
-/// popover hung from the control noted as `opener`), `newchat folder <path>|account
+/// popover hung from the control noted as `opener`), `newchat target <name>|folder <path>|account
 /// <n>|worktree|tools|trust|model <label>|effort <level>|menu account|menu model|create`,
 /// `deletechat helpers|stop|yes`, `helpers tab
 /// working|idle`, `helpers watch|stop|delete|open|yes|task <id>`: each doing
@@ -653,6 +654,12 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         ("newchat", Some(Dialog::NewChat(v))) => {
             let (what, arg) = rest.split_once(' ').map_or((rest, ""), |(a, b)| (a, b.trim()));
             v.update(cx, |v, cx| match what {
+                "target" => {
+                    let pick = cx.global::<crate::Targets>().0.iter().find(|(name, _)| name == arg).map(|(_, m)| m.clone());
+                    if let Some(models) = pick {
+                        v.choose_target(models, window, cx);
+                    }
+                }
                 "folder" => v.picked(arg, cx),
                 "browse" => v.pick_folder(window, cx),
                 "account" => {

@@ -396,6 +396,8 @@ impl Scene {
             self.name,
             "chats-targets"
                 | "chats-targets-three"
+                | "dialog-new-chat-targets"
+                | "dialog-new-chat-starting"
                 | "chats-targets-notices"
                 | "chats-targets-empty"
                 | "settings-environments"
@@ -417,13 +419,22 @@ impl Scene {
             if self.name == "chats-targets-empty" {
                 catalog = Default::default();
             }
-            if self.name == "chats-targets-three" {
+            if matches!(self.name, "chats-targets-three" | "dialog-new-chat-targets" | "dialog-new-chat-starting") {
+                crate::dialogs::demo::answer_all(&guest);
+                catalog.new_chat.last_folder = Some("/work/parser".into());
                 compact_catalog(&mut catalog);
                 let stopped = FakeHost::new();
                 stopped.session_paths_as(crate::SessionPaths::GuestLinux(2));
                 *stopped.target.lock().unwrap() =
                     crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
                 stopped.answer(cmd::CORE_STATE, json!({"state":"stopped","revision":1}));
+                if self.name == "dialog-new-chat-starting" {
+                    host.answer(crate::panels::cmd::ENVIRONMENT_LIST, json!({
+                        "revision":7,"available":true,"canCreate":true,
+                        "environments":[{"id":"b".repeat(32),"name":"staging","fingerprint":"fp","status":"Stopped","containerId":"container"}]
+                    }));
+                    host.defer(crate::panels::cmd::ENVIRONMENT_START);
+                }
                 let mut saved = catalog.clone();
                 saved.clear_board(0);
                 saved.folders[0].path = "/work/site".into();
@@ -525,6 +536,12 @@ pub fn chats_state(layout: usize, pinned: bool) -> crate::state::WindowState {
     state.sidebar.pinned = pinned;
     // As a later run keeps it: the host took 0.19's choices then.
     state.prefs_to_import = None;
+    state
+}
+
+fn compact_native() -> crate::state::WindowState {
+    let mut state = chats_state(1, true);
+    compact_catalog(&mut state);
     state
 }
 
@@ -826,11 +843,7 @@ pub fn scenes() -> Vec<Scene> {
             term("term-waiting", TermDemo::Waiting),
             chats("chats-1", chats_state(1, true)),
             chats("chats-targets", chats_state(1, true)),
-            chats("chats-targets-three", {
-                let mut state = chats_state(1, true);
-                compact_catalog(&mut state);
-                state
-            }),
+            chats("chats-targets-three", compact_native()),
             empty_target,
             chats("chats-2", chats_state(2, true)),
             overflow,
@@ -901,6 +914,8 @@ pub fn scenes() -> Vec<Scene> {
                 "accounts-delete" => scene.kept = kept(&chats_state(2, true)),
                 // Four panes: a bottom one's badge.
                 "dialog-helpers-badge-bottom" => scene.kept = kept(&chats_state(4, true)),
+                "dialog-new-chat-targets" | "dialog-new-chat-starting" => scene.kept = kept(&compact_native()),
+                "dialog-new-chat-connecting" => scene.core = CoreState { revision: 1, ..link(LinkState::Starting, None, None) },
                 n if n.starts_with("dialog-") => scene.kept = kept(&chats_state(2, true)),
                 "accounts-signin" => scene.output = Some(("login:codex:main", login_output())),
                 _ => {}

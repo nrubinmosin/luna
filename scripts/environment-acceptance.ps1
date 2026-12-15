@@ -5,6 +5,26 @@ function Start-Chat([string]$Path, [int]$Account) {
     Drive @('newchat create')
 }
 
+# No guest has a chat yet. Stop it, then use New chat itself to start
+# the first provider while the focused board still belongs to This PC.
+function Start-ChatOnStoppedEnvironment {
+    Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
+    Drive @("environment stop $name")
+    Expect-Drive 'environment state' 'status: "Stopped".*\) Up error None' 120
+    Expect-Drive 'links' "This PC Up, $name Stopped board ThisPc"
+    Drive @('panel close', 'dialog new-chat')
+    Expect-Drive 'dialogs' 'new-chat up.*target This PC Ready'
+    Drive @("newchat target $name")
+    Expect-Drive 'dialogs' "new-chat up.*account Some.*target $name Ready" 120
+    Expect-Drive 'links' "This PC Up, $name Up board ThisPc"
+    Drive @("newchat folder $root/work", 'newchat account 1', 'newchat worktree', 'newchat tools')
+    Expect-Drive 'dialogs' "new-chat up.*worktree false, tools true, can create true.*target $name Ready"
+    Drive @('newchat create')
+    Expect-Drive 'links' "This PC Up, $name Up board Docker"
+    Until 'first guest chat after Start' { (@(Guest-Fakes $id) -join ',') -match '^claude:[0-9]+$' }
+    Record-Acceptance 'newChatOnStoppedEnvironment'
+}
+
 function Guest([string[]]$Arguments, [int]$Seconds = 20) {
     Docker-Checked (@('exec', '-u', 'agent', $id) + $Arguments) $Seconds
 }
