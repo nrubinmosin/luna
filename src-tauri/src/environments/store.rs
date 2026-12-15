@@ -11,14 +11,14 @@ const LOCK: &str = "registry.lock";
 const MAX: u64 = 1 << 20;
 // Older journals could have recorded IDs recovered by name. Do not trust
 // those receipts under the create-output-only rule.
-const SCHEMA: u32 = 4;
+const SCHEMA: u32 = 5;
 const NEWER: &str = "This Docker environment registry needs a newer version of Luna.";
 
 // An additive field must survive another build's checkpoint. Sorted keys
 // also keep the serialized receipt stable across independent reads.
 pub(super) type Extra = std::collections::BTreeMap<String, serde_json::Value>;
 
-// Keep pre-control receipts readable by the strict schema-4 decoder.
+// Keep pre-control receipts readable by the strict schema-5 decoder.
 // A receipt requiring control must still fail closed on that build.
 pub(super) fn no_seed(version: &u16) -> bool {
     *version == 0
@@ -26,6 +26,8 @@ pub(super) fn no_seed(version: &u16) -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<Migration>,
     // Missing only on the original raw-engine layout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar: Option<Sidecar>,
@@ -89,6 +91,8 @@ pub(super) enum RecoveryReason {
 #[serde(deny_unknown_fields)]
 pub(super) struct Sidecar {
     pub version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_created: Option<String>,
     // Creation stamps for bin, state and socket, in that order.
     pub volumes: Vec<String>,
     pub network: Option<String>,
@@ -104,18 +108,35 @@ pub(super) struct Process {
     pub hash: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) enum Migration {
+    Retiring,
+    Archive,
+    CopyFrom { id: super::EnvironmentId, stamp: String },
+}
+
 impl Sidecar {
     pub fn new() -> Option<Self> {
         #[cfg(luna_test)]
         if std::env::var("LUNA_TEST_LEGACY_LAYOUT").as_deref() == Ok("1") {
             return None;
         }
-        Some(Self { version: 1, volumes: vec![], network: None, process: None })
+        Some(Self {
+            version: if super::image::layout_enabled() { 2 } else { 1 },
+            work_created: None,
+            volumes: vec![],
+            network: None,
+            process: None,
+        })
     }
 
     fn valid(&self, e: &Entry) -> bool {
-        self.version == 1
-            && self.volumes.len() <= 3
+        (match self.version {
+            1 => self.work_created.is_none(),
+            2 => self.work_created.as_ref().map_or(e.seed_id.is_none(), |stamp| !stamp.is_empty() && e.volume_created.is_some()),
+            _ => false,
+        }) && self.volumes.len() <= 3
             && self.volumes.iter().all(|stamp| !stamp.is_empty())
             && (self.volumes.is_empty() || e.seeded)
             && self.network.as_ref().is_none_or(|id| self.volumes.len() == 3 && hex(id, 64))
@@ -134,9 +155,82 @@ impl Sidecar {
 }
 
 impl Entry {
+    pub fn layout2(&self) -> bool {
+        self.sidecar.as_ref().is_some_and(|s| s.version == 2)
+    }
+    pub fn archive(&self) -> bool {
+        matches!(self.migration, Some(Migration::Archive))
+    }
+    pub fn retiring(&self) -> bool {
+        matches!(self.migration, Some(Migration::Retiring))
+    }
+    pub fn source(&self) -> Option<(&super::EnvironmentId, &str)> {
+        match &self.migration {
+            Some(Migration::CopyFrom { id, stamp }) => Some((id, stamp)),
+            _ => None,
+        }
+    }
+    pub fn require_current(&self) -> Result<(), String> {
+        self.require_layout(super::image::layout_enabled())
+    }
+    pub fn require_layout(&self, enabled: bool) -> Result<(), String> {
+        if enabled && !self.layout2() && !self.ready {
+            return Err("Creation stopped before the layout change. Remove this entry and create it again.".into());
+        }
+        if self.archive() || self.retiring() || (enabled && !self.layout2()) {
+            return Err("Recreate to continue. Legacy Docker environments cannot start or attach.".into());
+        }
+        Ok(())
+    }
+    fn valid_layout(&self, entries: &[Entry]) -> bool {
+        let r = &self.record;
+        if r.volume != if self.layout2() { r.name.versioned("luna") } else { r.name.volume() } {
+            return false;
+        }
+        match &self.migration {
+            Some(Migration::Archive | Migration::Retiring) => {
+                !self.layout2() && self.ready && self.update.is_none() && (!self.recovery || self.missing_receipt())
+            }
+            Some(Migration::CopyFrom { id, stamp }) => {
+                self.layout2()
+                    && !self.seed_removed
+                    && !stamp.is_empty()
+                    && entries.iter().any(|e| {
+                        e.archive()
+                            && e.record.id == *id
+                            && e.record.name == r.name
+                            && e.record.engine_id == r.engine_id
+                            && e.volume_created.as_ref() == Some(stamp)
+                            && e.removal.is_none()
+                    })
+            }
+            None => true,
+        }
+    }
+
+    pub fn lost_candidate(&self) -> bool {
+        self.recovery_reason == Some(RecoveryReason::NameConflict)
+            && self.update.as_ref().is_some_and(|j| j.phase == super::update::Phase::Creating && j.candidate.is_none())
+    }
+
+    pub fn retry_copy_create(&self) -> bool {
+        self.failed_copy()
+            && matches!(
+                self.recovery_reason,
+                Some(RecoveryReason::NameConflict | RecoveryReason::MissingContainerReceipt | RecoveryReason::MissingSeedReceipt)
+            )
+    }
+
+    pub fn failed_copy(&self) -> bool {
+        self.source().is_some() && self.recovery && self.recovery_reason.is_some()
+    }
+
     pub fn missing_receipt(&self) -> bool {
         if self.recovery_reason == Some(RecoveryReason::MissingUpdateOriginal) {
             return self.recovery && self.update.as_ref().is_some_and(|j| !j.phase.verified() && j.candidate.is_some());
+        }
+        if self.lost_candidate() || self.failed_copy() {
+            return true;
         }
         if self.recovery_reason == Some(RecoveryReason::MissingSidecarReceipt) {
             return self.recovery && self.sidecar.is_some();
@@ -311,15 +405,16 @@ impl Store {
         if header.flavor == FLAVOR && header.schema > SCHEMA {
             return Ok(Loaded::Newer);
         }
-        if !matches!(header.schema, 3 | SCHEMA) || header.flavor != FLAVOR {
+        if !matches!(header.schema, 3..=SCHEMA) || header.flavor != FLAVOR {
             return Err("wrong Docker environment registry schema or build flavor".into());
         }
         let registry: Registry = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         for (i, entry) in registry.entries.iter().enumerate() {
             let r = &entry.record;
             if (header.schema == 3 && entry.sidecar.is_some())
+                || (header.schema < SCHEMA && (entry.migration.is_some() || entry.layout2()))
                 || entry.sidecar.as_ref().is_some_and(|s| !s.valid(entry))
-                || r.volume != r.name.volume()
+                || !entry.valid_layout(&registry.entries)
                 || !digest(&r.image_digest)
                 || (!cfg!(luna_test) && r.image_version == 0)
                 || !digest(&entry.image_id)
@@ -346,7 +441,9 @@ impl Store {
                         || entry.slot.as_ref() == Some(&update.nonce)
                         || (update.candidate.is_some() && update.candidate == r.container_id)
                 })
-                || registry.entries[..i].iter().any(|e| e.record.id == r.id || e.record.name == r.name)
+                || registry.entries[..i].iter().any(|e| {
+                    e.record.id == r.id || e.record.volume == r.volume || (e.record.name == r.name && !e.archive() && !entry.archive())
+                })
             {
                 return Err("invalid Docker environment registry entry".into());
             }
@@ -413,7 +510,9 @@ impl Target {
 
     pub fn insert(root: &Path, entry: Entry) -> Result<Self, String> {
         let mut store = Store::open(root)?;
-        if store.entries.iter().any(|e| e.record.name == entry.record.name || e.record.id == entry.record.id) {
+        if store.entries.iter().any(|e| {
+            (e.record.name == entry.record.name && !e.archive()) || e.record.volume == entry.record.volume || e.record.id == entry.record.id
+        }) {
             return Err("The environment was already registered. Check Settings again.".into());
         }
         let target = Self::lock(root, entry)?;
@@ -450,8 +549,38 @@ impl Target {
         Ok(())
     }
 
+    // A single registry rename archives the old ID and claims the name
+    // for the replacement. No scan can see two active copies.
+    pub fn replace(self, mut next: Entry) -> Result<Self, String> {
+        let (mut store, i) = self.current()?;
+        if !(self.entry.retiring() || self.entry.archive())
+            || next.record.engine_id != self.entry.record.engine_id
+            || next.record.name != self.entry.record.name
+            || !next.layout2()
+            || store.entries.iter().any(|e| {
+                e.record.id == next.record.id
+                    || e.record.volume == next.record.volume
+                    || (!e.archive() && e.record.id != self.entry.record.id && e.record.name == next.record.name)
+            })
+        {
+            return Err("Invalid replacement receipt".into());
+        }
+        next.migration = Some(Migration::CopyFrom {
+            id: self.entry.record.id.clone(),
+            stamp: self.entry.volume_created.clone().ok_or("Missing source stamp")?,
+        });
+        store.entries[i].migration = Some(Migration::Archive);
+        let target = Self::lock(&self.root, next)?;
+        store.entries.push(target.entry.clone());
+        store.save()?;
+        Ok(target)
+    }
+
     pub fn remove(self) -> Result<(), String> {
         let (mut store, i) = self.current()?;
+        if store.entries.iter().any(|e| e.source().is_some_and(|(id, _)| id == &self.entry.record.id)) {
+            return Err("The replacement still needs its source archive.".into());
+        }
         store.entries.remove(i);
         store.save()
     }
@@ -527,8 +656,16 @@ mod tests {
         drop(store);
         let mut store = Store::open(root).unwrap();
         assert!(store.entries[0].sidecar.is_none());
-        entry.sidecar = Some(Sidecar { version: 1, network: None, volumes: vec![], process: None });
+        entry.sidecar = Some(Sidecar { version: 1, network: None, work_created: None, volumes: vec![], process: None });
         store.replace(REGISTRY, &encode(&entry)).unwrap();
+        assert!(Store::snapshot(root).is_err());
+        let four = |e: &Entry| serde_json::to_vec(&serde_json::json!({"schema":4,"flavor":FLAVOR,"entries":[e]})).unwrap();
+        store.replace(REGISTRY, &four(&entry)).unwrap();
+        assert!(Store::snapshot(root).unwrap()[0].require_layout(true).is_err());
+        let mut split = entry.clone();
+        split.sidecar.as_mut().unwrap().version = 2;
+        split.record.volume = split.record.name.versioned("luna");
+        store.replace(REGISTRY, &four(&split)).unwrap();
         assert!(Store::snapshot(root).is_err());
         store.entries[0] = entry;
         store.save().unwrap();
@@ -644,6 +781,7 @@ mod tests {
         let id = super::super::fresh_id();
         let digest = format!("sha256:{}", "a".repeat(64));
         writer.entries.push(Entry {
+            migration: None,
             sidecar: None,
             record: EnvironmentRecord {
                 id: id.clone(),

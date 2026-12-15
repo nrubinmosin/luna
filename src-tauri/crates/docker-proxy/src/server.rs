@@ -15,6 +15,7 @@ use std::time::Duration;
 #[derive(Debug)]
 pub enum Error {
     Denied(&'static str),
+    Refusal(String),
     Missing,
     Engine,
     Io(io::Error),
@@ -169,6 +170,10 @@ pub fn exchange(stream: UnixStream, proxy: &Proxy) {
         Ok(None) => (),
         Err(e) => {
             let (code, message) = match e {
+                Error::Refusal(detail) => {
+                    let _ = wire::message(client.get_mut(), 403, &detail);
+                    return;
+                }
                 Error::Missing => (404, "resource not found"),
                 Error::Denied(reason) => (403, reason),
                 Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => return,

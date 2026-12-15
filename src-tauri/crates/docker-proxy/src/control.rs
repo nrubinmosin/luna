@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 const REQUEST_LIMIT: u64 = 1024;
 const REPLY_LIMIT: usize = 16384;
-const DEADLINE: Duration = Duration::from_secs(55);
+const DEADLINE: Duration = Duration::from_secs(600);
+const SHORT_WAIT: Duration = Duration::from_secs(45);
+const RETRY: &str = "waiting for operator approval in the Luna window; retry the same command after they approve";
 const INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
@@ -42,6 +44,8 @@ pub struct Details {
 
 #[derive(Serialize)]
 struct Question {
+    age: u64,
+    waiting: bool,
     id: String,
     environment: String,
     fields: Vec<String>,
@@ -54,8 +58,16 @@ struct Answer<'a> {
     held: Option<&'a Question>,
     accepted: bool,
 }
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Key {
+    environment: String,
+    peer: (u32, u32),
+    digest: [u8; 32],
+}
 struct Hold {
-    client: UnixStream,
+    key: Key,
+    created: Instant,
+    client: Option<UnixStream>,
     uid: u32,
     question: Question,
     deadline: Instant,
@@ -66,6 +78,9 @@ struct Hold {
 struct State {
     draining: bool,
     held: Option<Hold>,
+    retries: std::collections::BTreeMap<Key, Instant>,
+    #[cfg(test)]
+    offset: Duration,
     last: Option<Instant>,
     notices: std::collections::VecDeque<String>,
     denied: std::collections::BTreeMap<u32, (Instant, Duration)>,
@@ -79,7 +94,7 @@ pub fn random() -> Result<u128> {
     Ok(u128::from_ne_bytes(bytes))
 }
 
-fn peer_uid(stream: &UnixStream) -> Result<u32> {
+fn peer(stream: &UnixStream) -> Result<(u32, u32)> {
     let mut cred = libc::ucred { uid: 0, gid: 0, pid: 0 };
     let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
     // SAFETY: both output buffers have their stated size and remain
@@ -89,10 +104,36 @@ fn peer_uid(stream: &UnixStream) -> Result<u32> {
         return deny("invalid control peer");
     }
 
-    Ok(cred.uid)
+    Ok((cred.uid, cred.gid))
 }
 
 impl State {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            Instant::now() + self.offset
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
+        }
+    }
+    fn expire(&mut self, now: Instant) {
+        self.retries.retain(|_, until| *until > now);
+        if self.held.as_ref().is_some_and(|h| h.deadline <= now) {
+            self.held = None;
+        }
+    }
+    fn remember(&mut self, key: Key, now: Instant) {
+        if self.retries.len() >= 128
+            && !self.retries.contains_key(&key)
+            && let Some((oldest, _)) = self.retries.iter().min_by_key(|(_, until)| *until)
+        {
+            self.retries.remove(&oldest.clone());
+        }
+        self.retries.insert(key, now + DEADLINE);
+    }
+
     fn answered(&mut self, uid: u32, approved: bool) {
         if approved {
             self.denied.remove(&uid);
@@ -105,7 +146,7 @@ impl State {
         {
             self.denied.remove(&oldest);
         }
-        self.denied.insert(uid, (Instant::now(), delay));
+        self.denied.insert(uid, (self.now(), delay));
     }
 }
 
@@ -126,56 +167,140 @@ fn connected(stream: &UnixStream) -> bool {
     unsafe { libc::poll(&mut fd, 1, 0) == 0 }
 }
 
+fn visible(input: &str) -> String {
+    input
+        .chars()
+        .take(500)
+        .map(|c| if c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') { ' ' } else { c })
+        .collect()
+}
+
+fn approval_error(fields: &str, cause: &str) -> String {
+    let detail = match cause {
+        "approval expired" => "approval expired after 10 minutes",
+        "approval denied" => "approval denied by the operator",
+        "approval link disconnected" => "the Luna window disconnected before approval",
+        "approval busy or rate limited" => "approval requests are rate limited. Wait before retrying",
+        RETRY => RETRY,
+        other => other,
+    };
+    let alternative = if fields.contains("Docker VM path") || fields.contains("Windows folder") {
+        "The folder is outside this environment's project. Put the data in the project folder or ask the operator to approve the request in Luna."
+    } else {
+        "Remove the option that grants extra access or ask the operator to approve the request in Luna."
+    };
+    format!("Luna: {detail}. Operator approval is required for {}. {alternative}", visible(fields).trim_end_matches('.'))
+}
+
 impl Control {
+    #[cfg(test)]
+    pub fn advance(&self, seconds: u64) {
+        self.0.lock().unwrap().offset += Duration::from_secs(seconds);
+    }
     pub fn draining(&self) -> bool {
         self.0.lock().unwrap().draining
     }
 
-    pub fn hold(&self, client: &super::wire::Reader, environment: &str, fields: Vec<String>, details: Details) -> Result<()> {
-        if fields.is_empty() {
-            return Ok(());
-        }
+    pub fn hold(
+        &self,
+        client: &super::wire::Reader,
+        environment: &str,
+        fields: Vec<String>,
+        details: Details,
+        digest: [u8; 32],
+        short: bool,
+    ) -> Result<()> {
         if !client.buffer().is_empty() {
             return deny("unexpected data while waiting");
         }
-        self.wait(client.get_ref(), environment, fields, details, DEADLINE)
+        let key = Key { environment: environment.into(), peer: peer(client.get_ref())?, digest };
+        let reason = fields.join(", ");
+        self.wait(client.get_ref(), key, fields, details, short.then_some(SHORT_WAIT)).map_err(|error| match error {
+            Error::Denied(cause) => Error::Refusal(approval_error(&reason, cause)),
+            other => other,
+        })
     }
 
-    fn wait(&self, client: &UnixStream, environment: &str, fields: Vec<String>, details: Details, timeout: Duration) -> Result<()> {
-        let uid = peer_uid(client)?;
+    fn wait(&self, client: &UnixStream, key: Key, fields: Vec<String>, details: Details, short: Option<Duration>) -> Result<()> {
+        let uid = key.peer.0;
         let (answer, rx) = mpsc::sync_channel(1);
         let id = format!("{:032x}", random()?);
-        let deadline = Instant::now() + timeout;
-        let question = Question { id: id.clone(), environment: environment.into(), fields, details };
+        let question = Question { id: id.clone(), environment: key.environment.clone(), fields, details, age: 600, waiting: false };
+        // Check the largest representation including the future age.
         encode(&Answer { version: 1, held: Some(&question), accepted: true })?;
-        {
+        let (created, deadline) = {
             let mut state = self.0.lock().unwrap();
-            if state.draining
-                || state.denied.get(&uid).is_some_and(|(at, delay)| at.elapsed() < *delay)
-                || state.held.is_some()
-                || state.last.is_some_and(|t| t.elapsed() < INTERVAL)
+            let now = state.now();
+            state.expire(now);
+            if state.draining {
+                return deny("Docker proxy is stopping");
+            }
+            if state.retries.remove(&key).is_some() {
+                return Ok(());
+            }
+            if let Some(h) = &state.held {
+                return Err(Error::Refusal(format!(
+                    "Luna: Another question is open ({}) for {}. Your request needs approval for {}. Answer the open question in Luna, then retry.",
+                    h.question.id,
+                    visible(&h.question.fields.join(", ")).trim_end_matches('.'),
+                    visible(&question.fields.join(", ")).trim_end_matches('.')
+                )));
+            }
+            if state.denied.get(&uid).is_some_and(|(at, delay)| now.duration_since(*at) < *delay)
+                || state.last.is_some_and(|t| now.duration_since(t) < INTERVAL)
             {
                 return deny("approval busy or rate limited");
             }
-            state.last = Some(Instant::now());
-            state.held = Some(Hold { client: client.try_clone()?, uid, question, answer, deadline, link: None });
-        }
-        let result = loop {
-            if !connected(client) {
-                break deny("client disconnected");
-            }
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else { break deny("approval expired") };
-            match rx.recv_timeout(left.min(Duration::from_millis(100))) {
-                Ok(true) if Instant::now() < deadline && connected(client) => break Ok(()),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                _ => break deny("approval denied or canceled"),
-            }
+            state.last = Some(now);
+            let deadline = now + DEADLINE;
+            state.held = Some(Hold {
+                client: Some(client.try_clone()?),
+                key: key.clone(),
+                created: now,
+                uid,
+                question,
+                answer,
+                deadline,
+                link: None,
+            });
+            (now, deadline)
         };
-        let mut state = self.0.lock().unwrap();
-        if state.held.as_ref().is_some_and(|h| h.question.id == id) {
-            state.held = None
+        loop {
+            let mut state = self.0.lock().unwrap();
+            let now = state.now();
+            state.expire(now);
+            if now >= deadline {
+                return deny("approval expired");
+            }
+            if let Some(h) = state.held.as_mut().filter(|h| h.question.id == id)
+                && (!connected(client) || short.is_some_and(|limit| now.duration_since(created) >= limit))
+            {
+                // The proxy retains only the description and canonical
+                // identity, never an executable upload or a dead socket.
+                h.client = None;
+                return deny(RETRY);
+            }
+            drop(state);
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(true) if connected(client) => return Ok(()),
+                Ok(true) => {
+                    let mut state = self.0.lock().unwrap();
+                    let now = state.now();
+                    if !state.draining {
+                        state.remember(key, now)
+                    }
+                    return deny(RETRY);
+                }
+                Ok(false) => return deny("approval denied"),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if self.0.lock().unwrap().now() >= deadline {
+                        return deny("approval expired");
+                    }
+                    return deny("approval link disconnected");
+                }
+            }
         }
-        result
     }
 
     pub fn notice(&self, text: String) {
@@ -187,16 +312,22 @@ impl Control {
     }
     fn handle(&self, link: u128, command: Command) -> Result<Vec<u8>> {
         let mut state = self.0.lock().unwrap();
+        let now = state.now();
+        state.expire(now);
         let mut answer = Answer { version: 1, held: None, accepted: false };
         match command {
             Command::Drain {} => {
                 // A different control connection may own the question. Only
                 // shutdown can revoke that claim, and it can only deny.
                 state.draining = true;
-                if let Some(mut hold) = state.held.take() {
-                    hold.client.set_write_timeout(Some(Duration::from_secs(1)))?;
-                    let _ = super::wire::message(&mut hold.client, 403, "Docker proxy is stopping");
-                    let _ = hold.client.shutdown(std::net::Shutdown::Write);
+                state.retries.clear();
+                if let Some(hold) = state.held.take()
+                    && let Some(mut client) = hold.client
+                {
+                    client.set_write_timeout(Some(Duration::from_secs(1)))?;
+                    let msg = approval_error(&hold.question.fields.join(", "), "Docker proxy is stopping");
+                    let _ = super::wire::message(&mut client, 403, &msg);
+                    let _ = client.shutdown(std::net::Shutdown::Write);
                     let _ = hold.answer.try_send(false);
                 }
                 answer.accepted = true;
@@ -212,16 +343,25 @@ impl Control {
             }
             Command::List {} => {
                 answer.accepted = true;
-                if let Some(h) = state.held.as_mut().filter(|h| Instant::now() < h.deadline && h.link.is_none_or(|owner| owner == link)) {
+                if let Some(h) = state.held.as_mut().filter(|h| now < h.deadline && h.link.is_none_or(|owner| owner == link)) {
                     h.link = Some(link);
+                    h.question.age = now.duration_since(h.created).as_secs();
+                    h.question.waiting = h.client.as_ref().is_some_and(connected);
                     answer.held = Some(&h.question);
                 }
             }
             Command::Approve { ref id } | Command::Deny { ref id } => {
-                if state.held.as_ref().is_some_and(|h| h.link == Some(link) && h.question.id == *id && Instant::now() < h.deadline) {
+                if state.held.as_ref().is_some_and(|h| h.link == Some(link) && h.question.id == *id && now < h.deadline) {
                     let hold = state.held.take().unwrap();
                     let approved = matches!(command, Command::Approve { .. });
-                    answer.accepted = hold.answer.try_send(approved).is_ok();
+                    if hold.client.as_ref().is_some_and(connected) {
+                        answer.accepted = hold.answer.try_send(approved).is_ok();
+                    } else {
+                        if approved {
+                            state.remember(hold.key, now);
+                        }
+                        answer.accepted = true;
+                    }
                     if answer.accepted {
                         state.answered(hold.uid, approved)
                     }
@@ -299,11 +439,13 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
+    fn test_key() -> Key {
+        Key { environment: "guest".into(), peer: (1000, 1000), digest: [1; 32] }
+    }
     fn pending(c: &Arc<Control>) -> (UnixStream, thread::JoinHandle<Result<()>>, String) {
         let (client, proxy) = UnixStream::pair().unwrap();
         let other = c.clone();
-        let handle =
-            thread::spawn(move || other.wait(&proxy, "guest", vec!["Privileged".into()], Details::default(), Duration::from_secs(3)));
+        let handle = thread::spawn(move || other.wait(&proxy, test_key(), vec!["Privileged".into()], Details::default(), None));
         let id = loop {
             let answer: serde_json::Value = serde_json::from_slice(&c.handle(42, Command::List {}).unwrap()).unwrap();
             if let Some(id) = answer["held"]["id"].as_str() {
@@ -333,7 +475,7 @@ mod tests {
     fn approve_only_on_listing_link_once_then_rate_limit() {
         let c = Arc::new(Control::default());
         let (client, handle, id) = pending(&c);
-        assert!(c.wait(&client, "guest", vec![], Details::default(), DEADLINE).is_err());
+        assert!(c.wait(&client, test_key(), vec![], Details::default(), None).is_err());
         let approve = |link, id| {
             let response = c.handle(link, Command::Approve { id }).unwrap();
             serde_json::from_slice::<serde_json::Value>(&response).unwrap()["accepted"] == true
@@ -344,7 +486,7 @@ mod tests {
         assert!(!approve(42, id));
         handle.join().unwrap().unwrap();
         assert!(matches!(
-            c.wait(&client, "guest", vec![], Details::default(), DEADLINE),
+            c.wait(&client, test_key(), vec![], Details::default(), None),
             Err(Error::Denied("approval busy or rate limited"))
         ));
     }
@@ -358,18 +500,85 @@ mod tests {
         let c = Arc::new(Control::default());
         let (client, handle, _) = pending(&c);
         drop(client);
-        assert!(matches!(handle.join().unwrap(), Err(Error::Denied("client disconnected"))));
-        let (client, _peer) = UnixStream::pair().unwrap();
-        assert!(matches!(
-            Control::default().wait(&client, "guest", vec![], Details::default(), Duration::from_millis(10)),
-            Err(Error::Denied("approval expired"))
-        ));
+        assert!(matches!(handle.join().unwrap(), Err(Error::Denied(RETRY))));
+        assert!(c.0.lock().unwrap().held.is_some());
+        let c = Arc::new(Control::default());
+        let (_client, handle, id) = pending(&c);
+        c.0.lock().unwrap().offset = DEADLINE;
+        assert!(matches!(handle.join().unwrap(), Err(Error::Denied("approval expired"))));
+        let reply: serde_json::Value = serde_json::from_slice(&c.handle(42, Command::Approve { id }).unwrap()).unwrap();
+        assert_eq!(reply["accepted"], false);
+        assert!(c.0.lock().unwrap().retries.is_empty());
+    }
+    #[test]
+    fn new_late_approval_evicts_the_oldest_at_capacity() {
+        let mut state = State::default();
+        let now = Instant::now();
+        let key = |n| Key { digest: [n; 32], ..test_key() };
+        for n in (0..=128).rev() {
+            state.remember(key(n), now + Duration::from_secs(128 - u64::from(n)));
+        }
+        assert_eq!(state.retries.len(), 128);
+        assert!(!state.retries.contains_key(&key(128)));
+        assert!(state.retries.contains_key(&key(0)));
+        state.remember(key(0), now + Duration::from_secs(129));
+        assert_eq!(state.retries.len(), 128);
+    }
+
+    #[test]
+    fn late_approval_is_peer_scoped_single_use_and_expires() {
+        for changed in 0..5 {
+            let c = Arc::new(Control::default());
+            let (client, handle, id) = pending(&c);
+            drop(client);
+            assert!(handle.join().unwrap().is_err());
+            c.0.lock().unwrap().offset = Duration::from_secs(20);
+            let held: serde_json::Value = serde_json::from_slice(&c.handle(42, Command::List {}).unwrap()).unwrap();
+            assert_eq!(held["held"]["waiting"], false);
+            assert_eq!(held["held"]["age"], 20);
+            c.handle(42, Command::Approve { id }).unwrap();
+            let (server, _client) = UnixStream::pair().unwrap();
+            let mut key = test_key();
+            match changed {
+                1 => key.peer.0 += 1,
+                2 => key.environment.push('x'),
+                3 => key.digest[4] += 1,
+                4 => c.0.lock().unwrap().offset += DEADLINE,
+                _ => (),
+            }
+            let attempt = || c.wait(&server, key.clone(), vec!["Privileged".into()], Details::default(), Some(Duration::ZERO));
+            if changed == 0 {
+                attempt().unwrap();
+            }
+            assert!(matches!(attempt(), Err(Error::Denied(RETRY))));
+            assert!(c.0.lock().unwrap().held.is_some());
+        }
+    }
+
+    #[test]
+    fn short_client_detaches_but_operator_can_still_answer() {
+        let c = Control::default();
+        let (server, _client) = UnixStream::pair().unwrap();
+        let retry = c.wait(&server, test_key(), vec!["Privileged".into()], Details::default(), Some(Duration::ZERO));
+        assert!(matches!(retry, Err(Error::Denied(RETRY))));
+        let listed: serde_json::Value = serde_json::from_slice(&c.handle(7, Command::List {}).unwrap()).unwrap();
+        let id = listed["held"]["id"].as_str().unwrap().to_string();
+        let another = c.wait(&server, test_key(), vec!["host".into()], Details::default(), Some(Duration::ZERO));
+        assert!(matches!(another,Err(Error::Refusal(ref detail)) if detail.contains(&id)&&detail.contains("Privileged")));
+        c.handle(7, Command::Deny { id }).unwrap();
+        assert!(c.0.lock().unwrap().retries.is_empty());
     }
 
     #[test]
     fn limits_include_escaping_and_line_ending() {
-        let mut question =
-            Question { id: String::new(), environment: String::new(), fields: vec!["\n".repeat(2000)], details: Details::default() };
+        let mut question = Question {
+            age: 0,
+            waiting: true,
+            id: String::new(),
+            environment: String::new(),
+            fields: vec!["\n".repeat(2000)],
+            details: Details::default(),
+        };
         let size = |q: &Question| encode(&Answer { version: 1, held: Some(q), accepted: true }).map(|s| s.len());
         question.details.image = "a".repeat(REPLY_LIMIT - size(&question).unwrap());
         assert_eq!(size(&question).unwrap(), REPLY_LIMIT);
@@ -382,7 +591,7 @@ mod tests {
             line.push(b'\n');
             client.write_all(&line).unwrap();
             client.shutdown(std::net::Shutdown::Write).unwrap();
-            assert_eq!(Control::default().serve(server, peer_uid(&client).unwrap()).is_ok(), len == REQUEST_LIMIT);
+            assert_eq!(Control::default().serve(server, peer(&client).unwrap().0).is_ok(), len == REQUEST_LIMIT);
         }
     }
 

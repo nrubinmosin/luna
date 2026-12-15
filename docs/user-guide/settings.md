@@ -27,7 +27,7 @@ shows the state of each environment alongside **This PC**. Enter a name
 and choose **Create** to add one. Luna connects to running environments
 automatically. A stopped one stays stopped until you choose **Start** in
 Settings, the sidebar or [New chat](chats.md#creating-a-chat).
-Each environment keeps its own accounts and projects in a Docker volume.
+Each environment keeps accounts and projects in separate Docker volumes.
 It does not share Windows account credentials or synchronize the host
 library. Release builds do not offer environments until Luna ships a
 verified baseline for the production image channel.
@@ -65,8 +65,30 @@ processes still prevent maintenance.
   If Luna reports an unexplained loss of the guest core, choose **Attach**
   to reconnect. Let any remaining work finish and try **Stop** again.
   The same check applies to **Refresh** and **Remove**.
+- **Recreate to continue** means the environment uses an older Docker
+  layout. Finish any work, then choose **Recreate**. Luna stops the idle
+  environment and copies your projects, home folder and accounts, including
+  sign-ins, CLI transcripts and memory. Allow enough space for both copies.
+  Remove any other containers using that volume first, even stopped
+  ones. The dialog lists them. Otherwise two environments could use the
+  same sign-ins. Luna skips sockets and FIFOs, including any created
+  after the scan. Hard links across project,
+  home and account folders become separate files. If Luna finds any of
+  these, it shows a list before retiring the old environment. Review it
+  and choose **Recreate** again to proceed. Changing sockets and FIFOs
+  do not require another confirmation. Luna checks file counts, sizes
+  and folder modification times and compares account contents before
+  releasing the archive.
+  The replacement starts with an empty Luna chat list and no helpers.
+  The guest library and Luna settings stay in the archive. If a copy
+  fails, retry with the same name. If that build is no longer available,
+  remove or forget the replacement and choose **Recreate** on the
+  archive. For an unfinished legacy creation, remove it and create again.
+  The old environment cannot start again. Its volume and chat list on this
+  PC stay under **(archive)** until you remove that entry. You can also
+  remove an old environment without recreating it.
 - **Remove** asks you to confirm the exact Docker volume. It permanently
-  deletes the environment's containers, volume, accounts, projects, Luna
+  deletes the environment's containers, volumes, accounts, projects, Luna
   data and the chat list for this environment on this PC. The shared image
   stays. If interrupted, check the volume again and choose **Resume removal**.
   If the container was deleted in Docker Desktop, **Remove** is still
@@ -228,34 +250,23 @@ They keep their original permissions and may remain exposed.
 
 New environments get a filtered Docker socket. For a risky operation
 you may see **Review held Docker request**. Check the environment, image,
-command and requested access. **Allow once** sends that exact request.
-**Deny**, closing the dialog, losing the connection or waiting 55 seconds
-blocks it. No retry is needed for an approved held request. This is
-separate from the command checks below, so both prompts can appear.
+command and requested access. The window shows how long the question has
+been open and whether the command is still waiting. You have ten minutes.
+**Allow once** sends that request if the command is waiting. If the
+command ended, approval lets the same user retry the identical request
+once within ten minutes. Python and Testcontainers clients may receive
+instructions to retry while the question is open. Changing the command
+can trigger another question. Denying, closing the dialog, losing the Luna
+connection or letting the question expire grants nothing.
 
-Binds into the guest workspace are unavailable in this transitional
-layout because projects still share a volume with Luna data. Existing
-environments retain their original unfiltered socket. If Docker Desktop
-exposes TCP port 2375, turn off **Expose daemon on tcp://localhost:2375**
-before starting an environment.
+Layout 2 uses the proxy for Docker approvals. Luna adds no Docker hook
+to Claude Code or Codex. Both CLIs keep their ordinary permissions.
+Docker and Compose explain refusals in their output. Classic builds, image
+loads and uploaded imports skip approval. Choose free output names. A
+classic build can silently replace a shared base tag another client uses.
 
-When a session runs in a Docker environment, Luna checks visible shell
-commands that use Docker. The command check can allow workspace binds and operations on
-labeled workload resources. The proxy checks the resulting requests separately. Commands
-that reach outside that scope can ask for confirmation. If Luna cannot
-interpret a shell command, it asks only when the text still mentions Docker,
-Podman, nerdctl, or a Docker socket or context setting. This does not change
+Docker and Compose can bind paths under your work folder. Other paths may
+require approval or be refused. A read-only socket still allows requests.
+If Docker Desktop exposes TCP port 2375, turn off **Expose daemon on
+tcp://localhost:2375** before starting an environment. This does not change
 how sessions running on This PC use Docker.
-
-In a Claude Code chat or sign-in pane, answer its native prompt. For Codex
-and background helpers, review the exact command and working directory
-in Luna's confirmation dialog. **Allow once** gives that session 30 seconds
-to retry. If a helper finished normally after being blocked, ask the same
-helper to retry in its next turn. Approval does not run the command or
-approve a modified command or another chat.
-
-On the original layout, scripts using the socket directly bypass the
-command check. The engine can reach
-other containers and host services. On WSL 2 it can mount files from every
-Windows drive, and on Docker VMM it can mount the configured shares.
-Luna supports both backends.

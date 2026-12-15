@@ -2,14 +2,13 @@
 //! (canonical name, image ID) pair, never other names for that digest.
 use crate::{
     Error, Result,
-    control::{Control, Details},
+    control::Control,
     deny,
     proxy::Config,
-    wire::{Reader, Request, Response},
+    wire::{Request, Response},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -335,9 +334,8 @@ impl Images {
         Ok(())
     }
 
-    pub fn begin(self: &Arc<Self>, req: &Request, client: &Reader, control: &Control, config: &Config) -> Result<(Response, Operation)> {
+    pub fn begin(self: &Arc<Self>, req: &Request, config: &Config) -> Result<(Response, Operation)> {
         let mut names = BTreeSet::new();
-        let mut hold = None;
         let mut params = Vec::new();
         let kind = match req.path.as_str() {
             "/build" => {
@@ -345,19 +343,19 @@ impl Images {
                 let (tags, query) = classic(req, &config.default_network)?;
                 names = tags;
                 params = query;
-                // FROM can trigger a platform pull independently of the query on either store.
-                hold = Some("Classic build may replace image tags other clients use.");
+
                 Kind::Build
             }
             "/images/load" => {
                 req.check(&["quiet"], true, false)?;
-                names = crate::archive::inspect(&req.body)?;
-                hold = Some("Load an image archive. Embedded tags can replace other clients' images. No ownership is granted.");
+                let targets = crate::archive::inspect(&req.body)?;
+                names = targets.keys().cloned().collect();
+
                 if !matches!(req.param("quiet"), None | Some("true" | "false" | "1" | "0")) {
                     return deny("unsupported load option");
                 }
                 params = req.query.clone();
-                Kind::Load
+                Kind::Load(targets)
             }
             "/images/create" if req.param("fromImage").is_some() => {
                 req.check(&["fromImage", "tag", "platform"], false, false)?;
@@ -385,31 +383,16 @@ impl Images {
                     return deny("missing repository");
                 }
                 params.extend(req.query.iter().filter(|(k, _)| matches!(k.as_str(), "fromSrc" | "message" | "platform")).cloned());
-                hold = Some("Import an uploaded filesystem as an image.");
+
                 Kind::Import
             }
             _ => return deny("unsupported image operation"),
         };
         let lease = self.reserve(names)?;
-        if let Some(description) = hold {
+        if !matches!(kind, Kind::Pull) {
             if req.body.is_empty() {
                 return deny("missing archive");
             }
-            let hash = Sha256::digest(&req.body);
-            let details = Details {
-                target: if lease.names.is_empty() {
-                    "(untagged)".to_owned()
-                } else {
-                    lease.names.iter().map(|name| name.0.as_str()).collect::<Vec<_>>().join(", ")
-                },
-                ..Default::default()
-            };
-            control.hold(
-                client,
-                &config.environment,
-                vec![format!("{description} {} bytes, SHA-256 {hash:x}", req.body.len())],
-                details,
-            )?;
             lease.check()?;
         }
         let query = form_urlencoded::Serializer::new(String::new()).extend_pairs(params).finish();
@@ -481,7 +464,7 @@ fn classic(req: &Request, network: &str) -> Result<(BTreeSet<Tag>, Query)> {
 
 enum Kind {
     Build,
-    Load,
+    Load(crate::archive::Targets),
     Import,
     Pull,
 }
@@ -501,7 +484,7 @@ impl Operation {
                 Kind::Build => event["aux"]["ID"].as_str(),
                 Kind::Import => event["status"].as_str(),
                 Kind::Pull => None,
-                Kind::Load => None,
+                Kind::Load(_) => None,
             };
             if let Some(s) = candidate.filter(|s| digest(s)) {
                 id = Some(s.to_owned())
@@ -511,7 +494,26 @@ impl Operation {
         if result.is_err() || failed || self.lease.names.is_empty() {
             return;
         }
-        if matches!(self.kind, Kind::Pull) && progress {
+        if let Kind::Load(targets) = &self.kind {
+            // The classic store resolves Config. The containerd store
+            // can resolve the descriptor instead. Either can leave an
+            // alternative annotation unused. A load never grants ownership.
+            for (tag, expected) in targets {
+                let allowed = match self.lease.images.inspect(&tag.0) {
+                    Ok(None) => true,
+                    Ok(Some(v)) => v["Id"].as_str().is_some_and(|id| {
+                        expected.contains(id) || self.lease.images.state.lock().unwrap().tags.get(tag).is_some_and(|owned| owned == id)
+                    }),
+                    Err(_) => false,
+                };
+                if !allowed {
+                    use std::io::Write;
+                    let message = "Luna: load destination changed to an unexpected image. Check local tags and load under a free name.";
+                    let _ = writeln!(client, "{}", serde_json::json!({"error":message,"errorDetail":{"message":message}}));
+                    break;
+                }
+            }
+        } else if matches!(self.kind, Kind::Pull) && progress {
             // The pull progress digest identifies the manifest. On the
             // classic store the engine ID is the digest of the config.
             if let Some(tag) = self.lease.names.first()
@@ -519,6 +521,12 @@ impl Operation {
                 && let Some(resolved) = v["Id"].as_str()
             {
                 let _ = self.lease.save(resolved);
+            }
+        } else if matches!(self.kind, Kind::Import) {
+            if id.as_ref().is_none_or(|value| self.lease.record(value).is_err()) {
+                use std::io::Write;
+                let message = "Luna: import destination could not be verified. Check local tags and import under a free name.";
+                let _ = writeln!(client, "{}", serde_json::json!({"error":message,"errorDetail":{"message":message}}));
             }
         } else if let Some(id) = id {
             let _ = self.lease.record(&id);

@@ -139,9 +139,13 @@ discovered after launch as to one already running.
 
 The reader stamps events from the receiving link. The window checks that
 binding before delivery and checks calls at dispatch and completion.
-Picker results, New chat trust and Docker guard questions retain their
+Picker results, New chat trust and legacy Docker guard questions retain their
 original attachment through delays, including time queued behind a dialog.
 A guard answer goes back only on the relay that delivered the question.
+Layout 2 routes [held Docker requests](docker-proxy.md#approval-protocol)
+over the This PC link. The window shows the age and whether a late answer
+will apply to a retry. The native core keeps the binding to the original
+environment and sidecar control connection.
 Registry operations and workspace persistence bind to the target even
 when its link is down. The installer keeps its own confirmed core hold.
 

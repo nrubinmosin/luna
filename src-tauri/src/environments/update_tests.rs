@@ -187,6 +187,9 @@ impl Fixture {
                         next.slot = None;
                     }
                     let mut c = container_fixture(&next, NEW, false, r.new.ok_or("candidate is absent")?);
+                    if r.fault == Fault::ForeignCandidate {
+                        c["Config"]["Labels"] = json!({});
+                    }
                     if snapshot[0].sidecar.is_some() {
                         let socket = sidecar::name(&next, "socket");
                         c["HostConfig"]["NetworkMode"] = json!(sidecar::name(&next, "bridge"));
@@ -224,6 +227,15 @@ impl Fixture {
                         f if f == format!("name=^/{}$", old.record.volume) && r.renamed => NEW,
                         f if f == format!("name=^/{}$", old.record.volume) && r.fault == Fault::Occupied => FOREIGN,
                         f if f.starts_with("name=") && r.fault == Fault::ForeignCandidate => NEW,
+                        f if f.starts_with("name=")
+                            && r.new.is_some()
+                            && Store::snapshot(&path)?[0]
+                                .update
+                                .as_ref()
+                                .is_some_and(|j| f == format!("name=^/{}$", container_name(&candidate(&old, j), false))) =>
+                        {
+                            NEW
+                        }
                         _ => "",
                     };
                     Ok(id.as_bytes().to_vec())
@@ -323,8 +335,8 @@ impl Fixture {
                 }
                 ["container", "rm", OLD] => {
                     assert_eq!(r.old, Some(false));
-                    let snapshot = Store::snapshot(&path)?;
-                    if snapshot[0].removal.is_none() && !snapshot[0].missing_receipt() {
+                    let current = &Store::snapshot(&path)?[0];
+                    if current.removal.is_none() && !current.retiring() && !current.missing_receipt() {
                         assert_eq!(r.new, Some(true));
                     }
                     if r.fault == Fault::BeforeRemove {
@@ -694,6 +706,7 @@ impl Fixture {
             id: e.record.id.clone(),
             expected_revision: 0,
             fingerprint: lifecycle::fingerprint(&e),
+            reviewed: None,
             confirmed_volume: matches!(action, Action::Remove | Action::Forget).then_some(e.record.volume),
         }
     }
@@ -1158,4 +1171,91 @@ fn lifecycle_registry_refuses_conflicting_or_malformed_journals() {
         });
         assert!(Store::snapshot(&f.driver.root).is_err());
     }
+}
+
+#[test]
+fn recreate_requires_idle_and_resumes_retirement_without_removing_project_data() {
+    let busy = Fixture::new(Fault::Busy);
+    let engine = Engine::new(&busy.driver.docker).unwrap();
+    let mut store = Target::open(&busy.driver.root, &busy.request.id).unwrap();
+    assert!(lifecycle::retire(&engine, &mut store).is_err());
+    assert!(!busy.saved().retiring());
+    assert!(busy.actions().is_empty());
+
+    let f = Fixture::new(Fault::None);
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    for point in ["after-retiring", "after-retire-container"] {
+        let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+        interrupt_at(point);
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lifecycle::retire(&engine, &mut store))).unwrap_err();
+        assert!(crash.downcast_ref::<String>().unwrap().contains(point));
+        let e = f.saved();
+        assert!(e.retiring());
+        assert!(e.require_layout(false).is_err());
+        assert!(e.require_layout(true).is_err());
+        assert!(f.runtime.lock().unwrap().volume);
+    }
+    let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+    lifecycle::retire(&engine, &mut store).unwrap();
+    assert_eq!(f.actions(), ["stop old", "rm old"]);
+}
+
+#[test]
+fn legacy_update_recovers_without_restarting_either_guest() {
+    for (point, expected) in
+        [("before-candidate-receipt", OLD), ("after-stop", OLD), ("after-create", OLD), ("after-remove", NEW), ("after-rename", NEW)]
+    {
+        let f = Fixture::new(Fault::None);
+        f.interrupted(point);
+        let before = f.actions().len();
+        let engine = Engine::new(&f.driver.docker).unwrap();
+        let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+        let result = reconcile(&engine, &mut store, true).unwrap();
+        assert_eq!(result.container_id.as_deref(), Some(expected));
+        assert!(f.saved().update.is_none());
+        assert!(!f.actions()[before..].iter().any(|a| a.starts_with("start ")));
+        assert_eq!(engine.existing(&f.saved()), Ok(State::Stopped));
+    }
+}
+
+#[test]
+fn legacy_candidate_conflict_allows_forget_or_recovery_after_manual_removal() {
+    for forget in [false, true] {
+        let f = Fixture::new(Fault::None);
+        f.interrupted("before-candidate-receipt");
+        f.runtime.lock().unwrap().fault = Fault::ForeignCandidate;
+        let engine = Engine::new(&f.driver.docker).unwrap();
+        let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+        assert!(reconcile(&engine, &mut store, true).unwrap_err().contains("conflict"));
+        assert!(store.entry.lost_candidate());
+        assert_eq!(f.actions(), ["stop old", "create new"]);
+        if forget {
+            drop(store);
+            f.act(Action::Forget).unwrap();
+            assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+            assert!(f.runtime.lock().unwrap().new.is_some());
+        } else {
+            {
+                let mut r = f.runtime.lock().unwrap();
+                r.fault = Fault::None;
+                r.new = None;
+            }
+            reconcile(&engine, &mut store, true).unwrap();
+            assert!(store.entry.update.is_none() && !store.entry.recovery);
+        }
+    }
+}
+
+#[test]
+fn recreate_accepts_a_missing_guest_but_refuses_a_second_volume_user() {
+    let f = Fixture::new(Fault::None);
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+    let n = &store.entry.record.volume;
+    let why = lifecycle::exclusive(&engine, n, None).unwrap_err();
+    assert!(why.contains(n) && why.contains(OLD));
+    f.runtime.lock().unwrap().old = None;
+    lifecycle::retire(&engine, &mut store).unwrap();
+    assert!(store.entry.retiring());
+    assert!(f.actions().is_empty());
 }

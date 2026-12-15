@@ -407,14 +407,14 @@ and proves that a mismatched Debian index pin prevents package installation.
 It never executes or publishes the external OCI fixture.
 
 `env-v1` was tagged but never published because its build failed before the
-image push. Use `env-v2` for the first publication. A failed tag build
+image push. Use `env-v3` for layout 2 with the proxy. A failed tag build
 uses up its number. If `env-v<N>` fails, tag the next build as `env-v<N+1>`.
 Never reuse a number.
 
 ```sh
-git tag -a env-v2 origin/master -m "Luna environment image 2"
-git push origin refs/tags/env-v2
-gh run list --workflow env-image.yml --branch env-v2
+git tag -a env-v3 origin/master -m "Luna environment image 3"
+git push origin refs/tags/env-v3
+gh run list --workflow env-image.yml --branch env-v3
 ```
 
 The build job has Contents read and Packages write. Attest has Contents
@@ -455,7 +455,7 @@ script uses the same Rust claim checks as that app, including its image
 floor, `min_luna`, and the required signing time.
 
 ```powershell
-$number = 2
+$number = 3
 $tag = "env-v$number"
 New-Item -ItemType Directory test-build/image-verify | Out-Null
 gh release download $tag --repo nrubinmosin/luna --pattern environment-image.json --dir test-build/image-verify
@@ -486,7 +486,7 @@ For the first app build that offers environments, copy the prepared
 `test-build/image-verify/image-baseline.json` into
 `src-tauri/src/environments/image-baseline.json` after verification. The
 file embeds the public key and whole signed descriptor, preserving all
-claims. Commit it with the app release. A verified baseline with installer
+claims. Commit it with the app release. A verified env-v3 or newer baseline with installer
 contract 1 and its image key turns on Environments in Settings on Windows x64
 with a supported Docker Desktop Linux engine (VMM or WSL 2). Without it,
 release builds hide the section and do not choose an unofficial image.

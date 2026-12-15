@@ -405,7 +405,31 @@ Luna needs no extra grant for Claude Code helpers.
 | 0.172.0 | skills a curated plugin brings stay hidden by `[[skills.config]]` `name = "<plugin>:<skill>"`, `enabled = false` in the account's `config.toml`: a helper on an account that turns off `pages:*`, `sites:*`, `work-pets:*` and `openai-templates:*` listed none of them, only the system skills (`imagegen`, `openai-docs`, `skill-creator`, `skill-installer`), the folder's and the library's. Seen live, 2026-12-01, checking whether Claude Code's renamed browser skill (2.1.333) had a Codex counterpart | nothing |
 | 0.177.4 | `codex login --device-auth` is accepted by the managed Windows CLI's login help and listed in the 0.167.0 help fixture. Binary strings show a browser link, a one-time code marked "expires in 15 minutes" and the error "device code login is not enabled for this Codex server. Use the browser login or verify the server URL." This is a server error, not proof of an account policy. No live sign-in was attempted. | Only a core in an environment volume passes the flag. On that error the sign-in pane points to [ChatGPT security settings or workspace permissions](https://developers.openai.com/codex/auth/#login-on-headless-devices). The version canary treats this error as a sign-in issue and excludes it from rollback decisions. Native sign-in keeps `codex login`. |
 
+### Docker clients on the filtered socket (Linux)
+
+Docker 26.1.5+dfsg1 and Compose 5.8.1 printed the proxy's error message,
+including the pending question, with the daemon error. Docker stayed
+connected past one minute for a window approval. Compose `up -d`
+mounted a missing nested directory under a migrated mode-0755 folder.
+Attached `up --exit-code-from probe` stopped after create without the
+engine's `SystemTime` in `/info`. Adding just that field let Compose 5.8.1
+subscribe to events, stream the service's output and return exit code 23.
+
+On Docker Engine 29.10.2, `docker exec --user 1000:1000` inherited group
+0 from `--group-add 0`. Starting the sidecar with `--user 1001:0` and
+`--group-add 1000` kept group 0 on the proxy while the same exec reported
+only group 1000 in `id` and `/proc/self/status`.
+
 ### Docker guard hook probe (Windows)
+
+Layout 2 omits the Docker pre-tool hook from both providers. Ordinary
+provider permissions are unchanged. The earlier guard probes below cover
+legacy sessions. On Windows, Claude Code 2.1.325 and 2.1.346 in print
+mode and Codex 0.169.0 and 0.177.4 in exec mode accepted a PreToolUse
+response with only the event name and additional context. With a local
+scripted provider the marker command ran and the next request contained
+the explanation. Layout 2 sends no such response. Docker itself reports
+the proxy's decision.
 
 Marker commands on disposable Windows accounts established the pre-execution
 contract. This probe did not exercise the Linux guest.

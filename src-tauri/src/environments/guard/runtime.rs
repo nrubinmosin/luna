@@ -63,6 +63,14 @@ impl State {
 }
 
 pub(crate) fn configure() -> Result<(), &'static str> {
+    // All chat, helper and login paths require a policy before adding
+    // either provider's guard hook. Layout 2 has one enforcement point.
+    if std::env::var(crate::environments::PROXY_MARKER).as_deref() == Ok("2")
+        && crate::core_volume::root().is_some()
+        && std::env::var_os(crate::environments::GUEST_ENV).is_some()
+    {
+        return Ok(());
+    }
     let policy = startup::configured()?;
     let _ = POLICY.set(policy);
     Ok(())

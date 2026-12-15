@@ -298,6 +298,14 @@ impl Scene {
                 }),
             );
         }
+        if matches!(self.name, "settings-environments-legacy" | "settings-environments-recreate") {
+            host.answer(crate::panels::cmd::ENVIRONMENT_LIST,json!({
+                "revision":0,"available":true,"canCreate":true,"environments":[
+                    {"id":"a".repeat(32),"name":"work","status":"Recreate to continue","recreate":true,"volume":"work-luna","fingerprint":"shown","removable":true},
+                    {"id":"b".repeat(32),"name":"docs (archive)","status":"Archived","recreate":true,"volume":"docs-luna","fingerprint":"old","removable":true}
+                ]
+            }));
+        }
         if matches!(self.name, "settings-environments-trouble" | "settings-environments-forget" | "settings-environments-other-engine") {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,

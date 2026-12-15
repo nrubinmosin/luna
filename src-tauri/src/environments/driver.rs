@@ -144,6 +144,12 @@ impl Driver {
         Ok(Store::open(&self.root)?.entries.into_iter().map(|e| e.record).collect())
     }
 
+    pub(super) fn attachable(id: &EnvironmentId) -> Result<EnvironmentRecord, String> {
+        let entry = Store::snapshot(&crate::paths::data_dir())?.into_iter().find(|e| e.record.id == *id).ok_or("Unknown environment")?;
+        entry.require_current()?;
+        Ok(entry.record)
+    }
+
     pub(crate) fn registered() -> Result<Vec<EnvironmentRecord>, String> {
         Ok(Store::snapshot(&crate::paths::data_dir())?
             .into_iter()
@@ -164,15 +170,17 @@ impl Driver {
     ) -> Result<EnvironmentRecord, String> {
         let _floor = image::pin(&self.root, image)?;
         let engine = Engine::new(&self.docker)?;
-        let found = Store::snapshot(&self.root)?
+        let mut found = Store::snapshot(&self.root)?
             .into_iter()
-            .find(|e| e.record.name == name)
+            .find(|e| !e.archive() && e.record.name == name)
             .map(|e| Target::open(&self.root, &e.record.id))
             .transpose()?;
         let layout = super::store::Sidecar::new();
         sidecar::preflight(found.as_ref().map_or_else(|| layout.is_some(), |t| t.entry.sidecar.is_some()))?;
-        if let Some(target) = &found {
+        if let Some(target) = &mut found {
+            resume_copy(&engine, target)?;
             let e = &target.entry;
+            e.require_current()?;
             engine.check_entry(e)?;
             if e.recovery || e.update.is_some() || e.removal.is_some() {
                 return Err(RECOVERY.into());
@@ -187,9 +195,17 @@ impl Driver {
         }
         let bytes = bytes_for_copy()?;
         let core_hash = format!("{:x}", Sha256::digest(&bytes));
-        let mut store = match found {
+        let store = match found {
             Some(target) => {
                 if target.entry.core_hash != core_hash {
+                    if target.entry.source().is_some() {
+                        return Err("The build changed. Remove this incomplete replacement and choose Recreate on the archive.".into());
+                    }
+                    if target.entry.layout2() && target.entry.seed_removed {
+                        return Err(
+                            "The build changed. Remove this unfinished environment. If you have an archive, choose Recreate there.".into(),
+                        );
+                    }
                     return Err(
                         "The Linux executable differs from the interrupted creation. Create a new environment with a different name."
                             .into(),
@@ -197,48 +213,60 @@ impl Driver {
                 }
                 target
             }
-            None => {
-                let volume = name.volume();
-                if engine.volume(&volume)?.is_some() || engine.container_named(&volume)?.is_some() {
-                    return Err(format!("Docker name {volume} is already in use"));
-                }
-                let image_id = engine.select_image(image)?;
-                let record = EnvironmentRecord {
-                    extra: Default::default(),
-                    id: crate::environments::fresh_id(),
-                    name,
-                    engine_id: engine.id.clone(),
-                    volume,
-                    container_id: None,
-                    image_digest: image.digest.clone(),
-                    image_version: image.image_version,
-                };
-                Target::insert(
-                    &self.root,
-                    Entry {
-                        sidecar: layout,
-                        extra: Default::default(),
-                        record,
-                        image_id,
-                        core_hash,
-                        volume_created: None,
-                        seed_id: None,
-                        seeded: false,
-                        seed_removed: false,
-                        ready: false,
-                        recovery: false,
-                        recovery_reason: None,
-                        slot: None,
-                        named_core: false,
-                        maintenance: 0,
-                        control: false,
-                        seed_version: super::seed::VERSION,
-                        update: None,
-                        removal: None,
-                    },
-                )?
-            }
+            None => Target::insert(&self.root, Self::new_entry(&engine, name, image, core_hash)?)?,
         };
+        Self::complete(&engine, store, image, bytes)
+    }
+
+    fn new_entry(engine: &Engine<'_>, name: EnvironmentName, image: &ImageDescriptor, core_hash: String) -> Result<Entry, String> {
+        let sidecar = super::store::Sidecar::new();
+        let split = sidecar.as_ref().is_some_and(|s| s.version == 2);
+        let volume = if split { name.versioned("luna") } else { name.volume() };
+        if split && engine.volume(&name.versioned("work"))?.is_some() {
+            return Err("Docker work volume already exists".into());
+        }
+        if engine.volume(&volume)?.is_some() || engine.container_named(&volume)?.is_some() {
+            return Err(format!("Docker name {volume} is already in use"));
+        }
+        let image_id = engine.select_image(image)?;
+        if split {
+            engine.layout_image(&image_id)?;
+        }
+        let record = EnvironmentRecord {
+            extra: Default::default(),
+            id: crate::environments::fresh_id(),
+            name,
+            engine_id: engine.id.clone(),
+            volume,
+            container_id: None,
+            image_digest: image.digest.clone(),
+            image_version: image.image_version,
+        };
+        Ok(Entry {
+            migration: None,
+            sidecar,
+            extra: Default::default(),
+            record,
+            image_id,
+            core_hash,
+            volume_created: None,
+            seed_id: None,
+            seeded: false,
+            seed_removed: false,
+            ready: false,
+            recovery: false,
+            recovery_reason: None,
+            slot: None,
+            named_core: false,
+            maintenance: 0,
+            control: false,
+            seed_version: super::seed::VERSION,
+            update: None,
+            removal: None,
+        })
+    }
+
+    fn complete(engine: &Engine<'_>, mut store: Target, image: &ImageDescriptor, bytes: Vec<u8>) -> Result<EnvironmentRecord, String> {
         let mut e = store.entry.clone();
         if e.volume_created.is_none() {
             // Docker's create can return an existing volume's name. If the
@@ -273,14 +301,29 @@ impl Driver {
             checkpoint(&mut store, &e)?;
             interrupt("after-volume")?;
         }
+        sidecar::provision_work(engine, &mut store)?;
+        e.sidecar.clone_from(&store.entry.sidecar);
         if e.seed_id.is_none() {
+            engine.check_source(&e)?;
+            if e.source().is_some() {
+                // An interrupted create already pins the source. Remove
+                // only the matching stopped initializer before checking it.
+                let mut retained = Vec::new();
+                lifecycle::cleanup_unrecorded(engine, &e, true, &mut retained)?;
+                if !retained.is_empty() {
+                    return needs_recovery(&mut store, RecoveryReason::NameConflict);
+                }
+                lifecycle::exclusive(engine, &e.record.name.volume(), None)?;
+            }
             engine.owned_volume(&e)?;
             let holder = match engine.create_unclaimed(&e, image, true)? {
                 Claim::Created(id) => id,
                 Claim::Blocked(reason) => return needs_recovery(&mut store, reason),
             };
+            interrupt("before-seed-receipt")?;
             e.seed_id = Some(holder);
             checkpoint(&mut store, &e)?;
+            interrupt("after-seed-create")?;
         }
         let holder = e.seed_id.clone().expect("a seed holder creation receipt was recorded");
         if !e.seeded {
@@ -289,10 +332,11 @@ impl Driver {
                 Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, RecoveryReason::ReplacedVolume),
                 result => result?,
             }
+            interrupt("after-layout-copy")?;
             e.seeded = true;
             checkpoint(&mut store, &e)?;
         }
-        sidecar::provision(&engine, &mut store)?;
+        sidecar::provision(engine, &mut store)?;
         e.sidecar.clone_from(&store.entry.sidecar);
         if e.record.container_id.is_none() {
             match engine.pinned_volume(&e, &holder, true) {
@@ -304,6 +348,7 @@ impl Driver {
                 Claim::Created(id) => id,
                 Claim::Blocked(reason) => return needs_recovery(&mut store, reason),
             };
+            interrupt("before-guest-receipt")?;
             e.record.container_id = Some(id);
             checkpoint(&mut store, &e)?;
             interrupt("after-create")?;
@@ -323,9 +368,11 @@ impl Driver {
             }
             interrupt("after-seed-removal")?;
             e.seed_removed = true;
+            e.migration = None;
             checkpoint(&mut store, &e)?;
+            interrupt("after-copy-commit")?;
         }
-        sidecar::start(&engine, &mut store, &e)?;
+        sidecar::start(engine, &mut store, &e)?;
         e.sidecar.clone_from(&store.entry.sidecar);
         let id = e.record.container_id.as_deref().unwrap();
         engine.existing(&e)?;
@@ -335,7 +382,7 @@ impl Driver {
         e.seed_version = super::seed::VERSION;
         checkpoint(&mut store, &e)?;
         interrupt("after-exe-install")?;
-        update::verify_hash(&engine, &e)?;
+        update::verify_hash(engine, &e)?;
         let welcome = engine.welcome(&e)?;
         artifact::check_guest(&welcome)?;
         if super::update::guest_supports(&e.record.id, &welcome) && engine.installer_supported(&e.image_id)? {
@@ -392,6 +439,7 @@ impl Driver {
     ) -> Result<Welcome, String> {
         let mut target = Target::open(&self.root, id)?;
         let entry = ready(&target.entry)?;
+        entry.require_current()?;
         if entry.record.container_id.as_deref() != Some(container) {
             return Err("The environment attachment changed.".into());
         }
@@ -536,6 +584,7 @@ impl Driver {
 
     fn relay_at_launch(&self, e: &Entry) -> Result<Command, String> {
         let e = ready(e)?;
+        e.require_current()?;
         let engine = Engine::new(&self.docker)?;
         if engine.existing(e)? != State::Running {
             return Err("the Docker environment is stopped".into());
@@ -579,6 +628,28 @@ fn checkpoint(store: &mut Target, entry: &Entry) -> Result<(), String> {
     store.save()
 }
 
+// Retry may remove a stopped orphan, but the next create still has to
+// supply a new receipt. A foreign occupant can also disappear by hand.
+fn resume_copy(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
+    let e = &store.entry;
+    if !e.retry_copy_create() {
+        return Ok(());
+    }
+    engine.check_entry(e)?;
+    let seed = e.seed_id.is_none();
+    let mut retained = Vec::new();
+    lifecycle::cleanup_unrecorded(engine, e, seed, &mut retained)?;
+    if !retained.is_empty() {
+        return Err(format!(
+            "{} is in use. Remove the conflicting container in Docker Desktop or forget the replacement.",
+            container_name(e, seed)
+        ));
+    }
+    store.entry.recovery = false;
+    store.entry.recovery_reason = None;
+    store.save()
+}
+
 enum Claim {
     Created(String),
     Blocked(RecoveryReason),
@@ -596,6 +667,7 @@ fn ready(entry: &Entry) -> Result<&Entry, String> {
         return Err(RECOVERY.into());
     }
     if !entry.ready {
+        entry.require_current()?;
         return Err("Docker environment creation is incomplete".into());
     }
     Ok(entry)
@@ -747,7 +819,13 @@ impl<'a> Engine<'a> {
     fn create_unclaimed(&self, e: &Entry, image: &ImageDescriptor, seed: bool) -> Result<Claim, String> {
         let name = container_name(e, seed);
         if self.container_named(&name)?.is_some() {
-            return Ok(Claim::Blocked(RecoveryReason::NameConflict));
+            let mut retained = Vec::new();
+            if e.source().is_some() {
+                lifecycle::cleanup_unrecorded(self, e, seed, &mut retained)?;
+            }
+            if e.source().is_none() || !retained.is_empty() {
+                return Ok(Claim::Blocked(RecoveryReason::NameConflict));
+            }
         }
         match self.create_container(e, image, seed) {
             Ok(id) => Ok(Claim::Created(id)),
@@ -762,10 +840,42 @@ impl<'a> Engine<'a> {
         }
     }
 
+    fn layout_image(&self, id: &str) -> Result<(), String> {
+        let v = self.inspect("image", id)?;
+        if v["Id"] != id || v["Config"]["Labels"]["io.github.nrubinmosin.luna.layout"] != "2" {
+            return Err("Layout 2 requires the env-v3 image or later.".into());
+        }
+        Ok(())
+    }
+
+    fn check_source(&self, e: &Entry) -> Result<(), String> {
+        let Some((id, stamp)) = e.source() else { return Ok(()) };
+        let n = e.record.name.volume();
+        let v = self.volume(&n)?.ok_or(WRONG_VOLUME)?;
+        let l = &v["Labels"];
+        if v["Name"] != n
+            || v["Mountpoint"] != e.record.root()
+            || v["Driver"] != "local"
+            || v["Scope"] != "local"
+            || !empty(&v["Options"])
+            || volume_stamp(&v)? != stamp
+            || l[OWNER] != id.as_str()
+            || l[ROLE] != "volume"
+            || l[FLAVOR_LABEL] != FLAVOR
+        {
+            return Err(REPLACED_VOLUME.into());
+        }
+        Ok(())
+    }
+
     fn pinned_volume(&self, e: &Entry, id: &str, seed: bool) -> Result<State, String> {
         self.check_entry(e)?;
         self.container(e, id, seed)?;
         self.owned_volume(e)?;
+        sidecar::verify_work(self, e, false)?;
+        if seed {
+            self.check_source(e)?;
+        }
         // A stopped container keeps a volume reference too. If it was removed
         // during inspection, do not act on what a new name now points to.
         self.container(e, id, seed)
@@ -825,6 +935,17 @@ impl<'a> Engine<'a> {
         let guest_volume = format!("{GUEST_VOLUME}={root}");
         let socket = if e.sidecar.is_some() { sidecar::guest_mount(e) } else { format!("type=bind,source={SOCKET},target={SOCKET}") };
         let bridge = sidecar::name(e, "bridge");
+        let project = sidecar::work_mount(e, if seed { "/luna-work" } else { &work });
+        let old = format!("type=volume,source={},target=/luna-old,readonly,volume-nocopy", e.record.name.volume());
+        if e.layout2() {
+            args.extend(["--mount", &project]);
+            if seed && e.source().is_some() {
+                args.extend(["--mount", &old, "--env", "LUNA_RECREATE_SOURCE=1"]);
+            }
+            if !seed {
+                args.extend(["--env", "LUNA_DOCKER_PROXY=2"]);
+            }
+        }
         if seed {
             args.extend([
                 "--network",
@@ -877,12 +998,18 @@ impl<'a> Engine<'a> {
 
     fn initialize(&self, e: &Entry, id: &str) -> Result<(), String> {
         let state = self.pinned_volume(e, id, true)?;
+        if e.source().is_some() {
+            self.check_source(e)?;
+            lifecycle::exclusive(self, &e.record.name.volume(), Some(id))?;
+        }
         let before = self.inspect("container", id)?;
         if before["State"]["Status"] == "exited" && before["State"]["ExitCode"] == 0 {
             return Ok(());
         }
         let args: &[&str] = if state == State::Running { &["container", "wait", id] } else { &["container", "start", "-a", id] };
-        self.call(args, Input::None, TRANSFER)?;
+        // A large project can outlive the host command. The journal keeps
+        // the initializer pinned and a retry waits for this same container.
+        self.call(args, Input::None, if e.source().is_some() { Duration::from_secs(30 * 60) } else { TRANSFER })?;
         self.pinned_volume(e, id, true)?;
         let after = self.inspect("container", id)?;
         if after["State"]["Status"] != "exited" || after["State"]["ExitCode"] != 0 {
@@ -970,6 +1097,7 @@ impl<'a> Engine<'a> {
 }
 
 fn seed_supported(e: &Entry) -> Result<(), String> {
+    e.require_current()?;
     if e.seed_version != super::seed::VERSION {
         return Err(super::seed::Failure::Refresh.message().into());
     }
@@ -1078,7 +1206,7 @@ fn verify_volume(e: &Entry, v: &Value) -> Result<String, String> {
         || v["Driver"] != "local"
         || v["Scope"] != "local"
         || !empty(&v["Options"])
-        || v["Mountpoint"] != e.record.root()
+        || v["Mountpoint"] != e.record.mountpoint()
     {
         return Err(WRONG_VOLUME.into());
     }
@@ -1181,19 +1309,33 @@ fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State,
     let destination = if seed { SEED } else { &root };
     let no_copy = host["Mounts"].as_array().is_some_and(|mounts| {
         mounts.iter().any(|m| {
-            m["Type"] == "volume" && m["Source"] == e.record.volume && m["Target"] == destination && m["VolumeOptions"]["NoCopy"] == true
+            m["Type"] == "volume"
+                && m["Source"] == e.record.volume
+                && m["Target"] == destination
+                && m["VolumeOptions"]["NoCopy"] == true
+                && m["VolumeOptions"]["Subpath"].as_str().unwrap_or("").is_empty()
         })
     });
     let volume = |m: &Value| {
         m["Type"] == "volume"
             && m["Name"] == e.record.volume
             && m["Driver"] == "local"
-            && m["Source"] == root
+            && m["Source"] == e.record.mountpoint()
             && m["Destination"] == destination
             && m["RW"] == true
     };
     let socket = if e.sidecar.is_some() { sidecar::mounted(e, c, "socket", "/run", false) } else { mounts.iter().any(engine_mount) };
-    if !no_copy || mounts.len() != if seed { 1 } else { 2 } || !mounts.iter().any(volume) || (!seed && !socket) {
+    let copy = seed && e.source().is_some();
+    let work = format!("{root}/work");
+    let extra = usize::from(e.layout2()) + usize::from(copy);
+    if e.layout2()
+        && (!sidecar::mounted(e, c, "work", if seed { "/luna-work" } else { &work }, true)
+            || (!seed && !environment(&cfg["Env"], "LUNA_DOCKER_PROXY", "2")))
+        || (copy && (!sidecar::mounted(e, c, "source", "/luna-old", false) || !environment(&cfg["Env"], "LUNA_RECREATE_SOURCE", "1")))
+    {
+        return Err("The isolated work or migration mount changed.".into());
+    }
+    if !no_copy || mounts.len() != extra + if seed { 1 } else { 2 } || !mounts.iter().any(volume) || (!seed && !socket) {
         return Err("Docker container mounts differ from Luna's configuration".into());
     }
     container_state(c)
@@ -1240,6 +1382,7 @@ mod tests {
     pub(super) fn entry(name: &str) -> Entry {
         let name = EnvironmentName::try_from(name.to_owned()).unwrap();
         Entry {
+            migration: None,
             sidecar: None,
             extra: Default::default(),
             record: EnvironmentRecord {

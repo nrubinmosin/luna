@@ -9,15 +9,13 @@ child processes and direct socket clients encounter the same checks.
 
 ## Sidecar contract
 
-A missing sidecar receipt means the original layout, which still exposes
-the raw socket. New entries have `sidecar.version = 1`. The transitional
-layout puts the filtered directory at `/run` in the guest. The current
-image's `/var/run` symlink resolves `/var/run/docker.sock` there. The guest
-runs as UID and GID 1000 without group 0. No bind into the work tree is
-allowed yet. The driver sets `work_volume` to null because work and
-management data are still on the same volume. The standalone tests use
-the isolated work configuration below. The separate work volume, image
-symlink, legacy migration and hook changes are pending.
+The [environment driver](docker-environments.md#recreate-and-the-archive)
+requires sidecar version 2 for startup and attachment when the env-v3
+release switch is on. Older entries must be recreated. The driver mounts
+the socket directory read-only at `/run`. The image's `/var/run` symlink
+resolves `/var/run/docker.sock` there. The guest runs as UID and GID 1000
+without group 0. Only the dedicated work volume can supply work subpaths.
+The sidecar has no mount of the account or Luna data volume.
 
 The driver records the creation stamps of private binary, private state
 and socket volumes, plus the full bridge ID. It creates a socketless
@@ -26,7 +24,9 @@ only CHOWN and DAC_OVERRIDE. It streams the verified Linux asset over
 stdin and checks SHA-256 before renaming it. The host compares the
 installed file's digest with the verified bytes. The sidecar verifies that
 hash again on its read-only executable mount before running
-`--docker-proxy`. UID 1001 has GID 1000 and supplementary group 0.
+`--docker-proxy`. UID 1001 has primary GID 0 and supplementary group
+1000. Docker carries supplementary groups into exec. This arrangement
+lets the work helper replace the primary group and lose group 0.
 The sidecar has no network, no capabilities, no new privileges and a
 read-only root. Its private control tmpfs is 1 MiB. The engine socket
 is absent from both guest and installer.
@@ -60,7 +60,7 @@ leaving the guest container alone. Attachment or adoption reinstalls the
 proxy when needed. The guest has no fallback while it is down. A stopped
 guest has no approval worker.
 
-In the isolated work configuration, give the sidecar the engine socket at
+Give the sidecar the engine socket at
 `/var/run/docker.sock`, a private persistent directory at `/private`, its
 own mode 0700 tmpfs at `/control`, the isolated work volume at `/work` and
 the socket volume at `/shared`. Give the sidecar UID write access to
@@ -121,12 +121,12 @@ Streaming bodies continue after response headers.
 
 | Route family | Supported operations |
 | --- | --- |
-| System | Negotiation, reduced info and filtered events |
+| System | Negotiation, filtered events and reduced info (Linux, architecture, server version, CPU count, memory and the engine clock for attached Compose) |
 | Containers | Create, list, inspect, delete, rename, start, stop, restart, pause, unpause, kill, wait, resize, top, changes, logs, stats, read archive, attach and create exec |
 | Exec | Inspect, start and resize an exec created here for an owned container |
 | Volumes and networks | Create, list, inspect and delete. Network connect and disconnect also verify the container |
 | Prune | Containers, networks and volumes by filtered enumeration and individual deletion. Label filters only. Volumes require explicit all. Reclaimed size is unknown and reported as zero |
-| Images | Shared list and inspect, tag, untag or delete, single-tag pull, held import and load |
+| Images | Shared list and inspect, tag, untag or delete, single-tag pull, uploaded import and load |
 | Build | Classic `POST /build`, h2c upgrade on `POST /grpc` and `POST /session` |
 
 Logs, stats and archive data stream directly. Attach and exec relay bytes
@@ -167,9 +167,14 @@ engine client still controls all resources and can race these operations.
 
 Rewrite both work bind syntaxes to volume mounts. Only after network
 resolution, approval when required and final validation, create missing directories
-relative to open work directory descriptors, refuse symlink components,
+as UID 1000 relative to open work directory descriptors, refuse symlink components,
 preserve existing regular files and disable copy-up. The engine resolves
-Subpath again on start. Projects sharing work are not isolated. A socket
+Subpath again on start. The host writes the verified sidecar ID on its
+private control tmpfs. For layout 2 the proxy uses that ID for an internal
+exec of the same read-only binary as 1000:1000 without group 0. Only the list of relative
+paths varies. This handles a missing directory below a migrated 0755
+project without making user files group-writable. A failed check blocks
+container creation. Projects sharing work are not isolated. A socket
 bind at a docker.sock destination becomes a read-only mount of the entire
 filtered socket volume at the parent directory. This obscures other files
 there. Socket clients need the shared group. A read-only directory mount
@@ -190,8 +195,8 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | Privileged create or exec, added capabilities, devices, device requests or cgroup rules, custom runtime, host namespaces, security options beyond no-new-privileges | Hold |
 | Classic tags, image exporter names, pull and tag destinations | Allow free names and matching receipts only |
 | Image tag source, untag or delete | Require ownership. Refuse force and disable parent pruning |
-| Classic build on any image store | Hold even with no platform or tags in the query |
-| Image load and uploaded filesystem import | Hold. Refuse remote import and loads lacking `manifest.json` or containing `repositories` |
+| Classic build on any image store | Allow after checking the options and output tags |
+| Image load and uploaded filesystem import | Allow after checking destination names. Refuse remote import and loads lacking `manifest.json` or containing `repositories` |
 | Image push, commit, image prune, build prune and engine-wide BuildKit calls | Refuse |
 
 Before container creation, inspect the image's `Config.Labels` for the
@@ -215,9 +220,11 @@ new outside binds below them, even through the other drive spelling or in
 the same request. This component comparison cannot detect other aliases.
 
 A hold is an explicit exception. Granting it can expose host resources
-or defeat read-only mounts. The existing guard asks about host binds and
-privilege requests. The proxy refuses unknown options and foreign targets
-even when the guard would ask. As in ordinary Docker Desktop use, a
+or defeat read-only mounts. The proxy refuses unknown
+options and foreign targets. Layout 2 installs no Docker guard hook for
+either CLI, including chat, helper and login paths. Only the proxy asks in
+Luna. Provider permissions and This PC behavior are unchanged. Docker
+errors name the refused operation, reason and a safer alternative. As in ordinary Docker Desktop use, a
 PortBindings entry on `0.0.0.0` may expose a service on all interfaces.
 Restart policies can bring workloads back without another approval.
 
@@ -319,17 +326,19 @@ replaced a locally built amd64 image's tag with the index from a
 private registry. When the tag already pointed to that same registry
 index, pulling the missing platform left the digest unchanged.
 
-Hold every classic build on every store. Warn that the build may
-replace image tags other clients use. Denial prevents forwarding.
-After approval, recheck all requested output tags. The proxy cannot
-predict which base tags the Dockerfile will cause the engine to pull.
+Allow classic builds without asking. Reserve output tags before the
+request and verify the resulting image ID at each tag before recording
+ownership. The Dockerfile can still trigger a platform pull. On the
+containerd store a locally built single-platform tag can silently move
+to the registry index even if another client owns the name. The proxy
+neither parses the Dockerfile nor rolls back tag changes.
 
 Only build, load and image create accept uploads up to 64 MiB. Allow
 at most two chunked or larger-than-4-MiB uploads concurrently. Accept
 one explicit length or one chunked encoding without extensions or
 trailers. Decode and send a single length upstream. Pull one explicit
-tag (default `latest`) without forwarding registry credentials. Hold
-load and `fromSrc=-` import with byte count, SHA-256 and destination names.
+tag (default `latest`) without forwarding registry credentials. Allow
+load and `fromSrc=-` import without an approval.
 For loads, accept uncompressed tar with at most 8,192 entries. Reject
 links, extended headers, ambiguous paths, duplicate metadata and
 `repositories` entries. Require `manifest.json` even with an OCI index.
@@ -340,10 +349,12 @@ already rejects a missing manifest on its graph-driver path.
 Read Docker `manifest.json` RepoTags and OCI `index.json` descriptor
 annotations `io.containerd.image.name` and `org.opencontainers.image.ref.name`
 (up to 1 MiB per metadata file). Reserve their union or the named
-import target before asking. Check again after approval. Refuse foreign
-destinations. The question warns that embedded tags can replace other
-clients' images, including through a concurrent retag. An approved
-load confers no ownership.
+import target, refusing foreign destinations before sending. Inspect tags
+afterward. A named import must match the returned image ID. A load can
+resolve a config digest or OCI descriptor, or leave an alternative name
+unused. Report an unexpected destination in the output stream. Load
+confers no ownership. An independent client can race the checks and the
+engine can already have changed a tag before the final inspection.
 
 ### Tag receipts and notices
 
@@ -419,16 +430,33 @@ The notices command drains the last 16 in-memory messages as a
 `notices` array with `version` and `accepted`. It does not claim a hold.
 Approval replies carry `version`, `accepted` and nullable `held`. A question carries
 a random ID, the configured environment, image, target name or ID,
-requested command and entrypoint arrays, and proxy-generated descriptions
-of risky fields. The first list claims the question for that connection.
+requested command and entrypoint arrays, proxy-generated descriptions
+of risky fields, `age` in seconds and a `waiting` flag for the requester. The first list claims the question for that connection.
 A link should poll within the 30-second idle timeout. One hold may exist
-at a time, with at least five seconds between admissions and a 55-second
-deadline. After explicit denial, the guest peer UID waits five seconds.
-Repeated denials double the wait up to five minutes. Approval resets it.
-The proxy remembers up to 256 UIDs in memory. Processes sharing a UID
-share the delay. Denial, timeout or disconnect cancels the hold. Approval consumes the
-ID once. Revalidate the prepared request before sending. No retry grant
-is stored.
+at a time, with at least five seconds between admissions and a ten-minute
+deadline. A second question is refused with the pending ID and subject.
+After explicit denial the peer UID waits five seconds. Repeated denials
+double the wait up to five minutes. Approval resets it. Up to 256 UIDs
+share this in-memory policy.
+
+A live CLI or Compose connection waits for the decision. For docker-py
+and Testcontainers user agents, respond after 45 seconds with retry
+instructions, before a typical 60-second timeout. The header only selects
+the wait. On early reply or client disconnect release the request body and
+keep the question with its hash. The window shows age and whether the
+client is waiting. The native link must remain live. A denial, timeout,
+drain or loss of the claiming link grants nothing.
+
+If the requester has gone, approval allows one matching retry within ten
+minutes. The in-memory key binds environment, peer UID and GID from
+SO_PEERCRED, method, path, query, canonical JSON and prepared values
+including resolved IDs, excluding the proxy's random creation stamp.
+Sort query pairs and object keys recursively for hashing. Array order
+remains significant. Forwarding still checks the original prepared body.
+Changing the request requires another decision. Consume the retry under
+the hold lock and recheck policy before forwarding. Processes sharing
+the same Unix identity and exact request can consume that retry.
+The cache holds 128 approvals, evicting the oldest first. Restart clears it.
 
 ## Verification and limits
 
@@ -438,9 +466,8 @@ guest image and scopes cleanup to this run. It does not change the Desktop
 backend. Run `./scripts/docker-proxy-build-test.ps1` for the pinned
 Docker CLI 29.10.2 image with buildx 0.39.1 and Compose 5.8.1. It
 builds scratch images, exports files locally, pulls from a temporary
-registry on VM loopback, denies load and import, checks tag ownership,
+registry on VM loopback, refuses foreign load and import targets, checks tag ownership,
 ID deletion and notices, and verifies
 the refusal of a foreign tag, host networking and build history.
 Release still requires WSL 2 and Docker VMM coverage, lifecycle checks
-and integrated tests with both providers. The guard in a running
-environment is unchanged.
+and integrated tests with both providers. See the [end-to-end tests](../testing.md).

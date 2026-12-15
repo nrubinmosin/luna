@@ -351,7 +351,7 @@ fn bind_key(source: &str) -> String {
     windows_path(source).map_or_else(|| source.to_owned(), |s| format!("/host_mnt/{}", s.to_lowercase()))
 }
 
-fn ensure_source(root: &Path, relative: &str) -> Result<()> {
+pub fn ensure_source(root: &Path, relative: &str) -> Result<()> {
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let invalid = |_| Error::Denied("work source unavailable");
     let mut parent = open(root, flags | OFlags::DIRECTORY, Mode::empty()).map_err(invalid)?;
@@ -482,7 +482,41 @@ impl Host {
             || any(&self.BlkioDeviceReadIOps)
             || any(&self.BlkioDeviceWriteIOps)
         {
-            return deny("unsupported host settings");
+            let host = serde_json::to_value(self)?;
+            let settings = [
+                "MaskedPaths",
+                "ReadonlyPaths",
+                "StorageOpt",
+                "Sysctls",
+                "Annotations",
+                "Tmpfs",
+                "Links",
+                "VolumesFrom",
+                "CgroupParent",
+                "Cgroup",
+                "ContainerIDFile",
+                "Isolation",
+                "VolumeDriver",
+                "LogConfig",
+                "BlkioWeightDevice",
+                "BlkioDeviceReadBps",
+                "BlkioDeviceWriteBps",
+                "BlkioDeviceReadIOps",
+                "BlkioDeviceWriteIOps",
+            ]
+            .into_iter()
+            .filter(|k| match &host[*k] {
+                Value::Null => false,
+                Value::String(s) => !s.is_empty() && !matches!(s.as_str(), "default" | "local"),
+                Value::Array(a) => !a.is_empty() || matches!(*k, "MaskedPaths" | "ReadonlyPaths"),
+                Value::Object(o) => !o.is_empty(),
+                _ => true,
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+            return Err(Error::Refusal(format!(
+                "Luna: unsupported host settings ({settings}). These options can change isolation or host resources. Remove them and use the environment defaults."
+            )));
         }
         let mut risks = Vec::new();
         if self.Privileged == Some(true) {
@@ -522,9 +556,8 @@ impl Create {
     // subpaths can only have come from our work bind rewrite.
     pub fn materialize(&self, proxy: &Proxy, receipts: &mut Receipts) -> Result<()> {
         if let Some(mounts) = self.HostConfig.as_ref().and_then(|h| h.Mounts.as_ref()) {
-            for path in mounts.iter().filter_map(|m| m.VolumeOptions.as_ref()?.Subpath.as_deref()) {
-                ensure_source(&proxy.work, path)?;
-            }
+            let paths = mounts.iter().filter_map(|m| m.VolumeOptions.as_ref()?.Subpath.as_deref()).collect::<Vec<_>>();
+            proxy.prepare_sources(&paths)?;
             receipts.writable.extend(mounts.iter().filter_map(Mount::writable));
         }
         Ok(())

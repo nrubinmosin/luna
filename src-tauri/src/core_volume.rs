@@ -1,5 +1,5 @@
-//! The one persistent volume a Docker core owns. The driver supplies its
-//! engine-visible path to the relay, which passes it to the core at startup.
+//! The Docker core's data volume. The driver supplies the stable guest
+//! path to the relay, which passes it to the core at startup.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

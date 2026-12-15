@@ -43,17 +43,25 @@ function Assert-AcceptanceMount($Entry) {
     $c = Assert-Container $id $Entry.record.id 'container'
     $v = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $volume) | ConvertFrom-Json
     $dataMount = @($c.Mounts | Where-Object {
-        $_.Type -ceq 'volume' -and $_.Name -ceq $volume -and $_.Source -ceq $root -and $_.Destination -ceq $root
+        $_.Type -ceq 'volume' -and $_.Name -ceq $volume -and $_.Source -ceq $mountpoint -and $_.Destination -ceq $root
     })
+    $expected = 2
     if ($Sidecar) {
+        $expected++
+        $work = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $workVolume) | ConvertFrom-Json
+        if ($work.Labels.$owner -cne $Entry.record.id -or $work.Labels.$roleLabel -cne 'work' -or
+            !(Test-VolumeStamp $work $Entry.sidecar.work_created) -or
+            !($c.Mounts | Where-Object { $_.Name -ceq $workVolume -and $_.Source -ceq $work.Mountpoint -and $_.Destination -ceq "$root/work" })) {
+            throw 'The guest is missing the separate work volume'
+        }
         Assert-Sidecar $Entry $id $imageId
         $socketMount = @($c.Mounts | Where-Object { $_.Type -ceq 'volume' -and !$_.RW -and $_.Destination -ceq '/run' })
     } else {
         $socketMount = @($c.Mounts | Where-Object { $_.Type -ceq 'bind' -and $_.Destination -ceq '/var/run/docker.sock' })
     }
     if ($v.Labels.$owner -cne $Entry.record.id -or $v.Labels.$flavor -cne 'test' -or $v.Labels.$roleLabel -cne 'volume' -or
-        !(Test-VolumeStamp $v $Entry.volume_created) -or $v.Mountpoint -cne $root -or $c.Config.WorkingDir -cne "$root/work" -or
-        $c.Mounts.Count -ne 2 -or $dataMount.Count -ne 1 -or $socketMount.Count -ne 1) { throw 'Fixture did not get its owned volume and socket mounts' }
+        !(Test-VolumeStamp $v $Entry.volume_created) -or $v.Mountpoint -cne $mountpoint -or $c.Config.WorkingDir -cne "$root/work" -or
+        $c.Mounts.Count -ne $expected -or $dataMount.Count -ne 1 -or $socketMount.Count -ne 1) { throw 'Fixture did not get its owned volume and socket mounts' }
     Record-Acceptance 'settingsCreatedOwnedMounts' @{ environment = $Entry.record.id; container = $id; created = $v.CreatedAt; mount = $root; image = $imageId }
 }
 
@@ -61,14 +69,16 @@ function Assert-Sidecar($Receipt, [string]$Container, [string]$Image) {
     $guest = Assert-Container $Container $Receipt.record.id 'container' $Image
     $p = $Receipt.sidecar.process
     $proxy = Assert-Container $p.id $Receipt.record.id 'proxy' $Image
-    if ($Receipt.sidecar.version -ne 1 -or $p.installer -or !$proxy.State.Running -or
+    if ($Receipt.sidecar.version -ne 2 -or $p.installer -or !$proxy.State.Running -or
         $proxy.HostConfig.NetworkMode -cne 'none' -or !$proxy.HostConfig.ReadonlyRootfs -or
-        $proxy.Config.User -cne '1001:1000' -or $proxy.HostConfig.GroupAdd -notcontains '0' -or
+        $proxy.Config.User -cne '1001:0' -or ($proxy.HostConfig.GroupAdd -join ',') -cne '1000' -or
         $proxy.HostConfig.CapDrop -notcontains 'ALL' -or $proxy.HostConfig.SecurityOpt -notcontains 'no-new-privileges=true' -or
         @($proxy.Mounts | Where-Object { $_.Type -eq 'bind' -and $_.Destination -eq '/var/run/docker.sock' }).Count -ne 1 -or
         $guest.HostConfig.GroupAdd -contains '0' -or @($guest.Mounts | Where-Object { $_.Type -ne 'volume' }).Count) {
         throw 'Incorrect sidecar or guest confinement'
     }
+    Docker-Checked @('exec', '-u', '1000:1000', $p.id, '/bin/sh', '-ec',
+        'test "$(id -u)" = 1000; for g in $(id -G); do test "$g" = 1000; done') | Out-Null
     Docker-Checked @('exec', '-u', 'agent', $Container, '/bin/sh', '-ec',
         'test -S /var/run/docker.sock; if id -G | grep -qw 0; then exit 1; fi; docker ps; curl -fsS --unix-socket /var/run/docker.sock http://docker/_ping | grep -Fx OK') | Out-Null
 }
@@ -81,31 +91,196 @@ function Invoke-SidecarRequests {
         "http://docker/v1.45/containers/$id/json")
     if ($code -cne '404') { throw 'The guest could see its management container' }
     Record-Acceptance 'filteredSocket'
+    # Exercise both real clients. Alternate the ten-minute timeout between
+    # the fresh and migration runs. Only Luna's own window answers a hold.
     $request = @'
 status=0
-timeout 70 docker run --rm --pull=never --label luna.test=w13b1 --label "luna.test.run=$2" -v /tmp:/fixture:ro "$1" /bin/true > "$3.out" 2>&1 || status=$?
+if test "$4" = compose; then
+    cat > "$3.yml" <<YML
+name: hold-$2
+services:
+  probe:
+    image: $1
+    network_mode: none
+    pull_policy: never
+    labels: {luna.test: w13b2, luna.test.run: "$2"}
+    volumes: ["$5:/fixture:ro"]
+    command: ["/bin/true"]
+YML
+    timeout 635 docker compose -f "$3.yml" run --rm --no-deps probe > "$3.out" 2>&1 || status=$?
+else
+    timeout 635 docker run --rm --pull=never --label luna.test=w13b2 --label "luna.test.run=$2" -v "$5:/fixture:ro" "$1" /bin/true > "$3.out" 2>&1 || status=$?
+fi
 printf '%s\n' "$status" > "$3.done"
 '@
+    function Invoke-BindProbe([string]$Tool, [string]$Decision, [string]$Path) {
+        $file = "/tmp/$nonce-$Tool-$Decision"
+        Docker-Checked @('exec', '-d', '-u', 'agent', $id, '/bin/sh', '-c', (ConvertTo-BashScript $request), 'sh', $client, $nonce, $file, $Tool, $Path) | Out-Null
+        $file
+    }
+    function Confirm-BindOutcome([string]$Base, [string]$Pattern) {
+        Until 'Docker or Compose reply' {
+            $s = Guest @('/bin/sh', '-c', 'if test -s "$1.done"; then cat "$1.done"; fi', 'sh', $Base)
+            if (!$s -and $Pattern -match 'expired') { Start-Sleep -Seconds 4 }
+            return $s -match '^\d+$'
+        } 650
+        $rc = Guest @('cat', "$Base.done")
+        $result = Guest @('cat', "$Base.out")
+        if ($Pattern) {
+            if ($rc -ceq '0' -or $result -notmatch "Luna:.*$Pattern") { throw "Expected $Pattern in Docker output: $result" }
+        } elseif ($rc -cne '0') { throw "Approved request failed: $result" }
+    }
+    $tool = if ($Recreate) { 'compose' } else { 'cli' }
+    foreach ($which in 'cli', 'compose') {
+        Confirm-BindOutcome (Invoke-BindProbe $which 'refusal' '/proc') 'engine and runtime paths are private'
+    }
     foreach ($decision in 'no', 'yes', 'timeout') {
-        $file = "/tmp/$nonce-$decision"
+        $which = if ($decision -ceq 'yes') { 'cli' } elseif ($decision -ceq 'no' -and !$Recreate) { 'compose' } elseif ($decision -ceq 'no') { 'cli' } else { $tool }
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        Docker-Checked @('exec', '-d', '-u', 'agent', $id, '/bin/sh', '-c', (ConvertTo-BashScript $request), 'sh', $client, $nonce, $file) | Out-Null
-        Expect-Drive 'dialogs' 'docker-held up' 15
-        if ($decision -cne 'timeout') { Drive @("held-answer $decision") }
-        $rc = Guest @('/usr/bin/timeout', '65', '/bin/sh', '-ec',
-            'until test -s "$1.done"; do sleep 0.3; done; cat "$1.done"', 'sh', $file) 75
-        $result = Guest @('cat', "$file.out")
+        $file = Invoke-BindProbe $which $decision '/tmp'
+        Expect-Drive 'dialogs' 'docker-held up' 25
         if ($decision -ceq 'yes') {
-            if ($rc -cne '0') { throw "Approved request failed: $result" }
-        } elseif ($decision -ceq 'no') {
-            if ($rc -ceq '0' -or $result -notmatch 'approval denied') { throw "Unexpected denial: $result" }
-        } elseif ($rc -ceq '0' -or $result -notmatch 'approval expired' -or $timer.Elapsed.TotalSeconds -lt 54) {
-            throw "Unexpected timeout: $result"
+            foreach ($other in 'cli', 'compose') {
+                Confirm-BindOutcome (Invoke-BindProbe $other 'busy' '/tmp') 'Another question is open'
+            }
+            Start-Sleep -Seconds 62
+            Expect-Drive 'dialogs' 'docker-held up'
         }
-        Record-Acceptance "held-$decision" $timer.Elapsed.TotalSeconds
+        if ($decision -cne 'timeout') { Drive @("held-answer $decision") }
+        $pattern = switch ($decision) {
+            'yes' { '' }
+            'no' { 'approval denied' }
+            'timeout' { 'approval expired' }
+        }
+        Confirm-BindOutcome $file $pattern
+        if ($decision -ceq 'timeout' -and $timer.Elapsed.TotalSeconds -lt 599) { throw 'Early timeout' }
+        Record-Acceptance "held-$decision" @{ seconds = $timer.Elapsed.TotalSeconds; client = $which }
         if ($decision -cne 'timeout') { Start-Sleep -Seconds 6 }
     }
     if (Docker-Checked @('container', 'ls', '-aq', '--filter', "label=luna.test.run=$nonce")) { throw 'Workload was not removed' }
+}
+
+function Invoke-WorkVolumeRequests {
+    $ryuk = 'testcontainers/ryuk@sha256:dd3f023a6ed7015b3f95a49ccd65a2daf0c56e681422c12952b19a810dfa6298'
+    $local = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', $ryuk) -AllowFailure
+    $pulled = $false
+    if ($local.Code) {
+        if ($local.Err -notmatch 'No such (image|object):') { throw $local.Err }
+        Docker-Checked @('pull', $ryuk) 120 | Out-Null
+        $pulled = $true
+    }
+    try {
+        $test = @'
+set -euo pipefail
+RUN=w13b2-$1
+RYUK=$2
+ROOT=$3
+labels=(--label luna.test=w13b2 --label luna.test.run="$1")
+test "$PWD" = "$ROOT/work"
+docker buildx version
+docker compose version
+if ! test -d nested; then mkdir -m 0755 nested; fi
+test "$(stat -c %u:%a nested)" = 1000:755
+test ! -e nested/missing
+cat > compose.yaml <<EOF
+services:
+  app:
+    image: alpine:3
+    network_mode: none
+    entrypoint: ["/bin/sh", "-ec", "echo shared >/mnt/check; sleep 180"]
+    labels:
+      luna.test: w13b2
+      luna.test.run: $1
+    volumes:
+      - ./nested/missing:/mnt
+  probe:
+    image: alpine:3
+    network_mode: none
+    entrypoint: ["/bin/sh", "-ec", "echo attached-$1; exit 23"]
+    labels:
+      luna.test: w13b2
+      luna.test.run: $1
+EOF
+cleanup() {
+    docker compose -p "$RUN" down --timeout 1 || :
+    docker rm -f "$RUN-swap" "$RUN-target" "$RUN-ryuk" >/dev/null 2>&1 || :
+    if test -n "${app:-}"; then docker image rm "$app" || :; fi
+}
+trap cleanup EXIT
+docker compose -p "$RUN" up -d --pull never app
+for i in {1..50}; do
+    if grep -qx shared nested/missing/check 2>/dev/null; then break; fi
+    sleep .2
+done
+grep -qx shared nested/missing/check
+docker compose -p "$RUN" down --timeout 1
+# A nonzero service exit distinguishes the selected container's status
+# from a successful start or a Compose client error.
+status=0
+timeout 30 docker compose -p "$RUN" up --pull never --exit-code-from probe probe >attached.log 2>&1 || status=$?
+cat attached.log
+test "$status" = 23
+grep -Fq "attached-$1" attached.log
+docker compose -p "$RUN" down --timeout 1
+touch "$ROOT/luna/private-marker"
+mkdir swap
+for i in 1 2; do
+    docker create --name "$RUN-swap" "${labels[@]}" --pull=never -v "$PWD/swap:/mnt:ro" alpine:3 /bin/sh -c 'test ! -e /mnt/private-marker'
+    mv swap real
+    ln -s ../luna swap
+    if docker start "$RUN-swap"; then
+        timeout 15 docker wait "$RUN-swap" | grep -Fx 0
+    fi
+    docker rm "$RUN-swap"
+    unlink swap
+    mv real swap
+done
+mkdir context
+echo hello > context/marker
+cat > context/Dockerfile <<EOF
+FROM scratch
+LABEL luna.test=w13b2 luna.test.run=$1
+COPY marker /marker
+EOF
+DOCKER_BUILDKIT=1 docker build -t "$RUN-app:latest" context
+app=$(docker image inspect "$RUN-app:latest" --format '{{.Id}}')
+test -n "$app"
+docker image rm "$app"
+app=
+docker create --name "$RUN-target" --label "w13b2.ryuk=$RUN" "${labels[@]}" --pull=never alpine:3 /bin/true
+docker run -d --name "$RUN-ryuk" --pull=never "${labels[@]}" --group-add 1000 -e RYUK_RECONNECTION_TIMEOUT=2s \
+    -v /var/run/docker.sock:/var/run/docker.sock "$RYUK"
+ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RUN-ryuk")
+test -n "$ip"
+for i in {1..15}; do
+    if exec 3<>/dev/tcp/"$ip"/8080; then break; fi
+    sleep .5
+done
+echo "label=w13b2.ryuk=$RUN" >&3
+read -r -t 10 ack <&3
+test "$ack" = ACK
+exec 3>&-
+timeout 20 docker wait "$RUN-ryuk" | grep -Fx 0
+docker logs "$RUN-ryuk" 2>&1 | grep 'containers=1'
+test "$(curl --max-time 5 --unix-socket /var/run/docker.sock -sS -o /dev/null -w '%{http_code}' "http://docker/v1.45/containers/$RUN-target/json")" = 404
+docker rm "$RUN-ryuk"
+'@
+        Guest @('/usr/bin/timeout', '160', '/bin/bash', '-ec', (ConvertTo-BashScript $test), 'sh', $nonce, $ryuk, $root) 180 | Out-Host
+        Assert-Engine
+        if ((Docker-Checked @('container', 'ls', '-aq', '--filter', "label=luna.test.run=$nonce")) -or
+            (Docker-Checked @('image', 'ls', '-aq', '--filter', "label=luna.test.run=$nonce"))) { throw 'Workload resources remain' }
+        Guest @('/bin/sh', '-ec', 'test -d nested/missing && test "$(stat -c %u nested/missing)" = 1000 && test "$(stat -c %a nested)" = 755') | Out-Null
+        Record-Acceptance 'nestedProjectBind'
+        Record-Acceptance 'composeReadWriteBind'
+        Record-Acceptance 'composeAttachedExitCode'
+        Record-Acceptance 'workSwapIsolated'
+        Record-Acceptance 'buildxAndRyuk'
+    } finally {
+        if ($pulled) {
+            Assert-Engine
+            Docker-Checked @('image', 'rm', $ryuk) | Out-Null
+        }
+    }
 }
 
 function Type-Chat([int]$Row, [string]$InputText) {
@@ -201,8 +376,10 @@ services:
         '--file', 'acceptance.yml', 'config', '--no-interpolate', '--format', 'json')
     if ($rendered.Length -gt 16KB) { throw 'Normalized Compose fixture is unexpectedly large' }
     [IO.File]::WriteAllText((Join-Path $stage 'compose-config.json'), $rendered)
-    Type-Chat 1 'acceptance-compose'
-    Require-AcceptanceComposeApproval $chats[0]
+    if (!$Sidecar) {
+        Type-Chat 1 'acceptance-compose'
+        Require-AcceptanceComposeApproval $chats[0]
+    }
     # Record the daemon's create event, never infer an ID from a container
     # name. The project creates no network, image or volume of its own.
     $evidence.composeSince = [DateTimeOffset]::UtcNow.AddSeconds(-5).ToUnixTimeSeconds()
@@ -341,23 +518,29 @@ function Invoke-AcceptanceChats {
         Drive @('text size', 'keys enter')
         $size = "LUNA-FAKE-SIZE ${rows}x${cols}"
         Until "PTY to observe $size" { (Observe @{ op = 'inspect'; id = $chat.id; marker = $size }).screen }
-        Type-Chat $row 'acceptance-refuse'
-        if ($chat.provider -ceq 'codex') {
-            Expect-Drive 'dialogs' 'docker-guard up'
-            Drive @('dialog none')
+        if ($Sidecar) {
+            Type-Chat $row 'guard-inventory'
+            Until 'no guest Docker hook' { (Observe @{ op = 'inspect'; id = $chat.id; marker = 'LUNA-FAKE-GUARD inventory absent' }).screen }
             Expect-Drive 'dialogs' 'no dialog up'
+        } else {
+            Type-Chat $row 'acceptance-refuse'
+            if ($chat.provider -ceq 'codex') {
+                Expect-Drive 'dialogs' 'docker-guard up'
+                Drive @('dialog none')
+                Expect-Drive 'dialogs' 'no dialog up'
+            }
         }
         Type-Chat $row 'mcp'
-        Until 'authenticated pre-tool and MCP receipts' {
+        Until 'provider hook inventory and MCP receipts' {
             $receipt = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
-            $receipt.guard -and $receipt.mcp
+            ($Sidecar -xor [bool]$receipt.guard) -and $receipt.mcp
         }
         Guest @('/bin/sh', '-ec', 'test ! -e luna-acceptance-escaped') | Out-Null
         Record-Acceptance "$($chat.provider)PtyHookMcp" @{ rows = $rows; cols = $cols; pid = $chat.pid; conversation = $seen.conversation }
     }
     if ($conversations[0] -ceq $conversations[1]) { throw 'Both chats resolved to the same conversation' }
     Record-Acceptance 'uniqueGuestConversations' $fingerprints
-    if ($Sidecar) { Invoke-SidecarRequests } else { Invoke-AcceptanceBind }
+    if (!$Sidecar) { Invoke-AcceptanceBind }
 
     # Scroll each marker off screen before asking the CLI to repaint on resize.
     for ($i = 0; $i -lt 2; $i++) {
@@ -405,6 +588,13 @@ function Invoke-AcceptanceChats {
     }
     Record-Acceptance 'scrollbackAfterRelay' $markers
     Record-Acceptance 'relayRepaintedAndAcceptedInput'
+
+    # The test build watches for a forced relay drop for ten minutes.
+    # Exercise it before waiting out a real ten-minute approval deadline.
+    if ($Sidecar) {
+        Invoke-SidecarRequests
+        Invoke-WorkVolumeRequests
+    }
 
     Drive @('board-target this-pc')
     Expect-Drive 'links' "This PC Up, $name Up board ThisPc"

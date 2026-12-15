@@ -214,7 +214,7 @@ status and fail closed on proxy loss. Apply these rules to all clients.
   full ID. Refuse 64-hex names at create and rename. Hide foreign inspect,
   logs and archive with 404, scope exec and mutations to owned resources,
   and filter lists, prune and events. Image reads are shared. Tag only
-  free names or tags pointing to owned images. Hold load and import.
+  free names or tags pointing to owned images. Check load and import names before and after the operation.
 - Separate `work` from Luna data. Translate work binds to volume
   `Subpath` (API 1.45 or later) and Docker socket binds to the filtered
   socket. For both `Mounts` and `-v`, require a proxy creation receipt
@@ -241,28 +241,44 @@ exporter names and classic builder tags before forwarding. Each must
 be free or point to an owned image. An independent client can race that
 check. Use image events only for notices. They lack caller identity and
 the engine offers no conditional restore, so undoing a tag change could
-overwrite another client's work. Hold every classic build. A Dockerfile
-can select a different base platform independently of the query and
-replace a shared tag on both graph-driver and containerd stores.
+overwrite another client's work. Allow classic builds, validated loads and uploaded
+imports without a question. Recheck requested output names. A Dockerfile
+can select a different base platform and silently replace another
+client's shared tag, even on containerd when a single-platform local
+image gives way to a registry index. An external retag can race a load.
 
 For exceptions the proxy holds one request per environment with a rate
-limit and 55-second deadline. Python SDK 7.2.0 disconnected at 60 seconds
-in the VMM test. The native core connects
-directly by exec to a peer-UID-checked endpoint on sidecar tmpfs outside
-the socket volume. Show the proxy's description of the fields. Approval
-by request ID forwards only that held request once. Denial, timeout or
-loss of either side cancels it (403 with reason where possible). No retry
-grant. In proxy mode the guard requires no client labels and only explains
-for Codex and headless sessions. Interactive Claude keeps its CLI question.
+limit and a ten-minute deadline. Python SDK 7.2.0 disconnected at 60 seconds
+in the VMM test. Give docker-py and Testcontainers a retry explanation at
+45 seconds. Other clients can wait for the full deadline. The native core
+connects by exec to a peer-UID-checked endpoint on sidecar tmpfs outside
+the socket volume. Show the proxy's description, age and live waiting
+state. Only the original window and control link can answer. A client
+disconnect leaves the question open. A late approval allows one exact
+retry for ten minutes, bound to the environment, peer UID and GID and
+canonical request including resolved IDs. A denial, timeout or lost
+control link permits nothing. Layout 2 installs no Docker guard hooks.
+Claude Code and Codex retain their ordinary permission prompts.
 
 ### Legacy layout and Recreate
 
-Version the layout. Refuse start and attachment for the legacy single
-volume, raw socket and group 0 layout. Only test environments are affected.
+Use the signed env-v3 or newer baseline and installer contract 1 to
+enable layout 2 and block legacy start and attachment together. Both
+the original raw-socket layout and the transitional single-volume
+sidecar require Recreate. Keep guest paths stable for provider history
+and socket lengths. Use registry schema 5 so older builds stop before
+interpreting the new receipts.
 Recreate requires idle and journals both sets of receipts through recovery.
-Create `<name>-luna-v2` and `<name>-work-v2`. Validate and copy `work`,
+Check the source read-only and refuse other containers using the old
+volume before retiring the idle guest. A confirmed missing guest needs
+no stop. Archive its ID and register a new
+ID atomically. Create `<name>-luna-v2` and `<name>-work-v2`. Mount the
+original read-only in the initializer. Validate and copy `work`,
 `home` and complete `luna/accounts` trees, retaining sign-in, transcripts
-and memory. Reconcile Library differences. Leave Luna chat and helper
+and memory. Skip sockets and FIFOs and warn about split hard links.
+Check counts and sizes and hash account contents. A verified archive with
+no active replacement can be used again. The old guest library stays
+there for reconciliation. Guest Luna settings also remain there. Leave Luna chat and helper
 records behind. Keep the untouched old volume and the host chat list
 (`window/environment-<id>`) archived under the original ID until explicit
 deletion.
@@ -300,7 +316,7 @@ deletion.
   containers running. Restart window ends no sessions.
 - **B13.** Work anywhere keeps the PC awake and delays deferred shutdown.
   The window and `luna_power_set` name the holding target, session and process.
-- **B14.** Notices, Docker guard questions and status name their target.
+- **B14.** Notices, Docker approval questions and status name their target.
   Answers return on the link that supplied the question.
 - **B15.** Environment sessions reach the engine only through the proxy
   under the refusal and hold rules above. Ordinary Docker, Compose,

@@ -159,9 +159,9 @@ mod linux {
         // the relay's confinement, but none of the docker exec stdio.
         let mut cmd = Command::new(std::env::current_exe()?);
         crate::pty::clean_env(&mut cmd);
-        // The core needs the two driver settings for the environment's
+        // The core needs the driver settings for the environment's
         // identity and paths. Provider launches strip them.
-        for key in [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME] {
+        for key in [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME, crate::environments::PROXY_MARKER] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
             }

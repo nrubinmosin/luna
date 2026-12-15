@@ -242,7 +242,7 @@ impl Config {
     #[cfg(target_os = "linux")]
     pub(super) fn guard_fixture(&self, provider: Provider, helper: bool, cwd: &Path, fixture: &str) -> Result<String> {
         use crate::environments::guard::{self, Mode, URL_ENV};
-        for marker in [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME] {
+        for marker in [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME, crate::environments::PROXY_MARKER] {
             if std::env::var_os(marker).is_some() {
                 return Err("a provider inherited a core-only startup marker".into());
             }

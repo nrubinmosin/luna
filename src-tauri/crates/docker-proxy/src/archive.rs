@@ -2,7 +2,12 @@
 //! ambiguous paths, extended headers, links and legacy unnamed formats.
 use crate::{Error, Result, deny, images::Tag, server::unique_json};
 use serde_json::Value;
-use std::{collections::BTreeSet, io::Read};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+};
+
+pub type Targets = BTreeMap<Tag, BTreeSet<String>>;
 
 const BAD: Error = Error::Denied("invalid image archive");
 const MAX_METADATA: u64 = 1024 * 1024;
@@ -14,11 +19,17 @@ fn member<'a>(object: &'a Value, key: &str) -> Result<&'a Value> {
     }
     Ok(&object[key])
 }
-fn names(data: &[u8], index: bool, tags: &mut BTreeSet<Tag>) -> Result<()> {
+fn names(data: &[u8], index: bool, tags: &mut Targets) -> Result<()> {
     let v: Value = unique_json(data)?;
     let entries = if index { member(&v, "manifests")? } else { &v };
-    let mut add = |value: &Value| -> Result<()> {
-        tags.insert(Tag::parse(value.as_str().ok_or(BAD)?)?);
+    let mut add = |value: &Value, source: &Value| -> Result<()> {
+        let expected = tags.entry(Tag::parse(value.as_str().ok_or(BAD)?)?).or_default();
+        if let Some(raw) = source.as_str() {
+            let hex = raw.trim_start_matches("blobs/sha256/").trim_start_matches("sha256:").trim_end_matches(".json");
+            if hex.len() == 64 && hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                expected.insert(format!("sha256:{hex}"));
+            }
+        }
         if tags.len() > 32 {
             return deny("too many image names");
         }
@@ -30,7 +41,7 @@ fn names(data: &[u8], index: bool, tags: &mut BTreeSet<Tag>) -> Result<()> {
             if !annotations.is_null() {
                 for key in ["io.containerd.image.name", "org.opencontainers.image.ref.name"] {
                     if let Some(name) = annotations.as_object().ok_or(BAD)?.get(key) {
-                        add(name)?
+                        add(name, member(entry, "digest")?)?
                     }
                 }
             }
@@ -38,7 +49,7 @@ fn names(data: &[u8], index: bool, tags: &mut BTreeSet<Tag>) -> Result<()> {
             let names = member(entry, "RepoTags")?;
             if !names.is_null() {
                 for name in names.as_array().ok_or(BAD)? {
-                    add(name)?
+                    add(name, member(entry, "Config")?)?
                 }
             }
         }
@@ -46,10 +57,10 @@ fn names(data: &[u8], index: bool, tags: &mut BTreeSet<Tag>) -> Result<()> {
     Ok(())
 }
 
-pub fn inspect(data: &[u8]) -> Result<BTreeSet<Tag>> {
+pub fn inspect(data: &[u8]) -> Result<Targets> {
     let mut archive = tar::Archive::new(data);
     let mut seen = BTreeSet::new();
-    let mut tags = BTreeSet::new();
+    let mut tags = Targets::new();
     for entry in archive.entries().map_err(|_| BAD)?.raw(true) {
         let mut entry = entry.map_err(|_| BAD)?;
         let ty = entry.header().entry_type();
@@ -101,7 +112,7 @@ fn metadata_names_are_combined_and_unambiguous() {
     let tags = inspect(&fixture(&[docker, oci])).unwrap();
     assert_eq!(tags.len(), 4);
     for name in ["one", "two:tag", "three", "other/four"] {
-        assert!(tags.contains(&Tag::parse(name).unwrap()))
+        assert!(tags.contains_key(&Tag::parse(name).unwrap()))
     }
     for data in [
         fixture(&[docker, docker]),

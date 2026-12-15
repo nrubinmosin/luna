@@ -20,6 +20,10 @@ use std::{
 pub struct Question {
     pub id: String,
     pub environment: EnvironmentId,
+    #[serde(default)]
+    age: u64,
+    #[serde(default)]
+    pub waiting: bool,
     fields: Vec<String>,
     target: String,
     image: String,
@@ -31,6 +35,7 @@ impl Question {
     pub fn valid(&self) -> bool {
         self.id.len() == 32
             && self.id.bytes().all(|c| c.is_ascii_hexdigit())
+            && self.age < 600
             && !self.fields.is_empty()
             && serde_json::to_vec(self).is_ok_and(|v| v.len() <= 16384)
     }
@@ -53,7 +58,15 @@ pub(super) struct Pending {
 
 impl Pending {
     fn current(&self) -> bool {
-        self.at.elapsed() < Duration::from_secs(55) && self.scope.ensure_current().is_ok()
+        self.age() < 600 && self.scope.ensure_current().is_ok()
+    }
+    fn age(&self) -> u64 {
+        self.at.elapsed().as_secs().saturating_add(self.q.age)
+    }
+    fn update(&mut self, scope: &Attachment, q: &Question) {
+        if self.scope.same(scope) && self.q.id == q.id && self.q.environment == q.environment {
+            self.q.waiting = q.waiting;
+        }
     }
 }
 
@@ -122,10 +135,22 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
                 }
                 return;
             };
-            let Some(name) = name.filter(|n| !n.is_empty() && n.len() <= 64) else { return };
             if !q.valid() || id != q.id {
                 return;
             }
+            if name.is_none() {
+                for pending in &mut l.held {
+                    pending.update(&scope, &q)
+                }
+                if let Some(Dialog::Held(v)) = &l.open {
+                    v.update(cx, |v, cx| {
+                        v.ask.update(&scope, &q);
+                        cx.notify();
+                    });
+                }
+                return;
+            }
+            let Some(name) = name.filter(|n| !n.is_empty() && n.len() <= 64) else { return };
             // Only one question per environment can be current. A new
             // attachment can arrive before the disconnect timer fires.
             l.held.retain(|p| p.q.environment != q.environment);
@@ -153,6 +178,7 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
                                         && v.read(cx).ask.q.id == id
                                     {
                                         if v.read(cx).ask.current() {
+                                            v.update(cx, |_, cx| cx.notify());
                                             return true;
                                         }
                                         l.close(window, cx);
@@ -211,7 +237,13 @@ impl Render for View {
                 body = body.child(format!("{label}   {}", show(&json!(values).to_string())));
             }
         }
-        let body = body.child("Allow sends this request once. Docker waits up to 55 seconds. Closing this dialog denies the request.");
+        let age = self.ask.age();
+        let body = body.child(div().font_weight(gpui::FontWeight::BOLD).child(format!("Open for {}:{:02} of 10:00",age/60,age%60)))
+            .child(if q.waiting{
+                "The command is waiting. Allow sends this request once. If the command disconnects first, approval covers one identical retry within 10 minutes."
+            }else{
+                "The command is no longer waiting. Allow covers one identical retry by the same user in this environment within 10 minutes."
+            }).child("Closing this dialog denies the request.");
         let buttons = div()
             .flex()
             .flex_none()

@@ -6,7 +6,9 @@ use crate::environments::store::Process;
 use serde_json::json;
 
 const VOLUMES: [(&str, &str); 3] = [("bin", "/binvol"), ("state", "/private"), ("socket", "/shared")];
-const USER: &str = "1001:1000";
+// Docker exec inherits GroupAdd even with an explicit UID:GID. Keep
+// engine access in the primary GID so the work-owner exec drops it.
+const USER: &str = "1001:0";
 const EXE: &str = "/binvol/luna";
 const TMP: &str = "uid=1001,gid=1000,mode=0700,noexec,nosuid,nodev,size=1m";
 const INSTALL: &str = r#"umask 077
@@ -26,6 +28,12 @@ const LAUNCH: &str = r#"printf '%s  /binvol/luna\n' "$1" | sha256sum --strict -c
 exec /binvol/luna --docker-proxy"#;
 
 pub(super) fn name(e: &Entry, role: &str) -> String {
+    if role == "source" {
+        return e.record.name.volume();
+    }
+    if role == "work" {
+        return e.record.name.versioned("work");
+    }
     format!("luna-env-{}-{role}{SUFFIX}", e.record.id.as_str())
 }
 
@@ -39,7 +47,7 @@ fn config(e: &Entry) -> String {
         "guest_work":format!("{}/work",e.record.root()),
         // Layout 1 still shares its work tree with Luna data. No subpath
         // inside that volume is a boundary, so refuse work binds.
-        "work_volume":null,"private_volumes":[e.record.volume,name(e,"bin"),name(e,"state")]
+        "work_as_owner":e.layout2(),"work_volume":e.layout2().then(||name(e,"work")),"private_volumes":[e.record.volume,name(e,"bin"),name(e,"state")]
     })
     .to_string()
 }
@@ -99,6 +107,69 @@ fn journal<T>(store: &mut Target, result: Result<T, String>) -> Result<T, String
     }
 }
 
+pub(super) fn work_mount(e: &Entry, dest: &str) -> String {
+    format!("type=volume,source={},target={dest},volume-nocopy", name(e, "work"))
+}
+
+pub(super) fn verify_work(engine: &Engine<'_>, e: &Entry, removing: bool) -> Result<bool, String> {
+    if !e.layout2() {
+        return Ok(false);
+    }
+    let existing = engine.volume(&name(e, "work"))?;
+    let stamp = e.sidecar.as_ref().unwrap().work_created.as_ref();
+    match existing {
+        Some(v) => {
+            let actual = volume(e, "work", &v)?;
+            if stamp.map_or(removing, |expected| expected == &actual) {
+                Ok(true)
+            } else {
+                Err(REPLACED_VOLUME.into())
+            }
+        }
+        None if removing => Ok(false),
+        _ => Err(REPLACED_VOLUME.into()),
+    }
+}
+
+pub(super) fn provision_work(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
+    let e = &store.entry;
+    if !e.layout2() {
+        return Ok(());
+    }
+    if e.sidecar.as_ref().unwrap().work_created.is_some() {
+        let result = verify_work(engine, e, false).map(|_| ());
+        return journal(store, result);
+    }
+    let n = name(e, "work");
+    engine.check_entry(e)?;
+    if let Some(v) = engine.volume(&n)? {
+        if volume(e, "work", &v).is_err() {
+            return needs_recovery(store, RecoveryReason::MissingSidecarReceipt);
+        }
+        engine.run(&["volume", "rm", &n])?;
+    }
+    let result = allocate_volume(engine, e, "work", &n);
+    let stamp = journal(store, result)?;
+    update::fault("before-work-receipt")?;
+    store.entry.sidecar.as_mut().unwrap().work_created = Some(stamp);
+    store.save()?;
+    interrupt("after-work-volume")
+}
+
+fn allocate_volume(engine: &Engine<'_>, e: &Entry, role: &str, n: &str) -> Result<String, String> {
+    let l = labels(e, role);
+    let nonce = volume_nonce();
+    let reply =
+        engine.run(&["volume", "create", "--driver", "local", "--label", &l[0], "--label", &l[1], "--label", &l[2], "--label", &nonce, n]);
+    let Some(v) = engine.volume(n)? else {
+        return Err(reply.err().unwrap_or_else(|| RECOVERY.into()));
+    };
+    let stamp = volume(e, role, &v)?;
+    if output(&reply?)? != n || !matches_nonce(&stamp, &nonce) {
+        return Err(CONFLICT.into());
+    }
+    Ok(stamp)
+}
 pub(super) fn provision(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
     let result = allocate(engine, store);
     journal(store, result)
@@ -123,17 +194,7 @@ fn allocate(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
             volume(e, role, &v)?;
             engine.run(&["volume", "rm", &n])?;
         }
-        let l = labels(e, role);
-        let nonce = volume_nonce();
-        let reply = engine
-            .run(&["volume", "create", "--driver", "local", "--label", &l[0], "--label", &l[1], "--label", &l[2], "--label", &nonce, &n]);
-        let Some(v) = engine.volume(&n)? else {
-            return Err(reply.err().unwrap_or_else(|| RECOVERY.into()));
-        };
-        let stamp = volume(e, role, &v)?;
-        if output(&reply?)? != n || !matches_nonce(&stamp, &nonce) {
-            return Err(CONFLICT.into());
-        }
+        let stamp = allocate_volume(engine, e, role, &n)?;
         interrupt(["before-bin-receipt", "before-state-receipt", "before-socket-receipt"][i])?;
         store.entry.sidecar.as_mut().unwrap().volumes.push(stamp);
         store.save()?;
@@ -239,9 +300,10 @@ fn verify(e: &Entry, p: &Process, c: &Value) -> Result<State, String> {
     let specific = if p.installer {
         mounts.len() == 3 && cfg["User"] == "0:0" && empty(&host["GroupAdd"]) && initializer_caps(&host["CapAdd"]) && empty(&host["Tmpfs"])
     } else {
-        mounts.len() == 4
+        mounts.len() == 4 + usize::from(e.layout2())
+            && (!e.layout2() || mounted(e, c, "work", "/work", true))
             && cfg["User"] == USER
-            && host["GroupAdd"] == json!(["0"])
+            && host["GroupAdd"] == json!(["1000"])
             && empty(&host["CapAdd"])
             && host["Tmpfs"] == json!({"/control":TMP})
             && mounts.iter().any(engine_mount)
@@ -405,13 +467,17 @@ fn create(engine: &Engine<'_>, store: &mut Target, e: &Entry, hash: &str, instal
         "--label",
         &l[2],
     ];
+    let work = work_mount(e, "/work");
+    if e.layout2() && !installer {
+        args.extend(["--mount", &work]);
+    }
     for mount in &mounts {
         args.extend(["--mount", mount]);
     }
     if installer {
         args.extend(["-i", "--user", "0:0", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE"]);
     } else {
-        args.extend(["--user", USER, "--group-add", "0", "--mount", &socket, "--tmpfs", &control]);
+        args.extend(["--user", USER, "--group-add", "1000", "--mount", &socket, "--tmpfs", &control]);
     }
     args.push(&e.image_id);
     args.extend(command.iter().map(String::as_str));
@@ -451,6 +517,7 @@ pub(super) fn preflight(sidecar: bool) -> Result<(), String> {
 }
 
 pub(super) fn start(engine: &Engine<'_>, store: &mut Target, e: &Entry) -> Result<(), String> {
+    e.require_current()?;
     preflight(e.sidecar.is_some())?;
     if e.sidecar.is_some() && (engine.existing(e)? == State::Stopped || !healthy(|| live(engine, &store.entry))) {
         launch(engine, store, e)?;
@@ -490,7 +557,8 @@ fn healthy(mut check: impl FnMut() -> Result<(), String>) -> bool {
 }
 
 fn launch(engine: &Engine<'_>, store: &mut Target, e: &Entry) -> Result<(), String> {
-    let checked = verify_resources(engine, e, false).and_then(|()| cleanup_process(engine, &store.entry));
+    let checked =
+        verify_resources(engine, e, false).and_then(|()| verify_work(engine, e, false)).and_then(|_| cleanup_process(engine, &store.entry));
     journal(store, checked)?;
 
     let bytes = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy()?;
@@ -527,6 +595,11 @@ fn live(engine: &Engine<'_>, e: &Entry) -> Result<(), String> {
     let p = e.sidecar.as_ref().and_then(|s| s.process.as_ref()).filter(|p| !p.installer).ok_or(RECOVERY)?;
     if present(engine, e)? != Some(State::Running)
         || !hash_matches(engine, p)?
+        // A restart clears the private tmpfs. Supply only our verified
+        // full ID for the narrow work-owner operation inside this sidecar.
+        || (e.layout2() && !engine.run(&["exec","-u",USER,&p.id,"/bin/sh","-euc",
+            r#"umask 077; printf '%s' "$1" > /control/self.new; mv -fT /control/self.new /control/self"#,
+            "work-owner",&p.id])?.is_empty())
         || engine.run(&[
             "exec",
             "-u",
@@ -562,7 +635,9 @@ pub(super) fn stop(engine: &Engine<'_>, store: &mut Target) -> Result<(), String
 }
 
 pub(super) fn check_removal(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
-    let result = verify_resources(engine, &store.entry, true).and_then(|()| cleanup_process(engine, &store.entry).map(|_| ()));
+    let result = verify_resources(engine, &store.entry, true)
+        .and_then(|()| verify_work(engine, &store.entry, true))
+        .and_then(|_| cleanup_process(engine, &store.entry).map(|_| ()));
     journal(store, result)
 }
 
@@ -617,8 +692,12 @@ fn remove_storage(engine: &Engine<'_>, e: &Entry, mut retained: Option<&mut Vec<
             return Err(CONFLICT.into());
         }
     }
-    for (i, (role, _)) in VOLUMES.iter().enumerate() {
-        let stamp = s.volumes.get(i);
+    for (role, stamp) in VOLUMES
+        .iter()
+        .enumerate()
+        .map(|(i, (role, _))| (*role, s.volumes.get(i)))
+        .chain(e.layout2().then_some(("work", s.work_created.as_ref())))
+    {
         let n = name(e, role);
         if let Some(v) = engine.volume(&n)? {
             let verified = volume(e, role, &v);
@@ -644,6 +723,7 @@ fn remove_storage(engine: &Engine<'_>, e: &Entry, mut retained: Option<&mut Vec<
 }
 
 pub(in crate::environments) fn control(e: &Entry) -> Result<Command, String> {
+    e.require_current()?;
     ready(e)?;
     let driver = Driver::without_registry()?;
     let engine = Engine::new(&driver.docker)?;
@@ -691,7 +771,13 @@ mod tests {
         e.volume_created = Some("created".into());
         e.seed_id = Some("a".repeat(64));
         e.seeded = true;
-        e.sidecar = Some(Sidecar { version: 1, volumes: vec!["stamp".into(); 3], network: Some("f".repeat(64)), process: None });
+        e.sidecar = Some(Sidecar {
+            version: 1,
+            work_created: None,
+            volumes: vec!["stamp".into(); 3],
+            network: Some("f".repeat(64)),
+            process: None,
+        });
         e
     }
 
@@ -729,7 +815,7 @@ mod tests {
     fn provision_cannot_adopt_an_existing_volume_without_a_creation_stamp() {
         let dir = tempfile::tempdir().unwrap();
         let mut e = sample();
-        e.sidecar = Some(Sidecar { version: 1, volumes: vec![], network: None, process: None });
+        e.sidecar = Some(Sidecar { version: 1, work_created: None, volumes: vec![], network: None, process: None });
         let n = name(&e, "bin");
         let info = super::super::tests::engine_fixture(&e.record.engine_id);
         let docker = Docker::scripted(move |args| match args {

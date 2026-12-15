@@ -154,6 +154,9 @@ impl Fleet {
     fn reconcile(&mut self, entries: Vec<Entry>) {
         let mut next = HashMap::new();
         for entry in entries {
+            if entry.archive() {
+                continue;
+            }
             let id = entry.record.id.clone();
             let Ok(receipt) = serde_json::to_vec(&entry) else {
                 self.checked = None;

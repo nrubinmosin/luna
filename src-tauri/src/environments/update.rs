@@ -46,6 +46,9 @@ pub(crate) struct RecoveryOffer {
 }
 
 pub(crate) struct Row {
+    pub archived: bool,
+    pub archive_ready: bool,
+    pub blockers: Option<String>,
     pub record: EnvironmentRecord,
     pub supported: bool,
     pub needs_seed_refresh: bool,
@@ -60,6 +63,8 @@ pub(crate) struct Row {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Provisioning {
+    IncompleteLegacy,
+    IncompleteCopy,
     RetryCreation,
     MissingReceipt,
     WrongVolume,

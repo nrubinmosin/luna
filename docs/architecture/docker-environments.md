@@ -1,8 +1,8 @@
 # Docker environments
 
 New environments use the [Docker API proxy](docker-proxy.md) in a
-separate container. Entries without the versioned sidecar receipt
-keep the original socket layout until migration.
+separate container. The signed env-v3 baseline enables layout 2 and
+blocks startup and attachment on older layouts in the same release.
 
 [A Docker environment](../adr/0039-docker-environments.md) puts Luna's
 Linux core and its sessions in a container on the local Docker Desktop Linux
@@ -172,17 +172,19 @@ settings. It has no window UI yet. See [settings scope](accounts.md).
 
 The driver accepts an environment name made of lowercase letters, digits
 and hyphens, beginning with a letter. It budgets the entire guest socket
-path, not just the Docker name. It derives both the container and the volume
-name as `<name>-luna` (`<name>-luna-test` in the test flavor). A random
+path, not just the Docker name. The container and data volume
+are named `<name>-luna-v2`. The project volume is `<name>-work-v2`.
+The test flavor adds `-test` to both. A random
 environment ID lasts beyond the lifetime of a particular container. The
 registry in the host Luna data directory records the engine, volume
 creation stamp, container IDs, image identity and provisioning checkpoints.
 It is private, bounded and published atomically under an exclusive lock.
 Listing the registry does not require the engine to be running.
-Schema 4 records the sidecar contract. A schema 3 registry without
-sidecars is readable and upgraded on the next write. Older readers must
-refuse schema 4 before decoding entries so they cannot update a filtered
-guest to a raw-socket candidate. Within one schema, new fields may only add optional metadata.
+Schema 5 records the isolated work volume and Recreate journal. Luna
+also reads schema 3 (raw socket) and 4 (transitional sidecar) and upgrades
+them on the next write. Older readers must refuse schema 5 before decoding
+entries so they cannot resume an archived guest or update a filtered guest
+to a raw-socket candidate. Within one schema, new fields may only add optional metadata.
 Readers validate known fields and preserve unknown fields on the registry,
 entries, environment records and both journals across checkpoints. A field
 that changes the meaning of existing data requires a schema bump. Readers
@@ -236,25 +238,86 @@ to prepare the volume for UID and GID 1000. It publishes missing directories
 with mode 0700, checks the tree and does not replace existing entries. An
 interruption can be retried on a partially populated volume. The holder
 stays until the verified management container has its own reference and is
-then removed by ID. The management container mounts the volume at the path Docker
-itself reports, `/var/lib/docker/volumes/<volume>/_data`. Only legacy guests
-can still use that path for direct Compose binds.
-The volume also holds `home` and `luna`. `HOME` points to `home`
+then removed by ID. Docker reports the source of each volume at
+`/var/lib/docker/volumes/<volume>/_data`. The management container keeps
+the original guest root `/var/lib/docker/volumes/<name>-luna/_data` so CLI
+project paths and the longest Unix socket still work. It mounts the data
+volume there and the work volume at its `work` child. The work root has
+mode 0770 for the shared group. The data volume holds `home` and `luna`. `HOME` points to `home`
 and the working directory is `work`. Both
 providers use `luna/accounts` regardless of saved account-root settings.
 The guest uses its own library and Luna's shipped defaults.
 The driver supplies `LUNA_DOCKER_ENVIRONMENT` as the environment ID and
-`LUNA_ENVIRONMENT_VOLUME` as the engine-visible volume root. Luna data is
-the `luna` directory directly inside that root. The relay preserves both
-settings for the core, but provider launches drop them.
+`LUNA_ENVIRONMENT_VOLUME` as the guest root. Luna data is
+the `luna` directory directly inside that root. The relay preserves these
+settings and the layout 2 marker `LUNA_DOCKER_PROXY=2` for the core.
+Provider launches drop all three.
 
 The guest runs as `agent` with all capabilities dropped and
-no-new-privileges. On layout 1 it joins its own bridge and mounts the
-filtered socket volume read-only at `/run`. Only legacy guests have
-supplementary group 0 and a direct engine socket mount. The guest
+no-new-privileges. On layout 2 it joins its own bridge and mounts the
+filtered socket volume read-only at `/run`. In env-v3, `/var/run` resolves there.
+Only the sidecar gets primary group 0 and the direct engine socket. The guest
 entrypoint never repairs permissions. Starting the same inspected
 guest recreates its sidecar from host receipts and verifies readiness
 first. See [sidecar lifecycle and recovery](docker-proxy.md#sidecar-contract).
+
+### Recreate and the archive
+
+A missing sidecar or sidecar version 1 requires Recreate when the release
+switch is on. If a pre-release Update was interrupted, Recover rolls back while the
+original container still exists. Once it is gone, Recover finishes the
+verified candidate's rename without restarting it. The host checks a
+confirmed receipt and verifies the new image, including its layout label,
+before retiring the idle guest. Once
+the old container is stopped, `Retiring` forbids restart. A retry can
+finish removing the container and its sidecar. The host keeps the original
+project and account volume. A single registry write changes the old ID to
+`Archive` and creates a new ID with `CopyFrom` bound to the old ID and
+creation stamp. The archive keeps its original `window/environment-<id>`
+chat list until explicit removal. It cannot be removed while a replacement
+needs it. A changed image floor or build can prevent retry with the old
+replacement receipt. Remove or forget that incomplete replacement and
+choose Recreate on the verified archive. The host assigns a fresh ID
+under the registry lock and requires the original creation stamp. If
+Docker confirms the legacy guest is absent, skip stopping it. For a lost
+initializer, management or Update candidate create reply, recovery removes
+only a stopped occupant with the exact reserved name, ID on inspection
+and all ownership labels. It never uses the discovered ID to start it.
+A conflicting occupant remains named for cleanup. Retry or Recover can
+clear the conflict after manual removal.
+
+Before retirement a networkless, read-only scanner from the signed image
+mounts the source read-only. Check all Docker users including stopped
+containers and refuse any other than the original guest. Check again
+before copy with only the initializer allowed. The scanner and initializer
+run the same isolated Python code. They reject linked roots and devices,
+list skipped sockets and FIFOs and warn about hard links across trees.
+Only the hard link warnings and volume identify the reviewed copy. A
+changing list of runtime paths cannot force repeated confirmation. Skip
+sockets and FIFOs even if they first appear after the scan.
+Within a tree preserve hard links. If Linux forbids a hard link to a
+symlink, copy its link text instead. Across trees make separate files.
+The initializer copies `work`, `home` and `luna/accounts` without following
+links. It restores directory modification times after copying children
+and verifies those times, paths, counts, sizes and link targets, plus SHA-256
+of every regular account file, including any template receipts stored
+there. It assigns them to the agent and syncs
+both volumes. A retry before the seed checkpoint clears just these new
+trees and repeats the copy. A later retry skips copying. The driver
+clears the source reference after retiring the initializer. This preserves
+local CLI history, memory and signed-in accounts without starting a second
+guest on the same credentials. Before the work volume stamp is saved,
+removal checks the exact reserved name, owner, role and flavor. It
+reports conflicting volumes and leaves them in place. After the seed
+is removed but before readiness, the guest cannot have admitted
+sessions. Remove can stop that guest by its full ID after checking
+the name and labels, without running a core command. Luna's own session and helper records stay
+behind. The archive entry retains the original ID, engine and stamped
+volume for W7 to read `luna/library` through a verified read-only mount
+until explicit deletion. Guest settings remain archived too. Account
+files are still sensitive in the retained archive.
+
+### Image selection
 
 The host image selector authenticates the numbered descriptor before it
 reads the image claims. A separate locator names candidate releases only.
@@ -390,7 +453,7 @@ the candidate is already absent and the original is running after rollback,
 recovery leaves it running.
 A verified journal can finish retirement after a crash. Once the original
 is absent, Luna journals the rename, checks that the canonical
-`<name>-luna` name is free, and renames the replacement by its recorded ID.
+`<name>-luna-v2` name is free, and renames the replacement by its recorded ID.
 If the rename already happened, Luna validates the canonical name against
 that same receipt. An occupant with any other ID prevents recovery.
 A missing receipt, ambiguous stop, changed daemon, or unknown process is
@@ -486,9 +549,9 @@ whose local chat list is already gone.
 The legacy socket grants the guest real authority over Docker Desktop, including
 other engine resources, configured Windows shares on Docker VMM, and all
 Windows drives on WSL 2. Either backend can reach host services exposed at
-`host.docker.internal`. The pre-tool guard checks visible commands, not
-scripts or direct socket use. Layout 1 filters direct requests through
-the [proxy](docker-proxy.md). Container user,
+`host.docker.internal`. Layout 2 installs no Docker pre-tool hook.
+Direct clients and shell commands both use the [proxy](docker-proxy.md),
+which explains refusals in Docker error messages. Container user,
 capability and mount checks constrain the management container's
 configuration, not what a program can ask the engine to run. The bounded
 guest-to-window allowlist and attachment generation fence are separate

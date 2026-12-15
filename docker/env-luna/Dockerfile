@@ -1,4 +1,5 @@
 FROM rust:1.100.0-slim-trixie@sha256:e9d95b74296f7126a83ae3d041aeaba1ff4c478f13abc5cc034fcf7c131c3d4a AS tls
+FROM docker:cli@sha256:7033d6e9290fd5ef08d3844decb87257ec87670a62865d5be57f8fa10bbb3a08 AS plugins
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 # The slim base has no CA bundle until APT installs it. Borrow the pinned
@@ -14,12 +15,17 @@ RUN --mount=type=bind,from=tls,source=/etc/ssl/certs/ca-certificates.crt,target=
     && apt-get -o Acquire::https::CaInfo=/tmp/bootstrap-ca.crt -o Acquire::Check-Valid-Until=false update --error-on=any \
     && (cd /var/lib/apt/lists && sha256sum --strict -c /tmp/inrelease.sha256) \
     && apt-get -o Acquire::https::CaInfo=/tmp/bootstrap-ca.crt install -y --no-install-recommends \
-    git curl ca-certificates ripgrep procps tini docker-cli docker-compose libgtk-3-0t64 \
+    python3 git curl ca-certificates ripgrep procps tini docker-cli docker-compose libgtk-3-0t64 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 agent && useradd -u 1000 -g 1000 -M -s /bin/bash agent \
     && mkdir /luna-seed
 
-COPY --chmod=0755 entrypoint.sh init-volume.sh install-core.sh /usr/local/bin/
-LABEL io.github.nrubinmosin.luna.installer-contract="1"
+# Keep /var/run -> /run. The driver mounts a read-only directory there.
+COPY --from=plugins /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
+COPY --from=plugins /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
+RUN test "$(readlink -f /var/run)" = /run && docker buildx version && docker compose version
+
+COPY --chmod=0755 entrypoint.sh init-volume.sh recreate.py install-core.sh /usr/local/bin/
+LABEL io.github.nrubinmosin.luna.installer-contract="1" io.github.nrubinmosin.luna.layout="2"
 USER agent
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]

@@ -10,6 +10,7 @@ type Submit = Box<dyn FnOnce(&mut App)>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Remove,
+    Recreate,
     ForgetMissingReceipt,
     ForgetOtherEngine,
 }
@@ -20,6 +21,8 @@ pub(crate) struct View {
     name: String,
     volume: String,
     action: Action,
+    blockers: Option<String>,
+    review: Option<String>,
     submit: Option<Submit>,
 }
 
@@ -27,6 +30,7 @@ pub(crate) fn open(
     name: String,
     volume: String,
     action: Action,
+    (blockers, review): (Option<String>, Option<String>),
     submit: impl FnOnce(&mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -38,7 +42,16 @@ pub(crate) fn open(
         }
         let models = l.models.clone();
         let layer = cx.weak_entity();
-        let view = cx.new(|_| View { models, layer, name, volume, action, submit: Some(Box::new(submit)) });
+        let view = cx.new(|_| View {
+            models,
+            layer,
+            name,
+            volume,
+            action,
+            submit: if action == Action::Recreate && blockers.is_some() { None } else { Some(Box::new(submit)) },
+            blockers,
+            review,
+        });
         l.show(Dialog::EnvironmentRemove(view), window, cx);
     });
 }
@@ -59,8 +72,14 @@ impl Render for View {
             let _ = layer.update(cx, |l, cx| l.close(window, cx));
         });
         let view = cx.weak_entity();
-        let forget = self.action != Action::Remove;
-        let action = if forget { "Forget" } else { "Remove" };
+        let forget = !matches!(self.action, Action::Remove | Action::Recreate);
+        let action = if self.action == Action::Recreate {
+            "Recreate"
+        } else if forget {
+            "Forget"
+        } else {
+            "Remove"
+        };
         let explanation = match self.action {
             Action::ForgetOtherEngine => {
                 "Luna will delete only the registry entry and the chat list on this PC. The container and volume may still exist on the other Docker backend. You can remove them in Docker Desktop."
@@ -68,8 +87,11 @@ impl Render for View {
             Action::ForgetMissingReceipt => {
                 "Luna will delete the chat list on this PC and the registry entry. On the original Docker engine, Luna will remove resources with verified receipts, including the data volume. Unverified resources may remain."
             }
+            Action::Recreate => {
+                "Luna copies projects, home and accounts, including sign-ins and CLI history. Runtime sockets and FIFOs are skipped. Hard links across trees become separate files. The guest library, Luna settings, chats and helper records stay in the archive. Keep the old volume and PC chat list until you no longer need them."
+            }
             Action::Remove => {
-                "Luna will stop the environment if idle and delete its containers and volume, including accounts, projects and Luna data. The chat list on this PC will also be deleted."
+                "Luna will stop the environment if idle and delete its containers and volumes, including accounts, projects and Luna data. The chat list on this PC will also be deleted."
             }
         };
         let body = div()
@@ -79,8 +101,13 @@ impl Render for View {
             .p(u(12.))
             .child(format!("{action} {}?", self.name))
             .child(format!("Docker volume: {}", self.volume))
-            .child(explanation)
-            .child(div().font_weight(gpui::FontWeight::BOLD).child("This cannot be undone."));
+            .child(if self.action == Action::Recreate { self.blockers.as_deref().unwrap_or(explanation) } else { explanation }.to_owned())
+            .children(self.review.clone())
+            .child(div().font_weight(gpui::FontWeight::BOLD).child(if self.action == Action::Recreate {
+                "The old environment cannot start again."
+            } else {
+                "This cannot be undone."
+            }));
         let buttons = div()
             .flex()
             .flex_none()
@@ -88,19 +115,25 @@ impl Render for View {
             .gap(u(6.))
             .p(u(8.))
             .child(ui::button("environment-cancel", &p, "Cancel", true, close.clone()))
-            .child(
+            .children(self.submit.as_ref().map(|_| {
                 ui::Button::new("environment-confirm", action)
                     .danger()
                     .on_click(move |window, cx| {
                         let _ = view.update(cx, |v, cx| v.submit(window, cx));
                     })
-                    .render(&p),
-            );
+                    .render(&p)
+            }));
         let scroll = ui::scroll("environment-remove-scroll", &p, div().flex_1().min_h_0().child(body));
         ui::frame(
             &p,
             "environment-remove",
-            if forget { "Forget environment" } else { "Remove environment" },
+            if self.action == Action::Recreate {
+                "Recreate environment"
+            } else if forget {
+                "Forget environment"
+            } else {
+                "Remove environment"
+            },
             u(490.),
             close,
             div().flex().flex_col().flex_1().min_h_0().child(scroll).child(ui::fade(&p)).child(buttons),

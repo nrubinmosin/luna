@@ -124,11 +124,11 @@ The smoke checks the list's authenticated caller, rejects swapped live
 tokens, and observes accepted and rejected hook deliveries at the hub.
 Continuing in the fake after a status hook does not prove delivery.
 
-The focused Linux smoke reads the driver's ID and volume markers against a
-private fixture volume after the native checks. It runs both providers'
-real guard hook configuration in a
-pane and in a helper without Luna MCP tools. The fakes report the guard
-decision without running the proposed command. The smoke checks Claude's
+The focused Linux smoke for legacy guests reads the driver's ID and volume
+markers against a private fixture volume after the native checks. It runs
+both providers' real guard hook configuration in a pane and in a helper
+without Luna MCP tools. The fakes report the guard decision without
+running the proposed command. The smoke checks Claude's
 native ask in chat and sign-in panes, rejected chat credentials, and denial,
 exact retry, and replay refusal through the window's core command. For both
 helper providers, it approves after the denied turn exits and retries in
@@ -151,13 +151,24 @@ using Linux containers, run:
 ./scripts/environment-tests.ps1 -Case EndToEnd -Build
 ```
 
-Stage `alpine:3` locally. The default run exercises the sidecar layout.
-Use `-Legacy` for the original layout and its Compose bind. The default
-run interrupts Update after installer and proxy creation, verifies
-rollback to the previous image and checks the filtered
-CLI and raw socket checks, a hidden foreign container, and an
+Stage `alpine:3` locally. The default run exercises layout 2. A Compose
+bind writes into a missing work directory. Attached Compose must print the
+probe's marker and return its exit code 23 with `--exit-code-from`.
+A directory-to-link swap checks
+isolation from Luna data. BuildKit builds a scratch image, and Ryuk
+0.12.0 removes a disposable target through the filtered socket. Ryuk is
+pulled by digest when absent and removed afterward. Use `-Legacy` for the
+original layout. Add `-Recreate` instead to begin with a legacy fixture,
+check startup refusal, interrupt after archival, discard the replacement and recreate it through Settings. Compare SHA-256
+of disposable work, home and fake account files, verify the old chat list
+and volume remain and remove the archive explicitly.
+The default run interrupts Update after installer and proxy creation,
+verifies rollback and checks the CLI, raw socket, a hidden foreign
+container and an
 outside-work bind answered through `held-answer no`, `held-answer yes`
-and a real 55-second timeout. It checks confinement, replacement,
+and a real ten-minute timeout. Docker CLI stays connected across one
+minute before approval. The fresh and migration cases exercise timeout
+messages from Docker CLI and Compose respectively. It checks confinement, replacement,
 restart and resource removal.
 
 The command works the same on Docker VMM and WSL 2. Run it again after
@@ -175,14 +186,15 @@ starts it from New chat and verifies the first guest Claude session before
 adding Codex. The checks cover Settings creation and mounts, distinct
 guest PIDs and conversation IDs from Luna's readers, recognized composers,
 unique input and observed PTY sizes, actual authenticated hook and MCP
-receipts, and a denied shell fixture that must leave no sentinel. A real
-Compose service with a labeled container and a relative own-work bind copies
-a nonce from one file to another. The project creates no network, image or
-named volume. The test drops the guest UI relay, checks both CLI screens
-after reconnecting and opens a third pane on This PC beside both guest
-chats. After the native fake exits the guests must keep their identities,
-accept further input and retain their seeded markers in scrollback outside
-the viewport. The independent guest control relay keeps its PID throughout.
+receipts and provider-specific shell decisions. The filtered path checks
+for an explanation without a retry prompt on Codex and a CLI question on
+interactive Claude. The legacy path checks the command refusal and a
+Compose service that copies a nonce through a relative bind. The test
+drops the guest UI relay, checks both CLI screens after reconnecting and
+opens a third pane on This PC beside both guest chats. After the native
+fake exits the guests must keep their identities, accept further input
+and retain their seeded markers in scrollback outside the viewport. The
+independent guest control relay keeps its PID throughout.
 Both headless helpers finish once. Active work prevents an image update.
 After clean exits, update preserves the volume, both account
 sentinels, the repository and bind result. The test checks guest settings

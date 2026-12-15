@@ -50,6 +50,8 @@ pub struct Config {
     pub guest_work: String,
     pub default_network: String,
     pub work_volume: Option<String>,
+    #[serde(default)]
+    pub work_as_owner: bool,
     pub socket_volume: String,
     private_volumes: Vec<String>,
 }
@@ -159,6 +161,49 @@ impl Proxy {
         Some(v) == self.config.work_volume.as_deref()
             || v == self.config.socket_volume
             || self.config.private_volumes.iter().any(|p| p == v)
+    }
+    // Never pass a client-supplied executable, user or container to exec.
+    // The host installs our ID on a private tmpfs after verifying the
+    // sidecar and binary. The helper is an unprivileged work owner.
+    pub fn prepare_sources(&self, paths: &[&str]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if !self.config.work_as_owner {
+            return paths.iter().try_for_each(|path| model::ensure_source(&self.work, path));
+        }
+        let owner = std::fs::read_to_string("/control/self")?;
+        if !hex_id(&owner) {
+            return Err(Error::Engine);
+        }
+        let data = serde_json::to_string(paths)?;
+        if data.len() > 65536 {
+            return deny("too many project bind paths");
+        }
+        let payload = json!({"Cmd":["/binvol/luna","--docker-proxy-work",data],"User":"1000:1000","Privileged":false});
+        let (201, created) = Response::json(&self.engine, "POST", &format!("/containers/{owner}/exec"), &payload)? else {
+            return Err(Error::Engine);
+        };
+        let key = id(&created)?;
+        if Response::json(&self.engine, "POST", &format!("/exec/{key}/start"), &json!({"Detach":true}))?.0 != 200 {
+            return Err(Error::Engine);
+        }
+        for _ in 0..50 {
+            let v = self.get(&format!("/exec/{key}/json"))?;
+            if v["ContainerID"] != owner || v["ID"] != key {
+                return Err(Error::Engine);
+            }
+            if v["Running"] == false && !v["ExitCode"].is_null() {
+                if v["ExitCode"] == 0 {
+                    return Ok(());
+                }
+                return deny(
+                    "project bind source must be a readable file or directory without symlinks and its parent must allow creation",
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        deny("project folder creation timed out")
     }
     fn get(&self, path: &str) -> Result<Value> {
         match Response::json(&self.engine, "GET", path, &Value::Null)? {
@@ -336,7 +381,22 @@ impl Proxy {
         if !risks.is_empty() || path == "/containers/create" {
             drop(r);
             if !risks.is_empty() {
-                self.control.hold(client, &self.config.environment, risks, details)?;
+                use sha2::{Digest, Sha256};
+                // Include both the canonical input and the resolution of
+                // names to IDs. Exclude only the random per-create stamp.
+                let mut prepared = body.clone();
+                if path == "/containers/create"
+                    && let Some(labels) = prepared["Labels"].as_object_mut()
+                {
+                    labels.remove(STAMP);
+                }
+                let mut original: Value = serde_json::from_slice(&req.body)?;
+                original.sort_all_objects();
+                prepared.sort_all_objects();
+                let mut query = req.query.clone();
+                query.sort_unstable();
+                let digest = Sha256::digest(serde_json::to_vec(&(&req.method, &req.path, query, &path, original, prepared))?).into();
+                self.control.hold(client, &self.config.environment, risks, details, digest, req.short_wait)?;
             }
             if path == "/containers/create" {
                 let source = body["Image"].as_str().ok_or(Error::Denied("missing image"))?;
@@ -426,7 +486,7 @@ impl Proxy {
         let route = (method, parts.as_slice());
         match route {
             ("POST", ["build"] | ["images", "load" | "create"]) => {
-                let (response, operation) = self.images.begin(&req, client, &self.control, &self.config)?;
+                let (response, operation) = self.images.begin(&req, &self.config)?;
                 drop(permit);
                 drop(req);
                 operation.stream(response, client.get_mut());
@@ -480,13 +540,13 @@ impl Proxy {
             ("GET", ["info"]) => {
                 req.check(&[], false, false)?;
                 let v = self.get("/info")?;
-                return output(
-                    client,
-                    (
-                        200,
-                        json!({"OSType":"linux","Architecture":v["Architecture"],"ServerVersion":v["ServerVersion"],"NCPU":v["NCPU"],"MemTotal":v["MemTotal"]}),
-                    ),
-                );
+                // Attached Compose uses the engine clock to subscribe to
+                // container events before it starts the services.
+                let info = json!({
+                    "OSType":"linux", "Architecture":v["Architecture"], "ServerVersion":v["ServerVersion"],
+                    "NCPU":v["NCPU"], "MemTotal":v["MemTotal"], "SystemTime":v["SystemTime"].as_str(),
+                });
+                return output(client, (200, info));
             }
             ("GET", ["images", "json"]) => req.check(&["all", "filters", "digests", "shared-size"], false, false)?,
             ("GET", ["images", middle @ .., "json"])
@@ -811,7 +871,16 @@ impl Proxy {
         if kind == "containers" {
             query.push(("all".into(), "1".into()))
         }
-        let list = Request { method: "GET".into(), path: path.into(), query, body: vec![], upgrade: false, session: vec![], _upload: None };
+        let list = Request {
+            short_wait: false,
+            method: "GET".into(),
+            path: path.into(),
+            query,
+            body: vec![],
+            upgrade: false,
+            session: vec![],
+            _upload: None,
+        };
         let mut r = self.receipts.lock().unwrap();
         let data = self.list(&list, &mut r)?;
         let values = if kind == "volumes" { &data["Volumes"] } else { &data };

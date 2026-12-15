@@ -77,7 +77,23 @@ pub use server::run;
 pub fn mode() -> Option<std::io::Result<()>> {
     match std::env::args_os().nth(1)?.to_str()? {
         "--docker-proxy" => Some(run()),
+        "--docker-proxy-work" => Some(prepare_work()),
         "--docker-proxy-control" => Some(control::relay()),
         _ => None,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_work() -> std::io::Result<()> {
+    use std::{io::Error, path::Path};
+    // SAFETY: geteuid has no preconditions or side effects.
+    if unsafe { libc::geteuid() } != 1000 {
+        return Err(Error::other("expected the work owner"));
+    }
+    let arg = std::env::args_os().nth(2).ok_or_else(|| Error::other("missing project paths"))?;
+    let paths: Vec<String> = serde_json::from_slice(arg.as_encoded_bytes())?;
+    for path in paths {
+        model::ensure_source(Path::new("/work"), &path).map_err(|_| Error::other("cannot prepare project bind source"))?;
+    }
+    Ok(())
 }

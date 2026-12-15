@@ -272,7 +272,7 @@ impl Connection {
                 let _work = admit(&WORK, false)?;
                 #[cfg(not(luna_test))]
                 Driver::supported_engine()?;
-                let container = registered(&id)?.container_id.ok_or("Environment creation is incomplete.")?;
+                let container = Driver::attachable(&id)?.container_id.ok_or("Environment creation is incomplete.")?;
                 let generation = self.reserve(&id, container.clone())?;
                 Ok(json!({"generation":generation,"container":container,"incarnation":crate::ipc::incarnation()}))
             }
@@ -305,7 +305,7 @@ impl Connection {
                     }
                     lifecycle::run(target, action, &request, progress)
                 })?;
-                if matches!(action, Action::Remove | Action::Forget) {
+                if matches!(action, Action::Remove | Action::Forget | Action::Recreate) {
                     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
                 }
                 Ok(json!({"cleanupNotice":notice}))
@@ -382,7 +382,8 @@ fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>) -> Resul
     // the row and replying to the reconnected window.
     let pending = pending_maintenance();
     let mut rows = Driver::update_rows(probe.as_ref(), checking);
-    let offer = (updates && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_none()))).then(image::update_offer);
+    let offer = (updates && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.supported && row.provisioning.is_none())))
+        .then(image::update_offer);
     if offer.is_some() && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_some())) {
         // An accepted offer may have raised the floor for an interrupted creation.
         rows = Driver::update_rows(None, false);
@@ -410,9 +411,9 @@ fn list_with_offer(
             let refresh = row.needs_seed_refresh || id == Some(&rec.id);
             let offered = offered_update(row, offer.ok().flatten(), refresh);
             json!({
-                "id":rec.id,"name":rec.name,"generation":targets.get(&rec.id).map_or(0, |state| state.generation),"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
+                "id":rec.id,"name":if row.archived{format!("{} (archive)",rec.name.as_str())}else{rec.name.as_str().to_owned()},"generation":targets.get(&rec.id).map_or(0, |state| state.generation),"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
                 "controlError":super::monitor::reason(&rec.id),"status":row.status,"fingerprint":row.fingerprint,"volume":rec.volume,"removing":row.removing,"removable":row.removable,
-                "recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
+                "archiveReady":row.archive_ready,"blockers":row.blockers,"recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
             })
         }).collect::<Vec<_>>(),
     })
@@ -451,6 +452,9 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         [(false, &compatible, true, false), (true, &incompatible, false, false), (true, &compatible, false, true)]
     {
         let rows = vec![maintenance::Row {
+            archived: false,
+            archive_ready: false,
+            blockers: None,
             record: record.clone(),
             supported: installed,
             needs_seed_refresh: false,
@@ -467,6 +471,9 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         assert_eq!(row["offeredDigest"].as_str().is_some(), available);
     }
     let rows = vec![maintenance::Row {
+        archived: false,
+        archive_ready: false,
+        blockers: None,
         record,
         supported: true,
         needs_seed_refresh: true,
@@ -495,9 +502,10 @@ fn fixture_image() -> Result<ImageDescriptor, String> {
     #[cfg(windows)]
     {
         match std::env::var("LUNA_TEST_SIGNED_CREATION") {
-            Ok(port) => {
-                crate::environments::provision_test::creation_fixture(port.parse().map_err(|_| "Invalid fixture registry port")?, 1)
-            }
+            Ok(port) => crate::environments::provision_test::creation_fixture(
+                port.parse().map_err(|_| "Invalid fixture registry port")?,
+                if image::layout_enabled() { image::PROXY_IMAGE } else { 1 },
+            ),
             Err(_) => local_image(),
         }
     }
@@ -538,25 +546,23 @@ fn creation_passes_only_the_selectors_image_to_the_driver() {
     );
 }
 
+pub(super) fn select(_name: &EnvironmentName) -> Result<ImageDescriptor, String> {
+    #[cfg(luna_test)]
+    {
+        fixture_image()
+    }
+    #[cfg(not(luna_test))]
+    {
+        Driver::supported_engine()?;
+        image::for_creation(_name)
+    }
+}
+
 fn create(name: EnvironmentName) -> Result<super::EnvironmentRecord, String> {
-    create_with(
-        name,
-        |_name| {
-            #[cfg(luna_test)]
-            {
-                fixture_image()
-            }
-            #[cfg(not(luna_test))]
-            {
-                Driver::supported_engine()?;
-                image::for_creation(_name)
-            }
-        },
-        |name, image| {
-            let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?;
-            Driver::new()?.create(name, image, &core)
-        },
-    )
+    create_with(name, select, |name, image| {
+        let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?;
+        Driver::new()?.create(name, image, &core)
+    })
 }
 
 #[cfg(test)]

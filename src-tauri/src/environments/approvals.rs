@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 const INVALID: &str = "The held Docker request is no longer available.";
 const LIMIT: usize = 16;
-const DEADLINE: Duration = Duration::from_secs(55);
+const DEADLINE: Duration = Duration::from_secs(600);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -209,6 +209,7 @@ fn serve(
     current_receipt: impl Fn() -> Result<bool, String>,
 ) -> Result<(), String> {
     let mut pending: Option<Claim> = None;
+    let mut waiting = false;
     loop {
         if !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             return Ok(());
@@ -219,7 +220,14 @@ fn serve(
             pending = None;
             if let Some(q) = current {
                 pending = Some(take(&q)?);
+                waiting = q.waiting;
             }
+        } else if let (Some(claim), Some(q)) = (&pending, current.as_ref().filter(|q| q.waiting != waiting)) {
+            // Update only the existing dialog on the original attachment.
+            if !coreproc::held_request(claim.window, json!({"id":q.id,"question":q})) {
+                return Err(INVALID.into());
+            }
+            waiting = q.waiting;
         }
         if let Some(claim) = &pending {
             if let Some(allow) = result(claim)? {

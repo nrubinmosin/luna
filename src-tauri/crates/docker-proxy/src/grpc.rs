@@ -74,8 +74,11 @@ async fn serve(
 }
 
 fn refuse(mut res: SendResponse<Bytes>, reason: &'static str) -> Result<()> {
-    let resp =
-        Response::builder().header("content-type", "application/grpc").header("grpc-status", "7").header("grpc-message", reason).body(())?;
+    let resp = Response::builder()
+        .header("content-type", "application/grpc")
+        .header("grpc-status", "7")
+        .header("grpc-message", crate::wire::explain(reason))
+        .body(())?;
     res.send_response(resp, true)?;
     Ok(())
 }

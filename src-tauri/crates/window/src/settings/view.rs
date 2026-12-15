@@ -379,7 +379,7 @@ impl SettingsPanel {
                 Err(_) => Err("The environment workspace closed.".into()),
             };
             if let Some((ws, host)) = workspace
-                && (reply.is_err() || !matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET))
+                && (reply.is_err() || !matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET | cmd::ENVIRONMENT_RECREATE))
             {
                 if let Some(confirmed) = host.pending_removal() {
                     // Let Settings move on to other environments meanwhile.
@@ -399,7 +399,9 @@ impl SettingsPanel {
                 }
             }
             #[cfg(luna_test)]
-            if reply.is_ok() && matches!(command, cmd::ENVIRONMENT_START | cmd::ENVIRONMENT_STOP | cmd::ENVIRONMENT_REMOVE) {
+            if reply.is_ok()
+                && matches!(command, cmd::ENVIRONMENT_START | cmd::ENVIRONMENT_STOP | cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_RECREATE)
+            {
                 log::warn!("drive: {command} succeeded");
             }
             let fallback = if reply.is_err() { ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({})).await.ok() } else { None };
@@ -434,22 +436,34 @@ impl SettingsPanel {
         if self.changing_environment || self.environments.is_none() {
             return;
         }
-        let Some(args) = row.lifecycle(revision, command) else { return };
-        if matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET) {
+        let Some(mut args) = row.lifecycle(revision, command) else { return };
+        if matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET | cmd::ENVIRONMENT_RECREATE) {
             let id = row.id.clone();
             let this = cx.weak_entity();
             use crate::dialogs::environment_remove::{self, Action};
-            let action = if command == cmd::ENVIRONMENT_REMOVE {
+            let action = if command == cmd::ENVIRONMENT_RECREATE {
+                Action::Recreate
+            } else if command == cmd::ENVIRONMENT_REMOVE {
                 Action::Remove
             } else if row.other_engine() && !matches!(row.provisioning, Some(super::Provisioning::MissingReceipt)) {
                 Action::ForgetOtherEngine
             } else {
                 Action::ForgetMissingReceipt
             };
+            let review = self
+                .error
+                .as_ref()
+                .map(|(_, text)| text)
+                .filter(|text| action == Action::Recreate && text.starts_with(&format!("Review before Recreate ({}).", row.volume)))
+                .cloned();
+            if let Some(warning) = &review {
+                args["reviewed"] = json!(warning);
+            }
             environment_remove::open(
                 row.name.clone(),
                 row.volume.clone(),
                 action,
+                (row.blockers.clone(), review),
                 move |cx| {
                     let _ = this.update(cx, |v, cx| v.update_environment(&id, revision, command, args, cx));
                 },
@@ -476,8 +490,9 @@ impl SettingsPanel {
                 self.environment_name.update(cx, |input, cx| input.set_value(name.to_owned(), window, cx));
                 self.create_environment(cx);
             }
-            "start" | "stop" | "remove" | "forget" => {
+            "start" | "stop" | "remove" | "forget" | "recreate" => {
                 let command = match action {
+                    "recreate" => cmd::ENVIRONMENT_RECREATE,
                     "start" => cmd::ENVIRONMENT_START,
                     "stop" => cmd::ENVIRONMENT_STOP,
                     "forget" => cmd::ENVIRONMENT_FORGET,
@@ -1085,6 +1100,8 @@ impl SettingsPanel {
                     "Removal incomplete"
                 } else if let Some(provisioning) = row.provisioning {
                     provisioning.label()
+                } else if row.legacy() || row.status == "Archived" {
+                    ""
                 } else if row.recreate {
                     "Recreate to support updates"
                 } else if recovering {
@@ -1096,8 +1113,11 @@ impl SettingsPanel {
                 } else {
                     ""
                 };
-                let attachment =
-                    if row.status == "Stopped" { "" } else { guest.as_ref().map_or("Not attached", |g| crate::link_label(g, cx)) };
+                let attachment = if row.status == "Stopped" || row.legacy() || row.status == "Archived" {
+                    ""
+                } else {
+                    guest.as_ref().map_or("Not attached", |g| crate::link_label(g, cx))
+                };
                 let detail =
                     [row.status.as_str(), attachment, detail].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
                 let lifecycle = |command, label: &'static str| {
@@ -1114,38 +1134,45 @@ impl SettingsPanel {
                     .flex()
                     .gap(u(6.))
                     .when(width < 780., |d| d.flex_col().items_end())
-                    .child(
-                        div()
-                            .flex()
-                            .gap(u(6.))
-                            .children(row.intent(revision).map(|(command, args)| {
-                                ui::button(
-                                    &format!("environment-update-{i}"),
-                                    p,
-                                    if recovering {
-                                        "Recover"
-                                    } else if refresh {
-                                        "Refresh"
-                                    } else {
-                                        "Update"
-                                    },
-                                    !self.changing_environment,
-                                    self.act(cx, move |v, _, cx| v.update_environment(&update_id, revision, command, args.clone(), cx)),
-                                )
-                            }))
-                            .child(ui::button(
-                                &format!("environment-attach-{i}"),
-                                p,
-                                "Attach",
-                                !self.changing_environment && rows.available && row.can_attach() && !connected && row.status == "Running",
-                                self.act(cx, move |v, _, cx| v.attach_environment(id.clone(), cx)),
-                            )),
-                    )
-                    .when(!recovering || row.other_engine(), |d| {
+                    .when(!row.legacy() && row.status != "Archived", |d| {
                         d.child(
                             div()
                                 .flex()
                                 .gap(u(6.))
+                                .children(row.intent(revision).map(|(command, args)| {
+                                    ui::button(
+                                        &format!("environment-update-{i}"),
+                                        p,
+                                        if recovering {
+                                            "Recover"
+                                        } else if refresh {
+                                            "Refresh"
+                                        } else {
+                                            "Update"
+                                        },
+                                        !self.changing_environment,
+                                        self.act(cx, move |v, _, cx| v.update_environment(&update_id, revision, command, args.clone(), cx)),
+                                    )
+                                }))
+                                .child(ui::button(
+                                    &format!("environment-attach-{i}"),
+                                    p,
+                                    "Attach",
+                                    !self.changing_environment
+                                        && rows.available
+                                        && row.can_attach()
+                                        && !connected
+                                        && row.status == "Running",
+                                    self.act(cx, move |v, _, cx| v.attach_environment(id.clone(), cx)),
+                                )),
+                        )
+                    })
+                    .when(!recovering || row.can_forget(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .gap(u(6.))
+                                .when(row.legacy(), |d| d.child(lifecycle(cmd::ENVIRONMENT_RECREATE, "Recreate")))
                                 .when(row.can_attach() && !row.removing, |d| {
                                     d.child(if row.status == "Running" {
                                         lifecycle(cmd::ENVIRONMENT_STOP, "Stop")

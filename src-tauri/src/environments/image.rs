@@ -48,6 +48,21 @@ fn parse_baseline(config: &str) -> Result<Option<VerifiedBaseline>, String> {
         .transpose()
 }
 
+pub(crate) const PROXY_IMAGE: u32 = 3;
+pub(super) fn layout_enabled() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    #[cfg(luna_test)]
+    {
+        std::env::var_os("LUNA_TEST_LEGACY_LAYOUT").is_none() && std::env::var_os("LUNA_TEST_LAYOUT_ONE").is_none()
+    }
+    #[cfg(not(luna_test))]
+    {
+        environments_enabled()
+    }
+}
+
 pub(crate) fn environments_enabled() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| enabled_for(cfg!(all(windows, target_arch = "x86_64")), cfg!(luna_test), BASELINE))
@@ -56,7 +71,9 @@ pub(crate) fn environments_enabled() -> bool {
 fn enabled_for(windows_x64: bool, test_build: bool, config: &str) -> bool {
     windows_x64
         && (test_build
-            || parse_baseline(config).ok().flatten().is_some_and(|baseline| super::update::installer_advertised(&baseline.image)))
+            || parse_baseline(config).ok().flatten().is_some_and(|baseline| {
+                baseline.image.image_version >= PROXY_IMAGE && super::update::installer_advertised(&baseline.image)
+            }))
 }
 
 fn descriptor(claims: Claims) -> Result<ImageDescriptor, String> {
@@ -223,20 +240,28 @@ fn creation_named_at(
     fetch: impl FnOnce(&Path) -> Result<ImageDescriptor, String>,
     baseline: impl FnOnce() -> Result<Option<VerifiedBaseline>, String>,
 ) -> Result<ImageDescriptor, String> {
-    if let Some(entry) =
-        Store::snapshot(root)?.into_iter().find(|e| e.record.name == *name && (!e.ready || e.recovery || e.removal.is_some()))
+    if let Some(entry) = Store::snapshot(root)?
+        .into_iter()
+        .find(|e| !e.archive() && e.record.name == *name && (!e.ready || e.recovery || e.removal.is_some()))
     {
         if entry.removal.is_some() {
             return Err("Resume removal in Settings first.".into());
         }
-        if entry.recovery {
+        if entry.recovery && !entry.retry_copy_create() {
             return Err("This environment needs recovery. Check the reason in Settings.".into());
+        }
+        if !entry.ready {
+            entry.require_current()?;
         }
         // Do not advance the floor by consulting the channel first. The
         // driver checks this choice again under the provisioning lock.
-        return ResumeImages::new(root, baseline())
-            .and_then(|images| images.recorded(&entry.record))
-            .map_err(|why| format!("{CHOOSE_NEW_NAME} {why}"));
+        return ResumeImages::new(root, baseline()).and_then(|images| images.recorded(&entry.record)).map_err(|why| {
+            if entry.source().is_some() {
+                format!("Remove or forget this replacement and choose Recreate on the archive. {why}")
+            } else {
+                format!("{CHOOSE_NEW_NAME} {why}")
+            }
+        });
     }
     creation_at(root, fetch, baseline)
 }
@@ -386,6 +411,11 @@ mod tests {
         };
         assert!(!release_on_windows(&serde_json::to_string(&config(&payload)).unwrap()));
         payload["installer_contract"] = json!(super::super::update::MAINTENANCE_VERSION);
+        let mut older = payload.clone();
+        older["version"] = json!(2);
+        let (envelope, key) = signed(&older);
+        let old = image_claims::prepare("env-v2", &envelope, &key).unwrap();
+        assert!(!release_on_windows(&serde_json::to_string(&old).unwrap()));
         let mut baseline = config(&payload);
         let configured = serde_json::to_string(&baseline).unwrap();
         assert!(release_on_windows(&configured));

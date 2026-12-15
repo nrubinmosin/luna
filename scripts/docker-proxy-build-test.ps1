@@ -168,44 +168,21 @@ refused 'BuildKit method refused' docker buildx history ls
 docker image rm "$compose"
 '@
     Invoke-Engine run --rm @labels --network none @connection -e "RUN=$run" -e "PULL_IMAGE=$source" -e DOCKER_BUILDKIT=1 --entrypoint /bin/sh $client -c 'exec timeout 120 /bin/sh -c "$1"' test $case
-    # Each denial applies to one upload. The second admission must wait
-    # out the first denial's five-second backoff.
+    # Both uploads reject a foreign destination immediately, without a
+    # question. Neither may install an unlabelled image as a side effect.
     $uploads = ConvertTo-BashScript @'
 set -eu
 cd /tmp
-echo "[{\"RepoTags\":[\"$RUN-load:latest\"]}]" >manifest.json
+echo "[{\"RepoTags\":[\"$RUN-foreign:latest\"]}]" >manifest.json
 tar cf input.tar manifest.json
-if docker image load -i input.tar; then exit 1; fi
-sleep 6
-if docker image import input.tar "$RUN-import:latest"; then exit 1; fi
-exit 0
+for op in load import; do
+    if test "$op" = load; then set -- load -i input.tar
+    else set -- import input.tar "$RUN-foreign:latest"; fi
+    if timeout 10 docker image "$@" >reply 2>&1; then exit 1; fi
+    grep -F 'foreign image name' reply
+done
 '@
-    $caller = Invoke-Engine run -d @labels --network none @connection -e "RUN=$run" --entrypoint /bin/sh $client -c 'exec timeout 60 /bin/sh -c "$1"' test $uploads
-    $deny = ConvertTo-BashScript @'
-import json,socket,sys,time
-peer = socket.socket(socket.AF_UNIX)
-peer.settimeout(3)
-peer.connect("/control/control.sock")
-reader = peer.makefile("rb")
-def request(**command):
-    peer.sendall(json.dumps({"version":1,"command":command}).encode()+b"\n")
-    return json.loads(reader.readline(16384))
-for op in ["load","import"]:
-    for _ in range(80):
-        q = request(op="list")["held"]
-        if q:
-            assert q["target"]=="docker.io/library/"+sys.argv[1]+"-"+op+":latest", q
-            assert q["fields"][0].lower().startswith(op), q
-            assert request(op="deny",id=q["id"])["accepted"]
-            break
-        time.sleep(.25)
-    else:
-        raise RuntimeError("no hold for "+op)
-'@
-    try {
-        Invoke-Engine exec $proxy timeout 45 python3 -c $deny $run
-        if ((Invoke-Engine wait $caller) -ne '0') { throw 'Archive denial failed' }
-    } finally { Invoke-Engine logs $caller }
+    Invoke-Engine run --rm @labels --network none @connection -e "RUN=$run" --entrypoint /bin/sh $client -c 'exec timeout 30 /bin/sh -c "$1"' test $uploads
     # Move a tag from outside the proxy. The event has no caller identity.
     Invoke-Engine image tag "$run-foreign:latest" "$run-app:latest"
     $notices = ConvertTo-BashScript @'

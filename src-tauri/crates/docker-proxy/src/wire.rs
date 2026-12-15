@@ -42,6 +42,7 @@ static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 pub struct Request {
     pub _upload: Option<tokio::sync::SemaphorePermit<'static>>,
     pub method: String,
+    pub short_wait: bool,
     pub path: String,
     pub query: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -171,6 +172,7 @@ impl Request {
         let mut upgrade = false;
         let h2c = matches!(path, "/grpc" | "/session");
         let mut session = Vec::new();
+        let mut short_wait = false;
         for h in msg.headers.iter() {
             let key = h.name.to_ascii_lowercase();
             let value = std::str::from_utf8(h.value).map_err(|_| Error::Denied("invalid header"))?;
@@ -181,6 +183,12 @@ impl Request {
                     return deny("repeated header");
                 }
                 "content-length" => size = length(value)?,
+                "user-agent" => {
+                    let agent = value.to_ascii_lowercase();
+                    short_wait |= ["docker-sdk-python", "docker-py", "testcontainers", "docker-java", "tc-java", "tc-go"]
+                        .iter()
+                        .any(|name| agent.contains(name));
+                }
                 "connection" if value.eq_ignore_ascii_case("upgrade") => connection = true,
                 "connection" if !value.eq_ignore_ascii_case("close") && !value.eq_ignore_ascii_case("keep-alive") => {
                     return deny("invalid connection");
@@ -233,7 +241,7 @@ impl Request {
                 Ok((key, value))
             })
             .collect::<Result<_>>()?;
-        Ok(Self { method: method.into(), path: path.into(), query, body, upgrade, session, _upload })
+        Ok(Self { short_wait, method: method.into(), path: path.into(), query, body, upgrade, session, _upload })
     }
     pub fn check(&self, keys: &[&str], body: bool, upgrade: bool) -> Result<()> {
         if self.query.iter().any(|(key, _)| !keys.contains(&key.as_str())) || (!body && !self.body.is_empty()) || self.upgrade && !upgrade {
@@ -279,7 +287,8 @@ pub fn error_response(client: &mut UnixStream, status: u16) -> io::Result<()> {
 }
 
 pub fn message(client: &mut UnixStream, status: u16, message: &str) -> io::Result<()> {
-    reply(client, status, json!({"message":message}).to_string().as_bytes())
+    let text = if message.starts_with("Luna:") { message.to_owned() } else { explain(message) };
+    reply(client, status, json!({"message":text}).to_string().as_bytes())
 }
 
 pub struct Response {
@@ -506,6 +515,49 @@ impl Response {
         }
         Ok(())
     }
+}
+
+pub fn explain(reason: &str) -> String {
+    let advice = match reason {
+        "resource not found" => "Only resources created in this environment are visible. Check the name or create a new resource here.",
+        "resource conflict" => "The resource is in use or the name is taken. Check this environment's workloads or choose a free name.",
+        "engine request failed" => {
+            "Docker could not complete the request. Check Docker Desktop and the environment status in Luna before retrying."
+        }
+        "engine and runtime paths are private" | "drive roots are private" | "bind below writable host directory" => {
+            "This mount could expose host data or the Docker engine. Use a folder inside this environment's project instead."
+        }
+        "invalid image archive" => "Use an uncompressed Docker archive containing manifest.json and no legacy repositories file.",
+        "invalid JSON or unsupported fields" | "noncanonical JSON object" => {
+            "Use Docker API v1.45 with supported fields, each spelled exactly once."
+        }
+        reason if reason.contains("label") => "Luna reserves its ownership labels. Remove the Luna labels from the image or request.",
+        reason if reason.contains("image name") || reason.contains("tag") => {
+            "Shared image tags are protected. Choose a free tag or one owned by this environment."
+        }
+        reason
+            if reason.contains("volume")
+                || reason.contains("mount")
+                || reason.contains("bind")
+                || reason.contains("work source")
+                || reason.contains("project") =>
+        {
+            "Use a local volume created here or a real directory under the project folder. Create missing parent folders as the project owner."
+        }
+        reason if reason.contains("network") || reason.contains("namespace") => {
+            "Use this environment's bridge or disable networking. Remove foreign namespace references."
+        }
+        reason if reason.contains("version") || reason.contains("framing") || reason.contains("header") => {
+            "Use the Docker CLI with API version negotiation or send a single unambiguous API v1.45 request."
+        }
+        reason if reason.contains("limit") || reason.contains("too many") || reason.contains("busy") => {
+            "Reduce the request size or number of concurrent operations and try again."
+        }
+        _ => {
+            "This operation or option is outside Luna's Docker policy. Remove the unsupported option or use an environment-local Docker API v1.45 operation."
+        }
+    };
+    format!("Luna: {reason}. {advice}")
 }
 
 #[cfg(test)]

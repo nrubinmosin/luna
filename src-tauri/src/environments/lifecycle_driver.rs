@@ -13,6 +13,7 @@ pub(crate) enum Action {
     Stop,
     Remove,
     Forget,
+    Recreate,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -22,6 +23,7 @@ pub(crate) struct Request {
     pub expected_revision: u64,
     pub fingerprint: String,
     pub confirmed_volume: Option<String>,
+    pub reviewed: Option<String>,
 }
 
 pub(in crate::environments) fn fingerprint(e: &Entry) -> String {
@@ -43,8 +45,20 @@ pub(super) fn status(engine: &mut Option<Engine<'_>>, e: &Entry, checking: bool)
     }
     let Some(probe) = engine else { return ("Engine unavailable", false) };
     let result = preflight(probe, e);
+    if e.removal.is_none() && result.is_ok() {
+        if e.archive() {
+            return ("Archived", true);
+        }
+        if e.retiring() {
+            return ("Resume Recreate", true);
+        }
+        if e.ready && e.require_current().is_err() {
+            return ("Recreate to continue", true);
+        }
+    }
     match result {
         Ok(_) if e.removal.is_some() => ("Needs recovery", true),
+        Ok(Some(State::Running)) if !e.ready => ("Needs recovery", true),
         Ok(Some(State::Running)) => ("Running", e.ready && e.maintenance == logic::MAINTENANCE_VERSION),
         Ok(Some(State::Stopped)) => ("Stopped", true),
         Ok(_) => ("Needs recovery", true),
@@ -52,7 +66,7 @@ pub(super) fn status(engine: &mut Option<Engine<'_>>, e: &Entry, checking: bool)
             *engine = None;
             ("Engine unavailable", false)
         }
-        Err(_) => ("Needs recovery", false),
+        Err(_) => ("Needs recovery", e.source().is_some()),
     }
 }
 
@@ -74,11 +88,19 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
 ) -> Result<Option<String>, String> {
     let mut retained = Vec::new();
     let e = &store.entry;
-    let destructive = matches!(action, Action::Remove | Action::Forget);
+    let destructive = matches!(action, Action::Remove | Action::Forget | Action::Recreate);
     if request.fingerprint != fingerprint(e) || request.confirmed_volume.as_ref() != destructive.then_some(&e.record.volume) {
         return Err("The environment or confirmation changed. Check Settings again.".into());
     }
-    if action == Action::Forget {
+    if e.archive() && Store::snapshot(&store.root)?.iter().any(|other| other.source().is_some_and(|(id, _)| id == &e.record.id)) {
+        return Err("Finish or remove the replacement before deleting the archive.".into());
+    }
+    if action == Action::Remove && (e.source().is_some() || e.lost_candidate()) {
+        let docker = docker()?;
+        let engine = Engine::new(docker.borrow())?;
+        progress(Progress::CheckingActivity);
+        forget(&engine, &mut store, progress, &mut retained)?;
+    } else if action == Action::Forget {
         // Only a missing receipt before the first volume checkpoint
         // allows offline Forget.
         if !e.missing_receipt() || e.volume_created.is_some() {
@@ -110,7 +132,9 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
         let engine = Engine::new(docker.borrow())?;
         engine.check_entry(e)?;
         match action {
+            Action::Recreate => return recreate(&engine, store, request, progress),
             Action::Start => {
+                e.require_current()?;
                 seed_supported(e)?;
                 progress(Progress::Starting);
                 let entry = ready(e)?.clone();
@@ -149,6 +173,142 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
             retained.join(", ")
         )
     }))
+}
+
+fn recreate(engine: &Engine<'_>, mut store: Target, request: &Request, progress: &dyn Fn(Progress)) -> Result<Option<String>, String> {
+    let e = ready(&store.entry)?;
+    if e.layout2() || !image::layout_enabled() {
+        return Err("Recreate is only available for legacy environments.".into());
+    }
+    engine.owned_volume(e)?;
+    exclusive(engine, &e.record.volume, e.record.container_id.as_deref())?;
+    if e.archive() && Store::snapshot(&store.root)?.iter().any(|other| !other.archive() && other.record.name == e.record.name) {
+        return Err("Remove or forget the replacement before recreating from this archive.".into());
+    }
+    sidecar::preflight(true)?;
+    progress(Progress::Downloading);
+    let image = super::super::coordinator::select(&e.record.name)?;
+    let _pin = image::pin(&store.root, &image)?;
+    let bytes = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy()?;
+    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let next = Driver::new_entry(engine, e.record.name.clone(), &image, hash)?;
+    progress(Progress::CheckingActivity);
+    let notice = scan(engine, e, &next.image_id)?;
+    review_copy(&e.record.volume, &notice, request.reviewed.as_deref())?;
+    if !e.archive() {
+        retire(engine, &mut store)?;
+    }
+    engine.owned_volume(&store.entry)?;
+    exclusive(engine, &store.entry.record.volume, None)?;
+    let next = store.replace(next)?;
+    update::fault("after-archive")?;
+    progress(Progress::Starting);
+    Driver::complete(engine, next, &image, bytes).map(|_| None)
+}
+
+// The same signed program scans before retirement and copies from the
+// immutable source mount. Never mount a socket, work or destination here.
+fn scan(engine: &Engine<'_>, e: &Entry, image: &str) -> Result<String, String> {
+    engine.owned_volume(e)?;
+    let labels = labels(e, "scan");
+    let mount = format!("type=volume,source={},target=/luna-old,readonly,volume-nocopy", e.record.volume);
+    let bytes = engine.call(
+        &[
+            "run",
+            "--rm",
+            "--pull",
+            "never",
+            "--network",
+            "none",
+            "--read-only",
+            "--user",
+            "0:0",
+            "--cap-drop",
+            "ALL",
+            "--cap-add",
+            "DAC_OVERRIDE",
+            "--security-opt",
+            GUARD,
+            "--label",
+            &labels[0],
+            "--label",
+            &labels[1],
+            "--label",
+            &labels[2],
+            "--mount",
+            &mount,
+            "--entrypoint",
+            "/usr/bin/python3",
+            image,
+            "-I",
+            "-B",
+            "/usr/local/bin/recreate.py",
+            "scan",
+        ],
+        Input::None,
+        Duration::from_secs(30 * 60),
+    )?;
+    let output = std::str::from_utf8(&bytes).map_err(|_| RECOVERY)?.trim();
+    if let Some(why) = output.strip_prefix("Cannot copy ") {
+        return Err(format!("Cannot copy {why}. Fix the source and retry Recreate."));
+    }
+    Ok(output.strip_prefix("Checked").ok_or("The source scan did not finish.")?.to_owned())
+}
+
+fn review_copy(volume: &str, notice: &str, reviewed: Option<&str>) -> Result<(), String> {
+    // The scanner escapes line breaks in names. Only the first line
+    // describes changes to copied files. Runtime paths can come and go.
+    let (links, runtime) = notice.split_once('\n').unwrap_or((notice, ""));
+    let stable = format!("Review before Recreate ({volume}).{}", links.trim_end());
+    if notice.trim().is_empty() || reviewed.and_then(|s| s.lines().next()) == Some(stable.as_str()) {
+        return Ok(());
+    }
+    Err(format!("{stable}\n{runtime} Choose Recreate again to accept these changes."))
+}
+
+#[test]
+fn runtime_leftovers_do_not_invalidate_a_copy_review() {
+    let old = review_copy("v", " hard link a\nFIFO b", None).unwrap_err();
+    assert!(old.contains("FIFO b"));
+    assert!(review_copy("v", " hard link a\nsocket c", Some(&old)).is_ok());
+    assert!(review_copy("v", " hard link d\nsocket c", Some(&old)).is_err());
+    assert!(review_copy("other", " hard link a", Some(&old)).is_err());
+    let sockets = review_copy("v", " \nsocket a", None).unwrap_err();
+    assert!(review_copy("v", " \nsocket b", Some(&sockets)).is_ok());
+}
+
+pub(super) fn retire(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
+    sidecar::check_removal(engine, store)?;
+    let e = &store.entry;
+    engine.owned_volume(e)?;
+    let id = e.record.container_id.as_deref().ok_or(RECOVERY)?;
+    exclusive(engine, &e.record.volume, Some(id))?;
+    if !e.retiring() {
+        // Once sealed and idle the old guest can never be restarted. The
+        // receipt survives a crash both before and after container removal.
+        if present(engine, e, false, Some(id))? {
+            stop(engine, e)?;
+        }
+        exclusive(engine, &e.record.volume, Some(id))?;
+        store.entry.migration = Some(super::super::store::Migration::Retiring);
+        store.save()?;
+        interrupt("after-retiring")?;
+    } else if engine.has_container(id)? && engine.existing(e)? != State::Stopped {
+        return Err(RECOVERY.into());
+    }
+    let e = &store.entry;
+    let id = e.record.container_id.as_deref().ok_or(RECOVERY)?;
+    if present(engine, e, false, Some(id))? {
+        update::stopped(engine, e)?;
+        engine.run(&["container", "rm", id])?;
+        interrupt("after-retire-container")?;
+        if present(engine, e, false, Some(id))? {
+            return Err(RECOVERY.into());
+        }
+    }
+    sidecar::remove(engine, store)?;
+    engine.owned_volume(&store.entry)?;
+    Ok(())
 }
 
 fn clear_workspace(root: &std::path::Path, id: &EnvironmentId) -> std::io::Result<()> {
@@ -220,6 +380,19 @@ fn volume_present(engine: &Engine<'_>, e: &Entry) -> Result<bool, String> {
     Ok(true)
 }
 
+// A build change can strand a running, unpublished guest after seed
+// removal. No session can attach before readiness. Never exec into it.
+fn removal_state(engine: &Engine<'_>, e: &Entry, id: &str, seed: bool) -> Result<State, String> {
+    if seed || e.ready || !e.seed_removed {
+        return engine.pinned_volume(e, id, seed);
+    }
+    let c = engine.inspect("container", id)?;
+    if c["Id"] != id || c["Name"] != format!("/{}", container_name(e, false)) || !owned(e, &c["Config"]["Labels"], "container") {
+        return Err(RECOVERY.into());
+    }
+    container_state(&c)
+}
+
 fn preflight(engine: &Engine<'_>, e: &Entry) -> Result<Option<State>, String> {
     engine.check_entry(e)?;
     if e.volume_created.as_ref().is_some_and(String::is_empty) {
@@ -234,8 +407,8 @@ fn preflight(engine: &Engine<'_>, e: &Entry) -> Result<Option<State>, String> {
         if !volume || e.removal.as_ref().is_some_and(|j| j.phase == RemovalPhase::RemovingVolume) {
             return Err(RECOVERY.into());
         }
-        let state = engine.pinned_volume(e, id.unwrap(), seed)?;
-        if state == State::Running && (seed || !e.ready || e.removal.is_some()) {
+        let state = removal_state(engine, e, id.unwrap(), seed)?;
+        if state == State::Running && (seed || !e.ready && !e.seed_removed || e.removal.is_some()) {
             return Err("An initializer or unfinished environment is running. Nothing was removed.".into());
         }
         if !seed {
@@ -247,7 +420,7 @@ fn preflight(engine: &Engine<'_>, e: &Entry) -> Result<Option<State>, String> {
 
 // A create can time out after Docker has reserved the name. This is
 // cleanup authority only. Never record the ID or start a found guest.
-fn cleanup_unrecorded(engine: &Engine<'_>, e: &Entry, seed: bool, retained: &mut Vec<String>) -> Result<(), String> {
+pub(super) fn cleanup_unrecorded(engine: &Engine<'_>, e: &Entry, seed: bool, retained: &mut Vec<String>) -> Result<(), String> {
     let name = container_name(e, seed);
     let Some(id) = engine.container_named(&name)? else { return Ok(()) };
     let c = engine.inspect("container", &id)?;
@@ -267,29 +440,36 @@ fn cleanup_unrecorded(engine: &Engine<'_>, e: &Entry, seed: bool, retained: &mut
     Ok(())
 }
 
+fn holders(engine: &Engine<'_>, name: &str, except: Option<&str>) -> Result<Vec<String>, String> {
+    let out =
+        engine.run(&["container", "ls", "--all", "--no-trunc", "--filter", &format!("volume={name}"), "--format", "{{.ID}} {{.Names}}"])?;
+    let mut users = Vec::new();
+    for row in std::str::from_utf8(&out).map_err(|_| RECOVERY)?.lines() {
+        let (id, container) = row.split_once(' ').ok_or(RECOVERY)?;
+        if !hex(id, 64) || container.is_empty() {
+            return Err(RECOVERY.into());
+        }
+        if Some(id) != except {
+            // Docker can include aliases. This is display text only.
+            users.push(format!("{container:?} ({id})"));
+        }
+    }
+    Ok(users)
+}
+
+pub(super) fn exclusive(engine: &Engine<'_>, name: &str, except: Option<&str>) -> Result<(), String> {
+    let users = holders(engine, name, except)?;
+    if users.is_empty() {
+        return Ok(());
+    }
+    Err(format!("Recreate blocked. These containers still mount {name} and could use its sign-ins: {}. Remove those containers in Docker Desktop first.",users.join(", ")))
+}
+
 // Docker has no conditional volume removal. A failed removal is
 // retryable unless the engine confirms a container still pins the volume.
 pub(super) fn forget_volume(engine: &Engine<'_>, name: &str, retained: &mut Vec<String>) -> Result<(), String> {
     if let Err(why) = engine.run(&["volume", "rm", name]) {
-        let out = engine.run(&[
-            "container",
-            "ls",
-            "--all",
-            "--no-trunc",
-            "--filter",
-            &format!("volume={name}"),
-            "--format",
-            "{{.ID}} {{.Names}}",
-        ])?;
-        let mut holders = Vec::new();
-        for row in std::str::from_utf8(&out).map_err(|_| RECOVERY)?.lines() {
-            let (id, container) = row.split_once(' ').ok_or(RECOVERY)?;
-            if !hex(id, 64) || container.is_empty() {
-                return Err(RECOVERY.into());
-            }
-            // Docker can include aliases. This is display text only.
-            holders.push(format!("{container:?} ({id})"));
-        }
+        let holders = holders(engine, name, None)?;
         if holders.is_empty() {
             return Err(why);
         }
@@ -304,31 +484,54 @@ fn forget(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress), 
     let e = store.entry.clone();
     engine.check_entry(&e)?;
     match e.recovery_reason {
+        _ if e.source().is_some() && e.record.container_id.is_none() => cleanup_unrecorded(engine, &e, e.seed_id.is_none(), retained)?,
         Some(RecoveryReason::MissingContainerReceipt) => cleanup_unrecorded(engine, &e, false, retained)?,
         Some(RecoveryReason::MissingSeedReceipt) => cleanup_unrecorded(engine, &e, true, retained)?,
         _ => (),
     }
     // The unpublished candidate can only have started as a probe.
     if let Some(j) = &e.update {
+        if e.lost_candidate() {
+            cleanup_unrecorded(engine, &update::candidate(&e, j), false, retained)?;
+        }
         if let Some(id) = update::discard_candidate(engine, &e, j)? {
             retained.push(format!("unverified replacement container {id}"));
             retained.push(format!("volume {}", e.record.volume));
             return sidecar::forget(engine, store, retained);
         }
     }
+    // An interrupted replacement may not have checkpointed its volume
+    // yet. Exact name and labels authorize cleanup only, never reuse.
+    let destination = || {
+        if e.source().is_none() {
+            return volume_present(engine, &e);
+        }
+        let Some(v) = engine.volume(&e.record.volume)? else { return Ok(false) };
+        verify_volume(&e, &v).map(|_| true)
+    };
+    let verified = match destination() {
+        Ok(present) => present,
+        Err(why) if e.source().is_some() && (why == WRONG_VOLUME || why == REPLACED_VOLUME) => {
+            retained.push(format!("volume {}", e.record.volume));
+            false
+        }
+        Err(why) => return Err(why),
+    };
     for (seed, id) in receipts(&e) {
         let Some(id) = id else { continue };
         if !engine.has_container(id)? {
             continue;
         }
-        if engine.pinned_volume(&e, id, seed)? == State::Running {
+        let inspect =
+            || if e.source().is_some() && !verified { engine.container(&e, id, seed) } else { engine.pinned_volume(&e, id, seed) };
+        if inspect()? == State::Running {
             if seed {
                 return Err("The initializer is still running.".into());
             }
             stop(engine, &e)?;
         }
         progress(Progress::Removing);
-        if engine.pinned_volume(&e, id, seed)? != State::Stopped {
+        if inspect()? != State::Stopped {
             return Err(RECOVERY.into());
         }
         engine.run(&["container", "rm", id])?;
@@ -337,7 +540,7 @@ fn forget(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress), 
         }
     }
     sidecar::forget(engine, store, retained)?;
-    if e.volume_created.is_some() && volume_present(engine, &e)? {
+    if verified && destination()? {
         forget_volume(engine, &e.record.volume, retained)?;
     }
     Ok(())
@@ -347,7 +550,15 @@ fn remove(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress)) 
     sidecar::check_removal(engine, store)?;
     let mut e = store.entry.clone();
     if preflight(engine, &e)? == Some(State::Running) {
-        stop(engine, &e)?;
+        if e.ready {
+            stop(engine, &e)?;
+        } else {
+            let id = e.record.container_id.as_deref().ok_or(RECOVERY)?;
+            engine.run(&["container", "stop", "--time", "2", id])?;
+            if removal_state(engine, &e, id, false)? != State::Stopped {
+                return Err("Container is still running.".into());
+            }
+        }
     }
     progress(Progress::Removing);
     // An empty creation has no Docker resources to journal.
@@ -365,7 +576,7 @@ fn remove(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress)) 
         for (seed, id) in receipts(&e) {
             let Some(id) = id else { continue };
             if engine.has_container(id)? {
-                if engine.pinned_volume(&e, id, seed)? != State::Stopped {
+                if removal_state(engine, &e, id, seed)? != State::Stopped {
                     return Err("Container is still running.".into());
                 }
                 engine.run(&["container", "rm", id])?;

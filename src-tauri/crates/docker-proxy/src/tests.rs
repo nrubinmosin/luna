@@ -64,6 +64,27 @@ pub(crate) fn fake(root: &Path, replies: Vec<(u16, Value)>) -> thread::JoinHandl
 }
 
 #[test]
+fn info_includes_the_compose_event_clock_but_no_host_details() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let expected = json!({
+        "OSType":"linux", "Architecture":"x86_64", "ServerVersion":"29.10.1",
+        "NCPU":4, "MemTotal":8589934592_u64, "SystemTime":"2026-12-15T13:02:09.123456789+03:00",
+    });
+    let mut engine = expected.clone();
+    engine["Name"] = json!("host");
+    engine["DockerRootDir"] = json!("/var/lib/docker");
+    engine["HTTPProxy"] = json!("http://private.example");
+    engine["Containers"] = json!(17);
+    let server = fake(root.path(), vec![(200, engine)]);
+    let reply = run(&p, "GET", "/info", &[]);
+    let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200"));
+    assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected);
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
 fn cli_and_compose_default_fields_are_modeled() {
     let e: model::Exec = parse(br#"{"Detach":false,"Cmd":["true"]}"#).unwrap();
     assert_eq!(e.Detach, Some(false));
@@ -661,7 +682,7 @@ fn classic_tags_checked_before_build_and_proven_afterwards() {
             (200, image.clone()), // second tag foreign
             missing.clone(),
             missing.clone(),
-            missing.clone(), // recheck both after approval
+            missing.clone(), // recheck both before POST
             missing.clone(),
             (200, json!({"aux":{"ID":id}})),
             (200, image.clone()),
@@ -678,8 +699,7 @@ fn classic_tags_checked_before_build_and_proven_afterwards() {
         ],
     );
     assert!(run(&p, "POST", "/build?t=a&t=b", b"tar").starts_with("HTTP/1.1 403"));
-    let targets = "docker.io/library/a:latest, docker.io/library/b:latest";
-    assert!(held_upload(&p, "/build?t=a&t=b", b"tar", "Classic", targets, true).contains(&id));
+    assert!(run(&p, "POST", "/build?t=a&t=b", b"tar").contains(&id));
     let p = proxy(root.path());
     assert!(run(&p, "POST", "/images/a/tag?repo=alias&tag=dev", &[]).starts_with("HTTP/1.1 201"));
     assert!(run(&p, "DELETE", "/images/alias:dev", &[]).starts_with("HTTP/1.1 200"));
@@ -720,98 +740,37 @@ fn pull_is_single_tag_and_image_receipts_are_digest_bound() {
     assert!(requests[1].contains("fromImage=docker.io%2Flibrary%2Ftest&tag=latest"));
 }
 
-fn held_upload(p: &Proxy, route: &str, payload: &[u8], word: &str, target: &str, approved: bool) -> String {
-    thread::scope(|s| {
-        let (mut client, server) = UnixStream::pair().unwrap();
-        let (controller, peer) = UnixStream::pair().unwrap();
-        let mut reader = BufReader::new(controller);
-        // SAFETY: geteuid has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        let control = &p.control;
-        s.spawn(move || control.serve(peer, uid).unwrap());
-        s.spawn(|| exchange(server, p));
-        write!(client, "POST /v1.45{route} HTTP/1.1\r\nHost: docker\r\nContent-Length: {}\r\n\r\n", payload.len()).unwrap();
-        client.write_all(payload).unwrap();
-        let mut send = |command: Value| {
-            writeln!(reader.get_mut(), "{}", json!({"version":1,"command":command})).unwrap();
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            serde_json::from_str::<Value>(&line).unwrap()
-        };
-        let start = std::time::Instant::now();
-        let q = loop {
-            let q = send(json!({"op":"list"}));
-            if !q["held"].is_null() {
-                break q["held"].clone();
-            }
-            assert!(start.elapsed().as_secs() < 3);
-            thread::sleep(std::time::Duration::from_millis(5))
-        };
-        let text = q["fields"][0].as_str().unwrap();
-        if word == "Classic" {
-            assert!(text.contains("may replace image tags other clients use"))
-        }
-        if word == "Load" {
-            assert!(text.contains("Embedded tags can replace other clients' images"))
-        }
-        assert!(text.starts_with(word) && text.contains(&format!("{} bytes, SHA-256", payload.len())));
-        assert_eq!(q["target"], target);
-        let decision = json!({"op":if approved{"approve"}else{"deny"},"id":q["id"]});
-        assert!(send(decision.clone())["accepted"] == true);
-        assert!(send(decision)["accepted"] == false);
-        drop(reader);
-        let mut reply = String::new();
-        client.read_to_string(&mut reply).unwrap();
-        reply
-    })
-}
-
 #[test]
-fn classic_build_load_and_import_need_one_time_approval() {
-    for (route, word, approved) in [
-        ("/build", "Classic", false),
-        ("/build?t=app:x", "Classic", false),
-        ("/build?t=app:x", "Classic", true),
-        ("/images/load", "Load", false),
-        ("/images/load", "Load", true),
-        ("/images/create?fromSrc=-&repo=app&tag=x", "Import", false),
-        ("/images/create?fromSrc=-&repo=app&tag=x", "Import", true),
+fn build_load_and_import_do_not_ask_and_load_rechecks_the_destination() {
+    for (route, payload) in [
+        ("/build", b"tar".to_vec()),
+        ("/images/load", crate::archive::fixture(&[("manifest.json", "[]")])),
+        ("/images/create?fromSrc=-", b"tar".to_vec()),
     ] {
         let root = tempfile::tempdir().unwrap();
         let p = proxy(root.path());
-        let id = format!("sha256:{}", "d".repeat(64));
-        let payload = if word == "Load" {
-            crate::archive::fixture(&[("manifest.json", r#"[{"RepoTags":["one","two:tag"]}]"#)])
-        } else {
-            b"tar".to_vec()
-        };
-        let (target, names) = match route {
-            "/build" => ("(untagged)", 0),
-            "/images/load" => ("docker.io/library/one:latest, docker.io/library/two:tag", 2),
-            _ => ("docker.io/library/app:x", 1),
-        };
-        let mut events = vec![(404, json!({})); names];
-        if approved {
-            events.extend_from_within(..);
-            if word != "Import" {
-                events.push((200, json!({"stream":"done"})))
-            } else {
-                events.extend([(200, json!({"status":id})), (200, json!({"Id":id}))]);
-            }
-        }
-        let engine = fake(root.path(), events);
-        assert!(run(&p, "POST", "/images/create?fromSrc=remote", b"tar").starts_with("HTTP/1.1 403"));
-        let reply = held_upload(&p, route, &payload, word, target, approved);
-        assert!(reply.starts_with(if approved { "HTTP/1.1 200" } else { "HTTP/1.1 403" }));
-        let requests = engine.join().unwrap();
-        assert_eq!(requests.iter().filter(|r| r.starts_with("POST ")).count(), usize::from(approved));
-        if approved {
-            let post = requests.iter().find(|r| r.starts_with("POST ")).unwrap();
-            assert!(post.as_bytes().ends_with(&payload));
-            assert!(post.contains(&format!("Content-Length: {}\r\n", payload.len())));
-            assert_eq!(root.path().join("images.json").exists(), word == "Import");
-        }
+        let server = fake(root.path(), vec![(200, json!({"stream":"done"}))]);
+        assert!(run(&p, "POST", route, &payload).contains("done"));
+        assert!(server.join().unwrap()[0].starts_with("POST "));
     }
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let payload = crate::archive::fixture(&[("manifest.json", r#"[{"RepoTags":["local:tag"]}]"#)]);
+    let server = fake(root.path(), vec![(404, json!({})), (404, json!({})), (200, json!({"stream":"loaded"})), clean_image()]);
+    assert!(run(&p, "POST", "/images/load", &payload).contains("unexpected image"));
+    assert_eq!(server.join().unwrap().len(), 4);
+    assert!(!root.path().join("images.json").exists());
+}
+
+#[test]
+fn import_rejects_an_unexpected_destination_after_upload() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let imported = (200, json!({"status":format!("sha256:{}","e".repeat(64))}));
+    let server = fake(root.path(), vec![(404, json!({})), (404, json!({})), imported, clean_image()]);
+    assert!(run(&p, "POST", "/images/create?fromSrc=-&repo=example", b"tar").contains("import destination could not be verified"));
+    assert_eq!(server.join().unwrap().len(), 4);
+    assert!(!root.path().join("images.json").exists());
 }
 
 #[test]
@@ -845,11 +804,11 @@ fn no_receipt_from_a_changed_tag_or_an_unrelated_alias() {
 }
 
 #[test]
-fn classic_build_rechecks_tags_after_approval() {
+fn classic_build_rechecks_tags_before_forwarding() {
     let root = tempfile::tempdir().unwrap();
     let p = proxy(root.path());
     let engine = fake(root.path(), vec![(404, json!({})), clean_image()]);
-    let reply = held_upload(&p, "/build?t=app:x", b"tar", "Classic", "docker.io/library/app:x", true);
+    let reply = run(&p, "POST", "/build?t=app:x", b"tar");
     assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("foreign image name"));
     let requests = engine.join().unwrap();
     assert_eq!(requests.len(), 2);
@@ -868,7 +827,7 @@ fn native_platform_only_and_classic_intermediates_removed() {
         assert!(run(&p, "POST", path, body).contains("non-native image platform"));
     }
     let route = "/build?platform=linux%2Famd64&q=1&rm=0&forcerm=false";
-    assert!(held_upload(&p, route, b"tar", "Classic", "(untagged)", true).contains("done"));
+    assert!(run(&p, "POST", route, b"tar").contains("done"));
     let req = &server.join().unwrap()[3];
     for key in ["q=1", "rm=1", "forcerm=1", "platform=linux%2Famd64"] {
         assert!(req.contains(key))
@@ -982,5 +941,58 @@ fn no_subpath_into_management_data_while_work_is_shared() {
     for source in ["/guest/work", "/guest/work/project"] {
         let value = json!({"Image":"alpine","HostConfig":{"Binds":[format!("{source}:/app")]}});
         assert!(run(&p, "POST", "/containers/create", &serde_json::to_vec(&value).unwrap()).contains("isolated work volume"));
+    }
+}
+
+#[test]
+fn docker_py_early_reply_and_canonical_retry() {
+    for different in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let p = proxy(root.path());
+        let body = r#"{"Image":"i","HostConfig":{"Privileged":true,"NetworkMode":"none"}}"#;
+        let engine =
+            (!different).then(|| fake(root.path(), vec![clean_image(), (201, json!({"Id":"c".repeat(64)})), created(&"c".repeat(64))]));
+        thread::scope(|s| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let (controller, peer) = UnixStream::pair().unwrap();
+            let mut reader = BufReader::new(controller);
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            let control = &p.control;
+            s.spawn(move || control.serve(peer, uid).unwrap());
+            s.spawn(|| exchange(server, &p));
+            write!(client,"POST /v1.45/containers/create?name=workload&platform=linux%2Famd64 HTTP/1.1\r\nHost: local\r\nUser-Agent: docker-sdk-python/7.1.0\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+            let mut send = |command: Value| {
+                writeln!(reader.get_mut(), "{}", json!({"version":1,"command":command})).unwrap();
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            };
+            let start = std::time::Instant::now();
+            let id = loop {
+                let r = send(json!({"op":"list"}));
+                if r["held"]["waiting"] == true {
+                    break r["held"]["id"].clone();
+                }
+                assert!(start.elapsed().as_secs() < 3);
+                thread::sleep(std::time::Duration::from_millis(5));
+            };
+            p.control.advance(46);
+            client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            assert!(reply.contains("waiting for operator approval in the Luna window; retry the same command after they approve"));
+            assert_eq!(send(json!({"op":"list"}))["held"]["waiting"], false);
+            assert_eq!(send(json!({"op":"approve","id":id}))["accepted"], true);
+            let retry = r#" { "HostConfig":{"NetworkMode":"none","Privileged":true}, "Image":"i" } "#;
+            let retry = if different { retry.replace("\"i\"", "\"j\"") } else { retry.to_owned() };
+            let reply = run(&p, "POST", "/containers/create?platform=linux%2Famd64&name=workload", retry.as_bytes());
+            assert_eq!(reply.starts_with("HTTP/1.1 201"), !different, "{reply}");
+            assert_eq!(!send(json!({"op":"list"}))["held"].is_null(), different);
+            drop(reader);
+        });
+        if let Some(engine) = engine {
+            assert_eq!(engine.join().unwrap().len(), 3);
+        }
     }
 }

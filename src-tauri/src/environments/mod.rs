@@ -17,6 +17,7 @@ pub(crate) mod provision_test;
 pub(crate) mod seed;
 mod store;
 pub(crate) mod update;
+pub(crate) const PROXY_MARKER: &str = "LUNA_DOCKER_PROXY";
 pub(crate) use crate::core_volume::DRIVER_VOLUME as GUEST_VOLUME;
 pub(crate) use store::DIRECTORY;
 
@@ -53,6 +54,11 @@ impl EnvironmentName {
 
     pub(crate) fn as_str(&self) -> &str {
         &self.0
+    }
+
+    fn versioned(&self, role: &str) -> String {
+        let test = if cfg!(luna_test) { "-test" } else { "" };
+        format!("{}-{role}-v2{test}", self.0)
     }
 
     fn volume(&self) -> String {
@@ -95,6 +101,12 @@ pub(crate) struct EnvironmentRecord {
 }
 
 impl EnvironmentRecord {
+    fn mountpoint(&self) -> String {
+        format!("{VOLUME_PARENT}{}/_data", self.volume)
+    }
+
+    // The guest paths stay stable across Recreate. This keeps old absolute
+    // account paths valid and the longest core socket within sun_path.
     fn root(&self) -> String {
         format!("{VOLUME_PARENT}{}/_data", self.name.volume())
     }

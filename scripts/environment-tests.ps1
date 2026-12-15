@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('Provision', 'Image', 'Switch', 'Update', 'EndToEnd', 'ProviderProbe')][string]$Case,
     [switch]$Build,
     [switch]$Legacy,
+    [switch]$Recreate,
     [string]$WindowsExe = 'test-build/rm-luna-test.exe',
     [string]$LinuxCore = 'test-build/provision-artifacts/rm-luna-test-linux-x86_64',
     [string]$OpenSsl = 'openssl'
@@ -17,6 +18,8 @@ $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.Wind
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Use an ordinary Windows terminal' }
 if ($Legacy -and $Case -cne 'EndToEnd') { throw '-Legacy exercises the previous EndToEnd layout' }
 $Sidecar = $Case -ceq 'EndToEnd' -and !$Legacy
+if ($Recreate -and !$Sidecar) { throw '-Recreate requires EndToEnd with the proxy' }
+$version = if ($Sidecar) { 3 } else { 1 }
 if ($Build) {
     if ($Case -notin 'EndToEnd', 'ProviderProbe') { throw '-Build is for EndToEnd or ProviderProbe' }
     & "$PSScriptRoot/test-build.ps1"
@@ -43,10 +46,13 @@ $parent = '/var/lib/docker/volumes/'
 $tail = '/_data/luna/core/core-0000000000000000.sock'
 $maxName = 107 - $parent.Length - $tail.Length - $suffix.Length
 $name = ('p' + $nonce + ('x' * $maxName)).Substring(0, $maxName)
-$volume = "$name$suffix"
+$legacyVolume = "$name$suffix"
+$volume = if ($Sidecar) { "$name-luna-v2-test" } else { $legacyVolume }
+$workVolume = "$name-work-v2-test"
+$mountpoint = "$parent$volume/_data"
 $collision = "foreign-$($nonce.Substring(0, 12))"
 $foreign = "$collision$suffix"
-$root = "$parent$volume/_data"
+$root = "$parent$legacyVolume/_data"
 $image = "env-luna:provision-$nonce$suffix"
 $testLabel = 'io.github.nrubinmosin.luna.provision-test'
 $workloadOwner = 'io.github.nrubinmosin.luna.workload'
@@ -158,7 +164,7 @@ function Test-VolumeStamp($Metadata, [string]$Receipt) {
 
 function Checkpoint {
     $entry = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json -AsHashtable).entries |
-        Where-Object { $_.record.name -ceq $name }
+        Where-Object { $_.record.name -ceq $name -and $_.record.volume -ceq $volume }
     if (-not $entry -or $entry.record.id -cnotmatch '^[0-9a-f]{32}$' -or
         $entry.record.engineId -cne $engine -or $entry.record.volume -cne $volume) { throw 'Unexpected environment checkpoint' }
     $entry
@@ -178,6 +184,71 @@ function Assert-RemovalReceipt([string]$Receipt, [string]$Observed) {
     if ($Receipt -cnotmatch '^[0-9a-f]{64}$' -or $Observed -cne $Receipt) {
         throw 'No matching creation receipt; container left in place'
     }
+}
+
+function New-LegacyFixture {
+    # This child process alone predates the release switch.
+    $Sidecar = $false
+    $record = Driver @('create-signed', $name, "$version", $port)
+    $fill = @'
+cd "$1"
+umask 077
+mkdir -p luna/accounts/anthropic/recreate-fake work/nested
+chmod 0755 work/nested
+mkfifo home/recreate-fifo
+python3 -I -c 'import socket; socket.socket(socket.AF_UNIX).bind("home/S.gpg-agent")'
+touch luna/library/archived
+touch luna/accounts/anthropic/recreate-fake/template-receipt
+for f in home/recreate-home work/recreate-work luna/accounts/anthropic/recreate-fake/transcript; do
+    head -c 8192 /dev/urandom > "$f"
+    sha256sum "$f"
+done
+ln work/recreate-work home/hard-link
+ln -s ../work/recreate-work home/original-link
+ln -P home/original-link home/linked-link
+mkdir -p work/dates/child
+touch work/dates/child/item
+touch -d @1700000000.123456789 work/dates work/dates/child
+touch luna/not-carried
+'@
+    $hashes = Docker-Checked @('exec', '-u', 'agent', $record.containerId, '/bin/sh', '-ec', (ConvertTo-BashScript $fill), 'sh', $root)
+    Driver @('stop-idle', $record.id) | Out-Null
+    $workspace = Join-Path $stage "window/environment-$($record.id)"
+    New-Item -ItemType Directory -Path $workspace | Out-Null
+    $marker = Join-Path $workspace 'retained'
+    [IO.File]::WriteAllText($marker, $nonce)
+    @{ record = $record; hashes = $hashes; marker = $marker }
+}
+
+function Assert-Recreated {
+    $old = $previous.record
+    $archived = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries | Where-Object { $_.record.id -ceq $old.id }
+    $v = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $legacyVolume) | ConvertFrom-Json
+    if ($entry.record.id -ceq $old.id -or $archived.migration -cne 'Archive' -or
+        $v.Labels.$owner -cne $old.id -or !(Test-VolumeStamp $v $archived.volume_created) -or
+        [IO.File]::ReadAllText($previous.marker) -cne $nonce -or
+        (Docker-Checked @('container', 'ls', '-aq', '--filter', "id=$($old.containerId)"))) { throw 'Incorrect archive after Recreate' }
+    Guest @('/bin/sh', '-ec',
+        'cd "$1"; test ! -e luna/not-carried; test ! -e luna/library/archived; test ! -e home/recreate-fifo; test ! -e home/S.gpg-agent; test -f luna/accounts/anthropic/recreate-fake/template-receipt; rm luna/accounts/anthropic/recreate-fake/template-receipt; printf "%s\n" "$2" | sha256sum --strict -c -; rm -f luna/accounts/anthropic/recreate-fake/transcript; rmdir luna/accounts/anthropic/recreate-fake',
+        'sh', $root, $previous.hashes) | Out-Null
+    Guest @('/bin/sh', '-ec',
+        'cd "$1"; for link in home/original-link home/linked-link; do test "$(readlink "$link")" = ../work/recreate-work; done',
+        'sh', $root) | Out-Null
+    Guest @('python3', '-I', '-c',
+        'import os,sys; assert all(os.stat(sys.argv[1]+p).st_mtime_ns == 1700000000123456789 for p in ("/work/dates","/work/dates/child"))',
+        $root) | Out-Null
+    Record-Acceptance 'recreatedWorkHomeAccountsAndKeptArchive' $old.id
+    # The first snapshot has the archive name while Docker verification
+    # is still pending. Remove is enabled only on the checked row.
+    Expect-Drive 'environment state' '[(]archive[)].*?status: "Archived".*?removable: true' 90
+    Drive @("environment remove $name (archive)")
+    Expect-Drive 'dialogs' 'environment-remove up'
+    Drive @('environment-confirm yes')
+    Until 'archive removal' { (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -eq 1 } 60
+    if ((Test-Path -LiteralPath $previous.marker) -or (Docker-Checked @('volume', 'ls', '-q', '--filter', "name=^$legacyVolume$"))) {
+        throw 'Removing the archive left its volume or workspace'
+    }
+    Record-Acceptance 'archiveRemoved'
 }
 
 function Invoke-Switch {
@@ -264,9 +335,62 @@ function Invoke-Switch {
         }
         Drive @('panel settings')
         Expect-Drive 'environment state' 'environment Some.*available: true, can_create: true.*\) Up error None'
-        if ($Case -cne 'Update') { Drive @("environment create $name") }
+        if ($Recreate) {
+            Expect-Drive 'environment state' 'Recreate to continue'
+            $cut = Join-Path $assetDir 'update-fault.txt'
+            # A stopped client can still restart with these credentials.
+            $pin = Docker-Checked @('container', 'create', '--pull', 'never', '--network', 'none',
+                '--label', 'luna.test=w13b2', '--label', "luna.test.run=$nonce", '--name', "pin-$nonce",
+                '--mount', "type=volume,source=$legacyVolume,target=/old,readonly,volume-nocopy", $imageId)
+            try {
+                Drive @('panel close', 'panel settings')
+                Expect-Drive 'environment state' "pin-$nonce" 90
+                Drive @("environment recreate $name")
+                Expect-Drive 'dialogs' 'environment-remove up'
+                Drive @('environment-confirm yes')
+                Expect-Drive 'dialogs' 'environment-remove up'
+                Drive @('dialog none')
+                Expect-Drive 'dialogs' 'no dialog up'
+                Record-Acceptance 'blockedWhileOldWorkloadExists'
+            } finally {
+                $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $pin) | ConvertFrom-Json
+                Assert-RemovalReceipt $pin $c.Id
+                if ($c.Config.Labels.'luna.test.run' -cne $nonce -or $c.State.Running) { throw 'Volume user fixture changed' }
+                Docker-Checked @('container', 'rm', $pin) | Out-Null
+            }
+            Drive @('panel close', 'panel settings')
+            Expect-Drive 'environment state' 'blockers: None, status: "Recreate to continue"' 90
+            [IO.File]::WriteAllText($cut, 'before-work-receipt')
+            foreach ($round in 1, 2) {
+                Drive @("environment recreate $name")
+                Expect-Drive 'dialogs' 'environment-remove up'
+                Drive @('environment-confirm yes')
+                if ($round -eq 1) {
+                    Expect-Drive 'environment state' 'Review before Recreate.*S.gpg-agent' 90
+                    Expect-Drive 'environment state' 'status: "Recreate to continue".*Review before Recreate.*hard link' 90
+                }
+            }
+            Expect-Drive 'environment state' 'Interrupted at the before-work-receipt checkpoint' 120
+            [IO.File]::WriteAllText($cut, '')
+            # The work volume exists without its receipt. A different
+            # release can discard this copy and resume from the archive.
+            Expect-Drive 'environment state' 'IncompleteCopy.*?removable: true' 90
+            Drive @("environment remove $name")
+            Expect-Drive 'dialogs' 'environment-remove up'
+            Drive @('environment-confirm yes')
+            Until 'discarded replacement' { (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -eq 1 } 60
+            Expect-Drive 'environment state' 'archive_ready: true' 90
+            foreach ($round in 1, 2) {
+                Drive @("environment recreate $name (archive)")
+                Expect-Drive 'dialogs' 'environment-remove up'
+                Drive @('environment-confirm yes')
+                if ($round -eq 1) { Expect-Drive 'environment state' 'archive_ready: true.*Review before Recreate.*recreate-fifo' 90 }
+            }
+            Record-Acceptance 'resumedRecreateFromArchive'
+        } elseif ($Case -cne 'Update') { Drive @("environment create $name") }
         Until 'Settings-created environment' {
             if (-not (Test-Path -LiteralPath $registry)) { return $false }
+            if ($Recreate -and !((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries | Where-Object { $_.record.volume -ceq $volume })) { return $false }
             (Checkpoint).ready
         } 180
         $entry = Checkpoint
@@ -276,6 +400,7 @@ function Invoke-Switch {
         if ($Case -in 'EndToEnd', 'ProviderProbe') {
             . "$PSScriptRoot/environment-acceptance.ps1"
             Assert-AcceptanceMount $entry
+            if ($Recreate) { Assert-Recreated }
             Guest @('/usr/bin/touch', "$root/luna/acceptance-fixture") | Out-Null
         }
         if ($Case -ceq 'ProviderProbe') {
@@ -381,7 +506,7 @@ function Invoke-Switch {
             if ($replacement.Name -cne "/$volume") { throw 'Replacement did not restore the canonical container name' }
             $vol = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $volume) | ConvertFrom-Json
             if ($after -ceq $id -or $updated.record.id -cne $entry.record.id -or !(Test-VolumeStamp $vol $entry.volume_created) -or
-                $vol.Labels.$owner -cne $entry.record.id -or $vol.Mountpoint -cne $root -or
+                $vol.Labels.$owner -cne $entry.record.id -or $vol.Mountpoint -cne $mountpoint -or
                 (Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$id"))) {
                 throw 'Replacement did not preserve the environment and volume identity or retire the original container'
             }
@@ -728,13 +853,18 @@ http:
                 if ($builtImage.Id -cne $builtId -or $builtImage.Config.Labels.$testLabel -cne $nonce) { throw 'Signed fixture image identity changed' }
                 Docker-Checked @('image', 'rm', '--no-prune', $builtId) | Out-Null
             }
-            $original = Driver @('signed-update-fixture', $digest, 'env-v1')
-            $next = Driver @('signed-update-fixture', $updateDigest, 'env-v2')
+            $original = Driver @('signed-update-fixture', $digest, "env-v$version")
+            $next = Driver @('signed-update-fixture', $updateDigest, "env-v$($version+1)")
             if ($original.key -cne $next.key) { throw 'The signed test fixtures do not use the same test key' }
             $original.envelope | ConvertTo-Json -Compress | Set-Content -LiteralPath $fixture -Encoding utf8NoBOM
             $next.envelope | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $assetDir 'update-fixture.json') -Encoding utf8NoBOM
             [IO.File]::WriteAllText($key, $original.key)
-            [IO.File]::WriteAllText((Join-Path $assetDir 'update-version.txt'), 'env-v2')
+            [IO.File]::WriteAllText((Join-Path $assetDir 'update-version.txt'), "env-v$($version+1)")
+            if ($Recreate) {
+                $previous = New-LegacyFixture
+                Driver @('start', $previous.record.id) -Refused 'Recreate to continue' | Out-Null
+                Record-Acceptance 'legacyStartRefused'
+            }
             if ($Case -ceq 'Update') { $null = Driver @('create-signed', $name, '1', $port) }
             Invoke-Switch
             return
