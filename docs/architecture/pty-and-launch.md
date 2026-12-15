@@ -424,8 +424,10 @@ configuration writes.
   `-c tui.terminal_title=["thread-id"]` and reads OSC 0/2 off the output
   ([providers](providers.md#reading-a-codex-session)).
 - The composer and draft are read off the screen (`pty::read_composer`): the
-  cursor stands at the caret in both CLIs; Claude Code's `❯` between two rules,
-  Codex's `›` down to the first blank row, its placeholder left out.
+  cursor stands at the caret in both CLIs. Claude Code's `❯` and Codex's
+  `›` sit between rules. Older Codex draws a blank row below the composer
+  instead. For draft checks alone, the two rules also identify the Codex
+  composer when the cursor is hidden or elsewhere.
 
 ## Invariants
 

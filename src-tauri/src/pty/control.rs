@@ -1536,7 +1536,6 @@ pub(super) mod tests {
             modes: Arc::new(Mutex::new(super::super::screen::Modes::default())),
             sent: Arc::default(),
             alive,
-            last_output_ms: Arc::new(AtomicU64::new(now_ms())),
             pid: None,
             cwd: cwd.to_string(),
             spawned_at_ms: now_ms() as u128,
@@ -1551,7 +1550,7 @@ pub(super) mod tests {
             size: Arc::new(Mutex::new((30, 100))),
             typed_ms: Arc::new(AtomicU64::new(0)),
             draft: Arc::new(AtomicU64::new(0)),
-            draft_seen: Arc::new(Mutex::new((0, false))),
+            unreadable_draft: None,
             held_keys: Arc::new(Mutex::new(None)),
             stashing: Arc::new(AtomicBool::new(false)),
             removing: Arc::new(AtomicBool::new(false)),
@@ -2510,6 +2509,67 @@ pub(super) mod tests {
         assert!(end.wait(Duration::ZERO), "through all the same");
     }
 
+    #[test]
+    fn only_a_count_left_unconfirmed_through_an_idle_window_expires() {
+        let id = "dr-codex-unreadable";
+        let terminal = notice_terminal(id, Provider::Codex, true);
+        terminal.show_output("\x1b[?25l");
+        let has = |at| manager().has_draft_at(id, at);
+        assert!(has(30_000));
+        assert!(has(49_999));
+        crate::activity::count_at_least(id, 2);
+        assert!(has(50_000), "a new turn gets its own window");
+        terminal.typed_at(65_000);
+        assert!(has(70_000), "editing back to the same length starts over");
+        terminal.show_output("still no composer");
+        assert!(has(89_999));
+        assert!(!has(90_000), "unrelated output cannot extend the wait");
+        assert_eq!(manager().draft_count(id), 0);
+
+        let claude = "dr-claude-unreadable";
+        let _terminal = notice_terminal(claude, Provider::Claude, true);
+        assert!(manager().has_draft_at(claude, 30_000));
+        assert!(manager().has_draft_at(claude, 90_000));
+    }
+
+    #[test]
+    fn a_readable_draft_still_holds_at_the_recheck() {
+        let id = "dr-codex-typed";
+        let terminal = notice_terminal(id, Provider::Codex, false);
+        write_session(id.into(), "draft".into(), None).unwrap();
+        let now = now_ms();
+        assert!(manager().has_draft_at(id, now));
+        assert!(manager().has_draft_at(id, now + 2_000));
+        terminal.show_output("\x1b[5;1H──────\x1b[6;1H› draft\x1b[7;1H──────\x1b[6;8H");
+        assert!(manager().has_draft_at(id, now + 22_000));
+        terminal.show_output("\x1b[?25l");
+        assert!(manager().has_draft_at(id, now + 23_000));
+        assert!(manager().has_draft_at(id, now + 90_000));
+        assert_eq!(manager().draft_count(id), 5);
+        write_session(id.into(), "\x17".into(), None).unwrap();
+        assert_eq!(manager().draft_count(id), 5, "Ctrl+W deletes a word the keys cannot count");
+        terminal.show_output("\x1b[6;1H\x1b[K› \x1b[2mAsk Codex to do anything\x1b[0m\x1b[6;3H");
+        assert!(!manager().has_draft_at(id, now + 91_000));
+        assert_eq!(manager().draft_count(id), 0);
+    }
+
+    #[test]
+    fn esc_esc_clears_a_claude_draft_between_the_rules() {
+        let id = "dr-claude-esc";
+        let terminal = notice_terminal(id, Provider::Claude, false);
+        write_session(id.into(), "draft191".into(), None).unwrap();
+        let now = now_ms();
+        terminal.show_output("\x1b[27;1H──────\x1b[28;1H❯ draft191\x1b[29;1H──────\x1b[28;11H");
+        write_session(id.into(), "\x1b".into(), None).unwrap();
+        terminal.show_output("\x1b[26;81Hesc again to clear\x1b[28;11H");
+        assert!(manager().has_draft_at(id, now + 2_000));
+        write_session(id.into(), "\x1b".into(), None).unwrap();
+        assert_eq!(manager().draft_count(id), 8);
+        terminal.show_output("\x1b[26;1H\x1b[K\x1b[28;1H\x1b[K❯ \x1b[2mTry \"how does <filepath> work?\"\x1b[m\x1b[28;3H");
+        assert!(!manager().has_draft_at(id, now + 3_000));
+        assert_eq!(manager().draft_count(id), 0);
+    }
+
     /// A Codex composer holding a line recalled from history (Up, Ctrl+R) is a
     /// draft though no key was typed in it; an empty one, its placeholder
     /// dim, is none. Claude Code's is asked only on the keys' word.
@@ -2529,7 +2589,6 @@ pub(super) mod tests {
             let mut scrollback = s.scrollback.lock().unwrap_or_else(|e| e.into_inner());
             scrollback.bytes.extend(screen.as_bytes());
             scrollback.written += screen.len() as u64;
-            s.last_output_ms.fetch_add(1, Ordering::Relaxed);
         };
         // Nothing typed, an empty composer with its placeholder.
         show(Provider::Codex, "\x1b[2mAsk Codex to do anything\x1b[22m");

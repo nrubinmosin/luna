@@ -272,9 +272,6 @@ struct Session {
     /// backlog a pane that attaches is given.
     sent: Arc<Mutex<Sent>>,
     alive: Arc<AtomicBool>,
-    /// When the child last wrote anything: the key the drawn screen is cached
-    /// by (screen.rs). Nothing judges whether the session works by it.
-    last_output_ms: Arc<AtomicU64>,
     pid: Option<u32>,
     cwd: String,
     /// On the wall clock, taken just before the process was spawned.
@@ -307,9 +304,8 @@ struct Session {
     /// keys tell (see `draft_after`): a notice typed on top of a draft would
     /// go out with it.
     draft: Arc<AtomicU64>,
-    /// The screen's word on the draft, for the keys and output it was read
-    /// at (see `has_draft`): reading it draws the screen.
-    draft_seen: Arc<Mutex<(u64, bool)>>,
+    /// An idle Codex chat whose draft only the keys can vouch for.
+    unreadable_draft: Option<screen::UnreadableDraft>,
     /// A person's keys, kept back while Luna types into the composer around
     /// their draft (see `hold_keys`); None the rest of the time.
     held_keys: Arc<Mutex<Option<Vec<String>>>>,

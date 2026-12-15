@@ -829,8 +829,11 @@ turn, stopped on a prompt (once per stop) or exited.
   `terminal_reply`, anything else so marked going as keys); once keys settle
   (1.5 s) `has_draft` reads the composer off the screen (`pty::read_composer`);
   for a Codex chat it reads it with no keys counted too, as Up and Ctrl+R
-  recall a line of history into the composer without a key typed there. In
-  Claude Code a real draft is put
+  recall a line of history into the composer without a key typed there.
+  If Codex's composer cannot be read, Luna checks again as it tries delivery
+  or refreshes the row. After 20 seconds between turns with the same count
+  and no typing or readable composer, it drops the count. A readable draft
+  has no timeout. In Claude Code a real draft is put
   aside (`stash_and_type`: Ctrl+S, text, Enter; the draft coming back, its
   "draft restored" toast, is the sign the text went), unless a stash is
   already shown (`› stashed`, `draft stashed` from Claude Code 2.1.330): the
