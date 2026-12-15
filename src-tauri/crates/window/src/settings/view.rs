@@ -51,6 +51,7 @@ pub struct SettingsPanel {
     pub helpers: Option<HelperSettings>,
     pub trusted: Option<Vec<String>>,
     /// Claude Code's copy-on-select: `off`, `on` or `account`.
+    pub trust_codex_hooks: Option<bool>,
     pub copy_on_select: Option<String>,
     pub clis: [CliState; 2],
     /// Why the last change of a setting failed, by the page it is on.
@@ -135,6 +136,7 @@ impl SettingsPanel {
             version: None,
             helpers: None,
             trusted: None,
+            trust_codex_hooks: None,
             copy_on_select: None,
             clis: Default::default(),
             error: None,
@@ -269,9 +271,11 @@ impl SettingsPanel {
         let scope = Attachment::capture(&self.models.host);
         self.helpers = None;
         self.trusted = None;
+        self.trust_codex_hooks = None;
         self.copy_on_select = None;
         self.call_on(&scope, Page::Agents, cmd::HELPER_SETTINGS, json!({}), cx, |v, h: HelperSettings, _| v.helpers = Some(h));
         self.call_on(&scope, Page::Agents, cmd::CODEX_TRUSTED_ROOTS, json!({}), cx, |v, r: Vec<String>, _| v.trusted = Some(r));
+        self.call_on(&scope, Page::Agents, cmd::TRUST_CODEX_HOOKS, json!({}), cx, |v, on: bool, _| v.trust_codex_hooks = Some(on));
         self.call_on(&scope, Page::Chats, cmd::COPY_ON_SELECT, json!({}), cx, |v, c: String, _| v.copy_on_select = Some(c));
         for p in Provider::ALL {
             self.refresh_cli_on(&scope, p, cx);
@@ -699,6 +703,10 @@ impl SettingsPanel {
         self.call_on(scope, Page::Agents, cmd::SET_CODEX_TRUSTED_ROOTS, json!({ "roots": roots }), cx, |v, r: Vec<String>, _| {
             v.trusted = Some(r)
         });
+    }
+
+    pub fn set_trust_codex_hooks(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.call(Page::Agents, cmd::SET_TRUST_CODEX_HOOKS, json!({ "on": on }), cx, |v, on: bool, _| v.trust_codex_hooks = Some(on));
     }
 
     pub fn set_copy_on_select(&mut self, value: &str, cx: &mut Context<Self>) {
@@ -1403,6 +1411,24 @@ impl SettingsPanel {
                 compaction,
             ))
             .child(group(p, "Trusted folders"))
+            .child(ui::setting_row(
+                "settings-trust-codex-hooks-row",
+                p,
+                tips,
+                "Trust hooks in trusted Codex folders",
+                "New and edited hooks can run outside the sandbox without review on the next start or resume.",
+                ui::switch(
+                    "settings-trust-codex-hooks",
+                    p,
+                    self.trust_codex_hooks.unwrap_or_default(),
+                    self.trust_codex_hooks.is_some(),
+                    self.act(cx, |v, _, cx| {
+                        if let Some(on) = v.trust_codex_hooks {
+                            v.set_trust_codex_hooks(!on, cx);
+                        }
+                    }),
+                ),
+            ))
             .child(ui::setting_row(
                 "settings-trusted-row",
                 p,

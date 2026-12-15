@@ -194,6 +194,8 @@ pub fn answer_all(host: &FakeHost) {
     });
     host.answer(cmd::CODEX_TRUSTED_ROOTS, json!(["E:\\Projects"]));
     host.answer(cmd::SET_CODEX_TRUSTED_ROOTS, json!(["E:\\Projects", "D:\\work"]));
+    host.answer(cmd::TRUST_CODEX_HOOKS, json!(true));
+    host.respond(cmd::SET_TRUST_CODEX_HOOKS, |args| args["on"].clone());
     host.answer(cmd::COPY_ON_SELECT, json!("off"));
     host.respond(cmd::SET_COPY_ON_SELECT, |args| args["value"].clone());
     // Claude Code keeps a version to go back to; Codex's is one Luna turned away.

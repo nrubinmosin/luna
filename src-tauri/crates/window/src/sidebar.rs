@@ -41,7 +41,7 @@ pub(crate) fn layout_width(pinned: bool) -> f32 {
 fn chat_tip(chat: &Chat, live: &Live) -> Vec<SharedString> {
     let title = if chat.account.is_empty() { chat.name.clone() } else { format!("{} · {}", chat.name, chat.account) };
     let mut lines = vec![title.into()];
-    lines.extend(live.draft_tag().map(SharedString::from));
+    lines.extend(live.draft_tip());
     lines
 }
 
@@ -420,7 +420,7 @@ impl Sidebar {
             Some(r) => div().selector(|| "rename-input".into()).flex_1().min_w_0().child(Input::new(&r.input).h(u(18.))),
             None => div().flex_1().min_w_0().truncate().child(SharedString::from(chat.name.clone())),
         };
-        let draft = live.draft_tag();
+        let draft = live.row_draft_tag();
         let lines = chat_tip(chat, &live);
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let measure = {
@@ -513,7 +513,10 @@ impl Sidebar {
             .child(measure)
             .child(bead(p, status, cx))
             .child(name)
-            .children(draft.map(|tag| badge(p, Some(p.attention), div().max_w(u(60.)).truncate().child(tag))))
+            .children(draft.map(|tag| {
+                let width = if live.prompt_hidden { 78. } else { 60. };
+                badge(p, Some(p.attention), div().max_w(u(width)).truncate().child(tag))
+            }))
             .children(shown_as.map(|n| badge(p, on_screen.then_some(p.info), n.to_string())))
             .when(actions, |row| {
                 row.child(self.row_action(p, RowAction::Rename, &place, active, cx)).child(self.row_action(
@@ -980,6 +983,10 @@ mod tests {
         let title = format!("{} · {}", chat.name, chat.account);
         let live = Live { draft: true, ..Default::default() };
         assert_eq!(super::chat_tip(&chat, &live), [SharedString::from(title.clone()), "draft".into()]);
+        let hidden = Live { held: 2, prompt_hidden: true, ..Default::default() };
+        let tip = super::chat_tip(&chat, &hidden);
+        assert_eq!(tip[1].as_ref(), "2 held · prompt not visible");
+        assert!(tip[2].contains("press Esc"));
         assert_eq!(super::session_hint(&chat).as_deref(), Some("#0d6f1c"));
         chat.session_id = None;
         assert_eq!(super::chat_tip(&chat, &Live::default()), [SharedString::from(title)]);

@@ -384,8 +384,10 @@ fn window_meta(probe: &Probe) -> Option<SessionMeta> {
     let id = &probe.id;
     let life = crate::activity::life(id);
     let mut m = with_life(meta_from_disk(probe), life.as_ref())?;
-    m.draft = manager().has_draft(id);
+    let draft = manager().has_draft_at(id, super::now_ms());
+    m.draft = draft == Some(true);
     m.held = crate::agents::held_count(id);
+    m.prompt_hidden = m.held > 0 && probe.provider == Provider::Codex && draft.is_none();
     m.limit = crate::activity::limit_of(id);
     if let Some((tokens, window)) = m.context_tokens.zip(m.context_window) {
         let launch = probe.compaction_launch(m.cwd.clone());

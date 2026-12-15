@@ -104,8 +104,7 @@ fn room_for(held: &[Held], id: &str, text: &str) -> Result<(), usize> {
     Ok(())
 }
 
-/// What Luna holds for a chat: sends waiting to go into it, and notices a
-/// draft in it keeps back. For the chat row.
+/// Sends and notices waiting for the chat's composer, for the chat row.
 pub fn held_count(id: &str) -> usize {
     let r = reg().lock().unwrap_or_else(|e| e.into_inner());
     r.held.iter().filter(|h| h.id == id).count() + r.notices_held.get(id).copied().unwrap_or(0)

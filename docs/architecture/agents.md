@@ -297,8 +297,11 @@ without a grant. Each skipped handler has an event, a command and a
 `luna_session_get` settings reflects the latest launch. For
 `folder outside codexTrustedRoots`, start the helper in a folder inside
 a trusted root. For `.codex directory outside codexTrustedRoots`, check
-the hook source in the main checkout. The other reasons are
-`project layer not trusted by Codex`, `hook launch state exceeds 8192 bytes`,
+the hook source in the main checkout. Luna refreshes grants under trusted
+roots and in account-trusted projects at each start by default. Skips
+include `project layer not trusted by Codex` and `hook launch state exceeds
+8192 bytes`. With **Trust hooks in trusted Codex folders** off, the
+original grants under Settings roots limit later starts. Other reasons are
 `added after the session started` and `changed since the session started`.
 When the initial size omissions exceeded the pin's record, an unknown
 handler gets `not granted at session start (launch state limit reached)`.
@@ -829,8 +832,11 @@ turn, stopped on a prompt (once per stop) or exited.
   `terminal_reply`, anything else so marked going as keys); once keys settle
   (1.5 s) `has_draft` reads the composer off the screen (`pty::read_composer`);
   for a Codex chat it reads it with no keys counted too, as Up and Ctrl+R
-  recall a line of history into the composer without a key typed there. In
-  Claude Code a real draft is put
+  recall a line of history into the composer without a key typed there.
+  A Codex overlay or incomplete repaint can hide a draft. Luna keeps any
+  key count until the composer is readable and checks again on every
+  delivery attempt and row refresh. Even with no count, a send or notice
+  waits for a visibly empty composer. In Claude Code a real draft is put
   aside (`stash_and_type`: Ctrl+S, text, Enter; the draft coming back, its
   "draft restored" toast, is the sign the text went), unless a stash is
   already shown (`› stashed`, `draft stashed` from Claude Code 2.1.330): the
@@ -842,8 +848,10 @@ turn, stopped on a prompt (once per stop) or exited.
   history search's next match; `puts_draft_aside`), and a draft cut out of its
   composer by other keys does not come back with its pastes and images: so a
   notice or send is never typed over it. The text is held (`Registry::held`, `deliver_held`, `held: true`), as is
-  a send into a chat typed in within 5 s. `sessions_meta` carries `draft` and `held` for
-  the row tag and the pane balloon.
+  a send into a chat typed in within 5 s. For an otherwise idle Codex chat
+  with no clear prompt, the notifier counts the lines it would deliver
+  without sending them or settling the debt. `sessions_meta` carries `draft`,
+  `held` and `promptHidden` for the row tag and the pane balloon.
 - Terminals are the person's chats only: what types into one is a notice to a
   chat with tools, a `luna_session_send` with `scope: "all"`, or an answer to a question
   its model asked. Nothing presses a key for an agent there.

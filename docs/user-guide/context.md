@@ -35,8 +35,8 @@ With default settings:
 | Session | Every request | Once | Per event |
 | --- | --- | --- | --- |
 | Chat without **Luna tools** | 0 | 0 | 0 |
-| Chat with **Luna tools** | ~2,530 on This PC including two Library tools, ~2,390 in a guest with 16 tools | 0 | notices of the sessions it started or wrote to; guide topics it reads |
-| Lead | ~2,550 on This PC with 16 tools, ~2,410 in a guest with 14, including instructions and its role text | the note after its task, ~42 (Codex: after every task) | the same as a chat |
+| Chat with **Luna tools** | ~2,540 on This PC including two Library tools, ~2,400 in a guest with 16 tools | 0 | notices of the sessions it started or wrote to; guide topics it reads |
+| Lead | ~2,560 on This PC with 16 tools, ~2,420 in a guest with 14, including instructions and its role text | the note after its task, ~42 (Codex: after every task) | the same as a chat |
 | Helper | ~210: its role text | the note after its task, ~42 (Codex: after every task) | 0 |
 
 Added to these where you turn them on: a role text you made longer goes with
@@ -59,7 +59,7 @@ with **Luna tools** ticked (off by default), a lead (a helper spawned with
 | Text | Who | When, where | ~Tokens | Change or turn off |
 | --- | --- | --- | --- | --- |
 | Instructions: what Luna is, how a spawn and its notice go, where the guide is | chats with Luna tools, leads; Claude Code and Codex | every request: Claude Code puts a server's instructions in its system prompt; whether Codex shows them to its model was not checked | 153 | the **Luna tools** box; a spawn's `tools`. The text: not editable yet (below) |
-| Tool descriptions and their schemas: 16 shared tools for a chat and 14 for a lead, which is not offered `luna_notification_send` and `luna_power_set` (only a chat may call them) nor told of `scope` (it reaches only the sessions under it) | the same | every request. Claude Code: Luna asks it to keep its tools loaded, not behind its tool search, but for the six a session seldom calls (`luna_run_list`, `luna_account_list`, `luna_account_get`, `luna_guide_get`, `luna_notification_send`, `luna_power_set`), which wait there until the model looks one up. The two additional Library tools on This PC are also deferred. Codex: whether it defers any is its own choice | 2,378 for a chat and 1,994 for a lead on This PC. In a guest, 2,240 and 1,855. The estimate includes every schema listed, the deferred ones included, though Claude Code loads a deferred tool's schema only when its tool search finds it | the same. The text is the tools' contract with the model |
+| Tool descriptions and their schemas: 16 shared tools for a chat and 14 for a lead, which is not offered `luna_notification_send` and `luna_power_set` (only a chat may call them) nor told of `scope` (it reaches only the sessions under it) | the same | every request. Claude Code: Luna asks it to keep its tools loaded, not behind its tool search, but for the six a session seldom calls (`luna_run_list`, `luna_account_list`, `luna_account_get`, `luna_guide_get`, `luna_notification_send`, `luna_power_set`), which wait there until the model looks one up. The two additional Library tools on This PC are also deferred. Codex: whether it defers any is its own choice | 2,384 for a chat and 2,000 for a lead on This PC. In a guest, 2,246 and 1,861. The estimate includes every schema listed, the deferred ones included, though Claude Code loads a deferred tool's schema only when its tool search finds it | the same. The text is the tools' contract with the model |
 | `luna_guide_get` answers | whoever asks; a lead's index and sections leave out the two tools it is not offered | per call, as a tool result; nothing asks a session to read any | the index ~135 on This PC and ~121 in guests, a topic's section about 260 to 1,370 ([Measured sizes](#measured-sizes)) | read only when the model asks |
 | Tool results | the caller | per call | as large as what was asked: a message read is cut at 60,000 characters (~15,000 tokens); a wait or report gives the report and a count of the rest | the call's own arguments (`last`, `reply`, `since`) |
 
@@ -168,10 +168,10 @@ included. Checked by `context_page.rs`.
 | Text | Characters | ~Tokens |
 | --- | ---: | ---: |
 | `instructions` | 613 | 153 |
-| `tools` | 9,513 | 2,378 |
-| `tools-lead` | 7,975 | 1,994 |
-| `per-request-chat` | 10,126 | 2,532 |
-| `per-request-lead` | 10,199 | 2,550 |
+| `tools` | 9,536 | 2,384 |
+| `tools-lead` | 7,998 | 2,000 |
+| `per-request-chat` | 10,149 | 2,537 |
+| `per-request-lead` | 10,222 | 2,556 |
 | `per-request-helper` | 919 | 230 |
 | `role-lead` | 1,611 | 403 |
 | `role-helper` | 919 | 230 |

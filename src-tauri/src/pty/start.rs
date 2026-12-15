@@ -1015,8 +1015,7 @@ pub async fn ensure_codex_session(
             settings["worktree"] = serde_json::json!(true);
         }
         let saved_cwd = resume.as_deref().map(|thread| crate::codex::session::thread_cwd(&account_path, thread));
-        // A rollout from before Luna kept the declaration grants starts with
-        // an empty ceiling. Only a new session can discover its initial grants.
+        // With automatic trust off, older rollouts have no initial grants.
         let pinned = crate::agents::codex_chat_project_hooks(&id).or_else(|| resume.as_ref().map(|_| Default::default()));
         let project_hooks = crate::codex::project_hooks::for_chat(
             &account_path,
