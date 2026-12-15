@@ -53,6 +53,7 @@ const HELLO_MAX: usize = 4096;
 /// close if it falls behind.
 struct Window {
     id: u64,
+    native: bool,
     tx: Outbox,
     stream: Stream,
 }
@@ -364,6 +365,7 @@ fn leave_telling(reason: &str, tell: &dyn Fn(usize)) -> ! {
         // Model lookups now borrow their account on the core. Give the CLI
         // its cleanup grace before ending the process, alongside PTY shutdown.
         s.spawn(crate::claude::models::wait_for_asks);
+        s.spawn(coordinator::retire_sidecars);
         wind_down(crate::agents::Stop::Leaving);
         see_removals_out(tell);
     });
@@ -510,6 +512,24 @@ fn keep_full_speed() {
 #[cfg(not(windows))]
 fn keep_full_speed() {}
 
+/// A held request belongs to exactly one same-build native UI pipe.
+pub(crate) fn approval_window() -> Option<u64> {
+    WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|w| w.native).map(|w| w.id)
+}
+
+pub(crate) fn held_request(id: u64, payload: serde_json::Value) -> bool {
+    let Ok(frame) = ipc::encode(ipc::EVENT, &Event { event: "docker-proxy://held".into(), payload }) else { return false };
+    let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(i) = windows.iter().position(|w| w.native && w.id == id) else { return false };
+    if windows[i].tx.try_send(frame).is_ok() {
+        return true;
+    }
+    // Losing a cancellation would strand the dialog. Invalidate this
+    // attachment just as broadcast does for a stalled reader.
+    windows.remove(i).stream.shutdown();
+    false
+}
+
 /// The core's `emit::to_ui`: the event goes into every window's queue. A
 /// window whose queue is full has stopped reading; it is let go rather than
 /// waited for.
@@ -633,6 +653,7 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
 
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let coordinator = coordinator::Connection::admitted(&hello, window.is_some()).map(|c| c.on_window(id));
     // One let in only to stop the core hears none of its events either.
     if is_window && !stop_only {
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
@@ -640,11 +661,11 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
         for frame in HELD.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             let _ = tx.try_send(frame);
         }
-        windows.push(Window { id, tx: tx.clone(), stream: stream.try_clone()? });
+        windows.push(Window { id, native: coordinator.is_some(), tx: tx.clone(), stream: stream.try_clone()? });
     }
     let replies = Replies { tx, stream: Arc::new(stream.try_clone()?) };
     let newer = crate::agents::newer_build(hello.fingerprint.as_deref(), hello.version.as_deref());
-    let caller = Caller { process: caller, window, newer, coordinator: coordinator::Connection::admitted(&hello, window.is_some()) };
+    let caller = Caller { process: caller, window, newer, coordinator };
     let result = requests(&mut stream, &replies, started, stop_only, &caller);
     if let Some(connection) = &caller.coordinator {
         connection.disconnect();

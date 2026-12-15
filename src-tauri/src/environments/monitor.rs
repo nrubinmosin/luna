@@ -30,6 +30,7 @@ struct Worker {
 
 #[derive(Default)]
 struct Target {
+    proxy: Option<super::approvals::Watch>,
     receipt: Vec<u8>,
     report: Arc<Mutex<Observation>>,
     worker: Option<Worker>,
@@ -47,6 +48,7 @@ enum Command {
 #[derive(Default)]
 struct Observation {
     connected: bool,
+    stopped: bool,
     valid_after: Option<Instant>,
     idle_until: Option<Instant>,
     reason: Option<&'static str>,
@@ -56,6 +58,7 @@ struct Observation {
 impl Observation {
     fn disconnected(&mut self) {
         self.idle_until = None;
+        self.stopped = false;
         self.delivery.disconnect();
     }
 
@@ -82,7 +85,7 @@ impl Observation {
     }
 
     fn fresh_idle(&self) -> bool {
-        self.idle_until.is_some_and(|until| Instant::now() < until)
+        self.stopped || self.idle_until.is_some_and(|until| Instant::now() < until)
     }
 
     fn set(&mut self, id: &EnvironmentId, started: Instant, idle_for: Option<Duration>, reason: Option<&'static str>) {
@@ -161,6 +164,12 @@ impl Fleet {
                 .remove(&id)
                 .filter(|target| target.receipt == receipt)
                 .unwrap_or_else(|| Target { receipt, ..Target::default() });
+            let connected = target.report().connected;
+            if !connected {
+                target.proxy = None;
+            } else if target.proxy.as_ref().is_none_or(|w| w.finished()) {
+                target.proxy = super::approvals::watch(&entry);
+            }
             let report = Arc::clone(&target.report);
             target.supervise(&id, || {
                 let (commands, rx) = mpsc::channel();
@@ -220,12 +229,41 @@ pub(super) fn refresh() {
     }
 }
 
+#[cfg(not(test))]
+pub(super) fn shutdown() {
+    // Drop the approval pipes only after the control endpoint has had
+    // a chance to return an explicit denial to any waiting clients.
+    let root = crate::paths::data_dir();
+    if FLEET.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        return;
+    }
+    let Ok(entries) = Store::monitored(&root) else { return };
+    use super::driver::sidecar;
+    std::thread::scope(|scope| {
+        for entry in entries.iter().filter(|e| sidecar::recorded(e)) {
+            let path = &root;
+            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                if sidecar::shutdown(path, entry).is_err() {
+                    crate::log::warn("core", &format!("Docker proxy shutdown not confirmed for {}", entry.record.id.as_str()));
+                }
+            });
+        }
+    });
+    *FLEET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 pub(super) fn held() -> bool {
     FLEET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(Fleet::holds)
 }
 
 pub(super) fn reason(id: &EnvironmentId) -> Option<&'static str> {
-    FLEET.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.targets.get(id)?.report().reason
+    let fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
+    let target = fleet.as_ref()?.targets.get(id)?;
+    let reason = target.report().reason;
+    reason.or_else(|| {
+        (target.report().connected && target.proxy.as_ref().is_some_and(|p| p.offline()))
+            .then_some("Docker proxy unavailable. Luna will retry.")
+    })
 }
 
 pub(super) fn wind_down(id: &EnvironmentId) -> Result<(), String> {
@@ -467,10 +505,10 @@ pub(super) fn delivery(id: &EnvironmentId) -> Delivery {
     delivery
 }
 
-fn poll(entry: &Entry, link: &mut Option<Link>, delivery: &mut Delivery) -> Result<bool, ObserveError> {
+fn poll(entry: &Entry, link: &mut Option<Link>, delivery: &mut Delivery, running: &mut bool) -> Result<bool, ObserveError> {
     if link.is_none() {
         delivery.disconnect();
-        *link = Driver::observe(entry, true)?;
+        *link = Driver::observe(entry, true, running)?;
     }
     match link {
         Some(link) => {
@@ -538,9 +576,18 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
     let mut inactive = Duration::ZERO;
     let mut wait = Duration::ZERO;
     let mut delivery = Delivery::default();
+    let mut running = false;
     loop {
         let started;
-        let result = match rx.recv_timeout(wait) {
+        // Stopped containers park until an attachment, registry change
+        // or final shutdown probe. A running coreless guest still gets
+        // the staggered discovery cadence.
+        let command = if report.lock().unwrap_or_else(|e| e.into_inner()).stopped {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(wait)
+        };
+        let result = match command {
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Ok(Command::Check(expected_live, reply)) => {
                 // Do not reconnect a lost live link under the last idle
@@ -551,10 +598,12 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                         // it before sealing and veto if the writer is busy.
                         delivery.before_seal(Snapshot::current(), |doc| live.sync(doc)).and_then(|()| live.seal().map(Some))
                     }
-                    (false, None) => Driver::observe(&entry, false).map_err(|_| UNKNOWN.to_string()).and_then(|found| match found {
-                        None => Ok(None),
-                        Some(_) => Err(UNKNOWN.into()),
-                    }),
+                    (false, None) => {
+                        Driver::observe(&entry, false, &mut false).map_err(|_| UNKNOWN.to_string()).and_then(|found| match found {
+                            None => Ok(None),
+                            Some(_) => Err(UNKNOWN.into()),
+                        })
+                    }
                     _ => Err(UNKNOWN.into()),
                 };
                 if !matches!(decision, Ok(None)) {
@@ -579,7 +628,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 }
                 started = Instant::now();
                 let previous = link.is_some();
-                let result = poll(&entry, &mut link, &mut delivery);
+                let result = poll(&entry, &mut link, &mut delivery, &mut running);
                 if result.is_ok() && !previous && link.is_some() {
                     crate::log::info("core", &format!("guest control connected for {}", id.as_str()));
                 }
@@ -595,6 +644,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 wait = inactive.max(BEAT);
                 if record.valid_after.is_none_or(|t| t < started) {
                     record.delivery = delivery.clone();
+                    record.stopped = !running;
                 }
                 record.set(id, started, idle.then_some(inactive + FRESH), None);
             }
@@ -712,6 +762,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let target = &fleet.targets[&id];
+        assert!(target.report().stopped);
+        target.report().stopped = false;
         target.report().idle_until = Some(Instant::now() - FRESH);
         assert!(fleet.holds());
         let old = Instant::now();

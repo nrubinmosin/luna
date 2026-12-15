@@ -12,6 +12,10 @@ thread_local! {
     static CRASH_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
+pub(in crate::environments::driver) fn interrupt_at(point: &'static str) {
+    CRASH_AT.with(|p| p.set(Some(point)));
+}
+
 pub(super) fn crash_at_checkpoint(point: &str) {
     CRASH_AT.with(|p| {
         if p.get() == Some(point) {
@@ -139,6 +143,9 @@ impl Fixture {
                     "Id": image_id, "Config": {"Labels": { (logic::INSTALLER_LABEL): if r.fault == Fault::OldInstaller { "" } else { "1" } }},
                 })),
                 ["volume", "rm", name] if *name == old.record.volume => {
+                    if r.old.is_some() && r.fault == Fault::WrongLabels {
+                        return Err("volume is in use".into());
+                    }
                     assert!(r.old.is_none() && r.seed.is_none() && r.volume);
                     if r.fault == Fault::InUse {
                         return Err("volume in use".into());
@@ -150,7 +157,8 @@ impl Fixture {
                     }
                     Ok(vec![])
                 }
-                ["volume", "ls", ..] if !r.volume => Ok(vec![]),
+                ["network", "ls", ..] => Ok(vec![]),
+                ["volume", "ls", ..] if !r.volume || !args.contains(&format!("name=^{}$", old.record.volume).as_str()) => Ok(vec![]),
                 ["volume", "ls", ..] => Ok(old.record.volume.as_bytes().to_vec()),
                 ["volume", "inspect", ..] => {
                     let mut found = volume(&old);
@@ -178,13 +186,28 @@ impl Fixture {
                     if r.renamed {
                         next.slot = None;
                     }
-                    output(container_fixture(&next, NEW, false, r.new.ok_or("candidate is absent")?))
+                    let mut c = container_fixture(&next, NEW, false, r.new.ok_or("candidate is absent")?);
+                    if snapshot[0].sidecar.is_some() {
+                        let socket = sidecar::name(&next, "socket");
+                        c["HostConfig"]["NetworkMode"] = json!(sidecar::name(&next, "bridge"));
+                        c["HostConfig"]["GroupAdd"] = Value::Null;
+                        c["HostConfig"]["Mounts"].as_array_mut().unwrap().push(json!({
+                            "Type":"volume","Source":socket,"Target":"/run","VolumeOptions":{"NoCopy":true}
+                        }));
+                        c["Mounts"][1] = json!({"Type":"volume","Name":socket,"Driver":"local",
+                            "Destination":"/run","Source":format!("{VOLUME_PARENT}{socket}/_data"),"RW":false});
+                    }
+                    output(c)
                 }
                 ["container", "inspect", .., FOREIGN] => output(container_fixture(&old, FOREIGN, true, r.seed.unwrap())),
                 ["container", "rm", FOREIGN] => {
                     assert_eq!(r.seed.take(), Some(false));
                     r.actions.push("rm seed".into());
                     Ok(vec![])
+                }
+                ["container", "ls", .., "{{.ID}} {{.Names}}"] => {
+                    assert_eq!(args[5], format!("volume={}", old.record.volume));
+                    Ok(if r.old.is_some() { format!("{OLD} {},alias/child", old.record.volume).into_bytes() } else { vec![] })
                 }
                 ["container", "ls", .., "{{.ID}} {{.State}}"] if r.fault == Fault::LostCore => Ok(format!("{OLD} running").into_bytes()),
                 ["container", "ls", ..] => {
@@ -300,7 +323,8 @@ impl Fixture {
                 }
                 ["container", "rm", OLD] => {
                     assert_eq!(r.old, Some(false));
-                    if Store::snapshot(&path)?[0].removal.is_none() {
+                    let snapshot = Store::snapshot(&path)?;
+                    if snapshot[0].removal.is_none() && !snapshot[0].missing_receipt() {
                         assert_eq!(r.new, Some(true));
                     }
                     if r.fault == Fault::BeforeRemove {
@@ -675,7 +699,7 @@ impl Fixture {
     }
 
     fn lifecycle(&self, action: Action, request: &lifecycle::Request) -> Result<(), String> {
-        lifecycle::apply(Target::open(&self.driver.root, &request.id)?, || Ok(&self.driver.docker), action, request, &|_| {})
+        lifecycle::apply(Target::open(&self.driver.root, &request.id)?, || Ok(&self.driver.docker), action, request, &|_| {}).map(drop)
     }
 
     fn act(&self, action: Action) -> Result<(), String> {
@@ -793,6 +817,99 @@ fn lifecycle_confirmation_locks_and_journals_are_exclusive() {
 }
 
 #[test]
+fn missing_original_during_probe_preserves_the_candidate_and_records_recovery() {
+    let f = Fixture::new(Fault::None);
+    f.interrupted("failed-handshake");
+    let before = f.actions();
+    assert_eq!(f.saved().update.unwrap().phase, Phase::Probing);
+    f.runtime.lock().unwrap().old = None;
+    assert!(f.recover().unwrap_err().contains(NEW));
+    let saved = f.saved();
+    assert_eq!(saved.recovery_reason, Some(RecoveryReason::MissingUpdateOriginal));
+    assert!(saved.missing_receipt());
+    assert_eq!(saved.update.unwrap().candidate.as_deref(), Some(NEW));
+    let request = f.intent(Action::Forget);
+    let notice =
+        lifecycle::apply(Target::open(&f.driver.root, &request.id).unwrap(), || Ok(&f.driver.docker), Action::Forget, &request, &|_| {})
+            .unwrap()
+            .unwrap();
+    assert!(notice.contains(NEW) && notice.contains(&request.confirmed_volume.unwrap()));
+    assert_eq!(f.actions(), before);
+    let r = f.runtime.lock().unwrap();
+    assert_eq!(r.new, Some(true));
+    assert!(r.volume);
+}
+
+#[test]
+fn forget_after_verified_cutover_accepts_an_absent_original() {
+    for point in ["after-remove", "after-rename"] {
+        let f = Fixture::new(Fault::None);
+        f.interrupted(point);
+        f.runtime.lock().unwrap().new = Some(false);
+        f.edit(|e| {
+            e.recovery = true;
+            e.recovery_reason = Some(RecoveryReason::MissingSidecarReceipt);
+            let mut s = crate::environments::store::Sidecar::new().unwrap();
+            s.volumes = vec!["stamp".into(); 3];
+            s.network = Some("d".repeat(64));
+            e.sidecar = Some(s);
+        });
+        f.act(Action::Forget).unwrap();
+        assert!(f.actions().ends_with(&["rm new".into(), "rm volume".into()]));
+        assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn forget_unrecorded_creates_checks_name_and_labels_and_reports_pins() {
+    for (seed, fault) in [(true, Fault::None), (false, Fault::None), (false, Fault::WrongLabels), (false, Fault::InUse)] {
+        let f = Fixture::new(fault);
+        f.edit(|e| {
+            e.ready = false;
+            e.seed_removed = false;
+            e.seeded = !seed;
+            e.seed_id = (!seed).then(|| FOREIGN.into());
+            e.record.container_id = None;
+            e.recovery = true;
+            e.recovery_reason = Some(if seed { RecoveryReason::MissingSeedReceipt } else { RecoveryReason::MissingContainerReceipt });
+        });
+        {
+            let mut r = f.runtime.lock().unwrap();
+            r.seed = seed.then_some(false);
+            r.old = (!seed).then_some(false);
+        }
+        let request = f.intent(Action::Forget);
+        let outcome = lifecycle::apply(
+            Target::open(&f.driver.root, &request.id).unwrap(),
+            || Ok(&f.driver.docker),
+            Action::Forget,
+            &request,
+            &|_| {},
+        );
+        if fault == Fault::InUse {
+            // An error alone does not establish a remaining volume user.
+            assert!(outcome.is_err());
+            assert!(f.saved().missing_receipt());
+            continue;
+        }
+        let notice = outcome.unwrap();
+        if fault == Fault::WrongLabels {
+            assert!(f.actions().is_empty());
+            let notice = notice.unwrap();
+            assert!(notice.contains("alias/child"), "{notice}");
+            let name = request.confirmed_volume.unwrap();
+            for expected in [format!("container {name} ({OLD})"), format!("volume {name} in use"), "sign-ins".into()] {
+                assert!(notice.contains(&expected), "{notice}");
+            }
+        } else {
+            assert!(notice.is_none());
+            assert_eq!(f.actions(), [if seed { "rm seed" } else { "rm old" }, "rm volume"]);
+        }
+        assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn lifecycle_partial_creation_and_forget() {
     let f = Fixture::new(Fault::None);
     f.edit(|e| {
@@ -828,8 +945,15 @@ fn lifecycle_partial_creation_and_forget() {
     }
     f.edit(|e| e.recovery_reason = Some(RecoveryReason::MissingContainerReceipt));
     f.runtime.lock().unwrap().fault = Fault::Offline;
+    assert!(f.act(Action::Forget).is_err());
+    assert!(f.saved().missing_receipt());
+    {
+        let mut r = f.runtime.lock().unwrap();
+        r.fault = Fault::None;
+        r.old = None;
+    }
     f.act(Action::Forget).unwrap();
-    assert!(f.actions().is_empty());
+    assert_eq!(f.actions(), ["rm volume"]);
     assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
 }
 

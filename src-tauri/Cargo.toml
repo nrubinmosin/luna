@@ -26,6 +26,7 @@ embed-resource = "3"
 static_vcruntime = "3"
 
 [dependencies]
+luna-docker-proxy = { path = "crates/docker-proxy" }
 base64 = "0.23"
 jiff = "1"
 serde = { version = "1", features = ["derive"] }

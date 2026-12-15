@@ -129,4 +129,49 @@ if ($recorded.ContainsKey('guardAllowedCompose')) { throw 'Core receipt alone co
 $fakeReply = 0
 Require-AcceptanceComposeApproval $chat
 if (!$recorded.guardAllowedCompose) { throw 'The verified fake receipt was not recorded' }
+& {
+    Set-StrictMode -Version Latest
+    $owner = 'owner'
+    $flavor = 'flavor'
+    $roleLabel = 'role'
+    $cleanup = [Collections.Generic.List[string]]::new()
+    $retainedVolumes = [Collections.Generic.List[string]]::new()
+    $proxy = '3' * 64
+    $bridge = '4' * 64
+    $resource = "luna-env-$nonce"
+    $removed = [Collections.Generic.List[string]]::new()
+    function Assert-RemovalReceipt($Expected, $Seen) {
+        if ($Expected -cne $Seen) { throw 'Unclaimed object' }
+    }
+    function Assert-Container($Receipt, $EnvId, $Role, $Image) {
+        if ($Receipt -cne $proxy -or $EnvId -cne $nonce -or $Role -cne $which -or $Image -cne $imageId) { throw 'Wrong proxy' }
+        @{ Name = "/$resource-proxy$suffix" }
+    }
+    function Docker-Checked([string[]]$Arguments) {
+        switch ($Arguments[0..1] -join ' ') {
+            'container ls' { $proxy }
+            'network ls' { $bridge }
+            'network inspect' {
+                @{ Id = $bridge; Name = "$resource-bridge$suffix"; Driver = 'bridge'
+                   Labels = @{ owner = $nonce; flavor = 'test'; role = 'bridge' } } | ConvertTo-Json -Compress
+            }
+            'network rm' { $removed.Add($Arguments[-1]) }
+            'container rm' { $removed.Add($Arguments[-1]) }
+            'volume ls' { $Arguments[-1] }
+            default { throw "Unexpected cleanup command: $Arguments" }
+        }
+    }
+    Remove-FixtureSidecar @{}
+    foreach ($which in 'proxy', 'install', 'unclaimed') {
+        $retainedVolumes.Clear()
+        $removed.Clear()
+        $p = @{ id = $proxy; installer = $which -ceq 'install'; image = $imageId }
+        if ($which -ceq 'unclaimed') { $p.id = $null }
+        Remove-FixtureSidecar @{ record = @{ id = $nonce }; sidecar = @{ process = $p; network = $bridge } }
+        if ($retainedVolumes.Count -ne 3 -or !$removed.Contains($bridge) -or $removed.Contains($proxy) -ne ($which -cne 'unclaimed')) {
+            throw "Incorrect $which cleanup inventory: $cleanup"
+        }
+    }
+    if ($cleanup.Count -ne 1 -or $cleanup[0] -notlike "*$proxy*Unclaimed object*") { throw 'Unclaimed sidecar missing from evidence' }
+}
 Write-Host 'Environment cleanup and Compose approval tests passed'

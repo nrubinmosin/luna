@@ -66,7 +66,7 @@ impl Render for View {
                 "Luna will delete only the registry entry and the chat list on this PC. The container and volume may still exist on the other Docker backend. You can remove them in Docker Desktop."
             }
             Action::ForgetMissingReceipt => {
-                "Luna will delete the registry entry and the chat list on this PC. The environment container, initializer and volume may remain in Docker Desktop. Luna will leave all Docker resources untouched."
+                "Luna will delete the chat list on this PC and the registry entry. On the original Docker engine, Luna will remove resources with verified receipts, including the data volume. Unverified resources may remain."
             }
             Action::Remove => {
                 "Luna will stop the environment if idle and delete its containers and volume, including accounts, projects and Luna data. The chat list on this PC will also be deleted."

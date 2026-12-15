@@ -4183,6 +4183,7 @@ dependencies = [
  "jiff",
  "libc",
  "log",
+ "luna-docker-proxy",
  "luna-window",
  "minisign-verify",
  "nix 0.32.0",

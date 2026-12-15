@@ -337,6 +337,10 @@ type Command = fn(u64, Value) -> Result<Value, String>;
 pub(super) const COMMANDS: &[(&str, Command)] = &[
     ("environment_list", |_, args| list(args)),
     ("environment_create", create_for),
+    ("environment_held_answer", |_, args| {
+        let answer = serde_json::from_value(args).map_err(|_| "Invalid held request answer.")?;
+        coordinate(Operation::HeldAnswer { answer })
+    }),
     ("environment_attach", attach_for),
     ("environment_start", |g, args| lifecycle_for(g, args, Action::Start)),
     ("environment_stop", |g, args| lifecycle_for(g, args, Action::Stop)),
@@ -667,8 +671,10 @@ fn maintain(
         }
     }
     wake();
-    result?;
-    list(Value::Null)
+    let outcome = result?;
+    let mut rows = list(Value::Null)?;
+    rows["cleanupNotice"] = outcome["cleanupNotice"].clone();
+    Ok(rows)
 }
 
 fn progress_for(generation: u64, args: Value) -> Result<Value, String> {

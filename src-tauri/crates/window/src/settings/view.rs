@@ -408,7 +408,14 @@ impl SettingsPanel {
                 v.image_update = None;
                 v.refresh_environments(cx);
                 match reply {
-                    Ok(rows) => v.environments = Some(rows),
+                    Ok(mut rows) => {
+                        // This warning belongs to the completed Forget.
+                        // A fresh listing no longer contains its row.
+                        if let Some(notice) = rows.cleanup_notice.take() {
+                            v.error = Some((Page::General, notice));
+                        }
+                        v.environments = Some(rows);
+                    }
                     Err(error) => {
                         if let Some(rows) = fallback {
                             v.environments = Some(rows);
@@ -434,7 +441,7 @@ impl SettingsPanel {
             use crate::dialogs::environment_remove::{self, Action};
             let action = if command == cmd::ENVIRONMENT_REMOVE {
                 Action::Remove
-            } else if row.other_engine() {
+            } else if row.other_engine() && !matches!(row.provisioning, Some(super::Provisioning::MissingReceipt)) {
                 Action::ForgetOtherEngine
             } else {
                 Action::ForgetMissingReceipt

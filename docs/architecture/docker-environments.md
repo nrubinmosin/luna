@@ -1,8 +1,8 @@
 # Docker environments
 
-The [Docker API proxy](docker-proxy.md) is a separate sidecar executable.
-The driver described here still uses the original socket layout until
-sidecar lifecycle and guest migration land.
+New environments use the [Docker API proxy](docker-proxy.md) in a
+separate container. Entries without the versioned sidecar receipt
+keep the original socket layout until migration.
 
 [A Docker environment](../adr/0039-docker-environments.md) puts Luna's
 Linux core and its sessions in a container on the local Docker Desktop Linux
@@ -86,7 +86,9 @@ reply frame kinds and a 4 KiB limit. It never registers a window or
 enters ordinary command dispatch. Status reports the guest incarnation,
 idle state, pending launches and seal. The coordinator can request
 wind-down of an idle guest. This requires a fresh maintenance seal and
-leaves its container running. No product action requests wind-down yet.
+leaves its container running. The observer retires the sidecar once it
+confirms the clean core exit. Native core shutdown also retires sidecars,
+including on explicit Quit. Closing a window alone does not do this.
 Queued requests expire after twelve seconds. Activity, closure, library and the in-band
 Seed verb are reserved and return Unsupported. A launch envelope travels
 on the starting exec before a control connection exists.
@@ -100,8 +102,10 @@ selects that path. Unknown state holds the native core open
 ## Discovery and seeded starts
 
 When the native core starts, each ready running container gets a control
-connection, even if the window shows This PC. A worker only observes
-stopped containers, missing containers and unfinished operations. For each
+connection, even if the window shows This PC. A stopped or missing
+container parks its observer until a registry change, foreground wake
+or shutdown check. Running containers without a guest core keep their
+staggered discovery cadence. For each
 environment and full container ID the coordinator remembers whether it
 has seen a core. On first contact a clean coreless container gets a seeded
 start so helpers configured to resume can do so. Once seen, a clean
@@ -175,9 +179,10 @@ registry in the host Luna data directory records the engine, volume
 creation stamp, container IDs, image identity and provisioning checkpoints.
 It is private, bounded and published atomically under an exclusive lock.
 Listing the registry does not require the engine to be running.
-Schema 3 omits absent control and seed capabilities so an older release
-can read untouched receipts. Version 0.27.1 rejects extended receipts on
-decode. Within one schema, new fields may only add optional metadata.
+Schema 4 records the sidecar contract. A schema 3 registry without
+sidecars is readable and upgraded on the next write. Older readers must
+refuse schema 4 before decoding entries so they cannot update a filtered
+guest to a raw-socket candidate. Within one schema, new fields may only add optional metadata.
 Readers validate known fields and preserve unknown fields on the registry,
 entries, environment records and both journals across checkpoints. A field
 that changes the meaning of existing data requires a schema bump. Readers
@@ -206,7 +211,12 @@ container. If it finds a named candidate without that receipt, the journal
 reports **Recovery** and Luna does not adopt, execute or remove it, even
 when its configuration and labels match. An interrupted volume creation
 without a creation stamp likewise cannot adopt a volume already there.
-Earlier unreleased test journals allowed recovery by name and are refused.
+Sidecar cleanup and Forget of a stopped guest or initializer after
+a lost create reply may remove an unjournaled resource only by exact
+reserved name and all three ownership labels. A name lookup cannot
+supply an ID for use. New volumes carry a random creation label in
+addition to the timestamp. Older volumes with just the timestamp remain
+vulnerable to a same-second replacement that repeats the ownership labels.
 
 Docker VMM and WSL 2 use the same local `dockerDesktopLinuxEngine` pipe. The
 driver checks `docker info` for `OperatingSystem = Docker Desktop`,
@@ -227,8 +237,8 @@ with mode 0700, checks the tree and does not replace existing entries. An
 interruption can be retried on a partially populated volume. The holder
 stays until the verified management container has its own reference and is
 then removed by ID. The management container mounts the volume at the path Docker
-itself reports, `/var/lib/docker/volumes/<volume>/_data`. This lets the
-engine resolve Compose's bind sources in `work` to the guest's data.
+itself reports, `/var/lib/docker/volumes/<volume>/_data`. Only legacy guests
+can still use that path for direct Compose binds.
 The volume also holds `home` and `luna`. `HOME` points to `home`
 and the working directory is `work`. Both
 providers use `luna/accounts` regardless of saved account-root settings.
@@ -238,12 +248,13 @@ The driver supplies `LUNA_DOCKER_ENVIRONMENT` as the environment ID and
 the `luna` directory directly inside that root. The relay preserves both
 settings for the core, but provider launches drop them.
 
-The container runs as `agent` with supplementary group 0 for the socket,
-all capabilities dropped and no-new-privileges. The only other mount is
-the Docker engine socket. Docker Desktop may report its proxy socket as
-the resolved source. The entrypoint does not change permissions or
-prepare a volume that no longer has the expected tree. A restart is a
-start of the inspected container, not a recreation, migration or install.
+The guest runs as `agent` with all capabilities dropped and
+no-new-privileges. On layout 1 it joins its own bridge and mounts the
+filtered socket volume read-only at `/run`. Only legacy guests have
+supplementary group 0 and a direct engine socket mount. The guest
+entrypoint never repairs permissions. Starting the same inspected
+guest recreates its sidecar from host receipts and verifies readiness
+first. See [sidecar lifecycle and recovery](docker-proxy.md#sidecar-contract).
 
 The host image selector authenticates the numbered descriptor before it
 reads the image claims. A separate locator names candidate releases only.
@@ -439,18 +450,28 @@ before deletion. Only successful exact listings prove absence. A new
 confirmation can resume a partial deletion. No destructive call retries
 automatically.
 
-Schema 3 keeps the recovery flag and adds an optional reason. Forget
-can run offline for an interrupted creation with a recorded missing
-receipt for the volume, initializer or management container, with that
-receipt still absent. A mismatched or replaced volume, a name conflict
-or an older recovery flag alone cannot authorize Forget.
+Forget requires a recorded missing receipt, including a sidecar conflict
+on an otherwise ready environment. On the original engine it removes
+verified resources by receipt before dropping the row, including any
+recorded data volume. A running guest must admit idle maintenance.
+During probing, a missing original prevents rollback. Record
+`MissingUpdateOriginal` and preserve the unverified candidate. Forget
+then reports that container and its volume for manual inspection.
+A verified cutover can already have removed the original. Confirm its
+absence by full ID before discarding the stopped replacement. If Docker
+reports a volume still in use, Forget lists all holders including stopped
+containers and returns their names and IDs and the retained volume to
+Settings. A bridge with active endpoints is also reported as retained.
+Other removal errors remain retryable. Only a missing receipt before any resources
+were recorded can be forgotten offline. An older recovery flag alone
+cannot authorize Forget.
 
 A different Docker Desktop engine ID also allows Forget, even if a
 journal belongs to the previous backend. Settings derives this status
 from a successful probe each time. The host checks the ID again under
 the target lock before clearing the registration. A failed probe or
 a switch back to the original engine cannot establish a mismatch.
-Forget never modifies Docker resources on either backend.
+On a different engine, Forget leaves Docker resources on both backends alone.
 
 The window freezes and flushes the guest workspace writer before sending
 either action. It retires the writer only on success or confirmed absence.
@@ -462,12 +483,12 @@ whose local chat list is already gone.
 
 ## Limits
 
-The socket grants the guest real authority over Docker Desktop, including
+The legacy socket grants the guest real authority over Docker Desktop, including
 other engine resources, configured Windows shares on Docker VMM, and all
 Windows drives on WSL 2. Either backend can reach host services exposed at
 `host.docker.internal`. The pre-tool guard checks visible commands, not
-scripts or direct socket use. The filtering API proxy is tracked in
-[#171](https://github.com/nrubinmosin/luna/issues/171). Container user,
+scripts or direct socket use. Layout 1 filters direct requests through
+the [proxy](docker-proxy.md). Container user,
 capability and mount checks constrain the management container's
 configuration, not what a program can ask the engine to run. The bounded
 guest-to-window allowlist and attachment generation fence are separate

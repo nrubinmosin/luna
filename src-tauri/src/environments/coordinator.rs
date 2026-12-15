@@ -33,6 +33,7 @@ pub(crate) enum Operation {
     Update { request: maintenance::Request },
     Recover { request: maintenance::Recover },
     WindDown { id: EnvironmentId },
+    HeldAnswer { answer: super::approvals::Answer },
     SettingsDelivery { id: EnvironmentId },
     Progress { id: EnvironmentId, revision: u64 },
 }
@@ -92,6 +93,13 @@ pub(super) fn starting() -> Result<Ticket<'static>, String> {
     admit(&WORK, false)
 }
 
+#[cfg(not(test))]
+pub(crate) fn retire_sidecars() {
+    if crate::core_volume::root().is_none() {
+        super::monitor::shutdown();
+    }
+}
+
 pub(crate) fn watch() {
     super::monitor::watch();
 }
@@ -134,6 +142,7 @@ fn shutdown(quit: bool, confirm: impl FnOnce() -> Result<Vec<super::control::Sea
 // neither start a guest nor revoke a later attachment to the same target.
 #[derive(Clone, Default)]
 pub(crate) struct Connection {
+    window: u64,
     closed: Arc<AtomicBool>,
 }
 
@@ -149,6 +158,10 @@ impl State {
 }
 
 impl Connection {
+    pub(crate) fn on_window(mut self, id: u64) -> Self {
+        self.window = id;
+        self
+    }
     pub(crate) fn admitted(hello: &crate::ipc::Hello, window: bool) -> Option<Self> {
         (window
             && hello.role == "ui"
@@ -234,6 +247,13 @@ impl Connection {
     fn run(&self, op: Operation) -> Result<Value, String> {
         match op {
             Operation::List { status, updates, refresh } => list(status, updates, refresh.as_ref()),
+            Operation::HeldAnswer { answer } => {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(CHANGED.into());
+                }
+                super::approvals::answer(self.window, answer)?;
+                Ok(Value::Null)
+            }
             Operation::SettingsDelivery { id } => {
                 registered(&id)?;
                 serde_json::to_value(super::monitor::delivery(&id)).map_err(|e| e.to_string())
@@ -277,7 +297,7 @@ impl Connection {
                 Ok(Value::Null)
             }
             Operation::Lifecycle { action, request } => {
-                maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, |target, progress| {
+                let notice = maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, |target, progress| {
                     // A queued request cannot begin after its window has
                     // disconnected. Once begun, List sees the busy target.
                     if self.closed.load(Ordering::Acquire) {
@@ -288,17 +308,19 @@ impl Connection {
                 if matches!(action, Action::Remove | Action::Forget) {
                     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
                 }
-                Ok(Value::Null)
+                Ok(json!({"cleanupNotice":notice}))
             }
             Operation::Update { request } => {
                 maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, |target, progress| {
                     Driver::new()?.update(target, &request, progress)
                 })
+                .map(|_| Value::Null)
             }
             Operation::Recover { request } => {
                 maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, |target, progress| {
                     Driver::new()?.recover_update(target, &request, progress)
                 })
+                .map(|_| Value::Null)
             }
         }
     }
@@ -313,7 +335,7 @@ fn maintain<T>(
     id: &EnvironmentId,
     revision: u64,
     run: impl FnOnce(Target, &dyn Fn(maintenance::Progress)) -> Result<T, String>,
-) -> Result<Value, String> {
+) -> Result<T, String> {
     let _work = admit(&WORK, false)?;
     // A competing operation can refuse this lock. Leave the current
     // attachment intact unless maintenance actually owns the target.
@@ -344,8 +366,7 @@ fn maintain<T>(
         if let Some(state) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) {
             state.progress = Some((revision, phase));
         }
-    })?;
-    Ok(Value::Null)
+    })
 }
 
 fn pending_maintenance() -> Vec<EnvironmentId> {

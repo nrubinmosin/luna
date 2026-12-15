@@ -45,11 +45,67 @@ function Assert-AcceptanceMount($Entry) {
     $dataMount = @($c.Mounts | Where-Object {
         $_.Type -ceq 'volume' -and $_.Name -ceq $volume -and $_.Source -ceq $root -and $_.Destination -ceq $root
     })
-    $socketMount = @($c.Mounts | Where-Object { $_.Type -ceq 'bind' -and $_.Destination -ceq '/var/run/docker.sock' })
+    if ($Sidecar) {
+        Assert-Sidecar $Entry $id $imageId
+        $socketMount = @($c.Mounts | Where-Object { $_.Type -ceq 'volume' -and !$_.RW -and $_.Destination -ceq '/run' })
+    } else {
+        $socketMount = @($c.Mounts | Where-Object { $_.Type -ceq 'bind' -and $_.Destination -ceq '/var/run/docker.sock' })
+    }
     if ($v.Labels.$owner -cne $Entry.record.id -or $v.Labels.$flavor -cne 'test' -or $v.Labels.$roleLabel -cne 'volume' -or
-        $v.CreatedAt -cne $Entry.volume_created -or $v.Mountpoint -cne $root -or $c.Config.WorkingDir -cne "$root/work" -or
+        !(Test-VolumeStamp $v $Entry.volume_created) -or $v.Mountpoint -cne $root -or $c.Config.WorkingDir -cne "$root/work" -or
         $c.Mounts.Count -ne 2 -or $dataMount.Count -ne 1 -or $socketMount.Count -ne 1) { throw 'Fixture did not get its owned volume and socket mounts' }
     Record-Acceptance 'settingsCreatedOwnedMounts' @{ environment = $Entry.record.id; container = $id; created = $v.CreatedAt; mount = $root; image = $imageId }
+}
+
+function Assert-Sidecar($Receipt, [string]$Container, [string]$Image) {
+    $guest = Assert-Container $Container $Receipt.record.id 'container' $Image
+    $p = $Receipt.sidecar.process
+    $proxy = Assert-Container $p.id $Receipt.record.id 'proxy' $Image
+    if ($Receipt.sidecar.version -ne 1 -or $p.installer -or !$proxy.State.Running -or
+        $proxy.HostConfig.NetworkMode -cne 'none' -or !$proxy.HostConfig.ReadonlyRootfs -or
+        $proxy.Config.User -cne '1001:1000' -or $proxy.HostConfig.GroupAdd -notcontains '0' -or
+        $proxy.HostConfig.CapDrop -notcontains 'ALL' -or $proxy.HostConfig.SecurityOpt -notcontains 'no-new-privileges=true' -or
+        @($proxy.Mounts | Where-Object { $_.Type -eq 'bind' -and $_.Destination -eq '/var/run/docker.sock' }).Count -ne 1 -or
+        $guest.HostConfig.GroupAdd -contains '0' -or @($guest.Mounts | Where-Object { $_.Type -ne 'volume' }).Count) {
+        throw 'Incorrect sidecar or guest confinement'
+    }
+    Docker-Checked @('exec', '-u', 'agent', $Container, '/bin/sh', '-ec',
+        'test -S /var/run/docker.sock; if id -G | grep -qw 0; then exit 1; fi; docker ps; curl -fsS --unix-socket /var/run/docker.sock http://docker/_ping | grep -Fx OK') | Out-Null
+}
+
+function Invoke-SidecarRequests {
+    # Use an existing local image by immutable ID without modifying the tag.
+    $client = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', 'alpine:3')
+    if ($client -cnotmatch '^sha256:[0-9a-f]{64}$') { throw 'Stage alpine:3 locally for the sidecar check' }
+    $code = Guest @('curl', '-sS', '--unix-socket', '/var/run/docker.sock', '-o', '/dev/null', '-w', '%{http_code}',
+        "http://docker/v1.45/containers/$id/json")
+    if ($code -cne '404') { throw 'The guest could see its management container' }
+    Record-Acceptance 'filteredSocket'
+    $request = @'
+status=0
+timeout 70 docker run --rm --pull=never --label luna.test=w13b1 --label "luna.test.run=$2" -v /tmp:/fixture:ro "$1" /bin/true > "$3.out" 2>&1 || status=$?
+printf '%s\n' "$status" > "$3.done"
+'@
+    foreach ($decision in 'no', 'yes', 'timeout') {
+        $file = "/tmp/$nonce-$decision"
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        Docker-Checked @('exec', '-d', '-u', 'agent', $id, '/bin/sh', '-c', (ConvertTo-BashScript $request), 'sh', $client, $nonce, $file) | Out-Null
+        Expect-Drive 'dialogs' 'docker-held up' 15
+        if ($decision -cne 'timeout') { Drive @("held-answer $decision") }
+        $rc = Guest @('/usr/bin/timeout', '65', '/bin/sh', '-ec',
+            'until test -s "$1.done"; do sleep 0.3; done; cat "$1.done"', 'sh', $file) 75
+        $result = Guest @('cat', "$file.out")
+        if ($decision -ceq 'yes') {
+            if ($rc -cne '0') { throw "Approved request failed: $result" }
+        } elseif ($decision -ceq 'no') {
+            if ($rc -ceq '0' -or $result -notmatch 'approval denied') { throw "Unexpected denial: $result" }
+        } elseif ($rc -ceq '0' -or $result -notmatch 'approval expired' -or $timer.Elapsed.TotalSeconds -lt 54) {
+            throw "Unexpected timeout: $result"
+        }
+        Record-Acceptance "held-$decision" $timer.Elapsed.TotalSeconds
+        if ($decision -cne 'timeout') { Start-Sleep -Seconds 6 }
+    }
+    if (Docker-Checked @('container', 'ls', '-aq', '--filter', "label=luna.test.run=$nonce")) { throw 'Workload was not removed' }
 }
 
 function Type-Chat([int]$Row, [string]$InputText) {
@@ -185,6 +241,22 @@ function Assert-CorelessReplacement($Updated) {
     Start-Sleep -Seconds 10
     if ((Docker-Checked $inspectArgs) -cne 'idle') { throw 'A retry restarted the idle guest' }
     Record-Acceptance 'orderlyExitStaysDown'
+    if ($Sidecar) {
+        # Retiring the proxy checkpoints a new fingerprint. A Settings
+        # row from before WindDown can no longer authorize maintenance.
+        Until 'proxy retirement after idle exit' {
+            $current = Checkpoint
+            $current.record.containerId -ceq $after -and !$current.sidecar.process
+        } 60
+        Assert-Engine
+        $proxyId = $Updated.sidecar.process.id
+        if (Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$proxyId")) {
+            throw 'Idle wind-down retained the sidecar'
+        }
+        Record-Acceptance 'idleProxyRetired'
+        Drive @('panel close', 'panel settings')
+        Expect-Drive 'environment state' 'status: "Running".*\) Up error None' 60
+    }
 }
 
 function Invoke-AcceptanceLifecycle([string[]]$Actions) {
@@ -199,6 +271,12 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions) {
         Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error None') 120
         $link = if ($action -ceq 'start') { 'Up' } else { 'Stopped' }
         Expect-Drive 'links' "This PC Up, $name $link board ThisPc" 60
+        if ($Sidecar) {
+            $checkpoint = Checkpoint
+            if ($action -ceq 'start') {
+                Assert-Sidecar $checkpoint $after $updateImageId
+            } elseif ($checkpoint.sidecar.process) { throw 'Stop left the sidecar active' }
+        }
         $observed = Assert-Container $after $entry.record.id 'container' $updateImageId
         if ($observed.State.Running -ne ($action -ceq 'start')) { throw "Container state after $action did not match Settings" }
     }
@@ -279,7 +357,7 @@ function Invoke-AcceptanceChats {
     }
     if ($conversations[0] -ceq $conversations[1]) { throw 'Both chats resolved to the same conversation' }
     Record-Acceptance 'uniqueGuestConversations' $fingerprints
-    Invoke-AcceptanceBind
+    if ($Sidecar) { Invoke-SidecarRequests } else { Invoke-AcceptanceBind }
 
     # Scroll each marker off screen before asking the CLI to repaint on resize.
     for ($i = 0; $i -lt 2; $i++) {

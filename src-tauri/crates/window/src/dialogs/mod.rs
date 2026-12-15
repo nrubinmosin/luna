@@ -20,6 +20,7 @@ mod delete;
 pub mod demo;
 mod docker_guard;
 pub(crate) mod environment_remove;
+pub mod held;
 pub(crate) mod helpers;
 mod new_chat;
 pub mod rows;
@@ -69,6 +70,7 @@ pub mod cmd {
     pub const BACKGROUND_PROMOTE: &str = "background_promote";
     pub const BACKGROUND_PROMOTED: &str = "background_promoted";
     pub const BACKGROUND_TRANSCRIPT: &str = "background_transcript";
+    pub const HELD_ANSWER: &str = "environment_held_answer";
     pub const DOCKER_GUARD_ANSWER: &str = "docker_guard_answer";
     /// `{}`: what the record of the run before says of how it ended, or null
     /// when it ended by itself: `{ reason, at, log }`.
@@ -95,6 +97,7 @@ pub mod cmd {
         BACKGROUND_PROMOTED,
         BACKGROUND_TRANSCRIPT,
         DOCKER_GUARD_ANSWER,
+        HELD_ANSWER,
         CRASH_REPORT,
         RESTART_WINDOW,
     ];
@@ -119,6 +122,7 @@ pub(crate) enum Dialog {
     Helpers(Entity<HelpersView>),
     Crash(Entity<CrashView>),
     EnvironmentRemove(Entity<environment_remove::View>),
+    Held(Entity<held::View>),
     DockerGuard(Entity<docker_guard::View>),
 }
 
@@ -130,6 +134,7 @@ impl Dialog {
             Dialog::Helpers(v) => v.clone().into(),
             Dialog::Crash(v) => v.clone().into(),
             Dialog::EnvironmentRemove(v) => v.clone().into(),
+            Dialog::Held(v) => v.clone().into(),
             Dialog::DockerGuard(v) => v.clone().into(),
         }
     }
@@ -141,6 +146,7 @@ impl Dialog {
             Dialog::Helpers(_) => "helpers",
             Dialog::Crash(_) => "crash",
             Dialog::EnvironmentRemove(_) => "environment-remove",
+            Dialog::Held(_) => "docker-held",
             Dialog::DockerGuard(_) => "docker-guard",
         }
     }
@@ -158,6 +164,7 @@ pub struct DialogLayer {
     /// The chat the Delete up asks about.
     deleting: Option<(Entity<crate::workspace::Workspace>, String)>,
     window: gpui::AnyWindowHandle,
+    held: std::collections::VecDeque<held::Pending>,
     docker_asks: std::collections::VecDeque<(std::time::Instant, docker_guard::Ask, crate::host::Attachment)>,
 }
 
@@ -188,6 +195,7 @@ impl DialogLayer {
             before: None,
             deleting: None,
             window: window.window_handle(),
+            held: Default::default(),
             docker_asks: Default::default(),
         }
     }
@@ -297,6 +305,9 @@ impl DialogLayer {
         if self.open.is_some() {
             return;
         }
+        if self.next_held(window, cx) {
+            return;
+        }
         while let Some((at, ask, scope)) = self.docker_asks.pop_front() {
             if scope.ensure_current().is_ok() && at.elapsed() < std::time::Duration::from_secs(90) {
                 let Some(models) = crate::target_models(scope.target(), cx) else { continue };
@@ -313,6 +324,9 @@ impl DialogLayer {
     /// chat is still listed (Esc, Cancel), back where it was before, while
     /// that is still there.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Dialog::Held(v)) = &self.open {
+            v.update(cx, |v, cx| v.answer(false, cx));
+        }
         if self.open.take().is_none() {
             return;
         }
@@ -339,7 +353,7 @@ impl DialogLayer {
         let go = match &self.open {
             Some(Dialog::NewChat(v)) => v.update(cx, |v, cx| v.may_close(cx)),
             Some(Dialog::Helpers(v)) => v.update(cx, |v, cx| v.may_close(cx)),
-            Some(Dialog::Delete(_) | Dialog::Crash(_) | Dialog::DockerGuard(_) | Dialog::EnvironmentRemove(_)) => true,
+            Some(Dialog::Delete(_) | Dialog::Crash(_) | Dialog::DockerGuard(_) | Dialog::Held(_) | Dialog::EnvironmentRemove(_)) => true,
             None => false,
         };
         if go {
@@ -635,6 +649,10 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                         cx,
                     )
                 }),
+                "docker-held" => layer.update(cx, |l, cx| {
+                    l.held.push_back(held::example(crate::host::Attachment::capture(&l.models.host)));
+                    l.next_docker_ask(window, cx);
+                }),
                 "docker-guard" => layer.update(cx, |l, cx| {
                     l.docker_asks.push_back((
                         std::time::Instant::now(),
@@ -645,6 +663,10 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 }),
                 _ => layer.update(cx, |l, cx| l.close(window, cx)),
             }
+            true
+        }
+        ("held-answer", Some(Dialog::Held(_))) if matches!(rest, "yes" | "no") => {
+            layer.update(cx, |l, cx| l.decide_held(rest == "yes", window, cx));
             true
         }
         ("environment-confirm", Some(Dialog::EnvironmentRemove(v))) if rest == "yes" => {

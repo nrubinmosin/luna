@@ -32,6 +32,53 @@ function Remove-FixtureImage([string]$Id, [string]$Tag) {
     Docker-Checked @('image', 'rm', '--no-prune', $Id) | Out-Null
 }
 
+function Remove-FixtureSidecar($Entry) {
+    if (!$Entry.Contains('sidecar') -or !$Entry.sidecar) { return }
+    $seen = ''
+    $envId = $Entry.record.id
+    if ($envId -cnotmatch '^[0-9a-f]{32}$') { throw 'Invalid fixture environment ID' }
+    $base = "luna-env-$envId"
+    $proxyName = "$base-proxy$suffix"
+    $bridgeName = "$base-bridge$suffix"
+    try {
+        Assert-Engine
+        $seen = Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "name=^/$proxyName$")
+        if ($seen) {
+            $p = $Entry.sidecar.process
+            Assert-RemovalReceipt $p.id $seen
+            $role = if ($p.installer) { 'install' } else { 'proxy' }
+            $c = Assert-Container $p.id $envId $role $p.image
+            if ($c.Name -cne "/$proxyName") { throw 'Sidecar name changed' }
+            Assert-Engine
+            Docker-Checked @('container', 'rm', '-f', $p.id) | Out-Null
+        }
+    } catch { $cleanup.Add("$proxyName ($seen): $_") }
+    $seen = ''
+    try {
+        Assert-Engine
+        $seen = Docker-Checked @('network', 'ls', '-q', '--no-trunc', '--filter', "name=^$bridgeName$")
+        if ($seen) {
+            Assert-RemovalReceipt $Entry.sidecar.network $seen
+            $bridge = Docker-Checked @('network', 'inspect', '--format', '{{json .}}', $seen) | ConvertFrom-Json
+            if ($bridge.Id -cne $seen -or $bridge.Name -cne $bridgeName -or $bridge.Driver -cne 'bridge' -or
+                $bridge.Labels.$owner -cne $envId -or $bridge.Labels.$flavor -cne 'test' -or
+                $bridge.Labels.$roleLabel -cne 'bridge') { throw 'Bridge ownership changed' }
+            Assert-Engine
+            Docker-Checked @('network', 'rm', $seen) | Out-Null
+        }
+    } catch { $cleanup.Add("$bridgeName ($seen): $_") }
+    foreach ($role in 'bin', 'state', 'socket') {
+        $n = "$base-$role$suffix"
+        try {
+            Assert-Engine
+            if (Docker-Checked @('volume', 'ls', '-q', '--filter', "name=^$n$")) {
+                $retainedVolumes.Add($n)
+                Write-Warning "Private fixture volume retained for inspection: $n"
+            }
+        } catch { $cleanup.Add("Volume ${n}: $_") }
+    }
+}
+
 function Remove-ManagementFixtures {
     if (!(Test-Path -LiteralPath $registry)) { return }
     if ($Case -ceq 'EndToEnd' -and $evidence.Contains('assertions') -and $evidence.assertions['confirmedRemoval']) { return }
@@ -83,6 +130,7 @@ function Remove-ManagementFixtures {
             Docker-Checked ($remove + $item.Id) | Out-Null
         } catch { $cleanup.Add("$($item.Name) ($($item.Id)): $_") }
     }
+    Remove-FixtureSidecar $entry
 }
 
 function Invoke-FixtureCleanup {

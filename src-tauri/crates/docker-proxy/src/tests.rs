@@ -275,6 +275,25 @@ fn prune_uses_individual_owned_ids() {
 }
 
 #[test]
+fn drain_survives_control_disconnect_and_fails_readiness() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let engine = fake(root.path(), vec![(200, json!({})); 3]);
+    assert!(run(&p, "GET", "/_ping", &[]).ends_with("OK"));
+    let (mut client, peer) = UnixStream::pair().unwrap();
+    client.write_all(b"{\"version\":1,\"command\":{\"op\":\"drain\"}}\n").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    // SAFETY: geteuid has no preconditions.
+    p.control.serve(peer, unsafe { libc::geteuid() }).unwrap();
+    let reply: Value = serde_json::from_reader(client).unwrap();
+    assert_eq!(reply["accepted"], true);
+    for method in ["GET", "HEAD"] {
+        assert!(run(&p, method, "/_ping", &[]).starts_with("HTTP/1.1 503 "));
+    }
+    engine.join().unwrap();
+}
+
+#[test]
 fn version_response_and_ping_advertise_only_145() {
     let root = tempfile::tempdir().unwrap();
     let p = proxy(root.path());
@@ -953,4 +972,15 @@ fn platform_normalization_keeps_only_native_variants() {
     assert!(!requests[1].contains("platform="));
     assert!(requests[4].contains("platform=linux%2Farm64%2Fv8"));
     assert!(requests[8].contains("platform=linux%2Farm%2Fv7"));
+}
+
+#[test]
+fn no_subpath_into_management_data_while_work_is_shared() {
+    let root = tempfile::tempdir().unwrap();
+    let mut p = proxy(root.path());
+    p.config.work_volume = None;
+    for source in ["/guest/work", "/guest/work/project"] {
+        let value = json!({"Image":"alpine","HostConfig":{"Binds":[format!("{source}:/app")]}});
+        assert!(run(&p, "POST", "/containers/create", &serde_json::to_vec(&value).unwrap()).contains("isolated work volume"));
+    }
 }

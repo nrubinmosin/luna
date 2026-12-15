@@ -18,7 +18,7 @@ fn settings_row(e: Entry, image_usable: bool) -> Row {
     } else {
         None
     };
-    let recovery = e.update.map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
+    let recovery = if e.missing_receipt() { None } else { e.update }.map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
     Row {
         record: e.record,
         supported,
@@ -122,6 +122,7 @@ impl Driver {
         engine.check_entry(&old)?;
         ready(&store.entry)?;
         image::check_for_create(&Store::open(&self.root)?, image)?;
+        sidecar::preflight(old.sidecar.is_some())?;
         let bytes = verified_bytes()?;
         let core_hash = format!("{:x}", Sha256::digest(&bytes));
         let core_refresh =
@@ -247,7 +248,7 @@ fn replace(
     store.save()?;
     fault("after-create")?;
     stopped(engine, &old)?;
-    engine.start(&next)?;
+    sidecar::start(engine, store, &next)?;
     if let Some(bytes) = install.filter(|_| next.named_core && old.core_hash != next.core_hash) {
         let (id, _) = relay_target(&next)?;
         engine.existing(&next)?;
@@ -285,6 +286,36 @@ fn valid_candidate(next: &Entry, welcome: &Welcome) -> bool {
     welcome.maintenance == logic::MAINTENANCE_VERSION && GuestIdentity::expected(next.record.id.clone().into()).accepts(welcome)
 }
 
+// Return the ID of an unverified candidate that has lost its rollback
+// target. Neither recovery nor Forget may destroy the only container.
+pub(super) fn discard_candidate(engine: &Engine<'_>, old: &Entry, journal: &Journal) -> Result<Option<String>, String> {
+    let mut next = candidate(old, journal);
+    if let Some(id) = &journal.candidate {
+        if engine.has_container(id)? {
+            // Forget can follow a verified update past removal and even
+            // rename. Only an exact full-ID lookup can prove absence.
+            if engine.has_container(old.record.container_id.as_deref().ok_or(RECOVERY)?)? {
+                stopped(engine, old)?;
+            } else if !journal.phase.verified() {
+                return Ok(Some(id.clone()));
+            } else if journal.phase == Phase::Renaming && engine.container_named(&old.record.volume)?.as_ref() == Some(id) {
+                next.slot = None;
+            }
+            if engine.existing(&next)? == State::Running {
+                // This receipt has never been published to a regular relay.
+                // Only the probe core (which does not accept commands or
+                // restore work) may have started on it.
+                probe_processes_only(engine, &next)?;
+                engine.existing(&next)?;
+                engine.run(&["container", "stop", "--time", "2", id])?;
+            }
+            stopped(engine, &next)?;
+            engine.run(&["container", "rm", id])?;
+        }
+    }
+    Ok(None)
+}
+
 fn reconcile(engine: &Engine<'_>, store: &mut Target) -> Result<EnvironmentRecord, String> {
     let old = store.entry.clone();
     let journal = old.update.as_ref().ok_or("There is no environment update to recover")?;
@@ -298,21 +329,15 @@ fn reconcile(engine: &Engine<'_>, store: &mut Target) -> Result<EnvironmentRecor
                 .into(),
         );
     }
-    if let Some(id) = &journal.candidate {
-        if engine.has_container(id)? {
-            stopped(engine, &old)?;
-            if engine.existing(&next)? == State::Running {
-                // This receipt has never been published to a regular relay.
-                // Only the probe core (which does not accept commands or
-                // restore work) may have started on it.
-                probe_processes_only(engine, &next)?;
-                engine.existing(&next)?;
-                engine.run(&["container", "stop", "--time", "2", id])?;
-            }
-            stopped(engine, &next)?;
-            engine.run(&["container", "rm", id])?;
-        }
-    } else if journal.phase == Phase::Creating && engine.container_named(&container_name(&next, false))?.is_some() {
+    if let Some(id) = discard_candidate(engine, &old, journal)? {
+        store.entry.recovery = true;
+        store.entry.recovery_reason = Some(RecoveryReason::MissingUpdateOriginal);
+        store.save()?;
+        return Err(format!(
+            "The original container is missing. Luna kept the unverified replacement {id}. Check Docker Desktop before choosing Forget."
+        ));
+    }
+    if journal.candidate.is_none() && journal.phase == Phase::Creating && engine.container_named(&container_name(&next, false))?.is_some() {
         // Never reconstruct a lost receipt from an exact name or labels.
         return Err(RECOVERY.into());
     }
@@ -322,7 +347,17 @@ fn reconcile(engine: &Engine<'_>, store: &mut Target) -> Result<EnvironmentRecor
         // even when we had not received a candidate receipt yet.
         store.entry.update.as_mut().unwrap().phase = Phase::RollingBack;
         store.save()?;
-        engine.start(&old)?;
+        sidecar::start(engine, store, &old)?;
+    } else if original == State::Stopped {
+        sidecar::stop(engine, store)?;
+    }
+    // An earlier attempt may have restored the guest before it persisted
+    // the proxy receipt. Never detach the journal from a candidate image.
+    if store.entry.sidecar.as_ref().and_then(|s| s.process.as_ref()).is_some_and(|p| p.image != old.image_id) {
+        sidecar::stop(engine, store)?;
+        if original == State::Running {
+            sidecar::start(engine, store, &old)?;
+        }
     }
     fault("after-rollback-start")?;
     store.entry.update = None;
@@ -352,7 +387,7 @@ fn finish(engine: &Engine<'_>, store: &mut Target) -> Result<EnvironmentRecord, 
         stopped(engine, &old)?;
     }
     if engine.existing(&next)? == State::Stopped {
-        engine.start(&next)?;
+        sidecar::start(engine, store, &next)?;
         verify_core_file(engine, &next)?;
         let welcome = engine.welcome_mode(&next, true)?;
         if !valid_candidate(&next, &welcome) {
@@ -379,6 +414,7 @@ fn finish(engine: &Engine<'_>, store: &mut Target) -> Result<EnvironmentRecord, 
         next.slot = None;
     }
     engine.existing(&next)?;
+    next.sidecar.clone_from(&store.entry.sidecar);
     let record = next.record.clone();
     let previous = std::mem::replace(&mut store.entry, next);
     if let Err(why) = store.save() {
@@ -532,4 +568,4 @@ pub(super) fn fault(_point: &str) -> Result<(), String> {
 
 #[cfg(test)]
 #[path = "update_tests.rs"]
-mod tests;
+pub(super) mod tests;

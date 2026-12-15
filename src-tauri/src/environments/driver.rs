@@ -15,6 +15,8 @@ use std::time::Duration;
 
 #[path = "lifecycle_driver.rs"]
 pub(crate) mod lifecycle;
+#[path = "sidecar.rs"]
+pub(super) mod sidecar;
 #[path = "update_driver.rs"]
 mod update;
 
@@ -167,6 +169,8 @@ impl Driver {
             .find(|e| e.record.name == name)
             .map(|e| Target::open(&self.root, &e.record.id))
             .transpose()?;
+        let layout = super::store::Sidecar::new();
+        sidecar::preflight(found.as_ref().map_or_else(|| layout.is_some(), |t| t.entry.sidecar.is_some()))?;
         if let Some(target) = &found {
             let e = &target.entry;
             engine.check_entry(e)?;
@@ -212,6 +216,7 @@ impl Driver {
                 Target::insert(
                     &self.root,
                     Entry {
+                        sidecar: layout,
                         extra: Default::default(),
                         record,
                         image_id,
@@ -244,6 +249,7 @@ impl Driver {
                 return needs_recovery(&mut store, reason);
             }
             let labels = labels(&e, "volume");
+            let nonce = volume_nonce();
             engine.run(&[
                 "volume",
                 "create",
@@ -255,9 +261,15 @@ impl Driver {
                 &labels[1],
                 "--label",
                 &labels[2],
+                "--label",
+                &nonce,
                 &e.record.volume,
             ])?;
-            e.volume_created = Some(engine.owned_volume(&e)?);
+            let stamp = engine.owned_volume(&e)?;
+            if !matches_nonce(&stamp, &nonce) {
+                return needs_recovery(&mut store, RecoveryReason::WrongVolume);
+            }
+            e.volume_created = Some(stamp);
             checkpoint(&mut store, &e)?;
             interrupt("after-volume")?;
         }
@@ -280,6 +292,8 @@ impl Driver {
             e.seeded = true;
             checkpoint(&mut store, &e)?;
         }
+        sidecar::provision(&engine, &mut store)?;
+        e.sidecar.clone_from(&store.entry.sidecar);
         if e.record.container_id.is_none() {
             match engine.pinned_volume(&e, &holder, true) {
                 Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, RecoveryReason::WrongVolume),
@@ -311,7 +325,8 @@ impl Driver {
             e.seed_removed = true;
             checkpoint(&mut store, &e)?;
         }
-        engine.start(&e)?;
+        sidecar::start(&engine, &mut store, &e)?;
+        e.sidecar.clone_from(&store.entry.sidecar);
         let id = e.record.container_id.as_deref().unwrap();
         engine.existing(&e)?;
         engine.call(&["exec", "-i", "-u", "agent", id, "/usr/local/bin/install-core.sh", &e.core_hash], Input::Copy(bytes), TRANSFER)?;
@@ -356,8 +371,9 @@ impl Driver {
 
     #[cfg(all(windows, luna_test))]
     pub(super) fn start_fixture(&self, id: &EnvironmentId) -> Result<(), String> {
-        let store = Target::open(&self.root, id)?;
-        Engine::new(&self.docker)?.start(ready(&store.entry)?)
+        let mut store = Target::open(&self.root, id)?;
+        let e = ready(&store.entry)?.clone();
+        sidecar::start(&Engine::new(&self.docker)?, &mut store, &e)
     }
 
     /// The caller owns the long-lived relay child's streams, deadline and
@@ -374,7 +390,7 @@ impl Driver {
         container: &str,
         admit: impl FnOnce() -> Result<G, String>,
     ) -> Result<Welcome, String> {
-        let target = Target::open(&self.root, id)?;
+        let mut target = Target::open(&self.root, id)?;
         let entry = ready(&target.entry)?;
         if entry.record.container_id.as_deref() != Some(container) {
             return Err("The environment attachment changed.".into());
@@ -383,8 +399,10 @@ impl Driver {
         if engine.existing(entry)? != State::Running {
             return Err("The Docker environment is stopped. Choose Start in Settings first.".into());
         }
+        sidecar::preflight(entry.sidecar.is_some())?;
         update::verify_core_file(&engine, entry)?;
-        engine.welcome_admitted(entry, false, admit)
+        sidecar::resume(&engine, &mut target)?;
+        engine.welcome_admitted(&target.entry, false, admit)
     }
 
     #[cfg(all(luna_test, windows))]
@@ -403,16 +421,28 @@ impl Driver {
 
     /// Every receipt is observed, including a half-finished swap. A
     /// candidate may be the only running container in the journal.
-    pub(super) fn observe(entry: &Entry, discover: bool) -> Result<Option<super::control::Link>, ObserveError> {
+    pub(super) fn observe(entry: &Entry, discover: bool, running: &mut bool) -> Result<Option<super::control::Link>, ObserveError> {
+        *running = false;
         if entry.record.container_id.is_none() && entry.update.as_ref().and_then(|j| j.candidate.as_ref()).is_none() {
             return Ok(None);
         }
-        Self::without_registry()?.observe_entry(entry, discover)
+        Self::without_registry()?.inspect_control(entry, discover, running)
     }
 
+    #[cfg(test)]
     fn observe_entry(&self, entry: &Entry, discover: bool) -> Result<Option<super::control::Link>, ObserveError> {
+        self.inspect_control(entry, discover, &mut false)
+    }
+
+    fn inspect_control(&self, entry: &Entry, discover: bool, active: &mut bool) -> Result<Option<super::control::Link>, ObserveError> {
         let engine = Engine::new(&self.docker).map_err(|_| "Docker Desktop is unavailable.".to_owned())?;
-        let Some(running) = engine.running_receipt(entry)? else { return Ok(None) };
+        let Some(running) = engine.running_receipt(entry)? else {
+            if discover {
+                self.retire_inactive(&engine, entry, false)?;
+            }
+            return Ok(None);
+        };
+        *active = true;
         if !running.control {
             return Err(ObserveError::Control("Guest control needs Refresh.".into()));
         }
@@ -445,12 +475,16 @@ impl Driver {
                 };
             }
             if !(discover && ready(entry).is_ok() && super::monitor::should_start(entry, state)?) {
+                if discover && state == GuestState::Idle {
+                    self.retire_inactive(&engine, entry, true)?;
+                }
                 return if state == GuestState::Lost { Err(ObserveError::Control(LOST.into())) } else { Ok(None) };
             }
             // Foreground work may win between inspection and admission.
             // Revalidate the exact receipt and never start the container.
+            sidecar::preflight(entry.sidecar.is_some())?;
             let _work = super::coordinator::starting()?;
-            let _target = Target::open(&self.root, id)?;
+            let mut target = Target::open(&self.root, id)?;
             current()?;
             if engine.existing(entry)? != State::Running {
                 return Ok(None);
@@ -458,6 +492,11 @@ impl Driver {
             update::verify_hash(&engine, entry)?;
             let state = engine.core_state(entry)?;
             if super::monitor::should_start(entry, state)? {
+                if sidecar::resume(&engine, &mut target)? {
+                    // A new receipt gets its own worker. Do not start a
+                    // guest from this worker's stale snapshot.
+                    return Ok(None);
+                }
                 if let Err(why) = engine.welcome_admitted(entry, false, || super::monitor::claim_start(entry, state)) {
                     if super::seed::Failure::reported(&why).is_some() {
                         super::monitor::refused(entry, state);
@@ -472,6 +511,27 @@ impl Driver {
         let link = super::control::Link::connect(id.clone(), command, Some(launch))?;
         super::monitor::live(&running);
         Ok(Some(link))
+    }
+
+    fn retire_inactive(&self, engine: &Engine<'_>, entry: &Entry, running: bool) -> Result<(), String> {
+        if ready(entry).is_err() || !sidecar::recorded(entry) {
+            return Ok(());
+        }
+        let _work = super::coordinator::starting()?;
+        let mut target = Target::open(&self.root, &entry.record.id)?;
+        if lifecycle::fingerprint(&target.entry) != lifecycle::fingerprint(entry) {
+            return Err(RECOVERY.into());
+        }
+        // A foreground attachment may have won the target lock after the
+        // first probe. Do not retire a proxy under a newly live guest.
+        if running {
+            if engine.existing(entry)? != State::Running || engine.core_state(entry)? != GuestState::Idle {
+                return Err(RECOVERY.into());
+            }
+        } else if engine.running_receipt(entry)?.is_some() {
+            return Err(RECOVERY.into());
+        }
+        sidecar::stop(engine, &mut target)
     }
 
     fn relay_at_launch(&self, e: &Entry) -> Result<Command, String> {
@@ -497,12 +557,16 @@ impl Driver {
 
     #[cfg(all(luna_test, windows))]
     pub(super) fn test_stop_idle(&self, id: &EnvironmentId) -> Result<(), String> {
-        let store = Target::open(&self.root, id)?;
-        update::stop_old(&Engine::new(&self.docker)?, ready(&store.entry)?)
+        let mut store = Target::open(&self.root, id)?;
+        let engine = Engine::new(&self.docker)?;
+        update::stop_old(&engine, ready(&store.entry)?)?;
+        sidecar::stop(&engine, &mut store)
     }
 }
 
 fn interrupt(_point: &str) -> Result<(), String> {
+    #[cfg(test)]
+    update::fault(_point)?;
     #[cfg(luna_test)]
     if std::env::var("LUNA_TEST_PROVISION_INTERRUPT").as_deref() == Ok(_point) {
         return Err(format!("interrupted at {_point} checkpoint"));
@@ -759,7 +823,8 @@ impl<'a> Engine<'a> {
         let work = format!("{root}/work");
         let guest = format!("{GUEST_ENV}={}", e.record.id.as_str());
         let guest_volume = format!("{GUEST_VOLUME}={root}");
-        let socket = format!("type=bind,source={SOCKET},target={SOCKET}");
+        let socket = if e.sidecar.is_some() { sidecar::guest_mount(e) } else { format!("type=bind,source={SOCKET},target={SOCKET}") };
+        let bridge = sidecar::name(e, "bridge");
         if seed {
             args.extend([
                 "--network",
@@ -775,13 +840,14 @@ impl<'a> Engine<'a> {
                 "DAC_OVERRIDE",
             ]);
         } else {
+            if e.sidecar.is_none() {
+                args.extend(["--group-add", "0"]);
+            }
             args.extend([
                 "--network",
-                "bridge",
+                if e.sidecar.is_some() { &bridge } else { "bridge" },
                 "--user",
                 "agent",
-                "--group-add",
-                "0",
                 "--env",
                 &home,
                 "--env",
@@ -982,6 +1048,30 @@ fn owned(e: &Entry, labels: &Value, role: &str) -> bool {
     labels[OWNER] == e.record.id.as_str() && labels[FLAVOR_LABEL] == FLAVOR && labels[ROLE] == role
 }
 
+const STAMP: &str = "io.github.nrubinmosin.luna.creation";
+fn volume_nonce() -> String {
+    format!("{STAMP}={}", crate::secret::random_hex(16))
+}
+
+fn matches_nonce(stamp: &str, label: &str) -> bool {
+    stamp.rsplit_once('/').is_some_and(|(_, nonce)| label == format!("{STAMP}={nonce}"))
+}
+
+// Older receipts only have Docker's second-resolution timestamp.
+fn volume_stamp(v: &Value) -> Result<String, String> {
+    let created = string(&v["CreatedAt"])?;
+    match v["Labels"].get(STAMP) {
+        None => Ok(created.into()),
+        Some(n) => {
+            let nonce = string(n)?;
+            if !hex(nonce, 32) {
+                return Err(WRONG_VOLUME.into());
+            }
+            Ok(format!("{created}/{nonce}"))
+        }
+    }
+}
+
 fn verify_volume(e: &Entry, v: &Value) -> Result<String, String> {
     if v["Name"] != e.record.volume
         || !owned(e, &v["Labels"], "volume")
@@ -992,11 +1082,11 @@ fn verify_volume(e: &Entry, v: &Value) -> Result<String, String> {
     {
         return Err(WRONG_VOLUME.into());
     }
-    let created = string(&v["CreatedAt"])?;
+    let created = volume_stamp(v)?;
     if e.volume_created.as_deref().is_some_and(|expected| created != expected) {
         return Err(REPLACED_VOLUME.into());
     }
-    Ok(created.into())
+    Ok(created)
 }
 
 fn container_name(e: &Entry, seed: bool) -> String {
@@ -1016,18 +1106,49 @@ fn initializer_caps(value: &Value) -> bool {
         .all(|need| caps.iter().any(|cap| cap.as_str().is_some_and(|cap| cap.strip_prefix("CAP_").unwrap_or(cap) == need)))
 }
 
+fn confined(host: &Value) -> bool {
+    host["Privileged"] == false
+        && host["CapDrop"] == serde_json::json!(["ALL"])
+        && host["SecurityOpt"] == serde_json::json!([GUARD])
+        && host["IpcMode"] == "private"
+        && host["CgroupnsMode"] == "private"
+        && host["Runtime"] == "runc"
+        && ["PidMode", "UTSMode", "UsernsMode"].into_iter().all(|k| host[k] == "")
+        && ["Binds", "VolumesFrom", "Devices", "DeviceRequests", "DeviceCgroupRules", "PortBindings", "Sysctls"]
+            .into_iter()
+            .all(|k| empty(&host[k]))
+        && host["PublishAllPorts"] == false
+        && host["AutoRemove"] == false
+        && host["RestartPolicy"]["Name"] == "no"
+}
+
+fn engine_mount(m: &Value) -> bool {
+    m["Type"] == "bind"
+        && matches!(m["Source"].as_str(), Some(SOCKET | "/run/host-services/docker.proxy.sock"))
+        && m["Destination"] == SOCKET
+        && m["RW"] == true
+        && m["Propagation"] == "rprivate"
+}
+
 fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State, String> {
     let cfg = &c["Config"];
     let host = &c["HostConfig"];
     let root = e.record.root();
     let role = if seed { "seed" } else { "container" };
-    let network = if seed { "none" } else { "bridge" };
+    let bridge = sidecar::name(e, "bridge");
+    let network = if seed {
+        "none"
+    } else if e.sidecar.is_some() {
+        &bridge
+    } else {
+        "bridge"
+    };
     let user = if seed { "0:0" } else { "agent" };
     let entry = if seed { serde_json::json!([INITIALIZER]) } else { serde_json::json!(ENTRYPOINT) };
     let caps_and_groups = if seed {
         initializer_caps(&host["CapAdd"]) && empty(&host["GroupAdd"])
     } else {
-        empty(&host["CapAdd"]) && host["GroupAdd"] == serde_json::json!(["0"])
+        empty(&host["CapAdd"]) && if e.sidecar.is_some() { empty(&host["GroupAdd"]) } else { host["GroupAdd"] == serde_json::json!(["0"]) }
     };
     if c["Id"] != id
         || c["Name"] != format!("/{}", container_name(e, seed))
@@ -1040,22 +1161,11 @@ fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State,
         || !empty(&cfg["Volumes"])
         || cfg["Tty"] != false
         || cfg["OpenStdin"] != false
-        || host["Privileged"] != false
-        || host["CapDrop"] != serde_json::json!(["ALL"])
-        || host["SecurityOpt"] != serde_json::json!([GUARD])
+        || !confined(host)
+        || !empty(&host["Tmpfs"])
         || !caps_and_groups
         || host["ReadonlyRootfs"] != seed
         || host["NetworkMode"] != network
-        || host["IpcMode"] != "private"
-        || host["CgroupnsMode"] != "private"
-        || host["Runtime"] != "runc"
-        || !["PidMode", "UTSMode", "UsernsMode"].into_iter().all(|k| host[k] == "")
-        || !["Binds", "VolumesFrom", "Devices", "DeviceRequests", "DeviceCgroupRules", "PortBindings", "Tmpfs", "Sysctls"]
-            .into_iter()
-            .all(|k| empty(&host[k]))
-        || host["PublishAllPorts"] != false
-        || host["AutoRemove"] != false
-        || host["RestartPolicy"]["Name"] != "no"
     {
         return Err("Docker container identity, image or confinement differs from Luna's configuration".into());
     }
@@ -1082,16 +1192,13 @@ fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State,
             && m["Destination"] == destination
             && m["RW"] == true
     };
-    let socket = |m: &Value| {
-        m["Type"] == "bind"
-            && matches!(m["Source"].as_str(), Some(SOCKET | "/run/host-services/docker.proxy.sock"))
-            && m["Destination"] == SOCKET
-            && m["RW"] == true
-            && m["Propagation"] == "rprivate"
-    };
-    if !no_copy || mounts.len() != if seed { 1 } else { 2 } || !mounts.iter().any(volume) || (!seed && !mounts.iter().any(socket)) {
+    let socket = if e.sidecar.is_some() { sidecar::mounted(e, c, "socket", "/run", false) } else { mounts.iter().any(engine_mount) };
+    if !no_copy || mounts.len() != if seed { 1 } else { 2 } || !mounts.iter().any(volume) || (!seed && !socket) {
         return Err("Docker container mounts differ from Luna's configuration".into());
     }
+    container_state(c)
+}
+fn container_state(c: &Value) -> Result<State, String> {
     match (c["State"]["Status"].as_str(), c["State"]["Running"].as_bool()) {
         (Some("created" | "exited"), Some(false)) => Ok(State::Stopped),
         (Some("running"), Some(true)) => Ok(State::Running),
@@ -1133,6 +1240,7 @@ mod tests {
     pub(super) fn entry(name: &str) -> Entry {
         let name = EnvironmentName::try_from(name.to_owned()).unwrap();
         Entry {
+            sidecar: None,
             extra: Default::default(),
             record: EnvironmentRecord {
                 extra: Default::default(),

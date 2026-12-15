@@ -24,7 +24,7 @@ pub(crate) struct Request {
     pub confirmed_volume: Option<String>,
 }
 
-pub(super) fn fingerprint(e: &Entry) -> String {
+pub(in crate::environments) fn fingerprint(e: &Entry) -> String {
     let bytes = serde_json::to_vec(e).expect("registry entries contain only JSON values");
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -56,7 +56,12 @@ pub(super) fn status(engine: &mut Option<Engine<'_>>, e: &Entry, checking: bool)
     }
 }
 
-pub(in crate::environments) fn run(target: Target, action: Action, request: &Request, progress: &dyn Fn(Progress)) -> Result<(), String> {
+pub(in crate::environments) fn run(
+    target: Target,
+    action: Action,
+    request: &Request,
+    progress: &dyn Fn(Progress),
+) -> Result<Option<String>, String> {
     apply(target, || Driver::without_registry().map(|d| d.docker), action, request, progress)
 }
 
@@ -66,17 +71,30 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
     action: Action,
     request: &Request,
     progress: &dyn Fn(Progress),
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
+    let mut retained = Vec::new();
     let e = &store.entry;
     let destructive = matches!(action, Action::Remove | Action::Forget);
     if request.fingerprint != fingerprint(e) || request.confirmed_volume.as_ref() != destructive.then_some(&e.record.volume) {
         return Err("The environment or confirmation changed. Check Settings again.".into());
     }
     if action == Action::Forget {
-        // A missing receipt stands on its own, even offline. Otherwise
-        // recheck the engine under the lock in case the user switched back.
-        if !e.missing_receipt() && Engine::identify(docker()?.borrow())? == e.record.engine_id {
-            return Err("Forget requires a missing ownership receipt or a different Docker engine.".into());
+        // Only a missing receipt before the first volume checkpoint
+        // allows offline Forget.
+        if !e.missing_receipt() || e.volume_created.is_some() {
+            let docker = docker()?;
+            let engine = Engine::new(docker.borrow())?;
+            if engine.id == e.record.engine_id {
+                if !e.missing_receipt() {
+                    return Err("Forget requires a missing ownership receipt or a different Docker engine.".into());
+                }
+                progress(Progress::CheckingActivity);
+                forget(&engine, &mut store, progress, &mut retained)?;
+            } else {
+                retained.push(format!("resources on the other Docker engine, including any volume {}", e.record.volume));
+            }
+        } else {
+            retained.push(format!("any volume named {}", e.record.volume));
         }
     } else {
         if e.update.is_some() {
@@ -95,8 +113,10 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
             Action::Start => {
                 seed_supported(e)?;
                 progress(Progress::Starting);
-                engine.start(ready(e)?)?;
-                return handshake(&engine, e).map_err(|why| {
+                let entry = ready(e)?.clone();
+                sidecar::start(&engine, &mut store, &entry)?;
+                let e = &store.entry;
+                return handshake(&engine, e).map(|()| None).map_err(|why| {
                     let state = match engine.existing(e) {
                         Ok(State::Running) => "running",
                         Ok(State::Stopped) => "stopped",
@@ -107,7 +127,8 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
             }
             Action::Stop => {
                 progress(Progress::CheckingActivity);
-                return stop(&engine, ready(e)?);
+                stop(&engine, ready(e)?)?;
+                return sidecar::stop(&engine, &mut store).map(|()| None);
             }
             Action::Remove => {
                 progress(Progress::CheckingActivity);
@@ -121,7 +142,13 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
     // confirmed absence before retiring it. Finish even if the window
     // exits, and leave the row retryable on I/O error.
     clear_workspace(&store.root, &request.id).map_err(|why| format!("The host chat list could not be deleted: {why}"))?;
-    store.remove()
+    store.remove()?;
+    Ok((!retained.is_empty()).then(|| {
+        format!(
+            "Environment forgotten. Luna left these Docker resources in place: {}. The data volume may contain sign-ins.",
+            retained.join(", ")
+        )
+    }))
 }
 
 fn clear_workspace(root: &std::path::Path, id: &EnvironmentId) -> std::io::Result<()> {
@@ -218,7 +245,106 @@ fn preflight(engine: &Engine<'_>, e: &Entry) -> Result<Option<State>, String> {
     Ok(management)
 }
 
+// A create can time out after Docker has reserved the name. This is
+// cleanup authority only. Never record the ID or start a found guest.
+fn cleanup_unrecorded(engine: &Engine<'_>, e: &Entry, seed: bool, retained: &mut Vec<String>) -> Result<(), String> {
+    let name = container_name(e, seed);
+    let Some(id) = engine.container_named(&name)? else { return Ok(()) };
+    let c = engine.inspect("container", &id)?;
+    let role = if seed { "seed" } else { "container" };
+    if c["Id"] == id
+        && c["Name"] == format!("/{name}")
+        && owned(e, &c["Config"]["Labels"], role)
+        && container_state(&c) == Ok(State::Stopped)
+    {
+        engine.run(&["container", "rm", &id])?;
+        if engine.has_container(&id)? {
+            return Err(RECOVERY.into());
+        }
+    } else {
+        retained.push(format!("container {name} ({id})"));
+    }
+    Ok(())
+}
+
+// Docker has no conditional volume removal. A failed removal is
+// retryable unless the engine confirms a container still pins the volume.
+pub(super) fn forget_volume(engine: &Engine<'_>, name: &str, retained: &mut Vec<String>) -> Result<(), String> {
+    if let Err(why) = engine.run(&["volume", "rm", name]) {
+        let out = engine.run(&[
+            "container",
+            "ls",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            &format!("volume={name}"),
+            "--format",
+            "{{.ID}} {{.Names}}",
+        ])?;
+        let mut holders = Vec::new();
+        for row in std::str::from_utf8(&out).map_err(|_| RECOVERY)?.lines() {
+            let (id, container) = row.split_once(' ').ok_or(RECOVERY)?;
+            if !hex(id, 64) || container.is_empty() {
+                return Err(RECOVERY.into());
+            }
+            // Docker can include aliases. This is display text only.
+            holders.push(format!("{container:?} ({id})"));
+        }
+        if holders.is_empty() {
+            return Err(why);
+        }
+        retained.push(format!("volume {name} in use by {}", holders.join(", ")));
+    } else if engine.volume(name)?.is_some() {
+        return Err(RECOVERY.into());
+    }
+    Ok(())
+}
+
+fn forget(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress), retained: &mut Vec<String>) -> Result<(), String> {
+    let e = store.entry.clone();
+    engine.check_entry(&e)?;
+    match e.recovery_reason {
+        Some(RecoveryReason::MissingContainerReceipt) => cleanup_unrecorded(engine, &e, false, retained)?,
+        Some(RecoveryReason::MissingSeedReceipt) => cleanup_unrecorded(engine, &e, true, retained)?,
+        _ => (),
+    }
+    // The unpublished candidate can only have started as a probe.
+    if let Some(j) = &e.update {
+        if let Some(id) = update::discard_candidate(engine, &e, j)? {
+            retained.push(format!("unverified replacement container {id}"));
+            retained.push(format!("volume {}", e.record.volume));
+            return sidecar::forget(engine, store, retained);
+        }
+    }
+    for (seed, id) in receipts(&e) {
+        let Some(id) = id else { continue };
+        if !engine.has_container(id)? {
+            continue;
+        }
+        if engine.pinned_volume(&e, id, seed)? == State::Running {
+            if seed {
+                return Err("The initializer is still running.".into());
+            }
+            stop(engine, &e)?;
+        }
+        progress(Progress::Removing);
+        if engine.pinned_volume(&e, id, seed)? != State::Stopped {
+            return Err(RECOVERY.into());
+        }
+        engine.run(&["container", "rm", id])?;
+        if engine.has_container(id)? {
+            return Err(RECOVERY.into());
+        }
+    }
+    sidecar::forget(engine, store, retained)?;
+    if e.volume_created.is_some() && volume_present(engine, &e)? {
+        forget_volume(engine, &e.record.volume, retained)?;
+    }
+    Ok(())
+}
+
 fn remove(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress)) -> Result<(), String> {
+    sidecar::check_removal(engine, store)?;
     let mut e = store.entry.clone();
     if preflight(engine, &e)? == Some(State::Running) {
         stop(engine, &e)?;
@@ -259,6 +385,7 @@ fn remove(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress)) 
             return Err(RECOVERY.into());
         }
     }
+    sidecar::remove(engine, store)?;
     if volume_present(engine, &e)? {
         engine.run(&["volume", "rm", &e.record.volume])?;
         update::fault("removed-volume")?;

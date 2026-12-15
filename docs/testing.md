@@ -151,6 +151,15 @@ using Linux containers, run:
 ./scripts/environment-tests.ps1 -Case EndToEnd -Build
 ```
 
+Stage `alpine:3` locally. The default run exercises the sidecar layout.
+Use `-Legacy` for the original layout and its Compose bind. The default
+run interrupts Update after installer and proxy creation, verifies
+rollback to the previous image and checks the filtered
+CLI and raw socket checks, a hidden foreign container, and an
+outside-work bind answered through `held-answer no`, `held-answer yes`
+and a real 55-second timeout. It checks confinement, replacement,
+restart and resource removal.
+
 The command works the same on Docker VMM and WSL 2. Run it again after
 switching backends for separate evidence. It does not change the backend or
 migrate resources between engines. Omit `-Build` to reuse a matching pair

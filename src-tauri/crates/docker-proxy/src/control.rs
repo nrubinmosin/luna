@@ -21,6 +21,7 @@ const INTERVAL: Duration = Duration::from_secs(5);
 enum Command {
     List {},
     Notices {},
+    Drain {},
     Approve { id: String },
     Deny { id: String },
 }
@@ -54,6 +55,7 @@ struct Answer<'a> {
     accepted: bool,
 }
 struct Hold {
+    client: UnixStream,
     uid: u32,
     question: Question,
     deadline: Instant,
@@ -62,6 +64,7 @@ struct Hold {
 }
 #[derive(Default)]
 struct State {
+    draining: bool,
     held: Option<Hold>,
     last: Option<Instant>,
     notices: std::collections::VecDeque<String>,
@@ -124,6 +127,10 @@ fn connected(stream: &UnixStream) -> bool {
 }
 
 impl Control {
+    pub fn draining(&self) -> bool {
+        self.0.lock().unwrap().draining
+    }
+
     pub fn hold(&self, client: &super::wire::Reader, environment: &str, fields: Vec<String>, details: Details) -> Result<()> {
         if fields.is_empty() {
             return Ok(());
@@ -143,14 +150,15 @@ impl Control {
         encode(&Answer { version: 1, held: Some(&question), accepted: true })?;
         {
             let mut state = self.0.lock().unwrap();
-            if state.denied.get(&uid).is_some_and(|(at, delay)| at.elapsed() < *delay)
+            if state.draining
+                || state.denied.get(&uid).is_some_and(|(at, delay)| at.elapsed() < *delay)
                 || state.held.is_some()
                 || state.last.is_some_and(|t| t.elapsed() < INTERVAL)
             {
                 return deny("approval busy or rate limited");
             }
             state.last = Some(Instant::now());
-            state.held = Some(Hold { uid, question, answer, deadline, link: None });
+            state.held = Some(Hold { client: client.try_clone()?, uid, question, answer, deadline, link: None });
         }
         let result = loop {
             if !connected(client) {
@@ -181,6 +189,18 @@ impl Control {
         let mut state = self.0.lock().unwrap();
         let mut answer = Answer { version: 1, held: None, accepted: false };
         match command {
+            Command::Drain {} => {
+                // A different control connection may own the question. Only
+                // shutdown can revoke that claim, and it can only deny.
+                state.draining = true;
+                if let Some(mut hold) = state.held.take() {
+                    hold.client.set_write_timeout(Some(Duration::from_secs(1)))?;
+                    let _ = super::wire::message(&mut hold.client, 403, "Docker proxy is stopping");
+                    let _ = hold.client.shutdown(std::net::Shutdown::Write);
+                    let _ = hold.answer.try_send(false);
+                }
+                answer.accepted = true;
+            }
             Command::Notices {} => {
                 let mut line = serde_json::to_vec(&serde_json::json!({"version":1,"accepted":true,"notices":state.notices}))?;
                 line.push(b'\n');
@@ -244,6 +264,35 @@ impl Control {
     }
 }
 
+/// One native exec owns one socket. A stuck or detached Docker exec
+/// cannot keep a claim alive after the native heartbeat stops.
+pub fn relay() -> std::io::Result<()> {
+    use std::io::{self, Error};
+    let mut socket = BufReader::new(UnixStream::connect("/control/control.sock")?);
+    let mut input = io::stdin().lock();
+    let mut line = Vec::new();
+    loop {
+        // SAFETY: this helper is a single-purpose process. SIGALRM's
+        // default action closes both file descriptors, including on a
+        // partially delivered frame or a blocked write.
+        unsafe { libc::alarm(10) };
+        line.clear();
+        if input.by_ref().take(REQUEST_LIMIT).read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        if !line.ends_with(b"\n") {
+            return Err(Error::other("invalid control request"));
+        }
+        socket.get_mut().write_all(&line)?;
+        line.clear();
+        socket.by_ref().take(REPLY_LIMIT as u64).read_until(b'\n', &mut line)?;
+        if !line.ends_with(b"\n") {
+            return Err(Error::other("invalid control reply"));
+        }
+        io::stdout().write_all(&line)?;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +313,20 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         };
         (client, handle, id)
+    }
+
+    #[test]
+    fn replacement_explicitly_denies_a_claimed_request_before_stopping() {
+        let c = Arc::new(Control::default());
+        let (mut client, handle, id) = pending(&c);
+        c.handle(99, Command::Drain {}).unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+        assert!(handle.join().unwrap().is_err());
+        let reply: serde_json::Value = serde_json::from_slice(&c.handle(42, Command::Approve { id }).unwrap()).unwrap();
+        assert_eq!(reply["accepted"], false);
+        assert!(c.0.lock().unwrap().draining);
     }
 
     #[test]

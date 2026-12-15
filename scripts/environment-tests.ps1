@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Provision', 'Image', 'Switch', 'Update', 'EndToEnd', 'ProviderProbe')][string]$Case,
     [switch]$Build,
+    [switch]$Legacy,
     [string]$WindowsExe = 'test-build/rm-luna-test.exe',
     [string]$LinuxCore = 'test-build/provision-artifacts/rm-luna-test-linux-x86_64',
     [string]$OpenSsl = 'openssl'
@@ -14,6 +15,8 @@ if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitec
 }
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Use an ordinary Windows terminal' }
+if ($Legacy -and $Case -cne 'EndToEnd') { throw '-Legacy exercises the previous EndToEnd layout' }
+$Sidecar = $Case -ceq 'EndToEnd' -and !$Legacy
 if ($Build) {
     if ($Case -notin 'EndToEnd', 'ProviderProbe') { throw '-Build is for EndToEnd or ProviderProbe' }
     & "$PSScriptRoot/test-build.ps1"
@@ -104,6 +107,7 @@ function Invoke-ProvisionProcess([string]$Mode, [string[]]$Arguments, [int]$Seco
     $start.Environment['USERPROFILE'] = $stage
     $start.Environment['TEMP'] = $stage
     $start.Environment['TMP'] = $stage
+    if (!$Sidecar) { $start.Environment['LUNA_TEST_LEGACY_LAYOUT'] = '1' }
     $start.Environment['LUNA_TEST_LINUX_CORE'] = $core
     $start.Environment['LUNA_TEST_WINDOW'] = 'background'
     if ($Case -cne 'ProviderProbe') { $start.Environment['LUNA_FAKE_CLI'] = '1' }
@@ -142,6 +146,14 @@ function Driver([string[]]$Arguments, [string]$Refused, [string]$Interrupt) {
         if ($r.Code -ne 1 -or $json.error -notlike "*$Refused*") { throw "Expected $Refused, got $($json.error)" }
     } elseif ($r.Code) { throw "Provision test driver failed: $($json.error)" }
     $json
+}
+
+function Test-VolumeStamp($Metadata, [string]$Receipt) {
+    $stamp = $Metadata.Labels.'io.github.nrubinmosin.luna.creation'
+    if ($stamp -cnotmatch '^[0-9a-f]{32}$') { throw 'No random creation stamp on the volume' }
+    # ConvertFrom-Json may have parsed the timestamp as a DateTime.
+    $created, $recorded = $Receipt -split '/', 2
+    $stamp -ceq $recorded -and [DateTimeOffset]$Metadata.CreatedAt -eq [DateTimeOffset]$created
 }
 
 function Checkpoint {
@@ -186,6 +198,7 @@ function Invoke-Switch {
     $start.Environment['LUNA_TEST_DRIVE'] = $drive
     $null = $start.Environment.Remove('LUNA_FAKE_CLI')
     if ($Case -cne 'ProviderProbe') { $start.Environment['LUNA_FAKE_CLI'] = '1' }
+    if (!$Sidecar) { $start.Environment['LUNA_TEST_LEGACY_LAYOUT'] = '1' }
     $start.Environment['LUNA_TEST_LINUX_CORE'] = $core
     $start.Environment['LUNA_TEST_ENVIRONMENT_IMAGE'] = $imageId
     $start.Environment['LUNA_TEST_ENVIRONMENT_FAULT'] = $fault
@@ -328,7 +341,9 @@ function Invoke-Switch {
             Drive @('panel close', 'panel settings')
             Expect-Drive 'environment state' 'offered_digest: Some.*\) Up error'
             $interrupt = Join-Path $assetDir 'update-fault.txt'
-            $failurePoints = if ($Case -ceq 'Update') { 'after-create', 'failed-handshake' } else { @() }
+            $failurePoints = if ($Sidecar) {
+                'after-proxy-installer', 'after-proxy-create'
+            } elseif ($Case -ceq 'Update') { 'after-create', 'failed-handshake' } else { @() }
             foreach ($point in $failurePoints) {
                 [IO.File]::WriteAllText($interrupt, $point)
                 $null = Driver @('status', $entry.record.id)
@@ -337,6 +352,10 @@ function Invoke-Switch {
                 $rolledBack = Checkpoint
                 if ($rolledBack.record.containerId -cne $id -or $rolledBack.volume_created -cne $entry.volume_created -or $rolledBack.Contains('update')) {
                     throw "Rollback after $point did not restore the original receipt and volume"
+                }
+                if ($Sidecar) {
+                    Assert-Sidecar $rolledBack $id $imageId
+                    Record-Acceptance "rollback-$point"
                 }
                 $null = Driver @('status', $entry.record.id)
             }
@@ -361,7 +380,7 @@ function Invoke-Switch {
             $replacement = Assert-Container $after $entry.record.id 'container' $updateImageId
             if ($replacement.Name -cne "/$volume") { throw 'Replacement did not restore the canonical container name' }
             $vol = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $volume) | ConvertFrom-Json
-            if ($after -ceq $id -or $updated.record.id -cne $entry.record.id -or $vol.CreatedAt -cne $entry.volume_created -or
+            if ($after -ceq $id -or $updated.record.id -cne $entry.record.id -or !(Test-VolumeStamp $vol $entry.volume_created) -or
                 $vol.Labels.$owner -cne $entry.record.id -or $vol.Mountpoint -cne $root -or
                 (Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$id"))) {
                 throw 'Replacement did not preserve the environment and volume identity or retire the original container'
@@ -377,7 +396,10 @@ function Invoke-Switch {
                         throw 'An account sentinel did not survive update'
                     }
                 }
-                if ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/work/acceptance-bind/result")) -cne $nonce) {
+                if ($Sidecar) {
+                    Assert-Sidecar $updated $after $updateImageId
+                    if ($updated.sidecar.process.id -ceq $entry.sidecar.process.id) { throw 'Update reused the previous sidecar' }
+                } elseif ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/work/acceptance-bind/result")) -cne $nonce) {
                     throw 'Compose bind result did not survive update'
                 }
                 Record-Acceptance 'recreatedWithSameVolume' @{ container = $after; image = $updateImageId }
@@ -434,6 +456,14 @@ function Invoke-Switch {
                     throw 'Confirmed removal left the registry entry, workspace, management container or volume'
                 }
                 Expect-Drive 'links' 'This PC Up board ThisPc'
+                if ($Sidecar) {
+                    foreach ($kind in 'volume', 'network', 'container') {
+                        $opts = if ($kind -eq 'container') { @('-a') } else { @() }
+                        if (Docker-Checked (@($kind, 'ls', '-q', '--filter', "label=$owner=$($entry.record.id)") + $opts)) {
+                            throw "Confirmed removal left sidecar resources ($kind)"
+                        }
+                    }
+                }
                 Record-Acceptance 'confirmedRemoval'
             }
             Drive @('quit')
@@ -764,7 +794,7 @@ http:
     if ($partialId -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid partial fixture holder ID' }
     Assert-Engine
     $v = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $volume) | ConvertFrom-Json
-    if ($v.CreatedAt -cne $pending.volume_created -or $v.Labels.$owner -cne $pending.record.id) {
+    if (!(Test-VolumeStamp $v $pending.volume_created) -or $v.Labels.$owner -cne $pending.record.id) {
         throw 'Fixture volume changed before the partial seed'
     }
     Docker-Checked @('container', 'start', '-a', $partialId) | Out-Null

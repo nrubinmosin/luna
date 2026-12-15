@@ -11,14 +11,14 @@ const LOCK: &str = "registry.lock";
 const MAX: u64 = 1 << 20;
 // Older journals could have recorded IDs recovered by name. Do not trust
 // those receipts under the create-output-only rule.
-const SCHEMA: u32 = 3;
+const SCHEMA: u32 = 4;
 const NEWER: &str = "This Docker environment registry needs a newer version of Luna.";
 
 // An additive field must survive another build's checkpoint. Sorted keys
 // also keep the serialized receipt stable across independent reads.
 pub(super) type Extra = std::collections::BTreeMap<String, serde_json::Value>;
 
-// Keep pre-control receipts readable by the strict schema-3 decoder.
+// Keep pre-control receipts readable by the strict schema-4 decoder.
 // A receipt requiring control must still fail closed on that build.
 pub(super) fn no_seed(version: &u16) -> bool {
     *version == 0
@@ -26,6 +26,9 @@ pub(super) fn no_seed(version: &u16) -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Entry {
+    // Missing only on the original raw-engine layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar: Option<Sidecar>,
     pub record: EnvironmentRecord,
     pub image_id: String,
     pub core_hash: String,
@@ -72,6 +75,8 @@ pub(super) enum RemovalPhase {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub(super) enum RecoveryReason {
+    MissingUpdateOriginal,
+    MissingSidecarReceipt,
     MissingVolumeReceipt,
     MissingSeedReceipt,
     MissingContainerReceipt,
@@ -80,8 +85,62 @@ pub(super) enum RecoveryReason {
     ReplacedVolume,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Sidecar {
+    pub version: u16,
+    // Creation stamps for bin, state and socket, in that order.
+    pub volumes: Vec<String>,
+    pub network: Option<String>,
+    pub process: Option<Process>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Process {
+    pub id: String,
+    pub installer: bool,
+    pub image: String,
+    pub hash: String,
+}
+
+impl Sidecar {
+    pub fn new() -> Option<Self> {
+        #[cfg(luna_test)]
+        if std::env::var("LUNA_TEST_LEGACY_LAYOUT").as_deref() == Ok("1") {
+            return None;
+        }
+        Some(Self { version: 1, volumes: vec![], network: None, process: None })
+    }
+
+    fn valid(&self, e: &Entry) -> bool {
+        self.version == 1
+            && self.volumes.len() <= 3
+            && self.volumes.iter().all(|stamp| !stamp.is_empty())
+            && (self.volumes.is_empty() || e.seeded)
+            && self.network.as_ref().is_none_or(|id| self.volumes.len() == 3 && hex(id, 64))
+            && (e.record.container_id.is_none() || self.network.is_some())
+            && self.process.as_ref().is_none_or(|p| {
+                e.record.container_id.is_some()
+                    && hex(&p.id, 64)
+                    && digest(&p.image)
+                    && hex(&p.hash, 64)
+                    && (p.image == e.image_id || e.update.as_ref().is_some_and(|j| j.image_id == p.image))
+                    && Some(&p.id) != e.record.container_id.as_ref()
+                    && Some(&p.id) != e.seed_id.as_ref()
+                    && e.update.as_ref().and_then(|j| j.candidate.as_ref()) != Some(&p.id)
+            })
+    }
+}
+
 impl Entry {
     pub fn missing_receipt(&self) -> bool {
+        if self.recovery_reason == Some(RecoveryReason::MissingUpdateOriginal) {
+            return self.recovery && self.update.as_ref().is_some_and(|j| !j.phase.verified() && j.candidate.is_some());
+        }
+        if self.recovery_reason == Some(RecoveryReason::MissingSidecarReceipt) {
+            return self.recovery && self.sidecar.is_some();
+        }
         self.recovery
             && !self.ready
             && self.record.container_id.is_none()
@@ -252,13 +311,15 @@ impl Store {
         if header.flavor == FLAVOR && header.schema > SCHEMA {
             return Ok(Loaded::Newer);
         }
-        if header.schema != SCHEMA || header.flavor != FLAVOR {
+        if !matches!(header.schema, 3 | SCHEMA) || header.flavor != FLAVOR {
             return Err("wrong Docker environment registry schema or build flavor".into());
         }
         let registry: Registry = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         for (i, entry) in registry.entries.iter().enumerate() {
             let r = &entry.record;
-            if r.volume != r.name.volume()
+            if (header.schema == 3 && entry.sidecar.is_some())
+                || entry.sidecar.as_ref().is_some_and(|s| !s.valid(entry))
+                || r.volume != r.name.volume()
                 || !digest(&r.image_digest)
                 || (!cfg!(luna_test) && r.image_version == 0)
                 || !digest(&entry.image_id)
@@ -273,7 +334,7 @@ impl Store {
                 || (entry.recovery_reason.is_some() && !entry.recovery)
                 || entry.removal.as_ref().is_some_and(|j| {
                     entry.update.is_some()
-                        || entry.recovery
+                        || (entry.recovery && !entry.missing_receipt())
                         || !hex(&j.nonce, 32)
                         || entry.volume_created.as_ref().is_none_or(String::is_empty)
                         || (j.phase == RemovalPhase::RemovingContainers && entry.seed_id.is_none())
@@ -377,6 +438,11 @@ impl Target {
     }
 
     pub fn save(&mut self) -> Result<(), String> {
+        // Never publish a dangling candidate image to the shared registry,
+        // even if a future maintenance path forgets to retire its proxy.
+        if self.entry.sidecar.as_ref().is_some_and(|s| !s.valid(&self.entry)) {
+            return Err("The sidecar receipt does not match this environment.".into());
+        }
         let (mut store, i) = self.current()?;
         store.entries[i] = self.entry.clone();
         store.save()?;
@@ -448,6 +514,28 @@ mod tests {
         doc["entries"][0]["update"]["was_running"] = false.into();
         let saved = std::fs::read(root.join(DIRECTORY).join(REGISTRY)).unwrap();
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&saved).unwrap(), doc);
+    }
+
+    #[test]
+    fn schema_three_raw_receipts_upgrade_before_any_sidecar_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = Store::open(root).unwrap();
+        let mut entry = super::super::driver::test_creation_entry("work");
+        let encode = |e: &Entry| serde_json::to_vec(&serde_json::json!({"schema":3,"flavor":FLAVOR,"entries":[e]})).unwrap();
+        store.replace(REGISTRY, &encode(&entry)).unwrap();
+        drop(store);
+        let mut store = Store::open(root).unwrap();
+        assert!(store.entries[0].sidecar.is_none());
+        entry.sidecar = Some(Sidecar { version: 1, network: None, volumes: vec![], process: None });
+        store.replace(REGISTRY, &encode(&entry)).unwrap();
+        assert!(Store::snapshot(root).is_err());
+        store.entries[0] = entry;
+        store.save().unwrap();
+        let bytes = store.dir.open_file(REGISTRY).unwrap().unwrap();
+        let doc: serde_json::Value = serde_json::from_reader(bytes).unwrap();
+        assert_eq!(doc["schema"], SCHEMA);
+        assert!(Store::snapshot(root).unwrap()[0].sidecar.is_some());
     }
 
     #[test]
@@ -556,6 +644,7 @@ mod tests {
         let id = super::super::fresh_id();
         let digest = format!("sha256:{}", "a".repeat(64));
         writer.entries.push(Entry {
+            sidecar: None,
             record: EnvironmentRecord {
                 id: id.clone(),
                 volume: name.volume(),

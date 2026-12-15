@@ -25,6 +25,7 @@ pub(super) struct Environments {
     pub available: bool,
     pub can_create: bool,
     pub registry_error: Option<String>,
+    pub cleanup_notice: Option<String>,
     pub update_error: Option<String>,
     pub environments: Vec<Environment>,
 }
@@ -92,7 +93,7 @@ impl Provisioning {
             Self::ReplacedVolume => "The Docker volume was replaced.",
             Self::NameConflict => "A Docker container already uses this name.",
             Self::UnknownRecovery => "Luna cannot verify why creation stopped.",
-            Self::MissingReceipt => "Ownership receipt missing. Luna cannot resume creation.",
+            Self::MissingReceipt => "Ownership receipt missing. Luna cannot safely continue.",
             Self::ImageUnavailable => "The original signed image can no longer be used. Create a new environment with a different name.",
         }
     }
@@ -111,8 +112,7 @@ impl Environment {
     }
 
     fn can_forget(&self) -> bool {
-        !self.volume.is_empty()
-            && (self.other_engine() || (self.container_id.is_none() && matches!(self.provisioning, Some(Provisioning::MissingReceipt))))
+        !self.volume.is_empty() && (self.other_engine() || (matches!(self.provisioning, Some(Provisioning::MissingReceipt))))
     }
 
     fn can_attach(&self) -> bool {
@@ -215,7 +215,7 @@ fn lifecycle_actions_keep_local_status_when_the_offer_arrives() {
     row.recovery = None;
     row.status = "Needs recovery".into();
     row.provisioning = Some(Provisioning::MissingReceipt);
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_none());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_some());
     row.container_id = None;
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_some());
     for reason in [Provisioning::WrongVolume, Provisioning::ReplacedVolume, Provisioning::NameConflict, Provisioning::UnknownRecovery] {
@@ -294,7 +294,7 @@ fn a_channel_error_does_not_disable_attachment_but_provisioning_does() {
     assert!(rows.environments[0].can_attach());
     assert!(rows.environments[1..].iter().all(|row| !row.can_attach()));
     assert_eq!(rows.environments[1].provisioning.unwrap().label(), "Creation incomplete. Retry with the same name.");
-    assert_eq!(rows.environments[2].provisioning.unwrap().label(), "Ownership receipt missing. Luna cannot resume creation.");
+    assert_eq!(rows.environments[2].provisioning.unwrap().label(), "Ownership receipt missing. Luna cannot safely continue.");
     assert!(rows.environments[3].provisioning.unwrap().label().contains("with a different name"));
 }
 

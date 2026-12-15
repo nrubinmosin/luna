@@ -1193,6 +1193,7 @@ mod tests {
     fn every_event_the_window_hears_is_sent() {
         let senders = [
             include_str!("corelink.rs"),
+            include_str!("coreproc.rs"),
             include_str!("pty/spawn.rs"),
             include_str!("pty/mod.rs"),
             include_str!("power/machine.rs"),

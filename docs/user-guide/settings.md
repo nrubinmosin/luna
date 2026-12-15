@@ -73,11 +73,19 @@ processes still prevent maintenance.
   available when Luna verifies the remaining volume and confirms the
   container is gone.
 - **Forget** deletes the registration and local chat list, freeing the
-  name. It leaves all Docker resources untouched. It is available in two
-  cases.
-  - Luna recorded a missing ownership receipt during creation. This
-    includes finding a conflicting volume before Luna recorded its
-    creation time. Check Docker Desktop for remaining containers and volume.
+  name. It is available in two cases.
+  - Luna recorded a missing receipt, a conflict with the Docker proxy's
+    resources or a missing original during Update. On the original engine, Forget
+    removes verified resources, including the data volume and its accounts
+    and projects. Back up your work first. Once Luna has recorded the
+    data volume, Forget needs Docker Desktop running. Only a missing
+    receipt before that point can be forgotten offline. If another
+    container still uses the volume, Settings names the container and
+    volume left behind. That volume may hold your sign-ins. Inspect it
+    in Docker Desktop before deciding what to keep. Forget also lists
+    networks still in use. If the original disappeared before Update
+    verified its replacement, Luna keeps that replacement and its data
+    volume for inspection.
   - **Different Docker engine** means Docker Desktop reported a different
     engine ID, for example after a reset or a switch between Docker VMM
     and WSL 2. Switch back to use the original environment if it still
@@ -85,7 +93,7 @@ processes still prevent maintenance.
     the other backend. You can remove them in Docker Desktop. An
     unreachable engine alone never enables **Forget**.
 
-On the same engine, a container name conflict, a wrong volume with a
+On the same engine, a guest container name conflict, a wrong volume with a
 recorded creation time, a replaced volume, or an unknown recovery reason
 blocks **Forget**. In Docker Desktop, back up any data you need, then
 stop and remove only containers you recognize as yours. Remove the
@@ -218,9 +226,22 @@ They keep their original permissions and may remain exposed.
 
 ## Docker commands in an environment
 
+New environments get a filtered Docker socket. For a risky operation
+you may see **Review held Docker request**. Check the environment, image,
+command and requested access. **Allow once** sends that exact request.
+**Deny**, closing the dialog, losing the connection or waiting 55 seconds
+blocks it. No retry is needed for an approved held request. This is
+separate from the command checks below, so both prompts can appear.
+
+Binds into the guest workspace are unavailable in this transitional
+layout because projects still share a volume with Luna data. Existing
+environments retain their original unfiltered socket. If Docker Desktop
+exposes TCP port 2375, turn off **Expose daemon on tcp://localhost:2375**
+before starting an environment.
+
 When a session runs in a Docker environment, Luna checks visible shell
-commands that use Docker. Binds inside that environment's workspace and
-actions on its labeled workload resources can proceed normally. Commands
+commands that use Docker. The command check can allow workspace binds and operations on
+labeled workload resources. The proxy checks the resulting requests separately. Commands
 that reach outside that scope can ask for confirmation. If Luna cannot
 interpret a shell command, it asks only when the text still mentions Docker,
 Podman, nerdctl, or a Docker socket or context setting. This does not change
@@ -233,9 +254,8 @@ to retry. If a helper finished normally after being blocked, ask the same
 helper to retry in its next turn. Approval does not run the command or
 approve a modified command or another chat.
 
-This guard is not a Docker sandbox. Programs using the socket directly,
-including scripts, are not checked command by command. The engine can reach
+On the original layout, scripts using the socket directly bypass the
+command check. The engine can reach
 other containers and host services. On WSL 2 it can mount files from every
 Windows drive, and on Docker VMM it can mount the configured shares.
-Luna supports both backends. Filtering access at the engine API is planned
-in [#171](https://github.com/nrubinmosin/luna/issues/171).
+Luna supports both backends.

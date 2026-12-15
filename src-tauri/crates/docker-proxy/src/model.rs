@@ -431,9 +431,9 @@ impl Mount {
                     self.ReadOnly = Some(true);
                     (&cfg.socket_volume, None)
                 } else if source == cfg.guest_work {
-                    (&cfg.work_volume, None)
+                    (cfg.work_volume.as_ref().ok_or(Error::Denied("work binds require an isolated work volume"))?, None)
                 } else if let Some(part) = source.strip_prefix(&cfg.guest_work).and_then(|s| s.strip_prefix('/')) {
-                    (&cfg.work_volume, Some(part.to_owned()))
+                    (cfg.work_volume.as_ref().ok_or(Error::Denied("work binds require an isolated work volume"))?, Some(part.to_owned()))
                 } else {
                     risks.push(outside(source, target, self.ReadOnly.unwrap_or(false))?);
                     return Ok(());

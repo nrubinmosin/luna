@@ -3001,3 +3001,53 @@ fn while_an_update_installs_no_chat_is_made_deleted_or_promoted(cx: &mut TestApp
     assert_eq!(d.calls(cmd::DELETE_SESSION), vec![json!({ "id": "c-notes" })]);
     assert!(d.state().find("c-notes").is_none());
 }
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn held_requests_use_only_the_originating_native_link(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELD_ANSWER, Value::Null));
+    let event = crate::event::DOCKER_HELD;
+    let sample = super::held::sample();
+    assert!(!crate::guest_wire::valid_event(event, &sample, 16384));
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+    d.mailbox.attachment(1, "guest".into(), guest.clone());
+    d.settle();
+    d.mailbox.scoped_event(guest.binding(), event, sample.clone(), 256, || true);
+    d.settle();
+    assert_eq!(d.name(), None);
+    for _ in 0..2 {
+        d.mailbox.event(event, sample.clone());
+    }
+    d.settle();
+    assert_eq!(d.name(), Some("docker-held"));
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    d.cx.update(|window, cx| d.view.update(cx, |v, cx| v.focus_board(models, window, cx)));
+    d.cx.dispatch_action(super::Confirm);
+    d.settle();
+    assert!(d.calls(cmd::HELD_ANSWER).is_empty());
+    d.click("held-allow");
+    assert_eq!(d.name(), None);
+    let answers = d.calls(cmd::HELD_ANSWER);
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0], serde_json::json!({"environment":"a".repeat(32),"id":"c".repeat(32),"allow":true}));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn held_requests_expire_and_cannot_follow_a_reconnect(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.reconnect(1));
+    let event = crate::event::DOCKER_HELD;
+    d.mailbox.event(event, super::held::sample());
+    d.settle();
+    d.mailbox.event(event, serde_json::json!({"id":"c".repeat(32)}));
+    d.settle();
+    assert_eq!(d.name(), None);
+    d.mailbox.event(event, super::held::sample());
+    d.settle();
+    d.host.reconnect(2);
+    d.click("held-allow");
+    assert!(d.calls(cmd::HELD_ANSWER).is_empty());
+}

@@ -1,16 +1,66 @@
 # Docker API proxy
 
 [ADR-0040](../adr/0040-one-window-for-all-targets.md) defines the destination.
-The standalone Linux binary in `src-tauri/crates/docker-proxy` isolates the
-engine interface from the desktop and GPUI dependencies. It has no provider
-input. Claude Code, Codex, their child processes and other clients get the
-same checks. The [current driver](docker-environments.md) still gives the
-guest the engine socket. Starting the sidecar, migration, hash checks,
-native approval UI and hook changes are pending.
+The [environment driver](docker-environments.md) runs the proxy from
+the same verified Linux asset as the guest core. The two processes share
+no executable volume. The `luna-docker-proxy` crate also supplies the small
+standalone binary used in isolated proxy tests. Claude Code, Codex, their
+child processes and direct socket clients encounter the same checks.
 
 ## Sidecar contract
 
-Run one instance per environment. Give the sidecar the engine socket at
+A missing sidecar receipt means the original layout, which still exposes
+the raw socket. New entries have `sidecar.version = 1`. The transitional
+layout puts the filtered directory at `/run` in the guest. The current
+image's `/var/run` symlink resolves `/var/run/docker.sock` there. The guest
+runs as UID and GID 1000 without group 0. No bind into the work tree is
+allowed yet. The driver sets `work_volume` to null because work and
+management data are still on the same volume. The standalone tests use
+the isolated work configuration below. The separate work volume, image
+symlink, legacy migration and hook changes are pending.
+
+The driver records the creation stamps of private binary, private state
+and socket volumes, plus the full bridge ID. It creates a socketless
+installer on the selected image, with no network, a read-only root and
+only CHOWN and DAC_OVERRIDE. It streams the verified Linux asset over
+stdin and checks SHA-256 before renaming it. The host compares the
+installed file's digest with the verified bytes. The sidecar verifies that
+hash again on its read-only executable mount before running
+`--docker-proxy`. UID 1001 has GID 1000 and supplementary group 0.
+The sidecar has no network, no capabilities, no new privileges and a
+read-only root. Its private control tmpfs is 1 MiB. The engine socket
+is absent from both guest and installer.
+
+Each start recreates the sidecar before starting the guest. A filtered
+ping must succeed. Stop retires the sidecar after the guest stops.
+Update, Refresh and rollback use the image of the container being
+started. The locked journal records each installer or service ID, image,
+role and hash before use. A failed operation can resume with that
+receipt. Creation gives each new volume a random 128-bit label recorded
+with Docker's creation time. Before deleting the guest and again before
+deleting storage, the driver checks the sidecar resources. If it crashed
+before recording a proxy, installer, private volume or bridge, it can
+remove the orphan only when its exact reserved name, environment ID,
+role and flavor match. It must create a fresh object before use. A
+conflict persists a recovery reason. Forget on this engine cleans up
+verified resources and leaves unclaimed objects for manual inspection.
+Workloads still using the bridge or a volume can block removal.
+Forget reports these resources and any mismatched private volumes.
+Retirement needs the exact container ID, name and ownership labels.
+Changed confinement prevents use, including a drain exec, but Luna can
+still stop the container by ID and replace it. A container that disappears
+between a name match and its ID check does not create an ownership conflict.
+
+The native observer verifies a running sidecar on connection and can
+repair a dead listener under the target lock after two failed checks.
+Paused, restarting, dead or removing containers give a retryable state
+error. Only identity conflicts trigger missing-receipt recovery.
+On clean guest-core exit or native shutdown the driver retires the proxy,
+leaving the guest container alone. Attachment or adoption reinstalls the
+proxy when needed. The guest has no fallback while it is down. A stopped
+guest has no approval worker.
+
+In the isolated work configuration, give the sidecar the engine socket at
 `/var/run/docker.sock`, a private persistent directory at `/private`, its
 own mode 0700 tmpfs at `/control`, the isolated work volume at `/work` and
 the socket volume at `/shared`. Give the sidecar UID write access to
@@ -40,12 +90,14 @@ Empty, default and bridge network modes and endpoint keys use this bridge.
 Explicit host networking needs approval. The none network stays isolated.
 Other networks must have a workload receipt.
 
-The proxy binds `/shared/docker.sock` with mode 0660. A symlink in the
-guest image must point there. Replacing the socket refreshes the directory
+The proxy binds `/shared/docker.sock` with mode 0660. The guest must resolve
+its Docker socket through this directory. Replacing the socket refreshes the directory
 entry visible to clients. A file bind would retain the old inode.
 `luna_docker_proxy::engine_exposed()` probes both loopbacks on TCP 2375.
 Any accepted connection counts as exposed, including a slow or malformed
-HTTP reply. The native driver still has to call it and refuse exposure.
+HTTP reply. The driver refuses startup on sidecar layouts only. This
+host check cannot see a daemon.json TCP listener confined to the VM,
+a different interface or port, or a listener enabled after startup.
 
 ## Requests
 
@@ -323,6 +375,23 @@ after five seconds on stream loss. Notices during gaps can be lost.
 
 ## Approval protocol
 
+The native core starts `docker exec -i` on the verified sidecar ID as
+UID 1001. Mode `--docker-proxy-control` connects to the private socket
+and relays one bounded request and reply at a time. The native worker
+polls every 400 ms and closes a stalled relay after seven seconds. The
+exec helper also exits after ten seconds without progress. Reconnects
+back off to 30 seconds.
+
+One same-build This PC UI connection receives the question, including
+the registered name and the checked environment ID. The window keeps
+this binding across board changes and sends `HeldAnswer` through the
+native coordinator. A matching environment, request ID, UI connection
+and unexpired claim are all required. The observer rechecks the registry
+before answering on the original pipe. A lost window or sidecar link
+cancels the claim. The native process admits at most 16 simultaneous
+questions and one per environment. The guest UI and guest control link
+carry neither these questions nor answers.
+
 The private `/control/control.sock` checks Linux SO_PEERCRED against
 `control_uid`. Use the sidecar UID for the native exec client. Send
 newline-delimited JSON. Requests are limited to 1,024 bytes and replies
@@ -335,7 +404,16 @@ one link and answers on that same link.
 {"version":1,"command":{"op":"approve","id":"<id>"}}
 {"version":1,"command":{"op":"deny","id":"<id>"}}
 {"version":1,"command":{"op":"notices"}}
+{"version":1,"command":{"op":"drain"}}
 ```
+
+Before stopping or replacing a proxy the driver sends drain through a
+separate verified exec. It rejects new holds and answers a pending hold
+with HTTP 403, including one claimed on a different link. A draining
+proxy fails the filtered ping with HTTP 503 so adoption replaces it
+even if the driver died between drain and stop. A dead or
+unreachable proxy may only disconnect the client. A stalled window queue
+invalidates its link so its stale dialog closes.
 
 The notices command drains the last 16 in-memory messages as a
 `notices` array with `version` and `accepted`. It does not claim a hold.

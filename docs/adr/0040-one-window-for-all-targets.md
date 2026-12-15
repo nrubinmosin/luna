@@ -192,7 +192,14 @@ the Docker VMM test. Use a shared nonzero group. Detect and refuse
 Docker Desktop configurations that expose the daemon on TCP 2375.
 
 Recreate the sidecar by receipt and check readiness before guest start.
-Verify and repair on adoption of a running environment. Show degraded
+Verify and repair on adoption of a running environment. Retire the
+proxy on clean guest exit and native shutdown. To clean up after an
+interrupted sidecar create, or to forget a stopped guest or initializer
+whose create reply was lost, require the exact reserved name and Luna
+ownership labels before removing an object without a receipt. Never use
+such an object. For missing receipts, Forget now cleans up verified
+resources on the original engine before dropping the entry. This changes
+the corresponding ADR-0039 rule for that engine. Show degraded
 status and fail closed on proxy loss. Apply these rules to all clients.
 
 - Allow only modeled methods and paths at one API version. Advertise it

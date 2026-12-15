@@ -49,7 +49,7 @@ pub struct Config {
     pub control_uid: u32,
     pub guest_work: String,
     pub default_network: String,
-    pub work_volume: String,
+    pub work_volume: Option<String>,
     pub socket_volume: String,
     private_volumes: Vec<String>,
 }
@@ -127,9 +127,8 @@ impl Proxy {
             || !config.guest_work.starts_with('/')
             || config.guest_work.ends_with('/')
             || config.private_volumes.is_empty()
-            || config.private_volumes.iter().any(|v| !identifier(v) || *v == config.work_volume || *v == config.socket_volume)
-            || config.work_volume == config.socket_volume
-            || !identifier(&config.work_volume)
+            || config.private_volumes.iter().any(|v| !identifier(v) || Some(v) == config.work_volume.as_ref() || *v == config.socket_volume)
+            || config.work_volume.as_ref().is_some_and(|v| *v == config.socket_volume || !identifier(v))
             || !identifier(&config.socket_volume)
         {
             return Err(io::Error::other("invalid sidecar configuration"));
@@ -157,7 +156,9 @@ impl Proxy {
         save_file(&self.private, "receipts", state)
     }
     pub fn reserved(&self, v: &str) -> bool {
-        v == self.config.work_volume || v == self.config.socket_volume || self.config.private_volumes.iter().any(|p| p == v)
+        Some(v) == self.config.work_volume.as_deref()
+            || v == self.config.socket_volume
+            || self.config.private_volumes.iter().any(|p| p == v)
     }
     fn get(&self, path: &str) -> Result<Value> {
         match Response::json(&self.engine, "GET", path, &Value::Null)? {
@@ -448,6 +449,12 @@ impl Proxy {
             ("GET" | "HEAD", ["_ping"]) => {
                 req.check(&[], false, false)?;
                 self.get("/version")?;
+                // A native core may have exited between Drain and Docker
+                // stop. A new owner must replace that process on adoption.
+                if self.control.draining() {
+                    wire::reply(client.get_mut(), 503, &[])?;
+                    return Ok(None);
+                }
                 let body = if method == "HEAD" { "" } else { "OK" };
                 write!(
                     client.get_mut(),
