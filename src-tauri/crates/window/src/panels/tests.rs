@@ -891,7 +891,7 @@ fn editor_settings_save_the_typed_command(cx: &mut TestAppContext) {
 fn settings_open_before_native_hello_loads_and_refreshes_in_place(cx: &mut TestAppContext) {
     let mut f = open_with_core(cx, |_| {}, LinkState::Starting);
     let settings = f.settings();
-    let reads = [cmd::HELPER_SETTINGS, cmd::CODEX_TRUSTED_ROOTS, cmd::COPY_ON_SELECT];
+    let reads = [cmd::HELPER_SETTINGS, cmd::CODEX_TRUSTED_ROOTS, cmd::TRUST_CODEX_HOOKS, cmd::COPY_ON_SELECT];
     for cmd in reads {
         assert!(f.calls(cmd).is_empty(), "{cmd} was bound before hello");
     }
@@ -968,7 +968,7 @@ fn library_open_before_native_hello_loads_in_place(cx: &mut TestAppContext) {
 fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let s = f.settings();
-    for c in [cmd::WINDOW_PREFS, cmd::HELPER_SETTINGS, cmd::CODEX_TRUSTED_ROOTS, cmd::COPY_ON_SELECT] {
+    for c in [cmd::WINDOW_PREFS, cmd::HELPER_SETTINGS, cmd::CODEX_TRUSTED_ROOTS, cmd::TRUST_CODEX_HOOKS, cmd::COPY_ON_SELECT] {
         // The window's workspace asked for the preferences at its start too.
         let asked = if c == cmd::WINDOW_PREFS { 2 } else { 1 };
         assert_eq!(f.calls(c).len(), asked, "{c}");
@@ -994,6 +994,12 @@ fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
     assert_eq!(f.calls(cmd::SET_MAX_HELPERS), vec![json!({ "n": 9 })]);
     assert_eq!(f.calls(cmd::SET_CODEX_TRUSTED_ROOTS), vec![json!({ "roots": ["E:\\Projects", "D:\\work"] })]);
     assert_eq!(s.read_with(f.cx, |v, _| v.trusted.clone()), Some(vec!["E:\\Projects".into(), "D:\\work".into()]));
+
+    assert_eq!(s.read_with(f.cx, |v, _| v.trust_codex_hooks), Some(true));
+    s.update(f.cx, |v, cx| v.set_trust_codex_hooks(false, cx));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::SET_TRUST_CODEX_HOOKS), [json!({"on": false})]);
+    assert_eq!(s.read_with(f.cx, |v, _| v.trust_codex_hooks), Some(false));
 
     // Claude Code's copy-on-select: off as read, then each of the three.
     assert_eq!(s.read_with(f.cx, |v, _| v.copy_on_select.clone()).as_deref(), Some("off"));

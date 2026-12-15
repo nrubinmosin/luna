@@ -308,16 +308,25 @@ a chat of either CLI uses its files and screen for status. `luna.log` says so
 once.
 
 `codex/project_hooks.rs` reads project hooks from `hooks.json` and
-`config.toml` at launch. Except for isolated resumes below, the launch folder
-and declaration source must be under trusted roots by directory identity.
+`config.toml` at launch. By default (`trustCodexHooks`), each process gets
+fresh hashes for eligible declarations. For both the working folder and
+the hook source, `Decisions::layer_decision` checks the directory, project
+root and repository root in order. Only the system and account layers
+count toward this route. An unrelated ancestor's saved decision cannot
+qualify a nested clone. A registered worktree needs a local `.codex`
+directory to discover the corresponding main checkout declarations.
+Luna's Settings roots qualify independently. Both routes require Codex
+to load the layer after launch overrides and managed policy. A helper's
+automatic folder override alone grants no hooks.
 For a new `--worktree` chat, Luna requires a main checkout and uses its
 declarations. Codex picks the destination and uses the main checkout's
 keys. Luna grants no additional folder trust there. On resume the known
 rollout folder must match the launch folder. A pin from a new isolated chat
-includes the main checkout identity. For that chat alone, the account's
-saved worktree can be outside the roots if Git still registers it to that
-same main checkout under a trusted root. Only hooks redirected to trusted
-main sources can use the exception. The log records the grant
+includes the main checkout identity, even when it has no hooks yet.
+For trust from Settings alone, both locations must fall under configured
+roots. An isolated chat's saved worktree can be outside them if Git still
+registers it to the same trusted main checkout. Only redirected sources
+qualify for that exception. The log records the grant
 count for a new worktree and reasons for withholding grants.
 Held directory handles and relative opens refuse links and junctions while
 reading the source. Each grant binds Codex's effective source key, event and
@@ -332,9 +341,9 @@ so the helper's first recheck can report the size limit accurately. If
 more were dropped, the pin records truncation and later unrecognized
 handlers get a general omission reason.
 Those digests confer no trust. Promotion transfers the
-helper's set before its pane can start. Each later process can use only the
-initial keys and hashes that still match, and changed declarations appear as
-skipped in the session's settings. A resume without a saved set uses an empty set.
+helper's set before its pane can start. With the switch off, only Settings
+roots qualify and each later process can use only the initial keys and
+hashes that still match. A missing pin then counts as an empty set.
 Codex compares the hashes again when it loads hooks. Luna adds no account
 configuration writes.
 

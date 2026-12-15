@@ -94,7 +94,7 @@ pub(super) fn tools_as(persons: bool) -> Value {
         },
         {
             "name": "luna_session_spawn",
-            "description": "Start a background helper. Returns id, sameFolder count, modeFrom if defaulted, and skippedProjectHooks for Codex. Skipped handlers carry {event, command, reason}. Inspection failures carry {reason}. Codex pins the first launch's project hook grants. Later skips are in luna_session_get with settings included. First turn: wait with afterTurn 0 or omit it. See luna_guide_get for spawn rules.",
+            "description": "Start a background helper. Returns id, sameFolder count, modeFrom if defaulted, and skippedProjectHooks for Codex. Skipped handlers carry {event, command, reason}. Inspection failures carry {reason}. Codex pins the first launch's project hook grants when hook trust is off. Later skips are in luna_session_get with settings included. First turn: wait with afterTurn 0 or omit it. See luna_guide_get for spawn rules.",
             "inputSchema": s(json!({
                 "prompt": string,
                 "provider": provider,
@@ -356,6 +356,13 @@ mod tests {
         for id in ["tr-took", "tr-top", "tr-plain", "tr-lead"] {
             agents::forget(id);
         }
+    }
+
+    #[test]
+    fn spawn_explains_when_project_hook_grants_are_pinned() {
+        let tools = tools();
+        let spawn = tools.as_array().unwrap().iter().find(|t| t["name"] == "luna_session_spawn").unwrap();
+        assert!(spawn["description"].as_str().unwrap().contains("pins the first launch's project hook grants when hook trust is off"));
     }
 
     /// Moving work to another account has a topic of its own, offered to a

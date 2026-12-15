@@ -94,6 +94,8 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("set_agent_account", Lane::Call),
     ("codex_trusted_roots", Lane::Call),
     ("set_codex_trusted_roots", Lane::Call),
+    ("trust_codex_hooks", Lane::Call),
+    ("set_trust_codex_hooks", Lane::Call),
     ("copy_on_select", Lane::Call),
     ("set_copy_on_select", Lane::Call),
     ("cli_status", Lane::Call),
@@ -359,6 +361,8 @@ pub fn dispatch_as(cmd: &str, args: Value, asker: Option<crate::agents::Window>,
             let A { roots } = parse(args)?;
             answer(crate::codex::trust::set_codex_trusted_roots(roots.into_iter().map(String::from).collect())?)
         }
+        "trust_codex_hooks" => call!(res args, crate::settings::trust_codex_hooks),
+        "set_trust_codex_hooks" => call!(res args, crate::settings::set_trust_codex_hooks, on: bool),
         "copy_on_select" => call!(ok args, crate::settings::copy_on_select),
         "set_copy_on_select" => call!(res args, crate::settings::set_copy_on_select, value: crate::settings::CopyOnSelect),
         "cli_status" => call!(ok args, crate::cli::cli_status, provider: Provider),

@@ -39,6 +39,8 @@ pub struct Settings {
     /// Folders whose projects Codex sessions start trusted on this machine,
     /// without an entry in any account's config.toml (codex/trust.rs).
     pub codex_trusted_roots: Vec<String>,
+    /// Refresh project hook grants at each start, including resumes.
+    pub trust_codex_hooks: bool,
     /// Whether a selection in a chat is copied as it is made: passed to each
     /// Codex chat (codex/launch.rs `copy_on_select_override`), written into a
     /// Claude Code account's `.claude.json` before each of its chats starts
@@ -437,10 +439,20 @@ impl Default for Settings {
             settings_parents: SettingsParents::default(),
             settings_sync_on_start: false,
             codex_trusted_roots: Vec::new(),
+            trust_codex_hooks: true,
             copy_on_select: CopyOnSelect::Off,
             library: LibrarySettings::default(),
         }
     }
+}
+
+pub fn trust_codex_hooks() -> Result<bool, String> {
+    Ok(get_checked()?.trust_codex_hooks)
+}
+
+pub fn set_trust_codex_hooks(on: bool) -> Result<bool, String> {
+    update(|s| s.trust_codex_hooks = on)?;
+    Ok(on)
 }
 
 /// Settings › Chats: copy on select.
@@ -741,6 +753,14 @@ mod tests {
         assert!(json["library"].get("audience").is_none(), "nothing set, nothing written");
         assert!(serde_json::from_str::<Settings>(r#"{"library": {"audience": {"skills": {"x": "people"}}}}"#).is_err(), "no guess");
         assert_eq!(Audience::of(&[]), Audience::EVERY, "nobody's is everybody's");
+    }
+
+    #[test]
+    fn codex_hook_trust_defaults_on_and_round_trips() {
+        assert!(serde_json::from_str::<Settings>("{}").unwrap().trust_codex_hooks);
+        let off: Settings = serde_json::from_str(r#"{"trustCodexHooks":false}"#).unwrap();
+        assert!(!off.trust_codex_hooks);
+        assert_eq!(serde_json::to_value(off).unwrap()["trustCodexHooks"], false);
     }
 
     /// Copy on select: off where the file names none, each of the three by

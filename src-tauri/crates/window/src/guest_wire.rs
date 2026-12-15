@@ -130,7 +130,7 @@ pub fn valid_reply(name: &str, value: &Value) -> bool {
         "codex_models" => typed::<Vec<choice::CodexModel>>(value),
         "chat_folder_check" => typed::<dialogs::create::FolderCheck>(value),
         "saved_title" => typed::<Option<workspace::SavedTitle>>(value),
-        "claude_folder_trusted" => value.is_boolean(),
+        "claude_folder_trusted" | "trust_codex_hooks" | "set_trust_codex_hooks" => value.is_boolean(),
         "codex_folder_trusted" => typed::<dto::CodexFolderTrust>(value),
         "codex_trusted_roots" | "set_codex_trusted_roots" => typed::<Vec<String>>(value),
         "cli_roll_back" => typed::<settings::RolledBack>(value),

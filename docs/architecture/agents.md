@@ -297,8 +297,11 @@ without a grant. Each skipped handler has an event, a command and a
 `luna_session_get` settings reflects the latest launch. For
 `folder outside codexTrustedRoots`, start the helper in a folder inside
 a trusted root. For `.codex directory outside codexTrustedRoots`, check
-the hook source in the main checkout. The other reasons are
-`project layer not trusted by Codex`, `hook launch state exceeds 8192 bytes`,
+the hook source in the main checkout. Luna refreshes grants under trusted
+roots and in account-trusted projects at each start by default. Skips
+include `project layer not trusted by Codex` and `hook launch state exceeds
+8192 bytes`. With **Trust hooks in trusted Codex folders** off, the
+original grants under Settings roots limit later starts. Other reasons are
 `added after the session started` and `changed since the session started`.
 When the initial size omissions exceeded the pin's record, an unknown
 handler gets `not granted at session start (launch state limit reached)`.
