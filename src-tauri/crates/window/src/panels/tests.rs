@@ -2,6 +2,8 @@
 //! the host what the page's does, by the same command and arguments, and
 //! shows what the host answers.
 
+mod accounts_targets;
+
 use super::{Open, Panel, cmd, demo};
 use crate::accounts::AccountsPanel;
 use crate::demo::FakeHost;
@@ -1476,6 +1478,7 @@ fn accounts_root_change_waits_for_mutations_and_clears_stale_state(cx: &mut Test
     let field = panel.read_with(f.cx, |p, _| p.rename_field()).unwrap();
     field.update_in(f.cx, |s, w, cx| s.set_value("office", w, cx));
     panel.update(f.cx, |v, cx| v.commit_rename(cx));
+    f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::RENAME_ACCOUNT)[0]["id"], identity.id);
     change(&mut f);
     assert!(f.calls(cmd::SET_ACCOUNTS_ROOT).is_empty());

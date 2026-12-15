@@ -57,8 +57,10 @@ Desktop also bypasses this protection.
 ## Where things go
 
 - Each skill and instructions file goes into the accounts you pick: every
-  account, every account of one CLI, or accounts by name. A renamed account keeps
-  what was picked for it.
+  account, every account of one CLI, or accounts by name. A name applies to every
+  target with that provider and account name. When you rename an account,
+  choose **Move rules** to transfer those choices or **Keep old name**
+  to leave them in place.
 - In **Placement**, skills and instructions for some roles can exclude an
   account or provider. Use **Except…** at a broader scope, or clear the check
   at the scope you want to keep out. **Use inherited** clears the scope's
@@ -67,8 +69,9 @@ Desktop also bypasses this protection.
   `claude/home`, including accounts added later. A named account takes
   priority over its provider, and a provider takes priority over `all`.
   At the same level an exclusion wins, so `["all", "!claude", "claude/work"]`
-  includes Codex accounts and `claude/work`. Named exclusions follow account
-  renames and are removed when the account is deleted.
+  includes Codex accounts and `claude/work`. Named exclusions follow
+  the same rename choice. Deleting the account on This PC removes its
+  named selections and exclusions.
 - **Instructions** go in as `CLAUDE.md` in a Claude Code account, `AGENTS.md` in
   a Codex one: the files each CLI reads at the start of every session in every
   project. One file serves both CLIs, and an account gets one at most.

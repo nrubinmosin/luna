@@ -90,7 +90,7 @@ and writer acknowledgments. They share the shell, inbox and board. The
 window keeps one terminal cache keyed by target and chat ID. Each pane
 uses its own model for session control, PTY output and chat actions.
 A disconnected pane waits for a live reader before restoring its backlog.
-Settings and Library use This PC. Accounts and quick chat follow the
+Settings and Library use This PC. Accounts and quick chat start on the
 focused pane, defaulting to This PC when there is no target in focus.
 New chat preselects the focused target, then the last creation target,
 then This PC. A saved guest place awaiting its models blocks these
@@ -1704,7 +1704,7 @@ checks its commands (`panels::cmd`) alongside `cmd::ALL`.
 | --- | --- | --- |
 | `library/` | scope-based Placement, a session preview, Files and System texts with gpui-component's Markdown editor | `library_*`, `set_library_draft` (sent) |
 | `settings/` | General (scale, frost, sound, G-SYNC prompts), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
-| `accounts/` | account cards grouped by provider with plan, usage, sign-in and account actions, followed by shared settings and the accounts folder, with an editor for each account's settings file | `list_accounts`, `create_account`, `rename_account`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, and the ADR-0038 editor commands |
+| `accounts/` | target selector, account cards grouped by provider, usage, sign-in and per-account settings editor. This PC also shows shared settings and the accounts folder | `list_accounts`, `create_account`, `account_selectors`, `rename_account`, `move_account_selectors`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, and the ADR-0038 editor commands |
 | `panels/properties.rs` | a session's Identity, Launch, State, MCP, and Library | `session_properties` (core), `open_session_folder` (window host) |
 
 Session Properties opens for the exact ID picked in the pane or chat row
@@ -1889,16 +1889,16 @@ only when there is no such line.
 writes (`window_prefs`) are the workspace's too (`Workspace::prefs`,
 `new_chat_start`): asked for at start, replaced as Settings changes them, so
 the new-chat dialog starts its boxes from them in a folder with no start of
-its own. A rename of an account renames it in every chat set to it
+its own. A rename updates every chat set to that account on the same target
 (`WindowState::rename_account`, as the page's store does), and a rename,
 a new or a deleted account, or a new accounts folder, has the workspace list
 the accounts again (the chats' sessions start on what it lists). The
 workspace takes the answer to a rename, a new or a deleted account on a task
-of its own (`rename_account_on_host`, `accounts_changed_by`), so the chats
+of its own (`rename_account_on_attachment`, `accounts_changed_by`), so the chats
 follow and the list is asked again even when the accounts window was closed
 before the answer came.
 
-**The agents' switch** (`accounts/view.rs`): each account card has a box
+**The agents' switch** on This PC (`accounts/view.rs`). Each account card has a box
 below its usage windows:
 "Agents may spawn sessions on this account", over the core's own list of
 accounts kept from agents (`agent_blocked_accounts`, as `provider/name`, in the
@@ -1907,11 +1907,18 @@ is asked as the window opens and on every load and Refresh, and the box stays
 disabled until it has come. Flipping it sends `set_agent_account` (`{ provider,
 name, allowed }`, the page's command) and takes the list the core answers. It
 is refused with the update freeze's reason before the core is asked
-(`Workspace::unfrozen`), as a rename is. Both commands go to the selected
-core, and the account is named by provider and name, so no path is read.
+(`Workspace::unfrozen`), as a rename is. Only This PC edits this rule. The
+provider and name apply across targets. Blocks without a matching
+local account appear above the cards with a Clear block action.
 
-**Accounts layout.** The panel scrolls through the add form, each
-provider's account cards and Shared settings, then the accounts folder.
+**Accounts layout.** The selector lists This PC first, then environments in
+registration order. Offline targets are disabled. The choice belongs only
+to the panel. Switching creates a fresh entity bound to the target, closes
+a login on its original link and retires pending questions. A lost
+connection also closes the login. A healthy reader can keep a login
+through a coordinator change. The scroll area contains the add form and
+the provider cards. Shared settings and root controls appear on This PC
+only. See [Accounts](accounts.md) for the shared rename decision.
 Folder changes use the host picker and refresh the panel and workspace
 account lists. The panel clears open rename, delete confirmation, and
 editor state when changing the root. Rename takes the selected folder's
@@ -1964,7 +1971,12 @@ Only a window still waiting for a previous sign-in can start when that
 cleanup finishes. Reconciliation and backlog replay cannot restart a
 closed pane. Cleanup sends
 `kill_session` on the same reader's current binding once those starts
-settle. A session that already exited needs no kill. The id is the
+settle. A session that already exited needs no kill. A guest UI connection
+owns only the sign-ins it launches. On EOF the core marks the connection
+closed, ends those logins under their spawn gates and rejects late starts.
+Registration checks for disconnect again to cover a launch already in
+progress. Neither a stale kill nor a fresh attachment can take another
+reader's login. Chats survive the disconnect. The id is the
 account's, so a window opened
 on it while the last one's kill is unanswered waits (`Ending`, keyed by target and login ID) and
 starts its own once it is gone: it would attach to the very process being

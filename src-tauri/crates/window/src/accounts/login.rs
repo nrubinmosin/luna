@@ -254,6 +254,18 @@ impl Render for LoginWindow {
                     .child(label("login-account", &p, a.name.clone(), false, tips).max_w(u(140.)))
                     .child(label("login-path", &p, a.path.clone(), true, tips).flex_1()),
             )
+            .children(self.scope.session_paths().is_guest().then(|| {
+                let name = crate::target_name(self.scope.target(), cx).unwrap_or("Unavailable");
+                let help = match a.provider {
+                    Provider::Codex => {
+                        "Enter the device code in your browser. If disabled, enable device code login in \
+                        ChatGPT security settings or ask your workspace admin."
+                    }
+                    Provider::Claude => "Paste the code from your browser into the terminal when prompted.",
+                };
+                let message = format!("{name} · {help}");
+                ui::note(&p, message).px(u(8.)).pb(u(4.)).flex_none()
+            }))
             .child(screen);
         div()
             .id("login-scrim")

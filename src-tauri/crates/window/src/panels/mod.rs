@@ -102,6 +102,8 @@ pub mod cmd {
     /// The window's own (`crate::cmd`): the chat list asks for it too.
     pub const LIST_ACCOUNTS: &str = crate::cmd::LIST_ACCOUNTS;
     pub const CREATE_ACCOUNT: &str = "create_account";
+    pub const ACCOUNT_SELECTORS: &str = "account_selectors";
+    pub const MOVE_ACCOUNT_SELECTORS: &str = "move_account_selectors";
     pub const RENAME_ACCOUNT: &str = "rename_account";
     /// `{ provider, name }`: `{ path, id }`, the folder the Delete... question
     /// names.
@@ -195,6 +197,8 @@ pub mod cmd {
         CLI_UPDATE_NOW,
         CLI_ROLL_BACK,
         CREATE_ACCOUNT,
+        ACCOUNT_SELECTORS,
+        MOVE_ACCOUNT_SELECTORS,
         RENAME_ACCOUNT,
         ACCOUNT_IDENTITY,
         EDIT_ACCOUNT_IDENTITY,
@@ -229,6 +233,16 @@ pub mod event {
     pub const ACCOUNT_HEALTH: &str = "accounts://health";
 
     pub const ALL: &[&str] = &[CLI_STATUS, CLI_CANARY, ACCOUNT_HEALTH];
+}
+
+/// Even a new stamp on the same live reader invalidates pending account decisions.
+pub(crate) fn reconcile_accounts(models: &Models, cx: &mut App) {
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+    if let Some(Open::Accounts(a)) = layer.read(cx).open.clone()
+        && a.read(cx).belongs_to(models)
+    {
+        a.update(cx, |a, cx| a.reconcile(cx));
+    }
 }
 
 /// One of the panels' events, to the open panel it is about.
@@ -674,7 +688,11 @@ pub(crate) fn describe(cx: &App) -> String {
     match &layer.read(cx).open {
         None => "no panel up".into(),
         Some(Open::Library(v)) => format!("library up, incoming {}", v.read(cx).incoming_item()),
-        Some(Open::Accounts(v)) => format!("accounts up, sign-in {}", v.read(cx).login_state(cx).unwrap_or_else(|| "none".into())),
+        Some(Open::Accounts(v)) => format!(
+            "accounts up, sign-in {}, {}",
+            v.read(cx).login_state(cx).unwrap_or_else(|| "none".into()),
+            v.read(cx).account_state(cx)
+        ),
         Some(open) => format!("{} up", open.panel().name()),
     }
 }
@@ -887,6 +905,14 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         ("config", Some(Open::Accounts(v))) => {
             let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
             v.clone().update(cx, |v, cx| v.editor_drive(action, text, window, cx))
+        }
+        ("accounts-target", Some(Open::Accounts(v))) => {
+            v.update(cx, |v, cx| v.pick_target(rest, window, cx));
+            true
+        }
+        ("rename-to", Some(Open::Accounts(v))) => {
+            v.update(cx, |v, cx| v.rename_to(rest, window, cx));
+            true
         }
         ("rename", Some(Open::Accounts(v))) => match rest.parse::<usize>() {
             Ok(i) => {

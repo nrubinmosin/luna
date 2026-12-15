@@ -1119,6 +1119,12 @@ mod tests {
         };
         for command in [
             "coordinate_environment",
+            "account_selectors",
+            "move_account_selectors",
+            "set_agent_account",
+            "library_set_accounts",
+            "library_set_audience",
+            "set_settings_parent",
             "read_text_file",
             "open_text_file_editor",
             "open_text_file_folder",

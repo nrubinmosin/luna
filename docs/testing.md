@@ -179,7 +179,9 @@ Linux artifact. The script refuses mismatched fingerprints.
 
 It uses a unique background test window, signed test fixtures on a local
 loopback registry, and new guest-local fake accounts. No host account is
-cloned or signed in. Each fake chat runs one helper before the first
+cloned or signed in. The driver opens Accounts, switches to the environment,
+renames the fake Claude account, verifies the guest directory and the
+unchanged This PC list, then restores the name. Each fake chat runs one helper before the first
 scripted prompt. This keeps a delayed Codex turn completion from making
 the synthetic wait look abandoned. The test stops the new environment,
 starts it from New chat and verifies the first guest Claude session before

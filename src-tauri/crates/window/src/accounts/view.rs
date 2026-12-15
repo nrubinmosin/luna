@@ -1,5 +1,8 @@
 //! The accounts window's view, and what each of its controls asks of the host.
 
+mod selectors;
+mod targets;
+
 use super::editor::ConfigEditor;
 use super::login::{Closed, LoginWindow};
 use super::{Account, AccountsRoot, Identity, Limits, SyncReport, SyncState, badge, label};
@@ -64,6 +67,7 @@ pub struct AccountsPanel {
     add_name: Entity<InputState>,
     /// The account being renamed, and its name field.
     renaming: Option<Rename>,
+    choice: Option<Rc<selectors::Question>>,
     /// The drop-down list open, by its selector.
     pub menu: Option<String>,
     scroll: ScrollHandle,
@@ -92,13 +96,18 @@ impl AccountsPanel {
         let add_name = cx.new(|cx| InputState::new(window, cx).placeholder("Account name, e.g. work"));
         let subs = vec![
             cx.observe(&models.shell, |v, shell, cx| {
+                v.reconcile(cx);
                 if let Some(editor) = &v.editor {
                     let palette = shell.read(cx).palette();
                     editor.update(cx, |e, cx| e.set_palette(palette, cx));
                 }
                 cx.notify();
             }),
-            cx.subscribe(&models.core, |v, _, _: &NewEpoch, cx| v.load_initial(cx)),
+            cx.subscribe(&models.core, |v, _, _: &NewEpoch, cx| v.reconcile(cx)),
+            cx.subscribe(&models.shell, |v, _, _: &crate::TargetsChanged, cx| {
+                v.reconcile(cx);
+                cx.notify();
+            }),
             cx.subscribe_in(&add_name, window, |this, _, e: &InputEvent, window, cx| match e {
                 InputEvent::PressEnter { .. } => this.create(window, cx),
                 InputEvent::Change => cx.notify(),
@@ -121,6 +130,7 @@ impl AccountsPanel {
             add_provider: Provider::Claude,
             add_name,
             renaming: None,
+            choice: None,
             menu: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -155,6 +165,9 @@ impl AccountsPanel {
         self.error = None;
         self.menu = None;
         self.load(cx);
+        if !self.native() {
+            return;
+        }
         self.load_sync(cx);
         let scope = Attachment::capture(&self.models.host);
         let root = ask::<AccountsRoot>(&scope, cmd::GET_ACCOUNTS_ROOT, json!({}));
@@ -227,6 +240,9 @@ impl AccountsPanel {
 
     /// The accounts agents may not spawn on (`agent_blocked_accounts`).
     fn load_blocked(&mut self, cx: &mut Context<Self>) {
+        if !self.native() {
+            return;
+        }
         let scope = Attachment::capture(&self.models.host);
         let answer = ask::<Vec<String>>(&scope, cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
         cx.spawn(async move |this, cx| {
@@ -255,18 +271,36 @@ impl AccountsPanel {
     /// while an update installs, as any change of an account is. The core
     /// answers the list as it is then.
     pub fn set_agents_may(&mut self, a: &Account, allowed: bool, cx: &mut Context<Self>) {
+        self.set_access(a.provider, &a.name, allowed, cx);
+    }
+
+    pub(crate) fn set_access(&mut self, provider: Provider, name: &str, allowed: bool, cx: &mut Context<Self>) {
         if let Err(why) = self.models.workspace.read(cx).unfrozen() {
             self.error = Some(why);
             cx.notify();
             return;
         }
-        let args = json!({ "provider": a.provider, "name": a.name, "allowed": allowed });
+        let args = json!({ "provider": provider, "name": name, "allowed": allowed });
         self.run(cmd::SET_AGENT_ACCOUNT, args, cx, |v, list, cx| {
             v.blocked = serde_json::from_value(list).ok();
             if let Some(blocked) = v.blocked.clone() {
                 v.models.status.update(cx, |status, cx| status.set_blocked(blocked, cx));
             }
         });
+    }
+
+    /// A shared block can outlive the local folder or move to a name
+    /// that exists only on a guest. There is no local card to clear it.
+    pub(crate) fn other_blocks(&self) -> Vec<(Provider, String)> {
+        let (Some(accounts), Some(blocked)) = (&self.accounts, &self.blocked) else { return Vec::new() };
+        blocked
+            .iter()
+            .filter_map(|key| {
+                let (kind, name) = key.split_once('/')?;
+                let provider = Provider::ALL.into_iter().find(|p| p.key() == kind)?;
+                (!accounts.iter().any(|a| a.provider == provider && a.name == name)).then(|| (provider, name.to_owned()))
+            })
+            .collect()
     }
 
     fn load_sync(&mut self, cx: &mut Context<Self>) {
@@ -319,6 +353,9 @@ impl AccountsPanel {
             }
             let got = answer.and_then(|v: Value| Limits::read(provider, v));
             let _ = this.update(cx, |v, cx| {
+                if !v.still_displayed_on(&scope) {
+                    return;
+                }
                 // Its own Refresh is over; a newer one, asked since the
                 // account was made again, still runs.
                 if v.refreshing.get(&path) == Some(&generation) {
@@ -344,7 +381,7 @@ impl AccountsPanel {
             self.close_editor(window, cx);
             return false;
         }
-        !(self.deleting.take().is_some() || self.menu.take().is_some() || self.renaming.take().is_some())
+        !(self.choice.take().is_some() || self.deleting.take().is_some() || self.menu.take().is_some() || self.renaming.take().is_some())
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -382,12 +419,17 @@ impl AccountsPanel {
         .detach();
     }
 
+    fn current(&self) -> Option<Attachment> {
+        self.displayed_on.clone().filter(|scope| scope.ensure_current().is_ok())
+    }
+
     fn still_displayed_on(&self, scope: &Attachment) -> bool {
-        self.displayed_on.as_ref().is_some_and(|shown| shown.same(scope)) && scope.ensure_current().is_ok()
+        self.current().is_some_and(|shown| shown.same(scope))
     }
 
     fn edit_scope(&mut self, cx: &mut Context<Self>) -> Option<Attachment> {
-        if self.models.core.read(cx).link().state == crate::dto::LinkState::Up
+        if self.native()
+            && self.models.core.read(cx).link().state == crate::dto::LinkState::Up
             && let Some(scope) = self.displayed_on.as_ref().filter(|scope| self.still_displayed_on(scope))
         {
             return Some(scope.clone());
@@ -408,17 +450,20 @@ impl AccountsPanel {
         if name.is_empty() || self.creating || self.changing_root {
             return;
         }
+        let Some(scope) = self.current() else { return };
         self.creating = true;
         cx.notify();
         let field = self.add_name.clone();
         let provider = self.add_provider;
-        let scope = Attachment::capture(&self.models.host);
         let answer = scope.call(cmd::CREATE_ACCOUNT, json!({ "provider": provider, "name": name }));
         // The workspace lists the accounts again itself, this window open or not.
         let answer = self.models.workspace.update(cx, |w, cx| w.accounts_changed_by(answer, cx));
         cx.spawn_in(window, async move |this, cx| {
             let got = answer.await;
             let _ = this.update_in(cx, |v, window, cx| {
+                if !v.still_displayed_on(&scope) {
+                    return;
+                }
                 v.creating = false;
                 match got {
                     Ok(made) => {
@@ -444,7 +489,7 @@ impl AccountsPanel {
     }
 
     fn start_rename(&mut self, a: Account, window: &mut Window, cx: &mut Context<Self>) {
-        if self.changing_root || self.mutating_account {
+        if self.changing_root || self.mutating_account || self.choice.is_some() {
             return;
         }
         if let Some(why) = self.models.workspace.read(cx).list_wait() {
@@ -452,7 +497,7 @@ impl AccountsPanel {
             cx.notify();
             return;
         }
-        let scope = Attachment::capture(&self.models.host);
+        let Some(scope) = self.current() else { return };
         let named = ask::<Identity>(&scope, cmd::ACCOUNT_IDENTITY, json!({ "provider": a.provider, "name": a.name }));
         let field = cx.new(|cx| InputState::new(window, cx).default_value(a.name.clone()));
         cx.subscribe_in(&field, window, |this, _, e: &InputEvent, _, cx| {
@@ -509,15 +554,6 @@ impl AccountsPanel {
         self.rename_on(Attachment::capture(&self.models.host), a, to, id, cx);
     }
 
-    fn rename_on(&mut self, scope: Attachment, a: &Account, to: &str, id: &Identity, cx: &mut Context<Self>) {
-        if self.changing_root || self.mutating_account {
-            return;
-        }
-        let renamed =
-            self.models.workspace.update(cx, |w, cx| w.rename_account_on_attachment(scope, a.provider.into(), &a.name, to, id, cx));
-        self.mutation(renamed, cx);
-    }
-
     /// Delete...: the account's folder named first (`account_identity`),
     /// its path and its identity on the drive; the question asks of that one.
     /// Not before the chat list has come: the question names the chats on it.
@@ -530,13 +566,13 @@ impl AccountsPanel {
             cx.notify();
             return;
         }
-        let scope = Attachment::capture(&self.models.host);
+        let Some(scope) = self.current() else { return };
         let named = ask::<Identity>(&scope, cmd::ACCOUNT_IDENTITY, json!({ "provider": a.provider, "name": a.name }));
         let request = self.root_request;
         cx.spawn(async move |this, cx| {
             let got = named.await;
             let _ = this.update(cx, |v, cx| {
-                if v.root_request != request || v.changing_root || v.mutating_account {
+                if !v.still_displayed_on(&scope) || v.root_request != request || v.changing_root || v.mutating_account {
                     return;
                 }
                 match got {
@@ -558,7 +594,7 @@ impl AccountsPanel {
     }
 
     fn delete_on(&mut self, scope: &Attachment, a: &Account, id: &Identity, cx: &mut Context<Self>) {
-        if self.changing_root || self.mutating_account {
+        if !self.still_displayed_on(scope) || self.changing_root || self.mutating_account {
             return;
         }
         if let Some(why) = self.models.workspace.read(cx).list_wait() {
@@ -573,10 +609,14 @@ impl AccountsPanel {
     }
 
     fn mutation(&mut self, answer: Answer, cx: &mut Context<Self>) {
+        let Some(scope) = self.current() else { return };
         self.mutating_account = true;
         cx.spawn(async move |this, cx| {
             let result = answer.await;
             let _ = this.update(cx, |v, cx| {
+                if !v.still_displayed_on(&scope) {
+                    return;
+                }
                 v.mutating_account = false;
                 v.error = result.err();
                 if v.error.is_none() {
@@ -627,7 +667,9 @@ impl AccountsPanel {
 
     /// Sign in: the account's CLI login in a terminal over this window.
     pub fn sign_in(&mut self, a: Account, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_login(Attachment::capture(&self.models.host), a, None, window, cx);
+        if let Some(scope) = self.current() {
+            self.open_login(scope, a, None, window, cx);
+        }
     }
 
     /// The login of `a`; `bound`, the identity its folder must still have
@@ -665,7 +707,7 @@ impl AccountsPanel {
         if self.editor.is_some() || self.changing_root || self.mutating_account {
             return;
         }
-        let host = Attachment::capture(&self.models.host);
+        let Some(host) = self.current() else { return };
         let p = self.models.shell.read(cx).palette();
         let close = self.act(cx, Self::close_editor);
         self.editor = Some(cx.new(|cx| ConfigEditor::new(host, account, close, p, window, cx)));
@@ -703,7 +745,8 @@ impl AccountsPanel {
     }
 
     fn can_change_root(&self, cx: &gpui::App) -> bool {
-        !self.changing_root
+        self.native()
+            && !self.changing_root
             && !self.creating
             && !self.mutating_account
             && self.editor.as_ref().is_none_or(|editor| !editor.read(cx).saving())
@@ -714,7 +757,7 @@ impl AccountsPanel {
     }
 
     fn set_root_on(&mut self, scope: &Attachment, path: String, cx: &mut Context<Self>) {
-        if !self.can_change_root(cx) {
+        if !self.still_displayed_on(scope) || !self.can_change_root(cx) {
             return;
         }
         self.root_request += 1;
@@ -723,11 +766,15 @@ impl AccountsPanel {
         self.editor = None;
         self.menu = None;
         self.changing_root = true;
+        let scope = scope.clone();
         let answer = scope.call(cmd::SET_ACCOUNTS_ROOT, json!({ "path": path }));
         let answer = self.models.workspace.update(cx, |w, cx| w.accounts_changed_by(answer, cx));
         cx.spawn(async move |this, cx| {
             let result = answer.await.and_then(|value| serde_json::from_value::<AccountsRoot>(value).map_err(|e| e.to_string()));
             let _ = this.update(cx, |v, cx| {
+                if !v.still_displayed_on(&scope) {
+                    return;
+                }
                 v.changing_root = false;
                 match result {
                     Ok(root) => {
@@ -757,33 +804,65 @@ impl Render for AccountsPanel {
                 v.close(cx);
             }
         });
-        let mut rows = vec![heading(&p, "Add account"), self.add_row(&p, cx)];
-        if let Some(e) = &self.error {
-            rows.push(ui::alert(&p, Tone::Trouble, e.clone()));
-        }
-        match &self.accounts {
-            None => rows.push(ui::note(&p, "Reading the accounts...")),
-            Some(accounts) => {
-                for provider in Provider::ALL {
-                    let mine: Vec<_> = accounts.iter().enumerate().filter(|(_, a)| a.provider == provider).collect();
-                    let n = mine.len();
-                    rows.push(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(u(8.))
-                            .pt(u(6.))
-                            .child(badge(&p, provider))
-                            .child(format!("{n} {}", if n == 1 { "account" } else { "accounts" })),
-                    );
-                    rows.extend(mine.iter().map(|(i, a)| self.account(*i, a, &p, tips, cx)));
-                    rows.push(self.shared(provider, n, &p, tips, cx));
+        let mut rows = Vec::new();
+        rows.extend(self.target_row(&p, tips, cx));
+        if let Some(why) = self.offline(cx) {
+            rows.push(ui::note(&p, why));
+        } else {
+            rows.extend([heading(&p, "Add account"), self.add_row(&p, cx)]);
+            if let Some(e) = &self.error {
+                rows.push(ui::alert(&p, Tone::Trouble, e.clone()));
+            }
+            if self.native() {
+                let other = self.other_blocks();
+                if !other.is_empty() {
+                    rows.push(heading(&p, "Agent blocks without a local account"));
+                    rows.push(ui::note(&p, "Clearing a block lets agents use this provider and account name on every target."));
+                    for (i, (provider, name)) in other.into_iter().enumerate() {
+                        let key = format!("{}/{}", provider.key(), name);
+                        let clear = self.act_on_display(cx, move |v, _, cx| v.set_access(provider, &name, true, cx));
+                        rows.push(ui::row(
+                            &p,
+                            key,
+                            None,
+                            ui::button(&format!("accounts-unblock-{i}"), &p, "Clear block", !self.changing_root, clear),
+                        ));
+                    }
                 }
             }
+            match &self.accounts {
+                None => rows.push(ui::note(&p, "Reading the accounts...")),
+                Some(accounts) => {
+                    for provider in Provider::ALL {
+                        let mine: Vec<_> = accounts.iter().enumerate().filter(|(_, a)| a.provider == provider).collect();
+                        let n = mine.len();
+                        rows.push(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(u(8.))
+                                .pt(u(6.))
+                                .child(badge(&p, provider))
+                                .child(format!("{n} {}", if n == 1 { "account" } else { "accounts" })),
+                        );
+                        rows.extend(mine.iter().map(|(i, a)| self.account(*i, a, &p, tips, cx)));
+                        if self.native() {
+                            rows.push(self.shared(provider, n, &p, tips, cx));
+                        }
+                    }
+                }
+            }
+            if self.native() {
+                rows.push(heading(&p, "Accounts folder"));
+                rows.push(self.folder(&p, tips, cx));
+            } else {
+                rows.push(ui::note(
+                    &p,
+                    "Sign-in and account files stay in this environment. Manage shared settings and agent access on This PC.",
+                ));
+            }
         }
-        rows.push(heading(&p, "Accounts folder"));
-        rows.push(self.folder(&p, tips, cx));
         // The menu is deferred past the scroll mask. Dismiss it when the
         // panel scrolls so it cannot stay over an unrelated row.
         let scroll = self.scroll.clone();
@@ -807,6 +886,7 @@ impl Render for AccountsPanel {
             .child(ui::scroll("accounts-scroll", &p, area).tracked(&scroll));
         let frame = ui::frame(&p, "accounts", "Accounts", u(1100.), close, scroll_area).h(u(900.)).relative().track_focus(&self.focus);
         frame
+            .children(self.choice.as_ref().map(|q| self.selector_question(q, &p, cx)))
             .children(self.deleting.clone().map(|(a, id, scope)| self.question(a, id, scope, cx).render(&p, "accounts-ask")))
             .children(self.login.as_ref().map(|(login, _)| login.clone()))
             .children(self.editor.clone())
@@ -853,7 +933,7 @@ impl AccountsPanel {
                     p,
                     if self.creating { "Adding..." } else { "Add account" },
                     ready && !empty,
-                    self.act(cx, |v, window, cx| v.create(window, cx)),
+                    self.act_on_display(cx, |v, window, cx| v.create(window, cx)),
                 )),
         )
     }
@@ -886,7 +966,7 @@ impl AccountsPanel {
                     p,
                     "Rename",
                     rename.identity.is_some(),
-                    self.act(cx, |v, _, cx| v.commit_rename(cx)),
+                    self.act_on_display(cx, |v, _, cx| v.commit_rename(cx)),
                 ))
                 .child(ui::button(
                     &format!("accounts-rename-cancel-{i}"),
@@ -929,7 +1009,7 @@ impl AccountsPanel {
                     p,
                     "Sign in",
                     enabled && self.login.is_none(),
-                    self.act(cx, move |v, window, cx| v.sign_in(sign_in.clone(), window, cx)),
+                    self.act_on_display(cx, move |v, window, cx| v.sign_in(sign_in.clone(), window, cx)),
                 )
             }))
             .child(ui::button(
@@ -937,7 +1017,7 @@ impl AccountsPanel {
                 p,
                 "Rename...",
                 enabled && self.renaming.is_none(),
-                self.act(cx, move |v, window, cx| v.start_rename(rename.clone(), window, cx)),
+                self.act_on_display(cx, move |v, window, cx| v.start_rename(rename.clone(), window, cx)),
             ))
             .children((!signed_out || a.blocked.is_some()).then(|| {
                 ui::button(
@@ -945,7 +1025,7 @@ impl AccountsPanel {
                     p,
                     if refreshing { "Refreshing..." } else { "Refresh" },
                     enabled && !refreshing,
-                    self.act(cx, move |v, _, cx| {
+                    self.act_on_display(cx, move |v, _, cx| {
                         v.load_blocked(cx);
                         v.ask_limits(&refresh, true, cx);
                     }),
@@ -956,13 +1036,13 @@ impl AccountsPanel {
                 p,
                 "Edit settings",
                 enabled,
-                self.act(cx, move |v, window, cx| v.open_editor(edit.clone(), window, cx)),
+                self.act_on_display(cx, move |v, window, cx| v.open_editor(edit.clone(), window, cx)),
             ))
             .child(
                 Button::new(format!("accounts-delete-{i}"), "Delete...")
                     .danger()
                     .enabled(enabled)
-                    .on_click_rc(self.act(cx, move |v, _, cx| v.ask_delete_of(delete.clone(), cx)))
+                    .on_click_rc(self.act_on_display(cx, move |v, _, cx| v.ask_delete_of(delete.clone(), cx)))
                     .render(p),
             );
         let mut card = ui::card(p)
@@ -985,23 +1065,30 @@ impl AccountsPanel {
         } else if let Some(LimitsState::Failed(e)) = limits {
             card = card.child(ui::alert(p, Tone::Trouble, e.clone()));
         }
+        if !self.native() {
+            return card;
+        }
         let may = self.agents_may(a);
         let toggle = a.clone();
         card.children(matches!(limits, Some(LimitsState::Got(l)) if l.signed_in && a.blocked.is_none()).then(|| ui::fade(p))).child(
             ui::row(
                 p,
                 "Agents may spawn sessions on this account",
-                Some(if signed_out {
+                Some(if !may && (signed_out || a.blocked.is_some()) {
+                    "Allow agents on this name across all targets. Local sign-in and limits stay the same.".into()
+                } else if signed_out {
                     "Sign in to let this account start sessions.".into()
-                } else {
+                } else if cx.global::<crate::Targets>().0.len() == 1 {
                     "Off keeps helpers and leads off this account. Your own chats are unaffected.".into()
+                } else {
+                    "Off blocks helpers and leads on this provider and account name on every target. Your chats are unaffected.".into()
                 }),
                 ui::check(
                     &format!("accounts-agents-{i}"),
                     p,
                     "",
                     may && !signed_out,
-                    enabled && self.blocked.is_some() && !signed_out && a.blocked.is_none(),
+                    enabled && self.blocked.is_some() && (!may || (!signed_out && a.blocked.is_none())),
                     self.act_on_display(cx, move |v, _, cx| {
                         let now = v.agents_may(&toggle);
                         v.set_agents_may(&toggle, !now, cx);
@@ -1137,10 +1224,13 @@ impl AccountsPanel {
     }
     fn question(&self, a: Account, id: Identity, scope: Attachment, cx: &Context<Self>) -> Confirm {
         Confirm {
-            title: "Delete account".into(),
+            title: crate::target_text(scope.target(), "Delete account".into(), cx).into(),
             body: self.question_text(&a, &id, cx).into(),
             yes: "Delete".into(),
-            on_yes: self.act(cx, move |v, _, cx| {
+            on_yes: self.act_on_display(cx, move |v, _, cx| {
+                if !v.deleting.as_ref().is_some_and(|(current, identity, _)| current == &a && identity == &id) {
+                    return;
+                }
                 v.deleting = None;
                 v.delete_on(&scope, &a, &id, cx);
             }),
@@ -1240,7 +1330,11 @@ impl AccountsPanel {
 
     #[cfg(any(test, luna_test, feature = "shots"))]
     pub fn open_parent_menu(&mut self, id: &str, cx: &mut Context<Self>) {
-        let mut row = 2 + usize::from(self.error.is_some());
+        let mut row = 2 + usize::from(self.error.is_some()) + usize::from(cx.global::<crate::Targets>().0.len() > 1);
+        let blocks = self.other_blocks().len();
+        if blocks > 0 {
+            row += 2 + blocks;
+        }
         for prov in Provider::ALL {
             row += 1 + self.accounts.iter().flatten().filter(|a| a.provider == prov).count();
             if id == format!("accounts-parent-{}", prov.key()) {
@@ -1251,6 +1345,27 @@ impl AccountsPanel {
             }
             row += 1;
         }
+    }
+
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn rename_to(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rename) = &self.renaming {
+            rename.field.update(cx, |f, cx| f.set_value(name.to_owned(), window, cx));
+            self.commit_rename(cx);
+        }
+    }
+
+    #[cfg(luna_test)]
+    pub(crate) fn account_state(&self, cx: &gpui::App) -> String {
+        let target = crate::target_name(&self.models.host.binding().target, cx).unwrap_or("Removed");
+        let ready = self.renaming.as_ref().is_some_and(|r| r.identity.is_some());
+        // Only the isolated fake CLI acceptance run needs account names.
+        let names = if std::env::var_os("LUNA_FAKE_CLI").is_some() {
+            self.accounts.iter().flatten().map(|a| format!("{}/{}", a.provider.key(), a.name)).collect::<Vec<_>>().join(",")
+        } else {
+            String::new()
+        };
+        format!("target {target} accounts [{names}] rename-ready {ready}")
     }
 
     /// The `i`th account's name in edit, as its Rename starts it (the driver's).

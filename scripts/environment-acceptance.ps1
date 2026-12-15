@@ -5,6 +5,32 @@ function Start-Chat([string]$Path, [int]$Account) {
     Drive @('newchat create')
 }
 
+function Assert-AcceptanceAccounts {
+    $pc = 'target This PC accounts \[claude/native-fake,claude/template,codex/template\]'
+    $guestList = 'target ' + $name + ' accounts \[claude/claude-fake,codex/codex-fake\]'
+    Drive @('panel accounts')
+    Expect-Drive 'panels' $pc
+    Drive @("accounts-target $name")
+    Expect-Drive 'panels' $guestList
+    Drive @('rename 0')
+    Expect-Drive 'panels' ($guestList + ' rename-ready true')
+    Drive @('rename-to guest-renamed')
+    $renamed = $guestList.Replace('claude-fake', 'guest-renamed')
+    Expect-Drive 'panels' $renamed
+    Guest @('/bin/sh', '-ec', 'test -d "$1/guest-renamed" && test ! -e "$1/claude-fake"', 'sh', "$root/luna/accounts/anthropic") | Out-Null
+    Drive @('accounts-target This PC')
+    Expect-Drive 'panels' $pc
+    # Return the original name before starting both fake chats.
+    Drive @("accounts-target $name")
+    Expect-Drive 'panels' $renamed
+    Drive @('rename 0')
+    Expect-Drive 'panels' ($renamed + ' rename-ready true')
+    Drive @('rename-to claude-fake')
+    Expect-Drive 'panels' $guestList
+    Drive @('panel settings')
+    Record-Acceptance 'guestAccountRename'
+}
+
 # No guest has a chat yet. Stop it, then use New chat itself to start
 # the first provider while the focused board still belongs to This PC.
 function Start-ChatOnStoppedEnvironment {

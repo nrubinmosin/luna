@@ -5,11 +5,16 @@
 
 use crate::dto::{Core, CoreState, LinkState, ThemePref};
 use crate::host::{Answer, Host, Inbox, Mailbox, OutputSink, cmd, mailbox};
+use crate::identity::{EnvironmentId, Qualified, Target};
 use crate::term::SessionSpec;
 use crate::term::paste::Provider;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+fn work_target() -> Target {
+    Target::Docker(EnvironmentId::try_from("0123456789abcdef0123456789abcdef".to_owned()).unwrap())
+}
 
 type Responder = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 
@@ -17,7 +22,7 @@ type Responder = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 pub struct FakeHost {
     #[cfg(test)]
     pub(crate) coordinator: Mutex<Option<(String, u64)>>,
-    pub(crate) target: Mutex<crate::identity::Target>,
+    pub(crate) target: Mutex<Target>,
     session_paths: Mutex<crate::SessionPaths>,
     revision: Mutex<Option<u64>>,
     answers: Mutex<HashMap<String, Value>>,
@@ -258,9 +263,9 @@ pub struct Scene {
     /// Then the driver's lines, one after another (panels/mod.rs `drive`):
     /// the panel opened and what is done in it.
     pub drive: Vec<&'static str>,
-    /// What a session prints once the driver's lines are done: its id, and
+    /// What a session prints once the driver's lines are done: its target, id and
     /// the text (the sign-in terminal's CLI).
-    pub output: Option<(&'static str, String)>,
+    pub output: Option<(Qualified<&'static str>, String)>,
 }
 
 /// What a scene's terminal shows.
@@ -401,22 +406,23 @@ impl Scene {
             host.fail(command, Some(why));
         }
         let (mailbox, inbox) = mailbox();
-        if matches!(
-            self.name,
-            "chats-targets"
-                | "chats-targets-three"
-                | "dialog-new-chat-targets"
-                | "dialog-new-chat-starting"
-                | "chats-targets-notices"
-                | "chats-targets-empty"
-                | "settings-environments"
-                | "settings-environments-remove"
-        ) {
+        let accounts_demo = matches!(self.name, "accounts-targets" | "accounts-guest" | "accounts-rules" | "accounts-device");
+        if accounts_demo
+            || matches!(
+                self.name,
+                "chats-targets"
+                    | "chats-targets-three"
+                    | "dialog-new-chat-targets"
+                    | "dialog-new-chat-starting"
+                    | "chats-targets-notices"
+                    | "chats-targets-empty"
+                    | "settings-environments"
+                    | "settings-environments-remove"
+            )
+        {
             let guest = FakeHost::new();
             guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
-            *guest.target.lock().unwrap() = crate::identity::Target::Docker(
-                crate::identity::EnvironmentId::try_from("0123456789abcdef0123456789abcdef".to_owned()).unwrap(),
-            );
+            *guest.target.lock().unwrap() = work_target();
             guest.answer(cmd::CORE_STATE, json!({"state":"up","core":core(),"revision":1}));
             let mut catalog = chats_state(1, true);
             catalog.folders[0].path = "/work/parser".into();
@@ -428,14 +434,13 @@ impl Scene {
             if self.name == "chats-targets-empty" {
                 catalog = Default::default();
             }
-            if matches!(self.name, "chats-targets-three" | "dialog-new-chat-targets" | "dialog-new-chat-starting") {
+            if accounts_demo || matches!(self.name, "chats-targets-three" | "dialog-new-chat-targets" | "dialog-new-chat-starting") {
                 crate::dialogs::demo::answer_all(&guest);
                 catalog.new_chat.last_folder = Some("/work/parser".into());
                 compact_catalog(&mut catalog);
                 let stopped = FakeHost::new();
                 stopped.session_paths_as(crate::SessionPaths::GuestLinux(2));
-                *stopped.target.lock().unwrap() =
-                    crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+                *stopped.target.lock().unwrap() = Target::Docker(EnvironmentId::try_from("b".repeat(32)).unwrap());
                 stopped.answer(cmd::CORE_STATE, json!({"state":"stopped","revision":1}));
                 if self.name == "dialog-new-chat-starting" {
                     host.answer(crate::panels::cmd::ENVIRONMENT_LIST, json!({
@@ -454,7 +459,25 @@ impl Scene {
             }
             let saved = if self.name == "chats-targets-notices" { json!({"readError": "Access denied."}) } else { kept(&catalog) };
             guest.answer(cmd::WINDOW_STATE, saved);
-            guest.answer(cmd::LIST_ACCOUNTS, accounts());
+            if accounts_demo {
+                crate::panels::demo::answer_all(&guest);
+                guest.answer(
+                    cmd::LIST_ACCOUNTS,
+                    json!([
+                        {"provider":"claude","name":"work","path":"/luna/accounts/anthropic/work"},
+                        {"provider":"codex","name":"main","path":"/luna/accounts/openai/main"}
+                    ]),
+                );
+                if self.name == "accounts-rules" {
+                    guest.answer(
+                        cmd::LIST_ACCOUNTS,
+                        json!([{"provider":"claude","name":"office","path":"/luna/accounts/anthropic/office"}]),
+                    );
+                }
+                guest.answer(crate::panels::cmd::CODEX_LIMITS, json!({"signedIn":false}));
+            } else {
+                guest.answer(cmd::LIST_ACCOUNTS, accounts());
+            }
             guest.answer(cmd::SESSIONS_META, looks());
             guest.answer(cmd::ENSURE_CODEX_SESSION, attached("", 1));
             #[cfg(feature = "shots")]
@@ -934,6 +957,16 @@ pub fn scenes() -> Vec<Scene> {
                     });
                     scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
                 }
+                "accounts-rules" => {
+                    scene.answers.push((crate::panels::cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/work"])));
+                    scene.answers.push((
+                        crate::panels::cmd::ACCOUNT_SELECTORS,
+                        json!({"revision":"revision","from":["agent block"],"to":["skill review"]}),
+                    ));
+                }
+                "accounts-targets" => {
+                    scene.answers.push((crate::panels::cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/home", "codex/office"])))
+                }
                 // Chats on the account the question names.
                 "accounts-delete" => scene.kept = kept(&chats_state(2, true)),
                 // Four panes: a bottom one's badge.
@@ -941,7 +974,11 @@ pub fn scenes() -> Vec<Scene> {
                 "dialog-new-chat-targets" | "dialog-new-chat-starting" => scene.kept = kept(&compact_native()),
                 "dialog-new-chat-connecting" => scene.core = CoreState { revision: 1, ..link(LinkState::Starting, None, None) },
                 n if n.starts_with("dialog-") => scene.kept = kept(&chats_state(2, true)),
-                "accounts-signin" => scene.output = Some(("login:codex:main", login_output())),
+                "accounts-signin" => scene.output = Some((Qualified(Target::ThisPc, "login:codex:main"), login_output())),
+                "accounts-device" => {
+                    let output = "Codex · Device sign-in\r\n\r\nEnter this one-time code in your browser: DEMO-1234\r\n";
+                    scene.output = Some((Qualified(work_target(), "login:codex:main"), output.into()));
+                }
                 _ => {}
             }
             out.push(scene);

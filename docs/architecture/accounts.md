@@ -49,8 +49,10 @@ the account's a link or junction, and inside the root once resolved), and
 the native window's is bound to the folder its question named, by path and
 identity on the drive (`account_identity`, `delete_account_checked`).
 
-Accounts uses the focused pane's core, defaulting to This PC. Each core lists, validates and
-changes its own accounts. Sign-in cleanup is keyed by target and login
+Accounts initially selects the focused pane's core, defaulting to This PC.
+Switching targets replaces the panel and cancels any pending sign-in.
+Each core lists, validates and changes its own accounts.
+Sign-in cleanup is keyed by target and login
 session ID, so another target can sign in to a same-named account while
 the first one closes. A Docker
 core uses `<volume>/luna/accounts` regardless of any saved native override.
@@ -91,9 +93,8 @@ accounts root's device), holds the account's to the identity asked about
 where there is one, and removes it through that handle
 (`held::Dir::remove_tree`): a link inside goes as itself, a mount inside
 refuses the removal before anything goes. List is a readdir of the two
-subfolders. A fresh account gets no file. A rename carries every chat, the
-agents' list, the settings parent and all the library keeps of the account
-along (docs/architecture/library.md, "Reaches"), refused while a chat or
+subfolders. A fresh account gets no file. A rename carries local chats, the native
+settings parent and the Library ledger along. Luna refuses it while a chat or
 helper runs on it, an idle or restored helper included
 (`background::uses_account`) and a start waiting for its library pass
 (`library::lay_out_for`), asked again under the library's lock. A rename and a
@@ -499,4 +500,24 @@ stale temporary files under the edit lock, uses the native
 Codex copy routine for projects and reviewed hooks, and verifies a private
 atomic replacement through the held directory. Shared blocked-account
 and library reach keys select the same provider and name everywhere.
-Renaming or deleting a guest account leaves these selectors unchanged.
+Guest deletion leaves these selectors unchanged. A rename checks
+`account_selectors` on This PC. If agent blocks or named Library rules
+include or exclude either key, Accounts lists both sets of rules and
+matching targets. It includes busy and archived registrations in the
+unchecked list. A destination-only rule requires consent to rename.
+Only rules on the old key can move. The revision covers the two provider-qualified names, agent
+blocks and Library settings. The native settings writer rechecks it
+under the write lock. Neither choice moves an account folder on any
+other target.
+
+On This PC the selector decision belongs to the existing rollback
+transaction in `rename_account_held`. Before a guest rename the window
+reads the revision again over the original native link, including the
+case where neither name had rules. A change refuses the rename. The
+guest answers an explicit refusal only if the original folder still
+has the checked identity. A lost or ambiguous reply leaves a dismissible
+workspace warning even if the panel is gone. Only after a successful reply does
+a confirmed move call `move_account_selectors` on the captured native
+link. This second write cannot change any account path, parent or
+ledger. If it fails, local chats still follow the completed rename
+and a notice asks the user to check the shared settings.

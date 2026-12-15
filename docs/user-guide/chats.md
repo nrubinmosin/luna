@@ -3,8 +3,8 @@
 A board can show chats from **This PC** and Docker environments side by
 side. When you have more than one target, each pane shows the target name
 before the chat title. Click a pane to work in that target. Quick chat
-and **Accounts** follow the focused pane. With no target in focus they
-use **This PC**. If the window is still loading a saved
+and [Accounts](accounts.md) start on the focused pane's target. With no
+target in focus they use **This PC**. You can switch targets inside Accounts. If the window is still loading a saved
 environment pane, wait for that target or select a connected pane.
 If quick chat opens a dialog after you switch panes, the dialog still
 uses the folder and accounts of the target where you started it.

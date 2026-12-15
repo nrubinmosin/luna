@@ -251,6 +251,8 @@ pub fn answer_all(host: &FakeHost) {
         cmd::CREATE_ACCOUNT,
         json!({ "provider": "claude", "name": "new", "path": "C:\\Users\\me\\luna-accounts\\anthropic\\new", "id": "f00d:02" }),
     );
+    host.answer(cmd::ACCOUNT_SELECTORS, Value::Null);
+    host.answer(cmd::MOVE_ACCOUNT_SELECTORS, Value::Null);
     host.answer(
         cmd::RENAME_ACCOUNT,
         json!({ "provider": "claude", "name": "office", "path": "C:\\Users\\me\\luna-accounts\\anthropic\\office" }),
@@ -316,6 +318,10 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("settings-updates", vec!["panel settings", "page updates", "update-check"]),
         ("settings-update-confirm", vec!["panel settings", "page updates", "update-check", "update-confirm"]),
         ("accounts", vec!["panel accounts"]),
+        ("accounts-targets", vec!["panel accounts", "accounts-target This PC"]),
+        ("accounts-guest", vec!["panel accounts", "accounts-target work"]),
+        ("accounts-device", vec!["panel accounts", "accounts-target work", "signin 1"]),
+        ("accounts-rules", vec!["panel accounts", "accounts-target This PC", "rename 0", "rename-to office"]),
         ("accounts-add", vec!["panel accounts", "adding"]),
         ("accounts-parent", vec!["panel accounts", "menu accounts-parent-claude"]),
         ("accounts-shared-single", vec!["panel accounts", "menu accounts-parent-codex"]),

@@ -285,6 +285,7 @@ fn pump(models: Models, mut inbox: Inbox, cx: &mut App) {
                             if let Some(m) = target_models(&target, cx) {
                                 models::on_event(&m, &name, payload, cx);
                                 if name == event::CORE_STATE {
+                                    panels::reconcile_accounts(&m, cx);
                                     m.status.update(cx, |status, cx| status.reconcile(cx));
                                     for pane in m.all_panes() {
                                         pane.update(cx, |p, cx| p.reconcile(cx));

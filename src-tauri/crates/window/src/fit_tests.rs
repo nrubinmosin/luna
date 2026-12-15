@@ -186,6 +186,10 @@ const OPENS: &[Opens] = &[
     popup("settings-updates", "settings-close", "settings"),
     popup("settings-update-confirm", "update-install", "update-panel"),
     popup("accounts", "accounts-create", "accounts"),
+    popup("accounts-targets", "accounts-unblock-0", "accounts"),
+    popup("accounts-guest", "accounts-signin-1", "accounts"),
+    popup("accounts-device", "login-close", "login"),
+    popup("accounts-rules", "selectors-move", "selectors"),
     popup("accounts-add", "accounts-create", "accounts"),
     popup("accounts-parent", "accounts-parent-claude-0", "accounts-parent-claude-list"),
     popup("accounts-rename", "accounts-rename-ok-0", "accounts"),
@@ -804,7 +808,7 @@ fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
                 || matches!(selector, "environment-name" | "environment-create")
         }
         Some("accounts-ask") => selector == "accounts" || (selector.starts_with("accounts-") && !selector.starts_with("accounts-ask-")),
-        Some("login" | "account-editor" | "config-question" | "config-kept") => {
+        Some("selectors" | "login" | "account-editor" | "config-question" | "config-kept") => {
             selector == "accounts"
                 || selector.starts_with("accounts-")
                 || (frame == Some("config-question") && selector.starts_with("config-") && !selector.starts_with("config-question-"))

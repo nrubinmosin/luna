@@ -89,13 +89,9 @@ pub fn valid_reply(name: &str, value: &Value) -> bool {
         "cli_status" => typed::<Option<settings::CliStatus>>(value),
         "cli_versions" => typed::<Option<settings::CliVersions>>(value),
         "library_overview"
-        | "library_set_audience"
         | "library_sync"
         | "library_set_source"
-        | "library_set_instructions"
-        | "library_set_accounts"
         | "library_set_folder"
-        | "library_set_folder_skill"
         | "library_system_reset"
         | "library_new_skill"
         | "library_delete_skill"
@@ -110,17 +106,22 @@ pub fn valid_reply(name: &str, value: &Value) -> bool {
         "orphan_sessions" => typed::<Vec<crate::status::dto::Orphan>>(value),
         "account_identity" | "edit_account_identity" => typed::<accounts::Identity>(value),
         "create_account" => typed::<accounts::Account>(value) && value.get("id").and_then(Value::as_str).is_some_and(id),
-        "rename_account" => typed::<accounts::Account>(value),
+        "rename_account" => {
+            if let Some(reason) = value.get("refused") {
+                value.as_object().is_some_and(|o| o.len() == 1) && reason.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 4096)
+            } else {
+                typed::<accounts::Account>(value)
+            }
+        }
         "read_account_config" => typed::<accounts::editor::File>(value),
         "check_account_config" => typed::<Option<accounts::editor::Problem>>(value),
         "save_account_config" => typed::<accounts::editor::Written>(value),
         "format_account_config" => value.is_string(),
         "account_limits" => typed::<Option<crate::status::dto::ClaudeLimits>>(value),
         "codex_limits" => typed::<Option<crate::status::dto::CodexLimits>>(value),
-        "settings_sync_state" | "set_settings_parent" | "set_settings_sync_on_start" => typed::<accounts::SyncState>(value),
-        "sync_settings_now" => typed::<accounts::SyncReport>(value),
+        "settings_sync_state" => typed::<accounts::SyncState>(value),
         "helper_settings" | "set_max_helpers" | "set_delegate_auto_compact_tokens" => typed::<settings::HelperSettings>(value),
-        "agent_blocked_accounts" | "set_agent_account" => typed::<Vec<String>>(value),
+        "agent_blocked_accounts" => typed::<Vec<String>>(value),
         "copy_on_select" | "set_copy_on_select" => {
             value.as_str().is_some_and(|mode| settings::COPY_ON_SELECT.iter().any(|(key, _)| *key == mode))
         }
@@ -189,5 +190,20 @@ mod tests {
         assert!(!valid_reply("folder_children", &serde_json::json!({"path":7,"entries":[]})));
         assert!(!valid_reply("update_install", &Value::Null));
         assert!(!valid_reply("power_state", &Value::Null));
+        assert!(valid_reply("rename_account", &serde_json::json!({"refused":"account in use"})));
+        assert!(!valid_reply("rename_account", &serde_json::json!({"refused":"no","name":"wrong"})));
+        for command in [
+            "set_agent_account",
+            "set_settings_parent",
+            "set_settings_sync_on_start",
+            "sync_settings_now",
+            "library_set_accounts",
+            "library_set_audience",
+            "library_set_folder_skill",
+            "library_set_instructions",
+        ] {
+            assert!(!valid_reply(command, &serde_json::json!({})), "{command}");
+            assert!(!valid_reply(command, &serde_json::json!([])), "{command}");
+        }
     }
 }

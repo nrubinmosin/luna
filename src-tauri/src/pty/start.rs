@@ -712,6 +712,7 @@ fn not_a_helper(id: &str) -> Result<(), String> {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn ensure_claude_session(
+    guest_ui: Option<super::GuestUi>,
     id: String,
     folder: String,
     account_path: String,
@@ -740,7 +741,7 @@ pub async fn ensure_claude_session(
     let on = account_path.clone();
     // Built only if no process is running (see `spawn`).
     let bound = account_id.clone();
-    spawn(id.clone(), &on, bound.as_deref(), attach, move || {
+    spawn(guest_ui, id.clone(), &on, bound.as_deref(), attach, move || {
         #[cfg(luna_test)]
         crate::fake_cli::prefix(Provider::Claude, &account_path)?;
         if let Some(account_id) = &account_id {
@@ -925,6 +926,7 @@ fn codex_login_args(in_environment: bool) -> Vec<String> {
 /// made earlier, to resume in. `login` runs `codex login` instead of a chat.
 #[allow(clippy::too_many_arguments)]
 pub async fn ensure_codex_session(
+    guest_ui: Option<super::GuestUi>,
     id: String,
     folder: String,
     account_path: String,
@@ -947,7 +949,7 @@ pub async fn ensure_codex_session(
     let on = account_path.clone();
     // Built only if no process is running (see `spawn`).
     let bound = account_id.clone();
-    spawn(id.clone(), &on, bound.as_deref(), attach, move || {
+    spawn(guest_ui, id.clone(), &on, bound.as_deref(), attach, move || {
         #[cfg(luna_test)]
         crate::fake_cli::prefix(Provider::Codex, &account_path)?;
         if let Some(account_id) = &account_id {
@@ -1462,6 +1464,7 @@ mod tests {
         fn ensure(self, id: &str) -> impl std::future::Future<Output = Result<Attached, String>> {
             let s = |v: Option<&str>| v.map(str::to_owned);
             ensure_claude_session(
+                None,
                 id.into(),
                 self.folder,
                 self.account,
@@ -2170,6 +2173,7 @@ mod tests {
         fn ensure(self, id: &str) -> impl std::future::Future<Output = Result<Attached, String>> {
             let s = |v: Option<&str>| v.map(str::to_owned);
             ensure_codex_session(
+                None,
                 id.into(),
                 self.folder,
                 self.account,

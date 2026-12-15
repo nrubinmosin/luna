@@ -443,6 +443,7 @@ function Invoke-Switch {
         Expect-Drive 'links' "This PC Up, $name Up" 60
         if ($Case -ceq 'EndToEnd') {
             Assert-GuestTemplates 'medium'
+            Assert-AcceptanceAccounts
             Start-ChatOnStoppedEnvironment
         } else {
             Drive @('panel close', "board-target $name")

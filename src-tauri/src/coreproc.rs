@@ -684,7 +684,11 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
         newer,
         coordinator,
     };
-    let result = requests(&mut stream, &replies, started, stop_only, &caller);
+    let logins = guest_ui.then(crate::pty::GuestUi::default);
+    let result = requests(&mut stream, &replies, started, stop_only, &caller, logins.as_ref());
+    if let Some(logins) = logins {
+        logins.disconnect();
+    }
     if let Some(connection) = &caller.coordinator {
         connection.disconnect();
     }
@@ -821,7 +825,14 @@ fn subscribes(role: &str, guest_ui: bool) -> bool {
     role == "ui" || guest_ui
 }
 
-fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: bool, caller: &Caller) -> io::Result<()> {
+fn requests(
+    stream: &mut Stream,
+    replies: &Replies,
+    started: u64,
+    stop_only: bool,
+    caller: &Caller,
+    logins: Option<&crate::pty::GuestUi>,
+) -> io::Result<()> {
     // A frame dropped for its lane is logged once a connection, not once a
     // frame: the next would only say the same.
     let mut off_lane_logged = false;
@@ -955,7 +966,10 @@ fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: boo
                 // too, and may get there before the stop freezes, which then
                 // refuses (`agents::freeze_for_update`).
                 let (replies, asker, call_offs) = (replies.clone(), caller.window, crate::agents::update_call_offs());
-                std::thread::spawn(move || answer(&replies, req.id, crate::corecmd::dispatch_as(&req.cmd, req.args, asker, call_offs)));
+                let logins = logins.cloned();
+                std::thread::spawn(move || {
+                    answer(&replies, req.id, crate::corecmd::dispatch_as(&req.cmd, req.args, asker, call_offs, logins))
+                });
             }
         }
     }
@@ -1199,7 +1213,7 @@ mod tests {
         let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
         crate::elevation::refuse_here(why);
         let caller = Caller { quit_only: false, matching: false, process: None, window: None, newer: false, coordinator: None };
-        let _ = requests(&mut stream, &replies, 0, stop_only, &caller);
+        let _ = requests(&mut stream, &replies, 0, stop_only, &caller, None);
         crate::elevation::refuse_here(None);
         peer.join().unwrap();
         let frame = rx.recv_timeout(Duration::from_secs(10)).expect("an answer");
@@ -1225,7 +1239,7 @@ mod tests {
                 ipc::send(&mut client, ipc::REQ, &Req { id: 7, cmd: cmd.into(), args: serde_json::Value::Null }).unwrap();
             }
             crate::elevation::refuse_here(elevated);
-            let rejected = requests(&mut stream, &replies, 0, stop_only, &caller);
+            let rejected = requests(&mut stream, &replies, 0, stop_only, &caller, None);
             crate::elevation::refuse_here(None);
             assert!(rejected.is_err(), "even info must be refused");
             let frame = rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1296,7 +1310,7 @@ mod tests {
             let (tx, rx) = Outbox::new(4);
             let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
             assert!(caller.coordinator.is_none());
-            let _ = requests(&mut stream, &replies, 0, stop_only, &caller);
+            let _ = requests(&mut stream, &replies, 0, stop_only, &caller, None);
             peer.join().unwrap();
             for id in [8, 9] {
                 let frame = rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1352,7 +1366,7 @@ mod tests {
             let (tx, rx) = Outbox::new(4);
             let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
             let caller = Caller { quit_only: false, matching: false, process: None, window: None, newer: false, coordinator: None };
-            let ended = requests(&mut stream, &replies, 0, false, &caller).unwrap_err();
+            let ended = requests(&mut stream, &replies, 0, false, &caller, None).unwrap_err();
             assert_eq!(ended.kind(), io::ErrorKind::InvalidData, "kind {kind}");
             peer.join().unwrap();
             assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "kind {kind} was answered");
@@ -1377,7 +1391,7 @@ mod tests {
         let (tx, rx) = Outbox::new(8);
         let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
         let caller = Caller { quit_only: false, matching: false, process: None, window: None, newer: false, coordinator: None };
-        let _ = requests(&mut stream, &replies, 0, false, &caller);
+        let _ = requests(&mut stream, &replies, 0, false, &caller, None);
         peer.join().unwrap();
         let mut answers = Vec::new();
         while let Ok(frame) = rx.recv_timeout(Duration::from_millis(500)) {
@@ -1402,7 +1416,7 @@ mod tests {
         });
         let (tx, rx) = Outbox::new(4);
         let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| requests(&mut stream, &replies, 0, false, &caller)));
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| requests(&mut stream, &replies, 0, false, &caller, None)));
         let left = ran.is_err_and(|e| e.downcast_ref::<String>().is_some_and(|m| m.starts_with(LEFT)));
         peer.join().unwrap();
         let frame = rx.recv_timeout(Duration::from_secs(10)).expect("an answer");

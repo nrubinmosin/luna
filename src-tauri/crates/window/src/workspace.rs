@@ -409,6 +409,7 @@ pub struct Workspace {
     /// their IDs for orphan scans and their names for worktree-removal notices.
     deleting: HashMap<String, DeletingChat>,
     delete_errors: Vec<String>,
+    selector_error: Option<String>,
     /// The chats whose worktrees Claude Code is removing, as the core up now
     /// last said (`on_removing`, `ask_removals`): shown until none is.
     removing: Vec<Removing>,
@@ -582,6 +583,7 @@ impl Workspace {
             orphan_note: None,
             deleting: HashMap::new(),
             delete_errors: Vec::new(),
+            selector_error: None,
             removing: Vec::new(),
             removing_heard: 0,
             helpers: Vec::new(),
@@ -911,6 +913,9 @@ impl Workspace {
         }
         if let Some(text) = &self.orphan_note {
             out.push(n("orphan", text.clone(), false, true));
+        }
+        if let Some(why) = &self.selector_error {
+            out.push(n("selectors", why.clone(), false, true));
         }
         if !self.delete_errors.is_empty() {
             out.push(n("delete", self.delete_errors.join(" "), false, true));
@@ -1327,6 +1332,7 @@ impl Workspace {
             "gpu" => self.gpu_hint = None,
             "orphan" => self.orphan_note = None,
             "delete" => self.delete_errors.clear(),
+            "selectors" => self.selector_error = None,
             "import" => return self.dismiss_notice(cx),
             _ => return,
         }
@@ -1520,36 +1526,94 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Answer {
         let scope = crate::host::Attachment::capture(&self.host);
-        self.rename_account_on_attachment(scope, provider, from, to, identity, cx)
+        let request = crate::accounts::AccountRename {
+            native: scope.clone(),
+            scope,
+            provider,
+            from: from.into(),
+            to: to.into(),
+            identity: identity.clone(),
+        };
+        self.rename_account_on_attachment(request, None, cx)
     }
 
     pub(crate) fn rename_account_on_attachment(
         &mut self,
-        scope: crate::host::Attachment,
-        provider: Provider,
-        from: &str,
-        to: &str,
-        identity: &crate::accounts::Identity,
+        request: crate::accounts::AccountRename,
+        choice: Option<(String, bool)>,
         cx: &mut Context<Self>,
     ) -> Answer {
         if let Some(why) = self.list_wait().or_else(|| self.unfrozen().err()) {
             return Box::pin(async move { Err(why) });
         }
+        let mut args = request.names();
+        args["path"] = json!(request.identity.path);
+        args["id"] = json!(request.identity.id);
+        let guest = request.scope.session_paths().is_guest();
+        if let Some((revision, move_shared)) = &choice
+            && !guest
+        {
+            args["selectors"] = json!({"revision":revision, "moveShared":move_shared});
+        }
         self.admitted += 1;
-        let (from, to) = (from.to_owned(), to.to_owned());
-        let answer = scope.call(
-            panels_cmd::RENAME_ACCOUNT,
-            json!({ "provider": provider, "name": from, "to": to, "path": identity.path, "id": identity.id }),
-        );
         let (tx, rx) = futures::channel::oneshot::channel();
         cx.spawn(async move |this, cx| {
-            let got = answer.await;
+            // Check even the no-question case. A rule for either name may
+            // have appeared while the user was answering.
+            let mut uncertain = false;
+            let got = async {
+                if guest {
+                    let current = request.review().await?.map(|review| review.revision);
+                    if current.as_ref() != choice.as_ref().map(|(revision, _)| revision) {
+                        return Err("Shared account settings changed on This PC. Review the rename again.".into());
+                    }
+                    request.scope.ensure_current()?;
+                }
+                let reply = request.scope.call(panels_cmd::RENAME_ACCOUNT, args).await;
+                if guest {
+                    match &reply {
+                        Ok(value) => {
+                            if let Some(reason) = value["refused"].as_str() {
+                                return Err(reason.to_owned());
+                            }
+                        }
+                        Err(_) => uncertain = true,
+                    }
+                }
+                reply
+            }
+            .await;
             let _ = this.update(cx, |w, cx| {
+                if uncertain {
+                    w.selector_error = Some(format!(
+                        "The account {} may have been renamed to {}. Its chats and shared rules may still use the old name. \
+                         Check Accounts and the rules on This PC.",
+                        request.from, request.to
+                    ));
+                    cx.notify();
+                }
                 if got.is_ok() {
-                    w.rename_account(provider, &from, &to, cx);
+                    w.rename_account(request.provider, &request.from, &request.to, cx);
                 }
                 w.release(cx);
             });
+            // A guest success commits the local rename even if This PC
+            // subsequently refuses the independent selector change. Use
+            // only the names the person confirmed, never guest reply data.
+            if guest
+                && got.is_ok()
+                && let Some((revision, true)) = choice
+            {
+                let mut args = request.names();
+                args["revision"] = json!(revision);
+                if let Err(why) = request.native.call(panels_cmd::MOVE_ACCOUNT_SELECTORS, args).await {
+                    let _ = this.update(cx, |w, cx| {
+                        w.selector_error =
+                            Some(format!("Account renamed. Check shared settings on This PC. The move was not confirmed. {why}"));
+                        cx.notify();
+                    });
+                }
+            }
             let _ = tx.send(got);
         })
         .detach();

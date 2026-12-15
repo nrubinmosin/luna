@@ -5,7 +5,7 @@
 use super::probe::{meta_from_disk, probe_of, Probe};
 use super::screen::{draft_after, paste_lapsed, typed_by_person, DRAFT_FLAGS};
 use super::start::claude_instructions_dir;
-use super::{manager, now_ms, Input, PtyManager, Session, READER_WAIT};
+use super::{manager, now_ms, GuestUi, Input, PtyManager, Session, READER_WAIT};
 use crate::provider::Provider;
 use portable_pty::PtySize;
 use serde::Serialize;
@@ -407,6 +407,12 @@ enum Left {
 /// Blocks for up to `grace`, longer only while a deleted chat's Claude Code
 /// still runs git (`ask_by_keys`): callers run it off the main thread.
 fn shut_down(mut s: Session, grace: std::time::Duration, quit: Quit) -> Left {
+    // A guest login must not stay usable through a grace period after
+    // its window goes away. It has no chat or worktree to preserve.
+    if s.login_owner.is_some() {
+        take_down(&mut s);
+        return Left::Gone;
+    }
     let exited = || s.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().map(|status| status.is_some()).unwrap_or(true);
     let began = std::time::Instant::now();
     let deadline = began + grace;
@@ -939,16 +945,46 @@ pub fn update_called_off() {
     crate::agents::call_off_update();
 }
 
+impl GuestUi {
+    /// Mark pending launches first. Registration checks the flag after
+    /// insertion, so either the scan finds the login or its launcher
+    /// ends it under the same spawn gate.
+    pub(crate) fn disconnect(&self) {
+        self.0.store(true, Ordering::Release);
+        let state = manager();
+        let ids = {
+            let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.iter().filter(|(_, s)| s.login_owner.as_ref() == Some(self)).map(|(id, _)| id.clone()).collect::<Vec<_>>()
+        };
+        for id in ids {
+            let gate = state.gate(&id);
+            let _quitting = gate.lock().unwrap_or_else(|e| e.into_inner());
+            state.end_login(&id, Some(self));
+        }
+    }
+}
+
+impl PtyManager {
+    /// The caller holds the spawn gate. A different UI may already have
+    /// started a fresh login for this same account.
+    pub(super) fn end_login(&self, id: &str, owner: Option<&GuestUi>) {
+        let ours = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|s| s.login_owner.as_ref() == owner);
+        if ours {
+            self.take_and_quit(id, Quit::Exit, || {});
+        }
+    }
+}
+
 /// Ends a session, under its spawn gate (`take_and_quit`), on a thread for
 /// blocking work: the login window's, closed (accounts/login.rs). Its CLI
 /// leaves on the keys as at the person's hand (`Quit::Exit`), the way a sign-in
 /// just started is let finish its start: no chat, and no worktree, is behind it.
-pub async fn kill_session(id: String) -> Result<(), String> {
+pub async fn kill_session(owner: Option<GuestUi>, id: String) -> Result<(), String> {
     crate::runtime::spawn_blocking(move || {
         let state = manager();
         let gate = state.gate(&id);
         let _quitting = gate.lock().unwrap_or_else(|e| e.into_inner());
-        state.take_and_quit(&id, Quit::Exit, || {});
+        state.end_login(&id, owner.as_ref());
     })
     .await
     .map_err(|e| e.to_string())
@@ -1537,6 +1573,7 @@ pub(super) mod tests {
             });
         }
         let session = Session {
+            login_owner: None,
             provider: Provider::Claude,
             generation,
             skills_unhidden: 0,
@@ -1838,7 +1875,7 @@ pub(super) mod tests {
     fn start(id: &'static str, cwd: String) -> std::thread::JoinHandle<Result<String, String>> {
         capture::expect(id);
         std::thread::spawn(move || {
-            crate::runtime::block_on(spawn(id.into(), "acc", None, None, move || {
+            crate::runtime::block_on(spawn(None, id.into(), "acc", None, None, move || {
                 Ok(Launch {
                     guard: None,
                     account_sign_in: false,
@@ -1875,7 +1912,7 @@ pub(super) mod tests {
         }
         let ensure = |account: &'static str, account_id: Option<&str>| {
             capture::expect(id);
-            crate::runtime::block_on(spawn(id.into(), account, account_id, None, || Err("a launch was built".into())))
+            crate::runtime::block_on(spawn(None, id.into(), account, account_id, None, || Err("a launch was built".into())))
                 .map(|attached| attached.skills_unhidden)
         };
         let refused = ensure("elsewhere", None).unwrap_err();
@@ -1897,7 +1934,7 @@ pub(super) mod tests {
         let quit = fake_session(id, &dir.to_string_lossy(), PROMPT);
         manager().sessions.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id).unwrap().account_path = folder_s.clone();
         capture::expect(id);
-        let again = crate::runtime::block_on(spawn(id.into(), &folder_s, Some(&read), None, || Err("a launch was built".into())));
+        let again = crate::runtime::block_on(spawn(None, id.into(), &folder_s, Some(&read), None, || Err("a launch was built".into())));
         assert!(again.is_ok(), "{:?}", again.map(|_| ()));
         let kept = manager().sessions.lock().unwrap_or_else(|e| e.into_inner()).get(id).and_then(|s| s.account_dir.clone());
         assert_eq!(kept.as_deref(), Some(read.as_str()));
@@ -1926,7 +1963,7 @@ pub(super) mod tests {
         let other = super::super::Start { generation: generation + 1, ..start.clone() };
         let ensure = |expect: super::super::Start, account_id: Option<&str>| {
             capture::expect(id);
-            crate::runtime::block_on(spawn(id.into(), "acc", account_id, Some(expect), || Err("a launch was built".into())))
+            crate::runtime::block_on(spawn(None, id.into(), "acc", account_id, Some(expect), || Err("a launch was built".into())))
         };
         assert_eq!(ensure(other, Some("dir-1")).map(|_| ()), Err(ADOPTED_GONE.to_owned()));
         let refused = ensure(start.clone(), Some("dir-2")).map(|_| ()).unwrap_err();
@@ -2019,6 +2056,40 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn guest_ui_disconnect_ends_only_its_logins_and_refuses_a_late_start() {
+        let first = GuestUi::default();
+        let other = GuestUi::default();
+        let install = |id: &str, owner: Option<GuestUi>, provider| {
+            let quit = fake_session(id, ".", PROMPT);
+            let mut sessions = manager().sessions.lock().unwrap();
+            let session = sessions.get_mut(id).unwrap();
+            session.login_owner = owner;
+            session.provider = provider;
+            quit
+        };
+        let id = "login:codex:lost-reader";
+        let codex = install(id, Some(first.clone()), Provider::Codex);
+        let claude = install("login:claude:lost-reader", Some(first.clone()), Provider::Claude);
+        let second = install("login:codex:other-reader", Some(other.clone()), Provider::Codex);
+        let chat = install("surviving-guest-chat", None, Provider::Claude);
+        crate::runtime::block_on(kill_session(Some(other.clone()), id.into())).unwrap();
+        assert!(!codex.load(Ordering::SeqCst));
+        first.disconnect();
+        assert!(codex.load(Ordering::SeqCst) && claude.load(Ordering::SeqCst));
+        assert!(!second.load(Ordering::SeqCst) && !chat.load(Ordering::SeqCst));
+        capture::expect(id);
+        let late = crate::runtime::block_on(spawn(Some(first.clone()), id.into(), "acc", None, None, || panic!("late launch")));
+        assert!(late.err().unwrap().contains("disconnected"));
+        let _ = capture::take(id);
+        let next = install(id, Some(other.clone()), Provider::Codex);
+        crate::runtime::block_on(kill_session(Some(first), id.into())).unwrap();
+        assert!(!next.load(Ordering::SeqCst));
+        other.disconnect();
+        assert!(next.load(Ordering::SeqCst) && second.load(Ordering::SeqCst));
+        chat.store(true, Ordering::SeqCst);
+    }
+
     /// A start after a kill waits for the old session's reader to have said
     /// it exited: said after, the exit would name the new session.
     #[test]
@@ -2027,7 +2098,7 @@ pub(super) mod tests {
         let dir = scratch("killed");
         let cwd = dir.to_string_lossy().into_owned();
         let quit = fake_session(id, &cwd, Fake { reader_lag: Duration::from_millis(300), ..PROMPT });
-        let killing = std::thread::spawn(move || crate::runtime::block_on(kill_session(id.into())));
+        let killing = std::thread::spawn(move || crate::runtime::block_on(kill_session(None, id.into())));
         taken(id);
         let respawn = start(id, cwd);
         quit.store(true, Ordering::SeqCst);
@@ -2085,7 +2156,8 @@ pub(super) mod tests {
 
         // The adopted pane's first start: an attach to that start alone.
         capture::expect(id);
-        let attach = |expect: super::super::Start| crate::runtime::block_on(spawn(id.into(), "acc", None, Some(expect), || unreachable!()));
+        let attach =
+            |expect: super::super::Start| crate::runtime::block_on(spawn(None, id.into(), "acc", None, Some(expect), || unreachable!()));
         assert_eq!(attach(other.clone()).unwrap_err(), ADOPTED_GONE, "another start: nothing attached, nothing launched");
         assert_eq!(attach(start.clone()).map(|a| a.generation), Ok(start.generation));
         assert!(capture::take(id).is_none(), "nothing was launched");
@@ -2692,7 +2764,7 @@ pub(super) mod tests {
             }
             capture::expect(later);
             let refused =
-                crate::runtime::block_on(spawn(later.into(), "acc", None, None, || panic!("nothing of a refused launch is built")));
+                crate::runtime::block_on(spawn(None, later.into(), "acc", None, None, || panic!("nothing of a refused launch is built")));
             assert!(refused.err().unwrap().starts_with(crate::starts::UPDATING));
             assert!(capture::take(later).is_none(), "no launch was built");
             std::thread::sleep(Duration::from_millis(50));
@@ -2904,7 +2976,7 @@ pub(super) mod tests {
         let (quit, reader) = held_session(id, &dir.to_string_lossy(), saying);
         let generation = manager().sessions.lock().unwrap_or_else(|e| e.into_inner())[id].generation;
         let told = || crate::emit::sent_for_test("pty://exit").into_iter().filter(|e| e["id"] == id).collect::<Vec<_>>();
-        let killing = std::thread::spawn(move || crate::runtime::block_on(kill_session(id.into())));
+        let killing = std::thread::spawn(move || crate::runtime::block_on(kill_session(None, id.into())));
         taken(id);
         quit.store(true, Ordering::SeqCst);
         reader.at_end.recv().unwrap();

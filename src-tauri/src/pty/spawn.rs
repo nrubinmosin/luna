@@ -318,6 +318,7 @@ pub(crate) const ADOPTED_GONE: &str = "the session this chat was adopted from ha
 // `ADOPTED_GONE`. Both hold where both are given: the start, by the map alone,
 // before any folder is read, then the account folder, then the attach.
 pub(super) async fn spawn(
+    guest_ui: Option<super::GuestUi>,
     id: String,
     account_path: &str,
     account_id: Option<&str>,
@@ -342,6 +343,9 @@ pub(super) async fn spawn(
     let gate = state.gate(&id);
     let _spawning = gate.lock().unwrap_or_else(|e| e.into_inner());
 
+    if guest_ui.as_ref().is_some_and(super::GuestUi::closed) {
+        return Err("The environment window disconnected.".into());
+    }
     // A chat deleted is gone for good, whatever still asks for it: a pane
     // that had not let go yet waited out the delete on the gate, and would
     // otherwise start a session of a chat with no row, its registry entry,
@@ -359,6 +363,9 @@ pub(super) async fn spawn(
     // session in place meanwhile.
     let live = {
         let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if sessions.get(&id).is_some_and(|s| s.alive.load(Ordering::SeqCst) && s.login_owner.is_some() && s.login_owner != guest_ui) {
+            return Err("This account is signing in on another connection.".into());
+        }
         sessions.get(&id).filter(|s| s.alive.load(Ordering::SeqCst)).map(|s| (s.account_path.clone(), s.account_dir.clone(), s.generation))
     };
     // An adopted orphan's first start: that start of the session, or none,
@@ -575,6 +582,11 @@ pub(super) async fn spawn(
     // Created only while an update's stop still waits for this launch, if one
     // is under way: past its wait the launch is refused here, before any CLI
     // runs that would then have to be asked to quit (`Launching::create`).
+    let login_owner = guest_ui.filter(|_| account_sign_in);
+    if login_owner.as_ref().is_some_and(super::GuestUi::closed) {
+        crate::cli::session_stopped(&id);
+        return Err("The sign-in window disconnected.".into());
+    }
     let created = create_process(&launching, provider, account_sign_in, account_dir.as_deref(), || pair.slave.spawn_command(cmd))
         .inspect_err(|why| {
             crate::cli::session_stopped(&id);
@@ -871,6 +883,7 @@ pub(super) async fn spawn(
         &id,
         &launching,
         Session {
+            login_owner: login_owner.clone(),
             provider,
             generation,
             skills_unhidden,
@@ -901,6 +914,10 @@ pub(super) async fn spawn(
             removing,
         },
     )?;
+    if login_owner.as_ref().is_some_and(super::GuestUi::closed) {
+        state.end_login(&id, login_owner.as_ref());
+        return Err("The sign-in window disconnected.".into());
+    }
     if let Some(record) = launch_record {
         crate::agents::record_chat_launch(&id, spawned_at_ms as u64, record);
     }
@@ -1459,6 +1476,41 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn guest_ui_disconnect_stops_a_device_login_pty() {
+        let owner = super::super::GuestUi::default();
+        let id = "login:codex:guest-ui-pty";
+        let folder = crate::paths::data_dir().join("accounts/guest-ui-pty");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.to_string_lossy().into_owned();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "read answer"]);
+        capture::use_pty_fixture(id, cmd);
+        crate::runtime::block_on(super::super::ensure_codex_session(
+            Some(owner.clone()),
+            id.into(),
+            path.clone(),
+            path,
+            None,
+            "medium".into(),
+            "on-request".into(),
+            "read-only".into(),
+            Some(false),
+            None,
+            true,
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        assert!(manager().alive(id));
+        owner.disconnect();
+        assert!(!manager().alive(id));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn an_account_sign_in_pty_leaves_its_child_on_both_providers() {
         use super::super::start::{ensure_claude_session, ensure_codex_session};
         use std::time::Duration;
@@ -1482,6 +1534,7 @@ mod tests {
             capture::use_pty_fixture(&id, cmd);
             let started = match provider {
                 Provider::Claude => crate::runtime::block_on(ensure_claude_session(
+                    None,
                     id.clone(),
                     path.clone(),
                     path,
@@ -1499,6 +1552,7 @@ mod tests {
                     None,
                 )),
                 Provider::Codex => crate::runtime::block_on(ensure_codex_session(
+                    None,
                     id.clone(),
                     path.clone(),
                     path,
@@ -1624,7 +1678,7 @@ mod tests {
     fn a_session_is_not_started_as_administrator() {
         crate::elevation::refuse_here(Some(crate::elevation::ADMIN));
         let why = crate::elevation::refusal().map(String::from);
-        let got = crate::runtime::block_on(spawn("run-as-admin".into(), "acc", None, None, || -> Result<Launch, String> {
+        let got = crate::runtime::block_on(spawn(None, "run-as-admin".into(), "acc", None, None, || -> Result<Launch, String> {
             panic!("nothing of the launch is built: it mints a token and writes the CLI's files")
         }));
         crate::elevation::refuse_here(None);
@@ -1638,8 +1692,8 @@ mod tests {
         capture::expect("captured-as-admin");
         crate::elevation::refuse_here(Some(crate::elevation::ADMIN));
         let ok = || -> Result<Launch, String> { Err("built".into()) };
-        let captured = crate::runtime::block_on(spawn("captured-as-admin".into(), "acc", None, None, ok));
-        let live = crate::runtime::block_on(spawn("live-as-admin".into(), "acc", None, None, ok));
+        let captured = crate::runtime::block_on(spawn(None, "captured-as-admin".into(), "acc", None, None, ok));
+        let live = crate::runtime::block_on(spawn(None, "live-as-admin".into(), "acc", None, None, ok));
         crate::elevation::refuse_here(None);
         let _ = capture::take("captured-as-admin");
         assert_eq!(captured, Err("built".into()), "the launch was built, to be captured");

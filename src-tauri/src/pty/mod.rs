@@ -234,8 +234,26 @@ impl ReaderEnd {
     }
 }
 
+/// Identity of one admitted guest UI socket. Operations already dispatched
+/// may outlive EOF, so a clone must not extend the socket's lifetime.
+#[derive(Clone, Default)]
+pub(crate) struct GuestUi(Arc<AtomicBool>);
+
+impl PartialEq for GuestUi {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl GuestUi {
+    fn closed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 struct Session {
     provider: Provider,
+    login_owner: Option<GuestUi>,
     /// Its spawn's number (`PtyManager::generations`), in its exit event and
     /// in what its start answers, so the window tells its exit from that of
     /// a session of the same chat before or after it.

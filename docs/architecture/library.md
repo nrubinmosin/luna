@@ -54,21 +54,23 @@ Each skill and instructions file has a **reach** in `settings.json`: `all`,
 `closeness` evaluates the most specific match, with exclusions winning ties.
 For example, `["all", "!claude/home"]` applies to future accounts too, and
 `["all", "!claude", "claude/work"]` includes a specific Claude Code account
-alongside all Codex accounts. Named includes and exclusions both follow
-renames and are dropped on deletion. An account a reach stops taking in
-loses the copy Luna manages for that entry.
+alongside all Codex accounts. Named includes and exclusions follow
+renames only when the user chooses **Move rules** in Accounts. Deleting
+a native account drops its named reaches. Deleting a guest account leaves
+them alone. When an account falls outside an entry's reach, Luna removes
+the copy it manages for that account.
 
-An account's rename carries along, under the pass lock from before its folder
-moves to after the settings are written (`rename_account_held`): its reaches,
-the ledger's notes of every copy under its folder (`written`, re-keyed by path
-prefix, a change of case included, as some lookups take a key as it is).
-Codex's folder plugins lie in the account and move with it. Settings that will
-not write put the account's folder back, then the ledger as it was, or,
-where a folder would not move back, with that folder's notes where it now is;
-the error names what stayed where. A deletion, under the same lock, cleans the
-settings (reaches) and then the ledger's notes under the
-folder, each step one that a second deletion of a folder already gone
-finishes; its folder copies go at the next pass, as copies no longer wanted.
+`rename_account_held` holds the pass lock from before the folder move
+through the settings write. It updates the path prefix of the ledger's
+`written` entries even for a change of case. Codex's folder plugins move
+with the account. If the settings write fails, Luna restores the folder
+and ledger. If rollback cannot move the folder back, the ledger follows
+its actual location and the error identifies what stayed where.
+
+Deletion takes the same lock, removes named reaches for a native account
+and clears the local ledger entries under the folder. Retrying completes
+these steps even when the folder is already gone. The next pass removes
+unwanted copies in project folders.
 
 A session's start (a chat's, a helper's turn) counts its account as in use
 from before its pass waits for the lock until its process is counted itself

@@ -257,10 +257,19 @@ fn still_in(root: &Path, account_path: &str, id: &str) -> Result<(), String> {
 
 /// Renames the account's folder, which is all an account's name is. Not while
 /// a session runs on it: the CLI holds files in the folder (Windows refuses the
-/// rename), and a running session would lose its config under it. The names
-/// Luna keeps elsewhere — agents' blocked list, the settings parent, and all
-/// the library knows of the account (`library::rename_account_held`) — follow.
-pub fn rename_account(provider: Provider, name: String, to: String, path: String, id: String) -> Result<AccountInfo, String> {
+/// rename), and a running session would lose its config under it. Only a
+/// native rename can move shared selectors in this transaction.
+pub(crate) fn rename_account(
+    provider: Provider,
+    name: String,
+    to: String,
+    path: String,
+    id: String,
+    selectors: Option<crate::library::SelectorChoice>,
+) -> Result<AccountInfo, String> {
+    if crate::core_volume::root().is_some() && selectors.is_some() {
+        return Err("Shared account settings belong to This PC.".into());
+    }
     let _editing = crate::account_settings::editing()?;
     validate_name(&name)?;
     let to = to.trim().to_string();
@@ -285,17 +294,23 @@ pub fn rename_account(provider: Provider, name: String, to: String, path: String
         &to,
         // Asked again under the library's lock: a start that waited for it
         // counts its account from before (`library::lay_out_for`).
-        || in_use().and_then(|()| rename_in(&root, &from, &to, &id)),
+        || {
+            in_use()?;
+            if crate::core_volume::root().is_none() {
+                // Refuse stale consent before moving anything. The writer
+                // checks again under the settings lock.
+                crate::library::check_selector_choice(&crate::settings::get_checked()?, &old_key, &new_key, selectors.as_ref())?;
+            }
+            rename_in(&root, &from, &to, &id)
+        },
         |library| {
             // A guest rename changes local account identity only. Shared
             // selectors keep referring to the same name on every target.
             if crate::core_volume::root().is_some() {
                 return Ok(());
             }
-            crate::settings::update(|s| {
-                for k in s.agent_blocked_accounts.iter_mut().filter(|k| **k == old_key) {
-                    *k = new_key.clone();
-                }
+            crate::settings::update_checked(|s| {
+                crate::library::apply_selector_choice(s, &old_key, &new_key, selectors.as_ref(), library)?;
                 let parent = match provider {
                     Provider::Claude => &mut s.settings_parents.claude,
                     Provider::Codex => &mut s.settings_parents.codex,
@@ -303,7 +318,7 @@ pub fn rename_account(provider: Provider, name: String, to: String, path: String
                 if parent.as_deref() == Some(name.as_str()) {
                     *parent = Some(to.clone());
                 }
-                library(&mut s.library);
+                Ok(())
             })
         },
     )?;

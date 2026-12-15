@@ -52,7 +52,7 @@ fn owns_desktop(cmd: &str) -> bool {
 }
 
 pub(super) fn guard(cmd: &str) -> Result<(), String> {
-    if owns_desktop(cmd) {
+    if owns_desktop(cmd) || corecmd::shared_account_command(cmd) {
         Err("This action is only available on This PC".into())
     } else {
         Ok(())

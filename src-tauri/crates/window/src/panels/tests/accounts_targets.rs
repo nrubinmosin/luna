@@ -1,0 +1,302 @@
+use super::*;
+use crate::{
+    Host,
+    identity::{EnvironmentId, Target},
+    models::Models,
+};
+
+fn add(f: &mut Fixture<'_>, name: &str, hex: char, state: &str) -> (Models, Arc<FakeHost>) {
+    let host = FakeHost::new();
+    demo::answer_all(&host);
+    let id = EnvironmentId::try_from(hex.to_string().repeat(32)).unwrap();
+    let target = Target::Docker(id);
+    *host.target.lock().unwrap() = target.clone();
+    host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    host.reconnect(1);
+    host.answer(crate::cmd::CORE_STATE, json!({"state":state,"core":crate::demo::core(),"revision":1}));
+    host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&crate::demo::chats_state(1, true)));
+    host.answer(crate::cmd::SESSIONS_META, json!([]));
+    host.answer(crate::cmd::ENSURE_CLAUDE_SESSION, crate::demo::attached("", 1));
+    host.answer(crate::cmd::ENSURE_CODEX_SESSION, crate::demo::attached("", 1));
+    host.answer(crate::dialogs::cmd::BACKGROUND_HELPERS, json!([]));
+    f.mailbox.attachment(1, name.into(), host.clone());
+    f.cx.run_until_parked();
+    (f.cx.update(|_, cx| crate::target_models(&target, cx).unwrap()), host)
+}
+
+fn choose(f: &mut Fixture<'_>, name: &str) -> Entity<AccountsPanel> {
+    f.cx.update(|w, cx| assert!(super::super::drive("accounts-target", name, w, cx)));
+    f.cx.run_until_parked();
+    let Some(Open::Accounts(panel)) = f.open() else { panic!() };
+    panel
+}
+
+fn rename_work(f: &mut Fixture<'_>, panel: &Entity<AccountsPanel>) {
+    panel.update_in(f.cx, |v, w, cx| v.rename_nth(0, w, cx));
+    f.cx.run_until_parked();
+    panel.update_in(f.cx, |v, w, cx| v.rename_to("office", w, cx));
+    f.cx.run_until_parked();
+}
+
+#[gpui::test]
+fn accounts_target_is_local_to_the_panel_and_offline_choices_are_disabled(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let pc = f.accounts();
+    let (_, stopped) = add(&mut f, "staging", 'c', "stopped");
+    let (models, guest) = add(&mut f, "work", 'b', "up");
+    assert!(pc.read_with(f.cx, |v, cx| v.belongs_to(&crate::target_models(&Target::ThisPc, cx).unwrap())));
+    assert_eq!(
+        f.cx.update(|_, cx| cx.global::<crate::Targets>().0.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()),
+        ["This PC", "work", "staging"]
+    );
+    let calls = stopped.calls().len();
+    assert_eq!(choose(&mut f, "staging"), pc);
+    assert_eq!(stopped.calls().len(), calls);
+    let panel = choose(&mut f, "work");
+    assert!(panel.read_with(f.cx, |v, _| v.belongs_to(&models) && v.sync.is_none()));
+    let work = account_of(&mut f, &panel, 0);
+    panel.update(f.cx, |v, cx| {
+        v.ask_limits(&work, true, cx);
+        v.set_agents_may(&work, false, cx);
+        v.set_parent(Provider::Claude, None, cx);
+        v.set_sync_on_start(true, cx);
+        v.sync_now(Provider::Codex, cx);
+        v.set_root("/other".into(), cx);
+    });
+    f.cx.run_until_parked();
+    assert_eq!(guest.calls_of(cmd::ACCOUNT_LIMITS).last().unwrap()["force"], true);
+    assert!(!f.host.calls_of(cmd::ACCOUNT_LIMITS).iter().any(|a| a["force"] == true));
+    for cmd in [
+        cmd::SETTINGS_SYNC_STATE,
+        cmd::SET_AGENT_ACCOUNT,
+        cmd::SET_SETTINGS_PARENT,
+        cmd::SET_SETTINGS_SYNC_ON_START,
+        cmd::SYNC_SETTINGS_NOW,
+        cmd::SET_ACCOUNTS_ROOT,
+    ] {
+        assert!(guest.calls_of(cmd).is_empty(), "{cmd}");
+    }
+    f.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"down","revision":2,"error":"Engine unavailable"}));
+    f.cx.run_until_parked();
+    assert!(panel.read_with(f.cx, |v, _| v.accounts.is_none()));
+    let native = choose(&mut f, "This PC");
+    assert_eq!(choose(&mut f, "work"), native);
+    assert!(f.host.calls_of(cmd::ENVIRONMENT_START).is_empty());
+}
+
+#[gpui::test]
+fn guest_focus_selects_accounts_but_settings_and_library_always_edit_this_pc(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let (models, guest) = add(&mut f, "work", 'b', "up");
+    f.cx.update(|window, cx| crate::focus_target(models.clone(), Some("c-parser"), window, cx));
+    f.cx.run_until_parked();
+    let panel = f.accounts();
+    assert!(panel.read_with(f.cx, |v, _| v.belongs_to(&models)));
+    let settings = f.settings();
+    settings.update(f.cx, |v, cx| v.set_max_helpers(9, cx));
+    f.cx.run_until_parked();
+    let lib = f.library().read_with(f.cx, |v, _| v.library.clone());
+    lib.update(f.cx, |l, cx| l.set_reach(&Entry::Skill("review".into()), vec!["claude/work".into()], cx).detach());
+    f.cx.run_until_parked();
+    for cmd in [cmd::HELPER_SETTINGS, cmd::SET_MAX_HELPERS, cmd::LIBRARY_OVERVIEW, cmd::LIBRARY_SET_ACCOUNTS] {
+        assert!(!f.host.calls_of(cmd).is_empty(), "{cmd}");
+        assert!(guest.calls_of(cmd).is_empty(), "{cmd}");
+    }
+}
+
+#[gpui::test]
+fn switching_or_losing_accounts_cancels_the_login_on_its_own_link(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let (_, guest) = add(&mut f, "work", 'b', "up");
+    f.accounts();
+    for i in [0, 2] {
+        let panel = choose(&mut f, "work");
+        panel.update_in(f.cx, |v, w, cx| v.sign_in_nth(i, w, cx));
+        f.cx.run_until_parked();
+        assert!(panel.read_with(f.cx, |v, _| v.login().is_some()));
+        if i == 0 {
+            choose(&mut f, "This PC");
+        } else {
+            guest.disconnect();
+            f.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"down","revision":2}));
+            f.cx.run_until_parked();
+        }
+        assert!(panel.read_with(f.cx, |v, _| v.login().is_none()));
+    }
+    // Switching can send a kill. The dropped reader cannot. The guest
+    // core owns cancellation on EOF, never the replacement reader.
+    assert_eq!(guest.calls_of(crate::cmd::KILL_SESSION), [json!({"id":"login:claude:work"})]);
+    assert!(f.calls(crate::cmd::KILL_SESSION).is_empty());
+}
+
+#[gpui::test]
+fn guest_account_editor_and_delete_do_not_follow_a_switch(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let (_, guest) = add(&mut f, "work", 'b', "up");
+    demo::account_editor(&guest, "accounts-editor-json");
+    f.accounts();
+    let panel = choose(&mut f, "work");
+    panel.update_in(f.cx, |v, w, cx| v.edit_nth(0, w, cx));
+    f.cx.run_until_parked();
+    assert_eq!(guest.calls_of(cmd::READ_ACCOUNT_CONFIG).len(), 1);
+    assert!(f.calls(cmd::READ_ACCOUNT_CONFIG).is_empty());
+    f.escape();
+    panel.update(f.cx, |v, cx| v.ask_delete(0, cx));
+    f.cx.run_until_parked();
+    assert!(panel.read_with(f.cx, |v, _| v.asking_delete().is_some()));
+    choose(&mut f, "This PC");
+    panel.update(f.cx, |v, cx| v.answer_yes(cx));
+    assert!(guest.calls_of(cmd::DELETE_ACCOUNT_CHECKED).is_empty());
+    assert!(f.calls(cmd::DELETE_ACCOUNT_CHECKED).is_empty());
+}
+
+#[gpui::test]
+fn accounts_rename_asks_only_for_shared_names_and_keeps_or_moves_them(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let (_, guest) = add(&mut f, "work", 'b', "up");
+    f.accounts();
+    let panel = choose(&mut f, "This PC");
+    rename_work(&mut f, &panel);
+    assert!(panel.read_with(f.cx, |v, _| v.rules_question().is_none()));
+    assert_eq!(f.calls(cmd::RENAME_ACCOUNT).len(), 1);
+    f.host.answer(cmd::ACCOUNT_SELECTORS, json!({"revision":"revision","from":["agent block"],"to":[]}));
+    rename_work(&mut f, &panel);
+    assert!(panel.read_with(f.cx, |v, _| v.rules_question().unwrap().contains("This PC, work")));
+    panel.update(f.cx, |v, cx| v.decide_rules(false, cx));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::RENAME_ACCOUNT)[1]["selectors"], json!({"revision":"revision","moveShared":false}));
+    let panel = choose(&mut f, "work");
+    for moving in [false, true] {
+        rename_work(&mut f, &panel);
+        assert!(panel.read_with(f.cx, |v, _| v.rules_question().unwrap().contains("This PC, work")));
+        panel.update(f.cx, |v, cx| v.decide_rules(moving, cx));
+        f.cx.run_until_parked();
+        assert_eq!(f.calls(cmd::MOVE_ACCOUNT_SELECTORS).len(), usize::from(moving));
+    }
+    assert_eq!(guest.calls_of(cmd::RENAME_ACCOUNT).len(), 2);
+    assert!(guest.calls_of(cmd::RENAME_ACCOUNT).iter().all(|args| args.get("selectors").is_none()));
+    assert!(guest.calls_of(cmd::ACCOUNT_SELECTORS).is_empty());
+    assert!(guest.calls_of(cmd::MOVE_ACCOUNT_SELECTORS).is_empty());
+    assert_eq!(f.calls(cmd::MOVE_ACCOUNT_SELECTORS), [json!({"provider":"claude","name":"work","to":"office","revision":"revision"})]);
+}
+
+#[gpui::test]
+fn a_selector_answer_cannot_follow_either_link_to_a_replacement(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let (_, guest) = add(&mut f, "work", 'b', "up");
+    f.host.answer(cmd::ACCOUNT_SELECTORS, json!({"revision":"revision","from":["agent block"],"to":[]}));
+    f.accounts();
+    let panel = choose(&mut f, "work");
+    for host in [f.host.clone(), guest.clone()] {
+        rename_work(&mut f, &panel);
+        assert!(panel.read_with(f.cx, |v, _| v.rules_question().is_some()));
+        host.reconnect(3);
+        panel.update(f.cx, |v, cx| v.decide_rules(true, cx));
+        f.cx.run_until_parked();
+    }
+    assert!(guest.calls_of(cmd::RENAME_ACCOUNT).is_empty());
+    assert!(f.calls(cmd::MOVE_ACCOUNT_SELECTORS).is_empty());
+}
+
+#[gpui::test]
+fn failed_shared_move_still_follows_the_guest_folder_and_warns_after_panel_close(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let (guest_models, guest) = add(&mut f, "work", 'b', "up");
+    f.host.answer(cmd::ACCOUNT_SELECTORS, json!({"revision":"revision","from":["agent block"],"to":[]}));
+    guest.defer(cmd::RENAME_ACCOUNT);
+    f.accounts();
+    let panel = choose(&mut f, "work");
+    rename_work(&mut f, &panel);
+    panel.update(f.cx, |v, cx| v.decide_rules(true, cx));
+    f.cx.run_until_parked();
+    f.escape();
+    f.host.reconnect(3);
+    assert!(guest.resolve(cmd::RENAME_ACCOUNT, Ok(json!({"name":"untrusted"}))));
+    f.cx.run_until_parked();
+    assert!(f.calls(cmd::MOVE_ACCOUNT_SELECTORS).is_empty());
+    assert!(guest_models.workspace.read_with(f.cx, |w, _| !w.chats_on(Provider::Claude.into(), "office").is_empty()
+        && w.notices().iter().any(|n| n.key == "selectors")));
+}
+
+#[gpui::test]
+fn destination_rules_name_existing_accounts_and_unchecked_registrations(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let (_, guest) = add(&mut f, "other", 'b', "up");
+    let (_, busy) = add(&mut f, "busy", 'd', "up");
+    guest.answer(cmd::LIST_ACCOUNTS, json!([{"provider":"claude","name":"office","path":"/office"}]));
+    f.host.answer(
+        cmd::ENVIRONMENT_LIST,
+        json!({"pendingMaintenance":["d".repeat(32)],"environments":[
+            {"id":"c".repeat(32),"name":"old","status":"Archived"},
+            {"id":"d".repeat(32),"name":"busy","status":"Running"}
+        ]}),
+    );
+    f.host.answer(cmd::ACCOUNT_SELECTORS, json!({"revision":"r","from":[],"to":["agent block","skill review"]}));
+    f.accounts();
+    let panel = choose(&mut f, "This PC");
+    let calls = busy.calls_of(cmd::LIST_ACCOUNTS).len();
+    rename_work(&mut f, &panel);
+    let text = panel.read_with(f.cx, |v, _| v.rules_question().unwrap().to_owned());
+    assert!(text.contains("office on other") && text.contains("agent block, skill review"), "{text}");
+    assert!(text.contains("Could not check: old (Archived), busy"), "{text}");
+    assert_eq!(busy.calls_of(cmd::LIST_ACCOUNTS).len(), calls);
+    panel.update(f.cx, |v, cx| v.decide_rules(false, cx));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::RENAME_ACCOUNT)[0]["selectors"], json!({"revision":"r","moveShared":false}));
+}
+
+#[gpui::test]
+fn a_changed_rule_refuses_the_guest_rename_before_the_folder_moves(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let (_, guest) = add(&mut f, "work", 'b', "up");
+    f.host.answer(cmd::ACCOUNT_SELECTORS, json!({"revision":"old","from":["agent block"],"to":[]}));
+    f.accounts();
+    let panel = choose(&mut f, "work");
+    rename_work(&mut f, &panel);
+    assert!(panel.read_with(f.cx, |v, _| v.rules_question().unwrap().contains("loses any agent block")));
+    f.host.answer(cmd::ACCOUNT_SELECTORS, json!({"revision":"new","from":[],"to":["skill review"]}));
+    panel.update(f.cx, |v, cx| v.decide_rules(true, cx));
+    f.cx.run_until_parked();
+    assert!(guest.calls_of(cmd::RENAME_ACCOUNT).is_empty());
+    assert!(panel.read_with(f.cx, |v, _| v.error.as_ref().unwrap().contains("changed")));
+}
+
+#[gpui::test]
+fn only_an_uncertain_guest_rename_leaves_a_notice_after_reconnect(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let (models, guest) = add(&mut f, "work", 'b', "up");
+    f.accounts();
+    let panel = choose(&mut f, "work");
+    guest.answer(cmd::RENAME_ACCOUNT, json!({"refused":"in use"}));
+    rename_work(&mut f, &panel);
+    assert!(panel.read_with(f.cx, |v, _| v.error.as_deref() == Some("in use")));
+    assert!(!models.workspace.read_with(f.cx, |w, _| w.notices().iter().any(|n| n.key == "selectors")));
+    guest.defer(cmd::RENAME_ACCOUNT);
+    rename_work(&mut f, &panel);
+    guest.reconnect(3);
+    f.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"down","revision":3}));
+    f.cx.run_until_parked();
+    assert!(guest.resolve(cmd::RENAME_ACCOUNT, Ok(json!({"name":"office"}))));
+    f.cx.run_until_parked();
+    assert!(models.workspace.read_with(f.cx, |w, _| {
+        w.notices()
+            .iter()
+            .any(|n| n.key == "selectors" && n.text.contains("may have been renamed") && n.text.contains("chats and shared rules"))
+    }));
+}
+
+#[gpui::test]
+fn a_shared_agent_block_without_a_local_folder_can_be_cleared_on_this_pc(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let (_, guest) = add(&mut f, "work", 'b', "up");
+    f.host.answer(cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/work", "codex/only-there"]));
+    f.accounts();
+    let panel = choose(&mut f, "This PC");
+    assert_eq!(panel.read_with(f.cx, |v, _| v.other_blocks()), [(Provider::Codex, "only-there".to_string())]);
+    f.host.answer(cmd::SET_AGENT_ACCOUNT, json!(["claude/work"]));
+    panel.update(f.cx, |v, cx| v.set_access(Provider::Codex, "only-there", true, cx));
+    f.cx.run_until_parked();
+    assert!(panel.read_with(f.cx, |v, _| v.other_blocks().is_empty()));
+    assert_eq!(f.calls(cmd::SET_AGENT_ACCOUNT), [json!({"provider":"codex","name":"only-there","allowed":true})]);
+    assert!(guest.calls_of(cmd::SET_AGENT_ACCOUNT).is_empty());
+}

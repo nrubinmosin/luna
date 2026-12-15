@@ -623,6 +623,7 @@ fn a_chat_runs_in_a_folder_without_git(provider: Provider) {
         Provider::Claude => {
             crate::claude::trust::trust_folder(&account, &folder).expect("trusting the folder in the throwaway account");
             crate::runtime::block_on(crate::pty::ensure_claude_session(
+                None,
                 id.clone(),
                 folder.clone(),
                 account.clone(),
@@ -641,6 +642,7 @@ fn a_chat_runs_in_a_folder_without_git(provider: Provider) {
             ))
         }
         Provider::Codex => crate::runtime::block_on(crate::pty::ensure_codex_session(
+            None,
             id.clone(),
             folder.clone(),
             account.clone(),
@@ -849,6 +851,7 @@ fn check_project_hooks(trust: HookTrust) {
     };
     let start_chat = |resume| {
         crate::runtime::block_on(crate::pty::ensure_codex_session(
+            None,
             id.clone(),
             launch_folder.clone(),
             account.clone(),
@@ -897,7 +900,7 @@ fn check_project_hooks(trust: HookTrust) {
     };
     wait_in_chat("the saved thread", &|| current_thread().is_some());
     let chat_thread = current_thread().unwrap();
-    crate::runtime::block_on(crate::pty::kill_session(id.clone())).unwrap();
+    crate::runtime::block_on(crate::pty::kill_session(None, id.clone())).unwrap();
     std::fs::remove_file(&marker).unwrap();
     write_hooks(&["edited-project-hook-marker", "late-project-hook-marker"]);
     chat_turn(Some(chat_thread.clone()));
@@ -906,7 +909,7 @@ fn check_project_hooks(trust: HookTrust) {
     assert!(!marker.exists());
     eprintln!("The same Codex chat ran the edited and added hooks on resume");
     if matches!(trust, HookTrust::Account) {
-        crate::runtime::block_on(crate::pty::kill_session(id.clone())).unwrap();
+        crate::runtime::block_on(crate::pty::kill_session(None, id.clone())).unwrap();
         crate::settings::set_trust_codex_hooks(false).unwrap();
         start_chat(None);
         wait_in_chat("the review dialog", &|| pty.screen(&id).is_some_and(|screen| screen.contains("Hooks need review")));
@@ -988,6 +991,7 @@ fn claude_a_chats_hooks_say_its_states() {
     crate::claude::trust::trust_folder(&account, &folder).expect("trusting the folder in the throwaway account");
     let model = std::env::var("LUNA_LIVE_CLAUDE_MODEL").unwrap_or_else(|_| "haiku".into());
     let started = crate::runtime::block_on(crate::pty::ensure_claude_session(
+        None,
         id.clone(),
         folder.clone(),
         account.clone(),
