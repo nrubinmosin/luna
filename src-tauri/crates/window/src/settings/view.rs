@@ -1157,6 +1157,9 @@ impl SettingsPanel {
                 {
                     group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
                 }
+                if let Some(error) = &row.control_error {
+                    group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
+                }
             }
         }
         let controls = div()

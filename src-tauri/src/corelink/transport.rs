@@ -20,7 +20,7 @@ pub(super) enum AttachError {
 /// Shared with the switching thread, which can close the local child while
 /// the reader or writer is blocked. Only one caller can take and reap it.
 #[derive(Clone)]
-pub(super) struct RelayStop(Arc<Mutex<Option<Process>>>);
+pub(crate) struct RelayStop(Arc<Mutex<Option<Process>>>);
 
 struct Process {
     child: Child,
@@ -83,7 +83,7 @@ impl RelayStop {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
-    pub(super) fn close(&self) {
+    pub(crate) fn close(&self) {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(process) = slot.take() {
             process.close();
@@ -91,14 +91,14 @@ impl RelayStop {
     }
 }
 
-pub(super) struct Relay {
+pub(crate) struct Relay {
     stop: RelayStop,
     diagnostics: Arc<Mutex<Vec<u8>>>,
     err: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Relay {
-    pub(super) fn spawn(command: Command) -> io::Result<(Self, ChildStdout, ChildStdin)> {
+    pub(crate) fn spawn(command: Command) -> io::Result<(Self, ChildStdout, ChildStdin)> {
         let mut process = Process::spawn(command)?;
         let child = &mut process.child;
         let ends = (child.stdin.take(), child.stdout.take(), child.stderr.take());
@@ -121,7 +121,7 @@ impl Relay {
         Ok((relay, output, input))
     }
 
-    pub(super) fn stop(&self) -> RelayStop {
+    pub(crate) fn stop(&self) -> RelayStop {
         self.stop.clone()
     }
 

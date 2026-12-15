@@ -38,12 +38,17 @@ can keep working elsewhere. Choose **Attach** to try again or to start a
 missing core in a running container. For a version mismatch, finish the
 guest's work and choose **Refresh** when offered. Attach never upgrades
 a core. Settings can list saved environments even with Docker Desktop down.
+Control errors and recovery steps appear under the affected environment.
 
 - **Start** starts the container and checks the guest core without switching
   windows. It requires an environment that supports idle shutdown.
   **Stop** works only when the guest confirms it is idle. Finish chats,
-  sign-ins, helpers and pending removals first. If the core is
-  missing, choose **Attach**, then try again.
+  sign-ins, helpers and pending removals first. If the guest core exited
+  normally, Luna can check the container and stop it without reopening
+  your chats. If the check fails, Luna leaves the container running.
+  If Luna reports an unexplained loss of the guest core, choose **Attach**
+  to reconnect. Let any remaining work finish and try **Stop** again.
+  The same check applies to **Refresh** and **Remove**.
 - **Remove** asks you to confirm the exact Docker volume. It permanently
   deletes the environment's containers, volume, accounts, projects, Luna
   data and the chat list for this environment on this PC. The shared image

@@ -138,7 +138,45 @@ services:
     Record-Acceptance 'composeReadWriteBind'
 }
 
+function Get-GuestControlProcess {
+    Assert-Engine
+    $null = Assert-Container $id $entry.record.id 'container'
+    $pattern = '^\s*(\d+)\s+' + [regex]::Escape($guestExe) + ' relay-control\s*$'
+    (Docker-Checked @('top', $id, '-eo', 'pid,args')) -split "`n" | ForEach-Object {
+        if ($_ -cmatch $pattern) { $Matches[1] }
+    }
+}
+
+function Assert-CorelessReplacement($Updated) {
+    if (!$Updated.control) { throw 'Replacement has no guest control receipt' }
+    $replacementExe = if ($Updated.Contains('named_core') -and $Updated.named_core) { "$guestExe-$($Updated.core_hash)" } else { $guestExe }
+    Assert-Engine
+    $null = Assert-Container $after $entry.record.id 'container' $updateImageId
+    if ((Docker-Checked @('exec', '-u', 'agent', $after, $replacementExe, 'inspect')) -cne 'idle') {
+        throw 'Expected an idle replacement without a guest core'
+    }
+}
+
+function Invoke-AcceptanceLifecycle([string[]]$Actions) {
+    foreach ($action in $Actions) {
+        $success = "drive: environment_$action succeeded"
+        $before = @(Select-String -LiteralPath $log -SimpleMatch $success).Count
+        Drive @("environment $action $name")
+        Until "$action to complete successfully" {
+            @(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before
+        } 120
+        $expected = if ($action -ceq 'start') { 'Running' } else { 'Stopped' }
+        Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error None') 120
+        $link = if ($action -ceq 'start') { 'Up' } else { 'Stopped' }
+        Expect-Drive 'links' "This PC Up, $name $link board ThisPc" 60
+        $observed = Assert-Container $after $entry.record.id 'container' $updateImageId
+        if ($observed.State.Running -ne ($action -ceq 'start')) { throw "Container state after $action did not match Settings" }
+    }
+}
+
 function Invoke-AcceptanceChats {
+    Until 'one persistent guest control relay' { @(Get-GuestControlProcess).Count -eq 1 } 60
+    $controlProcess = Get-GuestControlProcess
     $chats = @(Observe @{ op = 'list' } | Sort-Object provider)
     if ($chats.Count -ne 2 -or $chats[0].provider -cne 'claude' -or $chats[1].provider -cne 'codex' -or
         !$chats[0].pid -or !$chats[1].pid -or $chats[0].pid -eq $chats[1].pid) { throw 'Missing distinct guest chat PIDs' }
@@ -269,6 +307,8 @@ function Invoke-AcceptanceChats {
         Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
     }
     Record-Acceptance 'scrollbackAfterTargetSwitch' $markers
+    if ((@(Get-GuestControlProcess) -join ',') -cne $controlProcess) { throw 'The UI reconnect replaced guest control' }
+    Record-Acceptance 'persistentControlRelay' $controlProcess
     Record-Acceptance 'isolatedTargetAndRepaintedLiveSessions' @{ pid = $again.pid; started = $again.started }
     $chats
 }

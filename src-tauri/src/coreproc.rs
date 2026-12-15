@@ -255,6 +255,9 @@ fn run(probe: bool) {
         crate::pty::prune_session_files_periodically();
         crate::media::prune_periodically();
         start_settings_services();
+        if crate::core_volume::root().is_none() {
+            coordinator::watch();
+        }
     }
 
     let found = Discovery {
@@ -328,7 +331,7 @@ fn write_discovery(d: &Discovery) -> io::Result<()> {
 /// quit to be asked and is stopped, its process tree with it, so nothing runs
 /// on unowned.
 #[cfg(not(test))]
-fn leave(reason: &str) -> ! {
+pub(crate) fn leave(reason: &str) -> ! {
     leave_telling(reason, &|_| {})
 }
 
@@ -382,7 +385,7 @@ fn see_removals_out(tell: &dyn Fn(usize)) {
 /// In a test, the core's leaving would end the test run: it panics instead,
 /// which the request tests catch (`asked`).
 #[cfg(test)]
-fn leave(reason: &str) -> ! {
+pub(crate) fn leave(reason: &str) -> ! {
     panic!("{LEFT}: {reason}")
 }
 
@@ -423,18 +426,24 @@ pub fn reopen_helpers_after_power() {
 fn leave_when_alone() {
     loop {
         std::thread::sleep(Duration::from_secs(30));
-        let kept = !WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            || crate::pty::manager().live_count() > 0
-            || crate::pty::manager().removals_pending() > 0
-            || crate::background::running() > 0
-            || coordinator::busy();
-        if kept {
+        let local_work = || {
+            !WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                || crate::pty::manager().live_count() > 0
+                || crate::pty::manager().removals_pending() > 0
+                || crate::background::running() > 0
+        };
+        if local_work() || coordinator::busy() {
             ALONE_SINCE.store(now_ms(), Ordering::SeqCst);
             continue;
         }
         if now_ms().saturating_sub(ALONE_SINCE.load(Ordering::SeqCst)) >= IDLE_EXIT.as_millis() as u64 {
-            if let (Ok(_work), Ok(_leaving)) = (coordinator::seal(), crate::agents::admit_shutdown(None, false)) {
-                leave("no window and no session for ten minutes");
+            if let (Ok(_work), Ok(_leaving)) = (coordinator::seal(false), crate::agents::admit_shutdown(None, false)) {
+                // Guest confirmation can take several seconds. A new
+                // window or a launch during that wait cancels idle exit.
+                if !local_work() {
+                    leave("no window and no session for ten minutes");
+                }
+                ALONE_SINCE.store(now_ms(), Ordering::SeqCst);
             }
         }
     }
@@ -509,10 +518,18 @@ fn broadcast(event: &str, payload: serde_json::Value) {
 
 /// The first frame of a connection, which must be a hello: read within
 /// `within` and `HELLO_MAX` bytes, the stranger's slot held until then.
-/// Returns the request's id and the hello.
-fn hello(stream: &Stream, _slot: Slot, within: Duration) -> io::Result<(u64, Hello)> {
-    let (kind, payload) = ipc::read_frame_within(&mut Deadline::new(stream, within), HELLO_MAX)?;
+fn first_frame(stream: &Stream, _slot: Slot, within: Duration) -> io::Result<(u8, Vec<u8>)> {
+    let frame = ipc::read_frame_within(&mut Deadline::new(stream, within), HELLO_MAX)?;
     stream.set_read_timeout(None)?;
+    Ok(frame)
+}
+
+#[cfg(test)]
+fn hello(stream: &Stream, slot: Slot, within: Duration) -> io::Result<(u64, Hello)> {
+    parse_hello(first_frame(stream, slot, within)?)
+}
+
+fn parse_hello((kind, payload): (u8, Vec<u8>)) -> io::Result<(u64, Hello)> {
     let first: Option<Req> = (kind == ipc::REQ).then(|| serde_json::from_slice(&payload).ok()).flatten();
     first
         .filter(|r| r.cmd == "hello")
@@ -537,7 +554,18 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
             return Ok(());
         }
     };
-    let (first_id, hello) = hello(&stream, slot, HELLO_DEADLINE)?;
+    let frame = first_frame(&stream, slot, HELLO_DEADLINE)?;
+    if frame.0 == crate::environments::control::OPEN {
+        #[cfg(target_os = "linux")]
+        if !probe && !stop_only && peer != 0 && crate::elevation::refusal().is_none() {
+            return crate::environments::control::serve(&stream, &frame.1);
+        }
+        return Ok(());
+    }
+    let (first_id, hello) = parse_hello(frame)?;
+    if matches!(hello.role.as_str(), "guest-control" | "environment-maintenance") {
+        return Ok(());
+    }
     if hello.proto != ipc::PROTO {
         let err = format!("protocol {} spoken here, {} asked for", ipc::PROTO, hello.proto);
         ipc::send(&mut stream, ipc::RES, &Res { id: first_id, ok: None, err: Some(err) })?;
@@ -549,15 +577,6 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
             ipc::send(&mut stream, ipc::RES, &Res { id: first_id, ok: Some(welcome), err: None })?;
         }
         return Ok(());
-    }
-    #[cfg(target_os = "linux")]
-    if hello.role == "environment-maintenance"
-        && !stop_only
-        && crate::core_volume::root().is_some()
-        && crate::elevation::refusal().is_none()
-    {
-        let err = crate::environments::update::stop_idle_guest().err();
-        return ipc::send(&mut stream, ipc::RES, &Res { id: first_id, ok: err.is_none().then_some(serde_json::Value::Bool(true)), err });
     }
     // The caller, by its process: an update's stop stands against a
     // `shutdown` from any but the window that asked for it (`requests`).
@@ -711,6 +730,20 @@ fn command_lane(cmd: &str) -> Option<Lane> {
     }
 }
 
+fn explicit_quit(cmd: &str, args: &serde_json::Value) -> bool {
+    cmd == "shutdown" && args == &serde_json::json!({"quit":true})
+}
+
+#[test]
+fn only_an_explicit_quit_can_skip_guest_confirmation() {
+    use serde_json::json;
+    assert!(explicit_quit("shutdown", &json!({"quit":true})));
+    for args in [json!(null), json!({"ifLeftOnly":true}), json!({"quit":true,"ifLeftOnly":true}), json!({"quit":"true"})] {
+        assert!(!explicit_quit("shutdown", &args));
+    }
+    assert!(!explicit_quit("fixture_idle_shutdown", &json!({"quit":true})));
+}
+
 fn fixture_idle_shutdown(cmd: &str) -> bool {
     cfg!(all(windows, luna_test)) && cmd == "fixture_idle_shutdown"
 }
@@ -774,7 +807,8 @@ fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: boo
                 // a window's Quit hears it at once and goes on without the
                 // core (corelink.rs `stop_as`). Admitted, it is held until the
                 // process ends: no update's stop begins meanwhile.
-                let _work = match coordinator::seal() {
+                let quit = explicit_quit(cmd, &req.args);
+                let _work = match coordinator::seal(quit) {
                     Ok(seal) => seal,
                     Err(why) => {
                         answer(replies, req.id, Err(why));
@@ -1005,6 +1039,19 @@ mod tests {
         });
         assert!(got.is_err());
         assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    #[test]
+    fn ordinary_hello_cannot_claim_control_or_legacy_guest_maintenance() {
+        for role in ["guest-control", "environment-maintenance"] {
+            let (_listener, mut client, server) = crate::endpoint::tests::pair();
+            let core = std::thread::spawn(move || serve_for_test(server));
+            let args = serde_json::json!({ "proto": ipc::PROTO, "role": role });
+            ipc::send(&mut client, ipc::REQ, &Req { id: 1, cmd: "hello".into(), args }).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            assert!(ipc::read_frame(&mut client).is_err());
+            assert!(core.join().unwrap().is_ok());
+        }
     }
 
     /// The whole of `serve` for a plain client of this user's: let in, its

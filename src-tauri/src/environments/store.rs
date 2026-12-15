@@ -26,6 +26,8 @@ pub(super) struct Entry {
     pub ready: bool,
     #[serde(default)]
     pub maintenance: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub control: bool,
     pub recovery: bool,
     // Schema 3 also has entries that predate recording why creation stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,20 +91,17 @@ pub(super) struct StoreLock(File);
 
 impl StoreLock {
     fn take(path: &Path) -> Result<Self, String> {
-        Self::acquire(path, false)
+        Self::acquire(path, false, 0)
     }
 
-    fn acquire(path: &Path, shared: bool) -> Result<Self, String> {
+    fn acquire(path: &Path, shared: bool, wait_ms: u64) -> Result<Self, String> {
         let lock = crate::secret::open_private(path).map_err(|e| e.to_string())?;
-        // Let unrelated, short journal commits finish before failing a
-        // checkpoint. Never wait for a target lock while holding registry.lock.
-        let registry = path.file_name().is_some_and(|name| name == LOCK);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         loop {
             let result = if shared { lock.try_lock_shared() } else { lock.try_lock() };
             match result {
                 Ok(()) => return Ok(Self(lock)),
-                Err(std::fs::TryLockError::WouldBlock) if registry && std::time::Instant::now() < deadline => {
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 Err(std::fs::TryLockError::WouldBlock) => return Err("another Docker environment operation is in progress".into()),
@@ -144,7 +143,9 @@ impl Store {
         let path = root.join(DIRECTORY);
         crate::secret::private_dir(&path).map_err(|e| e.to_string())?;
         let dir = Dir::open_itself(&path).map_err(|e| e.to_string())?;
-        let lock = StoreLock::take(&path.join(LOCK))?;
+        // Only short registry transactions wait for another commit.
+        // Never wait on a target lock while holding registry.lock.
+        let lock = StoreLock::acquire(&path.join(LOCK), false, 300)?;
         let entries = Self::load(&dir)?;
         // Only this registry's interrupted writes, and only while locked.
         dir.sweep_temps(REGISTRY).map_err(|e| e.to_string())?;
@@ -155,10 +156,32 @@ impl Store {
         StoreLock::take(&root.join(DIRECTORY).join(format!("maintenance-{}.lock", id.as_str())))
     }
 
+    /// An observer never waits for foreground work. A foreground owner
+    /// waits only for the inspection already in the guest, without
+    /// holding the registry or letting a second observer cut in line.
+    pub(super) fn observing(root: &Path, id: &super::EnvironmentId) -> Result<StoreLock, String> {
+        // Serialize the nonblocking ownership check with Target::claim.
+        // Never hold maintenance when a foreground actor can try to claim.
+        let _registry = Store::open(root)?;
+        let inspection = Self::inspection(root, id, false)?;
+        drop(Self::maintenance(root, id)?);
+        Ok(inspection)
+    }
+
+    fn inspection(root: &Path, id: &super::EnvironmentId, foreground: bool) -> Result<StoreLock, String> {
+        StoreLock::acquire(&root.join(DIRECTORY).join(format!("inspect-{}.lock", id.as_str())), false, if foreground { 5000 } else { 0 })
+    }
+
+    /// A retry shares only the final launch gate. Maintenance closes it
+    /// after taking the target lock and before inspecting the PID namespace.
+    pub(super) fn relay_gate(root: &Path, id: &super::EnvironmentId, shared: bool) -> Result<StoreLock, String> {
+        StoreLock::acquire(&root.join(DIRECTORY).join(format!("relay-{}.lock", id.as_str())), shared, if shared { 0 } else { 3000 })
+    }
+
     // A pull or swap must not hold registry.lock. Only advancing the
     // signed image floor conflicts with creates, which can run together.
     pub(super) fn image_lock(&self, shared: bool) -> Result<StoreLock, String> {
-        StoreLock::acquire(&self.root.join(DIRECTORY).join("image-floor.lock"), shared)
+        StoreLock::acquire(&self.root.join(DIRECTORY).join("image-floor.lock"), shared, 0)
     }
 
     fn load(dir: &Dir) -> Result<Vec<Entry>, String> {
@@ -251,6 +274,12 @@ pub(super) struct Target {
 
 impl Target {
     pub fn open(root: &Path, id: &super::EnvironmentId) -> Result<Self, String> {
+        let target = Self::claim(root, id)?;
+        drop(Store::inspection(root, id, true)?);
+        Ok(target)
+    }
+
+    fn claim(root: &Path, id: &super::EnvironmentId) -> Result<Self, String> {
         let store = Store::open(root)?;
         let entry = store.entries.iter().find(|e| e.record.id == *id).ok_or("Unknown Docker environment")?;
         Self::lock(root, entry.clone())
@@ -319,6 +348,40 @@ mod tests {
     }
 
     #[test]
+    fn foreground_waits_for_observation_without_holding_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let id = Target::insert(root, super::super::driver::test_creation_entry("a")).unwrap().entry.record.id;
+        let active = Store::observing(root, &id).unwrap();
+        let target = Target::claim(root, &id).unwrap();
+        assert!(Store::observing(root, &id).is_err());
+        std::thread::scope(|scope| {
+            let preparing = scope.spawn(|| Store::inspection(root, &id, true));
+            assert!(Store::open(root).is_ok());
+            assert!(!preparing.is_finished());
+            drop(active);
+            assert!(preparing.join().unwrap().is_ok());
+            assert!(Store::observing(root, &id).is_err());
+            drop(target);
+            assert!(Store::observing(root, &id).is_ok());
+        });
+    }
+
+    #[test]
+    fn maintenance_closes_only_its_own_relay_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a = Target::insert(root, super::super::driver::test_creation_entry("a")).unwrap();
+        let b = Target::insert(root, super::super::driver::test_creation_entry("b")).unwrap();
+        let gate = Store::relay_gate(root, &a.entry.record.id, false).unwrap();
+        assert!(Store::relay_gate(root, &a.entry.record.id, true).is_err());
+        assert!(Store::relay_gate(root, &b.entry.record.id, true).is_ok());
+        drop(gate);
+        let _ui = Store::relay_gate(root, &a.entry.record.id, true).unwrap();
+        assert!(Store::relay_gate(root, &a.entry.record.id, true).is_ok());
+    }
+
+    #[test]
     fn changed_receipt_is_never_overwritten_or_removed() {
         let dir = tempfile::tempdir().unwrap();
         let mut target = Target::insert(dir.path(), super::super::driver::test_creation_entry("work")).unwrap();
@@ -374,6 +437,7 @@ mod tests {
             slot: None,
             named_core: false,
             maintenance: 0,
+            control: false,
             update: None,
             removal: None,
         });

@@ -166,9 +166,11 @@ named volume. Loss of the selected relay and a separate switch to This PC
 exercise the repainted CLI screen, target isolation, unchanged guest identities
 and further input. Before the relay drops and after each reattach, both
 chats' seeded markers must be in scrollback and absent from the viewport.
+The independent guest control relay keeps its PID across both UI changes.
 Both headless helpers finish once. Active work prevents an image update.
 After clean exits, update preserves the volume, both account
-sentinels, the repository and bind result, and allows a clean attachment.
+sentinels, the repository and bind result. The test inspects and stops
+the coreless replacement before starting it and attaching again.
 Settings then switches back to This PC, stops, starts and stops the guest,
 and confirms removal of the disposable environment. The test checks Docker
 state at each step and verifies that the registry entry, host chat list,

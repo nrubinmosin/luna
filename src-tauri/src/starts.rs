@@ -119,6 +119,11 @@ static LAUNCHES: Mutex<Launches> = Mutex::new(Launches { under_way: 0, sealed: f
 /// Told when a launch's ticket is dropped.
 static LAUNCH_ENDED: Condvar = Condvar::new();
 
+#[cfg(target_os = "linux")]
+pub(crate) fn pending() -> usize {
+    launches().under_way
+}
+
 fn launches() -> MutexGuard<'static, Launches> {
     LAUNCHES.lock().unwrap_or_else(|e| e.into_inner())
 }

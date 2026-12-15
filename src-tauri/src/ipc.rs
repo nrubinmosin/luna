@@ -91,7 +91,7 @@ impl GuestIdentity {
         Self { revision: 1, environment_id, flavor: crate::environments::FLAVOR.into(), platform: crate::environments::PLATFORM.into() }
     }
 
-    fn of_this_process() -> Option<Self> {
+    pub(crate) fn of_this_process() -> Option<Self> {
         crate::core_volume::root()?;
         let id = crate::environments::EnvironmentId::try_from(std::env::var(crate::environments::GUEST_ENV).ok()?).ok()?;
         Some(Self::expected(id.into()))

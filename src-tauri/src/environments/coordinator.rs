@@ -32,6 +32,7 @@ pub(crate) enum Operation {
     Lifecycle { action: Action, request: lifecycle::Request },
     Update { request: maintenance::Request },
     Recover { request: maintenance::Recover },
+    WindDown { id: EnvironmentId },
     Progress { id: EnvironmentId, revision: u64 },
 }
 
@@ -86,12 +87,42 @@ fn admit(gate: &Mutex<Activity>, closing: bool) -> Result<Ticket<'_>, String> {
     Ok(Ticket { gate, closing })
 }
 
-pub(crate) fn busy() -> bool {
-    WORK.lock().unwrap_or_else(|e| e.into_inner()).count != 0
+pub(crate) fn watch() {
+    super::monitor::watch();
 }
 
-pub(crate) fn seal() -> Result<Ticket<'static>, String> {
-    admit(&WORK, true)
+fn pending() -> bool {
+    TARGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .any(|state| state.reservation.as_ref().is_some_and(|reservation| reservation.pending.is_some()))
+}
+
+pub(crate) fn busy() -> bool {
+    WORK.lock().unwrap_or_else(|e| e.into_inner()).count != 0 || pending() || super::monitor::held()
+}
+
+pub(crate) struct Shutdown {
+    _work: Ticket<'static>,
+    _guests: Vec<super::control::Sealed>,
+}
+
+pub(crate) fn seal(quit: bool) -> Result<Shutdown, String> {
+    shutdown(quit, super::monitor::confirm)
+}
+
+fn shutdown(quit: bool, confirm: impl FnOnce() -> Result<Vec<super::control::Sealed>, String>) -> Result<Shutdown, String> {
+    let work = admit(&WORK, true)?;
+    let guests = if quit {
+        Vec::new()
+    } else {
+        if pending() {
+            return Err("A Docker environment start is pending.".into());
+        }
+        confirm()?
+    };
+    Ok(Shutdown { _work: work, _guests: guests })
 }
 
 // One connection owns each start reservation. A detached generation can
@@ -158,6 +189,7 @@ impl Connection {
     ) -> Result<crate::ipc::Welcome, String> {
         // Consume before any fallible setup, including the work and target
         // locks. Only the first Prepare can claim this generation.
+        let work = admit(&WORK, false);
         let container = TARGETS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -166,16 +198,21 @@ impl Connection {
             .and_then(|s| s.reservation.as_mut()?.pending.take())
             .ok_or(CHANGED)?;
         let result = (|| {
-            let _work = admit(&WORK, false)?;
-            driver()?.prepare(id, &container, || {
-                // Serialize detach with the actual spawn, never the Docker
-                // inspections before it or the handshake after it.
-                let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-                if !targets.get(id).is_some_and(|s| s.generation == generation && s.owned_by(self)) {
-                    return Err(CHANGED.into());
-                }
-                Ok(targets)
-            })
+            let _work = work?;
+            super::monitor::invalidate(id);
+            let result = driver().and_then(|driver| {
+                driver.prepare(id, &container, || {
+                    // Serialize detach with the actual spawn, never the Docker
+                    // inspections before it or the handshake after it.
+                    let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+                    if !targets.get(id).is_some_and(|s| s.generation == generation && s.owned_by(self)) {
+                        return Err(CHANGED.into());
+                    }
+                    Ok(targets)
+                })
+            });
+            super::monitor::invalidate(id);
+            result
         })();
         self.cancel(id, generation);
         result
@@ -192,12 +229,18 @@ impl Connection {
     fn run(&self, op: Operation) -> Result<Value, String> {
         match op {
             Operation::List { status, updates, refresh } => list(status, updates, refresh.as_ref()),
+            Operation::WindDown { id } => {
+                let _work = admit(&WORK, false)?;
+                super::monitor::wind_down(&id)?;
+                Ok(Value::Null)
+            }
             Operation::Progress { id, revision } => {
                 let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
                 let progress = targets.get(&id).and_then(|s| s.progress).filter(|(rev, _)| *rev == revision);
                 Ok(json!(progress.map(|(_, p)| p)))
             }
             Operation::Attach { id } => {
+                let _work = admit(&WORK, false)?;
                 #[cfg(not(luna_test))]
                 Driver::supported_engine()?;
                 let container = registered(&id)?.container_id.ok_or("Environment creation is incomplete.")?;
@@ -219,7 +262,9 @@ impl Connection {
             }
             Operation::Create { name } => {
                 let _work = admit(&WORK, false)?;
-                create(name)?;
+                let result = create(name);
+                super::monitor::refresh();
+                result?;
                 Ok(Value::Null)
             }
             Operation::Lifecycle { action, request } => {
@@ -264,6 +309,7 @@ fn maintain<T>(
     // A competing operation can refuse this lock. Leave the current
     // attachment intact unless maintenance actually owns the target.
     let target = Target::open(root, id)?;
+    let _gate = super::store::Store::relay_gate(root, id, false)?;
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     let state = targets.entry(id.clone()).or_default();
     if state.busy {
@@ -276,6 +322,7 @@ fn maintain<T>(
     struct Clear<'a>(&'a EnvironmentId);
     impl Drop for Clear<'_> {
         fn drop(&mut self) {
+            super::monitor::invalidate(self.0);
             if let Some(state) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(self.0) {
                 state.busy = false;
                 state.progress = None;
@@ -283,6 +330,7 @@ fn maintain<T>(
         }
     }
     let _clear = Clear(id);
+    super::monitor::invalidate(id);
     run(target, &|phase| {
         if let Some(state) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) {
             state.progress = Some((revision, phase));
@@ -331,7 +379,7 @@ fn list_with_offer(
             let offered = offered_update(row, offer.ok().flatten(), refresh);
             json!({
                 "id":rec.id,"name":rec.name,"generation":targets.get(&rec.id).map_or(0, |state| state.generation),"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
-                "status":row.status,"fingerprint":row.fingerprint,"volume":rec.volume,"removing":row.removing,"removable":row.removable,
+                "controlError":super::monitor::reason(&rec.id),"status":row.status,"fingerprint":row.fingerprint,"volume":rec.volume,"removing":row.removing,"removable":row.removable,
                 "recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
             })
         }).collect::<Vec<_>>(),
@@ -477,6 +525,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_quit_does_not_wait_for_unknown_guests() {
+        let _alone = crate::agents::stops_for_test();
+        assert!(shutdown(false, || Err("unknown".into())).is_err());
+        let closing = shutdown(true, || panic!("Quit cannot depend on Docker Desktop")).unwrap();
+        assert!(admit(&WORK, false).is_err());
+        drop(closing);
+    }
+
+    #[test]
     fn shutdown_and_pending_operations_exclude_one_another() {
         let gate = Mutex::new(Activity::default());
         let a = admit(&gate, false).unwrap();
@@ -498,6 +555,8 @@ mod tests {
         let owner = Connection::default();
         let other = Connection::default();
         let old = owner.reserve(&id, "old".into()).unwrap();
+        assert!(busy());
+        assert!(seal(false).is_err());
         let current = owner.reserve(&id, "new".into()).unwrap();
         let stale = format!("another-{}", crate::ipc::incarnation());
         owner.run(Operation::Cancel { id: id.clone(), generation: current, incarnation: stale.clone() }).unwrap();

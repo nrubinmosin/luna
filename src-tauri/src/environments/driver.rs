@@ -83,6 +83,7 @@ impl RelayCommand<'_> {
     pub(crate) fn start<T>(self, launch: impl FnOnce(Command) -> Result<T, String>) -> Result<T, RelayError> {
         let entry = self.current()?;
         let command = self.driver.relay_at_launch(&entry)?;
+        let _launch = Store::relay_gate(&self.driver.root, &self.id, true)?;
         self.current()?;
         Ok(launch(command)?)
     }
@@ -209,6 +210,7 @@ impl Driver {
                         slot: None,
                         named_core: false,
                         maintenance: 0,
+                        control: false,
                         update: None,
                         removal: None,
                     },
@@ -296,6 +298,9 @@ impl Driver {
         let id = e.record.container_id.as_deref().unwrap();
         engine.existing(&e)?;
         engine.call(&["exec", "-i", "-u", "agent", id, "/usr/local/bin/install-core.sh", &e.core_hash], Input::Copy(bytes), TRANSFER)?;
+        // A crash before readiness can still leave an inspectable core.
+        e.control = true;
+        checkpoint(&mut store, &e)?;
         interrupt("after-exe-install")?;
         let welcome = engine.welcome(&e)?;
         artifact::check_guest(&welcome)?;
@@ -375,6 +380,44 @@ impl Driver {
         let mut args = vec!["exec", "-i", "-u", "agent", id];
         args.extend(if slow { &["/usr/bin/sleep", "12"][..] } else { &["/usr/bin/true"][..] });
         self.docker.command(&args)
+    }
+
+    /// Every receipt is observed, including a half-finished swap. A
+    /// candidate may be the only running container in the journal.
+    pub(super) fn observe(entry: &Entry) -> Result<Option<super::control::Link>, String> {
+        if entry.record.container_id.is_none() && entry.update.as_ref().and_then(|j| j.candidate.as_ref()).is_none() {
+            return Ok(None);
+        }
+        let driver = Self::without_registry()?;
+        let engine = Engine::new(&driver.docker).map_err(|_| "Docker Desktop is unavailable.")?;
+        let Some(running) = engine.running_receipt(entry)? else { return Ok(None) };
+        if !running.control {
+            return Err("Guest control needs Refresh.".into());
+        }
+        if engine.existing(&running)? != State::Running {
+            return Ok(None);
+        }
+        let id = &entry.record.id;
+        let current = || -> Result<(), String> {
+            let before = serde_json::to_vec(entry).map_err(|e| e.to_string())?;
+            if !Store::snapshot(&driver.root)?.iter().any(|e| e.record.id == *id && serde_json::to_vec(e).ok().as_ref() == Some(&before)) {
+                return Err("The environment changed.".into());
+            }
+            Ok(())
+        };
+        // Foreground owners wait on inspection after taking maintenance.
+        // Never block a UI retry or hold the relay gate across Docker calls.
+        let inspection = Store::observing(&driver.root, id)?;
+        current()?;
+        update::verify_hash(&engine, &running)?;
+        if !engine.core_live(&running)? {
+            return Ok(None);
+        }
+        let command = engine.control_command(&running)?;
+        let launch = Store::relay_gate(&driver.root, id, true)?;
+        current()?;
+        drop(inspection);
+        super::control::Link::connect(id.clone(), command, Some(launch)).map(Some)
     }
 
     fn relay_at_launch(&self, e: &Entry) -> Result<Command, String> {
@@ -555,6 +598,21 @@ impl<'a> Engine<'a> {
         verify_container(e, id, seed, &c)
     }
 
+    fn running_receipt(&self, entry: &Entry) -> Result<Option<Entry>, String> {
+        self.check_entry(entry)?;
+        let candidate = entry.update.as_ref().map(|j| update::candidate(entry, j));
+        let mut running = None;
+        for receipt in std::iter::once(entry).chain(candidate.as_ref()) {
+            let Some(id) = receipt.record.container_id.as_deref() else { continue };
+            let out =
+                self.run(&["container", "ls", "--all", "--no-trunc", "--filter", &format!("id={id}"), "--format", "{{.ID}} {{.State}}"])?;
+            if recorded_running(id, &out)? && running.replace(receipt.clone()).is_some() {
+                return Err("Multiple containers are running. Recover the environment.".into());
+            }
+        }
+        Ok(running)
+    }
+
     fn has_container(&self, id: &str) -> Result<bool, String> {
         let out = self.run(&["container", "ls", "--all", "--no-trunc", "--filter", &format!("id={id}"), "--format", "{{.ID}}"])?;
         match std::str::from_utf8(&out).map_err(|e| e.to_string())?.trim() {
@@ -711,6 +769,22 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    fn core_live(&self, entry: &Entry) -> Result<bool, String> {
+        let (id, exe) = relay_target(entry)?;
+        match self.run(&["exec", "-u", "agent", id, &exe, "inspect"])?.as_slice() {
+            b"live\n" => Ok(true),
+            b"idle\n" => Ok(false),
+            b"lost\n" => Err(LOST.into()),
+            _ => Err("Invalid response from guest inspection.".into()),
+        }
+    }
+
+    fn control_command(&self, entry: &Entry) -> Result<Command, String> {
+        let (id, exe) = relay_target(entry)?;
+        self.check_current()?;
+        self.docker.command(&["exec", "-i", "-u", "agent", id, &exe, "relay-control"])
+    }
+
     fn welcome(&self, e: &Entry) -> Result<Welcome, String> {
         self.welcome_mode(e, false)
     }
@@ -760,6 +834,31 @@ fn same_engine(actual: &str, expected: &str) -> Result<(), String> {
         return Err("the Docker Desktop engine changed; refusing to use this environment".into());
     }
     Ok(())
+}
+
+pub(super) const LOST: &str = "Unexplained loss of the guest core. Choose Attach to reconnect, let any work finish, then try again.";
+
+fn recorded_running(id: &str, out: &[u8]) -> Result<bool, String> {
+    let text = std::str::from_utf8(out).map_err(|_| "Invalid container state.")?.trim();
+    if text.is_empty() {
+        return Ok(false);
+    }
+    match text.split_once(' ') {
+        Some((found, "created" | "exited" | "dead")) if found == id => Ok(false),
+        Some((found, "running")) if found == id => Ok(true),
+        _ => Err("Cannot confirm the recorded container state.".into()),
+    }
+}
+
+#[test]
+fn only_missing_or_confirmed_stopped_containers_clear_the_hold() {
+    for output in ["", "id exited", "id created", "id dead"] {
+        assert!(!recorded_running("id", output.as_bytes()).unwrap());
+    }
+    assert!(recorded_running("id", b"id running").unwrap());
+    for output in ["other exited", "id paused", "id restarting", "id running\nid exited"] {
+        assert!(recorded_running("id", output.as_bytes()).is_err());
+    }
 }
 
 fn relay_target(e: &Entry) -> Result<(&str, String), String> {
@@ -965,6 +1064,7 @@ mod tests {
             slot: None,
             named_core: false,
             maintenance: 0,
+            control: false,
             update: None,
             removal: None,
             image_id: format!("sha256:{}", "b".repeat(64)),

@@ -3,7 +3,7 @@
 
 pub(crate) fn from_args() -> bool {
     let arg = std::env::args_os().nth(1);
-    let Some(mode @ ("relay" | "relay-ui" | "relay-maintenance" | "relay-check" | "relay-readback")) =
+    let Some(mode @ ("relay" | "relay-ui" | "relay-control" | "inspect" | "relay-check" | "relay-readback")) =
         arg.as_deref().and_then(std::ffi::OsStr::to_str)
     else {
         return false;
@@ -76,50 +76,43 @@ mod linux {
         }
         crate::paths::set_data_dir(data.to_owned());
         ipc::prepare_core_dir()?;
-        if mode == "relay-ui" {
+        if matches!(mode, "relay-ui" | "relay-control") {
             let stream = attach_ui(&ipc::discovery_file())?;
-            return forward(&stream);
+            return forward(&stream, mode == "relay-control");
         }
-        if mode == "relay-maintenance" {
-            let mut stream = attach(&ipc::discovery_file(), || Err(io::Error::other("no running guest core could attest that it is idle")))
-                .map_err(|why| io::Error::other(format!("maintenance refused: {why}")))?;
-            stream.set_read_timeout(Some(Duration::from_secs(12)))?;
-            stream.set_write_timeout(Some(HELLO_WAIT))?;
-            let hello =
-                ipc::Hello { proto: ipc::PROTO, role: "environment-maintenance".into(), fingerprint: None, version: None, guest: None };
-            ipc::send(&mut stream, ipc::REQ, &ipc::Req { id: 1, cmd: "hello".into(), args: serde_json::to_value(hello)? })?;
-            let (kind, body) = ipc::read_frame_within(&mut stream, 4096)?;
-            let res: ipc::Res = serde_json::from_slice(&body)?;
-            return if kind == ipc::RES && res.id == 1 && res.ok == Some(serde_json::Value::Bool(true)) {
-                Ok(())
-            } else {
-                Err(io::Error::other(format!(
-                    "maintenance refused: {}",
-                    res.err.unwrap_or_else(|| "the core did not admit maintenance".into())
-                )))
+        if mode == "inspect" {
+            let args = std::env::args_os().skip(2).collect::<Vec<_>>();
+            let stop = match args.as_slice() {
+                [] => false,
+                [flag] if flag == "--stop" => true,
+                _ => return Err(io::Error::other("invalid inspection mode")),
             };
+            return crate::environments::inspect::run(data, stop).map_err(|why| io::Error::other(format!("maintenance refused: {why}")));
         }
+        let starting = crate::environments::inspect::start_gate(&ipc::core_dir(), true)?;
         if mode == "relay-check" {
             let mut child = spawn_core(data, log, true)?;
             let result = attach(&ipc::discovery_file(), || Ok(())).and_then(|stream| {
                 if stream.server_pid()? != child.id() {
                     return Err(io::Error::other("the validation relay did not find its own probe core"));
                 }
-                forward(&stream)
+                forward(&stream, false)
             });
             let _ = child.kill();
             child.wait()?;
+            crate::environments::inspect::clear_probe(child.id())?;
             return result;
         }
         let stream = attach(&ipc::discovery_file(), || start(data, log))?;
-        forward(&stream)
+        drop(starting);
+        forward(&stream, false)
     }
 
     fn attach_ui(file: &Path) -> io::Result<Stream> {
         attach(file, || Err(io::Error::other("No running guest core. Select Attach in Settings.")))
     }
 
-    fn forward(stream: &Stream) -> io::Result<()> {
+    fn forward(stream: &Stream, control: bool) -> io::Result<()> {
         // SAFETY: the entry point owns its standard streams for its lifetime.
         // The socket stays owned by `stream` until the pump returns.
         unsafe {
@@ -129,6 +122,7 @@ mod linux {
                 BorrowedFd::borrow_raw(stream.raw()),
                 HELLO_WAIT,
                 DRAIN_WAIT,
+                control,
             )
         }
     }
@@ -430,8 +424,9 @@ mod linux {
         core: BorrowedFd<'_>,
         hello_wait: Duration,
         drain_wait: Duration,
+        control: bool,
     ) -> io::Result<()> {
-        pump_with_hello_hook(input, output, core, hello_wait, drain_wait, || {})
+        pump_with_hello_hook(input, output, core, hello_wait, drain_wait, control, || {})
     }
 
     fn pump_with_hello_hook(
@@ -440,6 +435,7 @@ mod linux {
         core: BorrowedFd<'_>,
         hello_wait: Duration,
         drain_wait: Duration,
+        control: bool,
         after_hello: impl FnOnce(),
     ) -> io::Result<()> {
         let (_input, _output, _core) = (Nonblocking::new(input)?, Nonblocking::new(output)?, Nonblocking::new(core)?);
@@ -575,7 +571,7 @@ mod linux {
                 write_failed(e, &mut failure, &mut host_source, &mut to_core, &mut drain, drain_wait);
             }
             if read_input && !host_source.done && from & (libc::POLLIN | libc::POLLERR | CLOSED) != 0 {
-                match to_core.read(input, to_core.bytes.len(), &mut host_frames, None) {
+                match to_core.read(input, to_core.bytes.len(), &mut host_frames, control.then_some(crate::environments::control::OPEN)) {
                     Ok(true) => {}
                     Ok(false) => host_source.finish(&mut drain, drain_wait),
                     Err(e) => {
@@ -702,7 +698,7 @@ mod linux {
         ) -> Receiver<io::Result<()>> {
             let (tx, ended) = channel();
             std::thread::spawn(move || {
-                let result = pump(input.as_fd(), output.as_fd(), socket.as_fd(), hello_wait, drain_wait);
+                let result = pump(input.as_fd(), output.as_fd(), socket.as_fd(), hello_wait, drain_wait, false);
                 drop((input, output, socket));
                 let _ = tx.send(result);
             });
@@ -864,7 +860,7 @@ mod linux {
             let (release, wait) = channel();
             let (tx, ended) = channel();
             std::thread::spawn(move || {
-                let result = pump_with_hello_hook(input.as_fd(), output.as_fd(), socket.as_fd(), WAIT, drain_wait, || {
+                let result = pump_with_hello_hook(input.as_fd(), output.as_fd(), socket.as_fd(), WAIT, drain_wait, false, || {
                     hello_sent.send(()).unwrap();
                     wait.recv_timeout(WAIT).unwrap();
                 });

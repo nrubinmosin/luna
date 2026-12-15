@@ -1,11 +1,15 @@
 #[cfg(all(luna_test, target_os = "linux"))]
 pub(crate) mod acceptance_test;
 pub(crate) mod artifact;
+pub(crate) mod control;
 pub(crate) mod coordinator;
 pub(crate) mod driver;
 pub(crate) mod guard;
 pub(crate) mod image;
 mod image_claims;
+#[cfg(target_os = "linux")]
+pub(crate) mod inspect;
+mod monitor;
 mod process;
 #[cfg(luna_test)]
 pub(crate) mod provision_test;

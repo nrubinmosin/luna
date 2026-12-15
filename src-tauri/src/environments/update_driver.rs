@@ -144,6 +144,7 @@ impl Driver {
             version: image.image_version,
             core_hash,
             candidate: None,
+            control: true,
         });
         fault("before-journal")?;
         store.save()?;
@@ -177,7 +178,7 @@ fn check_new_update(old: &Entry) -> Result<(), String> {
     Ok(())
 }
 
-fn candidate(old: &Entry, journal: &Journal) -> Entry {
+pub(super) fn candidate(old: &Entry, journal: &Journal) -> Entry {
     let mut next = old.clone();
     next.record.container_id = journal.candidate.clone();
     next.record.image_digest.clone_from(&journal.digest);
@@ -186,6 +187,7 @@ fn candidate(old: &Entry, journal: &Journal) -> Entry {
     next.named_core |= next.core_hash != journal.core_hash;
     next.core_hash.clone_from(&journal.core_hash);
     next.slot = Some(journal.nonce.clone());
+    next.control = journal.control;
     next.update = None;
     next
 }
@@ -202,9 +204,16 @@ fn replace(
     progress(Progress::CheckingActivity);
     if engine.existing(&old)? == State::Running {
         verify_core_file(engine, &old)?;
-        store.entry.update.as_mut().unwrap().phase = Phase::Stopping;
-        store.save()?;
-        if let Err(why) = stop_old(engine, &old) {
+        if let Err(why) = stop_after(engine, &old, || {
+            // Discovery, control admission and sealing can all fail before
+            // any stop was sent. Keep those failures safe to retry.
+            store.entry.update.as_mut().unwrap().phase = Phase::Stopping;
+            if let Err(e) = store.save() {
+                store.entry.update.as_mut().unwrap().phase = Phase::Planned;
+                return Err(e);
+            }
+            Ok(())
+        }) {
             if why.contains("luna relay: maintenance refused: ") {
                 store.entry.update.as_mut().unwrap().phase = Phase::Planned;
                 store.save()?;
@@ -369,6 +378,10 @@ fn finish(engine: &Engine<'_>, store: &mut Target) -> Result<EnvironmentRecord, 
 
 pub(super) fn verify_core_file(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
     engine.existing(entry)?;
+    verify_hash(engine, entry)
+}
+
+pub(super) fn verify_hash(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
     let (id, exe) = relay_target(entry)?;
     let out = engine.run(&["exec", "-u", "agent", id, "/usr/bin/sha256sum", "--", &exe])?;
     if out != format!("{}  {exe}\n", entry.core_hash).as_bytes() {
@@ -378,9 +391,28 @@ pub(super) fn verify_core_file(engine: &Engine<'_>, entry: &Entry) -> Result<(),
 }
 
 pub(super) fn stop_old(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
+    stop_after(engine, entry, || Ok(()))
+}
+
+fn stop_after(engine: &Engine<'_>, entry: &Entry, checkpoint: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let (id, exe) = relay_target(entry)?;
     engine.existing(entry)?;
-    let admitted = engine.call(&["exec", "-u", "agent", id, &exe, "relay-maintenance"], Input::None, Duration::from_secs(30));
+    let admitted = if !entry.control {
+        // Only receipts predating guest control can use the old guest's
+        // fixed stop verb. Never downgrade a failed control exchange.
+        checkpoint()?;
+        engine.call(&["exec", "-u", "agent", id, &exe, "relay-maintenance"], Input::None, Duration::from_secs(30)).map(drop)
+    } else if engine.core_live(entry)? {
+        let command = engine.control_command(entry)?;
+        let sealed = crate::environments::control::Link::connect(entry.record.id.clone(), command, None)?.seal()?;
+        checkpoint()?;
+        sealed.stop()
+    } else {
+        // The first inspection cannot authorize a stop. The second holds
+        // both locks through namespace exit and checks processes again.
+        checkpoint()?;
+        engine.call(&["exec", "-u", "agent", id, &exe, "inspect", "--stop"], Input::None, Duration::from_secs(12)).map(drop)
+    };
     // The verified guest init can close docker exec's connection before it
     // writes an answer. Its observed exit is authoritative, not CLI EOF.
     let until = std::time::Instant::now() + Duration::from_secs(8);

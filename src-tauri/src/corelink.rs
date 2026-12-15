@@ -17,7 +17,7 @@
 //! desktop shell's ordinary token, and where there is none starts no core.
 
 mod guest;
-mod transport;
+pub(crate) mod transport;
 mod v1;
 pub(crate) use guest::{Attachment, GuestLink};
 
@@ -798,6 +798,13 @@ fn stop<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid: u32) -> boo
     stop_as(stream, pid, Value::Null)
 }
 
+/// Only an explicit user stop may proceed without guest observations.
+/// Automatic replacement, including an older window's plain stop,
+/// must still ask the native core to confirm its guests are idle.
+fn quit<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid: u32) -> bool {
+    stop_as(stream, pid, serde_json::json!({"quit":true}))
+}
+
 /// `stop`, but only if the core still holds nothing but what helpers' turns
 /// left (`Verdict::ReplaceLeftOnly`): it looks again as it is asked, and
 /// refuses with a pane or a helper's turn in it (coreproc.rs `left_only_now`).
@@ -1198,7 +1205,8 @@ pub fn shut_down() -> bool {
     // way it listens, with its token.
     let Some(found) = discover().filter(Found::running) else { return true };
     match greet(&found, "ctl") {
-        Ok((line, _)) => line.stop(found.pid()),
+        Ok((Line::Current(stream), _)) => quit(stream, found.pid()),
+        Ok((Line::V1(link), _)) => link.stop(found.pid()),
         Err(_) => !found.running(),
     }
 }
@@ -2054,8 +2062,15 @@ mod tests {
         let (stream, heard) = fake_core(false);
         assert!(stop_if_left_only(stream, u32::MAX - 7), "gone");
         heard.join().unwrap();
-        // A plain stop a core held for an update refuses: not waited on
-        // either, and said, for `--stop-core`'s exit code.
+        // Automatic replacement must never send the explicit Quit flag.
+        let (stream, heard) = fake_core(false);
+        assert!(super::stop(stream, u32::MAX - 7));
+        assert_eq!(heard.join().unwrap().args, Value::Null);
+        let (stream, heard) = fake_core(false);
+        assert!(quit(stream, u32::MAX - 7));
+        let req = heard.join().unwrap();
+        assert_eq!((req.cmd.as_str(), req.args), ("shutdown", serde_json::json!({"quit":true})));
+        // A core held for an update can still refuse a plain stop.
         let (stream, heard) = fake_core(true);
         assert!(!super::stop(stream, u32::MAX - 7), "refused");
         heard.join().unwrap();

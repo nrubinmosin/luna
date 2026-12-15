@@ -191,6 +191,7 @@ impl Fixture {
                 }
                 ["exec", "-u", "agent", _, "/usr/bin/sha256sum", ..] if r.fault == Fault::BadHash => Ok(vec![]),
                 ["exec", "-u", "agent", _, "/usr/bin/sha256sum", "--", exe] => Ok(format!("{}  {exe}\n", old.core_hash).into_bytes()),
+                ["exec", "-u", "agent", OLD, _, "inspect"] => Err("inspection interrupted".into()),
                 ["exec", "-u", "agent", OLD, _, "relay-maintenance"] => match r.fault {
                     Fault::Busy => Err("luna relay: maintenance refused: work is still running".into()),
                     Fault::Unreachable => Err("luna relay: maintenance refused: no trusted guest core".into()),
@@ -372,6 +373,18 @@ fn new_start_cannot_race_recreate() {
         )
         .unwrap();
     assert_eq!(f.actions(), ["stop old", "create new", "start new", "rm old", "rename new"]);
+}
+
+#[test]
+fn failed_control_inspection_neither_downgrades_nor_journals_an_unconfirmed_stop() {
+    let f = Fixture::new(Fault::None);
+    let mut store = Store::open(&f.driver.root).unwrap();
+    store.entries[0].control = true;
+    store.save().unwrap();
+    drop(store);
+    assert!(f.run().unwrap_err().contains("inspection interrupted"));
+    assert!(f.actions().is_empty());
+    assert!(f.saved().update.is_none());
 }
 
 #[test]

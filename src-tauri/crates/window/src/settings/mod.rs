@@ -58,6 +58,8 @@ pub(super) struct Environment {
     #[serde(default)]
     pub status: String,
     #[serde(default)]
+    pub control_error: Option<String>,
+    #[serde(default)]
     pub volume: String,
     #[serde(default)]
     pub fingerprint: String,
@@ -221,6 +223,16 @@ fn lifecycle_actions_keep_local_status_when_the_offer_arrives() {
 
 #[cfg(test)]
 #[test]
+fn the_environment_row_keeps_control_guidance() {
+    let row: Environment = serde_json::from_value(serde_json::json!({
+        "id":"a","name":"work","controlError":"Attach to recover."
+    }))
+    .unwrap();
+    assert_eq!(row.control_error.as_deref(), Some("Attach to recover."));
+}
+
+#[cfg(test)]
+#[test]
 fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
     use crate::panels::cmd;
     let mut row = Environment {
@@ -234,6 +246,7 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
         provisioning: None,
         recreate: false,
         status: "Stopped".into(),
+        control_error: None,
         volume: "work-luna".into(),
         fingerprint: "old".into(),
         removable: true,

@@ -466,8 +466,24 @@ another program's and is left alone.
   preparation and lifecycle operations. `Welcome.environmentWork` blocks
   automatic replacement across builds. Idle exit and endpoint shutdown
   take exclusive admission in `environments/coordinator.rs` so they cannot
-  race a newly admitted operation. This covers host operations only.
-  Guest activity and loss of guest contact still need the control link.
+  race a newly admitted operation. Unconsumed start reservations also
+  hold the core open. The coordinator reads the registry before publishing
+  discovery and rechecks it under shutdown admission. A new, changed,
+  recovering or unreadable receipt starts out unknown. Missing or
+  incompatible control links, live reports older than 20 seconds, active
+  guests, maintenance seals and pending launches prevent idle exit
+  and replacement. A verified stopped or missing container, a clean
+  coreless inspection or a fresh idle reply clears the preliminary hold.
+  Inactive targets get up to five minutes between checks. Under exclusive
+  admission, automatic shutdown rechecks inactive targets in parallel,
+  then requests live guest seals in parallel so slow inspections cannot
+  spend the six-second lease. Any refusal, lost reply, expired
+  lease or timeout vetoes the decision. Admission holds the seals through
+  the decision. Explicit Quit, **Restart core** and `--stop-core` skip guest
+  confirmation. They still exclude in-flight
+  operations but can end the native core even if Docker is unavailable.
+  Guest wind-down is a separate, idle-only request. The PC power decision still uses
+  local activity. A control connection never counts as a guest window.
   A window-only update can keep an older native core with the same
   fingerprint. Docker operations require the exact release too. On
   Windows the executable copy key for Docker-enabled builds hashes the

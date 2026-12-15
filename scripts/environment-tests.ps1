@@ -372,11 +372,16 @@ function Invoke-Switch {
                     throw 'Compose bind result did not survive update'
                 }
                 Record-Acceptance 'recreatedWithSameVolume' @{ container = $after; image = $updateImageId }
+                # The validation probe has exited. No Attach or status
+                # fixture may start a core before the first idle stop.
+                Assert-CorelessReplacement $updated
+                Invoke-AcceptanceLifecycle @('stop', 'start')
+                Record-Acceptance 'corelessStop'
+            } else {
+                # Only the Update case still needs to start the probed core.
+                Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
+                Drive @("environment attach $name")
             }
-            # The replacement has only been probed. Ask the coordinator
-            # to start a missing core before testing the saved board.
-            Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
-            Drive @("environment attach $name")
             Expect-Drive 'links' "This PC Up, $name Up" 60
             # Restoring the saved board can resume its visible fake. End
             # it through the pane before asking cleanup to remove anything.
@@ -392,20 +397,7 @@ function Invoke-Switch {
                 Expect-Drive 'links' 'This PC Up.*board ThisPc'
                 Drive @('panel close', 'panel settings')
                 Expect-Drive 'environment state' 'status: "Running".*\) Up error'
-                foreach ($action in 'stop', 'start', 'stop') {
-                    $success = "drive: environment_$action succeeded"
-                    $before = @(Select-String -LiteralPath $log -SimpleMatch $success).Count
-                    Drive @("environment $action $name")
-                    Until "$action to complete successfully" {
-                        @(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before
-                    } 120
-                    $expected = if ($action -ceq 'start') { 'Running' } else { 'Stopped' }
-                    Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error None') 120
-                    $link = if ($action -ceq 'start') { 'Up' } else { 'Stopped' }
-                    Expect-Drive 'links' "This PC Up, $name $link board ThisPc" 60
-                    $observed = Assert-Container $after $entry.record.id 'container' $updateImageId
-                    if ($observed.State.Running -ne ($action -ceq 'start')) { throw "Container state after $action did not match Settings" }
-                }
+                Invoke-AcceptanceLifecycle @('stop', 'start', 'stop')
                 Record-Acceptance 'stopStartStop'
                 $workspace = Join-Path $stage "window/environment-$($entry.record.id)"
                 if (!(Test-Path -LiteralPath $workspace)) { throw 'No saved guest workspace to remove' }

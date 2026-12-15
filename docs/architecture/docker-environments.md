@@ -45,8 +45,52 @@ committed receipts before and after Docker inspection without taking the
 maintenance lock. A changed container ID ends that reader's retries. A dropped link or
 failed UI handshake retries after 2, 4, 8, 16 and then 30 seconds. A stable
 connection of 30 seconds resets the delay. Maintenance cancels the wait for that target.
-Preparation failure or build mismatch requires user action. There is
-no persistent guest control link or seed exchange yet.
+Preparation failure or build mismatch requires user action.
+
+## Guest control
+
+The native core starts `environments/monitor.rs` before publishing its
+endpoint. It reads the registry every two seconds. Each receipt has a
+supervised worker, including creation, recovery and removal journals.
+It checks both recorded container IDs during a swap. Only a pinned ID
+on the registered engine can be inspected. For a running container
+the worker checks the engine, container,
+volume and executable, runs `inspect`, and connects to a live core through
+`docker exec -i -u agent <id> <exe> relay-control`. This attach-only relay
+survives a UI disconnect and never starts a guest core. The worker polls
+status every four seconds and backs off independently on failure, from
+two seconds up to a minute. Spawn failures and terminated workers use
+the same bounded backoff. The log and the row's `controlError` give the
+reason for an unknown state without echoing guest output.
+
+A stopped or missing container or a clean coreless inspection needs no
+pipe. The next check is staggered by ID, initially after 60 to 74 seconds
+and eventually every five minutes. Lifecycle operations and explicit
+preparation wake the worker. A changed receipt retires it immediately.
+Preparation and maintenance take the target lock and wait up to five
+seconds for an existing guest inspection outside the registry lock.
+An observer yields to either operation. The shared relay gate covers only
+receipt revalidation and spawn.
+
+After OS peer verification, a dedicated opening frame selects the
+`guest-control` role. `environments/control.rs` checks the guest identity
+and negotiates version 1 independently of the app release. Opening
+messages ignore extra fields. Requests after admission are strict. The reply
+echoes the native incarnation and names the guest incarnation. A scoped
+pipe carries one numbered request at a time, with distinct request and
+reply frame kinds and a 4 KiB limit. It never registers a window or
+enters ordinary command dispatch. Status reports the guest incarnation,
+idle state, pending launches and seal. The coordinator can request
+wind-down of an idle guest. This requires a fresh maintenance seal and
+leaves its container running. No product action requests wind-down yet.
+Queued requests expire after twelve seconds. Activity, closure, library and seed requests
+are reserved and return Unsupported.
+
+A guest still needs Refresh when its UI build differs. A receipt from
+before control support can use only its recorded maintenance contract's
+fixed stop verb during migration. A failed control handshake never
+selects that path. Unknown state holds the native core open
+([lifetime rules](power-and-lifecycle.md)).
 
 ## Host ownership
 
@@ -188,19 +232,36 @@ the displayed journal nonce and candidate digest.
 The host holds the target lock through the download and swap. Ordinary attach refuses a pending update rather than starting either
 side. The journal's original record includes its container receipt, image
 digest, and volume creation stamp. The pending fields add the candidate
-image, executable hash, name, create receipt, and phase.
+image, executable hash, control support, name, create receipt and phase.
+Read-only inspection and control admission leave the journal in Planned.
+The host records Stopping immediately before it requests the stop. A
+failed inspection can therefore be retried without an unconfirmed stop.
 
 Luna verifies the image and Linux executable before asking the guest to stop.
-The guest's existing core, verified by the relay's OS peer check, takes its
-shutdown admission and seals and drains ordinary requests and starts. Its
-snapshot includes panes, logins, pending removals, and in-turn or surviving
-helper jobs. Any active keeper tie refuses maintenance. With no ties, the
-sealed core closes its own keeper pipe and waits for the child to be reaped.
-A bounded process inspection still refuses leftovers the core cannot
-account for. Only an idle core signals the verified init child
-through a Linux pidfd. The core retains the startup lock and admission until
-the namespace exits, so another relay cannot start new work in the gap.
-This needs no backend-specific host PID or signal.
+The target lock excludes preparation. A separate per-target relay gate
+excludes new UI launches and control probes during maintenance. For a live
+core, the host opens a dedicated control connection, requests status and
+then asks for a seal. The guest takes shutdown admission, closes ordinary
+requests and waits for admitted launches to register. Its snapshot
+includes panes, logins, pending removals and active helper jobs.
+The seal acknowledgment must show idle and zero pending launches. Only that
+pipe can commit the stop or release the seal. A disconnect, bad frame
+or six seconds without a decision releases it. On commit the core refuses
+active keeper ties. It closes the empty keeper's pipe, waits for the child
+and checks the tie directory.
+
+A starting relay holds `guest-start.lock` shared until it finds the core.
+Both maintenance paths take it exclusively. `inspect` starts no helpers.
+A held `core.lock` requires a live handshake. With the singleton free,
+stale `core.json`, keeper records or unreadable evidence prevent an idle
+verdict. A replacement probe removes only its own discovery under that
+singleton. To stop a coreless guest, `inspect --stop` repeats the checks
+and holds both locks through namespace exit.
+
+Both paths verify the process namespace under the seal, refuse unexpected
+processes and signal only the verified init child through a Linux pidfd.
+The host confirms that the same container stopped even if namespace exit
+cut off the reply. No guest PID is used as a host PID.
 
 The old container stays stopped and pins the same volume while Luna creates
 a candidate at a fresh name and records the returned ID. The candidate's
@@ -262,7 +323,7 @@ locked record. Start refuses an unsupported recorded maintenance version
 before calling Docker. It verifies the executable
 hash and uses a short ordinary relay to establish a matching core. Stop
 accepts a verified stopped container or requires the same idle maintenance
-as Update. An absent core cannot attest to idleness.
+as Update, including sealed inspection when the guest core has exited.
 
 Remove refuses pending updates. It checks the engine, volume, outstanding
 seed and management receipts before stopping a running guest. An incomplete

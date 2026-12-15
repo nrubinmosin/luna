@@ -130,6 +130,8 @@ pub(super) struct Journal {
     pub version: u32,
     pub core_hash: String,
     pub candidate: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub control: bool,
 }
 
 impl Journal {
@@ -186,41 +188,75 @@ impl Drop for CommandSeal {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn stop_idle_guest() -> Result<(), String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-    let leaving = crate::agents::admit_shutdown(None, false)?;
-    let closing = CommandSeal::take()?;
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let commands = loop {
-        match COMMANDS.try_write() {
-            Ok(commands) => break commands,
-            Err(_) if std::time::Instant::now() >= until => return Err(BUSY.into()),
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+pub(super) fn closing() -> bool {
+    COMMANDS_CLOSING.load(Ordering::Acquire)
+}
+
+/// Owned by exactly one control connection. Unseal, EOF, a protocol
+/// error and lease expiry all release the same guards.
+#[cfg(target_os = "linux")]
+pub(super) struct Maintenance {
+    _seal: IdleSeal,
+    _commands: std::sync::RwLockWriteGuard<'static, ()>,
+    _closing: CommandSeal,
+    _starting: std::fs::File,
+    _leaving: crate::agents::Leaving,
+}
+
+#[cfg(target_os = "linux")]
+impl Maintenance {
+    pub fn take(dir: &std::path::Path) -> Result<Self, String> {
+        let leaving = crate::agents::admit_shutdown(None, false)?;
+        let starting = super::inspect::start_gate(dir, false).map_err(|_| BUSY)?;
+        let closing = CommandSeal::take()?;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let commands = loop {
+            match COMMANDS.try_write() {
+                Ok(commands) => break commands,
+                Err(_) if std::time::Instant::now() >= until => return Err(BUSY.into()),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        };
+        let seal = IdleSeal::take()?;
+        Ok(Self { _seal: seal, _commands: commands, _closing: closing, _starting: starting, _leaving: leaving })
+    }
+
+    pub fn stop(self) -> Result<(), String> {
+        if !crate::keeper::retire_idle_keeper(std::time::Duration::from_secs(2)) {
+            return Err(BUSY.into());
         }
-    };
-    let seal = IdleSeal::take()?;
-    if !crate::keeper::retire_idle_keeper(std::time::Duration::from_secs(2)) {
-        return Err(BUSY.into());
+        super::inspect::no_ties(&crate::paths::data_dir()).map_err(|_| BUSY)?;
+        crate::agents::save_chats();
+        crate::background::save();
+        stop_container(true)?;
+        std::mem::forget(self);
+        Ok(())
     }
-    let anchor = guest_anchor()?;
-    crate::agents::save_chats();
-    crate::background::save();
-    if std::time::Instant::now() >= deadline {
-        return Err("Idle admission expired before the environment could stop".into());
-    }
-    // Signal only the verified entrypoint child, never a CLI, process group,
-    // or host PID. Its exit makes tini and this PID namespace exit together.
-    // The core remains sealed and holds its singleton lock until then.
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn stop_container(live: bool) -> Result<(), String> {
     use std::os::fd::AsRawFd;
+    let anchor = guest_anchor()?;
+    // The verified entrypoint exiting takes this PID namespace with it.
+    // Keep both locks through exit. Leave no stale discovery on next boot.
+    let discovery = crate::ipc::discovery_file();
+    let saved = if live {
+        let bytes = crate::secret::read_private(&discovery, 4096).map_err(unverified_process)?.ok_or(BUSY)?;
+        std::fs::remove_file(&discovery).map_err(unverified_process)?;
+        Some(bytes)
+    } else {
+        None
+    };
     // SAFETY: anchor is an owned pidfd and a null siginfo is allowed.
     if unsafe { libc::syscall(libc::SYS_pidfd_send_signal, anchor.as_raw_fd(), libc::SIGTERM, std::ptr::null::<libc::siginfo_t>(), 0) } != 0
     {
-        return Err(std::io::Error::last_os_error().to_string());
+        let error = std::io::Error::last_os_error();
+        if let Some(bytes) = saved {
+            crate::secret::write_private(&discovery, &bytes).map_err(unverified_process)?;
+        }
+        return Err(error.to_string());
     }
-    std::mem::forget(seal);
-    std::mem::forget(leaving);
-    std::mem::forget(commands);
-    std::mem::forget(closing);
     Ok(())
 }
 
@@ -261,8 +297,7 @@ impl Drop for IdleSeal {
     }
 }
 
-#[cfg(any(test, target_os = "linux", all(windows, luna_test)))]
-const BUSY: &str = "This environment still has work running. Let its sessions, sign-ins, helpers, and removals finish first.";
+pub(super) const BUSY: &str = "This environment still has work running. Let its sessions, sign-ins, helpers, and removals finish first.";
 
 #[cfg(any(test, target_os = "linux", all(windows, luna_test)))]
 fn idle(panes: usize, removals: usize, helpers: usize) -> Result<(), String> {
@@ -341,9 +376,7 @@ pub(crate) fn inspect_guest_process(
 
 #[cfg(any(test, target_os = "linux"))]
 fn verify_guest_relay(core: &std::path::Path, exe: &std::path::Path, argv: &[u8]) -> Result<(), String> {
-    if exe == core
-        && matches!(argv.split(|&b| b == 0).collect::<Vec<_>>().as_slice(), [_, b"relay" | b"relay-ui" | b"relay-maintenance", []])
-    {
+    if exe == core && matches!(argv.split(|&b| b == 0).collect::<Vec<_>>().as_slice(), [_, b"relay" | b"relay-ui" | b"relay-control", []]) {
         Ok(())
     } else {
         Err(BUSY.into())
@@ -356,6 +389,7 @@ mod tests {
 
     #[test]
     fn guest_maintenance_refuses_late_requests_and_reopens_on_abort() {
+        let _turn = crate::agents::stops_for_test();
         let earlier = command_ticket().unwrap();
         let closing = CommandSeal::take().unwrap();
         assert!(command_ticket().is_err());
@@ -382,7 +416,7 @@ mod tests {
         use std::path::Path;
         let core = Path::new("/guest/luna");
         assert_eq!(verify_guest_relay(core, core, b"luna\0relay\0"), Ok(()));
-        assert_eq!(verify_guest_relay(core, core, b"luna\0relay-maintenance\0"), Ok(()));
+        assert_eq!(verify_guest_relay(core, core, b"luna\0relay-control\0"), Ok(()));
         assert_eq!(verify_guest_relay(core, core, b"luna\0relay-ui\0"), Ok(()));
         for (exe, argv) in [
             (core, b"luna-keeper\0--keep-ties\0".as_slice()),
