@@ -205,8 +205,11 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
   default. When you start or resume a chat or helper, Luna approves new
   and edited hooks in the project's `.codex/hooks.json` and
   `.codex/config.toml` for that run. This applies to project layers Codex
-  loads in folders trusted by the account or under a trusted root in
-  Settings. Sending another turn to a helper starts a new process too.
+  loads. For account trust, Codex checks the folder, then its project
+  root, then its repository root. The first saved decision wins. A
+  nested clone does not inherit the outer repository's trust. A trusted
+  folder in Luna's Settings separately covers its subfolders. Sending
+  another turn to a helper starts a new process too.
   **A hook an agent writes in a trusted folder can run outside Codex's
   sandbox in the next session or on resume without asking you.** Luna
   leaves user and plugin hooks to Codex.
@@ -216,9 +219,9 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
   trusted root. A command that uses a relative path can run a different
   copy of a script there.
 - On resume, the requested folder must match the one saved by Codex.
-  Linked worktrees use the main checkout's hook declarations. If the
-  account trusts that checkout, Codex can use its hooks in a registered
-  worktree. For trust granted only through Settings, both locations need
+  A registered worktree with its own `.codex` directory uses hook
+  declarations from the main checkout. The directory can be empty.
+  For trust granted only through Settings, both locations need
   to be under trusted roots, except when an isolated chat resumes in its
   saved worktree under that account, still registered to the same trusted
   main checkout.

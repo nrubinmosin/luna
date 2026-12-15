@@ -309,12 +309,15 @@ once.
 
 `codex/project_hooks.rs` reads project hooks from `hooks.json` and
 `config.toml` at launch. By default (`trustCodexHooks`), each process gets
-fresh hashes for eligible declarations. A trusted root can come from Luna's
-Settings or the account's `projects` table. The nearest saved decision for
-the working folder and the source is checked independently of per-run
-folder overrides. A helper's automatic folder override alone grants no
-hooks. An account's trust in the main checkout also covers its registered
-worktrees. Codex must load the project layer in every case.
+fresh hashes for eligible declarations. For both the working folder and
+the hook source, `Decisions::layer_decision` checks the directory, project
+root and repository root in order. Only the system and account layers
+count toward this route. An unrelated ancestor's saved decision cannot
+qualify a nested clone. A registered worktree needs a local `.codex`
+directory to discover the corresponding main checkout declarations.
+Luna's Settings roots qualify independently. Both routes require Codex
+to load the layer after launch overrides and managed policy. A helper's
+automatic folder override alone grants no hooks.
 For a new `--worktree` chat, Luna requires a main checkout and uses its
 declarations. Codex picks the destination and uses the main checkout's
 keys. Luna grants no additional folder trust there. On resume the known

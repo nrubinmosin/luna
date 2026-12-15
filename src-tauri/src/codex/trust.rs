@@ -47,22 +47,31 @@ pub fn codex_folder_trusted(account_path: String, folder: String) -> Result<Code
 /// (`config::managed_layers`), which Codex merges above the command line
 /// before it decides (rust-v0.171.0): what the managed config trusts or not,
 /// neither the account nor Luna's `-c` changes.
+#[derive(Clone)]
 pub(crate) struct Decisions(Vec<(String, bool)>);
 
 impl Decisions {
     pub(crate) fn of(account_path: &str, folder: &str, trust_key: Option<&str>) -> Decisions {
-        let mut saved = Vec::new();
-        let files = [Some(config::system_layer()), config::account_file(account_path).ok()];
-        for file in files.into_iter().flatten() {
-            saved.extend(projects_in(&file));
-        }
+        let account = config::account_file(account_path).and_then(|path| config::read(&path)).unwrap_or_default();
+        Self::saved(&account).for_launch(folder, trust_key)
+    }
+
+    /// The system and account decisions alone. A helper's launch override
+    /// must never supply the account's consent to project hooks.
+    pub(super) fn saved(account: &toml_edit::DocumentMut) -> Decisions {
+        let mut saved = projects_in(&config::system_layer());
+        saved.extend(projects(account));
+        Decisions(saved)
+    }
+
+    pub(super) fn for_launch(mut self, folder: &str, trust_key: Option<&str>) -> Decisions {
         if let Some(key) = trust_key.map(str::to_owned).or_else(|| trusted_root_key(folder)) {
-            saved.push((key, true));
+            self.0.push((key, true));
         }
         for file in config::managed_layers() {
-            saved.extend(projects_in(&file));
+            self.0.extend(projects_in(&file));
         }
-        Decisions(saved)
+        self
     }
 
     /// The decision saved under `dir`'s own key, or under another spelling of
@@ -103,7 +112,7 @@ fn projects_in(file: &Path) -> Vec<(String, bool)> {
     projects(&config::read(file).unwrap_or_default())
 }
 
-pub(super) fn projects(doc: &toml_edit::DocumentMut) -> Vec<(String, bool)> {
+fn projects(doc: &toml_edit::DocumentMut) -> Vec<(String, bool)> {
     let Some(projects) = doc.get("projects").and_then(Item::as_table_like) else { return Vec::new() };
     projects
         .iter()

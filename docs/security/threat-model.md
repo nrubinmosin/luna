@@ -621,10 +621,12 @@ External CLIs and editors can still race the final destination check. A
 link put there in that interval cannot redirect the rename. Force covers
 syntax alone. See the negative tests in `account_settings/editor.rs`.
 
-For Codex hook grants, the source must be under a trusted root. With
-automatic trust on, Luna checks the account's saved decisions alongside
-Settings roots. A saved refusal takes precedence over a helper's launch
-override. A registered worktree can use the main checkout's account trust.
+With automatic hook trust on, the working folder and source can qualify
+through Codex's saved system and account decisions for the directory,
+project root or repository root. A registered worktree with a local
+`.codex` can use its main checkout's trust. Settings roots independently
+qualify even if an account refusal is superseded by the launch override.
+Both routes require the effective project layer to be trusted.
 For Settings roots, the working directory must also be under a trusted
 root except for the isolated chat case below. Luna checks
 directory identity through held, plain directories and opens plain files
