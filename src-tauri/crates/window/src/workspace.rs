@@ -168,6 +168,8 @@ pub struct Live {
     pub draft: bool,
     /// Messages Luna holds back for it.
     pub held: u64,
+    /// Codex has no readable prompt for those messages.
+    pub prompt_hidden: bool,
 }
 
 impl Live {
@@ -179,6 +181,25 @@ impl Live {
             (false, 0) => None,
             (false, n) => Some(format!("{n} held")),
         }
+    }
+
+    fn waiting_for_prompt(&self) -> bool {
+        self.prompt_hidden && !self.draft && self.held > 0
+    }
+
+    /// The sidebar has room for the reason. The pane gives it in the balloon.
+    pub(crate) fn row_draft_tag(&self) -> Option<String> {
+        if self.waiting_for_prompt() { Some(format!("{} · no prompt", self.held)) } else { self.draft_tag() }
+    }
+
+    pub(crate) fn draft_tip(&self) -> Vec<gpui::SharedString> {
+        if self.waiting_for_prompt() {
+            return vec![
+                format!("{} held · prompt not visible", self.held).into(),
+                "Close the overlay or press Esc to return to the Codex prompt.".into(),
+            ];
+        }
+        self.draft_tag().into_iter().map(Into::into).collect()
     }
 }
 
@@ -198,6 +219,7 @@ pub struct Meta {
     pub first_prompt: Option<String>,
     pub draft: bool,
     pub held: u64,
+    pub prompt_hidden: bool,
 }
 
 /// `ChatLookDto`: a chat and its session, None when its CLI does not run.
@@ -2517,6 +2539,7 @@ impl Workspace {
                 to_compact: meta.context_to_compact,
                 draft: meta.draft,
                 held: meta.held,
+                prompt_hidden: meta.prompt_hidden,
             };
             if self.live.get(id) != Some(&live) {
                 self.live.insert(id.clone(), live);
@@ -2772,6 +2795,10 @@ mod tests {
         assert_eq!(Live { draft: true, ..Live::default() }.draft_tag().as_deref(), Some("draft"));
         assert_eq!(Live { draft: true, held: 2, ..Live::default() }.draft_tag().as_deref(), Some("draft · 2"));
         assert_eq!(Live { held: 1, ..Live::default() }.draft_tag().as_deref(), Some("1 held"));
+        let hidden = Live { held: 2, prompt_hidden: true, ..Live::default() };
+        assert_eq!(hidden.row_draft_tag().as_deref(), Some("2 · no prompt"));
+        assert_eq!(hidden.draft_tag().as_deref(), Some("2 held"));
+        assert_eq!(Live { held: 0, ..hidden }.row_draft_tag(), None);
         assert_eq!(Live::default().draft_tag(), None);
     }
 }

@@ -433,8 +433,14 @@ configuration writes.
   `-c tui.terminal_title=["thread-id"]` and reads OSC 0/2 off the output
   ([providers](providers.md#reading-a-codex-session)).
 - The composer and draft are read off the screen (`pty::read_composer`): the
-  cursor stands at the caret in both CLIs; Claude Code's `❯` between two rules,
-  Codex's `›` down to the first blank row, its placeholder left out.
+  cursor stands at the caret in both CLIs. Claude Code's `❯` and Codex's
+  `›` sit between rules. Older Codex draws a blank row below the composer
+  instead. Codex requires a visible cursor in the composer outside
+  synchronized output (`?2026`). On the alternate screen even an ordinary
+  Codex prompt needs both rules to identify it. Each rule may leave up to
+  two blank cells at the right edge. The mode scanner
+  follows the same bytes as the emulator so a partial repaint cannot clear
+  a draft.
 
 ## Invariants
 

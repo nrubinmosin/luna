@@ -667,7 +667,6 @@ pub(super) async fn spawn(
     let sent = Arc::new(Mutex::new(Sent::default()));
     let alive = Arc::new(AtomicBool::new(true));
     let reader_end = Arc::new(ReaderEnd::default());
-    let last_output_ms = Arc::new(AtomicU64::new(now_ms()));
     let removing = Arc::new(AtomicBool::new(false));
 
     {
@@ -677,7 +676,6 @@ pub(super) async fn spawn(
         let drawn = Arc::clone(&drawn);
         let modes = Arc::clone(&modes);
         let alive = Arc::clone(&alive);
-        let last_output_ms = Arc::clone(&last_output_ms);
         let child = Arc::clone(&child);
         let size = Arc::clone(&size);
         let reader_end = Arc::clone(&reader_end);
@@ -737,7 +735,6 @@ pub(super) async fn spawn(
                 match reader.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        last_output_ms.store(now_ms(), Ordering::Relaxed);
                         let thread_changed = {
                             let mut modes = modes.lock().unwrap_or_else(|e| e.into_inner());
                             let before = (provider == Provider::Codex).then(|| modes.thread().map(str::to_owned)).flatten();
@@ -886,7 +883,6 @@ pub(super) async fn spawn(
             modes,
             sent,
             alive,
-            last_output_ms,
             pid,
             cwd,
             spawned_at_ms,
@@ -900,7 +896,6 @@ pub(super) async fn spawn(
             size,
             typed_ms: Arc::new(AtomicU64::new(0)),
             draft: Arc::new(AtomicU64::new(0)),
-            draft_seen: Arc::new(Mutex::new((0, false))),
             held_keys: Arc::new(Mutex::new(None)),
             stashing: Arc::new(AtomicBool::new(false)),
             removing,

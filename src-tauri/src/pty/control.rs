@@ -1536,7 +1536,6 @@ pub(super) mod tests {
             modes: Arc::new(Mutex::new(super::super::screen::Modes::default())),
             sent: Arc::default(),
             alive,
-            last_output_ms: Arc::new(AtomicU64::new(now_ms())),
             pid: None,
             cwd: cwd.to_string(),
             spawned_at_ms: now_ms() as u128,
@@ -1551,7 +1550,6 @@ pub(super) mod tests {
             size: Arc::new(Mutex::new((30, 100))),
             typed_ms: Arc::new(AtomicU64::new(0)),
             draft: Arc::new(AtomicU64::new(0)),
-            draft_seen: Arc::new(Mutex::new((0, false))),
             held_keys: Arc::new(Mutex::new(None)),
             stashing: Arc::new(AtomicBool::new(false)),
             removing: Arc::new(AtomicBool::new(false)),
@@ -1591,10 +1589,15 @@ pub(super) mod tests {
         session.provider = provider;
         session.spawned_at_ms = now_ms().saturating_sub(120_000) as u128;
         session.draft.store(u64::from(draft), Ordering::SeqCst);
-        {
-            let mut screen = session.scrollback.lock().unwrap();
-            screen.bytes.extend(b"Ready\r\n");
-            screen.written = screen.bytes.len() as u64;
+        let screen = Arc::clone(&session.scrollback);
+        let paint = move |text: &str| {
+            let mut screen = screen.lock().unwrap();
+            screen.bytes.extend(text.as_bytes());
+            screen.written += text.len() as u64;
+        };
+        paint("Ready\r\n");
+        if provider == Provider::Codex {
+            paint(if draft { "› x" } else { "› " });
         }
         let (writer, reader, pending) = InputTx::new(id);
         session.input_tx = Arc::new(writer);
@@ -1605,6 +1608,14 @@ pub(super) mod tests {
                 pending.release(input.len());
                 if let Input::Bytes(bytes) = input {
                     let submitted = bytes == b"\r";
+                    // Windows waits for Codex to show the paste before Enter.
+                    if takes_keys(provider) {
+                        if submitted {
+                            paint("\r\x1b[K› ");
+                        } else if !bytes.iter().any(u8::is_ascii_control) {
+                            paint("text");
+                        }
+                    }
                     let _ = tx.send(String::from_utf8_lossy(&bytes).into_owned());
                     if submitted {
                         let count = crate::activity::turn_state(&chat).unwrap().turns_ended;
@@ -2510,6 +2521,64 @@ pub(super) mod tests {
         assert!(end.wait(Duration::ZERO), "through all the same");
     }
 
+    #[test]
+    fn a_codex_overlay_preserves_the_count_until_the_composer_is_visible() {
+        let id = "dr-codex-unreadable";
+        let terminal = notice_terminal(id, Provider::Codex, true);
+        terminal.show_output("\x1b[?1049h\x1b[?25l\x1b[H› ");
+        assert_eq!(manager().has_draft_at(id, 30_000), Some(true));
+        terminal.show_output("\x1b[?25h");
+        assert_eq!(manager().has_draft_at(id, 90_000), Some(true));
+        assert_eq!(manager().draft_count(id), 1);
+        assert!(!manager().at_prompt(id));
+        terminal.show_output("\x1b[?1049l\x1b[2;1H\x1b[K› ");
+        assert!(manager().can_type(id));
+        assert_eq!(manager().draft_count(id), 0);
+    }
+
+    #[test]
+    fn a_readable_draft_still_holds_at_the_recheck() {
+        let id = "dr-codex-typed";
+        let terminal = notice_terminal(id, Provider::Codex, false);
+        write_session(id.into(), "draft".into(), None).unwrap();
+        terminal.input.recv().unwrap();
+        terminal.typed_at(1_000);
+        assert_eq!(manager().has_draft_at(id, 1_000), Some(true));
+        terminal.show_output("\x1b[5;1H──────\x1b[6;1H› draft\x1b[7;1H──────\x1b[6;8H");
+        assert_eq!(manager().has_draft_at(id, 3_000), Some(true));
+        terminal.show_output("\x1b[?25l\x1b[6;1H\x1b[K› ");
+        assert_eq!(manager().has_draft_at(id, 90_000), Some(true));
+        assert_eq!(manager().draft_count(id), 5);
+        write_session(id.into(), "\x17".into(), None).unwrap();
+        terminal.typed_at(91_000);
+        assert_eq!(manager().draft_count(id), 5, "Ctrl+W deletes a word the keys cannot count");
+        terminal.show_output("\x1b[?20");
+        assert!(!manager().can_type(id));
+        terminal.show_output("26h\x1b[?25h\x1b[6;1H\x1b[K› \x1b[2mAsk Codex to do anything\x1b[0m\x1b[6;3H");
+        assert_eq!(manager().has_draft_at(id, 93_000), Some(true));
+        assert!(!manager().at_prompt(id));
+        terminal.show_output("\x1b[?2026l");
+        assert_eq!(manager().has_draft_at(id, 94_000), Some(false));
+        assert_eq!(manager().draft_count(id), 0);
+    }
+
+    #[test]
+    fn esc_esc_clears_a_claude_draft_between_the_rules() {
+        let id = "dr-claude-esc";
+        let terminal = notice_terminal(id, Provider::Claude, false);
+        write_session(id.into(), "draft191".into(), None).unwrap();
+        terminal.typed_at(1_000);
+        terminal.show_output("\x1b[27;1H──────\x1b[28;1H❯ draft191\x1b[29;1H──────\x1b[28;11H");
+        write_session(id.into(), "\x1b".into(), None).unwrap();
+        terminal.show_output("\x1b[26;81Hesc again to clear\x1b[28;11H");
+        assert_eq!(manager().has_draft_at(id, 3_000), Some(true));
+        write_session(id.into(), "\x1b".into(), None).unwrap();
+        assert_eq!(manager().draft_count(id), 8);
+        terminal.show_output("\x1b[26;1H\x1b[K\x1b[28;1H\x1b[K❯ \x1b[2mTry \"how does <filepath> work?\"\x1b[m\x1b[28;3H");
+        assert_eq!(manager().has_draft_at(id, 4_000), Some(false));
+        assert_eq!(manager().draft_count(id), 0);
+    }
+
     /// A Codex composer holding a line recalled from history (Up, Ctrl+R) is a
     /// draft though no key was typed in it; an empty one, its placeholder
     /// dim, is none. Claude Code's is asked only on the keys' word.
@@ -2523,13 +2592,14 @@ pub(super) mod tests {
             s.provider = provider;
             // The screen as the Codex TUI draws it: the conversation, the
             // composer on its `›` row, the status line under it.
+            let rule = "─".repeat(100);
             let screen = format!(
-                "\x1b[2J\x1b[2;1H\x1b[2m› \x1b[22mReply with just OK.\x1b[6;1H› {composer}\x1b[9;1H  GPT-6.1-Sol low · C:\\src\x1b[6;3H"
+                "\x1b[2J\x1b[2;1H\x1b[2m› \x1b[22mReply with just OK.\x1b[5;1H{rule}\x1b[6;1H› {composer}\
+                 \x1b[7;1H{rule}\x1b[8;1H  GPT-6.1-Sol low · C:\\src\x1b[6;3H"
             );
             let mut scrollback = s.scrollback.lock().unwrap_or_else(|e| e.into_inner());
             scrollback.bytes.extend(screen.as_bytes());
             scrollback.written += screen.len() as u64;
-            s.last_output_ms.fetch_add(1, Ordering::Relaxed);
         };
         // Nothing typed, an empty composer with its placeholder.
         show(Provider::Codex, "\x1b[2mAsk Codex to do anything\x1b[22m");

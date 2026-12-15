@@ -611,7 +611,7 @@ pub(super) fn type_text(
     baseline: u32,
 ) -> Result<Option<bool>, String> {
     let hold = pty.hold_keys(id).ok_or("no such session")?;
-    if !pty.has_draft(id) {
+    if pty.can_type(id) {
         return type_in(pty, id, &fresh_jobs(text, jobs), turn_before, baseline, hold).map(Some);
     }
     if !puts_draft_aside(pty.provider(id)) {
@@ -641,7 +641,7 @@ fn fresh_jobs(text: &str, jobs: &[crate::background::JobFooter]) -> String {
 /// line cut, a whole buffer selected) does not come back with its pastes and
 /// images. So a Codex chat's draft is never typed over: the text is held until
 /// the composer is empty (held.rs `deliver_held`, notifier/mod.rs
-/// `drawn_for_notice`).
+/// `notice_readiness`).
 pub(super) fn puts_draft_aside(provider: Option<Provider>) -> bool {
     provider == Some(Provider::Claude)
 }

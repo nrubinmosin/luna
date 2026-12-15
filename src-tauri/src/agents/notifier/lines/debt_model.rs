@@ -627,12 +627,15 @@ fn acknowledgments(f: &mut Fixture, rng: &mut Seed) {
     let draft = f.look();
     let composer = match f.provider {
         Provider::Claude => "───\r\n❯ Unsubmitted notice",
-        Provider::Codex => "› Unsubmitted notice",
+        Provider::Codex => "\r› Unsubmitted notice",
     };
     // Enter misses and the terminal still shows the draft.
     expect(&f.deliver_while(draft, WriteResult::Ambiguous, || terminal.show_output(composer)), expected);
     f.requests(TOP, WORKER, &[1]);
     terminal.show_output("\x1b[2J\x1b[H");
+    if f.provider == Provider::Codex {
+        terminal.show_output("› ");
+    }
     crate::pty::manager().set_draft(TOP, 0);
 
     // The next write either gets a synchronous confirmation or clears the

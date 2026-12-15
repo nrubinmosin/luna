@@ -439,7 +439,7 @@ impl Board {
                     .min_w(u(30.))
                     .max_w(u(82.))
                     .id(SharedString::from(format!("{key}-draft")))
-                    .tip(self.tips, p, vec![label.clone().into()])
+                    .tip(self.tips, p, live.draft_tip())
             }))
             .child(name)
             .children(self.helpers(p, &key, id, look.compact() || renaming, counts, tab_stops))
@@ -514,7 +514,7 @@ impl Board {
             }
         }
         if let Some(draft) = draft.filter(|_| !look.shows("draft", renaming)) {
-            lines.push(Line::Item(MenuItem::information("menu-draft", draft.clone()).truncate(self.tips, vec![draft.into()])));
+            lines.push(Line::Item(MenuItem::information("menu-draft", draft).truncate(self.tips, live.draft_tip())));
         }
         if let (MenuAt::Pane(i), false) = (at, show_minimize) {
             lines.push(

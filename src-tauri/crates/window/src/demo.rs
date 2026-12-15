@@ -696,6 +696,9 @@ pub fn scenes() -> Vec<Scene> {
         let mut sidebar_state = chats_state(2, true);
         sidebar_state.find_mut("c-parser").unwrap().name = "A long chat title that should show an ellipsis in the sidebar".into();
         let mut sidebar_overlay = chats("sidebar-overlay", chats_state(2, false));
+        let mut hidden = looks();
+        hidden[1]["meta"]["promptHidden"] = true.into();
+        sidebar_overlay.answers.push((cmd::SESSIONS_META, hidden));
         sidebar_overlay.window_act = Some(|w, _, cx| w.sidebar.update(cx, |s, cx| s.demo_expand(cx)));
         let mut sidebar_menu = chats("sidebar-menu", sidebar_state.clone());
         sidebar_menu.window_act = Some(|w, _, cx| {

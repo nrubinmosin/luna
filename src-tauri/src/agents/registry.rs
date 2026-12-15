@@ -152,7 +152,7 @@ pub(super) struct Registry {
     /// Luna could not put aside, in the order it came: typed in once the way is
     /// clear (see `deliver_held`).
     pub(super) held: Vec<Held>,
-    /// Notices a caller's draft holds back, by caller, for the chat row.
+    /// Notices waiting for a clear prompt, by caller, for the chat row.
     pub(super) notices_held: HashMap<String, usize>,
     /// The turns Luna's notices started, by the session they went into.
     pub(super) notice_turns: HashMap<String, Vec<NoticeTurn>>,

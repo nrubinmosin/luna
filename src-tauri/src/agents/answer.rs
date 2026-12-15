@@ -241,7 +241,10 @@ pub fn answer(
     } else {
         // A person's keys between Luna's would land in the dialog or the answer.
         let hold = pty.hold_keys(id).ok_or("no such session")?;
-        if pty.has_draft(id) || pty.typed_ago_ms(id).is_some_and(|ms| ms < SEND_TYPING_MS) {
+        // Only an async answer goes into the composer. A blocking dialog
+        // takes key presses and may itself be hiding the prompt.
+        let blocked = if ask.as_ref().is_some_and(|a| !a.blocking) { !pty.can_type(id) } else { pty.has_draft(id) };
+        if blocked || pty.typed_ago_ms(id).is_some_and(|ms| ms < SEND_TYPING_MS) {
             return Err(format!("the user is typing in session {id}; try again in a little while"));
         }
         match &ask {

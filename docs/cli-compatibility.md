@@ -108,6 +108,7 @@ sign-in failures and usage limits according to their existing rules.
 | Observation | What Luna does |
 | --- | --- |
 | Composer: `❯` between two rules; cursor at the caret, hidden until the terminal reports focus | draft read off the screen; empty-prompt check does not use the cursor |
+| 2.1.346 on Windows, live on a throwaway account: `○ low · /effort` above the top rule changed to `esc again to clear` after Esc. The second Esc cleared the draft. No usage warning appeared. Both rules stayed in place | notes above the rule stay outside the composer. The stash and hidden-cursor checks are unchanged |
 | Ctrl+S stashes a draft; it comes back with the next prompt ("Draft restored", "draft restored" from 2.1.330); `› stashed` (`draft stashed`, dim, from 2.1.330) at the end of the row over the composer, or before ` · ` and another note, shows one is held | notices and sends stash a real draft, never over an existing stash |
 | Image paste is Alt+V | Ctrl+V with an image presses Alt+V |
 | 2.1.334 `--help` does not specify file-link rendering. The binary's Markdown renderer gates OSC 8 on terminal capability and an HTTP(S) destination. The Claude transcript fixture records relative Read paths such as `src/auth.rs` in tool arguments. Interactive file-link output was not captured | recognize printed file paths and OSC 8 targets from any program in the chat |
@@ -269,7 +270,9 @@ Luna needs no extra grant for Claude Code helpers.
 | Observation | What Luna does |
 | --- | --- |
 | Under ConPTY each character becomes a key press on the console's layout; characters the layout lacks never arrive, and Ctrl+letter is resolved through the layout | printable characters and Ctrl+letter go as win32-input-mode sequences |
-| Composer `›` down to the first blank row, with a dim placeholder | draft read off the screen |
+| Codex 0.177.4 on Windows, live on a throwaway account: `⚠ weekly limit: 14% left · /status` above a rule, bold `›` and dim `Ask Codex to do anything` with the cursor visible at column 3, then another rule. The model and folder followed immediately, then `← for agents · ? for shortcuts` and `⚠ 1 warning · f2 to view`. Ctrl+W cleared a word. Esc Esc left it in place | the lower rule ends the composer. Reading to the first blank row, as on older Codex, would count the rule and footer as a draft |
+| 0.177.4 under ConPTY, 30 × 100, on a throwaway account: the ordinary empty prompt and a typed draft both used the alternate screen. Ctrl+T left the composer and cursor visible in both cases. Ctrl+R on an empty prompt left the placeholder in place but moved the cursor below the lower rule to `reverse-i-search` (row 30, column 21) | on the alternate screen require both rules, allowing up to two trailing blank cells. Hold text during search, while the cursor is hidden or outside the composer, and during synchronized output. Recheck on each attempt with no timeout |
+| 0.177.4 on Windows, live: a burst of 3,500 characters appeared as `[Pasted Content 3500 chars]` in cyan (SGR 36;22, normal intensity). Ctrl+U cleared it | the paste counts as a draft. Only the dim placeholder is ignored |
 | Image paste is Ctrl+V; no draft stash | sends wait for a draft to be sent or cleared |
 | `-c tui.terminal_title=["thread-id"]` puts the thread id in the window title (OSC 0/2) | which rollout is ours |
 | 0.172.0 handles ordinary Markdown file references within its TUI. Its [tagged source](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/tui/src/terminal_hyperlinks.rs) exports OSC 8 file URIs for trusted destinations such as viewed local images. The code-mode fixture also contains a `file:///` working directory in structured output | recognize visible paths and local OSC 8 file targets |
