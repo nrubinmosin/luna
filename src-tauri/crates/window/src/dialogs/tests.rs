@@ -3024,7 +3024,7 @@ fn held_requests_use_only_the_originating_native_link(cx: &mut TestAppContext) {
     d.settle();
     assert_eq!(d.name(), Some("docker-held"));
     let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
-    d.cx.update(|window, cx| d.view.update(cx, |v, cx| v.focus_board(models, window, cx)));
+    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
     d.cx.dispatch_action(super::Confirm);
     d.settle();
     assert!(d.calls(cmd::HELD_ANSWER).is_empty());
