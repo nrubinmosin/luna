@@ -67,6 +67,8 @@ pub(super) struct Environment {
     #[serde(default)]
     pub control_error: Option<String>,
     #[serde(default)]
+    pub settings_delivery: Option<String>,
+    #[serde(default)]
     pub volume: String,
     #[serde(default)]
     pub fingerprint: String,
@@ -265,9 +267,10 @@ fn lifecycle_actions_keep_local_status_when_the_offer_arrives() {
 #[test]
 fn the_environment_row_keeps_control_guidance() {
     let row: Environment = serde_json::from_value(serde_json::json!({
-        "id":"a","name":"work","controlError":"Attach to recover."
+        "id":"a","name":"work","controlError":"Attach to recover.", "settingsDelivery":"Settings pending"
     }))
     .unwrap();
+    assert_eq!(row.settings_delivery.as_deref(), Some("Settings pending"));
     assert_eq!(row.control_error.as_deref(), Some("Attach to recover."));
 }
 
@@ -289,6 +292,7 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
         blockers: None,
         status: "Stopped".into(),
         control_error: None,
+        settings_delivery: None,
         volume: "work-luna".into(),
         fingerprint: "old".into(),
         removable: true,

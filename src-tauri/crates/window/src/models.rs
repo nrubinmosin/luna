@@ -105,6 +105,14 @@ pub struct NewEpoch;
 
 impl EventEmitter<NewEpoch> for CoreLink {}
 
+#[derive(Clone, Deserialize)]
+pub(crate) struct DeliveryChanged {
+    pub id: String,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+}
+impl EventEmitter<DeliveryChanged> for CoreLink {}
+
 /// The window's own furniture: for now the theme.
 pub struct Shell {
     pref: ThemePref,
@@ -347,6 +355,10 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
     match name {
         event::DOCKER_HELD => crate::dialogs::held::event(payload, crate::host::Attachment::capture(&models.host), cx),
         event::DOCKER_GUARD_ASK => crate::dialogs::docker_ask(payload, crate::host::Attachment::capture(&models.host), cx),
+        event::ENVIRONMENT_DELIVERY => match serde_json::from_value::<DeliveryChanged>(payload) {
+            Ok(change) => models.core.update(cx, |_, cx| cx.emit(change)),
+            Err(e) => log::warn!("{name}: {e}"),
+        },
         event::CORE_STATE => match serde_json::from_value::<CoreState>(payload) {
             Ok(link) => models.core.update(cx, |c, cx| c.take(link, cx)),
             Err(e) => log::warn!("{name}: {e}"),

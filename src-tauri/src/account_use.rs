@@ -90,6 +90,18 @@ impl Drop for Held {
     }
 }
 
+/// A guest template pass already holds the account edit lock. Waiting
+/// behind a start or a sync that needs that lock would deadlock.
+#[cfg(target_os = "linux")]
+pub(crate) fn try_hold(account: &str) -> Option<Held> {
+    let k = key(account);
+    let mut t = locked();
+    if t.running.contains_key(&k) || !t.held.insert(k.clone()) {
+        return None;
+    }
+    Some(Held(vec![k]))
+}
+
 /// Holds all the accounts or none: an error naming the one a process is on.
 /// Taken all at once, so two holds cannot wait on each other.
 pub fn hold(account_paths: &[String]) -> Result<Held, String> {

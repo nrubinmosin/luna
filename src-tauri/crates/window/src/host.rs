@@ -418,6 +418,7 @@ pub mod cmd {
 pub mod event {
     /// The line to the core changed: a `CoreStateDto` with its `revision`.
     pub const CORE_STATE: &str = "core://state";
+    pub const ENVIRONMENT_DELIVERY: &str = "environment://delivery";
     /// A session's output: `{ id, data }`. Never in the inbox: the host hands
     /// it to the session's `OutputSink`, when one is routed (`Host::route_output`).
     pub const PTY_OUTPUT: &str = "pty://output";
@@ -449,8 +450,19 @@ pub mod event {
     /// Every event the inbox takes beside the desktop's and the status bar's
     /// (`desktop::event`, `status::event`); any other is dropped before it is
     /// queued (`wants`). A view that listens to a new event adds it here.
-    pub const ALL: &[&str] =
-        &[CORE_STATE, PTY_EXIT, PTY_INPUT_REFUSED, START_OVER, NOTIFY, STATE_SAVED, HELPERS, PTY_REMOVING, DOCKER_GUARD_ASK, DOCKER_HELD];
+    pub const ALL: &[&str] = &[
+        CORE_STATE,
+        ENVIRONMENT_DELIVERY,
+        PTY_EXIT,
+        PTY_INPUT_REFUSED,
+        START_OVER,
+        NOTIFY,
+        STATE_SAVED,
+        HELPERS,
+        PTY_REMOVING,
+        DOCKER_GUARD_ASK,
+        DOCKER_HELD,
+    ];
     /// Of those, the ones where only the latest counts: one waits in the
     /// inbox at most, a newer replacing it, and where the payload carries a
     /// `revision`, an older one never replacing a newer (`Mailbox::event`).

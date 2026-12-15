@@ -2,6 +2,7 @@
 //! coordinator, one guest process and a strictly increasing request number.
 //! The application build and the ordinary command protocol play no part.
 use super::{hex, seed, EnvironmentId};
+use crate::account_settings::templates::Report;
 use crate::{
     corelink::transport::Relay,
     ipc::{self, GuestIdentity},
@@ -84,6 +85,7 @@ enum Action {
     Unseal,
     Stop,
     WindDown,
+    TemplateStatus(seed::Revision),
     Settings { offset: usize, data: String, last: bool },
     // Reserved operations have no payload or authority in this version.
     Activity,
@@ -130,6 +132,7 @@ enum Outcome {
     State(Status),
     More,
     Applied(seed::Revision),
+    Accounts(Report),
     Rejected(seed::Failure),
     Stopping,
     Busy,
@@ -251,6 +254,15 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                     Err(why) => Outcome::Rejected(why),
                 },
             },
+            Action::TemplateStatus(revision) => {
+                if version < 2 {
+                    return Err(invalid());
+                }
+                match seed::progress(connection, &revision) {
+                    Ok(report) => Outcome::Accounts(report),
+                    Err(why) => Outcome::Rejected(why),
+                }
+            }
             Action::Status => Outcome::State(status()),
             Action::Seal => match Maintenance::take(dir) {
                 Ok(held) => {
@@ -339,6 +351,14 @@ impl Link {
             return Err(INVALID.into());
         }
         Ok(response.result)
+    }
+
+    pub fn accounts(&mut self, revision: &seed::Revision) -> Result<Result<Report, seed::Failure>, String> {
+        match self.ask(Action::TemplateStatus(revision.clone()))? {
+            Outcome::Accounts(report) => Ok(Ok(report.sanitize())),
+            Outcome::Rejected(why) => Ok(Err(why)),
+            _ => Err(INVALID.into()),
+        }
     }
 
     pub fn sync(&mut self, snapshot: &seed::Snapshot) -> Result<Result<seed::Revision, seed::Failure>, String> {
@@ -452,6 +472,38 @@ mod tests {
         assert!(client.verify(serde_json::from_value(answer).unwrap()).is_ok());
         hello["role"] = json!("guest-ui");
         assert!(serde_json::from_value::<Open>(hello).is_err());
+    }
+
+    #[test]
+    fn account_failures_and_pending_names_share_one_bounded_reply() {
+        let names = vec![format!("claude/{}", "a".repeat(64)); 30];
+        let accounts =
+            Report { pending: names.clone(), failures: names, more: u32::MAX, failed_more: u32::MAX, ..Default::default() }.sanitize();
+        let reply = ipc::encode(REPLY, &Response { seq: u64::MAX, result: Outcome::Accounts(accounts) }).unwrap();
+        assert!(reply.len() < LIMIT);
+    }
+
+    #[test]
+    fn chunked_template_round_trip_respects_the_control_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("anthropic/parent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = crate::settings::Settings { accounts_root: Some(root.path().to_str().unwrap().into()), ..Default::default() };
+        settings.settings_parents.claude = Some("parent".into());
+        std::fs::write(dir.join("settings.json"), json!({"model":"m".repeat(CHUNK*3)}).to_string()).unwrap();
+        let bytes = seed::Snapshot::from_settings(settings, &mut None).unwrap().0.encode().unwrap();
+        assert!(bytes.len() > CHUNK);
+        let mut transfer = Transfer::default();
+        for (index, part) in bytes.chunks(CHUNK).enumerate() {
+            let seq = index as u64 + 1;
+            let offset = index * CHUNK;
+            let last = offset + part.len() == bytes.len();
+            let action = Action::Settings { offset, data: STANDARD.encode(part), last };
+            let frame = ipc::encode(ASK, &Request { seq, action }).unwrap();
+            assert!(frame.len() < LIMIT);
+            let Action::Settings { offset, data, last } = request(&mut frame.as_slice(), seq, false).unwrap() else { panic!() };
+            assert_eq!(transfer.append(2, offset, data, last).unwrap().as_ref(), last.then_some(&bytes));
+        }
     }
 
     #[test]

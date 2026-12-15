@@ -275,7 +275,17 @@ function Invoke-Switch {
     $start.Environment['LUNA_TEST_ENVIRONMENT_FAULT'] = $fault
     if ($Case -in 'Update', 'EndToEnd') { $start.Environment['LUNA_TEST_UPDATE_REGISTRY'] = $port }
     if ($Case -ceq 'EndToEnd') { $start.Environment['LUNA_TEST_SIGNED_CREATION'] = $port }
-    if ($Case -ceq 'EndToEnd') { $null = Driver @('seed-settings', '7') }
+    if ($Case -ceq 'EndToEnd') {
+        # Only the disposable fake-provider stage owns these two parents.
+        $claudeParent = Join-Path $stage 'accounts/anthropic/template'
+        $codexParent = Join-Path $stage 'accounts/openai/template'
+        $null = New-Item -ItemType Directory -Path $claudeParent, $codexParent
+        $claudeTemplate = Join-Path $claudeParent 'settings.json'
+        $codexTemplate = Join-Path $codexParent 'config.toml'
+        [IO.File]::WriteAllText($claudeTemplate, '{"effortLevel":"medium"}')
+        [IO.File]::WriteAllText($codexTemplate, 'model_reasoning_effort = "medium"')
+        $null = Driver @('seed-settings', '7')
+    }
     $window = [Diagnostics.Process]::Start($start)
     function Drive([string[]]$Lines) {
         foreach ($line in $Lines) {
@@ -425,6 +435,7 @@ function Invoke-Switch {
         # while the native reader continues to serve This PC.
         Expect-Drive 'links' "This PC Up, $name Up" 60
         if ($Case -ceq 'EndToEnd') {
+            Assert-GuestTemplates 'medium'
             Start-ChatOnStoppedEnvironment
         } else {
             Drive @('panel close', "board-target $name")

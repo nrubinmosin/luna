@@ -149,6 +149,8 @@ pub fn take_up_for_test(id: &str, folder: &str, turns_ended: u32, queue: &[&str]
     }))
     .unwrap();
     let e = taken_up(Saved {
+        #[cfg(target_os = "linux")]
+        container_start: None,
         id: id.to_string(),
         spec,
         started_ms: 0,

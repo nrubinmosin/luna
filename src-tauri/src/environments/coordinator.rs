@@ -410,9 +410,11 @@ fn list_with_offer(
             // Offer a same-image Refresh while the container is stopped.
             let refresh = row.needs_seed_refresh || id == Some(&rec.id);
             let offered = offered_update(row, offer.ok().flatten(), refresh);
+            let (delivery, control_error) = super::monitor::row_status(&rec.id);
             json!({
                 "id":rec.id,"name":if row.archived{format!("{} (archive)",rec.name.as_str())}else{rec.name.as_str().to_owned()},"generation":targets.get(&rec.id).map_or(0, |state| state.generation),"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
-                "controlError":super::monitor::reason(&rec.id),"status":row.status,"fingerprint":row.fingerprint,"volume":rec.volume,"removing":row.removing,"removable":row.removable,
+                "settingsDelivery":delivery,
+                "controlError":control_error,"status":row.status,"fingerprint":row.fingerprint,"volume":rec.volume,"removing":row.removing,"removable":row.removable,
                 "archiveReady":row.archive_ready,"blockers":row.blockers,"recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
             })
         }).collect::<Vec<_>>(),

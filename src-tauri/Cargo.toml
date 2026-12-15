@@ -59,6 +59,7 @@ subtle = "2.6.1"
 hmac = "=0.12.1"
 # The hub's request heads (src/hub.rs), parsed strictly.
 httparse = "1.10.1"
+toml = "1"
 toml_edit = "0.25"
 flate2 = "1"
 tar = "0.4"

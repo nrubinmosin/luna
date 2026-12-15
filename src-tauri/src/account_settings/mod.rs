@@ -26,6 +26,7 @@ use toml_edit::DocumentMut;
 mod editor;
 mod files;
 mod sync;
+pub(crate) mod templates;
 #[cfg(test)]
 mod testkit;
 

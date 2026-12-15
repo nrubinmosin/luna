@@ -206,7 +206,9 @@ pub fn create_account(provider: Provider, name: String) -> Result<CreatedAccount
     let root = accounts_root()?;
     #[cfg(target_os = "linux")]
     if crate::core_volume::root().is_some() {
-        return guest_sync::create(&root, provider, name);
+        let account = guest_sync::create(&root, provider, name)?;
+        crate::environments::seed::accounts_changed();
+        return Ok(account);
     }
     create_in(&root, provider, name)
 }
@@ -285,6 +287,11 @@ pub fn rename_account(provider: Provider, name: String, to: String, path: String
         // counts its account from before (`library::lay_out_for`).
         || in_use().and_then(|()| rename_in(&root, &from, &to, &id)),
         |library| {
+            // A guest rename changes local account identity only. Shared
+            // selectors keep referring to the same name on every target.
+            if crate::core_volume::root().is_some() {
+                return Ok(());
+            }
             crate::settings::update(|s| {
                 for k in s.agent_blocked_accounts.iter_mut().filter(|k| **k == old_key) {
                     *k = new_key.clone();
@@ -300,6 +307,9 @@ pub fn rename_account(provider: Provider, name: String, to: String, path: String
             })
         },
     )?;
+    drop(_editing);
+    #[cfg(target_os = "linux")]
+    crate::environments::seed::accounts_changed();
     crate::log::info("accounts", &format!("renamed {old_key} to {new_key}"));
     Ok(AccountInfo { provider, name: to, path: dest.to_string_lossy().into_owned() })
 }
@@ -639,7 +649,9 @@ pub fn delete_account_checked(provider: Provider, name: String, path: String, id
         || remove_under_root(accounts_root()?, &root, &dir, Some(&id)),
         |library| {
             crate::settings::update(|s| {
-                library(&mut s.library);
+                if crate::core_volume::root().is_none() {
+                    library(&mut s.library);
+                }
                 s.provider_account_health.remove(&id);
             })
         },

@@ -1,6 +1,12 @@
 //! The same allowlisted settings document travels in a launch envelope
 //! and in bounded live transfers. No settings values go in argv or errors.
 use super::EnvironmentId;
+#[cfg(target_os = "linux")]
+use crate::account_settings::templates::{
+    guest::{Blocked, Writer},
+    Report,
+};
+use crate::account_settings::templates::{Skips, Templates};
 use crate::{
     ipc,
     settings::{self, CopyOnSelect, LibrarySettings, Settings},
@@ -11,7 +17,7 @@ use std::sync::Mutex;
 
 pub(crate) const FRAME: u8 = 9;
 pub(crate) const MAX: usize = 512 << 10;
-pub(super) const VERSION: u16 = 1;
+pub(super) const VERSION: u16 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +60,7 @@ struct Shared {
     delegate_auto_compact_tokens: u32,
     copy_on_select: CopyOnSelect,
     library: LibrarySettings,
+    templates: Templates,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -63,10 +70,12 @@ pub(super) struct Skipped {
     trusted_roots: usize,
     library_source: bool,
     library_folders: usize,
+    pub templates: Skips,
 }
 
 impl Shared {
-    fn project(s: Settings) -> (Self, Skipped) {
+    fn project(s: Settings) -> Result<(Self, Skipped), Failure> {
+        let (templates, diagnostics) = Templates::read(&s);
         // The guest already resolves its own accounts and Library under
         // its private volume. There is no host project mount to map.
         let library = s.library;
@@ -75,9 +84,11 @@ impl Shared {
             trusted_roots: s.codex_trusted_roots.len(),
             library_source: library.source.is_some(),
             library_folders: library.folders.len(),
+            templates: diagnostics,
         };
-        (
+        Ok((
             Self {
+                templates,
                 agent_blocked_accounts: s.agent_blocked_accounts,
                 max_helpers: s.max_helpers,
                 delegate_auto_compact_tokens: s.delegate_auto_compact_tokens,
@@ -91,7 +102,7 @@ impl Shared {
                 },
             },
             skipped,
-        )
+        ))
     }
 
     #[cfg(any(test, target_os = "linux"))]
@@ -145,7 +156,7 @@ impl Snapshot {
     }
 
     pub(super) fn from_settings(settings: Settings, current: &mut Option<Revision>) -> Result<(Self, Skipped), Failure> {
-        let (shared, skipped) = Shared::project(settings);
+        let (shared, skipped) = Shared::project(settings)?;
         let payload = serde_json::to_string(&shared).map_err(|_| Failure::Invalid)?;
         let hash = hash(payload.as_bytes());
         let sequence = current.as_ref().map_or(1, |r| r.sequence + u64::from(hash != r.hash));
@@ -154,7 +165,7 @@ impl Snapshot {
         let doc = Self {
             version: VERSION,
             coordinator: ipc::incarnation(),
-            desired: Desired { settings, templates: None, library: None },
+            desired: Desired { settings, templates: Some(sequence), library: None },
             drain_epoch: None,
             payload,
         };
@@ -181,14 +192,18 @@ impl Snapshot {
 
     #[cfg(any(test, target_os = "linux"))]
     fn validate(&self) -> Result<Shared, Failure> {
-        if self.version != VERSION || self.desired.templates.is_some() || self.desired.library.is_some() || self.drain_epoch.is_some() {
+        if self.version != VERSION
+            || self.desired.templates != Some(self.revision().sequence)
+            || self.desired.library.is_some()
+            || self.drain_epoch.is_some()
+        {
             return Err(Failure::Refresh);
         }
         if !super::hex(&self.coordinator, 32) || self.revision().sequence == 0 || self.revision().hash != hash(self.payload.as_bytes()) {
             return Err(Failure::Invalid);
         }
         let shared: Shared = serde_json::from_str(&self.payload).map_err(|_| Failure::Invalid)?;
-        if shared.library.source.is_some() || !shared.library.folders.is_empty() {
+        if !shared.templates.valid() || shared.library.source.is_some() || !shared.library.folders.is_empty() {
             return Err(Failure::Invalid);
         }
         Ok(shared)
@@ -250,13 +265,101 @@ impl Applied {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Guest {
+    applied: Applied,
+    writer: Writer,
+    launch_blocked: Blocked,
+}
+
+#[cfg(target_os = "linux")]
+static GUEST: std::sync::LazyLock<Mutex<Guest>> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(target_os = "linux")]
+fn private_copy(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use crate::secret::{read_private, write_private_synced};
+    if read_private(path, 2 << 20)?.as_deref() != Some(bytes) {
+        write_private_synced(path, bytes)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+impl Guest {
+    fn install(
+        &mut self,
+        snapshot: &Snapshot,
+        connection: u64,
+        volume: &std::path::Path,
+        dir: &std::path::Path,
+    ) -> Result<Revision, Failure> {
+        self.applied.apply(snapshot, connection, |mut shared| {
+            // A newer revision fences even pending copies of an older
+            // template if writing the settings themselves fails.
+            self.writer.suspend();
+            let templates = std::mem::take(&mut shared.templates);
+            settings::apply_snapshot(&dir.join("settings.json"), |s| shared.merge(s), private_copy).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::WouldBlock {
+                    Failure::Busy
+                } else {
+                    Failure::Apply
+                }
+            })?;
+            let path = dir.join("guest-settings.json");
+            let bytes = snapshot.encode()?;
+            private_copy(&path, &bytes).map_err(|_| Failure::Apply)?;
+            if crate::secret::read_private(&path, MAX as u64).map_err(|_| Failure::Apply)?.as_deref() != Some(&bytes) {
+                return Err(Failure::Apply);
+            }
+            self.writer.replace(snapshot.revision().sequence, templates);
+            // Connection zero is the launch transaction. A live connection
+            // instead gets account progress separately without resending bytes.
+            if connection == 0 {
+                let report = self.writer.reconcile(volume);
+                // Account failures are local. resume_stopped checks the
+                // uncapped set, including names omitted from the wire.
+                self.launch_blocked = self.writer.blocked.clone();
+                if report.busy || report.account_busy {
+                    return Err(Failure::Busy);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn apply(snapshot: &Snapshot, connection: u64) -> Result<Revision, Failure> {
-    static APPLIED: std::sync::LazyLock<Mutex<Applied>> = std::sync::LazyLock::new(Default::default);
     let _admission = super::update::guest_command().map_err(|_| Failure::Busy)?;
-    APPLIED.try_lock().map_err(|_| Failure::Busy)?.apply(snapshot, connection, |shared| {
-        settings::apply_snapshot(&crate::paths::data_dir().join("settings.json"), |s| shared.merge(s), crate::secret::write_private_synced)
-            .map_err(|e| if e.kind() == std::io::ErrorKind::WouldBlock { Failure::Busy } else { Failure::Apply })
-    })
+    let volume = crate::core_volume::root().ok_or(Failure::Invalid)?;
+    GUEST.try_lock().map_err(|_| Failure::Busy)?.install(snapshot, connection, volume, &crate::paths::data_dir())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn progress(connection: u64, revision: &Revision) -> Result<Report, Failure> {
+    let _admission = super::update::guest_command().map_err(|_| Failure::Busy)?;
+    let mut guest = GUEST.try_lock().map_err(|_| Failure::Busy)?;
+    if guest.applied.connection != connection || guest.applied.revision.as_ref() != Some(revision) {
+        return Err(Failure::Stale);
+    }
+    Ok(guest.writer.reconcile(crate::core_volume::root().ok_or(Failure::Invalid)?))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn blocked_resumes() -> Blocked {
+    let guest = GUEST.lock().unwrap_or_else(|e| e.into_inner());
+    guest.launch_blocked.clone()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn accounts_changed() {
+    if let Some(volume) = crate::core_volume::root() {
+        if let Ok(_admission) = super::update::guest_command() {
+            if let Ok(mut guest) = GUEST.try_lock() {
+                guest.writer.reconcile(volume);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -292,7 +395,20 @@ mod launch {
     };
 
     const ACK: u8 = 10;
-    const WAIT: Duration = Duration::from_secs(8);
+    const WAIT: Duration = Duration::from_secs(16);
+    const COMMIT: u8 = 11;
+
+    // The relay must actually have received and validated the receipt.
+    // A buffered write alone could let a timed-out launch run helpers.
+    fn committed(pipe: &mut UnixStream) -> io::Result<()> {
+        use io::Read;
+        let mut byte = [0];
+        pipe.read_exact(&mut byte)?;
+        if byte != [COMMIT] {
+            return Err(failure(Failure::Invalid));
+        }
+        Ok(())
+    }
 
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -348,14 +464,18 @@ mod launch {
         }
         match receipt.result.map_err(failure)? {
             Started::Applied(revision) if &revision != seed.snapshot.revision() => return Err(unconfirmed()),
-            Started::Applied(_) | Started::Contended => {}
+            Started::Applied(_) => {
+                use io::Write;
+                parent.write_all(&[COMMIT])?;
+            }
+            Started::Contended => {}
         }
         Ok(process)
     }
 
     /// The singleton winner must finish this exchange before automatic
     /// services run. Neither a stale disk file nor discovery can supply it.
-    pub(crate) fn before_restore(winner: bool) -> io::Result<()> {
+    pub(crate) fn before_restore(winner: bool, retired: &mut Option<crate::background::Retired>) -> io::Result<()> {
         let id = std::env::args().skip_while(|a| a != "--guest-start").nth(1).ok_or_else(|| failure(Failure::Refresh))?;
         let guest = ipc::GuestIdentity::of_this_process().ok_or_else(|| failure(Failure::Invalid))?;
         let mut pipe = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
@@ -364,6 +484,10 @@ mod launch {
         let result = read(&mut pipe).map_err(|_| Failure::Invalid).and_then(|seed| {
             seed.check(&id, &guest.environment_id)?;
             if winner {
+                seed.snapshot.validate()?;
+                let (jobs, waiting) = crate::background::retire_guest();
+                *retired = Some(jobs);
+                GUEST.lock().unwrap_or_else(|e| e.into_inner()).writer.recovery = waiting;
                 apply(&seed.snapshot, 0).map(Started::Applied)
             } else {
                 Ok(Started::Contended)
@@ -371,7 +495,24 @@ mod launch {
         });
         let receipt = Receipt { start: id, result };
         ipc::send(&mut pipe, ACK, &receipt)?;
-        receipt.result.map(drop).map_err(failure)
+        match receipt.result.map_err(failure)? {
+            Started::Applied(_) => committed(&mut pipe),
+            Started::Contended => Ok(()),
+        }
+    }
+
+    #[test]
+    fn late_ack_cannot_authorize_restore_after_relay_timeout() {
+        use io::Write;
+        for byte in [None, Some(0), Some(COMMIT)] {
+            let (mut relay, mut guest) = UnixStream::pair().unwrap();
+            ipc::send(&mut guest, ACK, &"complete").unwrap();
+            if let Some(b) = byte {
+                relay.write_all(&[b]).unwrap();
+            }
+            drop(relay);
+            assert_eq!(committed(&mut guest).is_ok(), byte == Some(COMMIT));
+        }
     }
 }
 
@@ -402,6 +543,74 @@ mod tests {
         envelope.snapshot.drain_epoch = None;
         envelope.snapshot.payload.push('x');
         assert_eq!(state.apply(&envelope.snapshot, 0, |_| panic!()), Err(Failure::Invalid));
+    }
+
+    #[test]
+    fn revision_includes_only_portable_template_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = Settings { accounts_root: Some(root.path().to_str().unwrap().into()), ..Settings::default() };
+        s.settings_parents.codex = Some("parent".into());
+        let parent = root.path().join("openai/parent");
+        std::fs::create_dir_all(&parent).unwrap();
+        let mut seq = None;
+        let mut take = |text| {
+            std::fs::write(parent.join("config.toml"), text).unwrap();
+            Snapshot::from_settings(s.clone(), &mut seq).unwrap().0
+        };
+        let first = take("model='one'");
+        let same = take("model='one' # private\n[projects.private]\ntrust_level='trusted'");
+        assert_eq!(first.revision(), same.revision());
+        assert!(!same.payload.contains("private"));
+        let mut second = take("model='two'");
+        assert_eq!(second.desired.templates, Some(2));
+        assert_ne!(first.revision().hash, second.revision().hash);
+        second.desired.templates = None;
+        assert!(matches!(second.validate(), Err(Failure::Refresh)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seed_isolates_failed_accounts_before_restore_and_stores_a_private_snapshot() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("luna");
+        let account = data.join("accounts/anthropic/one");
+        let parent = root.path().join("anthropic/parent");
+        fs::create_dir_all(&parent).unwrap();
+        fs::create_dir_all(&account).unwrap();
+        fs::write(parent.join("settings.json"), r#"{"model":"new","env":{"ANTHROPIC_AUTH_TOKEN":"private"}}"#).unwrap();
+        let mut s = Settings { accounts_root: Some(root.path().to_str().unwrap().into()), ..Settings::default() };
+        s.settings_parents.claude = Some("parent".into());
+        let doc = Snapshot::from_settings(s, &mut None).unwrap().0;
+        let install = || Guest::default().install(&doc, 0, root.path(), &data);
+        let busy = crate::account_use::running_on(account.to_str().unwrap());
+        assert_eq!(install(), Err(Failure::Busy));
+        drop(busy);
+        // No CLI is running now. Parallel tests can still occupy the
+        // process-wide edit lock, exactly as another Luna writer can.
+        let retry = || {
+            let start = std::time::Instant::now();
+            loop {
+                match install() {
+                    Err(Failure::Busy) if start.elapsed() < std::time::Duration::from_secs(30) => continue,
+                    result => return result,
+                }
+            }
+        };
+        let file = account.join("settings.json");
+        fs::write(&file, "{").unwrap();
+        assert_eq!(retry(), Ok(doc.revision().clone()));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{");
+        fs::write(&file, "{}").unwrap();
+        assert_eq!(retry(), Ok(doc.revision().clone()));
+        assert!(fs::read_to_string(&file).unwrap().contains("new"));
+        let snapshot = data.join("guest-settings.json");
+        for path in [file, snapshot.clone()] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        let bytes = fs::read_to_string(snapshot).unwrap();
+        assert!(!bytes.contains("private"));
+        assert_eq!(bytes.as_bytes(), doc.encode().unwrap());
     }
 
     #[test]

@@ -143,6 +143,8 @@ const OWN_NAMES: &[&str] = &[
     "session-skills",
     "settings.json",
     "settings.json.lock",
+    "guest-settings.json",
+    "template-marker.key",
     // The installer's, beside the exe (windows/installer.nsi). Lowercase:
     // names are compared so.
     "third-party-notices.txt",

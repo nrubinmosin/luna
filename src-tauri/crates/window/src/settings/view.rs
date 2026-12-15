@@ -5,7 +5,7 @@ use crate::desktop::{Pick, PickKind};
 use crate::dto::LinkState;
 use crate::host::Attachment;
 use crate::kit::{self as ui, Confirm, OnClick, Tipped, Tone};
-use crate::models::{Models, NewEpoch};
+use crate::models::{DeliveryChanged, Models, NewEpoch};
 use crate::motion;
 use crate::panels::{NewChatStart, PanelLayer, Prefs, Provider, ask, cmd};
 use crate::scale::{self, u};
@@ -41,6 +41,8 @@ pub struct SettingsPanel {
     editor_loaded: bool,
     environment_name: Entity<InputState>,
     environments: Option<Environments>,
+    // An event can arrive while a slower Docker status read is in flight.
+    delivery: std::collections::HashMap<String, DeliveryChanged>,
     changing_environment: bool,
     environment_epoch: u64,
     image_update: Option<(String, Option<UpdateProgress>)>,
@@ -89,7 +91,12 @@ impl SettingsPanel {
             cx.subscribe(&models.shell, |_, _, _: &crate::TargetsChanged, cx| cx.notify()),
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.observe(&models.core, |_, _, cx| cx.notify()),
+            cx.subscribe(&models.core, |v, _, change: &DeliveryChanged, cx| {
+                v.delivery.insert(change.id.clone(), change.clone());
+                cx.notify();
+            }),
             cx.subscribe(&models.core, |v, _, _: &NewEpoch, cx| {
+                v.delivery.clear();
                 if v.version.is_none() || v.models.workspace.read(cx).settled_prefs().is_none() {
                     v.load_host(cx);
                 }
@@ -121,6 +128,7 @@ impl SettingsPanel {
             editor_loaded: false,
             environment_name,
             environments: None,
+            delivery: Default::default(),
             changing_environment: false,
             environment_epoch: 0,
             image_update: None,
@@ -639,6 +647,11 @@ impl SettingsPanel {
     }
 
     #[cfg(test)]
+    pub(crate) fn delivered(&self, id: &str) -> Option<&str> {
+        self.delivery.get(id)?.summary.as_deref()
+    }
+
+    #[cfg(test)]
     pub(crate) fn visible_section(&self) -> Page {
         Self::section_at(&self.scroll)
     }
@@ -1118,8 +1131,13 @@ impl SettingsPanel {
                 } else {
                     guest.as_ref().map_or("Not attached", |g| crate::link_label(g, cx))
                 };
-                let detail =
-                    [row.status.as_str(), attachment, detail].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                let (summary, control_error) =
+                    self.delivery.get(&row.id).map_or((&row.settings_delivery, &row.control_error), |d| (&d.summary, &d.error));
+                let detail = [row.status.as_str(), attachment, detail, summary.as_deref().unwrap_or_default()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
                 let lifecycle = |command, label: &'static str| {
                     let captured = row.clone();
                     ui::button(
@@ -1197,7 +1215,7 @@ impl SettingsPanel {
                 {
                     group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
                 }
-                if let Some(error) = &row.control_error {
+                if let Some(error) = control_error {
                     group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
                 }
             }

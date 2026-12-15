@@ -23,14 +23,14 @@ const START: &str = "cccccccccccccccccccccccccccccccc";
 fn seed() -> Value {
     use sha2::{Digest, Sha256};
     let payload = json!({
-        "maxHelpers":7,"agentBlockedAccounts":[],"delegateAutoCompactTokens":0,"copyOnSelect":"off",
+        "templates":{"claude":null,"codex":null},"maxHelpers":7,"agentBlockedAccounts":[],"delegateAutoCompactTokens":0,"copyOnSelect":"off",
         "library":{"instructions":{"notes":["all"]},"audience":{"instructions":{"notes":"chats"}}}
     })
     .to_string();
     let hash = format!("{:x}", Sha256::digest(payload.as_bytes()));
     json!({"startId":START,"environment":"0123456789abcdef0123456789abcdef","snapshot":{
-        "version":1,"coordinator":"a".repeat(32),"payload":payload,"drainEpoch":null,
-        "desired":{"settings":{"hash":hash,"sequence":1},"templates":null,"library":null}
+        "version":2,"coordinator":"a".repeat(32),"payload":payload,"drainEpoch":null,
+        "desired":{"settings":{"hash":hash,"sequence":1},"templates":1,"library":null}
     }})
 }
 
@@ -322,7 +322,15 @@ fn relay_seeded_contenders_attach_to_the_singleton_winner() {
     let base = Path::new("/var/lib/docker/volumes");
     fs::create_dir_all(base).unwrap();
     let guest = Guest::at(base, true);
+    // A torn helpers file holds automatic work on every account. It
+    // must not prevent either relay from reaching the singleton.
+    let helpers = guest.dir.join("helpers.json");
+    fs::write(&helpers, b"[{").unwrap();
+    guest.own(&helpers, 0o600);
     let (mut a, mut b, first, _) = concurrent_starts(&guest);
+    let recovery: Value = serde_json::from_slice(&fs::read(guest.dir.join("guest-retirement.json")).unwrap()).unwrap();
+    assert!(recovery["pending"].as_array().is_some_and(|jobs| jobs.len() == 1));
+    assert!(recovery["pending"][0]["account"].is_null());
     assert!(first["pid"].is_u64());
     a.send(2, "shutdown", json!({}));
     a.wait();

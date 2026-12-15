@@ -194,15 +194,17 @@ fn run(probe: bool) {
         if !probe && crate::core_volume::root().is_some() && matches!(_error, std::fs::TryLockError::WouldBlock) {
             // Let this relay wait for the winner's discovery. Only the
             // singleton owner applies a seed or starts services.
-            let _ = crate::environments::seed::before_restore(false);
+            let _ = crate::environments::seed::before_restore(false, &mut None);
         }
         crate::log::info("core", "another core already runs for this data dir");
         return;
     }
 
     #[cfg(target_os = "linux")]
+    let mut retired = None;
+    #[cfg(target_os = "linux")]
     if !probe && crate::core_volume::root().is_some() {
-        if let Err(why) = crate::environments::seed::before_restore(true) {
+        if let Err(why) = crate::environments::seed::before_restore(true, &mut retired) {
             crate::log::error("core", &format!("guest start refused: {why}"));
             return;
         }
@@ -257,7 +259,10 @@ fn run(probe: bool) {
         // nothing it restores may start while it stands.
         crate::agents::restore_update_stop();
         crate::agents::restore_chats();
-        crate::background::restore();
+        crate::background::restore(
+            #[cfg(target_os = "linux")]
+            retired,
+        );
         crate::agents::take_up_spawns();
         crate::library::note_retired_system();
         crate::library::merge_old_notes_now();
@@ -443,6 +448,9 @@ pub fn reopen_helpers_after_power() {
 fn leave_when_alone() {
     loop {
         std::thread::sleep(Duration::from_secs(30));
+        // Continue a queued copy even while the control link reconnects.
+        #[cfg(target_os = "linux")]
+        crate::environments::seed::accounts_changed();
         let local_work = || {
             !WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
                 || crate::pty::manager().live_count() > 0

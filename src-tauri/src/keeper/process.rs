@@ -152,6 +152,7 @@ mod tests {
             id: "c 1".into(),
             mark: "m".into(),
             boot: None,
+            container_start: None,
             also: None,
             since: 0,
             leaders: vec![Leader { pid: 2, started: 3 }],

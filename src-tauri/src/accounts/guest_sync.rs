@@ -52,7 +52,7 @@ pub(crate) fn rename_for_test(root: &Path, from: &Path, to: &str, id: &str) -> R
     super::rename_in(root, from, to, id).map(|_| ())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Identity {
     id: String,
     birth: (i64, u32),
@@ -80,7 +80,7 @@ pub(crate) fn identity(dir: &Dir) -> Result<Identity, String> {
 
 pub(crate) struct Account {
     pub info: AccountInfo,
-    identity: Result<Identity, String>,
+    pub identity: Result<Identity, String>,
 }
 
 pub(crate) struct Snapshot<'a> {
@@ -98,9 +98,10 @@ impl GuestProvider {
         &self,
         identify: &impl Fn(&Dir) -> Result<Identity, String>,
         open_watch: impl FnOnce(&Dir) -> io::Result<Watch>,
+        editing: Result<&crate::account_settings::Editing, String>,
     ) -> Result<(Snapshot<'_>, Vec<Account>), String> {
         let admission = (|| {
-            let _editing = crate::account_settings::editing()?;
+            editing?;
             let epoch = epoch(self.path.parent().expect("the provider is under the accounts root"));
             let watch = open_watch(&self.dir).map_err(|e| format!("cannot watch the provider folder: {e}"))?;
             Ok(Admission { epoch, watch })

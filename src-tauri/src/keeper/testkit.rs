@@ -34,6 +34,7 @@ pub(super) fn record_of(child: &Child, mark: &str) -> Record {
         id: format!("id-{mark}"),
         mark: mark.to_string(),
         boot: None,
+        container_start: None,
         also: None,
         since: 0,
         leaders: leader(child.id()).into_iter().collect(),

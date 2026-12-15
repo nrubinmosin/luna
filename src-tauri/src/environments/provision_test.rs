@@ -72,7 +72,12 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
         [op] if op == "stop-native-idle" => stop_native_idle(),
         [op, max] if op == "seed-settings" && matches!(max.as_str(), "7" | "9") => {
             crate::paths::set_data_dir(crate::paths::exe_dir().ok_or("missing fixture data directory")?);
-            crate::settings::update(|s| s.max_helpers = if max == "7" { 7 } else { 9 })?;
+            crate::settings::update(|s| {
+                s.max_helpers = if max == "7" { 7 } else { 9 };
+                s.settings_parents.claude = Some("template".into());
+                s.settings_parents.codex = Some("template".into());
+                s.settings_sync_on_start = false;
+            })?;
             Ok(serde_json::json!({"saved":true}))
         }
         [op, id] if matches!(op.as_str(), "SettingsDelivery" | "WindDown") => {

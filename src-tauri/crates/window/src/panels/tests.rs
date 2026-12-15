@@ -822,6 +822,19 @@ fn the_library_editor_is_still_while_left_alone(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn settings_delivery_changes_while_open_without_polling_docker(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |_| {});
+    let settings = f.settings();
+    let calls = f.calls(cmd::ENVIRONMENT_LIST);
+    for status in ["Settings pending", "Settings applied"] {
+        assert!(f.mailbox.event(crate::event::ENVIRONMENT_DELIVERY, serde_json::json!({"id":"work","summary":status})));
+        f.cx.run_until_parked();
+        settings.read_with(f.cx, |v, _| assert_eq!(v.delivered("work"), Some(status)));
+    }
+    assert_eq!(f.calls(cmd::ENVIRONMENT_LIST), calls);
+}
+
+#[gpui::test]
 fn frosted_title_bar_writes_the_preference_and_requests_only_changed_heights(cx: &mut TestAppContext) {
     let mut f = open_as(cx, |host| host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst));
     let settings = f.settings();

@@ -187,7 +187,7 @@ mod linux {
     }
 
     fn attach(file: &Path, start: impl FnOnce() -> io::Result<()>) -> io::Result<Stream> {
-        let deadline = Instant::now() + START_WAIT;
+        let mut deadline = Instant::now() + START_WAIT;
         let mut start = Some(start);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -219,6 +219,9 @@ mod linux {
             if let Some(start) = start.take() {
                 // Concurrent starters leave arbitration to the core's lock.
                 start()?;
+                // Seeding has its own bounded receipt exchange. Leave
+                // discovery time even after a slow retirement or fsync.
+                deadline = Instant::now() + START_WAIT;
             }
             std::thread::sleep(left.min(Duration::from_millis(25)));
         }

@@ -56,6 +56,12 @@ struct Observation {
 }
 
 impl Observation {
+    fn row_status(&self, proxy_offline: bool) -> (Option<String>, Option<&'static str>) {
+        let summary = (self.connected || matches!(self.delivery.state, DeliveryState::Failed(_))).then(|| self.delivery.summary());
+        let proxy = (self.connected && proxy_offline).then_some("Docker proxy unavailable. Luna will retry.");
+        (summary, self.reason.or(proxy))
+    }
+
     fn disconnected(&mut self) {
         self.idle_until = None;
         self.stopped = false;
@@ -259,14 +265,11 @@ pub(super) fn held() -> bool {
     FLEET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(Fleet::holds)
 }
 
-pub(super) fn reason(id: &EnvironmentId) -> Option<&'static str> {
+pub(super) fn row_status(id: &EnvironmentId) -> (Option<String>, Option<&'static str>) {
     let fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
-    let target = fleet.as_ref()?.targets.get(id)?;
-    let reason = target.report().reason;
-    reason.or_else(|| {
-        (target.report().connected && target.proxy.as_ref().is_some_and(|p| p.offline()))
-            .then_some("Docker proxy unavailable. Luna will retry.")
-    })
+    let Some(target) = fleet.as_ref().and_then(|f| f.targets.get(id)) else { return (None, None) };
+    let report = target.report();
+    report.row_status(target.proxy.as_ref().is_some_and(|p| p.offline()))
 }
 
 pub(super) fn wind_down(id: &EnvironmentId) -> Result<(), String> {
@@ -405,7 +408,10 @@ pub(super) fn live(entry: &Entry) {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Delivery {
     desired: Option<Revision>,
+    #[serde(skip)]
+    received: Option<Revision>,
     applied: Option<Revision>,
+    accounts: crate::account_settings::templates::Report,
     state: DeliveryState,
     skipped: Skipped,
     #[serde(skip)]
@@ -424,7 +430,41 @@ enum DeliveryState {
 }
 
 impl Delivery {
+    fn summary(&self) -> String {
+        let mut line = match self.state {
+            DeliveryState::Applied => "Settings applied".to_owned(),
+            DeliveryState::Pending => "Settings pending".to_owned(),
+            DeliveryState::Failed(error) => format!("Settings failed. {}", error.message()),
+        };
+        let a = &self.accounts;
+        if a.previous_job {
+            line.push_str(" · Previous helper exit unconfirmed. Restart the container if this persists.");
+        }
+        if a.rebuilt {
+            line.push_str(" · Rebuilt damaged template receipt. Check local rules.");
+        }
+        for (label, names, extra) in [("Failed accounts", &a.failures, a.failed_more), ("Waiting for", &a.pending, a.more)] {
+            if names.is_empty() && extra == 0 {
+                continue;
+            }
+            line.push_str(&format!(" · {label} "));
+            line.push_str(&names.join(", "));
+            if extra != 0 {
+                if !names.is_empty() {
+                    line.push_str(" and ");
+                }
+                line.push_str(&format!("{extra} more"));
+            }
+        }
+        if !self.skipped.templates.is_empty() {
+            line.push_str(" · Skipped ");
+            line.push_str(&self.skipped.templates.iter().cloned().collect::<Vec<_>>().join(", "));
+        }
+        line
+    }
+
     fn disconnect(&mut self) {
+        self.received = None;
         self.applied = None;
         if self.state == DeliveryState::Applied {
             self.state = DeliveryState::Pending;
@@ -434,15 +474,43 @@ impl Delivery {
     fn settled(&self) -> bool {
         // A terminal refusal is reported and retried with backoff. A
         // busy writer still owes the latest revision an attempt.
-        self.state != DeliveryState::Pending
+        let acknowledged = self.received.is_some() && self.received == self.desired;
+        (self.state != DeliveryState::Pending || (acknowledged && self.accounts.previous_job)) && !self.accounts.waiting()
     }
 
-    fn before_seal(
-        &mut self,
-        snapshot: Result<(Snapshot, Skipped), Failure>,
-        send: impl FnMut(&Snapshot) -> Result<Result<Revision, Failure>, String>,
-    ) -> Result<(), String> {
-        self.update(snapshot, send)?;
+    fn refresh(&mut self, link: &mut Link) -> Result<(), String> {
+        self.update(Snapshot::current(), |doc| link.sync(doc))?;
+        if self.state == DeliveryState::Applied {
+            if let Some(revision) = &self.received {
+                let result = link.accounts(revision)?;
+                self.progress(result);
+            }
+        }
+        Ok(())
+    }
+
+    fn progress(&mut self, result: Result<crate::account_settings::templates::Report, Failure>) {
+        self.accounts = result.as_ref().ok().cloned().unwrap_or_default();
+        self.state = match result {
+            Err(Failure::Busy) => DeliveryState::Pending,
+            Err(error) => {
+                self.received = None;
+                self.defer(error)
+            }
+            Ok(report) if report.failed => self.defer(Failure::Apply),
+            Ok(report) if report.previous_job || report.waiting() => DeliveryState::Pending,
+            Ok(_) => DeliveryState::Applied,
+        };
+        self.applied = if self.state == DeliveryState::Applied { self.received.clone() } else { None };
+    }
+
+    fn defer(&mut self, why: Failure) -> DeliveryState {
+        self.delay = (self.delay * 2).clamp(Duration::from_secs(30), Duration::from_secs(300));
+        self.retry_after = Some(Instant::now() + self.delay);
+        DeliveryState::Failed(why)
+    }
+
+    fn before_seal(&self) -> Result<(), String> {
         self.settled().then_some(()).ok_or_else(|| UNKNOWN.into())
     }
 
@@ -455,11 +523,13 @@ impl Delivery {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.desired = None;
+                self.accounts = Default::default();
                 self.state = DeliveryState::Failed(error);
                 return Ok(());
             }
         };
         if self.desired.as_ref() != Some(snapshot.revision()) {
+            self.accounts = Default::default();
             self.delay = Duration::ZERO;
         } else if self.retry_after.is_some_and(|t| t > Instant::now()) {
             return Ok(());
@@ -467,20 +537,16 @@ impl Delivery {
         self.retry_after = None;
         self.desired = Some(snapshot.revision().clone());
         self.skipped = skipped;
-        self.state = if self.applied == self.desired {
+        self.state = if self.received == self.desired {
             DeliveryState::Applied
         } else {
             match send(&snapshot)? {
                 Ok(rev) if &rev == snapshot.revision() => {
-                    self.applied = Some(rev);
+                    self.received = Some(rev);
                     DeliveryState::Applied
                 }
                 Ok(_) | Err(Failure::Busy) => DeliveryState::Pending,
-                Err(why) => {
-                    self.delay = (self.delay * 2).clamp(Duration::from_secs(30), Duration::from_secs(300));
-                    self.retry_after = Some(Instant::now() + self.delay);
-                    DeliveryState::Failed(why)
-                }
+                Err(why) => self.defer(why),
             }
         };
         Ok(())
@@ -498,6 +564,7 @@ pub(super) fn delivery(id: &EnvironmentId) -> Delivery {
     match Snapshot::current() {
         Ok((doc, skipped)) => {
             if delivery.desired.as_ref() != Some(doc.revision()) {
+                delivery.accounts = Default::default();
                 delivery.desired = Some(doc.revision().clone());
                 delivery.state = DeliveryState::Pending;
             }
@@ -517,7 +584,7 @@ fn poll(entry: &Entry, link: &mut Option<Link>, delivery: &mut Delivery, running
         Some(link) => {
             let status = link.status()?;
             if !status.sealed {
-                delivery.update(Snapshot::current(), |doc| link.sync(doc))?;
+                delivery.refresh(link)?;
             }
             Ok(status.free() && delivery.settled())
         }
@@ -580,7 +647,15 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
     let mut wait = Duration::ZERO;
     let mut delivery = Delivery::default();
     let mut running = false;
+    let mut published = None;
     loop {
+        // Publish the same summary as the initial registry read. Never
+        // hold the observation lock while notifying window readers.
+        let current = row_status(id);
+        if published.as_ref() != Some(&current) {
+            crate::emit::to_ui("environment://delivery", serde_json::json!({"id":id.as_str(),"summary":current.0,"error":current.1}));
+            published = Some(current);
+        }
         let started;
         // Stopped containers park until an attachment, registry change
         // or final shutdown probe. A running coreless guest still gets
@@ -599,7 +674,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                     (true, Some(mut live)) => {
                         // A local edit can race the last heartbeat. Offer
                         // it before sealing and veto if the writer is busy.
-                        delivery.before_seal(Snapshot::current(), |doc| live.sync(doc)).and_then(|()| live.seal().map(Some))
+                        delivery.refresh(&mut live).and_then(|()| delivery.before_seal()).and_then(|()| live.seal().map(Some))
                     }
                     (false, None) => {
                         Driver::observe(&entry, false, &mut false).map_err(|_| UNKNOWN.to_string()).and_then(|found| match found {
@@ -666,6 +741,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_delivery_updates_preserve_the_proxy_warning_until_it_recovers() {
+        let mut state = Observation { connected: true, ..Default::default() };
+        let (pending, proxy) = state.row_status(true);
+        assert!(proxy.unwrap().contains("Docker proxy"));
+        state.delivery.state = DeliveryState::Applied;
+        let (applied, warning) = state.row_status(true);
+        assert_ne!(applied, pending);
+        assert_eq!(warning, proxy);
+        assert_eq!(state.row_status(false), (applied, None));
+        state.reason = Some(UNKNOWN);
+        assert_eq!(state.row_status(true).1, Some(UNKNOWN));
+        state.connected = false;
+        state.reason = None;
+        assert_eq!(state.row_status(true), (None, None));
+    }
+
+    #[test]
+    fn unconfirmed_jobs_and_rebuilt_receipts_have_visible_delivery_reasons() {
+        let mut d = Delivery::default();
+        let doc = Snapshot::from_settings(crate::settings::Settings::default(), &mut None).unwrap();
+        d.update(Ok(doc), |d| Ok(Ok(d.revision().clone()))).unwrap();
+        d.progress(Ok(crate::account_settings::templates::Report {
+            previous_job: true,
+            pending: vec!["claude/held".into()],
+            rebuilt: true,
+            ..Default::default()
+        }));
+        let summary = d.summary();
+        assert!(summary.contains("Previous helper") && summary.contains("claude/held") && summary.contains("Rebuilt"));
+        assert_eq!(d.state, DeliveryState::Pending);
+        d.before_seal().unwrap();
+        let mut both = d.accounts.clone();
+        both.account_busy = true;
+        d.progress(Ok(both));
+        assert!(d.before_seal().is_err());
+    }
+
+    #[test]
     fn first_contact_orderly_exit_and_one_recovery_per_container() {
         let mut h = History::default();
         assert!(!h.should_start(GuestState::Live).unwrap());
@@ -691,9 +804,18 @@ mod tests {
     fn busy_writer_vetoes_automatic_shutdown_until_the_latest_attempt_settles() {
         let doc = Snapshot::from_settings(crate::settings::Settings::default(), &mut None).unwrap();
         let mut delivery = Delivery::default();
-        assert!(delivery.before_seal(Ok(doc.clone()), |_| Ok(Err(Failure::Busy))).is_err());
+        delivery.update(Ok(doc.clone()), |_| Ok(Err(Failure::Busy))).unwrap();
+        assert!(delivery.before_seal().is_err());
         assert!(!delivery.settled());
-        delivery.before_seal(Ok(doc), |d| Ok(Ok(d.revision().clone()))).unwrap();
+        delivery.update(Ok(doc.clone()), |d| Ok(Ok(d.revision().clone()))).unwrap();
+        delivery.progress(Ok(crate::account_settings::templates::Report { pending: vec!["codex/work".into()], ..Default::default() }));
+        assert!(delivery.before_seal().is_err());
+        assert!(delivery.applied.is_none());
+        assert!(delivery.summary().contains("codex/work"));
+        delivery.update(Ok(doc), |_| panic!("already received")).unwrap();
+        delivery.progress(Ok(Default::default()));
+        delivery.before_seal().unwrap();
+        assert_eq!(delivery.applied, delivery.desired);
         assert!(delivery.settled());
     }
 

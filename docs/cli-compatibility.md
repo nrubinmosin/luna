@@ -8,6 +8,35 @@ means seen across the versions Luna has shipped with and not tied to one.
 When a CLI update breaks something, add the observation here with the version,
 and check the other CLI for the same behavior (AGENTS.md, "Both providers").
 
+## Provider templates
+
+The Windows test-build binaries contain the following configuration names.
+This check used the binaries' strings and did not open a signed-in account.
+
+| CLI | Preferences and local state |
+| --- | --- |
+| Claude Code 2.1.346 | `settings.json`, `effortLevel`, `alwaysThinkingEnabled`, `permissions`, `additionalDirectories`, `plansDirectory`, `hooks`, `PreToolUse` and `statusLine`. `apiKeyHelper` and `env` can refer to account-specific material. |
+| Codex 0.177.4 | `config.toml`, `model_reasoning_effort`, `sandbox_workspace_write`, `writable_roots`, `notify`, `log_dir` and `windows_sandbox`. `projects`, `trust_level`, `hooks.state`, `model_providers` and `experimental_bearer_token` are reasons to keep trust and authentication local. |
+
+The projection uses this subset of the hook names in those binaries.
+Both use event arrays of groups with optional `matcher` and a `hooks`
+array. Command handlers use `type`, `command`, `timeout`, `statusMessage`
+and `async`. Claude also has `if` and a separate `statusLine` command
+with `padding`. Its `attribution` object has `commit` and `pr` alongside
+the older `includeCoAuthoredBy` preference. Codex also names
+`commandWindows` and `command_windows`, which the projection skips.
+
+- Both inventories include `PreToolUse`, `PostToolUse`, `PermissionRequest`,
+  `PreCompact`, `PostCompact`, `SessionStart`, `SessionEnd`, `UserPromptSubmit`,
+  `SubagentStart`, `SubagentStop` and `Stop`.
+- Codex 0.177.4 adds `Interrupt`, `PreModelRequest` and `PostModelRequest`.
+- Claude Code 2.1.346 adds `PostToolUseFailure`, `Notification`,
+  `WorktreeCreate`, `WorktreeRemove`, `TeammateIdle`, `TaskCreated`,
+  `TaskCompleted`, `StopFailure`, `PermissionDenied`, `ConfigChange`,
+  `InstructionsLoaded`, `Elicitation`, `ElicitationResult`, `CwdChanged`,
+  `FileChanged`, `PostToolBatch`, `PreModelSwitch`, `PostModelSwitch`,
+  `UserPromptExpansion` and `PreSkillShellCommand`.
+
 ## Chat exit cleanup
 
 | CLI version | Graceful exit |
