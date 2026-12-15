@@ -56,9 +56,10 @@ pub struct SessionMeta {
     pub first_prompt: Option<String>,
     /// A person left something typed and not sent in its composer.
     pub draft: bool,
-    /// Text Luna holds for it until that draft is sent or cleared: sends
-    /// from other sessions, notices to it (agents/delivery.rs `held_count`).
+    /// Sends and notices waiting for the composer (agents/held.rs `held_count`).
     pub held: usize,
+    /// Messages are waiting and Luna cannot see the Codex prompt.
+    pub prompt_hidden: bool,
     /// The usage limit its last turn stopped on, in Luna's words
     /// (activity `limit_of`).
     pub limit: Option<String>,
@@ -525,7 +526,11 @@ fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
             // 0.177.4 frames the composer with rules. The footer follows
             // immediately, and a blank line inside the rules is still input.
             // An older "─ Worked for ..." divider is not a frame.
-            let full_rule = |r| (0..cols).all(|c| screen.cell(r, c).is_some_and(|x| x.contents() == "─"));
+            // Codex can leave the last column or two blank.
+            let full_rule = |r| {
+                let run = (0..cols).find(|&c| screen.cell(r, c).is_none_or(|x| x.contents() != "─")).unwrap_or(cols);
+                run > 0 && cols - run <= 2 && (run..cols).all(|c| screen.cell(r, c).is_some_and(|x| x.contents().trim().is_empty()))
+            };
             let framed = top > 0 && full_rule(top - 1);
             let end = (top + 1..rows).find(|&r| rule(r) || (!framed && blank(r))).unwrap_or(rows);
             // 0.177.4 runs even its ordinary prompt on the alternate
@@ -1478,6 +1483,18 @@ mod tests {
         assert_eq!(read("\x1b[36;22m[Pasted Content 3500 chars]", (26, 30)).as_deref(), Some("[Pasted Content 3500 chars]"));
         assert_eq!(read("\x1b[mdraft191", (30, 3)), None);
         assert_eq!(read("\x1b[2mAsk Codex to do anything", (30, 21)), None, "Ctrl+R search has the cursor");
+    }
+
+    #[test]
+    fn codex_rules_can_leave_the_last_column_blank() {
+        let read = |len| {
+            let rule = "─".repeat(len);
+            let parts = [(1, 1, "\x1b[?1049h"), (4, 1, rule.as_str()), (5, 1, "› "), (6, 1, &rule), (7, 1, "  footer")];
+            at_empty_prompt(&drawn(&parts, (5, 3)), 10, 60, Provider::Codex)
+        };
+        assert!(read(59));
+        assert!(read(58));
+        assert!(!read(57));
     }
 
     #[test]

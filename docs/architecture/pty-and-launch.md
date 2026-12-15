@@ -428,7 +428,8 @@ configuration writes.
   `›` sit between rules. Older Codex draws a blank row below the composer
   instead. Codex requires a visible cursor in the composer outside
   synchronized output (`?2026`). On the alternate screen even an ordinary
-  Codex prompt needs both full-width rules to identify it. The mode scanner
+  Codex prompt needs both rules to identify it. Each rule may leave up to
+  two blank cells at the right edge. The mode scanner
   follows the same bytes as the emulator so a partial repaint cannot clear
   a draft.
 

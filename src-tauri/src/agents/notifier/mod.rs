@@ -135,30 +135,40 @@ pub(super) struct Progress {
     pending: bool,
 }
 
-/// Whether a notice may go into `caller` now: its CLI is up and between turns
-/// and nobody is typing into it. A draft in its composer is `type_text`'s to
-/// put aside, or to keep the notice back for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    Wait,
+    /// Otherwise idle. Render the lines for the row count, without typing.
+    Held,
+    Ready,
+}
+
 pub(in crate::agents) fn ready_for_notice(pty: &crate::pty::PtyManager, caller: &str) -> bool {
-    // A background caller takes it as its next turn, between turns.
-    if crate::background::has(caller) {
-        return crate::activity::turn_state(caller).is_some_and(|t| t.turn == crate::activity::Turn::Idle);
-    }
-    pty.alive(caller)
-        && crate::activity::turn_state(caller).is_some_and(|t| t.turn == crate::activity::Turn::Idle)
-        && !still_starting(pty, caller)
-        && pty.typed_ago_ms(caller).is_none_or(|ms| ms >= TYPING_QUIET_MS)
-        && drawn_for_notice(pty, caller)
+    notice_readiness(pty, caller) == Readiness::Ready
 }
 
 /// Codex can hide the composer behind an overlay at any age. Claude Code
 /// can keep its cursor hidden even at the prompt, so for it the startup
 /// check ends after the first minute.
-fn drawn_for_notice(pty: &crate::pty::PtyManager, id: &str) -> bool {
+fn notice_readiness(pty: &crate::pty::PtyManager, id: &str) -> Readiness {
+    if crate::activity::turn_state(id).is_none_or(|t| t.turn != crate::activity::Turn::Idle) {
+        return Readiness::Wait;
+    }
+    if crate::background::has(id) {
+        return Readiness::Ready;
+    }
+    if !pty.alive(id) || still_starting(pty, id) || pty.typed_ago_ms(id).is_some_and(|ms| ms < TYPING_QUIET_MS) {
+        return Readiness::Wait;
+    }
     if pty.provider(id) == Some(Provider::Codex) {
-        return pty.can_type(id);
+        return if pty.can_type(id) { Readiness::Ready } else { Readiness::Held };
     }
     let long_up = pty.probe(id).is_none_or(|p| (now_ms() as u128).saturating_sub(p.spawned_at_ms) >= SESSION_RETURN_MS as u128);
-    long_up || pty.at_prompt(id) || pty.has_draft(id)
+    if long_up || pty.at_prompt(id) || pty.has_draft(id) {
+        Readiness::Ready
+    } else {
+        Readiness::Wait
+    }
 }
 
 /// Whether a caller told a session is not done yet may have that session's job
@@ -582,9 +592,10 @@ fn notify_once_since_start(
         let looks = idle_looks.entry(caller.clone()).or_default();
         // Or a lead kept up by its own background tasks, which takes the
         // notice on stdin then (background/events.rs `listening`).
-        let ready = ready_for_notice(pty, &caller) || crate::background::takes_notices(&caller);
+        let readiness = notice_readiness(pty, &caller);
+        let ready = readiness == Readiness::Ready || crate::background::takes_notices(&caller);
         *looks = if ready { *looks + 1 } else { 0 };
-        if *looks < NOTIFY_IDLE_LOOKS {
+        if *looks < NOTIFY_IDLE_LOOKS && readiness != Readiness::Held {
             observe_without_delivery(pty, &caller, &items, &mut work);
             continue;
         }
@@ -628,7 +639,7 @@ fn notify_once_since_start(
         let system_news = system_lines.into_iter().map(|(entry, _)| entry).collect();
         let spawn_lines = spawns.remove(&caller).unwrap_or_default();
         lines.extend(spawn_lines.iter().map(|(_, line)| line.clone()));
-        let refused = places.remove(&caller).filter(|_| can_take_refusal(pty, &caller));
+        let refused = places.remove(&caller).filter(|_| readiness == Readiness::Held || can_take_refusal(pty, &caller));
         let otherwise_owed = refused.is_some()
             && reg().lock().unwrap_or_else(|e| e.into_inner()).owed.iter().any(|((to, _), o)| *to == caller && o.active());
         let refusal_age = refused.as_ref().map(|p| p.since.elapsed().as_millis() as u64);
@@ -686,6 +697,12 @@ fn notify_once_since_start(
             continue;
         }
         if debts_moved(&caller, &settled) {
+            continue;
+        }
+        if readiness == Readiness::Held {
+            // Count only lines that would go in, not every helper still
+            // working. Leave the debts intact for the next look.
+            reg().lock().unwrap_or_else(|e| e.into_inner()).notices_held.insert(caller, lines.len());
             continue;
         }
         // The start gate closed (an update's stop, a power-off being
@@ -2072,6 +2089,31 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_codex_prompt_counts_waiting_lines_until_they_go_in() {
+        let caller = "codex-hidden-notices";
+        register(caller, Provider::Codex, ".", "acc", None, true, serde_json::json!({}));
+        let terminal = crate::pty::notice_terminal(caller, Provider::Codex, false);
+        terminal.show_output("\x1b[?25l");
+        let pty = crate::pty::manager();
+        assert!(!pty.has_draft(caller));
+        for (i, line) in ["First report", "Second report"].into_iter().enumerate() {
+            reg().lock().unwrap().news.push((caller.into(), line.into()));
+            tick_for_test(caller);
+            assert_eq!(crate::agents::held_count(caller), i + 1);
+        }
+        tick_for_test(caller);
+        assert_eq!(crate::agents::held_count(caller), 2);
+        assert!(terminal.input.try_recv().is_err());
+        terminal.show_output("\x1b[?25h");
+        tick_for_test(caller);
+        assert_eq!(crate::agents::held_count(caller), 0);
+        let text: String = terminal.input.try_iter().collect();
+        assert!(text.contains("First report") && text.contains("Second report"), "{text}");
+        forget(caller);
+        crate::activity::forget(caller);
+    }
+
+    #[test]
     fn a_restart_notice_and_its_rider_survive_a_draft_and_a_closed_write_gate() {
         let _alone = crate::agents::stops_for_test();
         let (caller, id) = ("resumed-draft-caller", "resumed-draft-helper");
@@ -2097,6 +2139,7 @@ mod tests {
         };
         assert!(pending());
         assert!(terminal.input.try_recv().is_err());
+        assert_eq!(crate::agents::held_count(caller), 2, "one restart report and its rider");
         terminal.show_output("\r\x1b[K› ");
         crate::starts::under_update_for_test(caller);
         run_between(caller, Box::new(|| crate::starts::set_update(true)));
