@@ -387,7 +387,7 @@ impl Sidebar {
             Some(r) => div().selector(|| "rename-input".into()).flex_1().min_w_0().child(Input::new(&r.input).h(u(18.))),
             None => div().flex_1().min_w_0().truncate().child(SharedString::from(chat.name.clone())),
         };
-        let draft = live.draft_tag();
+        let draft = live.row_draft_tag();
         let lines = chat_tip(chat, &live);
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let measure = {

@@ -179,13 +179,21 @@ impl Live {
             (true, 0) => Some("draft".into()),
             (true, n) => Some(format!("draft · {n}")),
             (false, 0) => None,
-            (false, n) if self.prompt_hidden => Some(format!("{n} · no prompt")),
             (false, n) => Some(format!("{n} held")),
         }
     }
 
+    fn waiting_for_prompt(&self) -> bool {
+        self.prompt_hidden && !self.draft && self.held > 0
+    }
+
+    /// The sidebar has room for the reason. The pane gives it in the balloon.
+    pub(crate) fn row_draft_tag(&self) -> Option<String> {
+        if self.waiting_for_prompt() { Some(format!("{} · no prompt", self.held)) } else { self.draft_tag() }
+    }
+
     pub(crate) fn draft_tip(&self) -> Vec<gpui::SharedString> {
-        if self.prompt_hidden && !self.draft && self.held > 0 {
+        if self.waiting_for_prompt() {
             return vec![
                 format!("{} held · prompt not visible", self.held).into(),
                 "Close the overlay or press Esc to return to the Codex prompt.".into(),
@@ -2788,8 +2796,9 @@ mod tests {
         assert_eq!(Live { draft: true, held: 2, ..Live::default() }.draft_tag().as_deref(), Some("draft · 2"));
         assert_eq!(Live { held: 1, ..Live::default() }.draft_tag().as_deref(), Some("1 held"));
         let hidden = Live { held: 2, prompt_hidden: true, ..Live::default() };
-        assert_eq!(hidden.draft_tag().as_deref(), Some("2 · no prompt"));
-        assert_eq!(Live { held: 0, ..hidden }.draft_tag(), None);
+        assert_eq!(hidden.row_draft_tag().as_deref(), Some("2 · no prompt"));
+        assert_eq!(hidden.draft_tag().as_deref(), Some("2 held"));
+        assert_eq!(Live { held: 0, ..hidden }.row_draft_tag(), None);
         assert_eq!(Live::default().draft_tag(), None);
     }
 }
