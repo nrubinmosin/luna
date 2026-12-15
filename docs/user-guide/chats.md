@@ -201,25 +201,27 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
 - Isolation runs `codex --worktree` (Codex 0.169.0): Codex checks the current commit out into
   `<account>/worktrees/<4 hex>/<repo>` on a detached HEAD. A resumed chat goes
   back into that checkout.
-- Luna approves eligible project hook declarations at the first start of a
-  Codex chat or helper under a Codex trusted root in Settings. Luna rechecks
-  eligibility at every launch. The first approvals limit what Luna can grant
-  across turns, resumes, and Luna restarts. These hooks can execute
-  commands outside Codex's sandbox, so choose roots whose projects you trust
-  to run code.
+- **Settings → Agents → Trust hooks in trusted Codex folders** is on by
+  default. When you start or resume a chat or helper, Luna approves new
+  and edited hooks in the project's `.codex/hooks.json` and
+  `.codex/config.toml` for that run. This applies to project layers Codex
+  loads in folders trusted by the account or under a trusted root in
+  Settings. Sending another turn to a helper starts a new process too.
+  **A hook an agent writes in a trusted folder can run outside Codex's
+  sandbox in the next session or on resume without asking you.** Luna
+  leaves user and plugin hooks to Codex.
 - When you start an isolated chat from a main checkout under a trusted
   root, Luna approves eligible hooks from that checkout. Codex can run
   them in the worktree it creates under the account, even outside the
   trusted root. A command that uses a relative path can run a different
   copy of a script there.
 - On resume, the requested folder must match the one saved by Codex.
-  An isolated chat can reuse its original approvals outside the roots
-  only in its saved worktree under that account, still registered to the
-  same main checkout under a trusted root. Only unchanged declarations
-  in trusted layers qualify. Older chats without a saved main checkout
-  identity need a new chat for this exception. Starting directly in an
-  existing worktree still requires both the working folder and the hook
-  source under trusted roots.
+  Linked worktrees use the main checkout's hook declarations. If the
+  account trusts that checkout, Codex can use its hooks in a registered
+  worktree. For trust granted only through Settings, both locations need
+  to be under trusted roots, except when an isolated chat resumes in its
+  saved worktree under that account, still registered to the same trusted
+  main checkout.
 - Codex can prompt for hook review in a chat. A helper skips
   untrusted hooks and its spawn result lists up to 64 of them as
   `skippedProjectHooks` with their event, command and `reason`. Long commands
@@ -233,12 +235,13 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
   Luna could not inspect a path, file or declaration. Later skips appear
   when `luna_session_get` includes `settings`. Luna leaves the account's
   saved decisions in place.
-- A new session can pick up added or edited hooks. When an existing session
-  inspects those declarations again, it reports them as skipped with the
-  reason `added after the session started` or `changed since the session
-  started`. Codex can keep a hook already loaded in memory. The declaration
-  hash covers its command text. The script that text invokes can change
-  independently.
+- Turn the switch off to restore the previous behavior. Under a trusted
+  root in Settings, Luna grants eligible hooks at the first launch and
+  keeps only matching original grants on resume. Later changes can show
+  as `added after the session started` or `changed since the session started`.
+  Elsewhere, Codex handles review. A running process can keep hooks in
+  memory. The declaration hash covers the command text, so a script it
+  invokes can change independently.
 - Luna's New Chat creates a new session and checks its hook declarations
   again. Codex's `/new` opens another thread inside the running process and
   keeps the pane's existing grant set.

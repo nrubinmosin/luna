@@ -100,7 +100,10 @@ impl Decisions {
 /// The trust decisions one layer's `[projects]` saves, each by its key as
 /// written: trusted or not. A file that does not read or parse saves none.
 fn projects_in(file: &Path) -> Vec<(String, bool)> {
-    let doc = config::read(file).unwrap_or_default();
+    projects(&config::read(file).unwrap_or_default())
+}
+
+pub(super) fn projects(doc: &toml_edit::DocumentMut) -> Vec<(String, bool)> {
     let Some(projects) = doc.get("projects").and_then(Item::as_table_like) else { return Vec::new() };
     projects
         .iter()

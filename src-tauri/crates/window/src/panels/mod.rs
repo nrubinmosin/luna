@@ -83,6 +83,8 @@ pub mod cmd {
     pub const HELPER_SETTINGS: &str = "helper_settings";
     pub const SET_MAX_HELPERS: &str = "set_max_helpers";
     pub const SET_DELEGATE_AUTO_COMPACT_TOKENS: &str = "set_delegate_auto_compact_tokens";
+    pub const TRUST_CODEX_HOOKS: &str = "trust_codex_hooks";
+    pub const SET_TRUST_CODEX_HOOKS: &str = "set_trust_codex_hooks";
     pub const CODEX_TRUSTED_ROOTS: &str = "codex_trusted_roots";
     pub const SET_CODEX_TRUSTED_ROOTS: &str = "set_codex_trusted_roots";
     /// `{}`: copy on select as Settings has it, `off`, `on` or
@@ -178,6 +180,8 @@ pub mod cmd {
         SET_DELEGATE_AUTO_COMPACT_TOKENS,
         CODEX_TRUSTED_ROOTS,
         SET_CODEX_TRUSTED_ROOTS,
+        TRUST_CODEX_HOOKS,
+        SET_TRUST_CODEX_HOOKS,
         COPY_ON_SELECT,
         SET_COPY_ON_SELECT,
         CLI_STATUS,

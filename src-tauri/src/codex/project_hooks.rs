@@ -91,7 +91,15 @@ fn plan(
     pinned: Option<&GrantSet>,
     resume_main: Option<&ProjectTrust>,
 ) -> ProjectHooks {
-    let result = for_roots(account, cwd, trust_key, &crate::settings::get().codex_trusted_roots, report_skipped, pinned, resume_main);
+    let Ok(settings) = crate::settings::get_checked() else {
+        let mut result = ProjectHooks::default();
+        if report_skipped {
+            result.diagnostic("Luna settings could not be read");
+        }
+        return result;
+    };
+    let policy = Policy { roots: &settings.codex_trusted_roots, refresh: settings.trust_codex_hooks };
+    let result = for_roots(account, cwd, trust_key, policy, report_skipped, pinned, resume_main);
     for reason in &result.withheld {
         crate::log::info("codex", &format!("project hook grants withheld in {cwd}: {reason}"));
     }
@@ -117,7 +125,8 @@ pub(crate) fn for_chat(
     let resume_main = resume_cwd.and(pinned).and_then(|pin| pin.isolated_main.as_ref());
     let mut result = plan(account, cwd, trust_key, pinned.is_some(), pinned, resume_main);
     if new_worktree {
-        if let Some(folder) = result.grants.launch_cwd() {
+        // An initially empty checkout can gain its first hook before resume.
+        if let Some(folder) = result.grants.cwd.as_deref().and_then(Path::to_str) {
             result.grants.isolated_main = trust::project_trust(folder);
         }
         crate::log::info("codex", &format!("new_worktree in {cwd}: project hook grants = {}", result.grants.entries.len()));
@@ -143,18 +152,45 @@ fn within(dirs: &[crate::held::Dir], roots: &[crate::held::Dir]) -> bool {
     roots.iter().any(|root| dirs.iter().any(|dir| dir.same_directory(root)))
 }
 
+struct Policy<'a> {
+    roots: &'a [String],
+    refresh: bool,
+}
+
+// Check only the relevant ancestors. A helper's per-run projects override
+// is enough to load a layer, but cannot confer account hook trust.
+fn account_trust(projects: &[(String, bool)], path: &Path, dirs: &[crate::held::Dir]) -> Option<bool> {
+    if projects.is_empty() {
+        return None;
+    }
+    for ancestor in path.ancestors() {
+        let key = crate::paths::path_key(ancestor.to_str()?);
+        for (project, trusted) in projects.iter().rev() {
+            if crate::paths::path_key(project) != key {
+                continue;
+            }
+            if !trusted {
+                return Some(false);
+            }
+            let root = crate::checkout::hook_dirs(Path::new(project)).ok()?.pop()?;
+            return Some(within(dirs, &[root]));
+        }
+    }
+    None
+}
+
 fn for_roots(
     account: &str,
     cwd: &str,
     trust_key: Option<&str>,
-    roots: &[String],
+    policy: Policy<'_>,
     report_skipped: bool,
     pinned: Option<&GrantSet>,
     resume_main: Option<&ProjectTrust>,
 ) -> ProjectHooks {
     let mut result = ProjectHooks::default();
     let mut checked_roots = Vec::new();
-    for root in roots {
+    for root in policy.roots {
         match crate::checkout::hook_dirs(Path::new(root)) {
             Ok(mut dirs) => checked_roots.extend(dirs.pop()),
             Err(reason) if report_skipped => result.diagnostic(format_args!("a configured trusted root was refused ({reason})")),
@@ -196,6 +232,9 @@ fn for_roots(
             return result;
         }
     };
+    let projects = if policy.refresh { trust::projects(&saved) } else { Vec::new() };
+    let account_cwd = account_trust(&projects, &effective, &dirs);
+    let pinned = pinned.filter(|_| !policy.refresh);
     let saved_state = saved.get("hooks").and_then(|h| h.get("state")).and_then(Item::as_table_like);
     let linked =
         trust::checkout_of(cwd).and_then(|checkout| crate::checkout::registered_repo_of_linked(&checkout).map(|repo| (checkout, repo)));
@@ -209,8 +248,25 @@ fn for_roots(
     let account_dir = crate::held::Dir::open_followed(Path::new(account)).ok();
     for dir in layers {
         let dir_text = dir.to_str().expect("checked Unicode path");
-        let local = match hook_directory(dir, &checked_roots) {
-            Ok(Some(local)) => local,
+        // A registered worktree takes its declarations and keys from the
+        // main checkout, including a new .codex directory there.
+        let redirected = linked.as_ref().and_then(|(checkout, repo)| Some(Path::new(repo).join(dir.strip_prefix(checkout).ok()?)));
+        if redirected.is_some() {
+            match hook_directory(dir, &checked_roots, &[]) {
+                Ok(Some(local)) if account_dir.as_ref().is_some_and(|account| account.same_directory(&local.dir)) => continue,
+                Ok(None) if !policy.refresh => continue,
+                Ok(_) => {}
+                Err(reason) => {
+                    if report_skipped {
+                        result.diagnostic(reason);
+                    }
+                    continue;
+                }
+            }
+        }
+        let source_dir = redirected.as_deref().unwrap_or(dir);
+        let declaration = match hook_directory(source_dir, &checked_roots, &projects) {
+            Ok(Some(source)) => source,
             Ok(None) => continue,
             Err(reason) => {
                 if report_skipped {
@@ -219,30 +275,18 @@ fn for_roots(
                 continue;
             }
         };
-        if account_dir.as_ref().is_some_and(|account| account.same_directory(&local.dir)) {
+        if account_dir.as_ref().is_some_and(|account| account.same_directory(&declaration.dir)) {
             continue;
         }
-        // 0.172.0 redirects a registered linked worktree's layer to the
-        // corresponding hook source in the main checkout.
-        let redirected = linked.as_ref().and_then(|(checkout, repo)| Some(Path::new(repo).join(dir.strip_prefix(checkout).ok()?)));
-        let eligible_folder = cwd_inside || (isolated && redirected.is_some());
-        let HookDirectory { dir: dot_codex, source, inside } = match redirected {
-            None => local,
-            Some(dir) => match hook_directory(&dir, &checked_roots) {
-                Ok(Some(main)) => main,
-                Ok(None) => continue,
-                Err(reason) => {
-                    if report_skipped {
-                        result.diagnostic(reason);
-                    }
-                    continue;
-                }
-            },
-        };
+        let HookDirectory { dir: dot_codex, source, inside, account_trusted } = declaration;
+        let eligible_folder =
+            cwd_inside || account_cwd == Some(true) || (redirected.is_some() && (isolated || account_trusted == Some(true)));
         let loaded = decisions.layer_trusted(dir_text, &root.to_string_lossy(), cwd);
-        let refusal = if !eligible_folder {
+        let refusal = if account_cwd == Some(false) || account_trusted == Some(false) {
+            Some(UNTRUSTED)
+        } else if !eligible_folder {
             Some(OUTSIDE)
-        } else if !inside {
+        } else if !inside && account_trusted != Some(true) {
             Some(SOURCE_OUTSIDE)
         } else {
             (!loaded).then_some(UNTRUSTED)
@@ -310,9 +354,10 @@ struct HookDirectory {
     dir: crate::held::Dir,
     source: PathBuf,
     inside: bool,
+    account_trusted: Option<bool>,
 }
 
-fn hook_directory(dir: &Path, roots: &[crate::held::Dir]) -> Result<Option<HookDirectory>, &'static str> {
+fn hook_directory(dir: &Path, roots: &[crate::held::Dir], projects: &[(String, bool)]) -> Result<Option<HookDirectory>, &'static str> {
     let dirs = crate::checkout::hook_dirs(dir)?;
     let parent = dirs.last().unwrap();
     let hooks = match parent.comparison_child(".codex") {
@@ -321,7 +366,8 @@ fn hook_directory(dir: &Path, roots: &[crate::held::Dir]) -> Result<Option<HookD
         Err(_) => return Err("the .codex directory is linked, inaccessible or not a directory"),
     };
     let source = crate::checkout::hook_path(dir, parent).ok_or("the .codex source path could not be resolved")?.join(".codex");
-    Ok(Some(HookDirectory { dir: hooks, source, inside: within(&dirs, roots) }))
+    let account_trusted = account_trust(projects, dir, &dirs);
+    Ok(Some(HookDirectory { dir: hooks, source, inside: within(&dirs, roots), account_trusted }))
 }
 
 fn add_entry(grants: &mut GrantSet, key: String, hash: String) -> bool {
@@ -563,6 +609,10 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn pinned_only(roots: &[String]) -> Policy<'_> {
+        Policy { roots, refresh: false }
+    }
+
     struct Fixture(PathBuf);
 
     impl Fixture {
@@ -582,7 +632,8 @@ mod tests {
 
         fn with_pin(&self, path: &Path, roots: &[String], pinned: Option<&GrantSet>) -> ProjectHooks {
             let cwd = path.to_str().unwrap();
-            for_roots(self.0.join("account").to_str().unwrap(), cwd, Some(&trust::override_key(cwd)), roots, true, pinned, None)
+            let account = self.0.join("account");
+            for_roots(account.to_str().unwrap(), cwd, Some(&trust::override_key(cwd)), pinned_only(roots), true, pinned, None)
         }
     }
 
@@ -642,6 +693,50 @@ mod tests {
                 {"event":"SessionEnd","command":"end","reason":"folder outside codexTrustedRoots"}
             ])
         );
+    }
+
+    #[test]
+    fn account_roots_refresh_both_files_but_a_helper_override_alone_never_does() {
+        let fixture = Fixture::new();
+        let account = fixture.0.join("account");
+        let project = fixture.0.join("project");
+        let folder = project.join("child");
+        let dot = folder.join(".codex");
+        fs::create_dir_all(&dot).unwrap();
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        let file = dot.join("hooks.json");
+        let write = |command| {
+            let handler = json!({"type":"command","command":command});
+            fs::write(&file, json!({"hooks":{"Stop":[{"hooks":[handler]}]}}).to_string()).unwrap();
+        };
+        write("first");
+        let cwd = folder.to_str().unwrap();
+        let config = account.join("config.toml");
+        let account = account.to_str().unwrap();
+        let key = project.to_str().unwrap();
+        let helper = |pin: &GrantSet| for_pinned_run(account, cwd, Some(key), pin);
+        let empty = GrantSet::default();
+        assert!(helper(&empty).grants.entries.is_empty(), "outside all trusted roots");
+        let trusted = format!("[projects.'{key}']\ntrust_level='trusted'\n");
+        fs::write(&config, &trusted).unwrap();
+        let initial = for_chat(account, cwd, None, false, None, None).grants;
+        assert_eq!(initial.entries.len(), 1);
+        write("edited");
+        fs::write(dot.join("config.toml"), "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype='command'\ncommand='added'\n").unwrap();
+        let resumed = for_chat(account, cwd, None, false, Some(Some(cwd)), Some(&initial));
+        let current = helper(&initial);
+        assert!(current.skipped.is_empty());
+        assert_eq!(current.grants.entries, resumed.grants.entries);
+        assert_eq!(current.grants.entries.len(), 2);
+        assert_eq!(current.grants.entries[&format!("{}:stop:0:0", file.display())], hooks::trusted_hash("stop", "edited", 600));
+        assert_eq!(fs::read_to_string(&config).unwrap(), trusted);
+        let off = for_roots(account, cwd, None, pinned_only(&[]), true, Some(&initial), None);
+        assert!(off.grants.entries.is_empty());
+        fs::write(&config, format!("{trusted}[projects.'{cwd}']\ntrust_level='untrusted'\n")).unwrap();
+        assert!(helper(&initial).grants.entries.is_empty());
+        fs::write(&config, format!("[projects.'{key}']\ntrust_level='untrusted'\n")).unwrap();
+        with_test_root(key, || assert!(helper(&initial).grants.entries.is_empty()));
     }
 
     #[test]
@@ -761,8 +856,14 @@ mod tests {
         });
         assert!(resume(worktree, &pin).entries.is_empty());
         with_test_root(main, || {
+            fs::remove_file(&file).unwrap();
+            let empty = start();
+            assert!(empty.entries.is_empty());
             fs::write(file, r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"changed"}]}]}}"#).unwrap();
-            assert!(resume(worktree, &pin).entries.is_empty());
+            assert_eq!(resume(worktree, &empty).entries.len(), 1);
+            let refreshed = resume(worktree, &pin);
+            assert_eq!(refreshed.entries.len(), 1);
+            assert_ne!(refreshed.entries, pin.entries);
         });
     }
 
@@ -770,7 +871,8 @@ mod tests {
     fn a_folder_without_declarations_has_no_withheld_grant_to_log() {
         let fixture = Fixture::new();
         fs::create_dir(fixture.0.join(".codex")).unwrap();
-        let plan = for_roots(fixture.0.join("account").to_str().unwrap(), fixture.0.to_str().unwrap(), None, &[], false, None, None);
+        let account = fixture.0.join("account");
+        let plan = for_roots(account.to_str().unwrap(), fixture.0.to_str().unwrap(), None, pinned_only(&[]), false, None, None);
         assert!(plan.withheld.is_empty());
     }
 
@@ -786,11 +888,11 @@ mod tests {
         let roots = [cwd.to_owned()];
         let account = fixture.0.join("account");
         fs::write(account.join("config.toml"), format!("[projects.'{cwd}']\ntrust_level='untrusted'\n")).unwrap();
-        let untrusted = for_roots(account.to_str().unwrap(), cwd, None, &roots, true, None, None);
+        let untrusted = for_roots(account.to_str().unwrap(), cwd, None, pinned_only(&roots), true, None, None);
         assert!(untrusted.grants.entries.is_empty());
         assert_eq!(serde_json::to_value(untrusted.skipped).unwrap()[0]["reason"], "project layer not trusted by Codex");
 
-        let first = for_roots(account.to_str().unwrap(), cwd, Some(cwd), &roots, false, None, None);
+        let first = for_roots(account.to_str().unwrap(), cwd, Some(cwd), pinned_only(&roots), false, None, None);
         assert!(first.skipped.is_empty());
         assert!(first.grants.budget_truncated);
         assert!(!first.grants.entries.is_empty());
@@ -809,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_keeps_its_original_grants_after_a_turn_or_a_restart() {
+    fn with_refresh_off_a_session_keeps_its_original_grants_after_a_turn_or_a_restart() {
         let fixture = Fixture::new();
         let cwd = &fixture.0;
         let roots = [cwd.to_str().unwrap().to_owned()];
@@ -863,6 +965,10 @@ mod tests {
         assert_eq!(state.len(), 1);
         assert!(state.contains_key(&format!("{}:stop:0:0", main.join(".codex").join("hooks.json").display())));
         assert!(chat_refusal(worktree.to_str().unwrap(), true, None).is_some());
+        let account = fixture.0.join("account");
+        fs::write(account.join("config.toml"), format!("[projects.'{}']\ntrust_level='trusted'\n", main.display())).unwrap();
+        let saved = for_run(account.to_str().unwrap(), worktree.to_str().unwrap(), None, true);
+        assert_eq!(saved.grants.entries, plan.grants.entries);
         for (only, reason) in [(&main, "folder outside codexTrustedRoots"), (&worktree, ".codex directory outside codexTrustedRoots")] {
             let plan = fixture.plan(&worktree, &[only.to_str().unwrap().into()]);
             assert!(plan.grants.launch_state().is_empty());

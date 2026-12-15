@@ -774,24 +774,6 @@ fn codex_project_hooks_run_in_a_chat_and_helper() {
         doc.get("hooks").and_then(|hooks| hooks.get("state")).map(ToString::to_string)
     };
     let before = state();
-    crate::runtime::block_on(crate::pty::ensure_codex_session(
-        id.clone(),
-        launch_folder.clone(),
-        account,
-        Some("gpt-5.5".into()),
-        "low".into(),
-        "never".into(),
-        "read-only".into(),
-        Some(false),
-        None,
-        false,
-        Some(false),
-        None,
-        None,
-        None,
-        None,
-    ))
-    .expect("starting the chat");
     let pty = crate::pty::manager();
     let wait_in_chat = |what, until: &dyn Fn() -> bool| {
         let deadline = Instant::now() + time_box();
@@ -800,47 +782,84 @@ fn codex_project_hooks_run_in_a_chat_and_helper() {
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    wait_in_chat("the Codex composer", &|| pty.composer(&id).is_some());
-    let typing = crate::power::typing().expect("typing into the test chat");
-    pty.paste_in(&id, "Say hello.", &typing).unwrap();
-    let prompt_visible = || pty.composer(&id).is_some_and(|c| c.text.contains("Say hello."));
-    wait_in_chat("the typed prompt", &prompt_visible);
-    std::thread::sleep(Duration::from_millis(400));
-    pty.write_in(&id, b"\r", &typing).unwrap();
-    drop(typing);
-    std::thread::sleep(Duration::from_secs(3));
-    if prompt_visible() {
-        pty.write(&id, b"\r").unwrap();
-    }
+    let chat_turn = |resume| {
+        crate::runtime::block_on(crate::pty::ensure_codex_session(
+            id.clone(),
+            launch_folder.clone(),
+            account.clone(),
+            std::env::var("LUNA_LIVE_CODEX_MODEL").ok(),
+            "low".into(),
+            "never".into(),
+            "read-only".into(),
+            Some(false),
+            resume,
+            false,
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .expect("starting the chat");
+        wait_in_chat("the Codex composer", &|| pty.composer(&id).is_some());
+        let typing = crate::power::typing().expect("typing into the test chat");
+        pty.paste_in(&id, "Say hello.", &typing).unwrap();
+        let prompt_visible = || pty.composer(&id).is_some_and(|c| c.text.contains("Say hello."));
+        wait_in_chat("the typed prompt", &prompt_visible);
+        std::thread::sleep(Duration::from_millis(400));
+        pty.write_in(&id, b"\r", &typing).unwrap();
+        drop(typing);
+        std::thread::sleep(Duration::from_secs(3));
+        if prompt_visible() {
+            pty.write(&id, b"\r").unwrap();
+        }
+    };
+    chat_turn(None);
     wait_in_chat("the chat's project hook marker", &|| marker.is_file());
-    eprintln!("The aliased Codex chat created the initial project's hook marker");
-    assert!(pty.alive(&id));
-    write_hooks(&["edited-project-hook-marker"]);
-    pty.delete(&id);
+    // The title can carry only a prefix. Resume by the rollout's full ID.
+    let current_thread = || {
+        let p = pty.probe(&id)?;
+        crate::codex::session::current_thread_id(&crate::codex::session::Live {
+            chat_id: &id,
+            cwd: &p.cwd,
+            spawned_at_ms: p.spawned_at_ms,
+            resume: p.resume.as_deref(),
+            account_path: &p.account_path,
+        })
+    };
+    wait_in_chat("the saved thread", &|| current_thread().is_some());
+    let chat_thread = current_thread().unwrap();
+    crate::runtime::block_on(crate::pty::kill_session(id.clone())).unwrap();
     std::fs::remove_file(&marker).unwrap();
-    let helper = spawn_in(&live, launch_folder.clone(), json!({"approval":"never"}), "Say hello.");
-    wait_for("the helper's edited project hook marker", || edited_marker.is_file());
+    write_hooks(&["edited-project-hook-marker", "late-project-hook-marker"]);
+    chat_turn(Some(chat_thread.clone()));
+    wait_in_chat("the edited and added chat hooks", &|| edited_marker.is_file() && late_marker.is_file());
+    assert_eq!(current_thread(), Some(chat_thread));
     assert!(!marker.exists());
-    eprintln!("A new Codex helper created the marker from the edited declaration");
+    eprintln!("The same Codex chat ran the edited and added hooks on resume");
+    pty.delete(&id);
+    std::fs::remove_file(&edited_marker).unwrap();
+    std::fs::remove_file(&late_marker).unwrap();
+    write_hooks(&["project-hook-marker"]);
+    let helper = spawn_in(&live, launch_folder, json!({"approval":"never"}), "Say hello.");
+    assert!(helper.result.get("skippedProjectHooks").is_none());
+    wait_for("the helper's project hook marker", || marker.is_file());
     // The marker comes before any model reply. Stop the turn so the test can
     // resume the thread even when its model endpoint is unreachable.
     crate::agents::kill(&helper.caller, &helper.id).expect("finish the first turn after its marker");
     turns_ended(&helper.id, 1);
     let thread = crate::background::session_id(&helper.id).expect("the first turn opened a thread");
     write_hooks(&["edited-project-hook-marker", "late-project-hook-marker"]);
-    std::fs::remove_file(&edited_marker).unwrap();
+    std::fs::remove_file(&marker).unwrap();
     crate::background::send(&helper.id, "Say hello again.", Some(&helper.caller)).expect("the second turn");
-    wait_for("the retained hook on resume", || edited_marker.is_file());
+    wait_for("the edited and added helper hooks", || edited_marker.is_file() && late_marker.is_file());
     assert_eq!(crate::background::session_id(&helper.id), Some(thread), "the next process resumed the same thread");
     let resumed = crate::agents::session_get(&helper.caller, &helper.id, false, &["settings".into()]).unwrap();
-    let skips = resumed["settings"]["skippedProjectHooks"].as_array().unwrap();
-    assert!(skips.iter().any(|hook| hook["event"] == "UserPromptSubmit" && hook["reason"] == "added after the session started"));
+    assert!(resumed["settings"].get("skippedProjectHooks").is_none());
     crate::agents::kill(&helper.caller, &helper.id).expect("finish the second turn after its marker");
     turns_ended(&helper.id, 2);
-    assert!(!late_marker.exists(), "the resumed helper did not trust the added declaration");
-    let _fresh = spawn_in(&live, launch_folder, json!({"approval":"never"}), "Say hello in a new conversation.");
-    wait_for("the fresh session's late project hook marker", || late_marker.is_file());
-    eprintln!("The second turn on the same Codex thread skipped the added hook, and a fresh helper ran it");
+    assert!(!marker.exists());
+    eprintln!("The same Codex helper ran the edited and added hooks on resume");
     assert_eq!(before, state(), "per-run trust did not change hooks.state in config.toml");
 }
 
