@@ -217,6 +217,13 @@ impl Host for NativeHost {
         environments::pending_removal(&self.binding())
     }
 
+    #[cfg(luna_test)]
+    fn test_tray_quit(&self) {
+        if self.guest.is_none() {
+            desktop::quit();
+        }
+    }
+
     fn offers_environments(&self) -> bool {
         environments::enabled()
     }
@@ -836,6 +843,16 @@ fn state_writer() -> &'static Arc<Writer<Save>> {
 const CHATS_DRAIN: Duration = Duration::from_secs(2);
 const OTHERS_DRAIN: Duration = Duration::from_secs(2);
 
+pub(crate) fn quit_names() -> Vec<String> {
+    environments::quit_names()
+}
+
+/// The last flush, on the explicit Quit connection once admission is
+/// closed. There is also a best-effort drain for a missing native core.
+pub(crate) fn flush_for_quit() -> bool {
+    drain_writers(CHATS_DRAIN, OTHERS_DRAIN).is_ok()
+}
+
 /// Writes what the host holds of the window's: the chat list first, then the
 /// theme, the window's place, the preferences and the editors' drafts
 /// together, each given `others` (so the whole takes `chats + others` at
@@ -969,7 +986,7 @@ pub(crate) fn run() -> Result<(), String> {
                 crate::lifecycle::exiting("the window's app quit; the core and its sessions stay");
             }
             desktop::stop();
-            environments::close_guests();
+            let guests = environments::close_guests();
             // A quit from the window or the tray waited for the chat list
             // (`flush_window_state`), or the person chose to quit without
             // it; the session's end drained every writer in its hook. Either
@@ -993,7 +1010,7 @@ pub(crate) fn run() -> Result<(), String> {
             // Only now, the list written: the core shut down (Quit), the
             // new window started (Restart window).
             if let Some((way, leaving)) = way {
-                desktop::finish(way, leaving);
+                desktop::finish(way, leaving, guests);
             }
             crate::emit::stop();
             crate::power::clear();
@@ -1084,9 +1101,10 @@ mod tests {
 
     #[test]
     fn generic_dispatch_refuses_the_coordinator_even_on_this_pc() {
-        let cmd = "coordinate_environment";
-        assert!(corecmd::lane(cmd).is_none());
-        assert!(dispatch(cmd, json!({"op":"List"})).unwrap_err().contains("no command"));
+        for cmd in ["coordinate_environment", "quit_all"] {
+            assert!(corecmd::lane(cmd).is_none());
+            assert!(dispatch(cmd, json!({"op":"List"})).unwrap_err().contains("no command"));
+        }
     }
 
     #[test]

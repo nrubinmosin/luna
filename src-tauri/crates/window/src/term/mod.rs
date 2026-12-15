@@ -981,8 +981,23 @@ impl TermPane {
     /// `pty://input-refused` for this session: keys it did not take were not
     /// typed, and a keystroke's error comes back to nobody, so the pane says
     /// it, as the page does.
-    pub(crate) fn on_refused(&mut self, waiting_kb: u64, cx: &mut Context<Self>) {
-        let said = format!("[keys not delivered: the session is not taking input, {waiting_kb} KB waiting]");
+    pub(crate) fn on_refused(
+        &mut self,
+        waiting_kb: u64,
+        closing: bool,
+        power_canceled: bool,
+        power_committed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let said = if power_committed {
+            "[The PC is shutting down. Keys were not delivered.]".to_owned()
+        } else if power_canceled {
+            "[Power-off cancellation requested by input. Type again.]".to_owned()
+        } else if closing {
+            "[Session closing. Keys were not delivered.]".to_owned()
+        } else {
+            format!("[keys not delivered: the session is not taking input, {waiting_kb} KB waiting]")
+        };
         self.parser.notice(&format!("\r\n\x1b[31m{said}\x1b[0m\r\n"));
         cx.notify();
     }

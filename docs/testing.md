@@ -195,6 +195,10 @@ opens a third pane on This PC beside both guest chats. After the native
 fake exits the guests must keep their identities, accept further input
 and retain their seeded markers in scrollback outside the viewport. The
 independent guest control relay keeps its PID throughout.
+A disposable MCP dev caller must get a dry-run acknowledgment from
+the test build before it can request a six-hour rule. The test checks a
+busy guest session in the reply and disarms in the cleanup block. The test
+build never sends a power action to the OS.
 Both headless helpers finish once. Active work prevents an image update.
 After clean exits, update preserves the volume, both account
 sentinels, the repository and bind result. The test checks guest settings
@@ -204,7 +208,10 @@ to wind down and verifies that retries leave it down. It then inspects
 and stops the coreless replacement before starting it and attaching again.
 With This PC focused, Settings stops and starts the guest. The test checks
 that the visible Codex pane resumes, exits it, stops the guest again and
-confirms removal of the disposable environment. The test checks Docker
+starts it once more. With fake
+sessions on both targets, tray Quit must leave the container running
+and both sessions gone. A fresh coordinator must honor the guest's
+orderly Quit before Settings stops and removes the environment. The test checks Docker
 state at each step and verifies that the registry entry, host chat list,
 management container and volume are gone.
 

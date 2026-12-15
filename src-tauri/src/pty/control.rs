@@ -25,10 +25,23 @@ use std::sync::Arc;
 /// before.
 pub fn write_session(id: String, data: String, reply: Option<bool>) -> Result<(), String> {
     let reply = reply == Some(true) && terminal_reply(&data);
-    // A person at the keys is activity before the key lands: an Enter that
-    // starts a turn after a power-off's fresh read moves the stamp it is
-    // decided by (power/ `barrier`). Never refused: a person is not. The
-    // terminal's own answer is not a person.
+    // A terminal query response is not a keystroke. A guest cannot send
+    // input through a closing lease, even while another guest replies.
+    #[cfg(target_os = "linux")]
+    let _admitted = if !reply && crate::core_volume::root().is_some() {
+        match crate::power::guest_input() {
+            Ok(held) => Some(held),
+            Err((canceled, committed)) => {
+                crate::emit::to_ui(
+                    "pty://input-refused",
+                    serde_json::json!({"id":id,"powerCanceled":canceled,"powerCommitted":committed,"closing":true}),
+                );
+                return Err("Guest input refused during power closure.".into());
+            }
+        }
+    } else {
+        None
+    };
     if !reply && typed_by_person(&data) {
         crate::activity::touch();
     }

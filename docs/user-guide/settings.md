@@ -43,7 +43,9 @@ Control errors and recovery steps appear under the affected environment.
 
 When Luna starts, it checks running containers and starts missing guest
 cores so helpers can resume. A guest that exits normally stays down until
-needed or until the next time the native Luna core starts. After an
+needed or until the next time the native Luna core starts. After tray
+**Quit**, even a fresh Luna waits until you choose **Attach** or **Start**
+for a guest that confirmed its exit. After an
 unexpected loss Luna tries one recovery start. Choose **Attach** to try
 again. Luna connects to a replacement container automatically.
 

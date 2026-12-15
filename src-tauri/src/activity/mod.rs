@@ -316,6 +316,11 @@ pub struct Summary {
     #[serde(skip)]
     pub last_activity: Option<std::time::Instant>,
     pub sessions: Vec<SessionLife>,
+    pub remote: Vec<crate::power::Holder>,
+    #[serde(skip)]
+    pub(crate) read_at: Option<std::time::Instant>,
+    #[serde(skip)]
+    pub(crate) stamp: u64,
 }
 
 impl Summary {
@@ -329,6 +334,9 @@ impl Summary {
             stalled: sessions.iter().filter(|s| s.stalled.is_some()).count(),
             idle_since_ms: (busy == 0).then(|| now_ms().saturating_sub(last_activity.elapsed().as_millis() as u64)),
             last_activity: Some(last_activity),
+            read_at: Some(std::time::Instant::now()),
+            remote: Vec::new(),
+            stamp: 0,
             sessions,
         }
     }
@@ -695,6 +703,7 @@ pub fn touch() {
 /// Activity now, under the lock.
 fn stamp(st: &mut State) {
     let now = std::time::Instant::now();
+    st.summary.stamp = st.summary.stamp.wrapping_add(1);
     st.last_activity = now;
     st.summary.idle_since_ms = None;
     st.summary.last_activity = Some(now);

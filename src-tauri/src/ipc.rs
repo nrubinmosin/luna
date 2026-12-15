@@ -29,6 +29,11 @@ pub const EVENT: u8 = 3;
 /// Window → core, never answered: keystrokes and resizes, which must reach
 /// the session in the order they were made and are worth nothing late.
 pub const SEND: u8 = 5;
+/// Acknowledgment only on the dedicated tray Quit connection, after
+/// the native core has frozen new work. Never an ordinary request.
+pub(crate) const QUIT_FLUSHED: u8 = 11;
+pub(crate) const QUIT_ROLE: &str = "ui-quit";
+pub(crate) const LOCAL_QUIT_ONLY: &str = "Only local shutdown is available on this connection.";
 
 #[derive(Serialize, Deserialize)]
 pub struct Req {

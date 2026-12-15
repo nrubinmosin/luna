@@ -347,6 +347,12 @@ pub(crate) struct InputRefused {
     pub(crate) id: String,
     #[serde(default)]
     waiting_kb: u64,
+    #[serde(default)]
+    power_canceled: bool,
+    #[serde(default)]
+    power_committed: bool,
+    #[serde(default)]
+    closing: bool,
 }
 
 /// An event from the host, into the model or the panes it is about, or to
@@ -394,7 +400,9 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
         event::PTY_INPUT_REFUSED => match serde_json::from_value::<InputRefused>(payload) {
             Ok(refused) => {
                 for pane in models.panes_of(&refused.id, cx) {
-                    pane.update(cx, |p, cx| p.on_refused(refused.waiting_kb, cx));
+                    pane.update(cx, |p, cx| {
+                        p.on_refused(refused.waiting_kb, refused.closing, refused.power_canceled, refused.power_committed, cx)
+                    });
                 }
             }
             Err(e) => log::warn!("{name}: {e}"),

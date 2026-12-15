@@ -192,6 +192,9 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
         false
     }
 
+    #[cfg(luna_test)]
+    fn test_tray_quit(&self) {}
+
     /// A command answered off the window's thread: the future resolves when
     /// the answer is there, and the window waits for it on a task, never on
     /// its thread.

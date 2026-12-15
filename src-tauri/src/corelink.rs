@@ -821,9 +821,91 @@ fn stop_if_left_only<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid
 /// to `pty::REMOVAL_WAIT` (coreproc.rs `see_removals_out`), and is waited
 /// for as long: killed at `STOP_WAIT`, it would take the removal with it, half
 /// done. It says so as it answers, and again as it begins to wait.
-fn stop_as<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid: u32, args: Value) -> bool {
-    let _ = ipc::send(&mut stream, ipc::REQ, &Req { id: 2, cmd: "shutdown".into(), args });
-    let mut deadline = std::time::Instant::now() + STOP_WAIT;
+fn stop_as<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid: u32, args: Value) -> bool {
+    let mut stream = stream;
+    if ipc::send(&mut stream, ipc::REQ, &Req { id: 2, cmd: "shutdown".into(), args }).is_err() {
+        return false;
+    }
+    wait_for_stop(stream, pid, STOP_WAIT)
+}
+
+fn quit_notice(body: String) {
+    crate::log::warn("quit", &body);
+    let _ = crate::desktop::notify::show(crate::desktop::notify::Notice {
+        title: "Luna could not confirm Quit".into(),
+        body,
+        ..Default::default()
+    });
+}
+
+fn unconfirmed(names: &[String], local: bool, why: &str) -> String {
+    let pc = if local { "This PC stopped." } else { "This PC sessions may still be running." };
+    let guests =
+        if names.is_empty() { "Guest stops unconfirmed.".into() } else { format!("Guest stops unconfirmed for {}.", names.join(", ")) };
+    format!("{pc} {guests} {why}")
+}
+
+// A flush request, and only that request, means this core accepted Quit.
+// Retry the pre-admission refusal without consuming the shutdown grace.
+fn request_quit<S: Read + Write + crate::endpoint::Timeouts>(
+    stream: &mut S,
+    args: Value,
+    within: Duration,
+) -> io::Result<Result<(), String>> {
+    let req = Req { id: 2, cmd: "quit_all".into(), args };
+    let until = std::time::Instant::now() + within;
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_write_timeout(Some(left))?;
+        ipc::send(stream, ipc::REQ, &req)?;
+        stream.set_read_timeout(Some(until.saturating_duration_since(std::time::Instant::now())))?;
+        let res: Res = ipc::recv(stream, ipc::RES)?;
+        if res.id != req.id {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if let Some(why) = res.err {
+            let pause = Duration::from_millis(100);
+            if why == ipc::LOCAL_QUIT_ONLY || until.saturating_duration_since(std::time::Instant::now()) <= pause {
+                return Ok(Err(why));
+            }
+            std::thread::sleep(pause);
+        } else if res.ok.is_some_and(|v| v["flush"] == true) {
+            return Ok(Ok(()));
+        } else {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+}
+
+fn quit_with_guests<S: Read + Write + crate::endpoint::Timeouts>(
+    mut stream: S,
+    pid: u32,
+    args: Value,
+    within: Duration,
+    reconnect: impl FnOnce() -> bool,
+) -> Result<bool, (bool, String)> {
+    match request_quit(&mut stream, args, within) {
+        Ok(Ok(())) => {
+            let written = crate::native::flush_for_quit();
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = ipc::send(&mut stream, ipc::QUIT_FLUSHED, &written);
+            Ok(wait_for_stop(stream, pid, STOP_WAIT + Duration::from_secs(24)))
+        }
+        Ok(Err(why)) => Err((quit(stream, pid), why)),
+        Err(e) => {
+            // A timed-out read can have consumed part of a frame, or
+            // the next answer could be the late flush. Use a fresh ctl.
+            drop(stream);
+            Err((reconnect(), format!("No all-target acknowledgment. {e}")))
+        }
+    }
+}
+
+fn wait_for_stop<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid: u32, within: Duration) -> bool {
+    let mut deadline = std::time::Instant::now() + within;
     let gone = loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
@@ -835,6 +917,18 @@ fn stop_as<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid: u32,
                 if let Some(why) = res.err {
                     crate::log::info("core", &format!("the core (pid {pid}) would not stop: {why}"));
                     return false;
+                }
+                if let Some(lines) = res.ok.as_ref().and_then(|v| v.get("targets")).and_then(Value::as_array) {
+                    let mut missing = Vec::new();
+                    for line in lines.iter().filter_map(Value::as_str) {
+                        crate::log::info("quit", line);
+                        if line.ends_with("not confirmed") {
+                            missing.push(line);
+                        }
+                    }
+                    if !missing.is_empty() {
+                        quit_notice(missing.join("\n"));
+                    }
                 }
                 let removing = res.ok.as_ref().and_then(|ok| ok.get("removing")).and_then(Value::as_u64).unwrap_or(0);
                 if removing > 0 {
@@ -1192,6 +1286,16 @@ fn core_exe() -> Result<std::path::PathBuf, String> {
 /// coreproc.rs `requests`), saying whether no core runs now: the window
 /// goes on either way, `--stop-core` says so in its exit code.
 pub fn shut_down() -> bool {
+    stop_native(None)
+}
+
+/// Only the window's explicit Quit ends guest work. A core restart,
+/// automatic replacement and --stop-core retain the local stop protocol.
+pub(crate) fn quit_all(guests: Vec<crate::environments::EnvironmentId>) -> bool {
+    stop_native(Some(guests))
+}
+
+fn stop_native(all: Option<Vec<crate::environments::EnvironmentId>>) -> bool {
     // The connection in use is about to end on purpose: not news for the log
     // or the page, and not one for a way back (`rejoin`) to make current again.
     {
@@ -1203,11 +1307,33 @@ pub fn shut_down() -> bool {
     // processes alone (and an administrator, to stop it): `luna --stop-core`
     // is no shutdown for anyone who asks. A protocol-1 core is stopped the
     // way it listens, with its token.
-    let Some(found) = discover().filter(Found::running) else { return true };
-    match greet(&found, "ctl") {
+    let Some(found) = discover().filter(Found::running) else {
+        if all.is_some() && !crate::native::quit_names().is_empty() {
+            quit_notice(unconfirmed(&crate::native::quit_names(), true, "No coordinator was running."));
+        }
+        return true;
+    };
+    let local = || match greet(&found, "ctl") {
         Ok((Line::Current(stream), _)) => quit(stream, found.pid()),
         Ok((Line::V1(link), _)) => link.stop(found.pid()),
         Err(_) => !found.running(),
+    };
+    let Some(ids) = all else { return local() };
+    let result = match greet(&found, ipc::QUIT_ROLE) {
+        Ok((Line::Current(stream), core))
+            if core.guest.is_none() && core.fingerprint == env!("LUNA_CORE_FP") && core.version == env!("CARGO_PKG_VERSION") =>
+        {
+            quit_with_guests(stream, found.pid(), json!(ids), Duration::from_secs(16), local)
+        }
+        _ => Err((local(), "No matching coordinator.".into())),
+    };
+    match result {
+        Ok(true) => true,
+        other => {
+            let (stopped, why) = other.err().unwrap_or_else(|| (false, "This PC did not confirm exit.".into()));
+            quit_notice(unconfirmed(&crate::native::quit_names(), stopped, &why));
+            stopped
+        }
     }
 }
 
@@ -2024,6 +2150,74 @@ mod tests {
         .unwrap();
         assert_eq!((older.left_only, older.stopped_for_update), (0, false));
         assert_eq!(verdict(&older, false, false), Verdict::Foreign, "an older core's session is asked about, as ever");
+    }
+
+    #[test]
+    fn refused_quit_retries_then_uses_local_stop_or_reconnects_on_timeout() {
+        for accept in [false, true] {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut peer, _) = listener.accept().unwrap();
+                let mut tries = 0;
+                loop {
+                    let req: Req = ipc::recv(&mut peer, ipc::REQ).unwrap();
+                    if req.cmd == "shutdown" {
+                        assert!(!accept && tries >= 2);
+                        assert_eq!(req.args, json!({"quit":true}));
+                        break;
+                    }
+                    assert_eq!(req.cmd, "quit_all");
+                    tries += 1;
+                    let admitted = accept && tries == 2;
+                    let reply = Res {
+                        id: req.id,
+                        ok: admitted.then(|| json!({"flush":true})),
+                        err: (!admitted).then(|| "Waiting for work".into()),
+                    };
+                    ipc::send(&mut peer, ipc::RES, &reply).unwrap();
+                    if admitted {
+                        break;
+                    }
+                }
+            });
+            if accept {
+                request_quit(&mut stream, json!([]), Duration::from_secs(3)).unwrap().unwrap();
+            } else {
+                assert!(matches!(
+                    quit_with_guests(stream, u32::MAX - 7, json!([]), Duration::from_millis(550), || panic!()),
+                    Err((true, _))
+                ));
+            }
+            server.join().unwrap();
+        }
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_stall, _) = listener.accept().unwrap();
+        assert!(matches!(quit_with_guests(stream, u32::MAX - 7, json!([]), Duration::from_millis(100), || true), Err((true, _))));
+        let notice = unconfirmed(&["work".into(), "lab".into()], false, "timeout");
+        assert!(notice.contains("This PC sessions may still be running") && notice.contains("work, lab"));
+    }
+
+    #[test]
+    fn a_stop_only_quit_falls_back_to_local_shutdown_on_the_same_connection() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let req: Req = ipc::recv(&mut peer, ipc::REQ).unwrap();
+            assert_eq!(req.cmd, "quit_all");
+            ipc::send(&mut peer, ipc::RES, &Res { id: req.id, ok: None, err: Some(ipc::LOCAL_QUIT_ONLY.into()) }).unwrap();
+            let local: Req = ipc::recv(&mut peer, ipc::REQ).unwrap();
+            assert_eq!(local.cmd, "shutdown");
+            assert_eq!(local.args, serde_json::json!({"quit":true}));
+            ipc::send(&mut peer, ipc::RES, &Res { id: local.id, ok: None, err: Some("local refusal".into()) }).unwrap();
+        });
+        assert!(matches!(
+            quit_with_guests(stream, u32::MAX - 7, json!([]), Duration::from_secs(2), || panic!("reuse the clean connection")),
+            Err((false, _))
+        ));
+        server.join().unwrap();
     }
 
     /// A core asked to stop only if it holds nothing but what helpers' turns

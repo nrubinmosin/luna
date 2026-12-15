@@ -40,7 +40,16 @@ struct Open {
 
 #[derive(Serialize, Deserialize)]
 enum Welcome {
-    Accepted { version: u16, coordinator: String, guest: GuestIdentity, incarnation: String },
+    Accepted {
+        #[serde(default)]
+        power: bool,
+        #[serde(default)]
+        release: Option<(String, String)>,
+        version: u16,
+        coordinator: String,
+        guest: GuestIdentity,
+        incarnation: String,
+    },
     Incompatible,
 }
 
@@ -56,7 +65,14 @@ impl Open {
         }
         let version = self.max.min(VERSION);
         Ok(if version >= MIN && version >= self.min {
-            Welcome::Accepted { version, coordinator: self.coordinator, guest: self.guest, incarnation: ipc::incarnation() }
+            Welcome::Accepted {
+                power: version >= 2,
+                release: Some((env!("CARGO_PKG_VERSION").into(), env!("LUNA_CORE_FP").into())),
+                version,
+                coordinator: self.coordinator,
+                guest: self.guest,
+                incarnation: ipc::incarnation(),
+            }
         } else {
             Welcome::Incompatible
         })
@@ -64,7 +80,7 @@ impl Open {
 
     fn verify(&self, welcome: Welcome) -> Result<(String, u16), String> {
         match welcome {
-            Welcome::Accepted { version, coordinator, guest, incarnation }
+            Welcome::Accepted { version, coordinator, guest, incarnation, .. }
                 if (self.min..=self.max).contains(&version)
                     && self.coordinator == coordinator
                     && self.guest == guest
@@ -87,9 +103,10 @@ enum Action {
     WindDown,
     TemplateStatus(seed::Revision),
     Settings { offset: usize, data: String, last: bool },
+    Activity { epoch: u64, closing: bool },
+    PowerCommit { epoch: u64 },
+    Quit { epoch: u64, persist: bool },
     // Reserved operations have no payload or authority in this version.
-    Activity,
-    Closure,
     Library,
     Seed,
 }
@@ -130,6 +147,8 @@ struct Response {
 #[derive(Serialize, Deserialize)]
 enum Outcome {
     State(Status),
+    Activity(crate::power::Pulse),
+    PowerCommitted,
     More,
     Applied(seed::Revision),
     Accounts(Report),
@@ -222,6 +241,14 @@ impl Peers {
     }
 }
 
+// Once guest Quit owns admission it is committed to leaving, even if a
+// removal, a lingering tie or the start barrier outlasts the reply.
+#[cfg(any(test, target_os = "linux"))]
+fn committed_quit(dir: &std::path::Path, persist: bool, finish: impl FnOnce() -> bool) -> bool {
+    let marked = !persist || crate::secret::write_private_synced(&dir.join("quit"), b"1").is_ok();
+    finish() && marked
+}
+
 #[cfg(target_os = "linux")]
 fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<GuestIdentity>, dir: &std::path::Path) -> io::Result<()> {
     use super::update::Maintenance;
@@ -237,6 +264,8 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
     let Welcome::Accepted { version, .. } = welcome else { return Ok(()) };
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let connection = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut lease = crate::power::Peer::new(connection);
+    lease.bind(_peer.as_ref().ok_or_else(invalid)?);
     let mut transfer = Transfer::default();
     let mut seal = None;
     for seq in 1..=u64::MAX {
@@ -292,7 +321,37 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                 }
                 Outcome::Busy
             }
-            Action::Activity | Action::Closure | Action::Library | Action::Seed => Outcome::Unsupported,
+            Action::Activity { epoch, closing } if version >= 2 => match lease.pulse(epoch, closing) {
+                Some(pulse) => Outcome::Activity(pulse),
+                None => Outcome::Busy,
+            },
+            Action::PowerCommit { epoch } if version >= 2 && crate::core_volume::root().is_some() => {
+                if lease.commit_power(epoch) {
+                    Outcome::PowerCommitted
+                } else {
+                    Outcome::Busy
+                }
+            }
+            Action::Quit { epoch, persist } if version >= 2 && crate::core_volume::root().is_some() => {
+                let Ok(_leaving) = crate::agents::admit_shutdown(None, false) else { return Err(invalid()) };
+                if !lease.commit_quit(epoch) {
+                    return Err(invalid());
+                }
+                let clean = committed_quit(dir, persist, || {
+                    let settled = crate::starts::seal_for_exit(Duration::from_secs(2));
+                    crate::coreproc::wind_down(crate::agents::Stop::Leaving);
+                    settled
+                        && crate::pty::manager().removals_pending() == 0
+                        && super::inspect::no_ties(&crate::paths::data_dir()).is_ok()
+                        && std::fs::remove_file(ipc::discovery_file()).is_ok()
+                });
+                pipe.extend(Duration::from_secs(2));
+                let _ = ipc::send(&mut pipe, REPLY, &Response { seq, result: if clean { Outcome::Stopping } else { Outcome::Busy } });
+                crate::coreproc::leave("guest sessions ended by This PC");
+            }
+            Action::Activity { .. } | Action::PowerCommit { .. } | Action::Quit { .. } | Action::Library | Action::Seed => {
+                Outcome::Unsupported
+            }
         };
         pipe.extend(Duration::from_secs(2));
         ipc::send(&mut pipe, REPLY, &Response { seq, result })?;
@@ -307,6 +366,9 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
 /// Drop closes and reaps this target's relay, including on a failed hello.
 pub(super) struct Link {
     relay: Relay,
+    power: bool,
+    pub build_matches: bool,
+    last_pulse: u64,
     version: u16,
     reader: ChildStdout,
     writer: ChildStdin,
@@ -314,13 +376,50 @@ pub(super) struct Link {
     seq: u64,
 }
 
+// No frame is expected between exchanges. Readability (including
+// trailing data), EOF or any error invalidates an idle closing pipe.
+#[cfg(unix)]
+pub(super) fn intact(reader: &impl std::os::fd::AsRawFd) -> bool {
+    let mut fd = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: fd is one initialized pollfd and the reader stays borrowed.
+    unsafe { libc::poll(&mut fd, 1, 0) == 0 }
+}
+
+#[cfg(windows)]
+pub(super) fn intact(reader: &impl std::os::windows::io::AsRawHandle) -> bool {
+    use windows::Win32::{Foundation::HANDLE, System::Pipes::PeekNamedPipe};
+    let mut available = 0;
+    // SAFETY: the live read handle is borrowed, there is no output
+    // buffer, and available is writable for this synchronous peek.
+    unsafe { PeekNamedPipe(HANDLE(reader.as_raw_handle()), None, 0, None, Some(&mut available), None).is_ok() && available == 0 }
+}
+
 impl Link {
+    pub fn intact(&self) -> bool {
+        intact(&self.reader)
+    }
+
     pub fn connect(id: EnvironmentId, command: Command, gate: Option<super::store::StoreLock>) -> Result<Self, String> {
         let (relay, reader, writer) = Relay::spawn(command).map_err(|e| e.to_string())?;
         drop(gate);
-        let mut link = Self { relay, reader, writer, version: 0, incarnation: String::new(), seq: 0 };
+        let mut link = Self {
+            relay,
+            reader,
+            writer,
+            power: false,
+            build_matches: false,
+            last_pulse: 0,
+            version: 0,
+            incarnation: String::new(),
+            seq: 0,
+        };
         let open = Open::new(id);
         let welcome = link.exchange(OPEN, &open, ipc::RES, 7)?;
+        // Unlike the window, control must still work for maintenance
+        // and Quit even if a different release cannot attest quiet.
+        link.build_matches =
+            matches!(&welcome, Welcome::Accepted { release:Some((v,fp)),.. } if v==env!("CARGO_PKG_VERSION") && fp==env!("LUNA_CORE_FP"));
+        link.power = matches!(&welcome, Welcome::Accepted { power: true, version: 2, .. });
         (link.incarnation, link.version) = open.verify(welcome)?;
         Ok(link)
     }
@@ -346,7 +445,17 @@ impl Link {
     fn ask(&mut self, action: Action) -> Result<Outcome, String> {
         self.seq = self.seq.checked_add(1).ok_or(INVALID)?;
         let req = Request { seq: self.seq, action };
-        let response: Response = self.exchange(ASK, &req, REPLY, if req.action == Action::Seal { 9 } else { 6 })?;
+        let response: Response = self.exchange(
+            ASK,
+            &req,
+            REPLY,
+            match req.action {
+                Action::Seal => 9,
+                Action::Quit { .. } => 15,
+                Action::PowerCommit { .. } => 2,
+                _ => 6,
+            },
+        )?;
         if response.seq != self.seq || matches!(&response.result, Outcome::State(s) if s.incarnation != self.incarnation) {
             return Err(INVALID.into());
         }
@@ -381,6 +490,41 @@ impl Link {
             }
         }
         Err(INVALID.into())
+    }
+
+    pub fn activity(&mut self, epoch: u64, closing: bool) -> Result<Option<crate::power::Pulse>, String> {
+        if !self.power {
+            return Ok(None);
+        }
+        match self.ask(Action::Activity { epoch, closing })? {
+            Outcome::Activity(p)
+                if p.valid()
+                    && p.epoch == epoch
+                    && p.closing == closing
+                    && p.number > self.last_pulse
+                    && p.incarnation == self.incarnation =>
+            {
+                self.last_pulse = p.number;
+                Ok(Some(p))
+            }
+            Outcome::Busy => Ok(None),
+            _ => Err(INVALID.into()),
+        }
+    }
+
+    pub fn supports_power(&self) -> bool {
+        self.power
+    }
+
+    pub fn commit_power(&mut self, epoch: u64) -> bool {
+        self.power && matches!(self.ask(Action::PowerCommit { epoch }), Ok(Outcome::PowerCommitted))
+    }
+
+    pub fn end_sessions(&mut self, epoch: u64, persist: bool) -> Result<(), String> {
+        if !self.power {
+            return Err(REFRESH.into());
+        }
+        stopping(self.ask(Action::Quit { epoch, persist })?)
     }
 
     pub fn status(&mut self) -> Result<Status, String> {
@@ -448,6 +592,28 @@ mod tests {
     }
 
     #[test]
+    fn even_escaped_maximum_power_holders_fit_a_control_reply() {
+        let quoted = "\"".repeat(96);
+        let holder =
+            crate::power::Holder { name: quoted.clone(), reason: quoted.clone(), processes: vec![quoted; 2], ..Default::default() };
+        let pulse = crate::power::Pulse {
+            incarnation: "f".repeat(32),
+            number: u64::MAX,
+            epoch: u64::MAX,
+            stamp: u64::MAX,
+            active: 100_000,
+            waiting: 100_000,
+            pending: 100_000,
+            admitted: 100_000,
+            holders: vec![holder; 4],
+            closing: true,
+        };
+        assert!(pulse.valid());
+        let reply = Response { seq: u64::MAX, result: Outcome::Activity(pulse) };
+        assert!(serde_json::to_vec(&reply).unwrap().len() <= LIMIT);
+    }
+
+    #[test]
     fn both_sides_check_the_protocol_range_and_process_binding_independently_of_the_ui_build() {
         let expected = open().guest;
         for (min, max, compatible) in [(0, 0, false), (0, 1, true), (1, 1, true), (1, 9, true), (2, 9, true), (3, 9, false), (2, 1, false)]
@@ -457,8 +623,14 @@ mod tests {
             let reply = server.accept(Some(expected.clone())).unwrap();
             assert_eq!(client.verify(reply).is_ok(), compatible);
         }
-        let reply =
-            |version, coordinator| Welcome::Accepted { version, coordinator, guest: expected.clone(), incarnation: ipc::incarnation() };
+        let reply = |version, coordinator| Welcome::Accepted {
+            power: false,
+            release: None,
+            version,
+            coordinator,
+            guest: expected.clone(),
+            incarnation: ipc::incarnation(),
+        };
         assert!(open().verify(reply(3, ipc::incarnation())).is_err());
         assert!(open().verify(reply(0, ipc::incarnation())).is_err());
         assert!(open().verify(reply(1, "wrong".into())).is_err());
@@ -472,6 +644,20 @@ mod tests {
         assert!(client.verify(serde_json::from_value(answer).unwrap()).is_ok());
         hello["role"] = json!("guest-ui");
         assert!(serde_json::from_value::<Open>(hello).is_err());
+    }
+
+    #[test]
+    fn quit_marker_precedes_cleanup_and_survives_an_unconfirmed_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("quit");
+        assert!(committed_quit(dir.path(), false, || true));
+        assert!(!marker.exists());
+        assert!(!committed_quit(dir.path(), true, || {
+            assert!(marker.is_file());
+            false
+        }));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"1");
+        assert!(!committed_quit(&marker, true, || true), "a failed marker write cannot confirm exit");
     }
 
     #[test]
@@ -587,10 +773,28 @@ mod tests {
         }
     }
 
+    // Maintenance must see a process with no live panes, including the
+    // synthetic ones that unrelated PTY tests register without a stop lock.
+    #[cfg(target_os = "linux")]
+    fn in_idle_guest() -> bool {
+        const CHILD: &str = "LUNA_TEST_IDLE_GUEST";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let current = std::thread::current();
+        let name = current.name().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env(CHILD, "1").output().unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && log.contains("1 passed"), "{log} {}", String::from_utf8_lossy(&output.stderr));
+        false
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn seal_waits_for_a_pending_start_and_unseals_on_request_or_disconnect() {
-        let _turn = crate::agents::stops_for_test();
+        if !in_idle_guest() {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let id = "guest-control-pending-start";
         crate::starts::under_update_for_test(id);
@@ -637,7 +841,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn expired_seal_reopens_starts_and_cannot_stop_or_unseal() {
-        let _turn = crate::agents::stops_for_test();
+        if !in_idle_guest() {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let (mut client, task) = connected(root.path());
         let before = std::time::Instant::now();
@@ -658,7 +864,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn wind_down_refuses_a_competing_shutdown_then_acknowledges_idle_exit() {
-        let _turn = crate::agents::stops_for_test();
+        if !in_idle_guest() {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let (mut client, task) = connected(root.path());
         let blocked = crate::agents::admit_shutdown(None, false).unwrap();

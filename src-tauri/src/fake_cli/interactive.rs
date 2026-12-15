@@ -65,6 +65,17 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
             #[cfg(target_os = "linux")]
             "acceptance-compose" | "acceptance-refuse" => config.guard_fixture(provider, false, cwd, line)?,
             #[cfg(target_os = "linux")]
+            "acceptance-power" => {
+                // Leave the registry busy until the fixture has sampled
+                // the native power report. A second line ends the turn.
+                write!(out, "\r\nLUNA-FAKE-POWER-BUSY\r\n")?;
+                out.flush()?;
+                if next()?.as_deref().map(str::trim) != Some("acceptance-done") {
+                    break;
+                }
+                "LUNA-FAKE-POWER-IDLE".into()
+            }
+            #[cfg(target_os = "linux")]
             "acceptance-repaint" => {
                 repaint_size = Some(dimensions()?);
                 "LUNA-FAKE-REPAINT-ARMED".into()

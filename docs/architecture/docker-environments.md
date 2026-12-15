@@ -78,19 +78,27 @@ After OS peer verification, a dedicated opening frame selects the
 `guest-control` role. `environments/control.rs` checks the guest identity
 and negotiates versions 1 to 2 independently of the app release. Version
 1 retains status and maintenance across builds. Version 2 adds live
-settings. Opening
-messages ignore extra fields. Requests after admission are strict. The reply
+settings and optional power support. Opening messages ignore extra fields. Requests after admission are strict. The reply
 echoes the native incarnation and names the guest incarnation. A scoped
 pipe carries one numbered request at a time, with distinct request and
 reply frame kinds and a 4 KiB limit. It never registers a window or
 enters ordinary command dispatch. Status reports the guest incarnation,
-idle state, pending launches and seal. The coordinator can request
-wind-down of an idle guest. This requires a fresh maintenance seal and
-leaves its container running. The observer retires the sidecar once it
-confirms the clean core exit. Native core shutdown also retires sidecars,
-including on explicit Quit. Closing a window alone does not do this.
-Queued requests expire after twelve seconds. Activity, closure, library and the in-band
-Seed verb are reserved and return Unsupported. A launch envelope travels
+idle state, pending launches and seal. The idle-only `WindDown` still
+requires a fresh maintenance seal. Its requests expire after twelve
+seconds. V2 peers advertising power accept `Activity` with an epoch and
+closing flag, a lease-bound `PowerCommit` after OS consent, and a
+distinct `Quit` that can end busy sessions. Explicit
+Quit sets a persistent marker before cleanup, including when a worktree
+removal delays exit or the reply times out. A marker with stale discovery
+suppresses automatic recovery and holds power until inspection verifies
+idle or a user attaches. Only a committed seeded launch clears the marker.
+OS shutdown leaves no marker. Both keep
+the container running. A different build can accept Quit but cannot
+attest quiet for [PC power](power-and-lifecycle.md#power-across-targets).
+The observer retires the sidecar after a clean guest exit. Native core
+shutdown also retires sidecars, including on explicit Quit. Closing a
+window alone does not do this.
+Library and the in-band Seed verb remain reserved. A launch envelope travels
 on the starting exec before a control connection exists.
 
 A guest still needs Refresh when its UI build differs. A receipt from
@@ -111,7 +119,9 @@ has seen a core. On first contact a clean coreless container gets a seeded
 start so helpers configured to resume can do so. Once seen, a clean
 exit (free singleton, no discovery and no keeper ties) leaves the core
 down until an explicit Attach or Start, or until the next native core
-starts. Stale discovery or keeper ties with a free singleton indicate
+starts. After an explicit Quit, `inspect` reports `quit` on a clean exit
+with the private marker, so even the next native core waits for an
+explicit launch. Stale discovery or keeper ties with a free singleton indicate
 loss. The coordinator counts the target
 as active and allows one recovery launch per container in its lifetime.
 An unconfirmed recovery remains uncertain until a live core is confirmed.
@@ -139,8 +149,8 @@ Creation, Start, Prepare and discovery share the launch transaction.
    templates into one document, assigns a sequence and hashes the payload.
    Envelope v2 binds the coordinator incarnation, environment ID, random
    start ID and matching settings and template revisions. Older envelopes
-   require Refresh. The required library revision and drain epoch remain
-   reserved. The native core writes the frame before the hello on
+   require Refresh. A draining rule supplies its odd epoch. The required
+   library revision remains reserved. The native core writes the frame before the hello on
    `docker exec -i -u agent <id> <exe> relay-seeded <start ID>`.
 2. The relay checks the IDs and forwards the bounded envelope to the
    child on a private socket. Only the singleton winner applies it.

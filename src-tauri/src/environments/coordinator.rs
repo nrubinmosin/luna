@@ -51,15 +51,33 @@ static TARGETS: LazyLock<Mutex<HashMap<EnvironmentId, State>>> = LazyLock::new(D
 // between the last check and process exit. Never hold the mutex over I/O.
 #[derive(Default)]
 struct Activity {
+    names: Vec<String>,
     count: usize,
     closing: bool,
 }
 
-static WORK: Mutex<Activity> = Mutex::new(Activity { count: 0, closing: false });
+static SETTLED: std::sync::Condvar = std::sync::Condvar::new();
+static WORK: Mutex<Activity> = Mutex::new(Activity { count: 0, closing: false, names: Vec::new() });
 
 pub(crate) struct Ticket<'a> {
     gate: &'a Mutex<Activity>,
     closing: bool,
+    name: Option<String>,
+}
+
+impl Ticket<'_> {
+    pub(super) fn named(mut self, name: &str) -> Self {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner()).names.push(name.to_owned());
+        self.name = Some(name.to_owned());
+        self
+    }
+
+    fn target(self, id: &EnvironmentId) -> Self {
+        match registered(id) {
+            Ok(row) => self.named(row.name.as_str()),
+            Err(_) => self.named(id.as_str()),
+        }
+    }
 }
 
 impl Drop for Ticket<'_> {
@@ -68,7 +86,13 @@ impl Drop for Ticket<'_> {
         if self.closing {
             state.closing = false;
         } else {
+            if let Some(name) = &self.name {
+                if let Some(i) = state.names.iter().position(|n| n == name) {
+                    state.names.swap_remove(i);
+                }
+            }
             state.count -= 1;
+            SETTLED.notify_all();
         }
     }
 }
@@ -86,10 +110,10 @@ fn admit(gate: &Mutex<Activity>, closing: bool) -> Result<Ticket<'_>, String> {
     } else {
         state.count += 1;
     }
-    Ok(Ticket { gate, closing })
+    Ok(Ticket { gate, closing, name: None })
 }
 
-pub(super) fn starting() -> Result<Ticket<'static>, String> {
+pub(crate) fn starting() -> Result<Ticket<'static>, String> {
     admit(&WORK, false)
 }
 
@@ -112,13 +136,55 @@ fn pending() -> bool {
         .any(|state| state.reservation.as_ref().is_some_and(|reservation| reservation.pending.is_some()))
 }
 
+pub(super) fn frozen() -> bool {
+    WORK.lock().unwrap_or_else(|e| e.into_inner()).closing
+}
+
+pub(super) fn freeze_membership() -> Result<Ticket<'static>, String> {
+    let held = admit(&WORK, true)?;
+    if pending() {
+        return Err("A Docker environment start is pending.".into());
+    }
+    Ok(held)
+}
+
+pub(crate) fn operations() -> bool {
+    WORK.lock().unwrap_or_else(|e| e.into_inner()).count != 0 || pending()
+}
+
 pub(crate) fn busy() -> bool {
-    WORK.lock().unwrap_or_else(|e| e.into_inner()).count != 0 || pending() || super::monitor::held()
+    operations() || crate::power::armed_or_closing() || super::monitor::held()
 }
 
 pub(crate) struct Shutdown {
     _work: Ticket<'static>,
     _guests: Vec<super::control::Sealed>,
+}
+
+/// A short start in flight must not turn a tray Quit into a window
+/// restart. Close admission before waiting. A long-running replacement
+/// keeps its core, as killing its owner would strand the transaction.
+pub(crate) fn quit() -> Result<Shutdown, String> {
+    let work = freeze_for_quit(&WORK, &SETTLED, std::time::Duration::from_secs(8))?;
+    Ok(Shutdown { _work: work, _guests: Vec::new() })
+}
+
+fn freeze_for_quit<'a>(gate: &'a Mutex<Activity>, settled: &std::sync::Condvar, wait: std::time::Duration) -> Result<Ticket<'a>, String> {
+    let mut state = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if state.closing {
+        return Err("The core is stopping.".into());
+    }
+    state.closing = true;
+    let (mut state, _) = settled.wait_timeout_while(state, wait, |s| s.count != 0).unwrap_or_else(|e| e.into_inner());
+    if state.count != 0 {
+        state.closing = false;
+        let mut names = state.names.clone();
+        names.sort();
+        names.dedup();
+        let pending = if names.is_empty() { "a Docker operation".into() } else { names.join(", ") };
+        return Err(format!("Quit is waiting for {pending}. Let the operation finish and try Quit again."));
+    }
+    Ok(Ticket { gate, closing: true, name: None })
 }
 
 pub(crate) fn seal(quit: bool) -> Result<Shutdown, String> {
@@ -127,6 +193,11 @@ pub(crate) fn seal(quit: bool) -> Result<Shutdown, String> {
 
 fn shutdown(quit: bool, confirm: impl FnOnce() -> Result<Vec<super::control::Sealed>, String>) -> Result<Shutdown, String> {
     let work = admit(&WORK, true)?;
+    // The arm takes a work ticket too. Once sealed, no new rule can
+    // slip between this check and the last guest decision.
+    if !quit && crate::power::armed_or_closing() {
+        return Err("A power rule is armed or closing.".into());
+    }
     let guests = if quit {
         Vec::new()
     } else {
@@ -216,7 +287,7 @@ impl Connection {
             .and_then(|s| s.reservation.as_mut()?.pending.take())
             .ok_or(CHANGED)?;
         let result = (|| {
-            let _work = work?;
+            let _work = work?.target(id);
             super::monitor::invalidate(id);
             let result = driver().and_then(|driver| {
                 driver.prepare(id, &container, || {
@@ -259,7 +330,7 @@ impl Connection {
                 serde_json::to_value(super::monitor::delivery(&id)).map_err(|e| e.to_string())
             }
             Operation::WindDown { id } => {
-                let _work = admit(&WORK, false)?;
+                let _work = admit(&WORK, false)?.target(&id);
                 super::monitor::wind_down(&id)?;
                 Ok(Value::Null)
             }
@@ -269,7 +340,7 @@ impl Connection {
                 Ok(json!(progress.map(|(_, p)| p)))
             }
             Operation::Attach { id } => {
-                let _work = admit(&WORK, false)?;
+                let _work = admit(&WORK, false)?.target(&id);
                 #[cfg(not(luna_test))]
                 Driver::supported_engine()?;
                 let container = Driver::attachable(&id)?.container_id.ok_or("Environment creation is incomplete.")?;
@@ -290,7 +361,7 @@ impl Connection {
                 Ok(Value::Null)
             }
             Operation::Create { name } => {
-                let _work = admit(&WORK, false)?;
+                let _work = admit(&WORK, false)?.named(name.as_str());
                 let result = create(name);
                 super::monitor::refresh();
                 result?;
@@ -336,7 +407,7 @@ fn maintain<T>(
     revision: u64,
     run: impl FnOnce(Target, &dyn Fn(maintenance::Progress)) -> Result<T, String>,
 ) -> Result<T, String> {
-    let _work = admit(&WORK, false)?;
+    let _work = admit(&WORK, false)?.target(id);
     // A competing operation can refuse this lock. Leave the current
     // attachment intact unless maintenance actually owns the target.
     let target = Target::open(root, id)?;
@@ -578,6 +649,20 @@ mod tests {
         let closing = shutdown(true, || panic!("Quit cannot depend on Docker Desktop")).unwrap();
         assert!(admit(&WORK, false).is_err());
         drop(closing);
+    }
+
+    #[test]
+    fn quit_freezes_starts_and_times_out_without_abandoning_a_transaction() {
+        let gate = Mutex::new(Activity::default());
+        let job = admit(&gate, false).unwrap().named("building");
+        let cond = std::sync::Condvar::new();
+        assert!(freeze_for_quit(&gate, &cond, std::time::Duration::ZERO).err().unwrap().contains("building"));
+        assert!(admit(&gate, false).is_ok());
+        drop(job);
+        let held = freeze_for_quit(&gate, &cond, std::time::Duration::ZERO).unwrap();
+        assert!(admit(&gate, false).is_err());
+        drop(held);
+        assert!(admit(&gate, false).is_ok());
     }
 
     #[test]

@@ -471,6 +471,40 @@ function Assert-GuestTemplates([string]$Effort) {
     Record-Acceptance "providerTemplates-$Effort"
 }
 
+# Only the disposable test build registers this caller. Require a dry
+# acknowledgment from the very same loopback endpoint before arming.
+function Assert-GuestPower {
+    $registered = Select-String -LiteralPath $log -Pattern 'dev caller registered .* MCP at (http://127\.0\.0\.1:\d+/mcp)$' |
+        Select-Object -Last 1
+    if (!$registered) { throw 'No test MCP dev caller in the disposable fixture' }
+    $url = $registered.Matches[0].Groups[1].Value
+    function Invoke-TestTool([string]$Tool, [hashtable]$Arguments) {
+        $body = @{ jsonrpc = '2.0'; id = 1; method = 'tools/call'; params = @{ name = $Tool; arguments = $Arguments } } |
+            ConvertTo-Json -Compress -Depth 6
+        $result = Invoke-RestMethod -Uri $url -Method Post -NoProxy -MaximumRedirection 0 -TimeoutSec 10 -ContentType 'application/json' -Body $body -Headers @{
+            Authorization = "Bearer $devToken"
+        }
+        if ($result.result.PSObject.Properties['isError'] -and $result.result.isError) { throw "Fixture tool failed: $Tool" }
+        $result.result.content[0].text | ConvertFrom-Json
+    }
+    $checked = Invoke-TestTool 'luna_power_set' @{ action = 'cancel' }
+    if ($checked.dryRun -isnot [bool] -or !$checked.dryRun) { throw 'No dry-run confirmation. Refusing the power fixture.' }
+    Type-Chat 1 'acceptance-power'
+    Check-Marker 'LUNA-FAKE-POWER-BUSY'
+    try {
+        Until 'guest session in the dry power report' {
+            $reply = Invoke-TestTool 'luna_power_set' @{ action = 'shutdown'; quietSec = 21600; drain = $false }
+            if (!$reply.dryRun -or $reply.armed.quietSec -ne 21600) { throw 'Wrong dry power fixture' }
+            @($reply.blockers | Where-Object { $_.target -ceq $name -and $_.guestAuthored -and $_.quotedData.name -and $_.quotedData.name -cne 'Environment' -and $_.quotedData.reason }).Count -gt 0
+        } 45
+        Record-Acceptance 'dryPowerGuestHold'
+    } finally {
+        $null = Invoke-TestTool 'luna_power_set' @{ action = 'cancel' }
+        Type-Chat 1 'acceptance-done'
+    }
+    Check-Marker 'LUNA-FAKE-POWER-IDLE'
+}
+
 function Invoke-AcceptanceChats {
     Until 'one persistent guest control relay' { @(Get-GuestControlProcess).Count -eq 1 } 60
     $controlProcess = Get-GuestControlProcess
@@ -553,6 +587,7 @@ function Invoke-AcceptanceChats {
     if ($conversations[0] -ceq $conversations[1]) { throw 'Both chats resolved to the same conversation' }
     Record-Acceptance 'uniqueGuestConversations' $fingerprints
     if (!$Sidecar) { Invoke-AcceptanceBind }
+    Assert-GuestPower
 
     # Scroll each marker off screen before asking the CLI to repaint on resize.
     for ($i = 0; $i -lt 2; $i++) {

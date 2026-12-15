@@ -633,7 +633,8 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
         && hello.guest.as_ref().is_some_and(|id| id.accepts(&welcome))
         && hello.version.as_deref() == Some(welcome.version.as_str())
         && hello.fingerprint.as_deref() == Some(welcome.fingerprint.as_str());
-    let is_window = hello.role == "ui" || guest_ui;
+    // A one-shot Quit never registers as a window or drains HELD.
+    let is_window = subscribes(&hello.role, guest_ui);
     let window = caller.filter(|_| is_window && !stop_only);
     if let Some(window) = window {
         crate::agents::window_came(window, hello.fingerprint.as_deref());
@@ -673,7 +674,14 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
     }
     let replies = Replies { tx, stream: Arc::new(stream.try_clone()?) };
     let newer = crate::agents::newer_build(hello.fingerprint.as_deref(), hello.version.as_deref());
-    let caller = Caller { process: caller, window, newer, coordinator };
+    let caller = Caller {
+        quit_only: hello.role == ipc::QUIT_ROLE,
+        matching: hello.version.as_deref() == Some(env!("CARGO_PKG_VERSION")) && hello.fingerprint.as_deref() == Some(env!("LUNA_CORE_FP")),
+        process: caller,
+        window,
+        newer,
+        coordinator,
+    };
     let result = requests(&mut stream, &replies, started, stop_only, &caller);
     if let Some(connection) = &caller.coordinator {
         connection.disconnect();
@@ -747,6 +755,8 @@ fn left_only_given<T>(panes: impl Fn() -> bool, close: impl FnOnce() -> Option<T
 /// if a window's, and whether its hello names a newer build than this core's
 /// (`agents::newer_build`).
 struct Caller {
+    quit_only: bool,
+    matching: bool,
     coordinator: Option<coordinator::Connection>,
     process: Option<crate::agents::Window>,
     window: Option<crate::agents::Window>,
@@ -767,7 +777,7 @@ fn frame_lane(kind: u8) -> Option<Lane> {
 /// The lane `cmd` comes on, the protocol's `info` and `shutdown` being
 /// calls; None for a name the core does not have.
 fn command_lane(cmd: &str) -> Option<Lane> {
-    if matches!(cmd, "info" | "shutdown" | coordinator::COMMAND) || fixture_idle_shutdown(cmd) {
+    if matches!(cmd, "info" | "shutdown" | "quit_all" | coordinator::COMMAND) || fixture_idle_shutdown(cmd) {
         Some(Lane::Call)
     } else {
         crate::corecmd::lane(cmd)
@@ -805,6 +815,10 @@ fn off_lane(cmd: &str, on: Lane) -> Option<String> {
     }
 }
 
+fn subscribes(role: &str, guest_ui: bool) -> bool {
+    role == "ui" || guest_ui
+}
+
 fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: bool, caller: &Caller) -> io::Result<()> {
     // A frame dropped for its lane is logged once a connection, not once a
     // frame: the next would only say the same.
@@ -818,6 +832,15 @@ fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: boo
         };
         let req: Req = serde_json::from_slice(&payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let answered = on == Lane::Call;
+        if caller.quit_only {
+            if !answered || !matches!(req.cmd.as_str(), "quit_all" | "shutdown") {
+                return Err(io::Error::other("Only shutdown is available on the Quit connection."));
+            }
+            if req.cmd == "quit_all" && (!caller.matching || caller.process.is_none() || turned_away(&req.cmd, stop_only).is_some()) {
+                answer(replies, req.id, Err(ipc::LOCAL_QUIT_ONLY.into()));
+                continue;
+            }
+        }
         // A peer let in only to stop the core is turned away before anything
         // else is looked at: it learns nothing of the core's commands and
         // has nothing logged.
@@ -846,13 +869,25 @@ fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: boo
         }
         match req.cmd.as_str() {
             "info" => answer(replies, req.id, serde_json::to_value(Welcome::of_this_process(started)).map_err(|e| e.to_string())),
-            cmd if cmd == "shutdown" || fixture_idle_shutdown(cmd) => {
+            cmd if matches!(cmd, "shutdown" | "quit_all") || fixture_idle_shutdown(cmd) => {
+                let targets = if cmd == "quit_all" {
+                    let ids = serde_json::from_value::<Vec<crate::environments::EnvironmentId>>(req.args.clone());
+                    match ids {
+                        Ok(ids) if (caller.quit_only || caller.coordinator.is_some()) && crate::core_volume::root().is_none() => Some(ids),
+                        _ => {
+                            answer(replies, req.id, Err("Quit requires a matching This PC window.".into()));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 // Answered, as anything refused is, and the connection kept:
                 // a window's Quit hears it at once and goes on without the
                 // core (corelink.rs `stop_as`). Admitted, it is held until the
                 // process ends: no update's stop begins meanwhile.
-                let quit = explicit_quit(cmd, &req.args);
-                let _work = match coordinator::seal(quit) {
+                let admission = if targets.is_some() { coordinator::quit() } else { coordinator::seal(explicit_quit(cmd, &req.args)) };
+                let _work = match admission {
                     Ok(seal) => seal,
                     Err(why) => {
                         answer(replies, req.id, Err(why));
@@ -881,6 +916,11 @@ fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: boo
                         answer(replies, req.id, Err(why));
                         continue;
                     }
+                }
+                if let Some(ui) = targets {
+                    crate::power::begin_quit();
+                    quit_guests(stream, replies, req.id, || crate::environments::monitor::quit_all(&ui));
+                    crate::log::info("quit", "Ending This PC sessions after the guest replies.");
                 }
                 // How many worktree removals the leave waits for
                 // (`see_removals_out`), now and again as it begins to wait,
@@ -917,6 +957,22 @@ fn requests(stream: &mut Stream, replies: &Replies, started: u64, stop_only: boo
             }
         }
     }
+}
+
+/// A disappearing window cannot hold Quit open. Once committed, report
+/// a missed flush and finish the stop. Local sessions remain available
+/// until every guest has a result, including unconfirmed wind-downs.
+fn quit_guests(stream: &Stream, replies: &Replies, id: u64, stop: impl FnOnce() -> Vec<String>) {
+    answer(replies, id, Ok(serde_json::json!({"flush":true})));
+    let drained = ipc::read_frame_within(&mut Deadline::new(stream, Duration::from_secs(6)), 8);
+    if !matches!(drained, Ok((ipc::QUIT_FLUSHED,body)) if body == b"true") {
+        crate::log::warn("quit", "The final window writer flush was not confirmed.");
+    }
+    let lines = stop();
+    for line in &lines {
+        crate::log::info("quit", line);
+    }
+    answer(replies, id, Ok(serde_json::json!({"targets":lines})));
 }
 
 fn answer(replies: &Replies, id: u64, result: Result<serde_json::Value, String>) {
@@ -1140,13 +1196,72 @@ mod tests {
         let (tx, rx) = Outbox::new(4);
         let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
         crate::elevation::refuse_here(why);
-        let caller = Caller { process: None, window: None, newer: false, coordinator: None };
+        let caller = Caller { quit_only: false, matching: false, process: None, window: None, newer: false, coordinator: None };
         let _ = requests(&mut stream, &replies, 0, stop_only, &caller);
         crate::elevation::refuse_here(None);
         peer.join().unwrap();
         let frame = rx.recv_timeout(Duration::from_secs(10)).expect("an answer");
         let (_, payload) = ipc::read_frame(&mut io::Cursor::new(frame)).unwrap();
         serde_json::from_slice(&payload).unwrap()
+    }
+
+    #[test]
+    fn quit_endpoint_offers_local_shutdown_only_for_restricted_peers() {
+        for (stop_only, elevated, missing_peer) in [(true, None, false), (false, Some("elevated"), false), (false, None, true)] {
+            let (_listener, mut client, mut stream) = crate::endpoint::tests::pair();
+            let (tx, rx) = Outbox::new(2);
+            let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
+            let caller = Caller {
+                process: (!missing_peer).then(|| crate::agents::Window::of(std::process::id())),
+                quit_only: true,
+                matching: true,
+                window: None,
+                newer: false,
+                coordinator: None,
+            };
+            for cmd in ["quit_all", "info"] {
+                ipc::send(&mut client, ipc::REQ, &Req { id: 7, cmd: cmd.into(), args: serde_json::Value::Null }).unwrap();
+            }
+            crate::elevation::refuse_here(elevated);
+            let rejected = requests(&mut stream, &replies, 0, stop_only, &caller);
+            crate::elevation::refuse_here(None);
+            assert!(rejected.is_err(), "even info must be refused");
+            let frame = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let reply: Res = ipc::recv(&mut io::Cursor::new(frame), ipc::RES).unwrap();
+            assert_eq!(reply.err.as_deref(), Some(ipc::LOCAL_QUIT_ONLY));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn one_shot_quit_does_not_consume_held_window_frames() {
+        assert!(!subscribes(ipc::QUIT_ROLE, false));
+        assert!(subscribes("ui", false));
+        assert!(subscribes("guest-ui", true));
+    }
+
+    #[test]
+    fn quit_flushes_before_guest_stops_and_reports_before_local_exit() {
+        let (_listener, mut client, stream) = crate::endpoint::tests::pair();
+        let (tx, rx) = Outbox::new(4);
+        let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
+        let flushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&flushed);
+        let window = std::thread::spawn(move || {
+            let frame = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let res: Res = ipc::recv(&mut io::Cursor::new(frame), ipc::RES).unwrap();
+            assert_eq!(res.ok.unwrap()["flush"], true);
+            flag.store(true, Ordering::SeqCst);
+            ipc::send(&mut client, ipc::QUIT_FLUSHED, &true).unwrap();
+            rx
+        });
+        quit_guests(&stream, &replies, 2, || {
+            assert!(flushed.load(Ordering::SeqCst));
+            vec!["a: sessions ended".into(), "b: not confirmed".into()]
+        });
+        let result = window.join().unwrap().try_recv().unwrap();
+        let res: Res = ipc::recv(&mut io::Cursor::new(result), ipc::RES).unwrap();
+        assert_eq!(res.ok.unwrap()["targets"], serde_json::json!(["a: sessions ended", "b: not confirmed"]));
     }
 
     #[test]
@@ -1164,6 +1279,8 @@ mod tests {
                 ipc::send(&mut client, ipc::REQ, &first).unwrap();
                 let call = Req { id: 8, cmd: coordinator::COMMAND.into(), args: serde_json::json!({"op":"List"}) };
                 ipc::send(&mut client, ipc::REQ, &call).unwrap();
+                let quit = Req { id: 9, cmd: "quit_all".into(), args: serde_json::json!([]) };
+                ipc::send(&mut client, ipc::REQ, &quit).unwrap();
                 std::thread::sleep(Duration::from_millis(200));
             });
             let slots = Slots::new(1);
@@ -1173,19 +1290,25 @@ mod tests {
             let process = Some(crate::agents::Window::of(std::process::id()));
             let window = process.filter(|_| role != "ctl" && !stop_only);
             let coordinator = coordinator::Connection::admitted(&hello, window.is_some());
-            let caller = Caller { process, window, newer: false, coordinator };
+            let caller = Caller { quit_only: false, matching: false, process, window, newer: false, coordinator };
             let (tx, rx) = Outbox::new(4);
             let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
             assert!(caller.coordinator.is_none());
             let _ = requests(&mut stream, &replies, 0, stop_only, &caller);
             peer.join().unwrap();
-            let frame = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            let res: Res = ipc::recv(&mut io::Cursor::new(frame), ipc::RES).unwrap();
-            assert_eq!(res.id, 8);
-            assert!(
-                res.err.unwrap().contains(if stop_only { STOP_ONLY } else { crate::elevation::refusal().unwrap_or("matching This PC") }),
-                "{role}"
-            );
+            for id in [8, 9] {
+                let frame = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                let res: Res = ipc::recv(&mut io::Cursor::new(frame), ipc::RES).unwrap();
+                assert_eq!(res.id, id);
+                assert!(
+                    res.err.unwrap().contains(if stop_only {
+                        STOP_ONLY
+                    } else {
+                        crate::elevation::refusal().unwrap_or("matching This PC")
+                    }),
+                    "{role}"
+                );
+            }
         }
     }
 
@@ -1226,7 +1349,7 @@ mod tests {
             });
             let (tx, rx) = Outbox::new(4);
             let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
-            let caller = Caller { process: None, window: None, newer: false, coordinator: None };
+            let caller = Caller { quit_only: false, matching: false, process: None, window: None, newer: false, coordinator: None };
             let ended = requests(&mut stream, &replies, 0, false, &caller).unwrap_err();
             assert_eq!(ended.kind(), io::ErrorKind::InvalidData, "kind {kind}");
             peer.join().unwrap();
@@ -1251,7 +1374,7 @@ mod tests {
         });
         let (tx, rx) = Outbox::new(8);
         let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
-        let caller = Caller { process: None, window: None, newer: false, coordinator: None };
+        let caller = Caller { quit_only: false, matching: false, process: None, window: None, newer: false, coordinator: None };
         let _ = requests(&mut stream, &replies, 0, false, &caller);
         peer.join().unwrap();
         let mut answers = Vec::new();
@@ -1294,7 +1417,14 @@ mod tests {
         let _alone = crate::agents::stops_for_test();
         let asker = crate::agents::Window { pid: 4242, created_ms: Some(7) };
         let other = crate::agents::Window { pid: 4343, created_ms: Some(8) };
-        let by = |process: Option<crate::agents::Window>, newer: bool| Caller { process, window: process, newer, coordinator: None };
+        let by = |process: Option<crate::agents::Window>, newer: bool| Caller {
+            quit_only: false,
+            matching: false,
+            process,
+            window: process,
+            newer,
+            coordinator: None,
+        };
         drop(crate::agents::freeze_for_update(Some(asker), crate::agents::update_call_offs()).unwrap());
         for caller in [by(Some(other), false), by(None, false)] {
             let (res, left) = shutdown_asked_by(caller);

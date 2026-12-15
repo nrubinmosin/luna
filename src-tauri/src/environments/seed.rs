@@ -195,7 +195,7 @@ impl Snapshot {
         if self.version != VERSION
             || self.desired.templates != Some(self.revision().sequence)
             || self.desired.library.is_some()
-            || self.drain_epoch.is_some()
+            || self.drain_epoch.is_some_and(|e| e < 3 || e & 1 == 0)
         {
             return Err(Failure::Refresh);
         }
@@ -220,7 +220,9 @@ pub(crate) struct Envelope {
 
 impl Envelope {
     pub(super) fn frame(id: &EnvironmentId) -> Result<(String, Vec<u8>), Failure> {
-        let (snapshot, _) = Snapshot::current()?;
+        let (mut snapshot, _) = Snapshot::current()?;
+        let epoch = crate::power::epoch();
+        snapshot.drain_epoch = (epoch & 1 == 1).then_some(epoch);
         let start_id = crate::secret::random_hex(16);
         let seed = Self { start_id: start_id.clone(), environment: id.as_str().into(), snapshot };
         let frame = ipc::encode(FRAME, &seed).map_err(|_| Failure::TooLarge)?;
@@ -488,7 +490,11 @@ mod launch {
                 let (jobs, waiting) = crate::background::retire_guest();
                 *retired = Some(jobs);
                 GUEST.lock().unwrap_or_else(|e| e.into_inner()).writer.recovery = waiting;
-                apply(&seed.snapshot, 0).map(Started::Applied)
+                let revision = apply(&seed.snapshot, 0)?;
+                if seed.snapshot.drain_epoch.is_some() {
+                    crate::power::seed_drain();
+                }
+                Ok(Started::Applied(revision))
             } else {
                 Ok(Started::Contended)
             }
@@ -496,7 +502,15 @@ mod launch {
         let receipt = Receipt { start: id, result };
         ipc::send(&mut pipe, ACK, &receipt)?;
         match receipt.result.map_err(failure)? {
-            Started::Applied(_) => committed(&mut pipe),
+            Started::Applied(_) => {
+                committed(&mut pipe)?;
+                // A failed or timed-out start must not erase a previous Quit.
+                match std::fs::remove_file(ipc::core_dir().join("quit")) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(_) => Err(failure(Failure::Apply)),
+                }
+            }
             Started::Contended => Ok(()),
         }
     }
@@ -540,6 +554,10 @@ mod tests {
         envelope.snapshot.version = VERSION;
         envelope.snapshot.drain_epoch = Some(1);
         assert!(matches!(envelope.snapshot.validate(), Err(Failure::Refresh)));
+        envelope.snapshot.drain_epoch = Some(2);
+        assert!(matches!(envelope.snapshot.validate(), Err(Failure::Refresh)));
+        envelope.snapshot.drain_epoch = Some(3);
+        assert!(envelope.snapshot.validate().is_ok());
         envelope.snapshot.drain_epoch = None;
         envelope.snapshot.payload.push('x');
         assert_eq!(state.apply(&envelope.snapshot, 0, |_| panic!()), Err(Failure::Invalid));

@@ -284,6 +284,10 @@ function Invoke-Switch {
         $codexTemplate = Join-Path $codexParent 'config.toml'
         [IO.File]::WriteAllText($claudeTemplate, '{"effortLevel":"medium"}')
         [IO.File]::WriteAllText($codexTemplate, 'model_reasoning_effort = "medium"')
+        $devToken = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+        $start.Environment['LUNA_DEV_TOKEN'] = $devToken
+        $start.Environment['LUNA_DEV_FOLDER'] = $nativeWork
+        $start.Environment['LUNA_DEV_ACCOUNT'] = Join-Path $stage 'accounts/anthropic/native-fake'
         $null = Driver @('seed-settings', '7')
     }
     $window = [Diagnostics.Process]::Start($start)
@@ -578,6 +582,47 @@ function Invoke-Switch {
                 Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
                 Invoke-AcceptanceLifecycle @('stop')
                 Record-Acceptance 'stopStartStop'
+                Invoke-AcceptanceLifecycle @('start')
+                Drive @('panel close', "board-target $name")
+                Expect-Drive 'links' "This PC Up, $name Up board Docker"
+                if (!@(Guest-Fakes $after).Count) { Start-Chat "$root/work" 1 }
+                Until 'guest fake for Quit' { @(Guest-Fakes $after).Count -gt 0 }
+                Drive @('board-target this-pc')
+                Expect-Drive 'links' 'This PC Up.*board ThisPc'
+                Start-Chat $nativeWork 1
+                Until 'native fake for Quit' { @(Native-Fakes).Count -eq 1 }
+                $updated = Checkpoint
+                $replacementExe = if ($updated.Contains('named_core') -and $updated.named_core) { "$guestExe-$($updated.core_hash)" } else { $guestExe }
+                $inspectArgs = @('exec', '-u', 'agent', $after, $replacementExe, 'inspect')
+                Until 'guest in contact before Quit' { (Driver @('SettingsDelivery', $entry.record.id)).result.state.status -ceq 'applied' }
+                Drive @('tray-quit')
+                if (!$window.WaitForExit(60000)) { throw 'Quit did not finish' }
+                $running = Assert-Container $after $entry.record.id 'container' $updateImageId
+                if (!$running.State.Running -or @(Guest-Fakes $after).Count -or @(Native-Fakes).Count) { throw 'Quit lost the container or left a session running' }
+                if ((Docker-Checked $inspectArgs) -cne 'quit') { throw 'Missing orderly guest exit after Quit' }
+                if (!(Select-String -LiteralPath $log -SimpleMatch "$($name): sessions ended")) { throw 'Missing guest Quit report' }
+                Record-Acceptance 'quitEndedBothTargets'
+                $window.Dispose()
+                [IO.File]::WriteAllText($drive, '')
+                $window = [Diagnostics.Process]::Start($start)
+                Expect-Drive 'links' 'This PC Up' 60
+                Drive @('board-target this-pc')
+                Start-Sleep -Seconds 10
+                if ((Docker-Checked $inspectArgs) -cne 'quit' -or @(Guest-Fakes $after).Count) { throw 'Startup restarted the guest after Quit' }
+                Record-Acceptance 'freshStartHonorsQuit'
+                if (@(Native-Fakes).Count) {
+                    # The mixed-board check already created and exited chat 1.
+                    # Put the Quit fixture's own chat in the pane before typing.
+                    $nativeChats = (Get-Content -LiteralPath (Join-Path $stage 'window/chats.json') -Raw | ConvertFrom-Json).folders[0].chats
+                    if ($nativeChats.Count -ne 2) { throw 'Unexpected native chats after Quit' }
+                    Drive @('put 1 2')
+                    Expect-Drive 'dump' ('seats \[Some\("' + [regex]::Escape($nativeChats[1].id) + '"\)')
+                    Drive @('focus 1', 'text exit', 'keys enter')
+                    Until 'restored native fake to exit' { @(Native-Fakes).Count -eq 0 }
+                }
+                Drive @('panel settings')
+                Expect-Drive 'environment state' 'status: "Running".*\) Up error'
+                Invoke-AcceptanceLifecycle @('stop')
                 $workspace = Join-Path $stage "window/environment-$($entry.record.id)"
                 if (!(Test-Path -LiteralPath $workspace)) { throw 'No saved guest workspace to remove' }
                 Drive @("environment remove $name")
@@ -682,8 +727,17 @@ function Invoke-Switch {
                     $id = $receipt.container
                     $fixtureImage = $receipt.image
                 }
-                Assert-RemovalReceipt $id (Checkpoint).record.containerId
-                $null = Assert-Container $id $entry.record.id 'container' $fixtureImage
+                # Update can have replaced the first container. Only the
+                # published receipt with this fixture's image and label can
+                # receive the fake-only graceful exit.
+                $current = Checkpoint
+                if (!$current.ready -or $current.record.id -cne $entry.record.id -or
+                    $current.image_id -cne $fixtureImage) { throw 'Fixture receipt changed' }
+                Assert-RemovalReceipt $id $current.record.containerId
+                $owned = Assert-Container $id $entry.record.id 'container' $current.image_id
+                if ($owned.Config.Labels.$testLabel -cne $nonce) { throw 'Fixture label changed' }
+                $guestExe = "$root/luna/luna"
+                if ($current.Contains('named_core') -and $current.named_core) { $guestExe = "$guestExe-$($current.core_hash)" }
                 Observe @{ op = 'end-fakes' } | Out-Null
                 Until 'remaining disposable fakes to exit' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 } 15
             } catch { Write-Warning 'Normal cleanup exit could not be verified; idle maintenance will recheck before stopping the guest' }

@@ -1,7 +1,7 @@
 //! Whether Luna starts anything new now: one gate, closed for either of two
 //! reasons, and asked by every start of a session's work — a helper's turn
 //! (`background::run`, a new helper's first one included), Luna's own writes
-//! into a pane (`pty::write`) and, for an update only, a pane's CLI
+//! into a pane (`pty::write`) and a pane's CLI
 //! (`pty::spawn`, both CLIs; `launching` says why).
 //!
 //! - **Power**: a power-off's countdown has run out and is being decided, or
@@ -119,7 +119,6 @@ static LAUNCHES: Mutex<Launches> = Mutex::new(Launches { under_way: 0, sealed: f
 /// Told when a launch's ticket is dropped.
 static LAUNCH_ENDED: Condvar = Condvar::new();
 
-#[cfg(target_os = "linux")]
 pub(crate) fn pending() -> usize {
     launches().under_way
 }
@@ -136,14 +135,11 @@ pub struct Launching {
 }
 
 /// Lets `id`'s pane launch in, counted until the ticket is dropped, or refuses
-/// it for an update. Asked under the launches' lock, so a stop that seals
-/// after it has closed the gate either waits for this launch or this launch
-/// was refused. A power-off does not refuse it: a pane is started by a person,
-/// whom a power-off never refuses, and its CLI's start is activity that
-/// cancels the power-off's decision (power/ `barrier`).
+/// it while a power decision, Quit or update has closed admission.
+/// Existing tickets stay counted through registration.
 pub fn launching(id: &str) -> Result<Launching, String> {
     let mut l = launches();
-    if let Some(why) = update_refusal(id) {
+    if let Some(why) = refusal(id) {
         return Err(why);
     }
     let counted = under_update(id);
@@ -221,6 +217,17 @@ pub fn seal(wait: std::time::Duration) -> Result<(), usize> {
         return Err(late);
     }
     Ok(())
+}
+
+/// Quit has committed to exiting even on timeout. A late launch must
+/// return its process to the caller for cleanup instead of registering
+/// after the snapshot. An update can still be canceled, so uses seal().
+pub(crate) fn seal_for_exit(wait: std::time::Duration) -> bool {
+    if seal(wait).is_ok() {
+        return true;
+    }
+    launches().sealed = true;
+    false
 }
 
 /// Whether the update reason is `id`'s: every id's, outside tests. A test

@@ -12,7 +12,7 @@ pub(super) fn at(ms: u64) -> Instant {
 
 /// A board of `active` sessions, the last activity at `last_ms` (None: now).
 pub(super) fn board(active: usize, last_ms: Option<u64>) -> Summary {
-    Summary { busy: active, waiting: 0, stalled: 0, idle_since_ms: None, last_activity: last_ms.map(at), sessions: vec![] }
+    Summary { busy: active, waiting: 0, stalled: 0, idle_since_ms: None, last_activity: last_ms.map(at), ..Summary::default() }
 }
 
 /// A rule as arming leaves it: armed, and holding the machine awake.

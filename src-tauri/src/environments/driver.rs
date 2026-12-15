@@ -512,6 +512,12 @@ impl Driver {
         update::verify_hash(&engine, &running)?;
         let state = engine.core_state(&running)?;
         drop(inspection);
+        // Keep the discovery ticket until the observer owns its new
+        // control link. Quit queues behind that worker's current poll.
+        let _work;
+        if state == GuestState::QuitPending {
+            return Err(ObserveError::Control(QUIT_PENDING.into()));
+        }
         if state != GuestState::Live {
             // An older but cleanly idle guest needs no work ticket. Its
             // inspector still participates in shutdown and maintenance.
@@ -531,7 +537,7 @@ impl Driver {
             // Foreground work may win between inspection and admission.
             // Revalidate the exact receipt and never start the container.
             sidecar::preflight(entry.sidecar.is_some())?;
-            let _work = super::coordinator::starting()?;
+            _work = super::coordinator::starting()?.named(entry.record.name.as_str());
             let mut target = Target::open(&self.root, id)?;
             current()?;
             if engine.existing(entry)? != State::Running {
@@ -565,7 +571,7 @@ impl Driver {
         if ready(entry).is_err() || !sidecar::recorded(entry) {
             return Ok(());
         }
-        let _work = super::coordinator::starting()?;
+        let _work = super::coordinator::starting()?.named(entry.record.name.as_str());
         let mut target = Target::open(&self.root, &entry.record.id)?;
         if lifecycle::fingerprint(&target.entry) != lifecycle::fingerprint(entry) {
             return Err(RECOVERY.into());
@@ -1023,6 +1029,8 @@ impl<'a> Engine<'a> {
         match self.run(&["exec", "-u", "agent", id, &exe, "inspect"])?.as_slice() {
             b"live\n" => Ok(GuestState::Live),
             b"idle\n" => Ok(GuestState::Idle),
+            b"quit\n" => Ok(GuestState::Quit),
+            b"quit-pending\n" => Ok(GuestState::QuitPending),
             b"lost\n" => Ok(GuestState::Lost),
             _ => Err("Invalid response from guest inspection.".into()),
         }
@@ -1047,6 +1055,18 @@ impl<'a> Engine<'a> {
             return Err("the Docker environment is not running".into());
         }
         let (id, exe) = relay_target(e)?;
+        // Discovery and an explicit Attach can bring a guest up under
+        // drain. Count the whole seed transaction and pass the drain in
+        // the envelope. A final closure refuses even these starts.
+        let _launch = if probe {
+            None
+        } else {
+            let entered = crate::power::enter();
+            if let Some(why) = entered.shut() {
+                return Err(why);
+            }
+            Some(entered)
+        };
         let (start_id, mut bytes) = if probe {
             (String::new(), Vec::new())
         } else {
@@ -1069,15 +1089,12 @@ impl<'a> Engine<'a> {
             args.push(&start_id);
         }
         self.check_current()?;
-        let launch = || {
-            self.docker.run_admitted(&args, Input::Hello(bytes), Duration::from_secs(25), || {
-                if !probe && !crate::starts::open_to_all() {
-                    return Err("Guest starts are paused.".into());
-                }
-                admit()
-            })
-        };
-        let response = if probe { launch()? } else { crate::power::admitted(launch)? };
+        let response = self.docker.run_admitted(&args, Input::Hello(bytes), Duration::from_secs(25), || {
+            if !probe && !crate::starts::open_to_all() {
+                return Err("Guest starts are paused.".into());
+            }
+            admit()
+        })?;
         let mut input = response.as_slice();
         let (kind, body) = ipc::read_frame_within(&mut input, WELCOME_MAX).map_err(|e| e.to_string())?;
         let res: Res = parse(&body)?;
@@ -1114,10 +1131,13 @@ fn same_engine(actual: &str, expected: &str) -> Result<(), String> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum GuestState {
     Live,
+    Quit,
+    QuitPending,
     Idle,
     Lost,
 }
 
+pub(super) const QUIT_PENDING: &str = "Quit left unconfirmed guest work. Attach to inspect it.";
 pub(super) const LOST: &str = "Unexplained loss of the guest core. Choose Attach to reconnect, let any work finish, then try again.";
 
 fn recorded_running(id: &str, out: &[u8]) -> Result<bool, String> {

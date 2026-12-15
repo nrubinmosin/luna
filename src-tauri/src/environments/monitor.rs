@@ -19,6 +19,7 @@ const RETRY: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Fleet {
+    newer: bool,
     checked: Option<Instant>,
     targets: HashMap<EnvironmentId, Target>,
 }
@@ -31,6 +32,7 @@ struct Worker {
 #[derive(Default)]
 struct Target {
     proxy: Option<super::approvals::Watch>,
+    name: String,
     receipt: Vec<u8>,
     report: Arc<Mutex<Observation>>,
     worker: Option<Worker>,
@@ -41,12 +43,17 @@ struct Target {
 type Decision = Result<Option<Sealed>, String>;
 enum Command {
     Wake,
+    Closing(u64, crate::power::Pulse, Instant, mpsc::Sender<Closed>),
+    Quit(Instant, mpsc::Sender<QuitResult>),
     Check(bool, mpsc::Sender<Decision>),
     WindDown(Instant, mpsc::Sender<Result<(), String>>),
 }
 
 #[derive(Default)]
 struct Observation {
+    pulse: Option<(Instant, crate::power::Pulse)>,
+    incompatible: bool,
+    mismatch: bool,
     connected: bool,
     stopped: bool,
     valid_after: Option<Instant>,
@@ -63,6 +70,8 @@ impl Observation {
     }
 
     fn disconnected(&mut self) {
+        self.connected = false;
+        self.pulse = None;
         self.idle_until = None;
         self.stopped = false;
         self.delivery.disconnect();
@@ -157,8 +166,27 @@ impl Fleet {
         self.checked.is_none_or(|t| t.elapsed() >= FRESH) || self.targets.values().any(|t| !t.idle())
     }
 
-    fn reconcile(&mut self, entries: Vec<Entry>) {
+    fn registry(&mut self, snapshot: Result<Option<Vec<Entry>>, String>) {
+        match snapshot {
+            Ok(entries) => {
+                let newer = entries.is_none();
+                if self.newer != newer {
+                    self.checked = None;
+                }
+                self.newer = newer;
+                // Even a receipt added and removed between two reads must
+                // invalidate a countdown or an outstanding power decision.
+                if self.reconcile(entries.unwrap_or_default()) {
+                    crate::activity::touch();
+                }
+            }
+            Err(_) => self.checked = None,
+        }
+    }
+
+    fn reconcile(&mut self, entries: Vec<Entry>) -> bool {
         let mut next = HashMap::new();
+        let mut changed = self.checked.is_none();
         for entry in entries {
             if entry.archive() {
                 continue;
@@ -166,8 +194,9 @@ impl Fleet {
             let id = entry.record.id.clone();
             let Ok(receipt) = serde_json::to_vec(&entry) else {
                 self.checked = None;
-                return;
+                return true;
             };
+            changed |= self.targets.get(&id).is_none_or(|t| t.receipt != receipt);
             let mut target = self
                 .targets
                 .remove(&id)
@@ -179,6 +208,7 @@ impl Fleet {
             } else if target.proxy.as_ref().is_none_or(|w| w.finished()) {
                 target.proxy = super::approvals::watch(&entry);
             }
+            target.name = entry.record.name.as_str().into();
             let report = Arc::clone(&target.report);
             target.supervise(&id, || {
                 let (commands, rx) = mpsc::channel();
@@ -187,8 +217,12 @@ impl Fleet {
             });
             next.insert(id, target);
         }
+        // A leftover target left the fleet or became an archive. Archives
+        // carry no activity and must not reset every subsequent countdown.
+        changed |= !self.targets.is_empty();
         self.targets = next;
         self.checked = Some(Instant::now());
+        changed
     }
 
     fn checks(&self) -> Result<Checks, String> {
@@ -232,10 +266,7 @@ pub(super) fn refresh() {
     let snapshot = Store::monitored(&crate::paths::data_dir());
     let mut fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
     let Some(fleet) = fleet.as_mut() else { return };
-    match snapshot {
-        Ok(entries) => fleet.reconcile(entries),
-        Err(_) => fleet.checked = None,
-    }
+    fleet.registry(snapshot);
 }
 
 #[cfg(not(test))]
@@ -246,7 +277,7 @@ pub(super) fn shutdown() {
     if FLEET.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
         return;
     }
-    let Ok(entries) = Store::monitored(&root) else { return };
+    let Ok(Some(entries)) = Store::monitored(&root) else { return };
     use super::driver::sidecar;
     std::thread::scope(|scope| {
         for entry in entries.iter().filter(|e| sidecar::recorded(e)) {
@@ -346,7 +377,8 @@ struct History {
 impl History {
     fn should_start(&self, state: GuestState) -> Result<bool, String> {
         match state {
-            GuestState::Live => Ok(false),
+            GuestState::Live | GuestState::Quit => Ok(false),
+            GuestState::QuitPending => Err(super::driver::QUIT_PENDING.into()),
             GuestState::Lost if self.recovered => Err(LOST.into()),
             GuestState::Lost => Ok(true),
             GuestState::Idle if self.uncertain => Err(LOST.into()),
@@ -575,7 +607,12 @@ pub(super) fn delivery(id: &EnvironmentId) -> Delivery {
     delivery
 }
 
-fn poll(entry: &Entry, link: &mut Option<Link>, delivery: &mut Delivery, running: &mut bool) -> Result<bool, ObserveError> {
+fn poll(
+    entry: &Entry,
+    link: &mut Option<Link>,
+    delivery: &mut Delivery,
+    running: &mut bool,
+) -> Result<(bool, Option<crate::power::Pulse>), ObserveError> {
     if link.is_none() {
         delivery.disconnect();
         *link = Driver::observe(entry, true, running)?;
@@ -586,9 +623,11 @@ fn poll(entry: &Entry, link: &mut Option<Link>, delivery: &mut Delivery, running
             if !status.sealed {
                 delivery.refresh(link)?;
             }
-            Ok(status.free() && delivery.settled())
+            let pulse = link.activity(crate::power::epoch(), false)?;
+            let quiet = link.build_matches && pulse.as_ref().is_some_and(crate::power::Pulse::quiet);
+            Ok((status.free() && delivery.settled() && quiet, pulse))
         }
-        None => Ok(true),
+        None => Ok((true, None)),
     }
 }
 
@@ -596,6 +635,7 @@ fn poll(entry: &Entry, link: &mut Option<Link>, delivery: &mut Delivery, running
 fn reason_for(error: &str) -> &'static str {
     match error {
         LOST => LOST,
+        super::driver::QUIT_PENDING => super::driver::QUIT_PENDING,
         "Guest control needs Refresh." => "Guest control needs Refresh.",
         "Docker Desktop is unavailable." => "Docker Desktop is unavailable.",
         _ => "Unable to verify guest control. Check Docker Desktop and the environment in Settings.",
@@ -667,6 +707,33 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
         };
         let result = match command {
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Ok(Command::Closing(epoch, before, until, reply)) => {
+                report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();
+                if let Some(mut live) = link.take() {
+                    if Instant::now() < until && delivery.settled() {
+                        let sent = Instant::now();
+                        if let Ok(Some(now)) = live.activity(epoch, true) {
+                            if accepts(&before, &now, epoch, until) {
+                                let _ = reply.send(Closed { live, proof: now, sent });
+                            }
+                        }
+                    }
+                }
+                wait = RETRY;
+                continue;
+            }
+            Ok(Command::Quit(until, reply)) => {
+                report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();
+                let result = quit_target(
+                    until,
+                    link.take(),
+                    || Driver::observe(&entry, false, &mut false),
+                    |mut live| live.end_sessions(crate::power::epoch(), true).is_ok(),
+                );
+                let _ = reply.send(result);
+                wait = RETRY;
+                continue;
+            }
             Ok(Command::Check(expected_live, reply)) => {
                 // Do not reconnect a lost live link under the last idle
                 // heartbeat. Stopped and coreless receipts need a new probe.
@@ -700,6 +767,10 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 continue;
             }
             command => {
+                if super::coordinator::frozen() {
+                    wait = Duration::from_millis(250);
+                    continue;
+                }
                 if matches!(command, Ok(Command::Wake)) {
                     // A UI reattachment must not tear down a live control pipe.
                     inactive = Duration::ZERO;
@@ -715,26 +786,43 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
         };
         let mut record = report.lock().unwrap_or_else(|e| e.into_inner());
         match result {
-            Ok(idle) => {
+            Ok((idle, pulse)) => {
+                if record.valid_after.is_some_and(|at| at >= started) {
+                    wait = RETRY;
+                    continue;
+                }
+                let moved = record.connected != link.is_some()
+                    || record.reason.is_some()
+                    || record.pulse.as_ref().map(|(_, p)| p.stamp) != pulse.as_ref().map(|p| p.stamp);
+                record.pulse = pulse.map(|p| (started, p));
+                record.incompatible = link.as_ref().is_some_and(|l| !l.supports_power());
+                record.mismatch = link.as_ref().is_some_and(|l| !l.build_matches);
                 record.connected = link.is_some();
                 retry.success(record.connected);
                 inactive = if link.is_some() { Duration::ZERO } else { inactive_delay(id, inactive) };
                 wait = inactive.max(BEAT);
-                if record.valid_after.is_none_or(|t| t < started) {
-                    record.delivery = delivery.clone();
-                    record.stopped = !running;
-                }
+                record.delivery = delivery.clone();
+                record.stopped = !running;
                 record.set(id, started, idle.then_some(inactive + FRESH), None);
+                drop(record);
+                if moved {
+                    crate::activity::touch();
+                }
             }
             Err(error) => {
                 record.failed(id, started, &error);
                 drop(record);
                 link = None;
                 wait = retry.failure(&error);
+                crate::activity::touch();
             }
         }
     }
 }
+
+mod power;
+use power::{accepts, quit_target, Closed, QuitResult};
+pub(crate) use power::{add_activity, quit_all, wake_links, Barrier};
 
 #[cfg(test)]
 mod tests {
@@ -779,9 +867,23 @@ mod tests {
     }
 
     #[test]
+    fn handing_a_link_to_closure_or_quit_invalidates_the_idle_sample() {
+        let mut report = Observation {
+            connected: true,
+            idle_until: Some(Instant::now() + FRESH),
+            pulse: Some((Instant::now(), Default::default())),
+            ..Default::default()
+        };
+        report.disconnected();
+        assert!(!report.connected && !report.fresh_idle() && report.pulse.is_none());
+    }
+
+    #[test]
     fn first_contact_orderly_exit_and_one_recovery_per_container() {
         let mut h = History::default();
+        assert!(h.should_start(GuestState::QuitPending).is_err());
         assert!(!h.should_start(GuestState::Live).unwrap());
+        assert!(!h.should_start(GuestState::Quit).unwrap());
         assert!(h.should_start(GuestState::Idle).unwrap());
         h.claim(GuestState::Idle).unwrap();
         assert!(h.should_start(GuestState::Idle).unwrap());
@@ -871,6 +973,18 @@ mod tests {
     }
 
     #[test]
+    fn archived_volumes_do_not_keep_resetting_the_power_countdown() {
+        let mut fleet = Fleet::default();
+        let mut entry = super::super::driver::test_creation_entry("a");
+        assert!(fleet.reconcile(vec![entry.clone()]));
+        entry.migration = Some(super::super::store::Migration::Archive);
+        assert!(fleet.reconcile(vec![entry.clone()]));
+        assert!(!fleet.reconcile(vec![entry]));
+        assert!(fleet.targets.is_empty());
+        assert!(!fleet.holds());
+    }
+
+    #[test]
     fn inactive_observations_clear_holds_until_invalidated_or_stale() {
         let mut fleet = Fleet::default();
         assert!(fleet.holds());
@@ -917,7 +1031,7 @@ mod tests {
             let target = Target { worker: Some(Worker { commands, thread }), ..Target::default() };
             target.report().connected = true;
             target.report().set(&id, Instant::now(), Some(FRESH), None);
-            let fleet = Fleet { checked: Some(Instant::now()), targets: HashMap::from([(id, target)]) };
+            let fleet = Fleet { newer: false, checked: Some(Instant::now()), targets: HashMap::from([(id, target)]) };
             assert!(!fleet.holds());
             assert!(decide(fleet.checks().unwrap()).is_err());
         }

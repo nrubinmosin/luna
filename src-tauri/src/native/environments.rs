@@ -47,6 +47,7 @@ enum Maintenance {
 
 #[derive(Default)]
 struct Links {
+    quit_names: Vec<String>,
     workspaces: HashMap<EnvironmentId, Workspace>,
     busy: HashMap<EnvironmentId, Maintenance>,
     /// Ignore an inspection overtaken by maintenance or a newer snapshot.
@@ -233,6 +234,11 @@ fn reconcile(inbox: &Mailbox, authority: &Binding, changes: u64, snapshot: &Valu
         return;
     }
     all.changes += 1;
+    all.quit_names = rows
+        .iter()
+        .filter(|row| row["status"] != "Stopped" && row["status"] != "Archived")
+        .filter_map(|row| row["name"].as_str().map(String::from))
+        .collect();
     // A snapshot taken during maintenance cannot confirm either outcome.
     // Once settled, only a surviving registration can reuse its writer.
     all.busy.retain(|id, state| {
@@ -786,12 +792,27 @@ pub(crate) fn native_event(reader: &(Mailbox, Binding), revision: u64, name: &st
     !event::wants(name) || inbox.scoped_event(origin.clone(), name, payload, bytes, move || corelink::core_state().revision == revision)
 }
 
-pub(super) fn close_guests() {
+pub(super) fn quit_names() -> Vec<String> {
+    links().quit_names.clone()
+}
+
+pub(super) fn close_guests() -> Vec<EnvironmentId> {
     wake();
-    let readers = links().workspaces.values_mut().filter_map(|w| w.link.take()).collect::<Vec<_>>();
+    let mut up = Vec::new();
+    let readers = links()
+        .workspaces
+        .iter_mut()
+        .filter_map(|(id, w)| {
+            if w.state().state == "up" {
+                up.push(id.clone());
+            }
+            w.link.take()
+        })
+        .collect::<Vec<_>>();
     for reader in readers {
         reader.close();
     }
+    up
 }
 
 pub(super) fn flush_workspaces(within: Duration) -> Result<(), String> {

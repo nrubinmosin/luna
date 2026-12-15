@@ -256,6 +256,8 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                 log::warn!("drive: notices {notices:?}");
             }
             "quit" => crate::workspace::quit(cx),
+            #[cfg(luna_test)]
+            "tray-quit" => view.read(cx).models().host.test_tray_quit(),
             "notice" => {
                 let ws = view.read(cx).models().workspace.clone();
                 match rest.split_whitespace().collect::<Vec<_>>().as_slice() {

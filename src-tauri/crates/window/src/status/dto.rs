@@ -188,6 +188,22 @@ pub struct Summary {
     pub stalled: usize,
     pub idle_since_ms: Option<u64>,
     pub sessions: Vec<SessionActivity>,
+    pub remote: Vec<RemoteHolder>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+pub struct RemoteHolder {
+    pub target: String,
+    pub name: String,
+    pub reason: String,
+    pub processes: Vec<String>,
+}
+
+impl RemoteHolder {
+    pub fn line(&self) -> String {
+        let processes = if self.processes.is_empty() { String::new() } else { format!(" ({})", self.processes.join(", ")) };
+        format!("{} · {} — {}{processes}", self.target, self.name, self.reason)
+    }
 }
 
 /// `power://state` and the answers of the power commands (`PowerStateDto`).

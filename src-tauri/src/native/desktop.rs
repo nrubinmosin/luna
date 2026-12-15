@@ -225,7 +225,9 @@ fn leave_by(way: Way) {
     }
     if !request(Request::Quit) {
         if let Some((way, leaving)) = take_way() {
-            finish(way, leaving);
+            let guests = super::environments::close_guests();
+            let _ = super::environments::flush_workspaces(super::QUIT_FLUSH);
+            finish(way, leaving, guests);
         }
         crate::lifecycle::end_process();
     }
@@ -235,14 +237,14 @@ fn leave_by(way: Way) {
 /// (or there is no window): the run marked as ended on purpose, then the
 /// core shut down (Quit) or the new window started (Restart window). As the
 /// Windows session ends neither: the core and the window go with it.
-pub(super) fn finish(way: Way, leaving: crate::lifecycle::Leaving) {
+pub(super) fn finish(way: Way, leaving: crate::lifecycle::Leaving, guests: Vec<crate::environments::EnvironmentId>) {
     leaving.go();
     let ending = crate::sysmenu::session_ending();
     match way {
         Way::Quit => {
             crate::lifecycle::exiting(crate::lifecycle::QUIT_REASON);
-            if !ending {
-                crate::corelink::shut_down();
+            if !ending && !crate::corelink::quit_all(guests) {
+                crate::log::warn("core", "Quit was not confirmed by This PC.");
             }
         }
         Way::Restart(exe) => {
@@ -293,7 +295,7 @@ pub(super) fn restart_window(_: Value) -> Result<Value, String> {
 /// The tray's Quit: the window, once its chat list is written, then the core
 /// and its sessions. The core goes after the window, not before: a window
 /// that could not write its list stays, and stays with its core.
-fn quit() {
+pub(super) fn quit() {
     leave_by(Way::Quit);
 }
 

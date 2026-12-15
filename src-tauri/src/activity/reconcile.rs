@@ -290,7 +290,9 @@ pub(crate) fn fresh() -> Summary {
     if moved || sessions.iter().any(|s| s.busy) {
         stamp(st);
     }
+    let stamp = st.summary.stamp;
     st.summary = Summary::of(sessions, st.last_activity);
+    st.summary.stamp = stamp;
     st.summary.clone()
 }
 

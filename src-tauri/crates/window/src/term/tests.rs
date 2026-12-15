@@ -1032,6 +1032,12 @@ fn the_sessions_exit_and_refused_input_are_said_in_the_pane(cx: &mut TestAppCont
     p.tell(event::PTY_INPUT_REFUSED, json!({ "id": "s1", "waitingKb": 12 }));
     p.settle();
     assert!(p.shows("[keys not delivered: the session is not taking input, 12 KB waiting]"));
+    p.tell(event::PTY_INPUT_REFUSED, json!({"id":"s1","closing":true,"powerCanceled":true}));
+    p.settle();
+    assert!(p.shows("[Power-off cancellation requested by input. Type again.]"));
+    p.tell(event::PTY_INPUT_REFUSED, json!({"id":"s1","closing":true,"powerCommitted":true}));
+    p.settle();
+    assert!(p.shows("[The PC is shutting down. Keys were not delivered.]"));
     // Another session's exit, or an older spawn's of this one, is not its own.
     p.tell(event::PTY_EXIT, json!({ "id": "other", "code": 0, "generation": 1 }));
     p.tell(event::PTY_EXIT, json!({ "id": "s1", "code": 0, "generation": 0 }));

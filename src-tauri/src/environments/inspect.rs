@@ -110,13 +110,22 @@ pub(crate) fn run(data: &Path) -> io::Result<()> {
     let _seal = start_gate(&dir, false)?;
     let singleton = match inspect(data, &dir, mode.is_some()) {
         Err(err) if mode.is_none() && err.kind() == ErrorKind::AlreadyExists => {
-            println!("lost");
+            println!("{}", if dir.join("quit").try_exists()? { "quit-pending" } else { "lost" });
             return Ok(());
         }
         result => result?,
     };
     let Some(mode) = mode else {
-        println!("{}", if singleton.is_some() { "idle" } else { "live" });
+        println!(
+            "{}",
+            if singleton.is_none() {
+                "live"
+            } else if dir.join("quit").try_exists()? {
+                "quit"
+            } else {
+                "idle"
+            }
+        );
         return Ok(());
     };
     let _singleton = singleton.ok_or_else(|| io::Error::other("Guest core is running"))?;

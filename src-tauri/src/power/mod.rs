@@ -53,6 +53,8 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 mod admission;
 mod commands;
 mod machine;
+mod targets;
+pub(crate) use targets::*;
 mod rule;
 #[cfg(test)]
 mod testkit;
@@ -190,6 +192,15 @@ struct State {
     fired: Option<Action>,
     /// Agents' calls under way that may start work (`Entered`).
     admitted: usize,
+    #[cfg(target_os = "linux")]
+    peer: Option<u64>,
+    #[cfg(target_os = "linux")]
+    closing_pipe: Option<std::sync::Weak<crate::endpoint::Stream>>,
+    #[cfg(target_os = "linux")]
+    quitting: bool,
+    #[cfg(target_os = "linux")]
+    power_committed: bool,
+    remote_drain: bool,
     /// The last "armed, not firing" line and when it went out.
     blocked_why: String,
     blocked_logged_ms: u64,
@@ -228,11 +239,14 @@ fn snapshot(st: &State, summary: &Summary) -> PowerState {
 
 pub fn current() -> PowerState {
     let st = state().lock().unwrap_or_else(|e| e.into_inner());
-    snapshot(&st, &crate::activity::summary())
+    snapshot(&st, &combined(crate::activity::summary()))
 }
 
 fn publish(st: &mut State, summary: &Summary) {
     let mut now = snapshot(st, summary);
+    // Keep heartbeat freshness out of window change detection.
+    now.summary.read_at = None;
+    now.summary.stamp = 0;
     if st.last_sent.as_ref() != Some(&now) {
         st.revision += 1;
         now.revision = st.revision;

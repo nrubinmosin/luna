@@ -10,7 +10,7 @@ pub(crate) mod image;
 mod image_claims;
 #[cfg(target_os = "linux")]
 pub(crate) mod inspect;
-mod monitor;
+pub(crate) mod monitor;
 mod process;
 #[cfg(luna_test)]
 pub(crate) mod provision_test;

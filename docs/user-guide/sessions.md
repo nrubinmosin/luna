@@ -8,14 +8,18 @@
   menu, a shortcut) brings the running window up instead
   of opening a second one. A copy of Luna in another folder is another Luna,
   with its own window.
-- **Quit** from the tray ends all of Luna: every session is asked to quit,
-  background helper turns are stopped, then the core and the window go. Claude
+- **Quit** from the tray ends chats and helper turns in connected Docker
+  environments first and on This PC last. Containers keep running.
+  Check `luna.log` for each result. An unreachable guest or an older guest
+  without Quit support may still have sessions running. Luna retries a
+  busy Quit for up to 16 seconds and then tries to stop This PC alone.
+  A notification names unconfirmed guests and warns if sessions on
+  This PC may still be running. Try Quit again after a long update. Claude
   Code is asked by a signal, which runs its exit hooks and keeps a chat's
   worktree for it to resume in (deleting the chat is what lets Claude Code
   remove a clean one); Codex gets the keys a delete sends. Where Claude Code is
   removing a worktree (a chat just deleted, or your own `/exit`), Luna is not
-  gone until that is done. A core still there 30 seconds later is killed with everything
-  it started.
+  gone until that is done. Luna allows extra time for the guest replies.
 - **Restart window** in the tray starts only the window over (terminals drawing
   garbage, say): the core and its sessions keep running, turns in progress
   included, and the new window picks them up.

@@ -327,10 +327,10 @@ impl Store {
     // Only the compatible core can observe a newer registry. Let it
     // replace us. Missing or corrupt evidence within our schema still
     // holds automatic shutdown.
-    pub fn monitored(root: &Path) -> Result<Vec<Entry>, String> {
+    pub fn monitored(root: &Path) -> Result<Option<Vec<Entry>>, String> {
         match Self::read(root)? {
-            Loaded::Current(registry) => Ok(registry.entries),
-            Loaded::Newer => Ok(Vec::new()),
+            Loaded::Current(registry) => Ok(Some(registry.entries)),
+            Loaded::Newer => Ok(None),
         }
     }
 
@@ -692,7 +692,7 @@ mod tests {
         drop(store);
         assert_eq!(Store::snapshot(root).unwrap_err(), NEWER);
         assert_eq!(Store::open(root).err().unwrap(), NEWER);
-        assert!(Store::monitored(root).unwrap().is_empty());
+        assert!(Store::monitored(root).unwrap().is_none());
     }
 
     #[test]
