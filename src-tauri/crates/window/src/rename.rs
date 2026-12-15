@@ -37,7 +37,7 @@ impl Renaming {
                 return;
             }
             let held = slot(this);
-            if let Some(r) = held.take_if(|r| r.chat == id) {
+            if let Some(r) = held.take_if(|r| r.chat == id && r.workspace == ws) {
                 r.give_back(window, cx);
                 let value = input.read(cx).value().to_string();
                 ws.update(cx, |w, cx| w.rename(&id, &value, cx));

@@ -317,8 +317,8 @@ pub struct Workspace {
     ended: HashSet<String>,
     /// Chats whose saved title was looked up this run.
     title_looked: HashSet<String>,
-    /// A notification's chat, come before the state.
-    pending_open: Option<String>,
+    /// Only the shared board keeps the last click while either read is pending.
+    pub(crate) pending_open: Option<crate::state::Place>,
     /// Catalog edits can arrive before the shared board's read completes.
     pending_evictions: HashSet<crate::state::Place>,
     /// The chat whose terminal should take the keyboard, for the board.
@@ -334,6 +334,7 @@ pub struct Workspace {
     exits: HashMap<String, u64>,
     /// Chats whose wait was told as a notification, until they stop waiting.
     announced: HashSet<String>,
+    last_guest_notice: Option<Instant>,
     /// What the core's lifecycle record says each session does, by chat id
     /// (`set_lives`, from the power state): where it has one it is the status
     /// shown, as the counts have it at once; `sessions_meta` says the same
@@ -396,6 +397,7 @@ pub struct Workspace {
     quitting: bool,
     /// An update is being installed: the person's changes are refused.
     frozen: bool,
+    maintenance: bool,
     /// The list's last write for an update is acknowledged
     /// (`save_for_install`): what changes after it, the core's looks
     /// included, is kept in memory only, so that nothing is written after
@@ -530,6 +532,7 @@ impl Workspace {
             polling: false,
             exits: HashMap::new(),
             announced: HashSet::new(),
+            last_guest_notice: None,
             lives: HashMap::new(),
             notices: FileNotices::default(),
             gpu_hint: None,
@@ -554,6 +557,7 @@ impl Workspace {
             edits: 0,
             quitting: false,
             frozen: false,
+            maintenance: false,
             sealed: false,
             admitted: 0,
             titles: 0,
@@ -743,9 +747,6 @@ impl Workspace {
         // A chat kept as waiting was told of in the run that saw it begin.
         self.announced = self.state.chats().filter(|c| c.status == Status::Waiting).map(|c| c.id.clone()).collect();
         self.loaded = true;
-        if let Some(id) = self.pending_open.take() {
-            self.open_chat(&id, cx);
-        }
         if write {
             self.write(cx);
         }
@@ -806,7 +807,7 @@ impl Workspace {
     pub fn notices(&self) -> Vec<StateNotice> {
         let n = |key, text: String, retry, ok| StateNotice { key, text, retry, ok, quit_anyway: false, choices: Vec::new() };
         let mut out = Vec::new();
-        if self.frozen {
+        if self.frozen && !self.maintenance {
             out.push(n(
                 "frozen",
                 "Installing the update: the chat list takes no changes until it is installed or called off.".into(),
@@ -1330,6 +1331,25 @@ impl Workspace {
         })
     }
 
+    pub(crate) fn read_failed(&self) -> bool {
+        self.notices.read_error.is_some()
+    }
+
+    /// The catalog and the shared board must both accept the new chat.
+    pub(crate) fn creation_wait(&self, cx: &App) -> Option<String> {
+        self.list_wait().or_else(|| {
+            let owner = self.board_owner(cx)?;
+            let board = owner.read(cx);
+            if board.read_failed() {
+                Some("This PC could not read the shared board. Use Retry above the board first.".into())
+            } else if !board.loaded {
+                Some("Loading the shared board on This PC...".into())
+            } else {
+                board.unfrozen().err()
+            }
+        })
+    }
+
     pub fn live(&self, id: &str) -> Live {
         self.live.get(id).cloned().unwrap_or_default()
     }
@@ -1742,6 +1762,7 @@ impl Workspace {
     /// since its last write (the core's looks) is written, as is a place of
     /// the window's held back.
     pub fn thaw(&mut self, cx: &mut Context<Self>) {
+        self.maintenance = false;
         crate::desktop::unseal_places(cx);
         if std::mem::take(&mut self.sealed) && self.loaded {
             self.write(cx);
@@ -1770,7 +1791,13 @@ impl Workspace {
     /// promoted, an account renamed), so nothing is done that the list could
     /// not then record.
     pub fn unfrozen(&self) -> Result<(), String> {
-        if self.frozen { Err(FROZEN.into()) } else { Ok(()) }
+        if self.maintenance {
+            Err("The environment is under maintenance.".into())
+        } else if self.frozen {
+            Err(FROZEN.into())
+        } else {
+            Ok(())
+        }
     }
 
     /// The list's last write for an install, made once the sessions are
@@ -1796,6 +1823,7 @@ impl Workspace {
         if let Err(why) = self.unfrozen() {
             return then(Err(why), cx);
         }
+        self.maintenance = true;
         self.freeze(cx);
         self.save_and_seal(then, cx);
     }
@@ -2007,7 +2035,10 @@ impl Workspace {
     }
 
     /// Current helpers under chats that are listed on this board.
-    pub fn sidebar_helper_count(&self, board: usize) -> usize {
+    pub fn sidebar_helper_count(&self, board: usize, cx: &App) -> usize {
+        if !self.core_up(cx) || !self.helpers_known() {
+            return 0;
+        }
         self.helpers
             .iter()
             .filter(|h| h.tab().is_some())
@@ -2045,20 +2076,19 @@ impl Workspace {
         if self.frozen {
             return;
         }
-        if !self.loaded {
-            self.pending_open = Some(id.to_owned());
-            return;
-        }
-        if self.state.find(id).is_none() {
-            return;
-        }
-        // Its own board, so the sidebar lists it.
-        let board = self.state.find(id).map_or(self.state.board, |c| c.board);
+        let loaded = self.loaded;
+        let board = self.state.find(id).map(|c| c.board);
         let place = self.place(id, cx);
         self.edit_board(cx, |w, cx| {
             if w.frozen {
                 return;
             }
+            if !loaded || !w.loaded {
+                w.pending_open = Some(place);
+                return;
+            }
+            w.pending_open = None;
+            let Some(board) = board else { return };
             w.state.set_board(board);
             w.state.open_chat(&place);
             w.focus_request = Some(place);
@@ -2152,6 +2182,9 @@ impl Workspace {
             let Some(owner) = crate::target_models(&target, cx) else {
                 return false;
             };
+            if owner.workspace.read(cx).state.sidebar.folded {
+                return false;
+            }
             let Some(id) = owner.workspace.read(cx).state.numbered(self.state.board).get(digit - 1).cloned() else {
                 return false;
             };
@@ -2159,6 +2192,9 @@ impl Workspace {
             self.state.show_chat(&place);
             self.focus_request = Some(place);
         } else {
+            if layout == 1 && self.state.sidebar.folded && cx.global::<crate::Targets>().0.len() > 1 {
+                return false;
+            }
             let chat = self.state.digit(digit);
             if layout == 1 && chat.is_none() {
                 return false;
@@ -2225,11 +2261,11 @@ impl Workspace {
 
     /// A chat the new-chat dialog made, listed and seated where it will be
     /// seen (`WindowState::auto_place`).
-    /// None while frozen for an update: nothing is listed.
-    pub fn add_chat(&mut self, folder: &str, chat: Chat, by_person: bool, cx: &mut Context<Self>) -> Option<Placed> {
-        if self.frozen {
-            log::warn!("chat {} not listed: {FROZEN}", chat.id);
-            return None;
+    /// Return the refusal to the dialog or the orphan notice.
+    pub fn add_chat(&mut self, folder: &str, chat: Chat, by_person: bool, cx: &mut Context<Self>) -> Result<Placed, String> {
+        self.unfrozen()?;
+        if let Some(why) = self.creation_wait(cx) {
+            return Err(why);
         }
         let id = chat.id.clone();
         let n = self.state.folders.len();
@@ -2237,7 +2273,7 @@ impl Workspace {
         if self.board_owner(cx).is_some() {
             self.changed(cx);
         }
-        self.place_chat(&id, cx)
+        self.place_chat(&id, cx).ok_or_else(|| "Could not place the chat on the shared board.".into())
     }
 
     /// Unlist at once, but hold the update's last write until the core replies.
@@ -2454,13 +2490,26 @@ impl Workspace {
         self.ended.remove(id)
     }
 
-    /// A notification the core asks for (`event::NOTIFY`).
-    pub fn on_notice(&mut self, title: String, body: String, chat_id: Option<String>) {
-        self.notify(Notice { title, body, chat_id, sound: self.prefs.sound });
-    }
-
-    fn notify(&self, notice: Notice) {
-        if let Err(e) = self.host.notify(notice) {
+    /// Only This PC issues OS notices. A guest wait is derived here
+    /// from a known chat in an admitted poll, never a guest toast command.
+    pub fn on_notice(&mut self, title: String, body: String, chat_id: Option<String>, cx: &App) {
+        let origin = self.host.binding();
+        let Some((_, native)) = cx.global::<crate::Targets>().0.first() else { return };
+        if native.host.binding().target != crate::identity::Target::ThisPc || !self.host.attachment_current() {
+            return;
+        }
+        if origin.target != crate::identity::Target::ThisPc {
+            // Alternating polls may report a new wait every few seconds.
+            // Keep the budget with this catalog across reader replacements.
+            let now = cx.background_executor().now();
+            if self.last_guest_notice.is_some_and(|at| now.duration_since(at) < Duration::from_secs(30)) {
+                return;
+            }
+            self.last_guest_notice = Some(now);
+        }
+        let title = crate::target_text(&origin.target, title, cx);
+        let notice = Notice { origin, title, body, chat_id, sound: self.prefs.sound };
+        if let Err(e) = native.host.notify(notice) {
             log::warn!("notify: {e}");
         }
     }
@@ -2699,12 +2748,24 @@ impl Workspace {
             if next != Status::Waiting {
                 self.announced.remove(id);
             } else if self.announced.insert(id.clone()) {
-                self.notify(Notice {
-                    title: format!("{} is waiting", provider_label(chat.provider)),
-                    body: format!("\u{201c}{}\u{201d} needs your input", self.state.find(id).map_or(&chat.name, |c| &c.name)),
-                    chat_id: Some(id.clone()),
-                    sound: self.prefs.sound,
-                });
+                let name = self.state.find(id).map_or(&chat.name, |c| &c.name);
+                let name = if self.host.session_paths().is_guest() {
+                    name.chars()
+                        .filter(|c| {
+                            !c.is_control()
+                                && !matches!(c,'\u{061c}'|'\u{200e}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                        })
+                        .take(80)
+                        .collect::<String>()
+                } else {
+                    name.clone()
+                };
+                self.on_notice(
+                    format!("{} is waiting", provider_label(chat.provider)),
+                    format!("\u{201c}{name}\u{201d} needs your input"),
+                    Some(id.clone()),
+                    cx,
+                );
             }
             let paths = self.state.session_paths;
             let c = self.state.find_mut(id).expect("found");

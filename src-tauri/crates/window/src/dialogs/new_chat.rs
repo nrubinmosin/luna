@@ -139,12 +139,16 @@ pub struct NewChat {
 
 impl NewChat {
     pub fn new(models: Models, layer: WeakEntity<DialogLayer>, folder: Option<String>, cx: &mut Context<Self>) -> NewChat {
-        let subs = vec![
+        let mut subs = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.observe(&models.workspace, |this, _, cx| this.accounts_came(cx)),
             // Which accounts are signed out, as the status bar learns it.
             cx.observe(&models.status, |_, _, cx| cx.notify()),
         ];
+        let board = crate::workspace::preferences(&models.workspace, cx);
+        if board != models.workspace {
+            subs.push(cx.observe(&board, |this, _, cx| this.accounts_came(cx)));
+        }
         let (start, last) = {
             let ws = models.workspace.read(cx);
             let first = ws.offered_folders(folder.as_deref()).into_iter().next();
@@ -180,7 +184,7 @@ impl NewChat {
             browser: None,
             _subs: subs,
         };
-        dialog.list_wait = dialog.models.workspace.read(cx).list_wait();
+        dialog.list_wait = dialog.models.workspace.read(cx).creation_wait(cx);
         dialog.refresh(cx);
         dialog
     }
@@ -196,7 +200,7 @@ impl NewChat {
     /// account taken, and the last chat's folder, as a dialog opened with
     /// them would.
     fn accounts_came(&mut self, cx: &mut Context<Self>) {
-        let wait = self.models.workspace.read(cx).list_wait();
+        let wait = self.models.workspace.read(cx).creation_wait(cx);
         let list_came = self.list_wait.is_some() && wait.is_none();
         if list_came && self.folder.is_empty() {
             let ws = self.models.workspace.read(cx);

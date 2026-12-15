@@ -87,6 +87,8 @@ impl<T: HasWindowHandle + HasDisplayHandle + ?Sized> Parent for T {}
 /// A notification, as the page sends one (src/shared/lib/notify.ts).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Notice {
+    /// Set by the window, never taken from notification text or wire data.
+    pub origin: crate::identity::Binding,
     pub title: String,
     pub body: String,
     /// The chat it is about: a click opens it.
@@ -116,7 +118,8 @@ impl ToastClick {
         let Some(chat_id) = self.chat_id.filter(|_| current(&self.origin)) else {
             return false;
         };
-        inbox.trusted_scoped_event(event::OPEN_CHAT, serde_json::json!({ "chatId": chat_id }), move || current(&self.origin))
+        let place = crate::state::Place::new(&self.origin.target, &chat_id);
+        inbox.toast(place, move || current(&self.origin))
     }
 }
 
@@ -836,10 +839,13 @@ mod tests {
     fn the_desktops_events_and_requests_reach_the_window(cx: &mut TestAppContext) {
         let (host, mailbox, _keeper, cx) = open(cx, true);
         // What the board will send when a chat waits, through the host.
-        let notice =
-            Notice {
-                title: "Claude is waiting".into(), body: "“chat” needs your input".into(), chat_id: Some("c1".into()), sound: true
-            };
+        let notice = Notice {
+            origin: Default::default(),
+            title: "Claude is waiting".into(),
+            body: "“chat” needs your input".into(),
+            chat_id: Some("c1".into()),
+            sound: true,
+        };
         host.notify(notice.clone()).unwrap();
         assert_eq!(*host.desktop.notices.lock().unwrap(), vec![notice]);
         // Its click, as the host answers it: the window comes up, and the chat is asked for.

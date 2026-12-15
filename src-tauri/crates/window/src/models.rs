@@ -268,6 +268,13 @@ impl Models {
 pub(crate) fn deliver(models: &Models, message: Message, cx: &mut App) {
     match message {
         Message::Run(f) => f(),
+        Message::Toast(place, current) => {
+            if current()
+                && let Some(owner) = crate::target_models(&place.target(), cx)
+            {
+                owner.workspace.update(cx, |w, cx| w.open_chat(place.id(), cx));
+            }
+        }
         Message::Event { name, payload } => on_event(models, &name, payload, cx),
         Message::Scoped { origin, name, payload, current, _reservation } => {
             if current()
@@ -414,8 +421,9 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
                 Err(e) => log::warn!("{name}: {e}"),
             }
         }
+        event::NOTIFY if models.host.binding().target != crate::identity::Target::ThisPc => {}
         event::NOTIFY => match serde_json::from_value::<CoreNotice>(payload) {
-            Ok(n) => models.workspace.update(cx, |w, _| w.on_notice(n.title, n.body, n.chat_id)),
+            Ok(n) => models.workspace.update(cx, |w, cx| w.on_notice(n.title, n.body, n.chat_id, cx)),
             Err(e) => log::warn!("{name}: {e}"),
         },
         // `cli://status` is the panels' too (their Settings shows each CLI's

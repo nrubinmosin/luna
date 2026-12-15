@@ -1,9 +1,13 @@
-//! The board's chats, by folder. The same pin holds the list beside the
+//! The board's chats, by target and folder. The same pin holds the list beside the
 //! board or leaves a strip that opens over it under the pointer.
 
+use crate::dto::LinkState;
+use crate::identity::Target;
 use crate::kit::paint::source_list_shadow;
 use crate::kit::{Button, Line, MenuItem, R_CARD, Tipped, badge, face, list, menu, selected_text, status_dot, status_fill, tips_on};
 use crate::models::Models;
+use crate::state::Place;
+mod groups;
 use crate::motion::{self, EASE_OUT};
 use crate::rename::Renaming;
 use crate::scale::u;
@@ -18,6 +22,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div, point, px, rgb,
 };
 use gpui_component::input::Input;
+use groups::{Group, OFFLINE, connected, key};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -59,7 +64,7 @@ impl Slide {
 }
 
 struct RowMenu {
-    chat: String,
+    chat: Place,
     at: Point<Pixels>,
     keyboard: Option<KeyboardMenu>,
 }
@@ -85,6 +90,10 @@ enum RowAction {
 }
 
 impl RowAction {
+    fn needs_link(self) -> bool {
+        matches!(self, Self::Properties | Self::Delete)
+    }
+
     fn item(self) -> (&'static str, &'static str) {
         match self {
             Self::Properties => ("properties", "Properties…"),
@@ -101,12 +110,13 @@ pub struct Sidebar {
     pub(crate) renders: usize,
     over: bool,
     slide: Option<Slide>,
-    hovered_row: Option<String>,
+    hovered_row: Option<Place>,
     menu: Option<RowMenu>,
     tips: bool,
     focus: FocusHandle,
     pin: FocusHandle,
-    rows: HashMap<String, RowFocus>,
+    rows: HashMap<Place, RowFocus>,
+    starts: HashMap<Target, groups::Start>,
     tab_stops: bool,
     scroll: ScrollHandle,
     #[cfg(any(test, feature = "shots"))]
@@ -133,6 +143,7 @@ impl Sidebar {
             focus: cx.focus_handle(),
             pin: cx.focus_handle(),
             rows: HashMap::new(),
+            starts: HashMap::new(),
             tab_stops: false,
             scroll: ScrollHandle::new(),
             #[cfg(any(test, feature = "shots"))]
@@ -157,8 +168,8 @@ impl Sidebar {
         true
     }
 
-    pub(crate) fn open_menu(&mut self, chat: &str, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.menu = Some(RowMenu { chat: chat.to_owned(), at, keyboard: None });
+    pub(crate) fn open_menu(&mut self, chat: impl Into<Place>, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.menu = Some(RowMenu { chat: chat.into(), at, keyboard: None });
         cx.notify();
     }
 
@@ -208,11 +219,14 @@ impl Sidebar {
         cx.notify();
     }
 
-    fn open_from_keyboard(&mut self, id: &str, at: Point<Pixels>, restore: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
-        let copy = self.workspace().read(cx).state.find(id).is_some_and(|chat| chat.session_id.is_some());
+    fn open_from_keyboard(&mut self, id: &Place, at: Point<Pixels>, restore: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = crate::target_models(&id.target(), cx) else { return };
+        let online = connected(&owner, cx);
+        let copy = owner.workspace.read(cx).state.find(id.id()).is_some_and(|chat| chat.session_id.is_some());
         let items: Vec<_> = [RowAction::Properties, RowAction::Rename, RowAction::CopyId, RowAction::Delete]
             .into_iter()
             .filter(|action| *action != RowAction::CopyId || copy)
+            .filter(|action| online || !action.needs_link())
             .map(|action| (action, cx.focus_handle()))
             .collect();
         items[0].1.focus(window, cx);
@@ -253,21 +267,29 @@ impl Sidebar {
         true
     }
 
-    pub(crate) fn rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.workspace().read(cx).state.find(id).map(|c| c.name.clone()) else { return };
-        let (ws, home) = (self.workspace().clone(), self.models.home.clone());
-        self.renaming = Some(Renaming::start(id, &name, ws, home, |s: &mut Sidebar| &mut s.renaming, window, cx));
+    pub(crate) fn rename(&mut self, place: impl Into<Place>, window: &mut Window, cx: &mut Context<Self>) {
+        let place = place.into();
+        let Some(owner) = crate::target_models(&place.target(), cx) else { return };
+        let id = place.id();
+        let ws = owner.workspace;
+        let Some(name) = ws.read(cx).state.find(id).map(|c| c.name.clone()) else { return };
+        self.renaming = Some(Renaming::start(id, &name, ws, self.models.home.clone(), |s: &mut Sidebar| &mut s.renaming, window, cx));
         cx.notify();
     }
 
-    fn act(&mut self, action: RowAction, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn act(&mut self, action: RowAction, place: &Place, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menu(window, cx);
+        let Some(owner) = crate::target_models(&place.target(), cx) else { return };
+        if !owner.host.attachment_current() || (action.needs_link() && !connected(&owner, cx)) {
+            return;
+        }
+        let id = place.id();
         match action {
-            RowAction::Properties => crate::panels::open_properties(id, window, cx),
-            RowAction::Rename => self.rename(id, window, cx),
+            RowAction::Properties => crate::panels::properties_from_pane(owner, id, window, cx),
+            RowAction::Rename => self.rename(place, window, cx),
             RowAction::CopyId => {
-                let Some(session) = self.workspace().read(cx).state.find(id).and_then(|c| c.session_id.clone()) else { return };
-                let written = self.models.host.write_clipboard_text(session);
+                let Some(session) = owner.workspace.read(cx).state.find(id).and_then(|c| c.session_id.clone()) else { return };
+                let written = owner.host.write_clipboard_text(session);
                 cx.background_spawn(async move {
                     if let Err(e) = written.await {
                         log::warn!("copy the session id: {e}");
@@ -276,7 +298,7 @@ impl Sidebar {
                 .detach();
             }
             RowAction::Delete => {
-                let seam = self.workspace().read(cx).seams.delete_chat.clone();
+                let seam = owner.workspace.read(cx).seams.delete_chat.clone();
                 match seam {
                     Some(seam) => seam(id.to_owned(), window, cx),
                     None => log::warn!("delete chat: the delete dialog is not in this build yet"),
@@ -286,9 +308,10 @@ impl Sidebar {
     }
 
     fn menu(&self, p: &Palette, menu_at: &RowMenu, chat: &Chat, cx: &mut Context<Self>) -> AnyElement {
+        let online = crate::target_models(&menu_at.chat.target(), cx).is_some_and(|m| connected(&m, cx));
         let item = |action: RowAction, enabled: bool| {
             let (key, label) = action.item();
-            let id = chat.id.clone();
+            let id = menu_at.chat.clone();
             let sidebar = cx.entity().downgrade();
             Line::Item(
                 MenuItem::new(
@@ -298,8 +321,14 @@ impl Sidebar {
                         let _ = sidebar.update(cx, |this, cx| this.act(action, &id, window, cx));
                     }),
                 )
-                .enabled(enabled)
-                .hint(if action == RowAction::CopyId { session_hint(chat) } else { None })
+                .enabled(enabled && (online || !action.needs_link()))
+                .hint(if !online && action.needs_link() {
+                    Some(OFFLINE.into())
+                } else if action == RowAction::CopyId {
+                    session_hint(chat)
+                } else {
+                    None
+                })
                 .with_focus(
                     menu_at
                         .keyboard
@@ -331,14 +360,15 @@ impl Sidebar {
             .into_any_element()
     }
 
-    fn row_action(&self, p: &Palette, action: RowAction, chat: &str, selected: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn row_action(&self, p: &Palette, action: RowAction, chat: &Place, selected: bool, cx: &mut Context<Self>) -> AnyElement {
         let (key, label) = action.item();
         let (glyph, danger) = match action {
             RowAction::Delete => (Glyph::Delete, true),
             _ => (Glyph::Rename, false),
         };
         let id = chat.to_owned();
-        let selector = format!("row-{key}-{id}");
+        let selector = groups::key(&id.target(), format!("row-{key}-{}", id.id()));
+        let enabled = !danger || crate::target_models(&id.target(), cx).is_some_and(|m| connected(&m, cx));
         let controls = &self.rows[chat];
         let focus = if danger { &controls.delete } else { &controls.rename };
         let fg = if selected { selected_text(p) } else { p.text };
@@ -358,7 +388,8 @@ impl Sidebar {
             .cursor_pointer()
             .text_color(fg)
             .hover(move |s| if danger { s.bg(red).text_color(rgb(gb::LIGHT0)) } else { s.bg(hover) })
-            .tip(self.tips, p, vec![label.into()])
+            .when(!enabled, |d| d.opacity(0.45))
+            .tip(self.tips, p, vec![if enabled { label } else { OFFLINE }.into()])
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.act(action, &id, window, cx);
@@ -367,28 +398,26 @@ impl Sidebar {
             .into_any_element()
     }
 
-    fn row(&self, p: &Palette, chat: &Chat, number: Option<usize>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let ws = self.workspace().read(cx);
+    fn row(&self, p: &Palette, group: &Group, chat: &Chat, number: Option<usize>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let ws = group.models.workspace.read(cx);
         let state = ws.boards(cx);
-        let place = ws.place(&chat.id, cx);
+        let seat = ws.place(&chat.id, cx);
         let live = ws.live(&chat.id);
         let status = ws.shown_status(chat, cx);
-        let active = match place.local() {
-            Some(id) => state.active.as_deref() == Some(id),
-            None => state.home_chat() == Some(&place),
-        };
+        let active = state.home_chat() == Some(&seat);
         // A board of panes numbers them; a board of one, the list.
         let (shown_as, on_screen) = if state.layout() > 1 {
-            (state.pane_of(&place).map(|i| i + 1), state.pane_of(&place).is_some())
+            (state.pane_of(&seat).map(|i| i + 1), state.pane_of(&seat).is_some())
         } else {
-            (number.filter(|n| *n <= 9), state.seat(0) == Some(&place))
+            (number.filter(|n| *n <= 9), state.seat(0) == Some(&seat))
         };
-        let id = chat.id.clone();
+        let place = Place::new(&group.target, &chat.id);
+        let id = place.clone();
         let focus = &self.rows[&id].row;
         let focused = window.last_input_was_keyboard() && focus.contains_focused(window, cx);
-        let editing = self.renaming.as_ref().filter(|r| r.chat == id);
+        let editing = self.renaming.as_ref().filter(|r| r.workspace == group.models.workspace && r.chat == chat.id);
         let has_menu = self.menu.as_ref().is_some_and(|m| m.chat == id);
-        let actions = editing.is_none() && (active || focused || self.hovered_row.as_deref() == Some(&id) || has_menu);
+        let actions = editing.is_none() && (active || focused || self.hovered_row.as_ref() == Some(&id) || has_menu);
         let name = match editing {
             Some(r) => div().selector(|| "rename-input".into()).flex_1().min_w_0().child(Input::new(&r.input).h(u(18.))),
             None => div().flex_1().min_w_0().truncate().child(SharedString::from(chat.name.clone())),
@@ -418,14 +447,12 @@ impl Sidebar {
             .absolute()
             .inset_0()
         };
-        let ws_entity = self.workspace().clone();
+        let ws_entity = group.models.workspace.clone();
+        let row_id = key(&group.target, format!("row-{}", chat.id));
         list::row(p, active)
             .when(has_menu && !active, |d| d.bg(p.raise).rounded(u(5.)))
-            .id(SharedString::from(format!("row-{id}")))
-            .selector({
-                let id = id.clone();
-                move || format!("row-{id}")
-            })
+            .id(SharedString::from(row_id.clone()))
+            .selector(move || row_id.clone())
             .track_focus(focus)
             .focus_visible(|s| s.border_1().border_color(p.info).rounded(u(5.)))
             .gap(u(4.))
@@ -433,7 +460,7 @@ impl Sidebar {
             .h(u(22.))
             .on_click({
                 let id = id.clone();
-                move |_, _, cx| ws_entity.update(cx, |w, cx| w.show_chat(&id, cx))
+                move |_, _, cx| ws_entity.update(cx, |w, cx| w.show_chat(id.id(), cx))
             })
             .on_key_down(cx.listener({
                 let id = id.clone();
@@ -477,7 +504,7 @@ impl Sidebar {
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                 if *over {
                     this.hovered_row = Some(id.clone());
-                } else if this.hovered_row.as_deref() == Some(&id) {
+                } else if this.hovered_row.as_ref() == Some(&id) {
                     this.hovered_row = None;
                 } else {
                     return;
@@ -491,19 +518,19 @@ impl Sidebar {
             .children(draft.map(|tag| badge(p, Some(p.attention), div().max_w(u(60.)).truncate().child(tag))))
             .children(shown_as.map(|n| badge(p, on_screen.then_some(p.info), n.to_string())))
             .when(actions, |row| {
-                row.child(self.row_action(p, RowAction::Rename, &chat.id, active, cx)).child(self.row_action(
+                row.child(self.row_action(p, RowAction::Rename, &place, active, cx)).child(self.row_action(
                     p,
                     RowAction::Delete,
-                    &chat.id,
+                    &place,
                     active,
                     cx,
                 ))
             })
             .when(!actions && editing.is_none() && !chat.account.is_empty(), |row| {
-                let id = chat.id.clone();
+                let label = key(&group.target, format!("sidebar-account-{}", chat.id));
                 row.child(
                     div()
-                        .debug_selector(move || format!("sidebar-account-{id}"))
+                        .debug_selector(move || label.clone())
                         .min_w_0()
                         .flex_shrink(1.)
                         .truncate()
@@ -514,37 +541,32 @@ impl Sidebar {
             .into_any_element()
     }
 
-    fn section(
-        &self,
-        p: &Palette,
-        folder: &Folder,
-        chats: &[Chat],
-        numbers: &[String],
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let ws = self.workspace().clone();
+    fn section(&self, p: &Palette, folder: &Folder, chats: &[Chat], group: &Group, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let ws = group.models.workspace.clone();
         let folder_id = folder.id.clone();
+        let label = key(&group.target, format!("folder-{folder_id}"));
         let new_here = {
             let path = folder.path.clone();
-            let id = format!("folder-{}-new", folder.id);
+            let id = format!("{label}-new");
+            let owner = group.models.clone();
+            let online = connected(&owner, cx);
             div()
                 .id(SharedString::from(id.clone()))
                 .selector(move || id)
                 .flex_none()
-                .tip(self.tips, p, vec!["New chat in this folder".into()])
+                .when(!online, |d| d.opacity(0.45))
+                .tip(self.tips, p, vec![if online { "New chat in this folder" } else { OFFLINE }.into()])
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    crate::dialogs::open_new_chat(Some(path.clone()), window, cx);
+                    if connected(&owner, cx) {
+                        crate::dialogs::new_chat_for(owner.clone(), Some(path.clone()), window, cx);
+                    }
                 })
                 .child(face(p, "+"))
         };
         let head = div()
-            .id(SharedString::from(format!("folder-{}", folder.id)))
-            .selector({
-                let id = folder.id.clone();
-                move || format!("folder-{id}")
-            })
+            .id(SharedString::from(label.clone()))
+            .selector(move || label.clone())
             .flex()
             .flex_none()
             .items_center()
@@ -563,46 +585,48 @@ impl Sidebar {
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::BOLD)
-                    .child(self.models.host.session_paths().leaf(&folder.path).to_owned()),
+                    .child(group.models.host.session_paths().leaf(&folder.path).to_owned()),
             )
             .child(div().flex_none().child(chats.len().to_string()))
             .child(new_here);
         let rows: Vec<AnyElement> = if folder.open {
-            chats.iter().map(|c| self.row(p, c, numbers.iter().position(|n| *n == c.id).map(|i| i + 1), window, cx)).collect()
+            chats.iter().map(|c| self.row(p, group, c, group.numbers.iter().position(|n| *n == c.id).map(|i| i + 1), window, cx)).collect()
         } else {
             Vec::new()
         };
         div().flex().flex_col().flex_none().child(head).children(rows).into_any_element()
     }
 
-    fn strip(&self, p: &Palette, folders: &[(Folder, Vec<Chat>)], cx: &App) -> impl IntoElement {
-        let ws = self.workspace().read(cx);
-        let active = ws.boards(cx).home_chat().filter(|p| **p == ws.place(p.id(), cx)).map(|p| p.id());
+    fn strip(&self, p: &Palette, groups: &[Group], cx: &App) -> impl IntoElement {
+        let active = self.workspace().read(cx).state.home_chat();
         let mut rows = Vec::new();
-        for (i, (_, chats)) in folders.iter().enumerate() {
-            if i > 0 {
-                rows.push(div().flex_none().w(u(12.)).h(u(2.)).my(u(2.)).rounded(u(1.)).bg(p.text_dim.opacity(0.4)).into_any_element());
-            }
-            for chat in chats {
-                let id = chat.id.clone();
-                let ws_entity = self.workspace().clone();
-                rows.push(
-                    list::row(p, active == Some(id.as_str()))
-                        .id(SharedString::from(format!("strip-{id}")))
-                        .selector({
-                            let id = id.clone();
-                            move || format!("strip-{id}")
-                        })
-                        .w(u(20.))
-                        .h(u(20.))
-                        .mx_0()
-                        .px_0()
-                        .justify_center()
-                        .tip(self.tips, p, chat_tip(chat, &ws.live(&id)))
-                        .on_click(move |_, _, cx| ws_entity.update(cx, |w, cx| w.show_chat(&id, cx)))
-                        .child(bead(p, ws.shown_status(chat, cx), cx))
-                        .into_any_element(),
-                );
+        for group in groups {
+            let ws = group.models.workspace.read(cx);
+            for (_, chats) in &group.folders {
+                if !rows.is_empty() {
+                    rows.push(div().flex_none().w(u(12.)).h(u(2.)).my(u(2.)).rounded(u(1.)).bg(p.text_dim.opacity(0.4)).into_any_element());
+                }
+                for chat in chats {
+                    let id = chat.id.clone();
+                    let ws_entity = group.models.workspace.clone();
+                    let selector = key(&group.target, format!("strip-{id}"));
+                    let mut lines = chat_tip(chat, &ws.live(&id));
+                    lines.insert(0, format!("{} · {}", group.name, crate::link_label(&group.models, cx)).into());
+                    rows.push(
+                        list::row(p, active == Some(&Place::new(&group.target, &id)))
+                            .id(SharedString::from(selector.clone()))
+                            .selector(move || selector.clone())
+                            .w(u(20.))
+                            .h(u(20.))
+                            .mx_0()
+                            .px_0()
+                            .justify_center()
+                            .tip(self.tips, p, lines)
+                            .on_click(move |_, _, cx| ws_entity.update(cx, |w, cx| w.show_chat(&id, cx)))
+                            .child(bead(p, ws.shown_status(chat, cx), cx))
+                            .into_any_element(),
+                    );
+                }
             }
         }
         div().id("sidebar-strip").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().items_center().gap(u(3.)).children(rows)
@@ -659,20 +683,30 @@ impl Render for Sidebar {
         }
         let p = self.models.shell.read(cx).palette();
         let state = &self.workspace().read(cx).state;
-        let board = self.workspace().read(cx).boards(cx).board;
-        let pinned = self.workspace().read(cx).boards(cx).sidebar.pinned;
-        let numbers = state.numbered(board);
-        let folders: Vec<(Folder, Vec<Chat>)> =
-            state.folders_of_board(board).into_iter().map(|(f, chats)| (f.clone(), chats.into_iter().cloned().collect())).collect();
-        self.rows.retain(|id, _| state.find(id).is_some_and(|chat| chat.board == board));
-        for chat in folders.iter().flat_map(|(_, chats)| chats) {
-            self.rows.entry(chat.id.clone()).or_insert_with(|| RowFocus {
-                row: cx.focus_handle().tab_stop(self.tab_stops),
-                rename: cx.focus_handle().tab_stop(self.tab_stops),
-                delete: cx.focus_handle().tab_stop(self.tab_stops),
-            });
+        let board = state.board;
+        let pinned = state.sidebar.pinned;
+        let groups = Group::all(board, cx);
+        let headings = groups.len() > 1;
+        let mut visible = std::collections::HashSet::new();
+        self.starts.retain(|target, state| {
+            groups.iter().any(|g| &g.target == target && (matches!(state, groups::Start::Pending) || !connected(&g.models, cx)))
+        });
+        for group in &groups {
+            if group.folded && headings {
+                continue;
+            }
+            for chat in group.folders.iter().filter(|(f, _)| f.open).flat_map(|(_, chats)| chats) {
+                let place = Place::new(&group.target, &chat.id);
+                visible.insert(place.clone());
+                self.rows.entry(place).or_insert_with(|| RowFocus {
+                    row: cx.focus_handle().tab_stop(self.tab_stops),
+                    rename: cx.focus_handle().tab_stop(self.tab_stops),
+                    delete: cx.focus_handle().tab_stop(self.tab_stops),
+                });
+            }
         }
-        if self.menu.as_ref().is_some_and(|m| !folders.iter().any(|(f, chats)| f.open && chats.iter().any(|c| c.id == m.chat))) {
+        self.rows.retain(|place, _| visible.contains(place));
+        if self.menu.as_ref().is_some_and(|m| !visible.contains(&m.chat)) {
             self.menu = None;
         }
         let progress = self.progress(pinned, window, cx);
@@ -692,6 +726,7 @@ impl Render for Sidebar {
             .track_focus(&self.pin)
             .focus_visible(|s| s.border_1().border_color(p.info).rounded(u(5.)))
             .tip(self.tips, &p, vec![pin_tip.into()]);
+        let online = crate::focused_models(cx).is_some_and(|m| connected(&m, cx));
         let header = div().flex().flex_none().items_center().h(u(28.)).gap(u(4.)).pl(u(2.)).pr(u(2.)).child(pin).when(full, |d| {
             d.pr(u(4.)).child(
                 div()
@@ -699,10 +734,14 @@ impl Render for Sidebar {
                     .selector(|| "new-chat".into())
                     .flex_1()
                     .min_w_0()
-                    .tip(self.tips, &p, vec!["New chat".into()])
+                    .when(!online, |d| d.opacity(0.45))
+                    .tip(self.tips, &p, vec![if online { "New chat" } else { OFFLINE }.into()])
                     .on_click({
                         let ws = self.workspace().clone();
                         move |_, window, cx| {
+                            if !crate::focused_models(cx).is_some_and(|m| connected(&m, cx)) {
+                                return;
+                            }
                             let seam = ws.read(cx).seams.new_chat.clone();
                             match seam {
                                 Some(seam) => seam(window, cx),
@@ -714,58 +753,52 @@ impl Render for Sidebar {
             )
         });
         let body = if full {
-            let mut sections: Vec<_> =
-                folders.iter().map(|(folder, chats)| self.section(&p, folder, chats, &numbers, window, cx)).collect();
-            let empty = sections
-                .is_empty()
-                .then(|| div().p(u(8.)).text_color(p.text_dim).child(format!("No chats on board {} yet.", board_label(board))));
-            if let Some(targets) = cx.try_global::<crate::Targets>()
-                && targets.0.len() > 1
-            {
-                let mut list = Vec::new();
-                for (i, (name, m)) in targets.0.iter().enumerate() {
-                    let current = m.workspace == self.models.workspace;
-                    let board = m.clone();
-                    let title = format!("{name} · {}", crate::link_label(m, cx));
-                    list.push(
-                        div()
-                            .id(("target", i))
-                            .px(u(8.))
-                            .py(u(5.))
-                            .flex_none()
-                            .text_color(if current { p.text } else { p.text_dim })
-                            .truncate()
-                            .cursor_pointer()
-                            .on_click(move |_, window, cx| crate::focus_target(board.clone(), None, window, cx))
-                            .child(title)
-                            .into_any_element(),
-                    );
-                    if current {
-                        list.append(&mut sections);
-                    } else {
-                        for (n, chat) in m.workspace.read(cx).state.chats().enumerate() {
-                            let board = m.clone();
-                            let id = chat.id.clone();
-                            list.push(
-                                div()
-                                    .id(SharedString::from(format!("target-{i}-chat-{n}")))
-                                    .pl(u(14.))
-                                    .py(u(4.))
-                                    .flex_none()
-                                    .truncate()
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(p.raise))
-                                    .on_click(move |_, window, cx| crate::focus_target(board.clone(), Some(&id), window, cx))
-                                    .child(chat.name.clone())
-                                    .into_any_element(),
-                            );
-                        }
+            let mut sections = Vec::new();
+            let mut chats = 0;
+            let mut helpers = 0;
+            for group in &groups {
+                chats += group.folders.iter().map(|(_, chats)| chats.len()).sum::<usize>();
+                helpers += group.models.workspace.read(cx).sidebar_helper_count(board, cx);
+                if headings {
+                    sections.push(self.group_header(&p, group, cx));
+                    if group.folded {
+                        continue;
                     }
                 }
-                sections = list;
+                let workspace = &group.models.workspace;
+                if workspace.read(cx).read_failed() && matches!(group.target, Target::Docker(_)) {
+                    let ws = workspace.clone();
+                    let retry = key(&group.target, "group-retry".into());
+                    sections.push(
+                        div()
+                            .px(u(6.))
+                            .py(u(4.))
+                            .flex()
+                            .items_center()
+                            .gap(u(4.))
+                            .child(div().min_w_0().flex_1().child("Could not read chats."))
+                            .child(
+                                Button::new(retry, "Retry")
+                                    .small()
+                                    .enabled(!ws.read(cx).frozen())
+                                    .on_click(move |_, cx| ws.update(cx, |w, cx| w.retry("read", cx)))
+                                    .render(&p),
+                            )
+                            .into_any_element(),
+                    );
+                } else if group.folders.is_empty() {
+                    sections.push(
+                        div()
+                            .p(u(8.))
+                            .text_color(p.text_dim)
+                            .child(format!("No chats on board {} yet.", board_label(board)))
+                            .into_any_element(),
+                    );
+                }
+                for (folder, chats) in &group.folders {
+                    sections.push(self.section(&p, folder, chats, group, window, cx));
+                }
             }
-            let chats = folders.iter().map(|(_, chats)| chats.len()).sum::<usize>();
-            let helpers = self.workspace().read(cx).sidebar_helper_count(board);
             let mut summary = format!("{chats} {}", if chats == 1 { "chat" } else { "chats" });
             if helpers > 0 {
                 summary.push_str(&format!(" · {helpers} {}", if helpers == 1 { "helper" } else { "helpers" }));
@@ -776,7 +809,7 @@ impl Render for Sidebar {
                 .flex()
                 .flex_col()
                 .child(
-                    crate::kit::scroll("chat-list", &p, div().flex_1().min_h_0().flex().flex_col().children(sections).children(empty))
+                    crate::kit::scroll("chat-list", &p, div().flex_1().min_h_0().flex().flex_col().children(sections))
                         .tracked(&self.scroll)
                         .gutter_on_overflow(),
                 )
@@ -785,7 +818,7 @@ impl Render for Sidebar {
                 })
                 .into_any_element()
         } else {
-            div().w(u(STRIP)).flex_1().min_h_0().flex().flex_col().child(self.strip(&p, &folders, cx)).into_any_element()
+            div().w(u(STRIP)).flex_1().min_h_0().flex().flex_col().child(self.strip(&p, &groups, cx)).into_any_element()
         };
 
         // This topmost nonblocking hitbox sees the scrollbar too. It leaves
@@ -824,8 +857,11 @@ impl Render for Sidebar {
             .shadow(source_list_shadow(&p, shadow))
             .child(div().size_full().flex().flex_col().overflow_hidden().rounded(u(R_CARD)).child(header).child(body))
             .child(hover);
-        let row_menu =
-            self.menu.as_ref().and_then(|m| self.workspace().read(cx).state.find(&m.chat).cloned().map(|chat| self.menu(&p, m, &chat, cx)));
+        let row_menu = self.menu.as_ref().and_then(|m| {
+            let owner = crate::target_models(&m.chat.target(), cx)?;
+            let chat = owner.workspace.read(cx).state.find(m.chat.id())?.clone();
+            Some(self.menu(&p, m, &chat, cx))
+        });
         div()
             .relative()
             .size_full()

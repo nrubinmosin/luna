@@ -484,6 +484,8 @@ pub(crate) enum Message {
         current: Box<dyn FnOnce() -> bool + Send>,
         _reservation: Option<Reservation>,
     },
+    /// An OS click carries its display-time target outside the wire protocol.
+    Toast(crate::state::Place, Box<dyn FnOnce() -> bool + Send>),
     Attachment(usize, String, Arc<dyn Host>),
     Removed(Target),
     Registry(Vec<crate::identity::EnvironmentId>),
@@ -655,6 +657,10 @@ impl Mailbox {
             return false;
         }
         true
+    }
+
+    pub(crate) fn toast(&self, place: crate::state::Place, current: impl FnOnce() -> bool + Send + 'static) -> bool {
+        self.tx.unbounded_send(Message::Toast(place, Box::new(current))).is_ok()
     }
 
     pub fn attachment(&self, position: usize, name: String, host: Arc<dyn Host>) -> bool {
@@ -1025,7 +1031,12 @@ mod tests {
                 }
                 Message::Run(_) => ("run".into(), Value::Null),
                 Message::Request(_) => ("request".into(), Value::Null),
-                Message::Scoped { .. } | Message::Attachment(..) | Message::Removed(_) | Message::Registry(_) | Message::Local(..) => {
+                Message::Toast(..)
+                | Message::Scoped { .. }
+                | Message::Attachment(..)
+                | Message::Removed(_)
+                | Message::Registry(_)
+                | Message::Local(..) => {
                     panic!("not an ordinary event")
                 }
             })

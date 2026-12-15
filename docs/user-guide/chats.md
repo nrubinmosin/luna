@@ -9,18 +9,35 @@ environment pane, wait for that target or select a connected pane.
 If quick chat opens a dialog after you switch panes, the dialog still
 uses the folder and accounts of the target where you started it.
 
+The sidebar lists **This PC** first, then environments in the order you
+added them. Each group shows its connection state and the current board's
+folders and chats. Click the arrow beside a target to fold or expand it.
+Luna remembers each group separately. **Start** beside a stopped
+environment starts it and shows progress. Opening the group or a saved
+chat leaves the environment stopped.
+
 To start your first chat on a target, click its name in the sidebar. If
 there is no pane for it on the board yet, Luna opens an empty pane over
 the board. Choose **New chat** or **Accounts** there. Press **Esc** to go
 back. Each target has its own chats and accounts, even when names match.
 
 If a target becomes unavailable, its listed chats stay visible. Its
-panes block input until the connection returns. Typing in a disconnected
+panes block input until the connection returns. Point to a dimmed control
+to see why it needs a connection. Typing in a disconnected
 pane never sends text to a neighboring chat. Other targets keep working.
 
 When a pane reconnects to a running chat, you can scroll back through up
 to 5,000 lines of earlier output still in the core's buffer. The CLI can
 clear or redraw that history when it resizes.
+
+With multiple targets, waiting notifications name the target. Each
+environment can send one per 30 seconds. Click to open the chat on its
+board, even after reconnecting. If Luna is still reading the board or
+chat list, the last click wins across all targets. Removing the environment or the chat
+disables that shortcut. Use **Retry** in a group if its chat list could
+not be read. New chats also need the board on This PC to finish loading.
+Docker approval questions show their target too. Switching panes leaves
+the question and your answer with the connection that asked it.
 
 ## Session Properties
 

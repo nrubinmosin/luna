@@ -150,6 +150,8 @@ impl Render for StatusBar {
         crate::dialogs::openers_of(crate::dialogs::STATUS, cx);
         let p = self.models.shell.read(cx).palette();
         let v = self.vitals.read(cx);
+        let name = crate::target_name(&self.models.host.binding().target, cx).unwrap_or("Unavailable");
+        let grouped = cx.global::<crate::Targets>().0.len() > 1;
         let mut counts = v.counts();
         counts.waiting = self.models.workspace.read(cx).waiting(cx).len();
         let now = v.now_ms();
@@ -164,6 +166,7 @@ impl Render for StatusBar {
         let pad = if narrow { 6. } else { 10. };
         let gap = if narrow { 5. } else { 8. };
 
+        let target_w = if grouped { (name.chars().count() as f32 * CELL + 6.).min(if narrow { 60. } else { 110. }) } else { 0. };
         let count = |n: usize, fill: Hsla, label: String| {
             div()
                 .flex()
@@ -188,6 +191,7 @@ impl Render for StatusBar {
                     .hover(move |s| s.bg(p.raise))
                     .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.next_waiting(cx)))
             })
+            .tip(tips, &p, vec!["Waiting across all connected targets".into()])
             .child(count(counts.waiting, p.attention, wait_label.clone()));
         let idle = idle_label.as_ref().map(|label| count(counts.idle, p.ok, label.clone()).selector(|| "status-idle".into()));
         let background = background_label.as_ref().map(|label| {
@@ -235,7 +239,11 @@ impl Render for StatusBar {
             .sum::<f32>()
             + chip_w(&helper_work_label)
             + helper_wait_label.as_deref().map_or(0., chip_w);
-        let count_slots = 3 + usize::from(idle.is_some()) + usize::from(background.is_some()) + usize::from(waiting_helpers.is_some());
+        let count_slots = 3
+            + usize::from(grouped)
+            + usize::from(idle.is_some())
+            + usize::from(background.is_some())
+            + usize::from(waiting_helpers.is_some());
 
         // The update, the CLIs' downloads, the power rule, in the order of
         // how rarely they speak.
@@ -313,7 +321,7 @@ impl Render for StatusBar {
         }
 
         // What a narrow window leaves out of the bar: the list under "…".
-        let base = 2. * pad + counts_w + power_action_w;
+        let base = 2. * pad + counts_w + power_action_w + target_w;
         let hide_activity = narrow || base + reserve + full_power_width + overflow_w + gap * (count_slots + chips.len() + 2) as f32 > width;
         let hidden = if hide_activity { std::mem::take(&mut chips) } else { Vec::new() };
         if !hidden.is_empty() {
@@ -373,19 +381,15 @@ impl Render for StatusBar {
         let visible = pills::visible(&widths, room);
         let (shown, overflow) = readings.split_at(visible);
         let account_more = (!overflow.is_empty()).then(|| {
-            let body = || {
-                let width = overflow.iter().map(Reading::width).fold(0., f32::max);
-                let list = div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .p(u(3.))
-                    .gap(u(pills::GAP))
-                    .children(overflow.iter().enumerate().map(|(i, a)| a.pill(&p, now, tips, visible + i)));
-                div().flex().flex_col().w(u(width + 24.)).max_h(max_h - u(16.)).child(scroll("status-accounts-scroll", &p, list))
-            };
+            let body =
+                || {
+                    let width = overflow.iter().map(Reading::width).fold(0., f32::max);
+                    let list =
+                        div().flex().flex_col().flex_1().min_h_0().items_start().p(u(3.)).gap(u(pills::GAP)).children(
+                            overflow.iter().enumerate().map(|(i, a)| a.pill(&p, grouped.then_some(name), now, tips, visible + i)),
+                        );
+                    div().flex().flex_col().w(u(width + 24.)).max_h(max_h - u(16.)).child(scroll("status-accounts-scroll", &p, list))
+                };
             self.more_menu(&p, More::Accounts, pills::overflow_label(overflow.len()), body, cx)
         });
 
@@ -404,6 +408,19 @@ impl Render for StatusBar {
             .px(u(pad))
             .bg(head(&p))
             .text_color(p.text)
+            .when(grouped, |bar| {
+                bar.child(
+                    div()
+                        .id("status-target")
+                        .selector(|| "status-target".into())
+                        .w(u(target_w))
+                        .flex_none()
+                        .truncate()
+                        .font_weight(FontWeight::BOLD)
+                        .tip(tips, &p, vec![format!("{name} · {}", crate::link_label(&self.models, cx)).into()])
+                        .child(name.to_owned()),
+                )
+            })
             .child(working)
             .child(waiting)
             .children(idle)
@@ -417,7 +434,7 @@ impl Render for StatusBar {
                     .flex_none()
                     .items_center()
                     .gap(u(pills::GAP))
-                    .children(shown.iter().enumerate().map(|(i, a)| a.pill(&p, now, tips, i)))
+                    .children(shown.iter().enumerate().map(|(i, a)| a.pill(&p, grouped.then_some(name), now, tips, i)))
                     .children(account_more),
             )
             .children(chips)

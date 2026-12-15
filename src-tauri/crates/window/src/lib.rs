@@ -272,6 +272,9 @@ fn pump(models: Models, mut inbox: Inbox, cx: &mut App) {
                             cx.global_mut::<Targets>().0.retain(|(_, m)| m.host.binding().target != target);
                             models.shell.update(cx, |_, cx| cx.notify());
                             models.workspace.update(cx, |w, cx| {
+                                if w.pending_open.as_ref().is_some_and(|place| place.target() == target) {
+                                    w.pending_open = None;
+                                }
                                 if w.state.forget_target(&target) {
                                     w.changed(cx);
                                 }
@@ -313,6 +316,16 @@ impl gpui::EventEmitter<TargetsChanged> for models::Shell {}
 
 fn watch_target(models: &Models, cx: &mut App) {
     let shell = models.shell.clone();
+    let mut warning = None;
+    cx.observe(&models.status, move |status, cx| {
+        let next = status.read(cx).limit_warning();
+        if warning != next {
+            warning = next;
+            shell.update(cx, |_, cx| cx.emit(TargetsChanged));
+        }
+    })
+    .detach();
+    let shell = models.shell.clone();
     cx.observe(&models.core, move |_, cx| shell.update(cx, |_, cx| cx.emit(TargetsChanged))).detach();
     let shell = models.shell.clone();
     let mut loaded = false;
@@ -334,9 +347,9 @@ impl gpui::Global for Registry {}
 fn sync_boards(cx: &mut App) {
     let targets = cx.global::<Targets>().0.clone();
     let Some(((_, native), guests)) = targets.split_first() else { return };
-    native.workspace.update(cx, |w, cx| {
+    let pending = native.workspace.update(cx, |w, cx| {
         if !w.loaded_yet() || w.frozen() {
-            return;
+            return None;
         }
         let mut changed = false;
         if let Some(registry) = cx.try_global::<Registry>() {
@@ -355,7 +368,16 @@ fn sync_boards(cx: &mut App) {
         if changed {
             w.changed(cx);
         }
+        w.pending_open.take()
     });
+    // The catalog may still be loading. Its next read replays the same
+    // place unless a newer click on any target has superseded it.
+    if let Some(place) = pending
+        && let Some(owner) = target_models(&place.target(), cx)
+        && owner.host.attachment_current()
+    {
+        owner.workspace.update(cx, |ws, cx| ws.open_chat(place.id(), cx));
+    }
 }
 
 /// One inbox and a common shell. Model entities, polls, output sinks and
@@ -375,6 +397,14 @@ pub(crate) fn focused_models(cx: &App) -> Option<Models> {
 
 pub(crate) fn target_models(target: &identity::Target, cx: &App) -> Option<Models> {
     cx.try_global::<Targets>()?.0.iter().find(|(_, m)| m.host.binding().target == *target).map(|(_, m)| m.clone())
+}
+
+pub(crate) fn target_name<'a>(target: &identity::Target, cx: &'a App) -> Option<&'a str> {
+    cx.try_global::<Targets>()?.0.iter().find(|(_, m)| m.host.binding().target == *target).map(|(name, _)| name.as_str())
+}
+
+pub(crate) fn target_text(target: &identity::Target, text: String, cx: &App) -> String {
+    if cx.global::<Targets>().0.len() > 1 { format!("{} · {text}", target_name(target, cx).unwrap_or("Unavailable")) } else { text }
 }
 
 pub(crate) fn link_label(models: &Models, cx: &App) -> &'static str {

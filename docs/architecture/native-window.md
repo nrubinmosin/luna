@@ -98,7 +98,8 @@ even after a focus change. A target header focuses a pane
 on that target or opens a temporary empty one for the first chat.
 The window keeps its dialog layer across boards, including open dialogs
 and up to 32 queued guard questions per target. Guard questions retain
-the incoming link. Notices from all catalogs carry the target name,
+the incoming link and display the registered name for that link, even
+if the command names another environment. With several targets, notices carry the target name,
 and each Retry belongs to the workspace that failed. Scale and New Chat defaults follow This PC's workspace.
 This PC keeps the native files and legacy import. Each guest reads its
 existing `window/environment-<id>` list. No saved selection is required
@@ -292,7 +293,7 @@ and the fake host over `FakeDesktop`:
 | `Desktop` | Shape |
 | --- | --- |
 | `has_tray()` | whether closing hides the window |
-| `notify(Notice { title, body, chat_id, sound })` | a toast; on Windows shown by one worker thread, in order (it waits on COM, which dispatches the window's messages while it waits, into an App update that holds the App); a click sends `Request::Show` and `ui://open-chat` `{ chatId }` |
+| `notify(Notice { origin, title, body, chat_id, sound })` | a toast; on Windows shown by one worker thread, in order (it waits on COM, which dispatches the window's messages while it waits, into an App update that holds the App); a click sends `Request::Show` and, for a current chat notice, `Message::Toast` with its target and chat ID |
 | `read_clipboard()` | `Pending<Clip>`: `Empty`, `Text`, `Files(paths)`, `Image` (an image is only noticed; the CLI reads it at its own paste key) |
 | `write_clipboard_text(text)` | `Pending<()>` |
 | `pick(Pick { kind: Folder or File, title, start, filters }, parent)` | `LocalPending<Option<PathBuf>>`, modal to `parent` (a gpui `Window`) |
@@ -420,7 +421,7 @@ on from it. Views observe the models they show:
 | `root.rs` `LunaWindow` | the frame, the font, the import's notice; the window's keys | `Shell`, `Workspace`, the window's appearance |
 | `title_bar.rs` | Luna's name, boards I-V, layouts 1-4, Clear board, Auto-tile, the Menu (Library, Accounts: panels below), the theme button, minimize, maximize, close | `Shell`; `Workspace`'s board, layout and auto-tile only |
 | `banner.rs` | the core banner | `CoreLink`, `Shell` |
-| `sidebar.rs` | the board's chats by folder (a folder's + opens the new-chat dialog on its path), the pin, and its status strip and hover overlay | `Workspace`, `Shell` |
+| `sidebar.rs`, `sidebar/groups.rs` | the board's chats by target and folder, link state, Start, the pin, status strip and hover overlay | `Targets`, each `Workspace`, `Vitals` and core, shared `Shell` |
 | `board.rs`, `board/header.rs` | the panes in their layout, their title bars and menus, the peek | `Workspace`, `Shell` |
 | `status/bar.rs` `StatusBar` | chat and helper counts, account pills, the update, CLI and power chips, and their popovers | `Vitals`, `Shell` |
 | `status/orphan.rs` `OrphanLine` | the orphan line and its rows | `Vitals` (its count and asking, the rows while listed), `Shell` |
@@ -476,6 +477,24 @@ Windows the hover check also reads the window's pointer state, so leaving
 across the window edge collapses the list without a final mouse move.
 Older saves still supply the pin. The sidebar width follows the current
 layout.
+
+The sidebar walks `Targets` in registration order, with This PC first.
+Each workspace saves its own group fold and folder folds. Pinning still
+belongs to the window. A lone This PC has no group header. With a single
+pane, Ctrl+digit skips folded groups and folders. Offline targets contribute
+no helpers to the total. Reconnected targets contribute only after a
+fresh helper list arrives. An unreadable guest list offers Retry in its
+group. Adoption reports the catalog or shared board's refusal in the
+orphan notice.
+Rows, menus, focus handles and editors keep the
+target alongside the chat ID. A folder's **+** carries both its path
+and its models through New chat. Creation waits for both the catalog
+and the native board to load, with a second check before insertion.
+Loss of a reader disables operations
+that require that link and leaves its saved list available. A click on
+Start flushes the stopped guest's workspace, checks current status and
+fingerprint through This PC and submits the same revision-checked Start
+as Settings. Opening or focusing the group never starts it.
 
 The full list reserves the Aqua scrollbar gutter when it overflows. The
 title gives space to the account, and the tooltip shows both in full.
@@ -898,9 +917,18 @@ as has a live one its CLI has left nothing on disk for yet, which the core
 answers with its lifecycle record's status alone.
 A chat turning to waiting triggers a desktop notification (`Host::notify`), once per wait (`announced`: a chat leaves
 it when a look says it is not waiting or its session exits; one kept as
-waiting is announced already at start); so is the core's `ui://notify`. A
-click on one sends `ui://open-chat`, which `open_chat` takes (on the chat's
-board). An answer is fenced (`Fence`): it is dropped whole if the core's
+waiting is announced already at start). Only This PC can send
+`ui://notify`. For a guest wait the window builds the notice from its own
+chat and a checked session poll. It takes the target name from `Targets`
+and sends the notice through This PC's desktop host. The Windows worker
+checks the desktop and source bindings before display. Each guest catalog
+can issue one waiting toast per 30 seconds. Its chat name is limited to
+80 characters with controls removed. A click rechecks registration on
+activation and inbox delivery. Navigation uses the target and chat ID,
+so a reconnect leaves the click usable. If the catalog or shared board
+is loading, the shared board remembers one pending place across all
+targets. Only the latest click replays after both reads succeed.
+An answer is fenced (`Fence`): it is dropped whole if the core's
 epoch changed since it was asked (the core replaced), and for a chat whose
 session exited since; a call that fails, or does not answer in 20 s
 (`POLL_TIMEOUT`), changes nothing and the next tick asks again. The host
@@ -1021,6 +1049,7 @@ black text; a count with nothing in it is a plain sunken reading.
 
 | Surface | From the host | Does |
 | --- | --- | --- |
+| Target and limits | Focused models and each target's `Vitals` | The bar names the focused target when several are present. Account tooltips include the target, and each connected sidebar group shows its highest usage reading at or above 90%, even when folded. |
 | Chat counts | `Workspace::shown_status`, using the core's session lifecycle where available | Dots count working, waiting, idle, and background chats. Waiting and Ctrl+Shift+W use the same list of waiting chats across connected targets in sidebar order, including when the focused target is offline. |
 | Helper pills | `Workspace::helper_counts` over the core's helper list | The working pill opens the helpers popover for every chat. The waiting pill appears for pending questions and permissions and opens the Waiting tab. `kit::helper_pills` draws the two faces for the status bar and pane headers. |
 | Accounts | `list_accounts`, `account_limits` and `codex_limits`, and the Accounts window's refreshes (`Vitals::took_limits`). `agent_blocked_accounts` is read each round. The Accounts switch supplies its answer immediately and supersedes a pending poll. | Each provider gel holds the name, status dot and fullest reported limit. The bounded name uses an ellipsis. GPUI tooltips show every reported window as text lines. A width budget keeps whole pills in the bar and puts the remainder in a scrollable **+N** popover. |

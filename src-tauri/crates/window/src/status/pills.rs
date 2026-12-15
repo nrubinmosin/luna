@@ -75,7 +75,7 @@ impl<'a> Reading<'a> {
         width
     }
 
-    fn tooltip(&self, now: u64) -> Vec<SharedString> {
+    fn tooltip(&self, target: Option<&str>, now: u64) -> Vec<SharedString> {
         let a = self.account;
         let provider = match a.provider {
             Provider::Claude => "Claude Code",
@@ -90,7 +90,8 @@ impl<'a> Reading<'a> {
         } else {
             "usage unavailable"
         };
-        let mut lines = vec![format!("{} · {provider} · {status}", a.name).into()];
+        let prefix = target.map(|name| format!("{name} · ")).unwrap_or_default();
+        let mut lines = vec![format!("{prefix}{} · {provider} · {status}", a.name).into()];
         if self.blocked {
             lines.push("Agents may not use this account.".into());
         }
@@ -105,7 +106,7 @@ impl<'a> Reading<'a> {
         lines
     }
 
-    pub(super) fn pill(&self, p: &Palette, now: u64, tips: bool, index: usize) -> Stateful<Div> {
+    pub(super) fn pill(&self, p: &Palette, target: Option<&str>, now: u64, tips: bool, index: usize) -> Stateful<Div> {
         let a = self.account;
         let mut gel = match a.provider {
             Provider::Claude => Gel::claude(p),
@@ -143,7 +144,7 @@ impl<'a> Reading<'a> {
             .w(u(self.width()))
             .id(("status-account", index))
             .selector(move || format!("status-account-{index}"))
-            .tip(tips, p, self.tooltip(now))
+            .tip(tips, p, self.tooltip(target, now))
     }
 }
 

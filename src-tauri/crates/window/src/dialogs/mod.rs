@@ -299,7 +299,8 @@ impl DialogLayer {
         }
         while let Some((at, ask, scope)) = self.docker_asks.pop_front() {
             if scope.ensure_current().is_ok() && at.elapsed() < std::time::Duration::from_secs(90) {
-                let (models, layer) = (self.models.clone(), cx.weak_entity());
+                let Some(models) = crate::target_models(scope.target(), cx) else { continue };
+                let layer = cx.weak_entity();
                 let view = cx.new(|_| docker_guard::View::new(models, layer, ask, scope));
                 self.show(Dialog::DockerGuard(view), window, cx);
                 break;
@@ -516,18 +517,11 @@ pub(crate) fn opener_bounds(name: &str) -> Option<Bounds<Pixels>> {
     OPENERS.with(|o| o.borrow().get(name).filter(|n| n.there).and_then(|n| n.bounds))
 }
 
-/// The trust check can outlive a change of focus. Its folder and the
-/// workspace that checked it must travel together.
-fn quick_fallback(models: Models, folder: Option<String>, window: &mut Window, cx: &mut App) {
+/// The folder and its catalog travel together, even if a trust check
+/// outlives a change of focus.
+pub(crate) fn new_chat_for(models: Models, folder: Option<String>, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| l.open_new_chat_for(models, folder, window, cx));
-    }
-}
-
-/// The new-chat dialog, on `folder` where one is asked for.
-pub(crate) fn open_new_chat(folder: Option<String>, window: &mut Window, cx: &mut App) {
-    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
-        layer.update(cx, |l, cx| l.open_new_chat(folder, window, cx));
     }
 }
 

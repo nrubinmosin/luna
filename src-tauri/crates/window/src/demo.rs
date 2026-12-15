@@ -394,7 +394,12 @@ impl Scene {
         let (mailbox, inbox) = mailbox();
         if matches!(
             self.name,
-            "chats-targets" | "chats-targets-notices" | "chats-targets-empty" | "settings-environments" | "settings-environments-remove"
+            "chats-targets"
+                | "chats-targets-three"
+                | "chats-targets-notices"
+                | "chats-targets-empty"
+                | "settings-environments"
+                | "settings-environments-remove"
         ) {
             let guest = FakeHost::new();
             guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
@@ -411,6 +416,21 @@ impl Scene {
             parser.account = "personal".into();
             if self.name == "chats-targets-empty" {
                 catalog = Default::default();
+            }
+            if self.name == "chats-targets-three" {
+                compact_catalog(&mut catalog);
+                let stopped = FakeHost::new();
+                stopped.session_paths_as(crate::SessionPaths::GuestLinux(2));
+                *stopped.target.lock().unwrap() =
+                    crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+                stopped.answer(cmd::CORE_STATE, json!({"state":"stopped","revision":1}));
+                let mut saved = catalog.clone();
+                saved.clear_board(0);
+                saved.folders[0].path = "/work/site".into();
+                saved.find_mut("c-parser").unwrap().name = "Site layout".into();
+                stopped.answer(cmd::WINDOW_STATE, kept(&saved));
+                // Attach out of order. The registry puts work first.
+                mailbox.attachment(2, "staging".into(), stopped);
             }
             let saved = if self.name == "chats-targets-notices" { json!({"readError": "Access denied."}) } else { kept(&catalog) };
             guest.answer(cmd::WINDOW_STATE, saved);
@@ -506,6 +526,13 @@ pub fn chats_state(layout: usize, pinned: bool) -> crate::state::WindowState {
     // As a later run keeps it: the host took 0.19's choices then.
     state.prefs_to_import = None;
     state
+}
+
+fn compact_catalog(state: &mut crate::state::WindowState) {
+    for folder in &mut state.folders {
+        folder.chats.retain(|c| c.id == "c-parser");
+    }
+    state.tidy();
 }
 
 /// The state a terminal scene keeps: the demo chat alone, in one pane.
@@ -799,6 +826,11 @@ pub fn scenes() -> Vec<Scene> {
             term("term-waiting", TermDemo::Waiting),
             chats("chats-1", chats_state(1, true)),
             chats("chats-targets", chats_state(1, true)),
+            chats("chats-targets-three", {
+                let mut state = chats_state(1, true);
+                compact_catalog(&mut state);
+                state
+            }),
             empty_target,
             chats("chats-2", chats_state(2, true)),
             overflow,

@@ -185,8 +185,9 @@ and Auto-tile move into Menu too. A board's or a layout's button names itself (a
 key) when the pointer rests on it. You can click any board's button, including
 one whose sidebar is empty.
 
-**Sidebar.** The current board's chats are grouped by their launch
-folders. Click a folder header to fold it or open it. Its **+** starts a
+**Sidebar.** The current board's chats are grouped by target, then launch
+folder. Use the arrow beside a target to fold its list. A stopped
+environment has a **Start** button. Click a folder header to fold it or open it. Its **+** starts a
 new chat in that folder. The pin beside **+ New chat** keeps the list
 open. Unpin it for a narrow strip of status dots, with a marker on the
 selected chat. Hover over the strip to open the list across the board,
@@ -195,8 +196,8 @@ Yellow means waiting for you, aqua means busy in the background, and a
 plain dot means resting.
 
 A chat row shows its account, any draft in its composer, and its pane
-number. With one pane, the number is its place in the list (what
-**Ctrl+digit** reaches). On the selected row or the row under the pointer,
+number. With one pane, the number is its place in the focused target's list (what
+**Ctrl+digit** reaches). Folded groups and folders have no row shortcuts. On the selected row or the row under the pointer,
 the pencil and bin take the place of the account. Use them to rename a
 chat or open the delete confirmation. The right-click menu also offers
 **Copy ID**, with a short ID as a hint. It copies the full Claude Code
@@ -275,12 +276,11 @@ Ctrl+- or Ctrl+0, so the window takes them wherever the keyboard is.
 Claude Code's undo is Ctrl+_ (Ctrl+Shift+-), which goes to it; Ctrl+- is
 the window's, as it is Windows Terminal's.
 
-While Luna's core is not running (being restarted, say), every chat's status
-reads **no core** rather than what it last did, and Ctrl+Shift+W finds
-nothing; it comes back as soon as the core does.
+While a target's core is unavailable, its chats show **no core** and
+Ctrl+Shift+W skips them. Chats on other targets keep working.
 
 A chat that starts waiting sends a desktop notification if enabled in Settings.
-Clicking it opens the chat.
+With multiple targets the notification names the target. Click it to open that chat.
 
 ## The status bar
 
@@ -303,6 +303,9 @@ and the CLIs' chips gather under a **...** button.
   pill appears when a helper needs an answer or permission. Click it to
   open the Waiting tab. The status bar keeps both labels at narrow widths
   and moves account pills into **+N** as needed.
+- With multiple targets the bar names the focused target. The sidebar
+  also shows the fullest usage meter at 90% or more for each connected
+  target, even when its group is folded.
 - **Accounts**: each Claude Code account has an orange pill and each Codex
   account has a gray pill. A red dot signals an account agents are blocked
   from using. A hollow dot and muted pill signal a signed-out account.

@@ -346,13 +346,13 @@ impl luna_window::Desktop for NativeHost {
     }
 
     fn notify(&self, n: Notice) -> Result<(), String> {
-        if self.guest.is_some() || self.check_current().is_err() {
+        if self.guest.is_some() || self.check_current().is_err() || !super::environments::notification_current(&n.origin) {
             return Ok(());
         }
         let notice = notify::Notice {
             title: n.title,
             body: n.body,
-            click: luna_window::desktop::ToastClick { origin: self.binding(), chat_id: n.chat_id },
+            click: luna_window::desktop::ToastClick { origin: n.origin, chat_id: n.chat_id },
             sound: n.sound,
         };
         // Elsewhere the call stays as it was: macOS wants its notifications
@@ -360,7 +360,14 @@ impl luna_window::Desktop for NativeHost {
         #[cfg(windows)]
         {
             let origin = notice.click.origin.clone();
-            queue_toast(move || if crate::corelink::native_binding() == origin { notify::show(notice) } else { Ok(()) })
+            let desktop = self.binding();
+            queue_toast(move || {
+                if crate::corelink::native_binding() == desktop && super::environments::notification_current(&origin) {
+                    notify::show(notice)
+                } else {
+                    Ok(())
+                }
+            })
         }
         #[cfg(not(windows))]
         {

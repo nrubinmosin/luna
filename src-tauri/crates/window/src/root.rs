@@ -124,7 +124,6 @@ impl LunaWindow {
         if models.workspace != self.models.workspace {
             self.dialogs.update(cx, |layer, cx| layer.focus_target(models.clone(), cx));
             self.panels.update(cx, |layer, _| layer.focus_target(models.clone()));
-            self.sidebar = cx.new(|cx| Sidebar::new(models.clone(), cx));
             self.banner = cx.new(|cx| Banner::new(models.clone(), cx));
             self.orphans = cx.new(|cx| OrphanLine::new(models.clone(), cx));
             self.status_bar = cx.new(|cx| StatusBar::new(models.clone(), cx));
@@ -228,6 +227,9 @@ impl LunaWindow {
 
     fn seam(&mut self, quick: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(models) = crate::focused_models(cx) else { return };
+        if models.core.read(cx).link().state != crate::dto::LinkState::Up {
+            return;
+        }
         let seams = models.workspace.read(cx).seams.clone();
         match if quick { seams.quick_chat } else { seams.new_chat } {
             Some(seam) => seam(window, cx),
@@ -252,9 +254,10 @@ impl Render for LunaWindow {
         let controls = &self.title_bar.read(cx).controls;
         let frosted = self.primary.workspace.read(cx).prefs().frosted_title_bar && self.primary.host.supports_frosted_title_bar();
         let mut notices = Vec::new();
-        for (name, models) in targets {
-            for n in models.workspace.read(cx).notices() {
-                notices.push(notice(&p, models, name, n));
+        for (_, models) in targets {
+            for mut n in models.workspace.read(cx).notices() {
+                n.text = crate::target_text(&models.host.binding().target, n.text, cx);
+                notices.push(notice(&p, models, n));
             }
         }
         let unavailable = crate::focused_models(cx).is_none();
@@ -389,7 +392,7 @@ impl Render for LunaWindow {
 
 /// One notice's line: its words, and Retry, OK, Quit anyway and its own
 /// choices where it offers them.
-fn notice(p: &crate::theme::Palette, models: &Models, name: &str, n: StateNotice) -> gpui::Stateful<gpui::Div> {
+fn notice(p: &crate::theme::Palette, models: &Models, n: StateNotice) -> gpui::Stateful<gpui::Div> {
     let key = n.key;
     let id = match models.host.binding().target {
         Target::ThisPc => format!("{key}-notice"),
@@ -425,7 +428,7 @@ fn notice(p: &crate::theme::Palette, models: &Models, name: &str, n: StateNotice
         .py(u(3.))
         .bg(crate::kit::bar(p.attention))
         .text_color(p.on_status)
-        .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(format!("{name} · {}", n.text)))
+        .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(n.text))
         .children(n.retry.then(|| action("retry", "Retry")))
         .children(n.ok.then(|| action("ok", "OK")))
         .children(n.quit_anyway.then(|| action("quit", "Quit anyway")))

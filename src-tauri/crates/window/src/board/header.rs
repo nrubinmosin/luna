@@ -228,7 +228,7 @@ impl Board {
                     }
                 };
                 if let Some((title, body)) = notice {
-                    this.workspace().update(cx, |w, _| w.on_notice(title.into(), body, None));
+                    this.workspace().update(cx, |w, cx| w.on_notice(title.into(), body, None, cx));
                 }
                 cx.notify();
             });

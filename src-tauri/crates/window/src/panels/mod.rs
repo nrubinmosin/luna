@@ -558,6 +558,7 @@ pub(crate) fn properties_from_pane(models: Models, id: &str, window: &mut Window
     }
 }
 
+#[cfg(all(test, debug_assertions))]
 pub(crate) fn open_properties(id: &str, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| l.open_properties(id, window, cx));

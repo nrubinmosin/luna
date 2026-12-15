@@ -120,7 +120,7 @@ impl Environment {
             && !matches!(self.status.as_str(), "Needs recovery" | "Engine unavailable")
     }
 
-    fn lifecycle(&self, revision: u64, command: &str) -> Option<serde_json::Value> {
+    pub(crate) fn lifecycle(&self, revision: u64, command: &str) -> Option<serde_json::Value> {
         use crate::panels::cmd;
         if self.fingerprint.is_empty() || (self.recovery.is_some() && !self.other_engine()) {
             return None;

@@ -109,7 +109,22 @@ pub(super) fn attached(binding: &Binding) -> bool {
 }
 
 pub(super) fn notification_click(inbox: &Mailbox, click: luna_window::desktop::ToastClick) {
-    click.open_chat(inbox, |origin| native() == *origin);
+    // A click navigates to a catalog. Display still requires the live binding.
+    click.open_chat(inbox, notification_registered);
+}
+
+fn notification_registered(origin: &Binding) -> bool {
+    match &origin.target {
+        Target::ThisPc => true,
+        Target::Docker(id) => links().workspaces.contains_key(id),
+    }
+}
+
+pub(super) fn notification_current(origin: &Binding) -> bool {
+    match origin.target {
+        Target::ThisPc => native() == *origin,
+        Target::Docker(_) => reader(&origin.target, origin.generation).is_ok_and(|link| link.binding(origin.generation) == *origin),
+    }
 }
 
 pub(super) fn enabled() -> bool {
@@ -252,7 +267,8 @@ fn reconcile(inbox: &Mailbox, authority: &Binding, changes: u64, snapshot: &Valu
             continue;
         }
         let status = row["status"].as_str().unwrap_or_default();
-        let running = status == "Running" && row["recovery"].is_null() && row["provisioning"].is_null() && row["removing"] != true;
+        let usable = row["recovery"].is_null() && row["provisioning"].is_null() && row["removing"] != true && row["recreate"] != true;
+        let running = status == "Running" && usable;
         // Even a stopped registration may have saved places. Its local
         // catalog can load without opening a guest connection.
         let w = all
@@ -261,11 +277,22 @@ fn reconcile(inbox: &Mailbox, authority: &Binding, changes: u64, snapshot: &Valu
             .or_insert_with(|| workspace(&id, inbox, row["name"].as_str().unwrap_or_default().into(), next));
         next += 1;
         let receipt = row["containerId"].as_str().zip(row["generation"].as_u64());
-        let Some((container, generation)) = receipt.filter(|_| status != "Stopped") else {
-            let (state, reason) = if status == "Stopped" {
-                ("stopped", "Start the environment in Settings.")
-            } else {
-                ("down", "The environment has no current container receipt.")
+        // A failed inspection alone does not invalidate a live reader.
+        // Never start a reader on the strength of an old receipt.
+        let live = |container: &str| {
+            usable
+                && status == "Engine unavailable"
+                && w.link.as_ref().is_some_and(|l| l.container() == container && l.state().state == "up")
+        };
+        let Some((container, generation)) = receipt.filter(|(container, _)| running || live(container)) else {
+            let (state, reason) = match status {
+                "Stopped" if usable => ("stopped", "Start the environment in the sidebar or Settings."),
+                "Engine unavailable" => ("down", "Docker engine unavailable."),
+                "Different Docker engine" => ("down", "Different Docker engine. Check Settings."),
+                "Needs recovery" => ("down", "Needs recovery in Settings."),
+                _ if !usable => ("down", "Check the environment in Settings before connecting."),
+                _ if receipt.is_none() => ("down", "The environment has no current container receipt."),
+                _ => ("down", "The environment is unavailable."),
             };
             if w.link.is_some() || w.offline.state != state || w.offline.error.as_deref() != Some(reason) {
                 closing.extend(w.disconnect(state, reason));
@@ -273,9 +300,7 @@ fn reconcile(inbox: &Mailbox, authority: &Binding, changes: u64, snapshot: &Valu
             }
             continue;
         };
-        if let Some(link) =
-            w.link.as_ref().filter(|l| l.container() == container && !matches!(status, "Different Docker engine" | "Needs recovery"))
-        {
+        if let Some(link) = w.link.as_ref().filter(|l| l.container() == container) {
             let old = link.binding(w.serial);
             let stamp = (incarnation.clone(), generation);
             if old.coordinator.as_ref() != Some(&stamp) {
@@ -415,6 +440,42 @@ fn lost_removal_reply_waits_for_a_fresh_registry_before_thawing_or_retiring() {
             assert!(workspace_save(id.as_str(), serial, json!({"seq":8,"text":""})).is_err());
         }
     }
+}
+
+#[test]
+fn unavailable_receipts_report_the_reason_from_startup_and_after_stop() {
+    let native_link = corelink::test_link::TestLink::new();
+    native_link.connect_coordinator();
+    let (inbox, _rx) = luna_window::mailbox();
+    let id = EnvironmentId::try_from("d".repeat(32)).unwrap();
+    let authority = native();
+    let click = Binding { target: Target::Docker(id.clone()), generation: 999, revision: Some(12), ..Default::default() };
+    let mut previous = 0;
+    for (status, state, reason) in [
+        ("Engine unavailable", "down", "engine unavailable"),
+        ("Stopped", "stopped", "Start"),
+        ("Needs recovery", "down", "Needs recovery"),
+        ("Different Docker engine", "down", "Different Docker engine"),
+        ("Engine unavailable", "down", "engine unavailable"),
+    ] {
+        let changes = links().changes;
+        reconcile(
+            &inbox,
+            &authority,
+            changes,
+            &json!({"registryError":null,"pendingMaintenance":[],
+            "environments":[{"id":id,"name":"work","containerId":"receipt","generation":5,"status":status}]}),
+        );
+        let current = links().workspaces[&id].state();
+        assert_eq!(current.state, state);
+        assert!(current.error.unwrap().contains(reason));
+        assert!(current.revision > previous);
+        previous = current.revision;
+        assert!(notification_registered(&click));
+        assert!(!notification_current(&click));
+    }
+    links().workspaces.remove(&id);
+    assert!(!notification_registered(&click));
 }
 
 #[test]

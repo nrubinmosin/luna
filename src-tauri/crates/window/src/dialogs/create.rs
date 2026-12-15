@@ -189,7 +189,7 @@ pub(crate) async fn create(models: &Models, host: &Attachment, make: Make, cx: &
     // Refused while the list has not come or an update installs, before
     // anything is asked of the host, and again once the checks are done.
     let ws = models.workspace.clone();
-    if let Some(why) = cx.update(|cx| ws.read(cx).list_wait()) {
+    if let Some(why) = cx.update(|cx| ws.read(cx).creation_wait(cx)) {
         return Err(why);
     }
     cx.update(|cx| ws.read(cx).unfrozen())?;
@@ -197,7 +197,7 @@ pub(crate) async fn create(models: &Models, host: &Attachment, make: Make, cx: &
     cx.update(|cx| {
         ws.update(cx, |w, cx| {
             host.ensure_current()?;
-            if let Some(why) = w.list_wait() {
+            if let Some(why) = w.creation_wait(cx) {
                 return Err(why);
             }
             w.unfrozen()?;
@@ -206,7 +206,7 @@ pub(crate) async fn create(models: &Models, host: &Attachment, make: Make, cx: &
             if make.from_helper {
                 w.list_chat(&make.folder, chat, cx);
             } else {
-                w.add_chat(&make.folder, chat, true, cx);
+                w.add_chat(&make.folder, chat, true, cx)?;
                 w.remember_start(&make.folder, &make.account, cx);
             }
             Ok(id)
@@ -240,11 +240,10 @@ impl Workspace {
     /// the account Luna lists at the path it runs on, into the folder a
     /// Claude Code worktree was made in, else the one it runs in, and onto
     /// the board on screen. A Codex worktree's folder, under the account's
-    /// own, is not offered to the new-chat dialog. None without such an
-    /// account or while frozen for an update.
-    pub fn adopt_orphan(&mut self, o: &Orphan, cx: &mut Context<Self>) -> Option<Placed> {
-        let provider = o.provider?;
-        let account = self.orphan_account(o)?.name.clone();
+    /// own, is not offered to the new-chat dialog.
+    pub fn adopt_orphan(&mut self, o: &Orphan, cx: &mut Context<Self>) -> Result<Placed, String> {
+        let provider = o.provider.ok_or("The session's provider is unknown.")?;
+        let account = self.orphan_account(o).ok_or("The account is no longer listed.")?.name.clone();
         let paths = self.state.session_paths;
         let project = (provider == Provider::Claude).then(|| claude_worktree_folder(paths, &o.cwd)).flatten();
         let folder = project.clone().unwrap_or_else(|| o.cwd.clone());
@@ -451,7 +450,7 @@ pub fn quick_chat(window: &mut gpui::Window, cx: &mut App) {
     };
     let (worktree, tools) = ws.start_in(&folder);
     let Some(account) = account.filter(|_| !folder.is_empty()) else {
-        super::quick_fallback(models, (!folder.is_empty()).then_some(folder), window, cx);
+        super::new_chat_for(models, (!folder.is_empty()).then_some(folder), window, cx);
         return;
     };
     let host = Attachment::capture(&models.host);
@@ -461,7 +460,7 @@ pub fn quick_chat(window: &mut gpui::Window, cx: &mut App) {
             && host.ensure_current().is_ok()
         {
             log::info!("quick chat: the dialog takes it from here: {why}");
-            let _ = handle.update(cx, |_, window, cx| super::quick_fallback(models, Some(folder), window, cx));
+            let _ = handle.update(cx, |_, window, cx| super::new_chat_for(models, Some(folder), window, cx));
         }
     })
     .detach();

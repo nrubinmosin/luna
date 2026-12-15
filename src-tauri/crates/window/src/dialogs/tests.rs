@@ -224,6 +224,40 @@ fn docker_approval_needs_an_explicit_click_for_the_displayed_command(cx: &mut Te
 
 #[gpui::test]
 #[cfg(debug_assertions)]
+fn guard_answers_with_colliding_ids_use_the_named_origin_even_after_focus_changes(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+    guest.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null);
+    d.mailbox.attachment(1, "work".into(), guest.clone());
+    d.settle();
+    let ask = serde_json::to_value(super::docker_guard::sample()).unwrap();
+    d.mailbox.scoped_event(guest.binding(), crate::event::DOCKER_GUARD_ASK, ask.clone(), 64, || true);
+    d.settle();
+    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, ask);
+    d.settle();
+    let Some(Dialog::DockerGuard(question)) = d.dialog() else { panic!("missing guest question") };
+    assert_eq!(question.read_with(d.cx, |q, cx| q.target(cx)), "work");
+    d.click("docker-guard-allow");
+    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
+    d.click("docker-guard-dismiss");
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
+    d.settle();
+    let Some(Dialog::DockerGuard(question)) = d.dialog() else { panic!("missing native question") };
+    assert_eq!(question.read_with(d.cx, |q, cx| q.target(cx)), "This PC");
+    d.click("docker-guard-deny");
+    let calls = guest.calls_of(cmd::DOCKER_GUARD_ANSWER);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["allow"], true);
+    assert_eq!(d.calls(cmd::DOCKER_GUARD_ANSWER).len(), 1);
+    assert_eq!(d.calls(cmd::DOCKER_GUARD_ANSWER)[0]["allow"], false);
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
 fn a_queued_guard_question_does_not_take_the_link_at_display_time(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |host| host.reconnect(1));
     d.new_chat();
@@ -1125,6 +1159,77 @@ fn quick_fallback_keeps_the_catalog_that_checked_trust(cx: &mut TestAppContext) 
     let Some(Dialog::NewChat(dialog)) = d.dialog() else { panic!("no fallback") };
     assert!(dialog.read_with(d.cx, |v, cx| !v.accounts(cx).is_empty()));
     assert!(guest.calls_of(cmd::CLAUDE_FOLDER_TRUSTED).is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_guest_creation_waits_for_a_readable_board_and_selects_only_one_row(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |h| h.defer(crate::cmd::WINDOW_STATE));
+    d.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(960.)));
+    let guest = FakeHost::new();
+    demo::answer_all(&guest);
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+    let mut saved = crate::demo::chats_state(1, true);
+    saved.folders[0].id = "test".into();
+    saved.folders[0].path = "/work/site".into();
+    guest.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&saved));
+    guest.answer(crate::cmd::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":1}));
+    guest.answer(crate::cmd::LIST_ACCOUNTS, crate::demo::accounts());
+    d.mailbox.attachment(1, "work".into(), guest.clone());
+    d.settle();
+    d.click("env-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-folder-test-new");
+    let Some(Dialog::NewChat(dialog)) = d.dialog() else { panic!("missing guest dialog") };
+    assert!(dialog.read_with(d.cx, |v, _| !v.can_create() && v.list_wait.as_deref().unwrap().contains("shared board")));
+    assert!(d.host.resolve(crate::cmd::WINDOW_STATE, Ok(json!({"readError":"in use"}))));
+    d.settle();
+    d.cx.dispatch_action(super::Confirm);
+    d.settle();
+    assert!(dialog.read_with(d.cx, |v, _| !v.can_create() && v.list_wait.as_deref().unwrap().contains("Retry")));
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    assert_eq!(models.workspace.read_with(d.cx, |ws, _| chat_ids(&ws.state)), chat_ids(&saved));
+    d.models.workspace.update(d.cx, |w, cx| w.retry("read", cx));
+    d.settle();
+    assert!(d.host.resolve(crate::cmd::WINDOW_STATE, Ok(crate::demo::kept(&crate::demo::chats_state(1, true)))));
+    d.settle();
+    d.click("newchat-create");
+    assert_eq!(d.name(), None);
+    let state = d.state();
+    let place = state.home_chat().expect("new guest pane");
+    assert_eq!(place.target(), guest.binding().target);
+    assert!(saved.find(place.id()).is_none());
+    assert!(models.workspace.read_with(d.cx, |ws, _| ws.state.find(place.id()).is_some()));
+    assert!(!d.drawn("row-delete-c-parser"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_folder_actions_stay_with_their_group_and_wait_for_its_link(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open(cx);
+    d.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(960.)));
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+    let mut saved = crate::demo::chats_state(1, true);
+    saved.folders[0].id = "test".into();
+    saved.folders[0].path = "/work/site".into();
+    guest.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&saved));
+    guest.answer(crate::cmd::CORE_STATE, json!({"state":"down","revision":1,"error":"relay ended"}));
+    guest.answer(crate::cmd::LIST_ACCOUNTS, json!([]));
+    d.mailbox.attachment(1, "work".into(), guest.clone());
+    d.settle();
+    let plus = "env-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-folder-test-new";
+    d.click(plus);
+    assert_eq!(d.name(), None);
+    d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":2}));
+    d.settle();
+    d.click(plus);
+    let Some(Dialog::NewChat(dialog)) = d.dialog() else { panic!("missing folder dialog") };
+    assert_eq!(d.state().focus_target(), Some(crate::identity::Target::ThisPc));
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
+    assert!(dialog.read_with(d.cx, |v, cx| v.accounts(cx).is_empty()));
 }
 
 #[gpui::test]

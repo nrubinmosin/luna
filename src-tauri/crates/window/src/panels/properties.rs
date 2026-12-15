@@ -313,6 +313,7 @@ impl PropertiesPanel {
 
     fn related(&self, key: &str, target: &RelatedSession, view: &Rows<'_>, p: &Palette) -> AnyElement {
         let id = target.id.clone();
+        let owner = self.models.clone();
         let title = format!("{} · {id}", target.title);
         div()
             .flex()
@@ -330,7 +331,7 @@ impl PropertiesPanel {
                     .small()
                     .flat()
                     .enabled(id != "[redacted]")
-                    .on_click(move |window, cx| super::open_properties(&id, window, cx))
+                    .on_click(move |window, cx| super::properties_from_pane(owner.clone(), &id, window, cx))
                     .render(p)
                     .tip(self.tips, p, vec![format!("Properties for {}", target.title).into()]),
             )

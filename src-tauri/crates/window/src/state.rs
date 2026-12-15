@@ -398,11 +398,14 @@ pub fn tile_order(layout: usize) -> &'static [usize] {
 #[serde(rename_all = "camelCase")]
 pub struct Sidebar {
     pub pinned: bool,
+    /// Stored in each target's own chat list.
+    #[serde(default)]
+    pub folded: bool,
 }
 
 impl Default for Sidebar {
     fn default() -> Sidebar {
-        Sidebar { pinned: true }
+        Sidebar { pinned: true, folded: false }
     }
 }
 

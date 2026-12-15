@@ -448,6 +448,17 @@ impl Vitals {
         &self.power
     }
 
+    /// Surface the fullest warning meter even when another target owns
+    /// the bar. Keep equal account names in their own vitals.
+    pub(crate) fn limit_warning(&self) -> Option<String> {
+        self.accounts
+            .iter()
+            .filter_map(|a| Some((a, a.meter_window()?)))
+            .max_by_key(|(_, window)| usage::percent(window))
+            .filter(|(_, window)| usage::percent(window) >= 90)
+            .map(|(a, window)| format!("{} · {} · {} {}%", provider_key(a.provider), a.name, window.short, usage::percent(window)))
+    }
+
     pub fn accounts(&self) -> &[Usage] {
         &self.accounts
     }
@@ -1875,17 +1886,15 @@ impl Vitals {
                 this.let_go(&held);
                 let why = match live {
                     Ok(v) if v == Value::Bool(true) && epoch == this.epoch && this.core_up(cx) && scope.ensure_current().is_ok() => {
-                        match this.workspace.update(cx, |w, cx| w.adopt_orphan(&o, cx)) {
-                            Some(_) => None,
-                            None => Some("the chat list takes no changes while an update installs".to_owned()),
-                        }
+                        this.workspace.update(cx, |w, cx| w.adopt_orphan(&o, cx)).err()
                     }
                     Ok(_) => Some("it ended before it could be adopted".to_owned()),
                     Err(e) => Some(format!("the core could not say whether it still runs ({e})")),
                 };
                 if let Some(why) = why {
                     let name = super::orphan_title(&o);
-                    this.workspace.update(cx, |w, cx| w.say_orphan(format!("\u{201c}{name}\u{201d} was not adopted: {why}."), cx));
+                    let end = if why.ends_with('.') { "" } else { "." };
+                    this.workspace.update(cx, |w, cx| w.say_orphan(format!("\u{201c}{name}\u{201d} was not adopted: {why}{end}"), cx));
                 }
                 this.scan(cx);
             });
