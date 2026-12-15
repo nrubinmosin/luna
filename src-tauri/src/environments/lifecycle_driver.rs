@@ -22,6 +22,8 @@ pub(crate) struct Request {
     pub id: EnvironmentId,
     pub expected_revision: u64,
     pub fingerprint: String,
+    #[serde(default)]
+    pub discard_library: bool,
     pub confirmed_volume: Option<String>,
     pub reviewed: Option<String>,
 }
@@ -89,7 +91,10 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
     let mut retained = Vec::new();
     let e = &store.entry;
     let destructive = matches!(action, Action::Remove | Action::Forget | Action::Recreate);
-    if request.fingerprint != fingerprint(e) || request.confirmed_volume.as_ref() != destructive.then_some(&e.record.volume) {
+    if request.discard_library && action != Action::Remove
+        || request.fingerprint != fingerprint(e)
+        || request.confirmed_volume.as_ref() != destructive.then_some(&e.record.volume)
+    {
         return Err("The environment or confirmation changed. Check Settings again.".into());
     }
     if e.archive() && Store::snapshot(&store.root)?.iter().any(|other| other.source().is_some_and(|(id, _)| id == &e.record.id)) {
@@ -99,6 +104,11 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
         let docker = docker()?;
         let engine = Engine::new(docker.borrow())?;
         progress(Progress::CheckingActivity);
+        // An unpublished copy cannot have admitted work. A lost
+        // replacement receipt can still have a ready original.
+        if e.ready && !request.discard_library {
+            prepare_removal(&engine, e, false)?;
+        }
         forget(&engine, &mut store, progress, &mut retained)?;
     } else if action == Action::Forget {
         // Only a missing receipt before the first volume checkpoint
@@ -156,7 +166,7 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
             }
             Action::Remove => {
                 progress(Progress::CheckingActivity);
-                remove(&engine, &mut store, progress)?;
+                remove(&engine, &mut store, request.discard_library, progress)?;
             }
             Action::Forget => unreachable!(),
         }
@@ -546,20 +556,94 @@ fn forget(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress), 
     Ok(())
 }
 
-fn remove(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress)) -> Result<(), String> {
-    sidecar::check_removal(engine, store)?;
-    let mut e = store.entry.clone();
-    if preflight(engine, &e)? == Some(State::Running) {
+// No network, socket or writable volume. Older guests have no exporter.
+// Stream the same verified release we would install into an empty tmpfs.
+pub(super) fn preserve_library(engine: &Engine<'_>, e: &Entry, exporter: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<(), String> {
+    if !e.ready || !volume_present(engine, e)? {
+        return Ok(());
+    }
+    let (_, exe) = relay_target(e)?;
+    let legacy = e.seed_version < 3;
+    let bytes = if legacy { exporter()? } else { Vec::new() };
+    let digest = if legacy { format!("{:x}", Sha256::digest(&bytes)) } else { e.core_hash.clone() };
+    let data = format!("{}/luna", e.record.root());
+    let mount = format!("type=volume,source={},target={},volume-nocopy,readonly", e.record.volume, e.record.root());
+    let tags = labels(e, "library");
+    let mut args = vec![
+        "run",
+        "--rm",
+        "--pull",
+        "never",
+        "--network",
+        "none",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        GUARD,
+        "--runtime",
+        "runc",
+        "--user",
+        "agent",
+        "--label",
+        &tags[0],
+        "--label",
+        &tags[1],
+        "--label",
+        &tags[2],
+        "--mount",
+        &mount,
+        "-i",
+    ];
+    let run = if legacy {
+        args.extend(["--tmpfs", "/export:rw,exec,nosuid,nodev,size=256m,mode=1777"]);
+        r#"umask 077; cat >/export/luna; chmod 500 /export/luna; test "$(/usr/bin/sha256sum -- /export/luna)" = "$2  /export/luna" && exec /export/luna library-export "$1""#
+    } else {
+        r#"test "$(/usr/bin/sha256sum -- "$1")" = "$2  $1" && exec "$1" library-export"#
+    };
+    args.extend([
+        "--entrypoint",
+        "/usr/bin/timeout",
+        &e.image_id,
+        "25",
+        "/bin/sh",
+        "-ec",
+        run,
+        "library",
+        if legacy { &data } else { &exe },
+        &digest,
+    ]);
+    let bytes = engine.call(&args, Input::Library(bytes), Duration::from_secs(30))?;
+    crate::library::exchange::removal(e.record.id.as_str(), e.record.name.as_str(), &bytes)
+}
+
+fn prepare_removal(engine: &Engine<'_>, e: &Entry, discard: bool) -> Result<(), String> {
+    if preflight(engine, e)? == Some(State::Running) {
         if e.ready {
-            stop(engine, &e)?;
+            stop(engine, e)?;
         } else {
             let id = e.record.container_id.as_deref().ok_or(RECOVERY)?;
             engine.run(&["container", "stop", "--time", "2", id])?;
-            if removal_state(engine, &e, id, false)? != State::Stopped {
+            if removal_state(engine, e, id, false)? != State::Stopped {
                 return Err("Container is still running.".into());
             }
         }
     }
+    if !discard {
+        preserve_library(engine, e, || artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy()).map_err(
+            |_| {
+                "Cannot preserve all pending Library edits. The volume was kept. Repair the Library and retry or choose Discard in Remove."
+                    .to_owned()
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn remove(engine: &Engine<'_>, store: &mut Target, discard: bool, progress: &dyn Fn(Progress)) -> Result<(), String> {
+    sidecar::check_removal(engine, store)?;
+    let mut e = store.entry.clone();
+    prepare_removal(engine, &e, discard)?;
     progress(Progress::Removing);
     // An empty creation has no Docker resources to journal.
     if e.volume_created.is_none() {

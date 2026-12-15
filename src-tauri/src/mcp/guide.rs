@@ -13,7 +13,7 @@ pub(super) const GUIDE: &str = include_str!("../luna_guide.md");
 
 /// Each topic `luna_guide_get` takes, and the title of the section of the guide
 /// that answers it.
-pub(super) const TOPICS: [(&str, &str); 20] = [
+pub(super) const TOPICS: [(&str, &str); 22] = [
     ("luna_session_list", "Sessions"),
     ("luna_session_get", "Sessions"),
     ("luna_session_stop", "Sessions"),
@@ -31,6 +31,8 @@ pub(super) const TOPICS: [(&str, &str); 20] = [
     ("helpers", "Working with helpers"),
     ("luna_run_list", "Working with helpers"),
     ("luna_notification_send", "Working with helpers"),
+    ("luna_library_incoming_list", "Working with helpers"),
+    ("luna_library_incoming_decide", "Working with helpers"),
     ("luna_power_set", "Working with helpers"),
     ("luna_guide_get", "Working with helpers"),
     ("moving", "Moving to another account"),
@@ -59,7 +61,11 @@ pub(super) fn guide_text(topic: Option<&str>) -> Result<String, String> {
 /// The topic's section, or the offered topics by section with none. Leads only see
 /// topics and guidance for tools they may call.
 pub(super) fn guide_text_as(topic: Option<&str>, persons: bool) -> Result<String, String> {
-    let offered: Vec<&str> = TOPICS.iter().map(|(topic, _)| *topic).filter(|t| persons || !PERSONS_ONLY.contains(t)).collect();
+    let offered: Vec<&str> = TOPICS
+        .iter()
+        .map(|(topic, _)| *topic)
+        .filter(|t| super::tools::available(t, crate::core_volume::root().is_some()) && (persons || !PERSONS_ONLY.contains(t)))
+        .collect();
     let sections = sections();
     let Some(topic) = topic.map(str::trim).filter(|t| !t.is_empty()) else {
         let groups: Vec<String> = sections
@@ -75,7 +81,11 @@ pub(super) fn guide_text_as(topic: Option<&str>, persons: bool) -> Result<String
     let title = TOPICS.iter().find(|(t, _)| *t == topic && offered.contains(t)).map(|(_, title)| *title);
     let text = title.and_then(|title| sections.iter().find(|(t, _)| *t == title).map(|(_, text)| *text));
     let text = text.ok_or_else(|| format!("no topic {topic:?}; the topics: {}", offered.join(", ")))?;
-    Ok(if persons { text.to_owned() } else { without_persons_tools(text) })
+    let mut answer = if persons { text.to_owned() } else { without_persons_tools(text) };
+    if super::tools::NATIVE.contains(&topic) {
+        answer.push_str("\n- Library edits from guests wait on This PC. The list includes untrusted diffs. A decision requests a window review. Only an operator click can accept. Requests expire in 120s. Edits stay queued.");
+    }
+    Ok(answer)
 }
 
 /// A section less each of its bullets (a `- ` line and the indented lines

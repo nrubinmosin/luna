@@ -407,6 +407,7 @@ impl PtyManager {
         let mut generations = self.generations.lock().unwrap_or_else(|e| e.into_inner());
         if generations.get(id) == Some(&generation) {
             spawn::say_exit(&mut generations, id, generation, code);
+            crate::library::exchange::save_point();
         }
     }
 }

@@ -1,16 +1,23 @@
 # Agents: sessions that run sessions
 
 A chat created with **Luna tools** ticked (off by default) gets Luna as an MCP
-server, and with it sixteen tools, each named for the thing it acts on and what it does
+server, and with it sixteen shared tools, each named for the thing it acts on and what it does
 (`luna_<resource>_<verb>`; a `list` gives compact rows, a `get` one item whole):
 `luna_session_list`, `luna_session_get`, `luna_session_spawn`, `luna_session_send`,
 `luna_session_answer`, `luna_session_wait`, `luna_session_stop`, `luna_session_delete`,
 `luna_message_list`, `luna_report_get`, `luna_account_list`, `luna_account_get`,
 `luna_run_list`, `luna_guide_get`, `luna_notification_send`, `luna_power_set`. The names
 before Luna 0.11 (`luna_list`, `luna_spawn` and the rest) are gone: called, one answers with
-the tools there are now. A lead (a helper spawned with `tools: true`) is offered fourteen:
+the tools there are now. A lead (a helper spawned with `tools: true`) is offered fourteen of these tools,
 not the last two, which only your chats may call, and no `scope` argument, since a lead
 reaches only the sessions under it.
+
+On This PC both chats and leads get two additional tools.
+`luna_library_incoming_list` lists staged edits with a short diff.
+`luna_library_incoming_decide` asks you to review one edit in
+[Library](library.md#edits-from-docker-environments). A request cannot
+accept or reject an edit. After two minutes the request expires and
+the edit stays pending. Guest sessions have neither tool, even with `scope` set to `all`.
 
 The model can start a helper session (another model, another account, Codex
 instead of Claude) with an opening prompt, wait for its reply, send follow-ups,

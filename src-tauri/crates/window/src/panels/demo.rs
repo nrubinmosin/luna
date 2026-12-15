@@ -294,6 +294,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("library-split", vec!["panel library", "select skill review", "library-split"]),
         ("library-folder", vec!["panel library", "select folder E:\\Projects\\luna"]),
         ("library-system", vec!["panel library", "select system role-lead", "compare role-lead"]),
+        ("library-incoming", vec!["panel library", "library-incoming"]),
         ("library-overview", vec!["panel library", "library-overview"]),
         ("library-problems", vec!["panel library", "library-problems"]),
         ("library-paused", vec!["panel library"]),

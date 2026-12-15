@@ -655,6 +655,7 @@ fn removing_interrupted_replacements_releases_the_archive_and_checks_every_ident
             id: e.record.id,
             expected_revision: 0,
             reviewed: None,
+            discard_library: false,
             confirmed_volume: Some(e.record.volume.clone()),
             fingerprint: lifecycle::fingerprint(&target.entry),
         };
@@ -694,6 +695,7 @@ fn forget_a_replaced_copy_volume_releases_the_archive_without_deleting_the_impos
         id: e.record.id.clone(),
         expected_revision: 0,
         reviewed: None,
+        discard_library: false,
         confirmed_volume: Some(name.clone()),
         fingerprint: lifecycle::fingerprint(e),
     };

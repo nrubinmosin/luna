@@ -40,6 +40,7 @@ enum Fault {
     Unreachable,
     Foreign,
     ForeignCandidate,
+    ExportFailed,
     ChangedVolume,
     Create,
     Start,
@@ -142,6 +143,18 @@ impl Fixture {
                 ["image", "inspect", .., find] if *find == image_id => output(json!({
                     "Id": image_id, "Config": {"Labels": { (logic::INSTALLER_LABEL): if r.fault == Fault::OldInstaller { "" } else { "1" } }},
                 })),
+                ["run", "--rm", "--pull", "never", "--network", "none", "--read-only", .., "library", _, _] => {
+                    if args.contains(&"--tmpfs") {
+                        assert!(args.contains(&"-i") && args.iter().any(|a| a.contains("/export/luna library-export")));
+                    }
+                    assert!(args.contains(&"--cap-drop") && args.contains(&"ALL"));
+                    assert!(args.iter().any(|a| a.ends_with("volume-nocopy,readonly")));
+                    assert!(r.old != Some(true));
+                    if r.fault == Fault::ExportFailed {
+                        return Err("unreadable Library".into());
+                    }
+                    output(json!([]))
+                }
                 ["volume", "rm", name] if *name == old.record.volume => {
                     if r.old.is_some() && r.fault == Fault::WrongLabels {
                         return Err("volume is in use".into());
@@ -707,6 +720,7 @@ impl Fixture {
             expected_revision: 0,
             fingerprint: lifecycle::fingerprint(&e),
             reviewed: None,
+            discard_library: false,
             confirmed_volume: matches!(action, Action::Remove | Action::Forget).then_some(e.record.volume),
         }
     }
@@ -1258,4 +1272,34 @@ fn recreate_accepts_a_missing_guest_but_refuses_a_second_volume_user() {
     lifecycle::retire(&engine, &mut store).unwrap();
     assert!(store.entry.retiring());
     assert!(f.actions().is_empty());
+}
+
+#[test]
+fn remove_keeps_the_original_library_when_a_replacement_receipt_was_lost() {
+    let f = Fixture::new(Fault::None);
+    f.interrupted("before-candidate-receipt");
+    f.runtime.lock().unwrap().fault = Fault::ForeignCandidate;
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+    assert!(reconcile(&engine, &mut store, true).is_err());
+    assert!(store.entry.lost_candidate() && store.entry.ready);
+    drop(store);
+    f.runtime.lock().unwrap().fault = Fault::ExportFailed;
+    assert!(f.act(Action::Remove).unwrap_err().contains("Discard"));
+    assert!(f.runtime.lock().unwrap().volume);
+    assert_eq!(f.actions(), ["stop old", "create new"]);
+}
+
+#[test]
+fn older_volumes_require_a_successful_export_or_explicit_discard() {
+    let f = Fixture::new(Fault::None);
+    let mut e = f.saved();
+    e.seed_version = 2;
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    assert!(lifecycle::preserve_library(&engine, &e, || Err("no reader".into())).is_err());
+    f.runtime.lock().unwrap().old = Some(false);
+    lifecycle::preserve_library(&engine, &e, || Ok(b"verified".to_vec())).unwrap();
+    let mut request = f.intent(Action::Stop);
+    request.discard_library = true;
+    assert!(f.lifecycle(Action::Stop, &request).is_err());
 }

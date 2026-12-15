@@ -3,6 +3,7 @@
 //! The application build and the ordinary command protocol play no part.
 use super::{hex, seed, EnvironmentId};
 use crate::account_settings::templates::Report;
+use crate::library::exchange as library;
 use crate::{
     corelink::transport::Relay,
     ipc::{self, GuestIdentity},
@@ -49,6 +50,8 @@ enum Welcome {
         coordinator: String,
         guest: GuestIdentity,
         incarnation: String,
+        #[serde(default)]
+        library: bool,
     },
     Incompatible,
 }
@@ -72,6 +75,7 @@ impl Open {
                 coordinator: self.coordinator,
                 guest: self.guest,
                 incarnation: ipc::incarnation(),
+                library: version >= 2,
             }
         } else {
             Welcome::Incompatible
@@ -106,8 +110,8 @@ enum Action {
     Activity { epoch: u64, closing: bool },
     PowerCommit { epoch: u64 },
     Quit { epoch: u64, persist: bool },
-    // Reserved operations have no payload or authority in this version.
-    Library,
+    Library { size: usize },
+    // Reserved for a future control protocol.
     Seed,
 }
 
@@ -150,6 +154,7 @@ enum Outcome {
     Activity(crate::power::Pulse),
     PowerCommitted,
     More,
+    Library { size: usize },
     Applied(seed::Revision),
     Accounts(Report),
     Rejected(seed::Failure),
@@ -179,6 +184,36 @@ impl Transfer {
         self.bytes.extend_from_slice(&bytes);
         Ok(last.then(|| std::mem::take(self).bytes))
     }
+}
+
+// Stream the item inside one numbered exchange. A size on the
+// envelope bounds allocation and distinct frame kinds fix direction.
+const OFFER: u8 = 13;
+const RECEIPT: u8 = 14;
+fn write_body(w: &mut impl io::Write, kind: u8, bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() || bytes.len() > library::MAX_WIRE {
+        return Err(invalid());
+    }
+    for chunk in bytes.chunks(LIMIT) {
+        w.write_all(&(chunk.len() as u32).to_le_bytes())?;
+        w.write_all(&[kind])?;
+        w.write_all(chunk)?;
+    }
+    w.flush()
+}
+fn read_body(r: &mut impl Read, kind: u8, size: usize) -> io::Result<Vec<u8>> {
+    if size == 0 || size > library::MAX_WIRE {
+        return Err(invalid());
+    }
+    let mut body = Vec::new();
+    while body.len() < size {
+        let (got, part) = ipc::read_frame_within(r, LIMIT)?;
+        if got != kind || part.len() != (size - body.len()).min(LIMIT) {
+            return Err(invalid());
+        }
+        body.extend_from_slice(&part);
+    }
+    Ok(body)
 }
 
 fn invalid() -> io::Error {
@@ -321,6 +356,21 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                 }
                 Outcome::Busy
             }
+            Action::Library { size } => {
+                if version < 2 {
+                    return Err(invalid());
+                }
+                pipe.extend(Duration::from_secs(12));
+                let body = read_body(&mut pipe, OFFER, size)?;
+                match library::respond(&body, connection) {
+                    Ok(bytes) => {
+                        ipc::send(&mut pipe, REPLY, &Response { seq, result: Outcome::Library { size: bytes.len() } })?;
+                        write_body(&mut pipe, RECEIPT, &bytes)?;
+                        continue;
+                    }
+                    Err(_) => Outcome::Busy,
+                }
+            }
             Action::Activity { epoch, closing } if version >= 2 => match lease.pulse(epoch, closing) {
                 Some(pulse) => Outcome::Activity(pulse),
                 None => Outcome::Busy,
@@ -349,9 +399,7 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                 let _ = ipc::send(&mut pipe, REPLY, &Response { seq, result: if clean { Outcome::Stopping } else { Outcome::Busy } });
                 crate::coreproc::leave("guest sessions ended by This PC");
             }
-            Action::Activity { .. } | Action::PowerCommit { .. } | Action::Quit { .. } | Action::Library | Action::Seed => {
-                Outcome::Unsupported
-            }
+            Action::Activity { .. } | Action::PowerCommit { .. } | Action::Quit { .. } | Action::Seed => Outcome::Unsupported,
         };
         pipe.extend(Duration::from_secs(2));
         ipc::send(&mut pipe, REPLY, &Response { seq, result })?;
@@ -369,6 +417,7 @@ pub(super) struct Link {
     power: bool,
     pub build_matches: bool,
     last_pulse: u64,
+    library: Option<library::Cursor>,
     version: u16,
     reader: ChildStdout,
     writer: ChildStdin,
@@ -407,6 +456,7 @@ impl Link {
             reader,
             writer,
             power: false,
+            library: None,
             build_matches: false,
             last_pulse: 0,
             version: 0,
@@ -420,11 +470,18 @@ impl Link {
         link.build_matches =
             matches!(&welcome, Welcome::Accepted { release:Some((v,fp)),.. } if v==env!("CARGO_PKG_VERSION") && fp==env!("LUNA_CORE_FP"));
         link.power = matches!(&welcome, Welcome::Accepted { power: true, version: 2, .. });
+        if matches!(&welcome, Welcome::Accepted { library: true, version: 2.., .. }) {
+            link.library = Some(library::Cursor::connected());
+        }
         (link.incarnation, link.version) = open.verify(welcome)?;
         Ok(link)
     }
 
     fn exchange<T: serde::de::DeserializeOwned>(&mut self, kind: u8, value: &impl Serialize, expected: u8, secs: u64) -> Result<T, String> {
+        self.timed(secs, |w, r| ipc::send(w, kind, value).and_then(|_| receive(r, expected)))
+    }
+
+    fn timed<T>(&mut self, secs: u64, work: impl FnOnce(&mut ChildStdin, &mut ChildStdout) -> io::Result<T>) -> Result<T, String> {
         let stop = self.relay.stop();
         std::thread::scope(|scope| {
             let (done, wait) = std::sync::mpsc::channel();
@@ -436,10 +493,45 @@ impl Link {
                     }
                 })
                 .map_err(|e| e.to_string())?;
-            let result = ipc::send(&mut self.writer, kind, value).and_then(|_| receive(&mut self.reader, expected));
+            let result = work(&mut self.writer, &mut self.reader);
             done.send(()).map_err(|_| "The guest control link timed out.")?;
             result.map_err(|_| INVALID.to_owned())
         })
+    }
+
+    pub fn library(&mut self, target: &str, name: &str) -> Result<String, String> {
+        let Some(mut cursor) = self.library.take() else { return Ok("Library failed · Needs Refresh".into()) };
+        let Ok(body) = library::outbound(target, &mut cursor) else {
+            self.library = Some(library::Cursor::connected());
+            return Ok("Library failed · Check the source on This PC".into());
+        };
+        self.seq = self.seq.checked_add(1).ok_or(INVALID)?;
+        let seq = self.seq;
+        let reply = self.timed(12, |w, r| {
+            ipc::send(w, ASK, &Request { seq, action: Action::Library { size: body.len() } })?;
+            write_body(w, OFFER, &body)?;
+            let response: Response = receive(r, REPLY)?;
+            if response.seq != seq {
+                return Err(invalid());
+            }
+            match response.result {
+                Outcome::Library { size } => read_body(r, RECEIPT, size).map(Some),
+                Outcome::Busy => Ok(None),
+                _ => Err(invalid()),
+            }
+        })?;
+        // A locked or unavailable Library retries in full on this same
+        // link. It must not turn a healthy control stream into a lost core.
+        if let Some(bytes) = reply {
+            if let Ok(status) = library::received(target, name, &mut cursor, &bytes) {
+                self.library = Some(cursor);
+                return Ok(status);
+            }
+            self.library = Some(library::Cursor::connected());
+            return Ok("Library failed · Cannot verify or save the returned items".into());
+        }
+        self.library = Some(library::Cursor::connected());
+        Ok("Library failed · Guest Library unavailable, retrying".into())
     }
 
     fn ask(&mut self, action: Action) -> Result<Outcome, String> {
@@ -614,6 +706,17 @@ mod tests {
     }
 
     #[test]
+    fn library_body_is_bounded_directional_and_complete() {
+        let bytes = vec![42; LIMIT * 2 + 1];
+        let mut wire = Vec::new();
+        write_body(&mut wire, OFFER, &bytes).unwrap();
+        assert_eq!(read_body(&mut wire.as_slice(), OFFER, bytes.len()).unwrap(), bytes);
+        assert!(read_body(&mut wire.as_slice(), RECEIPT, bytes.len()).is_err());
+        assert!(read_body(&mut wire.as_slice(), OFFER, library::MAX_WIRE + 1).is_err());
+        wire.pop();
+        assert!(read_body(&mut wire.as_slice(), OFFER, bytes.len()).is_err());
+    }
+    #[test]
     fn both_sides_check_the_protocol_range_and_process_binding_independently_of_the_ui_build() {
         let expected = open().guest;
         for (min, max, compatible) in [(0, 0, false), (0, 1, true), (1, 1, true), (1, 9, true), (2, 9, true), (3, 9, false), (2, 1, false)]
@@ -621,6 +724,10 @@ mod tests {
             let client = Open { min, max, ..open() };
             let server = Open { min, max, ..open() };
             let reply = server.accept(Some(expected.clone())).unwrap();
+            if let Welcome::Accepted { version, power, library, release, .. } = &reply {
+                assert_eq!((*power, *library), (*version >= 2, *version >= 2));
+                assert!(release.is_some());
+            }
             assert_eq!(client.verify(reply).is_ok(), compatible);
         }
         let reply = |version, coordinator| Welcome::Accepted {
@@ -630,6 +737,7 @@ mod tests {
             coordinator,
             guest: expected.clone(),
             incarnation: ipc::incarnation(),
+            library: version >= 2,
         };
         assert!(open().verify(reply(3, ipc::incarnation())).is_err());
         assert!(open().verify(reply(0, ipc::incarnation())).is_err());

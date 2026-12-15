@@ -167,9 +167,8 @@ fn lifecycle_ignores_a_status_read_from_before_start(cx: &mut TestAppContext) {
     assert_eq!(d.calls(cmd::ENVIRONMENT_STOP).len(), 1);
 }
 
-#[gpui::test]
 #[cfg(debug_assertions)]
-fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut TestAppContext) {
+fn removable_environment(cx: &mut TestAppContext) -> D<'_> {
     use crate::panels::{self, cmd};
     let mut d = open_as(cx, |host| {
         panels::demo::answer_all(host);
@@ -183,6 +182,14 @@ fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut Te
     });
     d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
     d.settle();
+    d
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let mut d = removable_environment(cx);
     for cancel in ["escape", "cancel", "confirm"] {
         d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
         d.settle();
@@ -190,6 +197,10 @@ fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut Te
         d.cx.dispatch_action(super::Confirm);
         d.settle();
         assert!(d.calls(cmd::ENVIRONMENT_REMOVE).is_empty());
+        if cancel == "cancel" {
+            d.click("environment-discard");
+            assert!(d.calls(cmd::ENVIRONMENT_REMOVE).is_empty());
+        }
         match cancel {
             "escape" => d.cx.dispatch_action(super::Close),
             "cancel" => d.click("environment-cancel"),
@@ -201,6 +212,22 @@ fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut Te
     assert_eq!(
         d.calls(cmd::ENVIRONMENT_REMOVE),
         vec![json!({"id":"env","expectedRevision":3,"confirmedVolume":"work-luna","fingerprint":"shown"})]
+    );
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn lifecycle_discard_requires_an_explicit_choice_in_remove(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let mut d = removable_environment(cx);
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
+    d.settle();
+    d.click("environment-discard");
+    assert!(d.calls(cmd::ENVIRONMENT_REMOVE).is_empty());
+    d.click("environment-confirm");
+    assert_eq!(
+        d.calls(cmd::ENVIRONMENT_REMOVE),
+        vec![json!({"id":"env","expectedRevision":3,"confirmedVolume":"work-luna","fingerprint":"shown","discardLibrary":true})]
     );
 }
 

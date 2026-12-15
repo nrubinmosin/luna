@@ -5,7 +5,7 @@ use crate::scale::u;
 use gpui::{App, AppContext, Context, IntoElement, ParentElement, Render, Styled, WeakEntity, Window, div};
 use std::rc::Rc;
 
-type Submit = Box<dyn FnOnce(&mut App)>;
+type Submit = Box<dyn FnOnce(bool, &mut App)>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -23,6 +23,7 @@ pub(crate) struct View {
     action: Action,
     blockers: Option<String>,
     review: Option<String>,
+    discard: bool,
     submit: Option<Submit>,
 }
 
@@ -31,7 +32,7 @@ pub(crate) fn open(
     volume: String,
     action: Action,
     (blockers, review): (Option<String>, Option<String>),
-    submit: impl FnOnce(&mut App) + 'static,
+    submit: impl FnOnce(bool, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -48,6 +49,7 @@ pub(crate) fn open(
             name,
             volume,
             action,
+            discard: false,
             submit: if action == Action::Recreate && blockers.is_some() { None } else { Some(Box::new(submit)) },
             blockers,
             review,
@@ -60,7 +62,7 @@ impl View {
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(submit) = self.submit.take() else { return };
         let _ = self.layer.update(cx, |l, cx| l.close(window, cx));
-        submit(cx);
+        submit(self.discard, cx);
     }
 }
 
@@ -90,11 +92,14 @@ impl Render for View {
             Action::Recreate => {
                 "Luna copies projects, home and accounts, including sign-ins and CLI history. Runtime sockets and FIFOs are skipped. Hard links across trees become separate files. The guest library, Luna settings, chats and helper records stay in the archive. Keep the old volume and PC chat list until you no longer need them."
             }
+            Action::Remove if self.discard => {
+                "Luna will skip the final Library export. Removing the volumes permanently discards unsaved edits, accounts, projects and Luna data. Luna also deletes the containers and local chat list."
+            }
             Action::Remove => {
-                "Luna will stop the environment if idle and delete its containers and volumes, including accounts, projects and Luna data. The chat list on this PC will also be deleted."
+                "Luna will stop this environment if idle and save pending Library edits for review on This PC. If it cannot, removal stops unless you choose Discard. Removal deletes the containers, volumes including accounts and projects, and the local chat list."
             }
         };
-        let body = div()
+        let mut body = div()
             .flex()
             .flex_col()
             .gap(u(8.))
@@ -108,6 +113,22 @@ impl Render for View {
             } else {
                 "This cannot be undone."
             }));
+        if self.action == Action::Remove {
+            let weak = view.clone();
+            body = body.child(ui::check(
+                "environment-discard",
+                &p,
+                "Discard unsaved Library edits",
+                self.discard,
+                true,
+                Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |v, cx| {
+                        v.discard = !v.discard;
+                        cx.notify();
+                    });
+                }),
+            ));
+        }
         let buttons = div()
             .flex()
             .flex_none()
@@ -116,7 +137,7 @@ impl Render for View {
             .p(u(8.))
             .child(ui::button("environment-cancel", &p, "Cancel", true, close.clone()))
             .children(self.submit.as_ref().map(|_| {
-                ui::Button::new("environment-confirm", action)
+                ui::Button::new("environment-confirm", if self.discard { "Discard and remove" } else { action })
                     .danger()
                     .on_click(move |window, cx| {
                         let _ = view.update(cx, |v, cx| v.submit(window, cx));

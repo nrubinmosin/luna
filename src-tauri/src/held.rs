@@ -131,6 +131,10 @@ impl Dir {
 
     /// Renames the selected folder relative to this held parent.
     pub(crate) fn rename_child_dir(&self, from: &str, to: &str, id: &str) -> io::Result<()> {
+        self.move_child_dir(from, self, to, id)
+    }
+
+    pub(crate) fn move_child_dir(&self, from: &str, target: &Dir, to: &str, id: &str) -> io::Result<()> {
         one_name(from)?;
         one_name(to)?;
         let child = Dir { file: sys::child_dir(&self.file, from, false, true)? };
@@ -143,10 +147,10 @@ impl Dir {
         // A case-only rename on a case-insensitive Unix volume can name
         // the same entry twice.
         #[cfg(unix)]
-        let same_target = self.read_child(to)?.is_some_and(|dest| child.same_directory(&dest));
+        let same_target = target.read_child(to)?.is_some_and(|dest| child.same_directory(&dest));
         #[cfg(unix)]
         sys::check_dir_entry(&self.file, &child.file, from)?;
-        self.rename(self, &child.file, from, to, same_target)
+        self.rename(target, &child.file, from, to, same_target)
     }
 
     /// The folder at `path` itself: a link, a junction or any other reparse
@@ -349,6 +353,17 @@ impl Dir {
             sys::viewer_volume(&file)?;
         }
         Ok(Some(file))
+    }
+
+    /// Delete one private journal file while the owning writer holds its lock.
+    pub(crate) fn remove_single_file(&self, name: &str) -> io::Result<()> {
+        if let Some(file) = self.open_file_with(name, FileAccess::Move)? {
+            if !Self::single_link(&file)? {
+                return Err(not_plain(name));
+            }
+            self.remove_file(&file, name);
+        }
+        Ok(())
     }
 
     pub(crate) fn move_file(&self, from: &str, target: &Dir, to: &str) -> io::Result<()> {

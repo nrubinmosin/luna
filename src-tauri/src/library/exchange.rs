@@ -1,0 +1,326 @@
+//! A Library item crosses the boundary as data. The guest never picks a
+//! host path, supplies a layout token for This PC or decides a return.
+use super::{check_name, check_skill_name, system, Dirs, INSTRUCTIONS_DIR};
+use crate::held::{Dir, EntryKind};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+
+mod disk;
+#[cfg(any(test, target_os = "linux"))]
+pub(super) mod guest;
+mod host;
+use disk::*;
+#[cfg(target_os = "linux")]
+pub(crate) use guest::{export, respond, seed};
+pub(crate) use host::{incoming, outbound, page, received, removal, request, review, Cursor};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+const INVALID: &str = "Unsafe or invalid Library item.";
+const CHANGED: &str = "The Library changed. Review the current diff before deciding.";
+const MAX_FILE: usize = 1 << 20;
+const MAX_ITEM: usize = 2 << 20;
+const MAX_SOURCE: usize = 4 << 20;
+pub(crate) const MAX_WIRE: usize = 7 << 20;
+const MAX_ITEMS: usize = 512;
+const PAGE: usize = 128;
+const MAX_FILES: usize = 4096;
+const MAX_PATH: usize = 768;
+
+fn hex(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+}
+fn hash(value: &impl Serialize) -> String {
+    system::sha256_hex(&serde_json::to_vec(value).expect("Library records serialize"))
+}
+fn digest(content: Option<&Content>) -> String {
+    content.map(hash).unwrap_or_default()
+}
+fn portable(part: &str) -> Result<()> {
+    let stem = part.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    if part.is_empty() || part.len()>255 || part.ends_with([' ','.']) || part.starts_with(".luna-") ||
+        part.eq_ignore_ascii_case(".git") || part.ends_with(super::TMP_SUFFIX) ||
+        part.chars().any(|c|c.is_control()||matches!(c,'/'|'\\'|':'|'*'|'?'|'"'|'<'|'>'|'|'|'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')) ||
+        matches!(stem.as_str(),"CON"|"PRN"|"NUL"|"AUX"|"CONIN$"|"CONOUT$"|"CLOCK$") ||
+        ["COM","LPT"].iter().any(|p|stem.strip_prefix(p).is_some_and(|s|s.chars().count()==1&&s.ends_with(|c:char|c.is_ascii_digit()||matches!(c,'¹'|'²'|'³')))) {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+enum Kind {
+    Skill,
+    Instructions,
+    System,
+}
+fn item(key: &str) -> Result<(Kind, &str)> {
+    let (kind, name) = key.split_once('/').ok_or(INVALID)?;
+    portable(name)?;
+    let kind = match kind {
+        "skills" => {
+            check_skill_name(name)?;
+            Kind::Skill
+        }
+        INSTRUCTIONS_DIR => {
+            check_name(name.strip_suffix(".md").ok_or(INVALID)?)?;
+            Kind::Instructions
+        }
+        "system" => {
+            system::text_of(name)?;
+            Kind::System
+        }
+        _ => return Err(INVALID.into()),
+    };
+    Ok((kind, name))
+}
+
+// Reject a second spelling even when the colliding component is a
+// parent directory. Also reject a file used as a directory or vice versa.
+#[derive(Default)]
+struct Names(BTreeMap<String, (String, bool)>);
+impl Names {
+    fn check(&mut self, path: &str) -> Result<()> {
+        if path.len() > MAX_PATH || path.split('/').count() > 32 {
+            return Err(INVALID.into());
+        }
+        let mut prefix = String::new();
+        for part in path.split('/') {
+            portable(part)?;
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            let dir = prefix.len() != path.len();
+            let spelling = self.0.entry(prefix.to_uppercase()).or_insert_with(|| (prefix.clone(), dir));
+            if spelling.0 != prefix || spelling.1 != dir {
+                return Err(INVALID.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(transparent)]
+struct Content(BTreeMap<String, String>);
+
+impl Content {
+    fn checked(&self, key: &str) -> Result<usize> {
+        let (kind, name) = item(key)?;
+        if self.0.len() > MAX_FILES
+            || (kind == Kind::Skill && !self.0.contains_key("SKILL.md"))
+            || (kind != Kind::Skill && (self.0.len() != 1 || !self.0.contains_key("")))
+        {
+            return Err(INVALID.into());
+        }
+        let mut names = Names::default();
+        let mut total = 0;
+        for (path, text) in &self.0 {
+            if kind == Kind::Skill {
+                names.check(path)?;
+            }
+            let bytes = STANDARD.decode(text)?;
+            total += bytes.len();
+            if bytes.len() > MAX_FILE || total > MAX_ITEM {
+                return Err(INVALID.into());
+            }
+            if path == "SKILL.md" || path.is_empty() {
+                let text = std::str::from_utf8(&bytes)?;
+                if kind == Kind::System {
+                    system::check_override(name, text)?;
+                }
+            }
+        }
+        Ok(total)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Manifest {
+    source: String,
+    hashes: BTreeMap<String, String>,
+    items: BTreeMap<String, Content>,
+    // Absence due to an excluded item must never authorize a deletion.
+    #[serde(default)]
+    skipped: BTreeSet<String>,
+}
+impl Manifest {
+    fn from_items(source: String, items: BTreeMap<String, Content>) -> Self {
+        let hashes = items.iter().map(|(k, c)| (k.clone(), hash(c))).collect();
+        Self { source, hashes, items, skipped: Default::default() }
+    }
+    pub(crate) fn revision(&self) -> String {
+        hash(&(&self.source, &self.hashes, &self.skipped))
+    }
+    fn other_spelling(&self, key: &str) -> Option<(&String, &String)> {
+        if self.hashes.contains_key(key) {
+            return None;
+        }
+        let folded = key.to_uppercase();
+        self.hashes.iter().find(|(k, _)| k.to_uppercase() == folded)
+    }
+
+    fn excluded(&self, key: &str) -> bool {
+        self.skipped.iter().any(|k| k.to_uppercase() == key.to_uppercase())
+    }
+    fn validate(&self) -> Result<()> {
+        if !hex(&self.source, 64) || self.hashes.len() != self.items.len() || self.items.len() > MAX_ITEMS {
+            return Err(INVALID.into());
+        }
+        let mut names = Names::default();
+        let mut total = 0;
+        let mut files = 0;
+        for (key, value) in &self.items {
+            names.check(key)?;
+            total += value.checked(key)?;
+            if self.hashes.get(key) != Some(&hash(value)) {
+                return Err(INVALID.into());
+            }
+            files += value.0.len();
+            if total > MAX_SOURCE || files > MAX_FILES {
+                return Err(INVALID.into());
+            }
+        }
+        if serde_json::to_vec(self)?.len() > MAX_WIRE - 256 * 1024 {
+            return Err(INVALID.into());
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self::from_items("a".repeat(64), BTreeMap::new())
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Operation {
+    id: String,
+    source: String,
+    key: String,
+    #[serde(default)]
+    from: Option<String>,
+    base: String,
+    submitted: String,
+}
+
+impl Operation {
+    fn original(&self) -> &str {
+        self.from.as_deref().unwrap_or(&self.key)
+    }
+    fn validate(&self, bytes: Option<&Content>) -> Result<()> {
+        let kind = item(&self.key)?.0;
+        if let Some(from) = &self.from {
+            if item(from)?.0 != kind || kind == Kind::System || self.base.is_empty() || self.key == *from || bytes.is_none() {
+                return Err(INVALID.into());
+            }
+        }
+        if !hex(&self.id, 32) || !hex(&self.source, 64) || !(self.base.is_empty() || hex(&self.base, 64)) || self.submitted != digest(bytes)
+        {
+            return Err(INVALID.into());
+        }
+        if let Some(value) = bytes {
+            value.checked(&self.key)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Return {
+    op: Operation,
+    bytes: Option<Content>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Ack {
+    id: String,
+    submitted: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Offer {
+    manifest: Option<Manifest>,
+    known: Vec<String>,
+    decisions: Vec<Ack>,
+    confirm: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    revision: String,
+    edits: Vec<Return>,
+    inventory: Option<Inventory>,
+    outstanding: usize,
+    skipped: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Inventory {
+    token: String,
+    replacement: bool,
+    items: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportPage {
+    first_seed: bool,
+    edits: Vec<Return>,
+}
+
+pub(crate) fn snapshot() -> std::result::Result<Manifest, String> {
+    let _guard = super::lock()?;
+    source(&Dirs::current()).map(|(_, m)| m).map_err(|e| format!("Cannot verify the Library source. {e}"))
+}
+
+// Turn trackers and the pane manager hold their own locks. Coalesce
+// save points without touching the Library or waiting under those locks.
+#[cfg(target_os = "linux")]
+static SCAN: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> = std::sync::OnceLock::new();
+pub(crate) fn save_point() {
+    #[cfg(target_os = "linux")]
+    if let Some(tx) = SCAN.get() {
+        let _ = tx.try_send(());
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn watch() {
+    if crate::core_volume::root().is_none() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .name("library-guest".into())
+        .spawn(move || loop {
+            let _ = super::library_sync(None);
+            if matches!(rx.recv_timeout(std::time::Duration::from_secs(60)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) {
+                break;
+            }
+        })
+        .is_ok()
+    {
+        let _ = SCAN.set(tx);
+    }
+}
+
+pub(super) fn before_layout(dirs: &Dirs) -> std::result::Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if crate::core_volume::root().is_some() {
+        if guest::capture(dirs).is_err() {
+            crate::log::warn("library", "Guest exchange paused. Local layout will check the inventory.");
+        }
+        return Ok(());
+    }
+    host::before_layout(dirs);
+    Ok(())
+}

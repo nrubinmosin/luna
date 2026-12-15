@@ -3,8 +3,9 @@
 
 pub(crate) fn from_args() -> bool {
     let arg = std::env::args_os().nth(1);
-    let Some(mode @ ("relay" | "relay-seeded" | "relay-ui" | "relay-control" | "inspect" | "relay-check" | "relay-readback")) =
-        arg.as_deref().and_then(std::ffi::OsStr::to_str)
+    let Some(
+        mode @ ("relay" | "relay-seeded" | "relay-ui" | "relay-control" | "inspect" | "library-export" | "relay-check" | "relay-readback"),
+    ) = arg.as_deref().and_then(std::ffi::OsStr::to_str)
     else {
         return false;
     };
@@ -23,6 +24,12 @@ fn run_from_exe(_mode: &str) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 fn run_from_exe(mode: &str) -> std::io::Result<()> {
     let data = crate::paths::exe_dir().ok_or_else(|| std::io::Error::other("cannot locate the guest executable's folder"))?;
+    if mode == "library-export" {
+        use std::io::Write;
+        let data = std::env::args_os().nth(2).map(std::path::PathBuf::from).unwrap_or(data);
+        let bytes = crate::library::exchange::export(&data).map_err(|_| std::io::Error::other("Cannot verify the Library"))?;
+        return std::io::stdout().write_all(&bytes);
+    }
     if mode == "relay-readback" {
         return linux::readback(&data);
     }

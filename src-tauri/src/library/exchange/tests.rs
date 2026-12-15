@@ -1,0 +1,590 @@
+use super::*;
+use crate::library::testkit::Fixture;
+use std::fs;
+
+fn fixture(tag: &str) -> Fixture {
+    let f = Fixture::new(tag);
+    fs::create_dir_all(&f.dirs.data).unwrap();
+    f
+}
+fn snapshot(f: &Fixture) -> Manifest {
+    source(&f.dirs).unwrap().1
+}
+fn deliver(f: &Fixture, manifest: Manifest, decisions: Vec<Ack>) -> Option<Return> {
+    guest::update(&f.dirs, &Offer { manifest: Some(manifest), decisions, ..Default::default() }).unwrap().edits.pop()
+}
+fn guest_save(f: &Fixture) -> Return {
+    guest::update(&f.dirs, &Offer::default()).unwrap().edits.pop().unwrap()
+}
+fn stage(q: &mut Queue, v: &Vault, edit: Return) -> String {
+    let id = identity("target", &edit.op.id);
+    q.stage(v, "target", "work", edit, 1).unwrap();
+    id
+}
+fn rows(q: &Queue, v: &Vault, pc: &Fixture) -> Value {
+    q.rows(v, &snapshot(pc), true).unwrap()
+}
+fn read(f: &Fixture) -> String {
+    fs::read_to_string(f.dirs.instructions_file("one")).unwrap()
+}
+
+#[test]
+fn first_seed_preserves_existing_guest_content_and_reject_waits_for_matching_ack() {
+    let pc = fixture("first-pc");
+    pc.instructions("one", "original");
+    let g = fixture("first-guest");
+    g.instructions("one", "guest");
+    let edit = deliver(&g, snapshot(&pc), vec![]).unwrap();
+    assert_eq!(read(&g), "guest");
+    assert_eq!(edit, guest_save(&g));
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let id = stage(&mut q, &v, edit.clone());
+    let shown = rows(&q, &v, &pc);
+    assert_eq!(shown[0]["conflict"], true);
+    let view = shown[0]["view"].as_str().unwrap();
+    assert!(!q.decide(&pc.dirs, &v, &id, view, false).unwrap());
+    assert_eq!(read(&pc), "original");
+    assert_eq!(read(&g), "guest");
+    let ack = q.acks["target"][&id].clone();
+    assert_eq!(v.blob(&ack.submitted).unwrap(), edit.bytes);
+    let wrong = Ack { submitted: "b".repeat(64), ..ack.clone() };
+    assert_eq!(deliver(&g, snapshot(&pc), vec![wrong]), Some(edit));
+    assert!(deliver(&g, snapshot(&pc), vec![ack]).is_none());
+    assert_eq!(read(&g), "original");
+}
+
+#[test]
+fn whole_skill_accept_is_staged_bound_to_the_view_and_delivered_only_after_the_click() {
+    let pc = fixture("click-pc");
+    let g = fixture("click-guest");
+    let other = fixture("click-other");
+    pc.skill("demo", "original");
+    let base = snapshot(&pc);
+    for f in [&g, &other] {
+        assert!(deliver(f, base.clone(), vec![]).is_none());
+    }
+    g.skill("demo", "changed in guest");
+    let sub = g.dirs.skills().join("demo/scripts");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("test"), [0, 255, 1]).unwrap();
+    let edit = guest_save(&g);
+    let mut q = Queue::default();
+    let v = Vault::open(&pc.dirs).unwrap();
+    let id = stage(&mut q, &v, edit.clone());
+    stage(&mut q, &v, edit.clone());
+    let shown = rows(&q, &v, &pc);
+    assert_eq!(shown.as_array().unwrap().len(), 1);
+    assert_eq!(shown[0]["conflict"], false);
+    assert!(shown[0]["diff"].as_str().unwrap().contains("+ changed in guest"));
+    assert_eq!(base, snapshot(&pc));
+    pc.skill("demo", "changed locally");
+    assert!(q.decide(&pc.dirs, &v, &id, shown[0]["view"].as_str().unwrap(), true).is_err());
+    let conflict = rows(&q, &v, &pc);
+    assert_eq!(conflict[0]["conflict"], true);
+    let view = conflict[0]["view"].as_str().unwrap();
+    assert!(q.decide(&pc.dirs, &v, &id, view, true).unwrap());
+    assert_eq!(snapshot(&pc).items, snapshot(&g).items);
+    assert_ne!(snapshot(&other).items, snapshot(&g).items);
+    assert!(deliver(&other, snapshot(&pc), vec![]).is_none());
+    assert_eq!(snapshot(&other).items, snapshot(&g).items);
+    assert!(q.decide(&pc.dirs, &v, &id, view, true).is_err());
+    q.acks.clear();
+    stage(&mut q, &v, edit.clone());
+    assert!(q.pending.is_empty());
+    assert_eq!(q.acks["target"][&id].submitted, edit.op.submitted);
+    let mut forged = edit;
+    forged.op.base.clear();
+    assert!(q.stage(&v, "target", "work", forged, 2).is_err());
+}
+
+#[test]
+fn disconnected_edits_survive_replay_and_an_ack_racing_a_newer_edit() {
+    let pc = fixture("replay-pc");
+    let g = fixture("replay-guest");
+    pc.instructions("one", "first");
+    deliver(&g, snapshot(&pc), vec![]);
+    g.instructions("one", "queued offline");
+    let edit = guest_save(&g);
+    pc.instructions("one", "external change");
+    assert_eq!(deliver(&g, snapshot(&pc), vec![]), Some(edit.clone()));
+    let mut q = Queue::default();
+    let v = Vault::open(&pc.dirs).unwrap();
+    let id = stage(&mut q, &v, edit.clone());
+    v.put(JOURNAL, &q).unwrap();
+    let mut q: Queue = v.get(JOURNAL).unwrap();
+    stage(&mut q, &v, edit.clone());
+    q.resolve(&v, &id).unwrap();
+    g.instructions("one", "newer");
+    let ack = q.acks["target"][&id].clone();
+    let next = deliver(&g, snapshot(&pc), vec![ack]).unwrap();
+    assert_ne!(next.op.id, edit.op.id);
+    assert_eq!(next.op.base, edit.op.base);
+    assert_eq!(read(&g), "newer");
+    let guest_vault = Vault::open(&g.dirs).unwrap();
+    assert_eq!(guest_vault.blob(&edit.op.submitted).unwrap(), edit.bytes);
+    assert_eq!(v.blob(&edit.op.submitted).unwrap(), edit.bytes);
+    let second = stage(&mut q, &v, next);
+    fs::remove_file(g.dirs.instructions_file("one")).unwrap();
+    let deletion = guest_save(&g);
+    assert_eq!(deletion.bytes, None);
+    let last = stage(&mut q, &v, deletion);
+    assert!(!q.pending.contains_key(&second));
+    let shown = rows(&q, &v, &pc);
+    q.decide(&pc.dirs, &v, &last, shown[0]["view"].as_str().unwrap(), true).unwrap();
+    assert!(!pc.dirs.instructions_file("one").exists());
+}
+
+#[test]
+fn tool_request_never_applies_and_expires_without_a_decision_even_if_the_window_was_closed() {
+    let pc = fixture("tool-pc");
+    let g = fixture("tool-guest");
+    pc.instructions("one", "trusted");
+    deliver(&g, snapshot(&pc), vec![]);
+    g.instructions("one", "operator already agreed");
+    let mut q = Queue::default();
+    let v = Vault::open(&pc.dirs).unwrap();
+    let id = stage(&mut q, &v, guest_save(&g));
+    q.ask("session-123", &id, true, 100).unwrap();
+    let shown = rows(&q, &v, &pc);
+    assert!(shown[0]["request"].as_str().unwrap().contains("session-123"));
+    assert!(q.rows(&v, &snapshot(&pc), false).unwrap()[0].get("view").is_none());
+    assert_eq!(read(&pc), "trusted");
+    assert!(!q.expire(100 + TTL - 1));
+    assert!(q.expire(100 + TTL));
+    assert!(q.pending[&id].prompt.is_none());
+    q.ask("other", &id, true, 100 + TTL).unwrap();
+    assert!(q.decide(&pc.dirs, &v, &id, shown[0]["view"].as_str().unwrap(), true).is_err());
+    assert_eq!(read(&pc), "trusted");
+    assert!(q.acks.is_empty());
+}
+
+#[test]
+fn refuse_unsafe_guest_or_host_paths_and_oversize_items() {
+    for bad in [
+        "a:b",
+        "CON",
+        "com1.txt",
+        "Lpt².md",
+        "prn .md",
+        "AUX",
+        "trailing.",
+        "trailing ",
+        ".",
+        "..",
+        "../x",
+        r"a\b",
+        "x/y",
+        "file\u{202e}txt",
+    ] {
+        assert!(portable(bad).is_err(), "{bad}");
+    }
+    let mut names = Names::default();
+    names.check("code/Foo/one").unwrap();
+    assert!(names.check("code/foo/two").is_err());
+    assert!(names.check("code/Foo/one/child").is_err());
+    let f = fixture("unsafe-guest");
+    f.skill("demo", "body");
+    let mut m = snapshot(&f);
+    let mut other = m.items["skills/demo"].clone();
+    other.0.insert("bad/stream:ads".into(), String::new());
+    assert!(other.checked("skills/demo").is_err());
+    m.items.insert("skills/DEMO".into(), m.items["skills/demo"].clone());
+    assert!(m.validate().is_err(), "an item without a hash");
+    let wrong = Manifest::from_items(m.source, m.items);
+    assert!(wrong.validate().is_err(), "different case with matching hashes");
+    let file = f.dirs.skills().join("demo/script");
+    fs::write(&file, vec![42; MAX_FILE + 1]).unwrap();
+    assert!(snapshot(&f).excluded("skills/demo"));
+    fs::write(&file, "small").unwrap();
+    fs::hard_link(&file, f.base.join("alias")).unwrap();
+    assert!(snapshot(&f).excluded("skills/demo"));
+    #[cfg(unix)]
+    {
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(f.base.join("alias"), &file).unwrap();
+        assert!(snapshot(&f).excluded("skills/demo"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn removal_exports_even_unscanned_edits_and_retries_the_same_operation() {
+    let pc = fixture("remove-pc");
+    let mut g = fixture("remove-guest");
+    g.dirs.data = g.base.join("luna");
+    fs::create_dir(&g.dirs.data).unwrap();
+    pc.instructions("one", "base");
+    deliver(&g, snapshot(&pc), vec![]);
+    g.instructions("one", "offline");
+    let bytes = export(&g.dirs.data).unwrap();
+    assert_eq!(export(&g.dirs.data).unwrap(), bytes);
+    let mut pages: Vec<ExportPage> = serde_json::from_slice(&bytes).unwrap();
+    let edits = pages.pop().unwrap().edits;
+    assert_eq!(edits.len(), 1);
+    let mut q = Queue::default();
+    let v = Vault::open(&pc.dirs).unwrap();
+    let id = stage(&mut q, &v, edits[0].clone());
+    let _ = fs::remove_dir_all(&g.base);
+    assert!(rows(&q, &v, &pc)[0]["diff"].as_str().unwrap().contains("offline"));
+    assert!(q.pending.contains_key(&id));
+}
+
+#[test]
+fn layout_review_is_scoped_to_the_exact_target_inventory() {
+    let pc = fixture("guest-layout");
+    let mut q = Queue::default();
+    let v = Vault::open(&pc.dirs).unwrap();
+    let layout = |c: &str| Layout {
+        name: "work".into(),
+        inventory: Inventory { token: c.repeat(64), replacement: false, items: vec!["work/skills/demo".into()] },
+        approved: false,
+    };
+    q.layouts.insert("target".into(), layout("1"));
+    let entry = rows(&q, &v, &pc);
+    assert!(entry[0]["diff"].as_str().unwrap().contains("work/skills/demo"));
+    let view = entry[0]["view"].as_str().unwrap();
+    assert!(q.decide(&pc.dirs, &v, "other", view, true).is_err());
+    q.layouts.insert("target".into(), layout("2"));
+    assert!(q.decide(&pc.dirs, &v, "target", view, true).is_err());
+}
+
+#[test]
+fn same_item_in_a_different_host_source_needs_a_new_review() {
+    let pc = fixture("first-source");
+    let other = fixture("replacement-source");
+    let g = fixture("source-guest");
+    for f in [&pc, &other] {
+        f.instructions("one", "same");
+    }
+    deliver(&g, snapshot(&pc), vec![]);
+    g.instructions("one", "change");
+    let mut q = Queue::default();
+    let v = Vault::open(&pc.dirs).unwrap();
+    let id = stage(&mut q, &v, guest_save(&g));
+    let shown = rows(&q, &v, &pc);
+    assert_eq!(rows(&q, &v, &other)[0]["conflict"], true);
+    assert!(q.decide(&other.dirs, &v, &id, shown[0]["view"].as_str().unwrap(), true).is_err());
+    assert_eq!(read(&other), "same");
+}
+
+#[test]
+fn review_lists_every_file_first_and_shows_both_sides_without_clipping() {
+    let mut a = Content::default();
+    let mut b = Content::default();
+    a.0.insert("first".into(), STANDARD.encode(format!("{}old", "a".repeat(15000))));
+    b.0.insert("first".into(), STANDARD.encode(format!("{}new", "b".repeat(15000))));
+    b.0.insert("last".into(), STANDARD.encode([0, 255]));
+    b.0.insert("bom".into(), STANDARD.encode([255, 254, 88, 0, 89, 0]));
+    let r = diff("skills/demo", Some(&a), Some(&b), false).unwrap();
+    assert!(r.text.find("Added last").unwrap() < r.text.find("aaaa").unwrap());
+    assert!(r.text.contains("2 bytes · SHA-256") && r.text.contains("+ XY"));
+    assert_eq!(decode(&[254, 255, 0, 88]).as_deref(), Some("X"));
+    assert_eq!(r.binary[0].1, "last");
+    assert!(diff("skills/demo", Some(&b), Some(&b), true).unwrap().text.contains("Moved last"));
+    let mut pages = String::new();
+    for page in 0..r.text.len().div_ceil(PAGE_BYTES) {
+        let mut v = json!({});
+        r.show(&mut v, page, true).unwrap();
+        pages.push_str(v["diff"].as_str().unwrap());
+    }
+    assert_eq!(pages, r.text);
+    assert!(pages.contains("old") && pages.contains("new"));
+    for c in ['\u{ad}', '\u{200b}', '\u{2060}', '\u{feff}', '\u{e0001}', '\u{e007f}', '\u{fe00}', '\u{e01ef}', '\u{202e}', '\r'] {
+        assert!(!escaped(&c.to_string()).contains(c));
+    }
+}
+
+#[test]
+fn exclusions_never_delete_a_base_and_unrelated_items_still_arrive() {
+    let pc = fixture("per-item");
+    let g = fixture("per-item-guest");
+    pc.skill("demo", "safe");
+    deliver(&g, snapshot(&pc), vec![]);
+    let skill = pc.dirs.skills().join("demo");
+    fs::write(skill.join("large"), vec![0; MAX_FILE + 1]).unwrap();
+    pc.skill("other", "ok");
+    let other = pc.dirs.skills().join("other");
+    fs::create_dir(other.join(".git")).unwrap();
+    fs::write(other.join(".git/config"), "ignored").unwrap();
+    fs::write(other.join("part.luna-tmp"), "ignored").unwrap();
+    fs::create_dir(pc.dirs.skills().join("unfinished")).unwrap();
+    let m = snapshot(&pc);
+    assert!(m.excluded("skills/demo") && m.excluded("skills/unfinished"));
+    assert_eq!(m.items["skills/other"].0.len(), 1);
+    deliver(&g, m, vec![]);
+    assert_eq!(snapshot(&g).items.len(), 2);
+}
+
+#[test]
+fn case_only_moves_in_either_direction_stay_one_item() {
+    let pc = fixture("case-pc");
+    let g = fixture("case-guest");
+    pc.skill("work", "content");
+    deliver(&g, snapshot(&pc), vec![]);
+    let change = |f: &Fixture, old: &str, new: &str| {
+        let p = f.dirs.skills();
+        fs::rename(p.join(old), p.join("tmp")).unwrap();
+        fs::rename(p.join("tmp"), p.join(new)).unwrap();
+    };
+    change(&pc, "work", "Work");
+    assert!(deliver(&g, snapshot(&pc), vec![]).is_none());
+    assert!(snapshot(&g).items.contains_key("skills/Work"));
+    change(&g, "Work", "WORK");
+    let edit = guest_save(&g);
+    assert_eq!(edit.op.original(), "skills/Work");
+    assert_eq!(edit.op.key, "skills/WORK");
+    let mut q = Queue::default();
+    let v = Vault::open(&pc.dirs).unwrap();
+    let id = stage(&mut q, &v, edit);
+    v.put(JOURNAL, &q).unwrap();
+    let shown = list(&pc.dirs, true, None).unwrap();
+    q.decide(&pc.dirs, &v, &id, shown[0]["view"].as_str().unwrap(), true).unwrap();
+    assert!(snapshot(&pc).items.contains_key("skills/WORK"));
+    assert!(deliver(&g, snapshot(&pc), q.acks["target"].values().cloned().collect()).is_none());
+}
+
+#[test]
+fn missing_required_inventory_suspends_publication() {
+    let f = fixture("missing-inventory");
+    f.skill("demo", "ok");
+    let mut ledger = crate::library::Ledger::default();
+    ledger.written.insert("some/AGENTS.md".into(), BTreeMap::from([(String::new(), "copy".into())]));
+    ledger.save(&f.dirs).unwrap();
+    assert!(source(&f.dirs).is_err());
+    f.instructions("main", "ok");
+    assert!(source(&f.dirs).is_ok());
+}
+
+#[test]
+fn reading_empty_inbox_cannot_create_or_scan_the_library() {
+    let f = fixture("list-empty");
+    fs::remove_dir(&f.dirs.root).unwrap();
+    assert_eq!(list(&f.dirs, false, None).unwrap(), json!([]));
+    assert!(!f.dirs.root.exists() && !f.dirs.data.join("library-conflicts").exists());
+    fs::create_dir(&f.dirs.root).unwrap();
+    let v = Vault::open(&f.dirs).unwrap();
+    v.put(JOURNAL, &Queue::default()).unwrap();
+    fs::write(f.dirs.ledger(), "invalid").unwrap();
+    assert_eq!(list(&f.dirs, true, None).unwrap(), json!([]));
+}
+
+#[test]
+fn offline_decision_survives_other_targets_filling_the_replay_history() {
+    let pc = fixture("offline-pc");
+    let g = fixture("offline-g");
+    pc.instructions("one", "original");
+    g.instructions("one", "first");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let edit = deliver(&g, snapshot(&pc), vec![]).unwrap();
+    let id = stage(&mut q, &v, edit.clone());
+    let row = q.pending[&id].clone();
+    q.resolve(&v, &id).unwrap();
+    let ack = q.acks["target"][&id].clone();
+    // Start from the item-keyed record an offline target may already have.
+    q.acks.insert("target".into(), BTreeMap::from([(edit.op.key.clone(), ack.clone())]));
+    q.recent.push_back(id.clone());
+    q.commit(&v).unwrap();
+    let mut q = Queue::load(&v).unwrap();
+    for i in 0..=HISTORY {
+        let mut row = row.clone();
+        row.target = "online".into();
+        row.op.id = format!("{i:032x}");
+        let other = identity("online", &row.op.id);
+        q.pending.insert(other.clone(), row);
+        q.resolve(&v, &other).unwrap();
+        let reply = q.acks["online"][&other].clone();
+        q.acknowledged("online", &[reply]);
+    }
+    assert_eq!(q.recent.len(), HISTORY);
+    assert_eq!(q.resolved.len(), HISTORY + 1);
+    q.commit(&v).unwrap();
+    let mut q: Queue = v.get(JOURNAL).unwrap();
+    stage(&mut q, &v, edit);
+    assert!(q.pending.is_empty());
+    assert_eq!(q.acks["target"][&id], ack);
+    assert!(deliver(&g, snapshot(&pc), vec![ack.clone()]).is_none());
+    q.acknowledged("target", &[ack]);
+    assert!(q.acks.is_empty());
+    assert_eq!(q.resolved.len(), HISTORY);
+    assert_eq!(read(&g), "original");
+}
+
+#[test]
+fn full_target_defers_new_work_without_forgetting_a_decision() {
+    let pc = fixture("full-pc");
+    let g = fixture("full-g");
+    pc.instructions("one", "original");
+    g.instructions("one", "edit");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let edit = deliver(&g, snapshot(&pc), vec![]).unwrap();
+    let id = stage(&mut q, &v, edit.clone());
+    q.resolve(&v, &id).unwrap();
+    let acks = q.acks.get_mut("target").unwrap();
+    let ack = acks[&id].clone();
+    for i in 1..MAX_ITEMS * 4 {
+        let a = Ack { id: format!("{i:032x}"), submitted: String::new() };
+        acks.insert(identity("target", &a.id), a);
+    }
+    let mut next = edit.clone();
+    next.op.id = "f".repeat(32);
+    assert!(q.stage(&v, "target", "work", next.clone(), 1).is_err());
+    stage(&mut q, &v, edit);
+    assert!(q.pending.is_empty());
+    assert_eq!(q.acks["target"][&id], ack);
+    q.acknowledged("target", &[ack]);
+    stage(&mut q, &v, next);
+}
+
+#[test]
+fn both_decisions_keep_conflict_archives_after_pruning() {
+    for accept in [true, false] {
+        let pc = fixture("archives-pc");
+        let g = fixture("archives-g");
+        pc.instructions("one", "base");
+        deliver(&g, snapshot(&pc), vec![]);
+        let v = Vault::open(&pc.dirs).unwrap();
+        let mut q = Queue::default();
+        g.instructions("one", "first edit");
+        let first = guest_save(&g);
+        stage(&mut q, &v, first.clone());
+        g.instructions("one", "second edit");
+        let edit = guest_save(&g);
+        let id = stage(&mut q, &v, edit.clone());
+        q.commit(&v).unwrap();
+        pc.instructions("one", "new on PC");
+        let old = snapshot(&pc).items[&edit.op.key].clone();
+        let shown = rows(&q, &v, &pc);
+        assert_eq!(shown[0]["conflict"], true);
+        let view = shown[0]["view"].as_str().unwrap();
+        q.decide(&pc.dirs, &v, &id, view, accept).unwrap();
+        q.commit(&v).unwrap();
+        assert_eq!(v.blob(&first.op.submitted).unwrap(), first.bytes);
+        let losing = if accept { &old } else { edit.bytes.as_ref().unwrap() };
+        assert_eq!(v.blob(&hash(losing)).unwrap().as_ref(), Some(losing));
+        let folder = pc.dirs.data.join("library-conflicts");
+        assert!(!folder.join(format!("pending-{}.json", edit.op.submitted)).exists());
+        assert!(!folder.join(format!("return-{id}.json")).exists());
+        assert!(deliver(&g, snapshot(&pc), q.acks["target"].values().cloned().collect()).is_none());
+        let guest = Vault::open(&g.dirs).unwrap();
+        assert_eq!(guest.blob(&first.op.submitted).unwrap(), first.bytes);
+        assert_eq!(read(&g), if accept { "second edit" } else { "new on PC" });
+    }
+}
+
+#[test]
+fn failed_destination_publish_restores_source_before_returning() {
+    let pc = fixture("rollback-pc");
+    let g = fixture("rollback-g");
+    pc.skill("a", "initial");
+    let original = snapshot(&pc);
+    deliver(&g, original.clone(), vec![]);
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let skills = g.dirs.skills();
+    fs::rename(skills.join("a"), skills.join("b")).unwrap();
+    let id = stage(&mut q, &v, guest_save(&g));
+    let shown = rows(&q, &v, &pc);
+    let view = shown[0]["view"].as_str().unwrap();
+    FAIL_PUBLISH.set(true);
+    let failure = q.decide(&pc.dirs, &v, &id, view, true).unwrap_err();
+    assert_eq!(failure.to_string(), "Injected publish failure");
+    assert!(pc.dirs.skills().join("a/SKILL.md").exists());
+    assert!(!pc.dirs.skills().join("b").exists());
+    assert_eq!(snapshot(&pc), original);
+    assert!(q.pending.contains_key(&id) && q.acks.is_empty());
+    assert!(q.decide(&pc.dirs, &v, &id, view, true).unwrap());
+    assert_eq!(snapshot(&pc).items, snapshot(&g).items);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn export_before_first_seed_includes_the_legacy_source() {
+    let g = fixture("v2-old");
+    let data = g.base.join("luna");
+    fs::create_dir(&data).unwrap();
+    g.instructions("one", "unseen");
+    fs::rename(&g.dirs.root, data.join("library")).unwrap();
+    let pages: Vec<ExportPage> = serde_json::from_slice(&export(&data).unwrap()).unwrap();
+    assert!(pages[0].first_seed);
+    assert_eq!(pages[0].edits[0].op.key, "instructions/one.md");
+}
+
+#[test]
+fn first_seed_with_another_spelling_preserves_one_guest_move_until_rejected() {
+    let pc = fixture("first-spelling-pc");
+    pc.skill("demo", "host");
+    let g = fixture("first-spelling-guest");
+    g.skill("Demo", "guest");
+    let base = snapshot(&pc);
+    let edit = deliver(&g, base.clone(), vec![]).unwrap();
+    assert_eq!(edit.op.original(), "skills/demo");
+    assert_eq!(edit.op.key, "skills/Demo");
+    assert_eq!(snapshot(&g).items.len(), 1);
+    let ack = Ack { id: edit.op.id, submitted: edit.op.submitted };
+    assert!(deliver(&g, base.clone(), vec![ack]).is_none());
+    assert_eq!(snapshot(&g).items, base.items);
+}
+
+#[test]
+fn accepting_a_move_edited_after_the_first_scan_keeps_the_destination() {
+    let pc = fixture("move-edit-pc");
+    let g = fixture("move-edit-g");
+    pc.skill("a", "initial");
+    deliver(&g, snapshot(&pc), vec![]);
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let skills = g.dirs.skills();
+    fs::rename(skills.join("a"), skills.join("b")).unwrap();
+    let moved = guest_save(&g);
+    assert_eq!(moved.op.original(), "skills/a");
+    stage(&mut q, &v, moved);
+    g.skill("b", "changed");
+    let edited = guest_save(&g);
+    assert_eq!(edited.op.original(), "skills/a");
+    assert_eq!(edited.op.key, "skills/b");
+    let id = stage(&mut q, &v, edited);
+    let shown = rows(&q, &v, &pc);
+    q.decide(&pc.dirs, &v, &id, shown[0]["view"].as_str().unwrap(), true).unwrap();
+    let host = snapshot(&pc);
+    assert!(host.items.contains_key("skills/b"));
+    assert!(deliver(&g, host.clone(), q.acks["target"].values().cloned().collect()).is_none());
+    assert_eq!(snapshot(&g).items, host.items);
+    assert!(guest::update(&g.dirs, &Offer::default()).unwrap().edits.is_empty());
+}
+
+#[test]
+fn excluded_host_skill_does_not_hide_other_reviews() {
+    let pc = fixture("list-skip-pc");
+    let g = fixture("list-skip-g");
+    for name in ["big", "other"] {
+        pc.skill(name, "initial");
+    }
+    deliver(&g, snapshot(&pc), vec![]);
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    for name in ["big", "other"] {
+        g.skill(name, "edited");
+    }
+    for edit in guest::update(&g.dirs, &Offer::default()).unwrap().edits {
+        stage(&mut q, &v, edit);
+    }
+    v.put(JOURNAL, &q).unwrap();
+    fs::write(pc.dirs.skills().join("big/large"), vec![0; MAX_FILE + 1]).unwrap();
+    let shown = list(&pc.dirs, true, None).unwrap();
+    let rows = shown.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let big = rows.iter().find(|r| r["item"] == "skills/big").unwrap();
+    assert_eq!(big["excluded"], true);
+    assert!(q.decide(&pc.dirs, &v, big["id"].as_str().unwrap(), big["view"].as_str().unwrap(), true).is_err());
+    assert!(big["diff"].as_str().unwrap().contains("Excluded"));
+    let other = rows.iter().find(|r| r["item"] == "skills/other").unwrap();
+    let id = other["id"].as_str().unwrap();
+    let view = other["view"].as_str().unwrap();
+    let page = list(&pc.dirs, true, Some((id, view, 0))).unwrap();
+    assert!(page[0]["diff"].as_str().unwrap().contains("edited"));
+    q.decide(&pc.dirs, &v, id, view, true).unwrap();
+    assert_eq!(snapshot(&pc).items["skills/other"], snapshot(&g).items["skills/other"]);
+}

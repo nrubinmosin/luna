@@ -288,6 +288,9 @@ function Invoke-Switch {
         $start.Environment['LUNA_DEV_TOKEN'] = $devToken
         $start.Environment['LUNA_DEV_FOLDER'] = $nativeWork
         $start.Environment['LUNA_DEV_ACCOUNT'] = Join-Path $stage 'accounts/anthropic/native-fake'
+        $fixtureSkill = Join-Path $stage 'library/skills/acceptance-review'
+        $null = New-Item -ItemType Directory -Path $fixtureSkill
+        [IO.File]::WriteAllLines((Join-Path $fixtureSkill 'SKILL.md'), [string[]]@('---', 'name: acceptance-review', 'description: Test fixture', '---', 'Original skill'))
         $null = Driver @('seed-settings', '7')
     }
     $window = [Diagnostics.Process]::Start($start)
@@ -580,6 +583,10 @@ function Invoke-Switch {
                 Record-Acceptance 'visiblePaneResumedAfterStart'
                 Drive @('board-target this-pc', 'panel settings')
                 Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
+                # A last edit need not have reached a guest save point.
+                Assert-Engine
+                $null = Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/touch',
+                    "$root/library/skills/acceptance-review/on-remove.txt")
                 Invoke-AcceptanceLifecycle @('stop')
                 Record-Acceptance 'stopStartStop'
                 Invoke-AcceptanceLifecycle @('start')
@@ -646,6 +653,12 @@ function Invoke-Switch {
                     }
                 }
                 Record-Acceptance 'confirmedRemoval'
+                Drive @('panel close', 'panel library', 'library-incoming')
+                Expect-Drive 'panels' 'library up, incoming skills/acceptance-review' 60
+                if (Test-Path -LiteralPath (Join-Path $fixtureSkill 'on-remove.txt')) {
+                    throw 'Remove installed an unapproved guest edit'
+                }
+                Record-Acceptance 'libraryPendingAfterRemove'
             }
             Drive @('quit')
             if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }

@@ -349,6 +349,25 @@ fn reconcile(inbox: &Mailbox, authority: &Binding, changes: u64, snapshot: &Valu
 
 type Command = fn(u64, Value) -> Result<Value, String>;
 pub(super) const COMMANDS: &[(&str, Command)] = &[
+    ("library_inbox", |_, args| {
+        if let Some(index) = args["page"].as_u64() {
+            coordinate(Operation::LibraryPage {
+                id: args["id"].as_str().ok_or("Missing Library item")?.into(),
+                view: args["view"].as_str().ok_or("Missing Library view")?.into(),
+                index: index.try_into().map_err(|_| "Invalid page")?,
+            })
+        } else {
+            coordinate(Operation::LibraryInbox)
+        }
+    }),
+    ("library_review", |_, args| {
+        let invalid = "Invalid Library decision.";
+        coordinate(Operation::LibraryReview {
+            id: args["id"].as_str().ok_or(invalid)?.into(),
+            view: args["view"].as_str().ok_or(invalid)?.into(),
+            accept: args["accept"].as_bool().ok_or(invalid)?,
+        })
+    }),
     ("environment_list", |_, args| list(args)),
     ("environment_create", create_for),
     ("environment_held_answer", |_, args| {
@@ -554,6 +573,8 @@ fn keyless_environment_dispatch_refuses_every_command_before_admission() {
     let digest = format!("sha256:{}", "b".repeat(64));
     let generation = 0;
     for (name, args) in [
+        ("library_inbox", json!({})),
+        ("library_review", json!({"id":"row","view":"shown","accept":true})),
         ("environment_list", json!({"checkUpdates":true})),
         ("environment_create", json!({"name":"work"})),
         ("environment_attach", json!({"id":id,"expectedRevision":generation})),

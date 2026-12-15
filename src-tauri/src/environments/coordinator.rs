@@ -24,6 +24,9 @@ const CHANGED: &str = "The environment attachment changed.";
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 pub(crate) enum Operation {
+    LibraryInbox,
+    LibraryPage { id: String, view: String, index: usize },
+    LibraryReview { id: String, view: String, accept: bool },
     List { status: bool, updates: bool, refresh: Option<EnvironmentId> },
     Create { name: EnvironmentName },
     Attach { id: EnvironmentId },
@@ -317,6 +320,9 @@ impl Connection {
 
     fn run(&self, op: Operation) -> Result<Value, String> {
         match op {
+            Operation::LibraryPage { id, view, index } => crate::library::exchange::page(&id, &view, index),
+            Operation::LibraryInbox => crate::library::exchange::incoming(true),
+            Operation::LibraryReview { id, view, accept } => crate::library::exchange::review(&id, &view, accept),
             Operation::List { status, updates, refresh } => list(status, updates, refresh.as_ref()),
             Operation::HeldAnswer { answer } => {
                 if self.closed.load(Ordering::Acquire) {

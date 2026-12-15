@@ -421,6 +421,7 @@ pub mod cmd {
 pub mod event {
     /// The line to the core changed: a `CoreStateDto` with its `revision`.
     pub const CORE_STATE: &str = "core://state";
+    pub const LIBRARY_INCOMING: &str = "library://incoming";
     pub const ENVIRONMENT_DELIVERY: &str = "environment://delivery";
     /// A session's output: `{ id, data }`. Never in the inbox: the host hands
     /// it to the session's `OutputSink`, when one is routed (`Host::route_output`).
@@ -456,6 +457,7 @@ pub mod event {
     pub const ALL: &[&str] = &[
         CORE_STATE,
         ENVIRONMENT_DELIVERY,
+        LIBRARY_INCOMING,
         PTY_EXIT,
         PTY_INPUT_REFUSED,
         START_OVER,

@@ -39,6 +39,8 @@ use serde_json::Value;
 /// `library_write_checked`, the draft's, `account_identity`,
 /// `delete_account_checked`, which are the native window's own.
 pub mod cmd {
+    pub const LIBRARY_INBOX: &str = "library_inbox";
+    pub const LIBRARY_REVIEW: &str = "library_review";
     pub const LIBRARY_OVERVIEW: &str = "library_overview";
     pub const LIBRARY_SYNC: &str = "library_sync";
     pub const LIBRARY_SET_SOURCE: &str = "library_set_source";
@@ -149,6 +151,8 @@ pub mod cmd {
         ENVIRONMENT_UPDATE,
         ENVIRONMENT_RECOVER,
         ENVIRONMENT_UPDATE_PROGRESS,
+        LIBRARY_INBOX,
+        LIBRARY_REVIEW,
         LIBRARY_OVERVIEW,
         LIBRARY_SYNC,
         LIBRARY_SET_SOURCE,
@@ -435,6 +439,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 pub struct PanelLayer {
     models: Models,
     pub(crate) open: Option<Open>,
+    library_request: Option<String>,
     focus: FocusHandle,
 }
 
@@ -451,7 +456,7 @@ impl PanelLayer {
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
         let layer = Layer(cx.weak_entity());
         cx.set_global(layer);
-        PanelLayer { models, open: None, focus: cx.focus_handle() }
+        PanelLayer { models, library_request: None, open: None, focus: cx.focus_handle() }
     }
 
     pub fn shown(&self) -> Option<Panel> {
@@ -579,9 +584,45 @@ pub(super) fn select_library_entry(sel: crate::library::Sel, window: &mut Window
     }
 }
 
+pub(crate) fn incoming(request: Option<&str>, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |l, cx| {
+            l.library_request = request.map(str::to_owned);
+            if let Some(Open::Library(v)) = &l.open {
+                v.update(cx, |panel, cx| panel.refresh_incoming(cx));
+            }
+            cx.notify();
+        });
+    }
+}
+
 impl Render for PanelLayer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(open) = &self.open else { return div().id("panels") };
+        let Some(open) = &self.open else {
+            let Some(request) = &self.library_request else { return div().id("panels") };
+            let p = self.models.shell.read(cx).palette();
+            let this = cx.weak_entity();
+            let review = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |l, cx| {
+                    if l.open.is_some() {
+                        return;
+                    }
+                    l.open(Panel::Library, window, cx);
+                    if let Some(Open::Library(v)) = &l.open {
+                        v.update(cx, |v, cx| v.show_incoming(cx));
+                    }
+                });
+            });
+            return div().id("panels").absolute().top(crate::title_bar::height()).left_0().right_0().occlude().child(
+                crate::kit::card(&p)
+                    .flex()
+                    .items_center()
+                    .p(u(6.))
+                    .gap(u(8.))
+                    .child(div().min_w_0().flex_1().truncate().child(format!("Library review requested • {request}")))
+                    .child(crate::kit::button("open-library-review", &p, "Review", true, review)),
+            );
+        };
         let p = self.models.shell.read(cx).palette();
         div()
             .id("panels")
@@ -628,6 +669,7 @@ pub(crate) fn describe(cx: &App) -> String {
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return "no panels".into() };
     match &layer.read(cx).open {
         None => "no panel up".into(),
+        Some(Open::Library(v)) => format!("library up, incoming {}", v.read(cx).incoming_item()),
         Some(Open::Accounts(v)) => format!("accounts up, sign-in {}", v.read(cx).login_state(cx).unwrap_or_else(|| "none".into())),
         Some(open) => format!("{} up", open.panel().name()),
     }
@@ -738,6 +780,11 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             library.update(cx, |l, cx| l.sync_now(cx));
             true
         }
+        ("library-incoming", Some(Open::Library(v))) => {
+            v.update(cx, |v, cx| v.show_incoming(cx));
+            true
+        }
+        ("library-accept", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_accept(rest, cx)),
         ("library-overview" | "library-problems", Some(Open::Library(v))) => {
             v.clone().update(cx, |v, cx| if verb == "library-overview" { v.show_map(cx) } else { v.show_layout_problems(cx) });
             true

@@ -472,7 +472,11 @@ impl SettingsPanel {
                 row.volume.clone(),
                 action,
                 (row.blockers.clone(), review),
-                move |cx| {
+                move |discard, cx| {
+                    let mut args = args;
+                    if discard {
+                        args["discardLibrary"] = true.into();
+                    }
                     let _ = this.update(cx, |v, cx| v.update_environment(&id, revision, command, args, cx));
                 },
                 window,

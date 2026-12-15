@@ -166,6 +166,7 @@ const OPENS: &[Opens] = &[
     popup("library-split", "lib-save", "library"),
     popup("library-folder", "lib-folder-remove", "library"),
     popup("library-system", "lib-compare", "library"),
+    popup("library-incoming", "lib-accept", "lib-inbox"),
     popup("library-overview", "lib-overview-sheet-close", "lib-overview-sheet"),
     popup("library-problems", "lib-problem-list-close", "lib-problem-list"),
     popup("library-paused", "lib-confirm-layout", "library"),
@@ -627,6 +628,27 @@ fn scroll_away(cx: &mut VisualTestContext, face: &'static str, item: &'static st
         }
     }
     None
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn library_incoming_keeps_both_decisions_in_reach_without_scrolling(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene = demo::scenes()
+        .into_iter()
+        .find(|scene| scene.name == "library-incoming" && scene.theme == ThemePref::Light)
+        .expect("Library incoming scene");
+    for at in SIZES {
+        let (_view, vcx) = open(cx, &scene, at);
+        let window = size(px(at.0), px(at.1));
+        for id in ["lib-inbox", "lib-inbox-close", "lib-reject", "lib-accept"] {
+            let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing at {at:?}"));
+            assert_eq!(misfit(b, clips::of(id), window), None, "{id} at {at:?}");
+            assert!(!covered(vcx, id, b, window), "{id} covered at {at:?}");
+        }
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+    }
 }
 
 #[cfg(debug_assertions)]

@@ -230,6 +230,7 @@ fn take(t: &mut Track, p: &crate::pty::ActivityProbe, r: Read, now: u64) -> bool
         }
         if t.was_busy && !busy && t.life.phase == Phase::Ended && !t.ended_by_hook {
             t.turns_ended += 1;
+            crate::library::exchange::save_point();
             t.life.turns_ended = t.turns_ended;
             t.ended_by_hook = true;
             // Its `Stop`, should it come after all, counts nothing (hooks.rs `count_stop`).

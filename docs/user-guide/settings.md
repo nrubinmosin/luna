@@ -127,7 +127,11 @@ with it. The skipped list shows categories only.
 - **Remove** asks you to confirm the exact Docker volume. It permanently
   deletes the environment's containers, volumes, accounts, projects, Luna
   data and the chat list for this environment on this PC. The shared image
-  stays. If interrupted, check the volume again and choose **Resume removal**.
+  stays. Luna stages pending Library edits on This PC for review first,
+  including edits left in an archive. If the export fails, repair it and
+  retry or explicitly choose **Discard unsaved Library edits**. Recreate
+  itself leaves the original Library in the archive.
+  If interrupted, check the volume again and choose **Resume removal**.
   If the container was deleted in Docker Desktop, **Remove** is still
   available when Luna verifies the remaining volume and confirms the
   container is gone.

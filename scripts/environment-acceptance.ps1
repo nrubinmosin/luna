@@ -586,6 +586,21 @@ function Invoke-AcceptanceChats {
     }
     if ($conversations[0] -ceq $conversations[1]) { throw 'Both chats resolved to the same conversation' }
     Record-Acceptance 'uniqueGuestConversations' $fingerprints
+    $edit = Join-Path $fixtureSkill 'edited.txt'
+    $laidOut = Join-Path $stage 'accounts/anthropic/native-fake/skills/acceptance-review/edited.txt'
+    if ((Guest @('/usr/bin/cat', "$root/library/skills/acceptance-review/edited.txt")) -cne 'guest helper edit') {
+        throw 'A guest helper did not edit the seeded skill'
+    }
+    Drive @('panel library', 'library-incoming')
+    Expect-Drive 'panels' 'library up, incoming skills/acceptance-review' 90
+    if ((Test-Path -LiteralPath $edit) -or (Test-Path -LiteralPath $laidOut)) { throw 'A staged return changed This PC before a click' }
+    Drive @('library-accept skills/acceptance-review')
+    Until 'Library return accepted and laid out' {
+        (Test-Path -LiteralPath $laidOut) -and [IO.File]::ReadAllText($edit) -ceq 'guest helper edit' -and
+            [IO.File]::ReadAllText($laidOut) -ceq 'guest helper edit'
+    } 40
+    Record-Acceptance 'libraryStagedUntilWindowAcceptance'
+    Drive @('panel close')
     if (!$Sidecar) { Invoke-AcceptanceBind }
     Assert-GuestPower
 

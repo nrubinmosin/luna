@@ -258,6 +258,8 @@ fn run(probe: bool) {
         // An update's stop the last core of this build left standing, first:
         // nothing it restores may start while it stands.
         crate::agents::restore_update_stop();
+        #[cfg(target_os = "linux")]
+        crate::library::exchange::watch();
         crate::agents::restore_chats();
         crate::background::restore(
             #[cfg(target_os = "linux")]

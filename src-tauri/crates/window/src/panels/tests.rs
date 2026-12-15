@@ -2263,3 +2263,32 @@ fn another_panel_taking_the_place_ends_a_login_still_running(cx: &mut TestAppCon
     f.cx.run_until_parked();
     assert_eq!(f.calls(crate::cmd::KILL_SESSION), vec![json!({ "id": "login:claude:work" })]);
 }
+
+#[gpui::test]
+fn library_review_decides_only_the_shown_edit_after_a_window_action(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        host.answer(cmd::ENVIRONMENT_LIST, json!({}));
+        host.answer(cmd::LIBRARY_INBOX, json!([]));
+        host.answer(cmd::LIBRARY_REVIEW, json!([]));
+    });
+    let lib = f.library();
+    f.host.answer(
+        cmd::LIBRARY_INBOX,
+        json!([{
+            "id":"a","target":"work","item":"skills/one","view":"the-shown-version","diff":"+ changed",
+            "request":"session-1 requested Accept","conflict":true
+        }]),
+    );
+    assert!(f.mailbox.event(crate::event::LIBRARY_INCOMING, json!({"request":"session-1"})));
+    f.cx.run_until_parked();
+    assert!(f.calls(cmd::LIBRARY_REVIEW).is_empty());
+    lib.update(f.cx, |v, cx| {
+        assert!(!v.drive_accept("skills/one", cx));
+        v.show_incoming(cx);
+        assert!(!v.drive_accept("skills/two", cx));
+        assert!(v.drive_accept("skills/one", cx));
+        assert!(!v.drive_accept("skills/one", cx));
+    });
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::LIBRARY_REVIEW), vec![json!({"id":"a","view":"the-shown-version","accept":true})]);
+}

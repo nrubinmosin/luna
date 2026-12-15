@@ -17,7 +17,10 @@ use std::sync::Mutex;
 
 pub(crate) const FRAME: u8 = 9;
 pub(crate) const MAX: usize = 512 << 10;
-pub(super) const VERSION: u16 = 2;
+pub(super) const VERSION: u16 = 3;
+const PART: u8 = 12;
+const SLICE: usize = 64 * 1024;
+use crate::library::exchange;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,12 +32,13 @@ pub(crate) enum Failure {
     Apply,
     Stale,
     TooLarge,
+    Library,
 }
 
 impl Failure {
     /// Only known reasons may survive the Docker CLI's error wrapper.
     pub(super) fn reported(error: &str) -> Option<Self> {
-        [Self::Refresh, Self::Invalid, Self::Unreadable, Self::Busy, Self::Apply, Self::Stale, Self::TooLarge]
+        [Self::Refresh, Self::Invalid, Self::Unreadable, Self::Busy, Self::Apply, Self::Stale, Self::TooLarge, Self::Library]
             .into_iter()
             .find(|f| error.trim_end().ends_with(f.message()))
     }
@@ -47,6 +51,7 @@ impl Failure {
             Self::Busy => "Guest settings are busy. Try again.",
             Self::Apply => "The guest could not write and verify Luna settings.",
             Self::Stale => "The settings revision has been superseded.",
+            Self::Library => "The Library snapshot could not be verified. Check the source and guest files.",
             Self::TooLarge => "The Luna settings snapshot exceeds the transfer limit.",
         }
     }
@@ -133,7 +138,7 @@ pub(super) struct Revision {
 struct Desired {
     settings: Revision,
     templates: Option<u64>,
-    library: Option<u64>,
+    library: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -194,7 +199,7 @@ impl Snapshot {
     fn validate(&self) -> Result<Shared, Failure> {
         if self.version != VERSION
             || self.desired.templates != Some(self.revision().sequence)
-            || self.desired.library.is_some()
+            || self.desired.library.as_deref().is_some_and(|s| !super::hex(s, 64))
             || self.drain_epoch.is_some_and(|e| e < 3 || e & 1 == 0)
         {
             return Err(Failure::Refresh);
@@ -216,6 +221,7 @@ pub(crate) struct Envelope {
     start_id: String,
     environment: String,
     snapshot: Snapshot,
+    library: Option<exchange::Manifest>,
 }
 
 impl Envelope {
@@ -223,10 +229,27 @@ impl Envelope {
         let (mut snapshot, _) = Snapshot::current()?;
         let epoch = crate::power::epoch();
         snapshot.drain_epoch = (epoch & 1 == 1).then_some(epoch);
+        // A paused inventory carries no revision. Never publish an empty
+        // replacement in its place or deny unrelated sessions a start.
+        let library = exchange::snapshot().inspect_err(|why| crate::log::warn("library", why)).ok();
+        snapshot.desired.library = library.as_ref().map(exchange::Manifest::revision);
         let start_id = crate::secret::random_hex(16);
-        let seed = Self { start_id: start_id.clone(), environment: id.as_str().into(), snapshot };
-        let frame = ipc::encode(FRAME, &seed).map_err(|_| Failure::TooLarge)?;
-        Ok((start_id, frame))
+        let seed = Self { start_id: start_id.clone(), environment: id.as_str().into(), snapshot, library };
+        Ok((start_id, seed.encode()?))
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, Failure> {
+        let bytes = serde_json::to_vec(self).map_err(|_| Failure::Invalid)?;
+        if bytes.len() > exchange::MAX_WIRE + MAX {
+            return Err(Failure::TooLarge);
+        }
+        let mut frames = Vec::new();
+        for (index, part) in bytes.chunks(SLICE).enumerate() {
+            frames.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            frames.push(if index * SLICE + part.len() == bytes.len() { FRAME } else { PART });
+            frames.extend_from_slice(part);
+        }
+        Ok(frames)
     }
 }
 
@@ -376,6 +399,9 @@ pub(super) fn live(bytes: &[u8], coordinator: &str, connection: u64) -> Result<R
 #[cfg(any(test, target_os = "linux"))]
 impl Envelope {
     fn check(&self, id: &str, environment: &str) -> Result<(), Failure> {
+        if self.snapshot.desired.library != self.library.as_ref().map(exchange::Manifest::revision) {
+            return Err(Failure::Library);
+        }
         if !super::hex(id, 32) || self.start_id != id || self.environment != environment {
             return Err(Failure::Invalid);
         }
@@ -430,9 +456,19 @@ mod launch {
     }
 
     fn read(input: &mut impl io::Read) -> io::Result<Envelope> {
-        let (kind, body) = ipc::read_frame_within(input, MAX).map_err(|_| failure(Failure::Invalid))?;
-        if kind != FRAME {
-            return Err(failure(Failure::Refresh));
+        let mut body = Vec::new();
+        loop {
+            let (kind, part) = ipc::read_frame_within(input, SLICE).map_err(|_| failure(Failure::Invalid))?;
+            if body.len() + part.len() > exchange::MAX_WIRE + MAX {
+                return Err(failure(Failure::TooLarge));
+            }
+            body.extend_from_slice(&part);
+            if kind == FRAME {
+                break;
+            }
+            if kind != PART || part.len() != SLICE {
+                return Err(failure(Failure::Refresh));
+            }
         }
         serde_json::from_slice(&body).map_err(|_| failure(Failure::Refresh))
     }
@@ -457,7 +493,7 @@ mod launch {
         let process = cmd.arg("--guest-start").arg(&seed.start_id).stdin(Stdio::from(OwnedFd::from(child))).spawn()?;
         // Close the relay's duplicate too, so early child exit gives EOF.
         cmd.stdin(Stdio::null());
-        ipc::send(&mut parent, FRAME, &seed)?;
+        io::Write::write_all(&mut parent, &seed.encode().map_err(failure)?)?;
         let unconfirmed = || io::Error::other("Guest start outcome could not be confirmed.");
         let (kind, bytes) = ipc::read_frame_within(&mut parent, 1024).map_err(|_| unconfirmed())?;
         let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|_| unconfirmed())?;
@@ -490,6 +526,10 @@ mod launch {
                 let (jobs, waiting) = crate::background::retire_guest();
                 *retired = Some(jobs);
                 GUEST.lock().unwrap_or_else(|e| e.into_inner()).writer.recovery = waiting;
+                exchange::seed(seed.library).map_err(|why| {
+                    crate::log::warn("library", &why.to_string());
+                    Failure::Library
+                })?;
                 let revision = apply(&seed.snapshot, 0)?;
                 if seed.snapshot.drain_epoch.is_some() {
                     crate::power::seed_drain();
@@ -542,13 +582,20 @@ mod tests {
     fn only_a_complete_matching_envelope_can_be_applied() {
         let (snapshot, _) = Snapshot::from_settings(Settings::default(), &mut None).unwrap();
         let id = "b".repeat(32);
-        let mut envelope = Envelope { environment: "a".repeat(32), start_id: id.clone(), snapshot };
+        let mut envelope =
+            Envelope { environment: "a".repeat(32), start_id: id.clone(), snapshot, library: Some(exchange::Manifest::empty()) };
+        assert_eq!(envelope.check(&id, &envelope.environment), Err(Failure::Library));
+        envelope.snapshot.desired.library = envelope.library.as_ref().map(exchange::Manifest::revision);
         assert_eq!(envelope.check(&id, &envelope.environment), Ok(()));
         assert_eq!(envelope.check(&id, &id), Err(Failure::Invalid));
         assert_eq!(envelope.check("other", &envelope.environment), Err(Failure::Invalid));
         let frame = ipc::encode(FRAME, &envelope).unwrap();
         assert!(ipc::read_frame_within(&mut &frame[..frame.len() - 1], MAX).is_err());
         let mut state = Applied::default();
+        envelope.library = None;
+        assert_eq!(envelope.check(&id, &envelope.environment), Err(Failure::Library));
+        envelope.snapshot.desired.library = None;
+        assert!(envelope.check(&id, &envelope.environment).is_ok());
         envelope.snapshot.version += 1;
         assert_eq!(state.apply(&envelope.snapshot, 0, |_| panic!()), Err(Failure::Refresh));
         envelope.snapshot.version = VERSION;

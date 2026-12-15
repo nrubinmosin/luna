@@ -445,6 +445,7 @@ pub(super) struct Delivery {
     applied: Option<Revision>,
     accounts: crate::account_settings::templates::Report,
     state: DeliveryState,
+    library: Option<String>,
     skipped: Skipped,
     #[serde(skip)]
     retry_after: Option<Instant>,
@@ -492,10 +493,13 @@ impl Delivery {
             line.push_str(" · Skipped ");
             line.push_str(&self.skipped.templates.iter().cloned().collect::<Vec<_>>().join(", "));
         }
+        line.push_str(" · ");
+        line.push_str(self.library.as_deref().unwrap_or("Library pending"));
         line
     }
 
     fn disconnect(&mut self) {
+        self.library = None;
         self.received = None;
         self.applied = None;
         if self.state == DeliveryState::Applied {
@@ -622,6 +626,7 @@ fn poll(
             let status = link.status()?;
             if !status.sealed {
                 delivery.refresh(link)?;
+                delivery.library = Some(link.library(entry.record.id.as_str(), entry.record.name.as_str())?);
             }
             let pulse = link.activity(crate::power::epoch(), false)?;
             let quiet = link.build_matches && pulse.as_ref().is_some_and(crate::power::Pulse::quiet);
@@ -843,6 +848,18 @@ mod tests {
         state.connected = false;
         state.reason = None;
         assert_eq!(state.row_status(true), (None, None));
+    }
+
+    #[test]
+    fn settings_row_includes_library_progress_and_refusal() {
+        let mut d = Delivery::default();
+        assert!(d.summary().contains("Library pending"));
+        for summary in ["Library applied", "Library failed · Source unavailable"] {
+            d.library = Some(summary.into());
+            assert!(d.summary().contains(summary));
+        }
+        d.disconnect();
+        assert!(d.summary().contains("Library pending"));
     }
 
     #[test]

@@ -900,6 +900,18 @@ pub fn scenes() -> Vec<Scene> {
                     }));
                     scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
                 }
+                "library-incoming" => {
+                    scene.answers.push((crate::panels::cmd::ENVIRONMENT_LIST, json!({})));
+                    scene.answers.push((
+                        crate::panels::cmd::LIBRARY_INBOX,
+                        json!([
+                            {"id":"1","target":"work","item":"skills/code-review","conflict":true,
+                            "request":"notes requested Accept","view":"shown","ageSeconds":42,
+                            "page":0,"pages":2,"diff":"Changed SKILL.md\n- 17 bytes · SHA-256 8c0f1d56d37057d771a29d413b73c4585a32042cc2bc42dc756d0ec510deb5b8\n+ 41 bytes · SHA-256 c3344b2daf089a262958873bf761992e06be2c0f0b6666bda8daff4c9f17df6d\n\n- Check the tests.\n+ Run the tests and include a reproduction."},
+                            {"id":"2","target":"sandbox","item":"instructions/project.md","view":"second","diff":"Added\n+ Review changes."}
+                        ]),
+                    ));
+                }
                 "library-paused" | "library-replacement" => {
                     let mut overview = crate::panels::demo::overview();
                     let replacement = name == "library-replacement";

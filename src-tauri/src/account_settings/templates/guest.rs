@@ -169,7 +169,8 @@ fn expand(provider: Provider, doc: &mut Value, data: &Path) -> Result<(), ()> {
             if !matches!(relative.split('/').next(), Some("accounts" | "library")) || relative.split('/').any(|p| p == "..") {
                 return Err(());
             }
-            *v = Value::String(data.join(relative).to_str().ok_or(())?.into());
+            let base = if relative.split('/').next() == Some("library") { crate::core_volume::root().unwrap_or(data) } else { data };
+            *v = Value::String(base.join(relative).to_str().ok_or(())?.into());
         }
         Ok(())
     };

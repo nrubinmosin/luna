@@ -142,10 +142,17 @@ fn unknown_tool(caller: &str, name: &str) -> String {
 }
 
 fn run(caller: &str, params: &Value, this: &Call) -> Value {
+    run_on(caller, params, this, crate::core_volume::root().is_some())
+}
+
+fn run_on(caller: &str, params: &Value, this: &Call, guest: bool) -> Value {
     let name = params["name"].as_str().unwrap_or("");
     let a = &params["arguments"];
     if !agents::has_tools(caller) {
         return failure(format!("{name} is not one of this session's tools"));
+    }
+    if !super::tools::available(name, guest) {
+        return failure("unknown tool".into());
     }
     if REMOVED.contains(&name) {
         return failure(format!(
@@ -458,6 +465,12 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
                 Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
                 Err(e) => failure(e),
             };
+        }
+        "luna_library_incoming_list" => {
+            crate::library::exchange::incoming(false).map(|edits| json!({"source":"Untrusted guest-authored Library data","edits":edits}))
+        }
+        "luna_library_incoming_decide" => {
+            crate::library::exchange::request(caller, a["id"].as_str().unwrap_or_default(), a["decision"] == "accept")
         }
         "luna_notification_send" => persons_chat_only(caller, name)
             .and_then(|()| agents::notify(caller, a["text"].as_str().unwrap_or("")))
@@ -896,6 +909,21 @@ mod tests {
         for blank in ["", "  "] {
             assert!(get(blank).starts_with("no account"), "a blank folder is none named: {blank:?}");
         }
+    }
+
+    #[test]
+    fn guest_cannot_call_either_library_tool_even_with_all_scope() {
+        let caller = "guest-library-tools";
+        let token = agents::register(caller, crate::provider::Provider::Claude, "", "", None, true, json!({})).unwrap();
+        let _presenting = agents::presenting(caller, &token);
+        for name in super::super::tools::NATIVE {
+            for args in [json!({}), json!({"id":"1","decision":"accept","scope":"all"})] {
+                let got = run_on(caller, &json!({"name":name,"arguments":args}), &Call::new(), true);
+                assert_eq!(got["isError"], true);
+                assert_eq!(got["content"][0]["text"], "unknown tool");
+            }
+        }
+        agents::forget(caller);
     }
 
     #[test]

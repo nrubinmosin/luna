@@ -78,7 +78,9 @@ After OS peer verification, a dedicated opening frame selects the
 `guest-control` role. `environments/control.rs` checks the guest identity
 and negotiates versions 1 to 2 independently of the app release. Version
 1 retains status and maintenance across builds. Version 2 adds live
-settings and optional power support. Opening messages ignore extra fields. Requests after admission are strict. The reply
+settings and negotiates power and Library support independently.
+Opening messages ignore extra fields. Requests after admission are
+strict. The reply
 echoes the native incarnation and names the guest incarnation. A scoped
 pipe carries one numbered request at a time, with distinct request and
 reply frame kinds and a 4 KiB limit. It never registers a window or
@@ -98,7 +100,8 @@ attest quiet for [PC power](power-and-lifecycle.md#power-across-targets).
 The observer retires the sidecar after a clean guest exit. Native core
 shutdown also retires sidecars, including on explicit Quit. Closing a
 window alone does not do this.
-Library and the in-band Seed verb remain reserved. A launch envelope travels
+V2 peers advertising Library support exchange bounded offers and
+receipts. The in-band Seed verb remains reserved. A launch envelope travels
 on the starting exec before a control connection exists.
 
 A guest still needs Refresh when its UI build differs. A receipt from
@@ -147,10 +150,11 @@ Creation, Start, Prepare and discovery share the launch transaction.
 
 1. `environments/seed.rs` projects This PC settings and both provider
    templates into one document, assigns a sequence and hashes the payload.
-   Envelope v2 binds the coordinator incarnation, environment ID, random
-   start ID and matching settings and template revisions. Older envelopes
-   require Refresh. A draining rule supplies its odd epoch. The required
-   library revision remains reserved. The native core writes the frame before the hello on
+   Envelope v3 binds the coordinator incarnation, environment ID, random
+   start ID, matching settings and template revisions and the required
+   Library revision. Older envelopes require Refresh. A draining rule
+   supplies its odd epoch. The native core streams the manifest and contents
+   with the settings in chunks of up to 64 KiB before the hello on
    `docker exec -i -u agent <id> <exe> relay-seeded <start ID>`.
 2. The relay checks the IDs and forwards the bounded envelope to the
    child on a private socket. Only the singleton winner applies it.
@@ -194,7 +198,7 @@ While connected the worker samples This PC settings and selected parent
 file metadata on each heartbeat. A change to either template advances the same
 revision as a settings edit. The hash includes skip markers but excludes
 the original skipped values and comments.
-Control v2 carries one ordered transfer at a time in chunks of at most
+Control v2 carries one ordered settings transfer at a time in chunks of at most
 2,400 bytes, with a 512 KiB total limit. A large template can exhaust
 the 12-second transfer deadline even below that limit. Partial transfers disappear
 with the link. A busy writer retries the newest revision on the next
@@ -294,7 +298,23 @@ volume there and the work volume at its `work` child. The work root has
 mode 0770 for the shared group. The data volume holds `home` and `luna`. `HOME` points to `home`
 and the working directory is `work`. Both
 providers use `luna/accounts` regardless of saved account-root settings.
-The guest uses its own library and Luna's shipped defaults.
+The editable Library is `library` beside `luna`. The guest verifies the
+seed and reconciles this copy before automatic work. Control v2 peers
+advertise Library support at hello. One numbered exchange streams an
+offer and receipt in direction-specific frames of up to 4,096 bytes
+under a twelve-second deadline. A receipt carries up to 128 pending
+items. [Library](library.md#environment-working-copies) describes review,
+hashes and recovery.
+
+Before removing a supported volume, the driver checks the engine and
+ownership and runs a bounded final export in the pinned image as
+`agent`. It mounts just that volume read-only, with no socket, network
+or capabilities. The image verifies the executable hash. For older
+volumes Luna streams a verified current exporter into a private
+memory filesystem and checks its hash there. The exporter checks the
+legacy source too. Without a base, differences from This PC are staged
+as first-seed returns. The export starts no guest core. Luna stages dirty items on This PC before
+removing containers or the volume. An unreadable inventory stops Remove unless the operator explicitly chooses Discard.
 The driver supplies `LUNA_DOCKER_ENVIRONMENT` as the environment ID and
 `LUNA_ENVIRONMENT_VOLUME` as the guest root. Luna data is
 the `luna` directory directly inside that root. The relay preserves these
@@ -361,8 +381,8 @@ is removed but before readiness, the guest cannot have admitted
 sessions. Remove can stop that guest by its full ID after checking
 the name and labels, without running a core command. Luna's own session and helper records stay
 behind. The archive entry retains the original ID, engine and stamped
-volume for W7 to read `luna/library` through a verified read-only mount
-until explicit deletion. Guest settings remain archived too. Account
+volume. Before archive removal, Luna reads the working copy from
+`library` or the older `luna/library` through a verified read-only mount. Guest settings remain archived too. Account
 files are still sensitive in the retained archive.
 
 ### Image selection
@@ -545,7 +565,11 @@ hash and uses `relay-seeded` to establish a matching core. Stop
 accepts a verified stopped container or requires the same idle maintenance
 as Update, including sealed inspection when the guest core has exited.
 
-Remove refuses pending updates. It checks the engine, volume, outstanding
+Remove normally refuses pending updates. The lost-candidate recovery path
+checks a ready original for pending Library edits before cleanup, just as
+ordinary Remove and archive removal do. A failed export requires explicit
+discard. An unpublished replacement cannot have admitted a session.
+Remove checks the engine, volume, outstanding
 seed and management receipts before stopping a running guest. An incomplete
 creation can be removed with verified stopped resources or proven absence.
 The status check uses this same preflight. If Docker has lost a ready

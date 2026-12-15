@@ -6,6 +6,54 @@ one you choose, such as a repository of your dotfiles. Open **Menu → Library**
 creates and edits instructions and skills, and **System texts** edits Luna's
 own role and note texts.
 
+## Edits from Docker environments
+
+This PC owns the Library. Every environment gets an editable copy in
+`library` beside `work` in its volume. A helper can work in a skill's
+folder there. An edit takes effect in that environment, even offline.
+Luna checks for edits when turns and sessions end, on connection, before
+layout and about once a minute. Changes on This PC reach clean items in
+connected environments automatically. Refresh older guest builds first.
+
+Open **Library → Review** on This PC to see incoming edits. Check the
+environment, the item and the diff. Guest text may include instructions
+you did not write. The unit of review is the whole skill folder, one
+instructions file or one system text. Luna lists every changed path, size and
+SHA-256 before the text. Select **More** to see the rest. Accept stays
+disabled until you reach the last page and check each binary file.
+Luna shows both versions of changed text, including UTF-16 with a byte
+order mark. It escapes invisible formatting characters.
+
+- **Accept** replaces that item on This PC, lays it out here and sends it
+  to other environments. A conflict means This PC changed since the guest
+  received its copy. Accepting still takes the guest version.
+- **Reject** keeps This PC's version. A later guest edit needs its own
+  review.
+- A session on This PC with Luna tools can ask for a decision. Review
+  shows the session and its request. After two minutes the request
+  expires. The edit stays pending until you click **Accept** or **Reject**.
+- **Confirm layout** names the environment and items involved in removing
+  the last copies or using a replacement Library folder.
+
+Luna keeps replaced, rejected and superseded versions in `library-conflicts`
+in its data folder. It never cleans out these archives automatically.
+If an item on This PC is excluded, Review explains why Accept is
+unavailable. You can still review the other edits.
+
+Check the environment row in **Settings** for Library progress and
+skipped items. Further exclusions appear in luna.log. Luna ignores Git metadata and temporary files. An
+unfinished skill without SKILL.md, a link, a name that cannot travel
+or an oversized file excludes the affected item from exchange. Other
+items still travel. Limits are 1 MiB per file, 2 MiB per item and 4 MiB,
+512 items and 4,096 files per snapshot. If a previously used inventory
+folder disappears, delivery pauses until you restore it.
+
+**Remove** saves pending edits from the stopped volume for review on
+This PC. If Luna cannot read or save them, it keeps the volume. Repair
+the problem and retry. Choosing **Discard unsaved Library edits** skips
+this protection and deletes the volume. Deleting a volume in Docker
+Desktop also bypasses this protection.
+
 ## Where things go
 
 - Each skill and instructions file goes into the accounts you pick: every

@@ -77,6 +77,7 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
                 s.settings_parents.claude = Some("template".into());
                 s.settings_parents.codex = Some("template".into());
                 s.settings_sync_on_start = false;
+                s.library.skills.insert("acceptance-review".into(), vec!["all".into()]);
             })?;
             Ok(serde_json::json!({"saved":true}))
         }

@@ -168,6 +168,7 @@ mod tests {
         for name in [
             event::CORE_STATE,
             event::ENVIRONMENT_DELIVERY,
+            event::LIBRARY_INCOMING,
             event::NOTIFY,
             event::START_OVER,
             event::STATE_SAVED,

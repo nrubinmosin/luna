@@ -28,9 +28,11 @@ fn seed() -> Value {
     })
     .to_string();
     let hash = format!("{:x}", Sha256::digest(payload.as_bytes()));
-    json!({"startId":START,"environment":"0123456789abcdef0123456789abcdef","snapshot":{
-        "version":2,"coordinator":"a".repeat(32),"payload":payload,"drainEpoch":null,
-        "desired":{"settings":{"hash":hash,"sequence":1},"templates":1,"library":null}
+    let library = json!({"source":"b".repeat(64),"items":{},"hashes":{}});
+    let revision = format!("{:x}", Sha256::digest(serde_json::to_vec(&json!(["b".repeat(64), {}, []])).unwrap()));
+    json!({"startId":START,"environment":"0123456789abcdef0123456789abcdef","library":library,"snapshot":{
+        "version":3,"coordinator":"a".repeat(32),"payload":payload,"drainEpoch":null,
+        "desired":{"settings":{"hash":hash,"sequence":1},"templates":1,"library":revision}
     }})
 }
 
@@ -69,6 +71,7 @@ impl Guest {
         let guest = Self { dir, scratch, volume, uid, gid };
         guest.own(&guest.dir, 0o700);
         if let Some(volume) = &guest.volume {
+            guest.own(volume, 0o700);
             let work = volume.join("work");
             fs::create_dir(&work).unwrap();
             guest.own(&work, 0o700);
@@ -523,6 +526,8 @@ fn guest_library_ignores_a_persisted_outside_source_at_every_entry_point() {
         let why = relay.error(id + 10);
         assert!(why.starts_with("bad arguments") && why.contains("not absolute"), "{command}: {why}");
     }
+    let library = guest.volume.as_ref().unwrap().join("library");
+    let instructions = library.join("instructions");
     let check = |overview: Value| {
         assert_eq!(overview["root"].as_str(), library.to_str(), "{overview}");
         assert_eq!(overview["isDefault"], true, "{overview}");
