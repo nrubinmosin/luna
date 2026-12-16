@@ -1,6 +1,6 @@
 use super::super::lifecycle::{self, Action};
 use super::*;
-use crate::environments::driver::tests::{container_fixture, engine_fixture, entry, volume};
+use crate::environments::driver::tests::{container_fixture, current_fixture, engine_fixture, entry, record_fixture_sidecar, volume};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
@@ -70,12 +70,17 @@ struct Fixture {
     request: Request,
     image: ImageDescriptor,
     runtime: Arc<Mutex<Runtime>>,
+    proxy: Arc<Mutex<sidecar::interruptions::Resources>>,
 }
 
 impl Fixture {
     fn new(fault: Fault) -> Self {
+        Self::with_layout(fault, false)
+    }
+
+    fn with_layout(fault: Fault, legacy: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let mut old = super::super::tests::raw_fixture("work");
+        let mut old = if legacy { entry("work") } else { current_fixture("work") };
         old.record.container_id = Some(OLD.into());
         old.volume_created = Some(verify_volume(&old, &volume(&old)).unwrap());
         old.seed_id = Some("d".repeat(64));
@@ -98,6 +103,7 @@ impl Fixture {
             old.seed_version = 0;
         }
         old.core_hash = format!("{:x}", Sha256::digest(b"core"));
+        record_fixture_sidecar(&mut old);
         let mut store = Store::open(root.path()).unwrap();
         store.entries.push(old.clone());
         store.save().unwrap();
@@ -106,7 +112,7 @@ impl Fixture {
         let (offered, version) = if fault == Fault::LostCore {
             (old.record.image_digest.clone(), old.record.image_version)
         } else {
-            (format!("sha256:{}", "9".repeat(64)), 2)
+            (format!("sha256:{}", "9".repeat(64)), old.record.image_version + 1)
         };
         let mut image =
             ImageDescriptor::from_verified_manifest(crate::environments::REPOSITORY, &offered, version, crate::environments::PLATFORM)
@@ -127,7 +133,12 @@ impl Fixture {
         let path = root.path().to_owned();
         let next_hash = format!("{:x}", Sha256::digest(b"next core"));
         let named = format!("{}/luna-{next_hash}", old.data());
+        let proxy = Arc::new(Mutex::new(sidecar::interruptions::Resources::recorded(&old)));
+        let resources = proxy.clone();
         let docker = Docker::scripted(move |args| {
+            if old.layout3() && sidecar::interruptions::Resources::handles(&old, args) {
+                return resources.lock().unwrap().call(&old, args);
+            }
             let mut r = engine.lock().unwrap();
             let output = |v: Value| Ok(v.to_string().into_bytes());
             match args {
@@ -138,10 +149,10 @@ impl Fixture {
                     "Id": image_id, "Os": "linux", "Architecture": "amd64", "RepoDigests": [reference],
                 })),
                 ["image", "inspect", .., find] if *find == old.image_id => output(json!({
-                    "Id": old.image_id, "Config": {"Labels": { (logic::INSTALLER_LABEL): "1" }},
+                    "Id": old.image_id, "Config": {"Labels": { (logic::INSTALLER_LABEL): "1", (LAYOUT_LABEL): "3" }},
                 })),
                 ["image", "inspect", .., find] if *find == image_id => output(json!({
-                    "Id": image_id, "Config": {"Labels": { (logic::INSTALLER_LABEL): if r.fault == Fault::OldInstaller { "" } else { "1" } }},
+                    "Id": image_id, "Config": {"Labels": { (logic::INSTALLER_LABEL): if r.fault == Fault::OldInstaller { "" } else { "1" }, (LAYOUT_LABEL): "3" }},
                 })),
                 ["run", "--rm", "--pull", "never", "--network", "none", "--read-only", .., "library", _, _] => {
                     if args.contains(&"--tmpfs") {
@@ -203,16 +214,6 @@ impl Fixture {
                     if r.fault == Fault::ForeignCandidate {
                         c["Config"]["Labels"] = json!({});
                     }
-                    if snapshot[0].sidecar.is_some() {
-                        let socket = sidecar::name(&next, "socket");
-                        c["HostConfig"]["NetworkMode"] = json!(sidecar::name(&next, "bridge"));
-                        c["HostConfig"]["GroupAdd"] = Value::Null;
-                        c["HostConfig"]["Mounts"].as_array_mut().unwrap().push(json!({
-                            "Type":"volume","Source":socket,"Target":"/run","VolumeOptions":{"NoCopy":true}
-                        }));
-                        c["Mounts"][1] = json!({"Type":"volume","Name":socket,"Driver":"local",
-                            "Destination":"/run","Source":format!("{VOLUME_PARENT}{socket}/_data"),"RW":false});
-                    }
                     output(c)
                 }
                 ["container", "inspect", .., FOREIGN] => output(container_fixture(&old, FOREIGN, true, r.seed.unwrap())),
@@ -225,7 +226,9 @@ impl Fixture {
                     assert_eq!(args[5], format!("volume={}", old.record.volume));
                     Ok(if r.old.is_some() { format!("{OLD} {},alias/child", old.record.volume).into_bytes() } else { vec![] })
                 }
-                ["container", "ls", .., "{{.ID}} {{.State}}"] if r.fault == Fault::LostCore => Ok(format!("{OLD} running").into_bytes()),
+                ["container", "ls", .., "{{.ID}} {{.State}}"] if r.fault == Fault::LostCore || legacy => {
+                    Ok(if r.old == Some(true) { format!("{OLD} running").into_bytes() } else { vec![] })
+                }
                 ["container", "ls", ..] => {
                     let filter = args[5];
                     let id = match filter {
@@ -264,7 +267,7 @@ impl Fixture {
                 }
                 ["exec", "-u", "agent", _, "/usr/bin/sha256sum", "--", exe] => Ok(format!("{}  {exe}\n", old.core_hash).into_bytes()),
                 ["exec", "-u", "agent", OLD, _, "inspect"] if r.fault == Fault::LostCore => Ok(b"lost\n".to_vec()),
-                ["exec", "-u", "agent", OLD, exe, "inspect", "--stop-temporary"] => {
+                ["exec", "-u", "agent", OLD, exe, "inspect", "--stop-temporary" | "--stop-legacy-temporary"] => {
                     assert_eq!(*exe, named);
                     r.old = Some(false);
                     r.actions.push("discard inspector".into());
@@ -276,6 +279,7 @@ impl Fixture {
                     r.actions.push("inspect stop".into());
                     Ok(vec![])
                 }
+                ["exec", "-u", "agent", OLD, _, "inspect"] if legacy => Ok(b"idle\n".to_vec()),
                 ["exec", "-u", "agent", OLD, _, "inspect"] => Err("inspection interrupted".into()),
                 ["exec", "-u", "agent", OLD, _, "relay-maintenance"] => match r.fault {
                     Fault::Busy => Err("luna relay: maintenance refused: work is still running".into()),
@@ -349,7 +353,7 @@ impl Fixture {
                 ["container", "rm", OLD] => {
                     assert_eq!(r.old, Some(false));
                     let current = &Store::snapshot(&path)?[0];
-                    if current.removal.is_none() && !current.missing_receipt() {
+                    if current.layout3() && current.removal.is_none() && !current.missing_receipt() {
                         assert_eq!(r.new, Some(true));
                     }
                     if r.fault == Fault::BeforeRemove {
@@ -371,7 +375,7 @@ impl Fixture {
                 _ => panic!("unexpected Docker call: {args:?}"),
             }
         });
-        Self { driver: Driver { root: root.path().into(), docker }, _root: root, request, image, runtime }
+        Self { driver: Driver { root: root.path().into(), docker }, _root: root, request, image, runtime, proxy }
     }
 
     fn run(&self) -> Result<EnvironmentRecord, String> {
@@ -533,6 +537,8 @@ fn volume_survives_each_failure_phase() {
         let saved = f.saved();
         assert_eq!(saved.volume_created, initial.volume_created, "{fault:?}");
         assert_eq!(saved.record.volume, initial.record.volume, "{fault:?}");
+        assert_eq!(saved.sidecar.as_ref().unwrap().work_created, initial.sidecar.as_ref().unwrap().work_created, "{fault:?}");
+        assert!(f.proxy.lock().unwrap().has_projects(&saved));
     }
 }
 
@@ -875,13 +881,6 @@ fn forget_after_verified_cutover_accepts_an_absent_original() {
         f.edit(|e| {
             e.recovery = true;
             e.recovery_reason = Some(RecoveryReason::MissingSidecarReceipt);
-            e.sidecar = Some(crate::environments::store::Sidecar {
-                version: 1,
-                work_created: None,
-                volumes: vec!["stamp".into(); 3],
-                network: Some("d".repeat(64)),
-                process: None,
-            });
         });
         f.act(Action::Forget).unwrap();
         assert!(f.actions().ends_with(&["rm new".into(), "rm volume".into()]));
@@ -897,6 +896,11 @@ fn forget_unrecorded_creates_checks_name_and_labels_and_reports_pins() {
             e.ready = false;
             e.seed_removed = false;
             e.seeded = !seed;
+            if seed {
+                let sidecar = e.sidecar.as_mut().unwrap();
+                sidecar.volumes.clear();
+                sidecar.network = None;
+            }
             e.seed_id = (!seed).then(|| FOREIGN.into());
             e.record.container_id = None;
             e.recovery = true;
@@ -990,7 +994,7 @@ fn lifecycle_partial_creation_and_forget() {
 fn lifecycle_forget_wrong_volume_requires_an_absent_stamp_on_the_same_engine() {
     let mut f = Fixture::new(Fault::None);
     f.edit(|e| {
-        *e = super::super::tests::raw_fixture("work");
+        *e = current_fixture("work");
         e.recovery = true;
         e.recovery_reason = Some(RecoveryReason::WrongVolume);
         e.volume_created = Some(verify_volume(e, &volume(e)).unwrap());
@@ -1160,7 +1164,9 @@ fn lifecycle_empty_creation_requires_positive_absence() {
         e.record.container_id = None;
         e.seed_id = None;
         e.volume_created = None;
+        e.sidecar = Some(crate::environments::store::Sidecar::new());
     });
+    *f.proxy.lock().unwrap() = Default::default();
     assert!(f.act(Action::Remove).is_err());
     f.runtime.lock().unwrap().volume = false;
     assert!(f.act(Action::Remove).is_err());
@@ -1249,19 +1255,67 @@ fn older_volumes_require_a_successful_export_or_explicit_discard() {
 
 #[test]
 fn legacy_environment_refuses_start_and_ui_attach_and_removes_verified_resources() {
-    let f = Fixture::new(Fault::None);
-    f.edit(|e| {
-        e.extra.remove("scripted_raw_engine");
-    });
+    let f = Fixture::with_layout(Fault::None, true);
     let old = f.saved();
     let mut request = f.intent(Action::Remove);
     let engine = Engine::new(&f.driver.docker).unwrap();
-    assert_eq!(lifecycle::status(&mut Some(engine), &old, true), ("Older environment layout", true));
+    assert_eq!(lifecycle::status(&mut Some(engine), &old, true), ("Running", true));
     assert!(f.act(Action::Start).unwrap_err().contains("older Luna"));
     assert!(f.driver.prepare::<()>(&old.record.id, OLD, || panic!("legacy start")).unwrap_err().contains("older Luna"));
+    assert!(f.driver.observe_entry(&old, true).unwrap().is_none());
     assert!(f.actions().is_empty());
+    f.act(Action::Stop).unwrap();
     request.discard_library = true;
     f.lifecycle(Action::Remove, &request).unwrap();
     assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
     assert_eq!(f.actions(), ["stop old", "rm old", "rm volume"]);
+}
+
+#[test]
+fn legacy_lost_core_uses_only_the_temporary_stop_inspector() {
+    let f = Fixture::with_layout(Fault::LostCore, true);
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    stop_after(&engine, &f.saved(), || Ok(b"next core".to_vec()), || Ok(())).unwrap();
+    assert_eq!(f.actions(), ["install named", "discard inspector"]);
+}
+
+#[test]
+fn legacy_removal_rechecks_an_unrecorded_candidate_before_forgetting() {
+    for foreign in [false, true] {
+        let f = Fixture::with_layout(Fault::None, true);
+        f.edit(|e| {
+            e.update = Some(Journal {
+                extra: Default::default(),
+                phase: Phase::Creating,
+                was_running: true,
+                nonce: "3".repeat(32),
+                image_id: e.image_id.clone(),
+                digest: e.record.image_digest.clone(),
+                version: e.record.image_version + 1,
+                core_hash: e.core_hash.clone(),
+                candidate: None,
+                control: true,
+                seed_version: e.seed_version,
+            });
+        });
+        {
+            let mut r = f.runtime.lock().unwrap();
+            r.old = Some(false);
+            r.new = Some(false);
+            if foreign {
+                r.fault = Fault::ForeignCandidate;
+            }
+        }
+        let mut request = f.intent(Action::Remove);
+        request.discard_library = true;
+        let result = f.lifecycle(Action::Remove, &request);
+        if foreign {
+            assert!(result.unwrap_err().contains("remains"));
+            assert!(f.saved().update.is_some());
+            assert!(f.actions().is_empty());
+        } else {
+            result.unwrap();
+            assert_eq!(f.actions(), ["rm new", "rm old", "rm volume"]);
+        }
+    }
 }

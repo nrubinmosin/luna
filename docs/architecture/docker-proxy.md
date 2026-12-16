@@ -160,8 +160,9 @@ sending the absolute source to the engine API. Rewrite both bind syntaxes
 under `/home/agent/projects` to projects-volume mounts, using
 `VolumeOptions.Subpath` for descendants. The proxy refuses the rest of
 `/home/agent` and its ancestors before any approval request. The engine
-does not have to resolve a guest-visible path. Only after network
-resolution, approval when required and final validation, create missing directories
+does not have to resolve a guest-visible path. The bind policy covers mount
+sources. Build context uploads can contain any files the guest client can read.
+Only after network resolution, approval when required and final validation, create missing directories
 as UID 1000 relative to open work directory descriptors, refuse symlink components,
 preserve existing regular files and disable copy-up. The engine resolves
 Subpath again on start. The host writes the verified sidecar ID on its

@@ -120,6 +120,10 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
             Driver::new()?.test_stop_idle(&EnvironmentId::try_from(id.clone())?)?;
             Ok(serde_json::json!({"stopped": true}))
         }
+        [op, id] if op == "refresh-signed" => {
+            let record = Driver::new()?.test_refresh(&EnvironmentId::try_from(id.clone())?)?;
+            serde_json::to_value(record).map_err(|e| e.to_string())
+        }
         [op, digest, version] if op == "signed-update-fixture" => {
             let version = super::image_claims::parse_tag(version)?;
             if !super::digest(digest) {
@@ -239,13 +243,8 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
             return super::acceptance_test::request(ctl()?.ok_or("guest core is not running")?, request);
         }
     }
-    let guard_image = match args.as_slice() {
-        [op] if op == "guest-accounts" => None,
-        [op, image] if op == "guest-guard" => Some(image),
-        _ => return Err("expected guest-accounts or guest-guard".into()),
-    };
-    if let Some(image) = guard_image {
-        return super::guard::provision_bind_check(image);
+    if !matches!(args.as_slice(), [op] if op == "guest-accounts") {
+        return Err("expected guest-accounts".into());
     }
     let root = accounts::accounts_root()?;
     if root != data.join("accounts") {

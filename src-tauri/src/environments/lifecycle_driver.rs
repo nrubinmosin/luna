@@ -37,10 +37,23 @@ pub(super) fn status(engine: &mut Option<Engine<'_>>, e: &Entry, checking: bool)
     if checking && engine.as_ref().is_some_and(|probe| probe.id != e.record.engine_id) {
         return ("Different Docker engine", false);
     }
-    if e.require_current().is_err() {
-        let removable =
-            checking && engine.as_ref().is_some_and(|probe| e.update.is_some() || e.missing_receipt() || preflight(probe, e).is_ok());
-        return ("Older environment layout", removable);
+    if !e.layout3() {
+        if !checking {
+            return ("Older environment layout", false);
+        }
+        let Some(probe) = engine else { return ("Engine unavailable", false) };
+        if e.update.is_some() || e.source().is_some() || e.missing_receipt() {
+            return ("Legacy recovery", true);
+        }
+        if e.recovery {
+            return ("Legacy recovery", false);
+        }
+        return match preflight(probe, e) {
+            Ok(Some(State::Running)) if e.ready && e.maintenance == logic::MAINTENANCE_VERSION => ("Running", true),
+            Ok(Some(State::Running)) if e.ready => ("Legacy recovery", false),
+            Ok(_) => ("Older environment layout", true),
+            Err(_) => ("Legacy recovery", false),
+        };
     }
     if e.recovery || e.update.is_some() {
         return ("Needs recovery", false);
@@ -92,7 +105,7 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
     if e.archive() && Store::snapshot(&store.root)?.iter().any(|other| other.source().is_some_and(|(id, _)| id == &e.record.id)) {
         return Err("Remove the incomplete replacement before removing its source volume.".into());
     }
-    if matches!(action, Action::Start | Action::Stop) {
+    if action == Action::Start {
         e.require_current()?;
     }
     let legacy = e.require_current().is_err();
@@ -117,7 +130,16 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
     } else if action == Action::Forget {
         // Only a missing receipt before the first volume checkpoint
         // allows offline Forget.
-        if !e.missing_receipt() || e.volume_created.is_some() {
+        if legacy {
+            // A legacy receipt can be stranded after a failed migration or
+            // verification. Forget only the registration in that case.
+            let docker = docker()?;
+            let engine = Engine::new(docker.borrow())?;
+            if engine.id == e.record.engine_id && status(&mut Some(engine), e, true).0 != "Legacy recovery" {
+                return Err("Remove the verified environment in Settings.".into());
+            }
+            retained.push(format!("Docker resources for {}", e.record.volume));
+        } else if !e.missing_receipt() || e.volume_created.is_some() {
             let docker = docker()?;
             let engine = Engine::new(docker.borrow())?;
             if engine.id == e.record.engine_id {
@@ -359,8 +381,13 @@ fn forget(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress), 
     }
     // The unpublished candidate can only have started as a probe.
     if let Some(j) = &e.update {
-        if e.lost_candidate() {
-            cleanup_unrecorded(engine, &update::candidate(&e, j), false, retained)?;
+        if j.phase == logic::Phase::Creating && j.candidate.is_none() {
+            let mut candidates = Vec::new();
+            cleanup_unrecorded(engine, &update::candidate(&e, j), false, &mut candidates)?;
+            if !e.layout3() && !candidates.is_empty() {
+                return Err(format!("{} remains. Check Docker Desktop before removing this environment.", candidates.join(", ")));
+            }
+            retained.extend(candidates);
         }
         if let Some(id) = update::discard_candidate(engine, &e, j)? {
             retained.push(format!("unverified replacement container {id}"));

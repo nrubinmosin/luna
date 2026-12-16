@@ -468,8 +468,8 @@ impl Driver {
             return Ok(None);
         };
         *active = true;
-        entry.require_current().map_err(ObserveError::Control)?;
-        if !running.control {
+        let legacy = !entry.layout3();
+        if !running.control && !legacy {
             return Err(ObserveError::Control("Guest control needs Refresh.".into()));
         }
         if engine.existing(&running)? != State::Running {
@@ -497,6 +497,9 @@ impl Driver {
             return Err(ObserveError::Control(QUIT_PENDING.into()));
         }
         if state != GuestState::Live {
+            if legacy {
+                return if state == GuestState::Lost { Err(ObserveError::Control(LOST.into())) } else { Ok(None) };
+            }
             // An older but cleanly idle guest needs no work ticket. Its
             // inspector still participates in shutdown and maintenance.
             if seed_supported(&running).is_err() {
@@ -612,8 +615,6 @@ fn checkpoint(store: &mut Target, entry: &Entry) -> Result<(), String> {
     store.save()
 }
 
-// Retry may remove a stopped orphan, but the next create still has to
-// supply a new receipt. A foreign occupant can also disappear by hand.
 enum Claim {
     Created(String),
     Blocked(RecoveryReason),
@@ -1373,10 +1374,21 @@ mod tests {
         }
     }
 
-    pub(super) fn raw_fixture(name: &str) -> Entry {
+    pub(super) fn current_fixture(name: &str) -> Entry {
         let mut e = entry(name);
-        e.extra.insert("scripted_raw_engine".into(), json!(true));
+        e.record.image_version = image::PROXY_IMAGE;
+        e.sidecar = Some(crate::environments::store::Sidecar::new());
         e
+    }
+
+    pub(super) fn record_fixture_sidecar(e: &mut Entry) {
+        if let Some(sidecar) = &mut e.sidecar {
+            sidecar.work_created = Some("projects-stamp".into());
+            if e.seeded {
+                sidecar.volumes = vec!["stamp".into(); 3];
+                sidecar.network = Some("f".repeat(64));
+            }
+        }
     }
 
     fn label_values(e: &Entry, role: &str) -> Value {
@@ -1419,6 +1431,25 @@ mod tests {
                 "Type": "bind", "Source": "/run/host-services/docker.proxy.sock", "Destination": SOCKET,
                 "RW": true, "Propagation": "rprivate",
             }));
+        }
+        if e.separate_projects() {
+            if !seed {
+                c["Mounts"].as_array_mut().unwrap().pop();
+                c["HostConfig"]["NetworkMode"] = json!(sidecar::name(e, "bridge"));
+                c["HostConfig"]["GroupAdd"] = Value::Null;
+                c["Config"]["Env"].as_array_mut().unwrap().push(json!("LUNA_DOCKER_PROXY=2"));
+            }
+            let work = e.projects();
+            let mounts = if seed { vec![("work", "/luna-work")] } else { vec![("work", work.as_str()), ("socket", "/run")] };
+            for (role, dest) in mounts {
+                let n = sidecar::name(e, role);
+                c["Mounts"].as_array_mut().unwrap().push(json!({
+                    "Type":"volume","Name":n,"Driver":"local","Source":format!("{VOLUME_PARENT}{n}/_data"),"Destination":dest,"RW":role=="work"
+                }));
+                c["HostConfig"]["Mounts"].as_array_mut().unwrap().push(json!({
+                    "Type":"volume","Source":n,"Target":dest,"VolumeOptions":{"NoCopy":true}
+                }));
+            }
         }
         c
     }
@@ -1484,18 +1515,25 @@ mod tests {
 
     fn resume_volume(e: &mut Entry, root: &std::path::Path) -> ImageDescriptor {
         e.volume_created = Some(verify_volume(e, &volume(e)).unwrap());
+        record_fixture_sidecar(e);
         e.core_hash = format!("{:x}", Sha256::digest(b"core"));
         let mut store = Store::open(root).unwrap();
         store.entries.push(e.clone());
         store.save().unwrap();
-        ImageDescriptor::from_verified_manifest(super::super::REPOSITORY, &e.record.image_digest, 1, super::super::PLATFORM).unwrap()
+        ImageDescriptor::from_verified_manifest(
+            super::super::REPOSITORY,
+            &e.record.image_digest,
+            e.record.image_version,
+            super::super::PLATFORM,
+        )
+        .unwrap()
     }
 
     #[test]
     fn failed_target_lock_and_readiness_checks_consume_the_prepare_claim() {
         let _alone = crate::agents::stops_for_test();
         let tmp = tempfile::tempdir().unwrap();
-        let e = raw_fixture("work");
+        let e = current_fixture("work");
         let id = e.record.id.clone();
         let held = Target::insert(tmp.path(), e).unwrap();
         let owner = crate::environments::coordinator::Connection::default();
@@ -1511,6 +1549,37 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_projects_checkpoint_never_adopts_an_unverified_volume() {
+        use sidecar::interruptions::Resources;
+        for point in ["before-work-receipt", "after-work-volume"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut e = current_fixture("work");
+            e.volume_created = Some(verify_volume(&e, &volume(&e)).unwrap());
+            let fixture = e.clone();
+            let state = std::sync::Arc::new(std::sync::Mutex::new(Resources::default()));
+            let docker_state = state.clone();
+            let docker = Docker::scripted(move |args| docker_state.lock().unwrap().call(&fixture, args));
+            let engine = Engine::new(&docker).unwrap();
+            let id = e.record.id.clone();
+            let image = ImageDescriptor::local_test_image(&e.image_id).unwrap();
+            let target = Target::insert(tmp.path(), e).unwrap();
+            update::tests::interrupt_at(point);
+            let crash =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Driver::complete(&engine, target, &image, b"core".to_vec())))
+                    .unwrap_err();
+            assert!(crash.downcast_ref::<String>().unwrap().contains(point));
+            let target = Target::open(tmp.path(), &id).unwrap();
+            assert_eq!(target.entry.sidecar.as_ref().unwrap().work_created.is_some(), point == "after-work-volume");
+            assert!(target.entry.seed_id.is_none());
+            if point == "after-work-volume" {
+                state.lock().unwrap().replace_projects(&target.entry);
+            }
+            assert_eq!(Driver::complete(&engine, target, &image, b"core".to_vec()).unwrap_err(), RECOVERY);
+            assert!(state.lock().unwrap().has_projects(&Store::snapshot(tmp.path()).unwrap()[0]));
+        }
+    }
+
+    #[test]
     fn discovery_retries_first_contact_but_attempts_only_one_unconfirmed_recovery() {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
@@ -1518,7 +1587,7 @@ mod tests {
         };
         let _turn = crate::agents::stops_for_test();
         let tmp = tempfile::tempdir().unwrap();
-        let mut e = raw_fixture("work");
+        let mut e = current_fixture("work");
         let id = "e".repeat(64);
         e.record.container_id = Some(id.clone());
         e.seed_id = Some("d".repeat(64));
@@ -1527,12 +1596,18 @@ mod tests {
         e.ready = true;
         e.control = true;
         resume_volume(&mut e, tmp.path());
+        let sidecar = std::sync::Mutex::new(sidecar::interruptions::Resources::with_live_proxy(&mut e));
+        let mut store = Store::open(tmp.path()).unwrap();
+        store.entries[0] = e.clone();
+        store.save().unwrap();
+        drop(store);
         let fixture = e.clone();
         let calls = Arc::new(AtomicUsize::new(0));
         let launches = Arc::clone(&calls);
         let mode = Arc::new(AtomicUsize::new(0));
         let state = Arc::clone(&mode);
         let docker = Docker::scripted(move |args| match args {
+            _ if sidecar::interruptions::Resources::handles(&fixture, args) => sidecar.lock().unwrap().call(&fixture, args),
             ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
             ["container", "ls", ..] => {
                 Ok(format!("{id} {}", if state.load(Ordering::SeqCst) == 0 { "exited" } else { "running" }).into_bytes())
@@ -1555,7 +1630,7 @@ mod tests {
             _ => panic!("unexpected Docker call {args:?}"),
         });
         let driver = Driver { root: tmp.path().into(), docker };
-        assert!(driver.observe_entry(&e, true).unwrap().is_none());
+        assert!(driver.observe_entry(&e, false).unwrap().is_none());
         mode.store(1, Ordering::SeqCst);
         let mut legacy = e.clone();
         legacy.seed_version = 0;
@@ -1575,7 +1650,7 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         crate::environments::monitor::live(&e);
-        assert!(driver.observe_entry(&e, true).unwrap().is_none());
+        assert!(driver.observe_entry(&e, false).unwrap().is_none());
         mode.store(2, Ordering::SeqCst);
         assert!(matches!(driver.observe_entry(&e, true), Err(ObserveError::Launch(e)) if e.contains("busy")));
         assert!(driver.observe_entry(&e, true).is_err());
@@ -1590,7 +1665,7 @@ mod tests {
     fn coordinator_detach_during_prepare_inspection_revokes_the_starting_relay() {
         let _alone = crate::agents::stops_for_test();
         let tmp = tempfile::tempdir().unwrap();
-        let mut e = raw_fixture("work");
+        let mut e = current_fixture("work");
         let id = "e".repeat(64);
         e.record.container_id = Some(id.clone());
         e.seed_id = Some("d".repeat(64));
@@ -1602,7 +1677,9 @@ mod tests {
         let generation = owner.reserve(&e.record.id, id.clone()).unwrap();
         let inspecting = owner.clone();
         let fixture = e.clone();
+        let sidecar = std::sync::Mutex::new(sidecar::interruptions::Resources::recorded(&fixture));
         let docker = Docker::scripted(move |args| match args {
+            _ if sidecar::interruptions::Resources::handles(&fixture, args) => sidecar.lock().unwrap().call(&fixture, args),
             ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
             ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
             ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
@@ -1625,14 +1702,16 @@ mod tests {
             Arc,
         };
         let tmp = tempfile::tempdir().unwrap();
-        let mut e = raw_fixture("work");
+        let mut e = current_fixture("work");
         let image = resume_volume(&mut e, tmp.path());
         let holder = "d".repeat(64);
         let probes = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&probes);
         let fixture = e.clone();
+        let sidecar = std::sync::Mutex::new(sidecar::interruptions::Resources::recorded(&fixture));
         let registry = tmp.path().join(DIRECTORY).join("registry.json");
         let docker = Docker::scripted(move |args| match args {
+            _ if sidecar::interruptions::Resources::handles(&fixture, args) => sidecar.lock().unwrap().call(&fixture, args),
             ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
             ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
             ["volume", "inspect", ..] => {
@@ -1667,7 +1746,7 @@ mod tests {
     fn a_lookalike_with_the_replayed_legacy_nonce_is_never_adopted() {
         for seed in [true, false] {
             let tmp = tempfile::tempdir().unwrap();
-            let mut e = raw_fixture("work");
+            let mut e = current_fixture("work");
             let holder = "d".repeat(64);
             if !seed {
                 e.seed_id = Some(holder.clone());
@@ -1675,12 +1754,14 @@ mod tests {
             }
             let image = resume_volume(&mut e, tmp.path());
             let fixture = e.clone();
+            let sidecar = std::sync::Mutex::new(sidecar::interruptions::Resources::recorded(&fixture));
             let lookalike = "e".repeat(64);
             let mut matching = container_fixture(&fixture, &lookalike, seed, false);
             let legacy_nonce = if seed { "1" } else { "2" }.repeat(32);
             matching["Config"]["Env"].as_array_mut().unwrap().push(json!(format!("LUNA_CONTAINER_CREATION={legacy_nonce}")));
             assert_eq!(verify_container(&fixture, &lookalike, seed, &matching).unwrap(), State::Stopped);
             let docker = Docker::scripted(move |args| match args {
+                _ if sidecar::interruptions::Resources::handles(&fixture, args) => sidecar.lock().unwrap().call(&fixture, args),
                 ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
                 ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
                 ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
@@ -1703,16 +1784,18 @@ mod tests {
     #[test]
     fn create_receipt_is_durable_before_the_management_container_is_inspected() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut e = raw_fixture("work");
+        let mut e = current_fixture("work");
         let holder = "d".repeat(64);
         let new_id = "e".repeat(64);
         e.seed_id = Some(holder.clone());
         e.seeded = true;
         let image = resume_volume(&mut e, tmp.path());
         let fixture = e.clone();
+        let sidecar = std::sync::Mutex::new(sidecar::interruptions::Resources::recorded(&fixture));
         let receipt = new_id.clone();
         let registry = tmp.path().join(DIRECTORY).join("registry.json");
         let docker = Docker::scripted(move |args| match args {
+            _ if sidecar::interruptions::Resources::handles(&fixture, args) => sidecar.lock().unwrap().call(&fixture, args),
             ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
             ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
             ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
@@ -1736,16 +1819,23 @@ mod tests {
     #[test]
     fn a_named_volume_without_a_creation_receipt_requires_recovery() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut e = raw_fixture("work");
+        let mut e = current_fixture("work");
         e.core_hash = format!("{:x}", Sha256::digest(b"core"));
         let mut store = Store::open(tmp.path()).unwrap();
         store.entries.push(e.clone());
         store.save().unwrap();
         drop(store);
-        let image =
-            ImageDescriptor::from_verified_manifest(super::super::REPOSITORY, &e.record.image_digest, 1, super::super::PLATFORM).unwrap();
+        let image = ImageDescriptor::from_verified_manifest(
+            super::super::REPOSITORY,
+            &e.record.image_digest,
+            e.record.image_version,
+            super::super::PLATFORM,
+        )
+        .unwrap();
         let fixture = e.clone();
+        let sidecar = std::sync::Mutex::new(sidecar::interruptions::Resources::recorded(&fixture));
         let docker = Docker::scripted(move |args| match args {
+            _ if sidecar::interruptions::Resources::handles(&fixture, args) => sidecar.lock().unwrap().call(&fixture, args),
             ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
             ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
             ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
@@ -1760,7 +1850,7 @@ mod tests {
     #[test]
     fn relay_checks_engine_when_spawned_not_when_requested() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut e = raw_fixture("work");
+        let mut e = current_fixture("work");
         e.seed_id = Some("d".repeat(64));
         e.seeded = true;
         e.seed_removed = true;
@@ -1835,8 +1925,13 @@ mod tests {
     #[test]
     fn image_inspect_requires_the_qualified_digest_even_with_the_right_platform() {
         let e = entry("work");
-        let image =
-            ImageDescriptor::from_verified_manifest(super::super::REPOSITORY, &e.record.image_digest, 1, super::super::PLATFORM).unwrap();
+        let image = ImageDescriptor::from_verified_manifest(
+            super::super::REPOSITORY,
+            &e.record.image_digest,
+            e.record.image_version,
+            super::super::PLATFORM,
+        )
+        .unwrap();
         let wrong = format!("ghcr.io/other/env-luna@{}", e.record.image_digest);
         let expected = image.reference();
         let info = json!({"ID": "desktop-1", "OperatingSystem": "Docker Desktop", "OSType": "linux",

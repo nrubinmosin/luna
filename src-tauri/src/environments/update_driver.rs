@@ -56,6 +56,26 @@ fn settings_rows_distinguish_incomplete_creation_from_a_missing_receipt() {
 }
 
 impl Driver {
+    #[cfg(all(luna_test, windows))]
+    pub(in crate::environments) fn test_refresh(&self, id: &super::EnvironmentId) -> Result<EnvironmentRecord, String> {
+        let target = Target::open(&self.root, id)?;
+        let record = &target.entry.record;
+        let digest = record.image_digest.clone();
+        let container = record.container_id.clone().ok_or(RECOVERY)?;
+        let offer = image::update_offer()?;
+        if offer.digest != digest || offer.image_version != record.image_version {
+            return Err("The fixture did not offer the installed image.".into());
+        }
+        let request = Request {
+            id: id.clone(),
+            expected_revision: 0,
+            expected_container_id: container,
+            expected_digest: digest.clone(),
+            offered_digest: digest,
+        };
+        self.update(target, &request, |_| {})
+    }
+
     pub(crate) fn update_rows(probe: Option<&(Self, String)>, checking: bool) -> Result<Vec<Row>, String> {
         let root = crate::paths::data_dir();
         let entries = Store::snapshot(&root)?;
@@ -69,7 +89,9 @@ impl Driver {
             .map(|e| {
                 let image_usable = cfg!(luna_test) || resume.as_ref().is_some_and(|images| images.recorded(&e.record).is_ok());
                 let (status, removable) = lifecycle::status(&mut engine, &e, checking);
-                Row { status, removable: removable && !pinned.contains(&e.record.id), ..settings_row(e, image_usable) }
+                let pinned = pinned.contains(&e.record.id);
+                let status = if pinned { "Archived source in use" } else { status };
+                Row { status, removable: removable && !pinned, ..settings_row(e, image_usable) }
             })
             .collect())
     }
@@ -511,12 +533,18 @@ fn stop_after(
     } else {
         // The first inspection cannot authorize a stop. The second holds
         // both locks through namespace exit and checks processes again.
-        let (inspector, mode) = if state == Some(GuestState::Lost) && seed_supported(entry).is_err() {
+        let (inspector, mode) = if state == Some(GuestState::Lost) && (!entry.layout3() || seed_supported(entry).is_err()) {
             let staged = recovery_inspector(engine, entry, inspector()?)?;
             // Refresh reuses the staged executable in the replacement.
             // Stop and Remove need it only until the namespace exits.
-            let temporary = entry.update.is_none() && staged != exe;
-            (staged, if temporary { "--stop-temporary" } else { "--stop" })
+            let mode = if !entry.layout3() {
+                "--stop-legacy-temporary"
+            } else if entry.update.is_none() && staged != exe {
+                "--stop-temporary"
+            } else {
+                "--stop"
+            };
+            (staged, mode)
         } else {
             (exe, "--stop")
         };

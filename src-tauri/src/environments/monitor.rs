@@ -205,7 +205,7 @@ impl Fleet {
             let connected = target.report().connected;
             if !connected {
                 target.proxy = None;
-            } else if target.proxy.as_ref().is_none_or(|w| w.finished()) {
+            } else if entry.layout3() && target.proxy.as_ref().is_none_or(|w| w.finished()) {
                 target.proxy = super::approvals::watch(&entry);
             }
             target.name = entry.record.name.as_str().into();
@@ -624,12 +624,16 @@ fn poll(
     match link {
         Some(link) => {
             let status = link.status()?;
-            if !status.sealed {
+            if !entry.layout3() {
+                // Legacy guests retain power control, but receive no new
+                // settings or Library deliveries.
+                delivery.state = DeliveryState::Applied;
+            } else if !status.sealed {
                 delivery.refresh(link)?;
                 delivery.library = Some(link.library(entry.record.id.as_str(), entry.record.name.as_str())?);
             }
             let pulse = link.activity(crate::power::epoch(), false)?;
-            let quiet = link.build_matches && pulse.as_ref().is_some_and(crate::power::Pulse::quiet);
+            let quiet = (!entry.layout3() || link.build_matches) && pulse.as_ref().is_some_and(crate::power::Pulse::quiet);
             Ok((status.free() && delivery.settled() && quiet, pulse))
         }
         None => Ok((true, None)),
@@ -746,7 +750,11 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                     (true, Some(mut live)) => {
                         // A local edit can race the last heartbeat. Offer
                         // it before sealing and veto if the writer is busy.
-                        delivery.refresh(&mut live).and_then(|()| delivery.before_seal()).and_then(|()| live.seal().map(Some))
+                        if entry.layout3() {
+                            delivery.refresh(&mut live).and_then(|()| delivery.before_seal()).and_then(|()| live.seal().map(Some))
+                        } else {
+                            live.seal().map(Some)
+                        }
                     }
                     (false, None) => {
                         Driver::observe(&entry, false, &mut false).map_err(|_| UNKNOWN.to_string()).and_then(|found| match found {
@@ -801,7 +809,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                     || record.pulse.as_ref().map(|(_, p)| p.stamp) != pulse.as_ref().map(|p| p.stamp);
                 record.pulse = pulse.map(|p| (started, p));
                 record.incompatible = link.as_ref().is_some_and(|l| !l.supports_power());
-                record.mismatch = link.as_ref().is_some_and(|l| !l.build_matches);
+                record.mismatch = entry.layout3() && link.as_ref().is_some_and(|l| !l.build_matches);
                 record.connected = link.is_some();
                 retry.success(record.connected);
                 inactive = if link.is_some() { Duration::ZERO } else { inactive_delay(id, inactive) };

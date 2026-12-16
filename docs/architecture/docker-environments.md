@@ -339,11 +339,16 @@ first. See [sidecar lifecycle and recovery](docker-proxy.md#sidecar-contract).
 ### Older environment layouts
 
 Older environments stay listed in Settings for explicit removal. Luna
-refuses to start, attach, update or refresh them. Removal verifies their
-original engine and resource receipts. An old archived source remains
+refuses to start, attach, update or refresh them. Luna can inspect and
+stop a verified running older guest. Coreless maintenance keeps the guest
+start and singleton locks and checks the process namespace before stopping.
+Removal verifies the original engine and resource receipts. An old archived source remains
 pinned in the registry until the referenced incomplete replacement is
 removed. Luna never copies these environments or automatically deletes a
 volume, including one left behind without its creation receipt.
+In legacy recovery, Forget can retire the registration while leaving its
+Docker resources in place. Settings shows the recorded volume beside each
+legacy entry so a source and its replacement can be distinguished.
 
 ### Image selection
 

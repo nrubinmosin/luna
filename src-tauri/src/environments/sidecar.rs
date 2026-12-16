@@ -564,8 +564,10 @@ fn launch(engine: &Engine<'_>, store: &mut Target, e: &Entry) -> Result<(), Stri
         verify_resources(engine, e, false).and_then(|()| verify_work(engine, e, false)).and_then(|_| cleanup_process(engine, &store.entry));
     journal(store, checked)?;
 
-    let bytes = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy()?;
-    let result = install(engine, store, e, bytes);
+    let bytes = || artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy();
+    #[cfg(test)]
+    let bytes = || if engine.docker.is_scripted() { Ok(b"core".to_vec()) } else { bytes() };
+    let result = install(engine, store, e, bytes()?);
     journal(store, result)
 }
 
@@ -752,7 +754,7 @@ pub(in crate::environments) fn control(e: &Entry) -> Result<Command, String> {
 
 #[cfg(test)]
 #[path = "sidecar_tests.rs"]
-mod interruptions;
+pub(super) mod interruptions;
 
 #[cfg(test)]
 mod tests {

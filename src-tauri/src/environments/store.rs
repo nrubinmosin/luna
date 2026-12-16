@@ -194,12 +194,6 @@ impl Entry {
         }
     }
     pub fn require_current(&self) -> Result<(), String> {
-        // Raw-engine test receipts still exercise the maintenance journal
-        // without mocking the entire sidecar. Production has no exception.
-        #[cfg(test)]
-        if self.extra.contains_key("scripted_raw_engine") {
-            return Ok(());
-        }
         if self.layout3() {
             Ok(())
         } else {

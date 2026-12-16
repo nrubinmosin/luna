@@ -105,7 +105,8 @@ with it. The skipped list shows categories only.
 - **Older environment layout** means the environment was made by an older
   Luna version. Back up anything you want to keep, remove the old
   environment in Settings, and create it again. The old entry stays
-  visible for removal. Luna cannot start or attach to it.
+  visible with its volume name. You can stop a verified running older
+  environment. Start and Attach require a current environment.
 - **Remove** asks you to confirm the exact Docker volume. It permanently
   deletes the environment's containers, volumes, accounts, projects, Luna
   data and the chat list for this environment on this PC. The shared image
@@ -117,7 +118,9 @@ with it. The skipped list shows categories only.
   available when Luna verifies the remaining volume and confirms the
   container is gone.
 - **Forget** deletes the registration and local chat list, freeing the
-  name. It is available in two cases.
+  name. It is available in these cases.
+  - An older environment is in legacy recovery. Forget leaves its Docker
+    resources in place.
   - Luna recorded a missing receipt, a conflict with the Docker proxy's
     resources or a missing original during Update. On the original engine, Forget
     removes verified resources, including the data volume and its accounts

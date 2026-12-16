@@ -1129,7 +1129,8 @@ impl SettingsPanel {
                 };
                 let (summary, control_error) =
                     self.delivery.get(&row.id).map_or((&row.settings_delivery, &row.control_error), |d| (&d.summary, &d.error));
-                let detail = [row.status.as_str(), attachment, detail, summary.as_deref().unwrap_or_default()]
+                let volume = if legacy { row.volume.as_str() } else { "" };
+                let detail = [row.status.as_str(), volume, attachment, detail, summary.as_deref().unwrap_or_default()]
                     .into_iter()
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
@@ -1186,18 +1187,17 @@ impl SettingsPanel {
                             div()
                                 .flex()
                                 .gap(u(6.))
-                                .when(row.can_attach() && !row.removing, |d| {
+                                .when(!row.removing && (row.can_attach() || legacy && row.status == "Running"), |d| {
                                     d.child(if row.status == "Running" {
                                         lifecycle(cmd::ENVIRONMENT_STOP, "Stop")
                                     } else {
                                         lifecycle(cmd::ENVIRONMENT_START, "Start")
                                     })
                                 })
-                                .child(if row.can_forget() {
-                                    lifecycle(cmd::ENVIRONMENT_FORGET, "Forget")
-                                } else {
-                                    lifecycle(cmd::ENVIRONMENT_REMOVE, if row.removing { "Resume removal" } else { "Remove" })
-                                }),
+                                .when(row.removable || !row.can_forget(), |d| {
+                                    d.child(lifecycle(cmd::ENVIRONMENT_REMOVE, if row.removing { "Resume removal" } else { "Remove" }))
+                                })
+                                .when(row.can_forget(), |d| d.child(lifecycle(cmd::ENVIRONMENT_FORGET, "Forget"))),
                         )
                     });
                 group_rows =

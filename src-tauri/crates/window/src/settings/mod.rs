@@ -116,7 +116,8 @@ impl Environment {
     }
 
     fn can_forget(&self) -> bool {
-        !self.volume.is_empty() && (self.other_engine() || (matches!(self.provisioning, Some(Provisioning::MissingReceipt))))
+        !self.volume.is_empty()
+            && (self.other_engine() || matches!(self.provisioning, Some(Provisioning::MissingReceipt)) || self.status == "Legacy recovery")
     }
 
     fn can_attach(&self) -> bool {
@@ -137,7 +138,9 @@ impl Environment {
         let mut args = serde_json::json!({"id":self.id,"expectedRevision":revision,"fingerprint":self.fingerprint});
         match command {
             cmd::ENVIRONMENT_START if self.can_attach() && !self.recreate && self.status == "Stopped" => {}
-            cmd::ENVIRONMENT_STOP if self.can_attach() && !self.recreate && self.status == "Running" => {}
+            cmd::ENVIRONMENT_STOP
+                if self.status == "Running"
+                    && (self.can_attach() && !self.recreate || matches!(self.provisioning, Some(Provisioning::LegacyLayout))) => {}
             cmd::ENVIRONMENT_REMOVE if self.removable && !self.other_engine() && !self.volume.is_empty() => {
                 args["confirmedVolume"] = self.volume.clone().into()
             }
@@ -205,6 +208,13 @@ fn lifecycle_actions_keep_local_status_when_the_offer_arrives() {
     assert!(!row.can_attach());
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_START).is_none());
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_some());
+    row.status = "Running".into();
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_STOP).is_some());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_none());
+    row.status = "Legacy recovery".into();
+    row.removable = false;
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_none());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_some());
 }
 
 #[cfg(test)]

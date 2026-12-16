@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
-struct Resources {
+pub(in crate::environments::driver) struct Resources {
     volumes: BTreeMap<String, Value>,
     bridge: Option<Value>,
     process: Option<Value>,
@@ -19,25 +19,36 @@ struct Resources {
 }
 
 fn fake_labels(e: &Entry, role: &str) -> Value {
-    json!({ (OWNER):e.record.id.as_str(), (ROLE):role, (FLAVOR_LABEL):FLAVOR })
+    json!({ (OWNER):e.record.id.as_str(), (ROLE):role, (FLAVOR_LABEL):FLAVOR, (LAYOUT_LABEL):if e.layout3(){"3"}else{"1"} })
 }
 
 fn process(e: &Entry, p: &Process, running: bool) -> Value {
     let mut c = container_fixture(e, &p.id, p.installer, running);
+    c["Image"] = json!(p.image);
     c["State"]["ExitCode"] = json!(0);
     c["Name"] = json!(format!("/{}", name(e, "proxy")));
     c["Config"] = json!({"Image":p.image,"Entrypoint":["/bin/sh"],"Cmd":command(e,p),
         "OpenStdin":p.installer,"Tty":false,"User":if p.installer{"0:0"}else{USER},
         "Labels":fake_labels(e,if p.installer{"install"}else{"proxy"})});
-    let socket = c["Mounts"][1].clone();
+    let socket = json!({"Type":"bind", "Source":SOCKET, "Destination":SOCKET, "RW":true, "Propagation":"rprivate"});
     c["Mounts"] = json!([]);
     c["HostConfig"]["NetworkMode"] = json!("none");
     c["HostConfig"]["ReadonlyRootfs"] = json!(true);
     c["HostConfig"]["Mounts"] = json!([]);
     if !p.installer {
+        c["HostConfig"]["CapAdd"] = Value::Null;
         c["HostConfig"]["GroupAdd"] = json!(["1000"]);
         c["Mounts"].as_array_mut().unwrap().push(socket);
         c["HostConfig"]["Tmpfs"] = json!({"/control":TMP});
+    }
+    if e.separate_projects() && !p.installer {
+        let n = name(e, "work");
+        c["Mounts"].as_array_mut().unwrap().push(json!({
+            "Type":"volume","Name":n,"Driver":"local","Source":format!("{VOLUME_PARENT}{n}/_data"),"Destination":"/work","RW":true
+        }));
+        c["HostConfig"]["Mounts"].as_array_mut().unwrap().push(json!({
+            "Type":"volume","Source":n,"Target":"/work","VolumeOptions":{"NoCopy":true}
+        }));
     }
     for (role, dest) in VOLUMES {
         let n = name(e, role);
@@ -53,18 +64,76 @@ fn process(e: &Entry, p: &Process, running: bool) -> Value {
 }
 
 fn fixture(e: &Entry) -> (Docker, Arc<Mutex<Resources>>) {
-    let state = Arc::new(Mutex::new(Resources::default()));
+    let state = Arc::new(Mutex::new(Resources::recorded(e)));
     let shared = state.clone();
     let e = e.clone();
-    let hash = format!("{:x}", Sha256::digest(b"core"));
-    let docker = Docker::scripted(move |args| {
-        let mut r = shared.lock().unwrap();
+    let docker = Docker::scripted(move |args| shared.lock().unwrap().call(&e, args));
+    (docker, state)
+}
+
+impl Resources {
+    pub(in crate::environments::driver) fn has_projects(&self, e: &Entry) -> bool {
+        self.volumes.contains_key(&name(e, "work"))
+    }
+
+    pub(in crate::environments::driver) fn replace_projects(&mut self, e: &Entry) {
+        self.volumes.get_mut(&name(e, "work")).unwrap()["CreatedAt"] = json!("replacement");
+    }
+    pub(in crate::environments::driver) fn with_live_proxy(e: &mut Entry) -> Self {
+        let mut resources = Self::recorded(e);
+        let p = Process { installer: false, id: "2".repeat(64), hash: format!("{:x}", Sha256::digest(b"core")), image: e.image_id.clone() };
+        resources.process = Some(process(e, &p, true));
+        e.sidecar.as_mut().unwrap().process = Some(p);
+        resources
+    }
+
+    pub(in crate::environments::driver) fn handles(e: &Entry, args: &[&str]) -> bool {
+        let private = |n: &str| ["work", "bin", "state", "socket"].iter().any(|role| n == name(e, role));
+        match args {
+            ["network", ..] => true,
+            ["volume", "ls", ..] => {
+                ["work", "bin", "state", "socket"].iter().any(|role| args.contains(&format!("name=^{}$", name(e, role)).as_str()))
+            }
+            ["volume", _, .., n] => private(n),
+            ["container", "create", ..] => args.contains(&name(e, "proxy").as_str()),
+            ["container", "ls", ..] => {
+                args.iter().any(|f| *f == format!("name=^/{}$", name(e, "proxy")) || f.strip_prefix("id=").is_some_and(proxy_id))
+            }
+            ["container", _, .., id] => proxy_id(id),
+            ["exec", ..] => args.iter().any(|id| proxy_id(id)),
+            _ => false,
+        }
+    }
+
+    pub(in crate::environments::driver) fn recorded(e: &Entry) -> Self {
+        let mut resources = Self::default();
+        if let Some(sidecar) = &e.sidecar {
+            for (role, stamp) in VOLUMES
+                .iter()
+                .map(|(role, _)| *role)
+                .zip(&sidecar.volumes)
+                .chain(sidecar.work_created.as_ref().map(|stamp| ("work", stamp)))
+            {
+                let n = name(e, role);
+                resources.volumes.insert(n.clone(), json!({"Name":n,"Driver":"local","Scope":"local","Labels":fake_labels(e,role),"CreatedAt":stamp,"Mountpoint":format!("{VOLUME_PARENT}{n}/_data")}));
+            }
+            resources.bridge = sidecar
+                .network
+                .as_ref()
+                .map(|id| json!({"Id":id,"Name":name(e,"bridge"),"Driver":"bridge","Scope":"local","Labels":fake_labels(e,"bridge")}));
+        }
+        resources
+    }
+
+    pub(in crate::environments::driver) fn call(&mut self, e: &Entry, args: &[&str]) -> Result<Vec<u8>, String> {
+        let r = self;
+        let hash = format!("{:x}", Sha256::digest(b"core"));
         let data = |v: &Value| Ok(v.to_string().into_bytes());
         let reply = |v: &str| Ok(v.as_bytes().to_vec());
         match args {
             ["info", ..] => data(&engine_fixture(&e.record.engine_id)),
             ["volume", "ls", ..] => {
-                reply(r.volumes.keys().find(|n| args.iter().any(|a| a.contains(n.as_str()))).map_or("", String::as_str))
+                reply(r.volumes.keys().find(|n| args.contains(&format!("name=^{n}$").as_str())).map_or("", String::as_str))
             }
             ["volume", "inspect", .., n] => data(&r.volumes[*n]),
             ["volume", "create", .., n] => {
@@ -108,8 +177,8 @@ fn fixture(e: &Entry) -> (Docker, Arc<Mutex<Resources>>) {
             ["container", "create", ..] => {
                 assert!(r.process.is_none());
                 let installer = args.contains(&"-i");
-                let p =
-                    Process { installer, id: if installer { "1" } else { "2" }.repeat(64), hash: hash.clone(), image: e.image_id.clone() };
+                let image = args.iter().find(|arg| digest(arg)).expect("proxy image");
+                let p = Process { installer, id: if installer { "1" } else { "2" }.repeat(64), hash: hash.clone(), image: (*image).into() };
                 assert!(args.contains(&p.hash.as_str()));
                 r.process = Some(process(&e, &p, false));
                 if r.timeout {
@@ -147,8 +216,11 @@ fn fixture(e: &Entry) -> (Docker, Arc<Mutex<Resources>>) {
             }
             _ => panic!("unexpected call {args:?}"),
         }
-    });
-    (docker, state)
+    }
+}
+
+fn proxy_id(id: &str) -> bool {
+    id.len() == 64 && (id.bytes().all(|b| b == b'1') || id.bytes().all(|b| b == b'2'))
 }
 
 fn empty() -> Entry {
@@ -159,6 +231,7 @@ fn empty() -> Entry {
     e
 }
 fn prepare(engine: &Engine<'_>, store: &mut Target) {
+    provision_work(engine, store).unwrap();
     provision(engine, store).unwrap();
     store.entry.record.container_id = Some("d".repeat(64));
     store.save().unwrap();
@@ -182,7 +255,10 @@ fn remove_or_retry_after_each_interrupted_create() {
     ] {
         for retry in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let e = empty();
+            let mut e = empty();
+            let mut sidecar = crate::environments::store::Sidecar::new();
+            sidecar.work_created = Some("projects-stamp".into());
+            e.sidecar = Some(sidecar);
             let (docker, shared) = fixture(&e);
             let engine = Engine::new(&docker).unwrap();
             let id = e.record.id.clone();
@@ -437,29 +513,6 @@ fn creation_stamp_detects_same_second_volume_replacement() {
     assert_ne!(stamp, volume(&e, "state", &v).unwrap());
 }
 
-fn layout_container(e: &Entry, id: &str, seed: bool) -> Value {
-    let mut c = container_fixture(e, id, seed, false);
-    if !seed {
-        c["Mounts"].as_array_mut().unwrap().pop();
-        c["HostConfig"]["NetworkMode"] = json!(name(e, "bridge"));
-        c["HostConfig"]["GroupAdd"] = Value::Null;
-        c["Config"]["Env"].as_array_mut().unwrap().push(json!("LUNA_DOCKER_PROXY=2"));
-    }
-    let work = e.projects();
-    let extra = if seed { vec![("work", "/luna-work")] } else { vec![("work", work.as_str()), ("socket", "/run")] };
-    for (role, dest) in extra {
-        let n = name(e, role);
-        c["Mounts"].as_array_mut().unwrap().push(json!({
-            "Type":"volume","Name":n,"Driver":"local","Source":format!("{VOLUME_PARENT}{n}/_data"),
-            "Destination":dest,"RW":role=="work"
-        }));
-        c["HostConfig"]["Mounts"].as_array_mut().unwrap().push(json!({
-            "Type":"volume","Source":n,"Target":dest,"VolumeOptions":{"NoCopy":true}
-        }));
-    }
-    c
-}
-
 #[test]
 fn layout_three_verifies_nested_projects_and_isolates_the_data_volume() {
     let mut e = test_creation_entry("work");
@@ -472,7 +525,7 @@ fn layout_three_verifies_nested_projects_and_isolates_the_data_volume() {
     assert_ne!(name(&e, "work"), e.record.volume);
     for seed in [false, true] {
         let id = "e".repeat(64);
-        let mut c = layout_container(&e, &id, seed);
+        let mut c = container_fixture(&e, &id, seed, false);
         assert_eq!(verify_container(&e, &id, seed, &c), Ok(State::Stopped));
         c["Mounts"][1]["Source"] = json!(e.record.mountpoint());
         assert!(verify_container(&e, &id, seed, &c).is_err());
