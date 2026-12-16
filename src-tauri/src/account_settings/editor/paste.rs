@@ -520,7 +520,6 @@ fn merge(provider: Provider, original: &str, updates: Document, from_windows: bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account_settings::portability;
     use serde_json::json;
 
     fn key(parts: &[&str]) -> Key {

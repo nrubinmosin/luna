@@ -100,6 +100,9 @@ fn account_path(path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
+    if crate::core_volume::root().is_none() {
+        return true;
+    }
     let Ok(root) = crate::accounts::default_accounts_root() else { return false };
     let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else { return false };
     crate::accounts::validate_name(name).is_ok()
