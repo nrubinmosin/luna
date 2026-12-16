@@ -7,7 +7,6 @@ pub const MAX_ROWS: usize = 1024;
 pub const MAX_PATCH: usize = 128 * 1024;
 pub const TOO_LARGE: &str = "The settings are too large to copy at once.";
 pub const SECRET: &str = "Contains what looks like a secret. Copy it by hand.";
-pub const ARRAY_COMMENTS: &str = "The target array has member comments. Edit it by hand.";
 const INVALID: &str = "The account settings file is malformed.";
 const SELECTION: &str = "The selected settings cannot be copied. Open Paste from again.";
 pub const MAX_VALUE: usize = 8192;
@@ -52,8 +51,6 @@ pub struct Row {
     pub value: Option<Public>,
     pub empty_table: bool,
     pub unavailable: Option<Unavailable>,
-    #[serde(default)]
-    pub array_comments: bool,
 }
 
 #[derive(Deserialize, PartialEq, Serialize)]
@@ -61,7 +58,7 @@ pub struct Row {
 pub struct Public {
     pub data: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub toml_value_hash: Option<String>,
+    pub toml: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -87,6 +84,7 @@ impl Unavailable {
 pub enum Written {
     Saved { revision: String, will_overwrite_on_sync: bool, durability_error: Option<String> },
     Conflict { revision: Option<String> },
+    CommentLoss { key: Key },
 }
 
 pub fn hash(s: &str) -> bool {
@@ -94,7 +92,31 @@ pub fn hash(s: &str) -> bool {
 }
 
 fn unsafe_text(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    use regex_syntax::hir::{Class, ClassUnicode, HirKind};
+    use std::{cmp::Ordering, sync::LazyLock};
+    static UNSAFE: LazyLock<ClassUnicode> = LazyLock::new(|| {
+        // A Rust char cannot hold a surrogate. The Unicode property tables
+        // supply the remaining invisible classes, including variation selectors.
+        let rule = r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Zs}\p{Co}\p{Cn}\p{Default_Ignorable_Code_Point}]";
+        let hir = regex_syntax::Parser::new().parse(rule).expect("Unicode display classes");
+        let HirKind::Class(Class::Unicode(ranges)) = hir.into_kind() else { unreachable!("Unicode class") };
+        ranges
+    });
+    if c.is_ascii() {
+        return c.is_ascii_control();
+    }
+    UNSAFE
+        .ranges()
+        .binary_search_by(|range| {
+            if range.end() < c {
+                Ordering::Less
+            } else if range.start() > c {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
+        .is_ok()
 }
 
 pub fn visible(text: &str) -> String {
@@ -219,14 +241,8 @@ fn secret_name(text: &str) -> bool {
         || (key.contains("token") && !["max", "limit", "budget", "count", "window", "compact"].iter().any(|hint| key.contains(hint)))
 }
 
-fn credential_flag(word: &str) -> bool {
-    let flag = word.trim_start_matches('-').to_ascii_lowercase();
-    matches!(
-        flag.as_str(),
-        "authorization" | "proxy-authorization" | "bearer" | "basic" | "token" | "api-key" | "apikey" | "password" | "oauth2-bearer"
-    ) || word.eq_ignore_ascii_case("--user")
-        || flag.ends_with("-api-key")
-        || flag.ends_with("-token")
+fn credential_name(name: &str) -> bool {
+    secret_name(name) || name.eq_ignore_ascii_case("basic") || name.eq_ignore_ascii_case("--user")
 }
 
 fn user_password(word: &str) -> bool {
@@ -235,7 +251,7 @@ fn user_password(word: &str) -> bool {
     })
 }
 
-fn secret_text(text: &str) -> bool {
+fn secret_text(text: &str, check_entropy: bool) -> bool {
     const PREFIXES: &[&str] = &[
         "sk-",
         "ghp_",
@@ -255,12 +271,20 @@ fn secret_text(text: &str) -> bool {
         "eyJ",
     ];
     let mut previous = "";
-    for word in text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ',' | '[' | ']' | '{' | '}')) {
+    for word in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '\'' | '"' | ',' | '[' | ']' | '{' | '}' | ';' | '|' | '&' | '(' | ')' | '<' | '>')
+    }) {
         if word.is_empty() {
             continue;
         }
-        let flags = word.strip_prefix("-H").unwrap_or(word);
-        if flags.split([':', '=']).any(credential_flag) || (previous == "-u" || word.starts_with("-u")) && user_password(word) {
+        let flag = word.strip_prefix("-H").or_else(|| word.strip_prefix("--header=")).unwrap_or(word);
+        let name = match flag.split_once([':', '=']) {
+            Some(("", _)) => previous,
+            Some((name, _)) => name,
+            None if flag.starts_with('-') => flag,
+            None => "",
+        };
+        if credential_name(name) || (previous == "-u" || word.starts_with("-u")) && user_password(word) {
             return true;
         }
         previous = word;
@@ -276,8 +300,9 @@ fn secret_text(text: &str) -> bool {
         }
         if word.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-')).any(|part| {
             PREFIXES.iter().any(|prefix| part.len() > prefix.len() && part.starts_with(prefix))
-                || part.len() >= 24 && part.bytes().any(|b| b.is_ascii_digit()) && part.bytes().any(|b| b.is_ascii_alphabetic())
-                || part.len() >= 32 && part.bytes().collect::<BTreeSet<_>>().len() >= 12
+                || check_entropy
+                    && (part.len() >= 24 && part.bytes().any(|b| b.is_ascii_digit()) && part.bytes().any(|b| b.is_ascii_alphabetic())
+                        || part.len() >= 32 && part.bytes().collect::<BTreeSet<_>>().len() >= 12)
         }) {
             return true;
         }
@@ -286,18 +311,18 @@ fn secret_text(text: &str) -> bool {
 }
 
 pub fn key_is_secret(path: &[String]) -> bool {
-    path.iter().any(|part| secret_text(part))
+    path.iter().any(|part| secret_text(part, false))
 }
 
 pub fn suspected(path: &[String], value: &Value) -> bool {
     fn contains(value: &Value) -> bool {
         match value {
-            Value::String(s) => secret_text(s),
+            Value::String(s) => secret_text(s, true),
             Value::Array(values) => {
                 values.iter().any(contains)
                     || values.windows(2).any(|pair| pair[0].as_str() == Some("-u") && pair[1].as_str().is_some_and(user_password))
             }
-            Value::Object(table) => table.iter().any(|(key, value)| secret_name(key) || secret_text(key) || contains(value)),
+            Value::Object(table) => table.iter().any(|(key, value)| secret_name(key) || secret_text(key, false) || contains(value)),
             _ => false,
         }
     }
@@ -320,8 +345,58 @@ pub fn inbound_refusal(path: &[String], value: &Value) -> bool {
     suspected(path, value) && !plain_credential(path, value)
 }
 
-pub fn show_value(path: &[String], value: &Value) -> Option<String> {
-    (!suspected(path, value)).then(|| visible(&value.to_string()))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayValue {
+    pub text: String,
+    pub ascii: Option<String>,
+}
+
+impl DisplayValue {
+    pub fn hidden() -> Self {
+        Self { text: "Value hidden".into(), ascii: None }
+    }
+
+    pub fn new(text: &str, show_ascii: bool) -> Self {
+        let ascii = show_ascii.then(|| {
+            let mut escaped = String::new();
+            for c in text.chars() {
+                if c.is_ascii() && !unsafe_text(c) {
+                    escaped.push(c);
+                } else {
+                    escaped.extend(c.escape_unicode());
+                }
+            }
+            escaped
+        });
+        Self { text: visible(text), ascii }
+    }
+    fn setting(claude: bool, path: &[String], value: &Value, text: &str) -> Self {
+        let non_ascii = !text.is_ascii() || strings(value, &|part| (!part.is_ascii()).then_some(())).is_some();
+        Self::new(text, non_ascii && needs_review(claude, path, Some(value)))
+    }
+}
+
+impl Public {
+    pub fn display(&self, claude: bool, path: &[String]) -> DisplayValue {
+        if suspected(path, &self.data) {
+            return DisplayValue::hidden();
+        }
+        if claude {
+            return DisplayValue::setting(claude, path, &self.data, &self.data.to_string());
+        }
+        // Interpret guest TOML locally and classify the same value that is shown.
+        let Some(text) = &self.toml else {
+            return DisplayValue::setting(claude, path, &self.data, &self.data.to_string());
+        };
+        let Ok(document) = Document::parse(false, &format!("value = {text}")) else {
+            return DisplayValue::hidden();
+        };
+        let view = document.projection();
+        if view.len() != 1 || view.get("value") != Some(&self.data) {
+            return DisplayValue::hidden();
+        }
+        document.display_value(claude, &["value".into()], path, &self.data)
+    }
 }
 
 /// Unknown keys and unexpected types need review on the native side. Only
@@ -472,11 +547,16 @@ impl Document {
         Some(item.to_string())
     }
 
-    pub fn review_text(&self, path: &[String], value: &Value) -> String {
-        if suspected(path, value) {
-            return "Value hidden".into();
+    pub fn review_text(&self, claude: bool, path: &[String], value: &Value) -> DisplayValue {
+        self.display_value(claude, path, path, value)
+    }
+
+    fn display_value(&self, claude: bool, path: &[String], policy_path: &[String], value: &Value) -> DisplayValue {
+        if suspected(policy_path, value) {
+            return DisplayValue::hidden();
         }
-        self.toml_text(path).map_or_else(|| visible(&value.to_string()), |text| visible(&text))
+        let text = self.toml_text(path).unwrap_or_else(|| value.to_string());
+        DisplayValue::setting(claude, policy_path, value, &text)
     }
 
     pub fn select(&self, keys: &BTreeSet<Key>, from: Platform, to: Platform) -> Result<String, String> {
@@ -628,7 +708,7 @@ mod tests {
             let path = ["env".into(), key.into()];
             assert!(initially_hidden(&path, &json!("fixture")));
             assert!(needs_review(true, &path, None));
-            assert_eq!(show_value(&path, &json!("fixture")).as_deref(), Some("\"fixture\""));
+            assert_eq!(Public { data: json!("fixture"), toml: None }.display(true, &path).text, "\"fixture\"");
         }
         for path in [
             vec!["profiles".into(), "guest".into(), "sandbox_mode".into()],
@@ -636,6 +716,78 @@ mod tests {
         ] {
             assert!(needs_review(false, &path, Some(&json!(true))));
         }
+    }
+
+    macro_rules! command_secret_case {
+        ($name:ident, $command:expr, $secret:expr) => {
+            #[test]
+            fn $name() {
+                let key = vec!["command".into()];
+                let value = json!($command);
+                assert_eq!(inbound_refusal(&key, &value), $secret);
+                assert_eq!(
+                    Public { data: value.clone(), toml: None }.display(true, &key).text,
+                    if $secret { "Value hidden".into() } else { value.to_string() }
+                );
+            }
+        };
+    }
+
+    command_secret_case!(github_token_assignment_is_secret, "GITHUB_TOKEN=abc123 ./hook.sh", true);
+    command_secret_case!(pgpassword_assignment_is_secret, "PGPASSWORD=hunter2 psql", true);
+    command_secret_case!(assignments_after_shell_separators_are_checked, "echo ready;PGPASSWORD=hunter2 psql", true);
+    command_secret_case!(client_secret_flag_is_secret, "tool --client-secret abc", true);
+    command_secret_case!(client_secret_equals_flag_is_secret, "--client-secret=abc", true);
+    command_secret_case!(auth_token_header_is_secret, r#"-H "X-Auth-Token: abc""#, true);
+    command_secret_case!(free_token_words_are_visible, "echo token count", false);
+    command_secret_case!(max_tokens_limit_is_visible, "--max-tokens 100", false);
+
+    #[test]
+    fn unicode_display_escapes_invisible_categories() {
+        for c in [
+            '\u{001b}',
+            '\u{00ad}',
+            '\u{200d}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{00a0}',
+            '\u{e000}',
+            '\u{0378}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{034f}',
+        ] {
+            assert_eq!(visible(&c.to_string()), c.escape_unicode().to_string(), "{c:?}");
+        }
+        assert_eq!(visible("a b"), "a b");
+        assert!(Document::parse(true, r#"{"value":"\uD800"}"#).is_err());
+        assert!(Document::parse(false, r#"value = "\uD800""#).is_err());
+    }
+
+    #[test]
+    fn lookalike_commands_have_an_ascii_spelling_in_both_reviews() {
+        let path = vec!["statusLine".into(), "command".into()];
+        let value = json!("ech\u{43e} ./fixture");
+        let preview = Public { data: value.clone(), toml: None }.display(true, &path);
+        let document = Document::parse(true, r#"{"statusLine":{"command":"ech\u043e ./fixture"}}"#).unwrap();
+        let final_value = document.review_text(true, &path, &value);
+        assert_eq!(preview, final_value);
+        assert_eq!(preview.ascii.as_deref(), Some("\"ech\\u{43e} ./fixture\""));
+    }
+
+    #[test]
+    fn long_cli_keys_stay_named_while_credential_prefixes_stay_hidden() {
+        for key in ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] {
+            assert_eq!(key_label(&["env".into(), key.into()]), format!("env.{key}"));
+        }
+        assert_eq!(key_label(&["skipDangerousModePermissionPrompt".into()]), "skipDangerousModePermissionPrompt");
+        assert_eq!(key_label(&["env".into(), "ghp_fixture".into()]), "Key hidden");
+        let secret = json!("abcDEF123Ghijk456lmnoP789Qrst");
+        assert!(suspected(&["value".into()], &secret));
     }
 
     #[test]
@@ -656,7 +808,10 @@ mod tests {
         ];
         for (path, value, secret) in cases {
             assert_eq!(inbound_refusal(&path, &value), secret, "{path:?}");
-            assert_eq!(show_value(&path, &value), (!secret).then(|| value.to_string()));
+            assert_eq!(
+                Public { data: value.clone(), toml: None }.display(true, &path).text,
+                if secret { "Value hidden".into() } else { value.to_string() }
+            );
             let mut patch = Object::new();
             insert_json(&mut patch, &path, value);
             let text = serde_json::to_string(&patch).unwrap();
@@ -670,7 +825,7 @@ mod tests {
         assert!(checked_patch(false, notify, &keys, Platform::Linux, Platform::Linux, false).is_ok());
         let key = ["env".into(), "ANTHROPIC_API_KEY".into()];
         assert!(!inbound_refusal(&key, &json!("sk-fixture")));
-        assert!(show_value(&key, &json!("sk-fixture")).is_none());
+        assert_eq!(Public { data: json!("sk-fixture"), toml: None }.display(true, &key), DisplayValue::hidden());
         assert!(inbound_refusal(&key, &json!(["sk-fixture"])));
         assert_eq!(key_label(&["enabledPlugins".into(), "sk-evil@market".into()]), "Key hidden");
         assert_ne!(key_label(&["a.b".into()]), key_label(&["a".into(), "b".into()]));

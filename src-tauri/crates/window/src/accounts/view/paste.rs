@@ -1,5 +1,5 @@
 use super::*;
-use crate::settings_paste::{self as policy, Key, Platform, Preview, Row, Written};
+use crate::settings_paste::{self as policy, DisplayValue, Key, Platform, Preview, Row, Written};
 use crate::{Targets, host::CommandSource, identity::Target};
 use std::collections::BTreeSet;
 
@@ -20,11 +20,11 @@ struct Source {
 
 struct Choice {
     key: Key,
-    value: Option<String>,
+    value: Option<DisplayValue>,
     reason: Option<&'static str>,
     warning: bool,
     safe: bool,
-    old: Option<String>,
+    old: Option<DisplayValue>,
     status: &'static str,
     hidden: bool,
     checked: bool,
@@ -50,8 +50,8 @@ struct Confirmation {
 
 struct Effect {
     key: Key,
-    old: Option<String>,
-    new: String,
+    old: Option<DisplayValue>,
+    new: DisplayValue,
     warning: bool,
 }
 
@@ -148,6 +148,7 @@ impl Paste {
         self.error = None;
         if let Some(confirmation) = &review.confirmation {
             let args = json!({"action":"apply","transfer":confirmation.transfer});
+            let approved: BTreeSet<_> = confirmation.rows.iter().map(|row| row.key.clone()).collect();
             cx.spawn(async move |this, cx| {
                 let result = match from.ensure_current() {
                     Ok(()) => quiet::<Written>(&to, COMMAND, args).await,
@@ -170,6 +171,13 @@ impl Paste {
                         Ok(Written::Conflict { .. }) => {
                             v.error = Some("The target settings changed. Go back and open a fresh preview.".into())
                         }
+                        Ok(Written::CommentLoss { key }) => {
+                            v.error = Some(if approved.contains(&key) {
+                                format!("Pasting {} would remove a TOML comment. Edit it by hand.", policy::key_label(&key))
+                            } else {
+                                "The destination refused the settings paste.".into()
+                            });
+                        }
                         Err(error) => v.error = Some(error),
                     }
                     cx.notify();
@@ -177,9 +185,7 @@ impl Paste {
             })
             .detach();
         } else {
-            let selected: HashMap<_, _> =
-                review.rows.iter().filter(|row| row.checked && row.available).map(|row| (row.key.clone(), row.old.clone())).collect();
-            let keys: BTreeSet<_> = selected.keys().cloned().collect();
+            let keys: BTreeSet<_> = review.rows.iter().filter(|row| row.checked && row.available).map(|row| row.key.clone()).collect();
             if keys.is_empty() {
                 self.saving = false;
                 return;
@@ -188,6 +194,10 @@ impl Paste {
                 "action":"select", "account":review.from, "revision":review.revision,
                 "keys":keys, "targetPlatform":platform(&to),
             });
+            let current = json!({
+                "action":"current", "account":review.to, "revision":review.target_revision, "keys":keys,
+            });
+            let expected = review.target_revision.clone();
             let transfer = json!({
                 "account":review.to, "revision":review.target_revision, "keys":keys,
                 "sourcePlatform":platform(&from), "sourceGuest":from.session_paths().is_guest(),
@@ -196,7 +206,9 @@ impl Paste {
             let guarded = review.guarded;
             cx.spawn(async move |this, cx| {
                 let result = async {
-                    let text = quiet::<String>(&from, COMMAND, request).await?;
+                    let (text, current) =
+                        futures::try_join!(quiet::<String>(&from, COMMAND, request), quiet::<Preview>(&to, COMMAND, current),)?;
+                    let old = current_values(current, expected, &keys, claude)?;
                     from.ensure_current()?;
                     to.ensure_current()?;
                     let document = policy::checked_patch(claude, &text, &keys, platform(&from), platform(&to), guarded)?;
@@ -206,7 +218,7 @@ impl Paste {
                         .into_iter()
                         .map(|(key, value)| {
                             let warning = (guarded || policy::suspected(&key, value)) && policy::needs_review(claude, &key, Some(value));
-                            Effect { old: selected[&key].clone(), new: document.review_text(&key, value), key, warning }
+                            Effect { old: old.get(&key).cloned(), new: document.review_text(claude, &key, value), key, warning }
                         })
                         .collect();
                     let mut transfer = transfer;
@@ -299,9 +311,9 @@ impl Paste {
             for row in &confirmation.rows {
                 let mut card = ui::card(p).child(div().font_weight(FontWeight::BOLD).child(review_text(&policy::key_label(&row.key))));
                 if let Some(old) = &row.old {
-                    card = card.child(value_line(p, "Old", &policy::visible(old)));
+                    card = card.child(value_line(p, "Old", old));
                 }
-                card = card.child(value_line(p, "New", &policy::visible(&row.new)));
+                card = card.child(value_line(p, "New", &row.new));
                 if row.warning {
                     card = card.child(ui::note(p, "Can affect commands, security, or routing."));
                 }
@@ -370,8 +382,12 @@ impl Paste {
     }
 }
 
-fn value_line(p: &Palette, label: &'static str, text: &str) -> Div {
-    div().flex().items_start().gap(u(8.)).child(ui::note(p, label)).child(div().min_w_0().flex_1().child(review_text(text)))
+fn value_line(p: &Palette, label: &'static str, value: &DisplayValue) -> Div {
+    let mut line = div().min_w_0().flex_1().flex().flex_col().child(review_text(&value.text));
+    if let Some(ascii) = &value.ascii {
+        line = line.child(ui::note(p, "Contains non-ASCII characters")).child(div().child(review_text(ascii)));
+    }
+    div().flex().items_start().gap(u(8.)).child(ui::note(p, label)).child(line)
 }
 
 fn review_text(text: &str) -> String {
@@ -393,6 +409,28 @@ fn shown(row: &Row) -> Option<&Value> {
     row.value.as_ref().map(|public| &public.data)
 }
 
+fn current_values(
+    current: Preview,
+    expected: Option<String>,
+    keys: &BTreeSet<Key>,
+    claude: bool,
+) -> Result<HashMap<Key, DisplayValue>, String> {
+    if current.revision != expected {
+        return Err("The target settings changed. Go back and open a fresh preview.".into());
+    }
+    if current.truncated || current.rows.iter().any(|row| row.unavailable.is_some() || !keys.contains(&row.key)) {
+        return Err("The target's current settings could not be reviewed. Open Paste from again.".into());
+    }
+    Ok(current
+        .rows
+        .into_iter()
+        .map(|row| {
+            let value = row.value.map_or_else(DisplayValue::hidden, |value| value.display(claude, &row.key));
+            (row.key, value)
+        })
+        .collect())
+}
+
 async fn read_review(source: Source, target: Attachment, account: Account) -> Result<Review, String> {
     let identity = |scope: &Attachment, account: &Account| {
         quiet::<Identity>(scope, cmd::EDIT_ACCOUNT_IDENTITY, json!({"provider":account.provider,"name":account.name}))
@@ -409,6 +447,7 @@ async fn read_review(source: Source, target: Attachment, account: Account) -> Re
         quiet::<Preview>(&target, COMMAND, json!({"action":"preview","account":to})),
     )?;
     let truncated = source_file.truncated || target_file.truncated;
+    let claude = account.provider == Provider::Claude;
     let old: HashMap<_, _> = target_file.rows.into_iter().map(|row| (row.key.clone(), row)).collect();
     let rows = source_file
         .rows
@@ -429,7 +468,6 @@ async fn read_review(source: Source, target: Attachment, account: Account) -> Re
             let reason = policy::private(key, value.unwrap_or(&Value::Null))
                 .or_else(|| row.unavailable.map(policy::Unavailable::reason))
                 .or_else(|| before.and_then(|old| old.unavailable.map(policy::Unavailable::reason)))
-                .or_else(|| before.is_some_and(|old| old.array_comments).then_some(policy::ARRAY_COMMENTS))
                 .or_else(|| {
                     (guarded
                         && policy::inbound_refusal(key, value.unwrap_or(&Value::Null))
@@ -441,7 +479,7 @@ async fn read_review(source: Source, target: Attachment, account: Account) -> Re
                 .or_else(|| value.and_then(|value| policy::portable(key, value, platform(&source.scope), platform(&target))));
             let unchanged = !hidden && before.is_some_and(|before| before.value == row.value);
             let available = reason.is_none() && !unchanged;
-            let safe = !policy::needs_review(account.provider == Provider::Claude, key, value);
+            let safe = !policy::needs_review(claude, key, value);
             let warning = (guarded || hidden) && !safe;
             let status = if reason.is_some() {
                 "Unavailable"
@@ -458,9 +496,13 @@ async fn read_review(source: Source, target: Attachment, account: Account) -> Re
             };
             Choice {
                 old: before
-                    .map(|_| old_value.and_then(|value| policy::show_value(key, value)).unwrap_or_else(|| "Value hidden".into()))
-                    .or_else(|| target_file.truncated.then(|| "Value unavailable".into())),
-                value: value.filter(|value| !policy::initially_hidden(key, value)).and_then(|value| policy::show_value(key, value)),
+                    .map(|row| row.value.as_ref().map_or_else(DisplayValue::hidden, |value| value.display(claude, key)))
+                    .or_else(|| target_file.truncated.then(|| DisplayValue::new("Value unavailable", false))),
+                value: row
+                    .value
+                    .as_ref()
+                    .filter(|public| !policy::initially_hidden(key, &public.data))
+                    .map(|public| public.display(claude, key)),
                 checked: available && !hidden && !guarded,
                 key: row.key,
                 reason,
@@ -494,7 +536,6 @@ fn quiet<T: serde::de::DeserializeOwned + 'static>(scope: &Attachment, command: 
             match error.as_str() {
                 error if error == Attachment::CHANGED => Attachment::CHANGED,
                 policy::SECRET => policy::SECRET,
-                policy::ARRAY_COMMENTS => policy::ARRAY_COMMENTS,
                 "The account settings file is malformed." => "The account settings file is malformed.",
                 "The target settings changed. Go back and open a fresh preview." => {
                     "The target settings changed. Go back and open a fresh preview."
@@ -751,7 +792,7 @@ mod tests {
                 assert_eq!(review.revision, "source");
                 assert_eq!(review.guarded, guarded);
                 assert_eq!(review.rows[0].checked, !guarded);
-                assert_eq!(review.rows[0].old.as_deref(), Some("\"old\""));
+                assert_eq!(review.rows[0].old.as_ref().map(|value| value.text.as_str()), Some("\"old\""));
                 assert!(!review.rows[1].checked && review.rows[1].value.is_none());
                 assert_eq!(review.rows[2].checked, !guarded);
                 assert_eq!(from_host.calls_of(COMMAND)[0]["account"]["accountId"], "source");
@@ -814,7 +855,7 @@ mod tests {
             target_account.clone(),
         ))
         .unwrap();
-        assert_eq!(review.rows[0].old.as_deref(), Some("Value hidden"));
+        assert_eq!(review.rows[0].old.as_ref().map(|value| value.text.as_str()), Some("Value hidden"));
         assert!(!review.rows[0].checked && review.rows[0].warning);
         review.rows[0].checked = true;
         let (_mailbox, inbox) = crate::mailbox();
@@ -837,19 +878,46 @@ mod tests {
         });
         popup.update(cx, Paste::confirm);
         cx.run_until_parked();
-        assert_eq!(guest.calls_of(COMMAND).len(), 1);
+        let before = guest.calls_of(COMMAND);
+        assert_eq!(before.len(), 2);
+        assert_eq!(
+            before[1],
+            json!({"action":"current","account":{"provider":"claude","name":"target","accountId":"target"},
+            "revision":"target","keys":[["env","KEY"]]})
+        );
         popup.read_with(cx, |v, _| {
             let rows = &v.review.as_ref().unwrap().confirmation.as_ref().unwrap().rows;
-            assert_eq!(rows[0].new, "Value hidden");
+            assert_eq!(rows[0].new.text, "Value hidden");
+            assert_eq!(rows[0].old.as_ref().unwrap().text, "Value hidden");
             assert!(rows[0].warning);
         });
         popup.update(cx, Paste::confirm);
         cx.run_until_parked();
         let calls = guest.calls_of(COMMAND);
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[1]["action"], "apply");
-        assert_eq!(calls[1]["transfer"]["text"], content);
-        assert_eq!(calls[1]["transfer"]["revision"], "target");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2]["action"], "apply");
+        assert_eq!(calls[2]["transfer"]["text"], content);
+        assert_eq!(calls[2]["transfer"]["revision"], "target");
+    }
+
+    #[test]
+    fn confirmation_shows_current_bash_env_and_preserves_toml_date_types() {
+        let revision = Some("old".to_owned());
+        let preview = |toml: &str| {
+            serde_json::from_value::<Preview>(json!({"revision":"old","rows":[
+                {"key":["env","BASH_ENV"],"empty_table":false,"value":{"data":"./old.sh"}},
+                {"key":["future"],"empty_table":false,"value":{"data":"2026-12-17","toml":toml}}
+            ]}))
+            .unwrap()
+        };
+        let bash = vec!["env".into(), "BASH_ENV".into()];
+        let future = vec!["future".into()];
+        let keys = BTreeSet::from([bash.clone(), future.clone()]);
+        let date = current_values(preview("2026-12-17"), revision.clone(), &keys, false).unwrap();
+        let string = current_values(preview("\"2026-12-17\""), revision, &keys, false).unwrap();
+        assert_eq!(date[&bash].text, "\"./old.sh\"");
+        assert_eq!(date[&future].text, "2026-12-17");
+        assert_eq!(string[&future].text, "\"2026-12-17\"");
     }
 
     #[test]

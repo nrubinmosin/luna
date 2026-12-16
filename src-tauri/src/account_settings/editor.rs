@@ -30,6 +30,7 @@ pub(crate) enum ConfigWrite {
     Saved { revision: String, will_overwrite_on_sync: bool, durability_error: Option<String> },
     Conflict { revision: Option<String> },
     Invalid { problem: ConfigProblem },
+    CommentLoss { key: luna_window::settings_paste::Key },
 }
 
 struct Target {

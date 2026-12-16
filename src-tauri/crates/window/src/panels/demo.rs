@@ -353,11 +353,12 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
 
 pub fn account_paste(host: &FakeHost, source: bool) {
     host.respond(cmd::ACCOUNT_SETTINGS_PASTE, move |args| match args["action"].as_str() {
-        Some("select") => json!(r#"{"statusLine":{"command":"echo ready"}}"#),
+        Some("select") => json!(json!({"statusLine":{"command":"ech\u{43e} ready"}}).to_string()),
+        Some("current") => json!({"revision":"a".repeat(64),"rows":[]}),
         _ => json!({"revision":"a".repeat(64),"rows": if source { json!([
             {"key":["model"],"value":{"data":"sonnet"},"empty_table":false},
             {"key":["env","ANTHROPIC_API_KEY"],"value":null,"empty_table":false},
-            {"key":["statusLine","command"],"value":{"data":"echo ready"},"empty_table":false},
+            {"key":["statusLine","command"],"value":{"data":"ech\u{43e} ready"},"empty_table":false},
             {"key":["alwaysThinkingEnabled"],"value":{"data":true},"empty_table":false},
             {"key":["logFile"],"value":{"data":"/home/agent/logs"},"empty_table":false}
         ]) } else { json!([{"key":["model"],"value":{"data":"opus"},"empty_table":false}]) }}),

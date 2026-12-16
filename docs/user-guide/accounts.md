@@ -259,8 +259,9 @@ hook trust, and MCP configuration stay local.
 Paste shows up to 1,024 entries that fit its preview. A value larger than
 8 KiB or an array with more than 256 items is unavailable for paste.
 You can still select other entries. One selection can carry up to 128 KiB.
-An existing Codex array of tables
-with comments on its member keys must be edited by hand.
+Luna names the setting if a paste would remove any TOML comment. Edit that
+setting by hand. Commands with non-ASCII characters also show their escaped
+ASCII form in the review.
 
 Close active Codex sessions on the destination account before pasting to it.
 If the destination changed during review, start a fresh preview.

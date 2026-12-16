@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 const INVALID: &str = "The account settings file is malformed.";
 const SELECTION: &str = "The selected settings cannot be copied. Open Paste from again.";
 const SHAPE: &str = "A selected key would replace a target setting of a different shape.";
+const STALE: &str = "The target settings changed. Go back and open a fresh preview.";
 const CHANGED: &str = "The source settings changed. Open Paste from again.";
 
 #[derive(Deserialize, Serialize)]
@@ -30,6 +31,11 @@ pub(crate) enum Request {
         account: Account,
         #[serde(default)]
         inbound: bool,
+    },
+    Current {
+        account: Account,
+        revision: Option<String>,
+        keys: BTreeSet<Key>,
     },
     Select {
         account: Account,
@@ -88,6 +94,9 @@ fn serve(
         Request::BeforeLogin { account } => Ok(login_offer(&account, false)?.into()),
         Request::AfterLogin { account } => Ok(login_offer(&account, true)?.into()),
         Request::Preview { account, inbound } => preview(&open(&account)?, account.provider, inbound),
+        Request::Current { account, revision, keys } => {
+            inventory(&open(&account)?, account.provider, false, Some((&keys, revision.as_deref())))
+        }
         Request::Select { account, revision, keys, target_platform } => {
             select(&open(&account)?, account.provider, &revision, &keys, target_platform)
         }
@@ -96,12 +105,32 @@ fn serve(
 }
 
 fn preview(target: &Target, provider: Provider, inbound: bool) -> Result<Value, String> {
+    inventory(target, provider, inbound, None)
+}
+
+fn inventory(target: &Target, provider: Provider, inbound: bool, current: Option<(&BTreeSet<Key>, Option<&str>)>) -> Result<Value, String> {
     let saved = target.read()?;
+    let revision = saved.as_ref().map(paste_revision);
+    if current.is_some_and(|(_, expected)| revision.as_deref() != expected) {
+        return Err(STALE.into());
+    }
     let original = text(provider, &saved)?;
     let doc = Document::parse(provider == Provider::Claude, original)?;
     let view = doc.projection();
-    let toml = if provider == Provider::Codex { Some(original.parse::<DocumentMut>().map_err(|_| INVALID)?) } else { None };
-    let (entries, mut truncated) = entries(&view);
+    let (entries, mut truncated) = if let Some((keys, _)) = current {
+        if keys.is_empty() || keys.len() > MAX_ROWS || keys.iter().any(|key| !valid_key(key)) {
+            return Err(SELECTION.into());
+        }
+        let mut rows = std::collections::BTreeMap::new();
+        for key in keys {
+            if let Some(value) = previous(&view, key)? {
+                rows.insert(key.clone(), value);
+            }
+        }
+        (rows, false)
+    } else {
+        entries(&view)
+    };
     let mut rows = Vec::new();
     let mut used = 128;
     let mut public = 0;
@@ -116,12 +145,9 @@ fn preview(target: &Target, provider: Provider, inbound: bool) -> Result<Value, 
         } else {
             None
         };
-        let array_comments = toml.as_ref().and_then(|doc| toml_item(doc, &key)).is_some_and(array_member_comments);
-        let value = (unavailable.is_none() && !empty_table && !initially_hidden(&key, value)).then(|| Public {
-            data: value.clone(),
-            toml_value_hash: doc.toml_text(&key).map(|text| format!("{:x}", Sha256::digest(text.as_bytes()))),
-        });
-        let mut row = Row { key, value, empty_table, unavailable, array_comments };
+        let hidden = if current.is_some() { suspected(&key, value) } else { initially_hidden(&key, value) };
+        let value = (unavailable.is_none() && !empty_table && !hidden).then(|| Public { data: value.clone(), toml: doc.toml_text(&key) });
+        let mut row = Row { key, value, empty_table, unavailable };
         let mut size = serde_json::to_vec(&row).map_err(|_| INVALID)?.len() + 1;
         if row.value.is_some() {
             if public + size > MAX_REPLY / 2 {
@@ -139,7 +165,7 @@ fn preview(target: &Target, provider: Provider, inbound: bool) -> Result<Value, 
         used += size;
         rows.push(row);
     }
-    bounded_json(&Preview { revision: saved.as_ref().map(paste_revision), rows, truncated })
+    bounded_json(&Preview { revision, rows, truncated })
 }
 
 fn select(target: &Target, provider: Provider, revision: &str, keys: &BTreeSet<Key>, to: Platform) -> Result<Value, String> {
@@ -174,7 +200,11 @@ fn apply_at(
             return Err(SELECTION.into());
         }
     }
-    let updated = merge(provider, original, document, updates)?;
+    let updated = match merge(provider, original, document, updates) {
+        Ok(text) => text,
+        Err(MergeError::CommentLoss(key)) => return Ok(ConfigWrite::CommentLoss { key }),
+        Err(MergeError::Settings(error)) => return Err(error),
+    };
     // The Windows snapshot holds the original file open. Release it before replacement.
     let disk_revision = saved.map(|snapshot| snapshot.revision);
     let result = target.save(&updated, disk_revision.as_deref(), warning(&updated))?;
@@ -270,7 +300,25 @@ fn previous<'a>(map: &'a Object, path: &[String]) -> Result<Option<&'a Value>, S
     previous(value.as_object().ok_or(SHAPE)?, rest)
 }
 
-fn merge(provider: Provider, original: &str, target: Document, updates: Document) -> Result<String, String> {
+#[derive(Debug)]
+enum MergeError {
+    Settings(String),
+    CommentLoss(Key),
+}
+
+impl From<String> for MergeError {
+    fn from(error: String) -> Self {
+        Self::Settings(error)
+    }
+}
+
+impl From<&str> for MergeError {
+    fn from(error: &str) -> Self {
+        Self::Settings(error.to_owned())
+    }
+}
+
+fn merge(provider: Provider, original: &str, target: Document, updates: Document) -> Result<String, MergeError> {
     let result = match (target, updates) {
         (Document::Json(mut target), Document::Json(updates)) => {
             for (key, value) in entries(&updates).0 {
@@ -279,23 +327,68 @@ fn merge(provider: Provider, original: &str, target: Document, updates: Document
             format!("{}\n", serde_json::to_string_pretty(&target).map_err(|_| INVALID)?)
         }
         (Document::Toml(_), Document::Toml(updates)) => {
-            let mut target: DocumentMut = original.parse().map_err(|_| INVALID)?;
-            use toml_edit::visit_mut::VisitMut;
-            let mut incoming: DocumentMut = toml::to_string(&updates).map_err(|_| INVALID)?.parse().map_err(|_| INVALID)?;
-            PasteTables.visit_document_mut(&mut incoming);
-            merge_toml(target.as_table_mut(), incoming.as_table())?;
-            let text = target.to_string();
-            if original.contains("\r\n") && original.matches("\r\n").count() == original.matches('\n').count() {
-                text.replace("\r\n", "\n").replace('\n', "\r\n")
-            } else {
-                text
+            let incoming = toml::to_string(&updates).map_err(|_| INVALID)?;
+            let merged = merge_toml_text(original, &incoming)?;
+            let comments = toml_comments(original);
+            if !keeps_comments(&comments, &merged) {
+                let updates = Document::Toml(updates);
+                let keys: Vec<_> = entries(&updates.projection()).0.into_keys().collect();
+                if keys.is_empty() {
+                    return Err(INVALID.into());
+                }
+                // Identify a responsible key only on loss. Each step compares the
+                // entire document and narrows the failing selection prefix.
+                let (mut kept, mut lost) = (0, keys.len());
+                while kept + 1 < lost {
+                    let middle = kept + (lost - kept) / 2;
+                    let prefix = keys[..middle].iter().cloned().collect();
+                    let patch = updates.select(&prefix, Platform::HERE, Platform::HERE)?;
+                    if keeps_comments(&comments, &merge_toml_text(original, &patch)?) {
+                        kept = middle;
+                    } else {
+                        lost = middle;
+                    }
+                }
+                return Err(MergeError::CommentLoss(keys[lost - 1].clone()));
             }
+            merged
         }
         _ => return Err(SELECTION.into()),
     };
     limit(result.len())?;
     check_config(provider, &result)?;
     Ok(result)
+}
+
+fn merge_toml_text(original: &str, selected: &str) -> Result<String, String> {
+    use toml_edit::visit_mut::VisitMut;
+    let mut target: DocumentMut = original.parse().map_err(|_| INVALID)?;
+    let mut incoming: DocumentMut = selected.parse().map_err(|_| INVALID)?;
+    PasteTables.visit_document_mut(&mut incoming);
+    merge_toml(target.as_table_mut(), incoming.as_table())?;
+    let text = target.to_string();
+    if original.contains("\r\n") && original.matches("\r\n").count() == original.matches('\n').count() {
+        Ok(text.replace("\r\n", "\n").replace('\n', "\r\n"))
+    } else {
+        Ok(text)
+    }
+}
+
+fn toml_comments(text: &str) -> std::collections::BTreeMap<&str, usize> {
+    use toml_parser::{lexer::TokenKind, Source};
+    let mut comments = std::collections::BTreeMap::new();
+    for token in Source::new(text).lex() {
+        if token.kind() == TokenKind::Comment {
+            let span = token.span();
+            *comments.entry(&text[span.start()..span.end()]).or_default() += 1;
+        }
+    }
+    comments
+}
+
+fn keeps_comments(before: &std::collections::BTreeMap<&str, usize>, after: &str) -> bool {
+    let after = toml_comments(after);
+    before.iter().all(|(comment, count)| after.get(comment).is_some_and(|after| after >= count))
 }
 
 // A position from the source document can move a new array entry ahead
@@ -309,43 +402,12 @@ impl toml_edit::visit_mut::VisitMut for PasteTables {
     }
 }
 
-fn toml_item<'a>(doc: &'a DocumentMut, key: &[String]) -> Option<&'a toml_edit::Item> {
-    let (top, rest) = key.split_first()?;
-    rest.iter().try_fold(doc.get(top)?, |item, part| item.get(part))
-}
-
-fn array_member_comments(item: &toml_edit::Item) -> bool {
-    use toml_edit::visit::{self, Visit};
-    #[derive(Default)]
-    struct Comments(bool);
-    impl<'doc> Visit<'doc> for Comments {
-        fn visit_table_like(&mut self, table: &'doc dyn toml_edit::TableLike) {
-            let comment = |decor: &toml_edit::Decor| {
-                [decor.prefix(), decor.suffix()].into_iter().flatten().any(|raw| raw.as_str().is_some_and(|s| s.contains('#')))
-            };
-            self.0 |= table.iter().any(|(name, item)| {
-                table.key(name).is_some_and(|key| comment(key.leaf_decor()) || comment(key.dotted_decor()))
-                    || item.as_value().is_some_and(|value| comment(value.decor()))
-            });
-            visit::visit_table_like(self, table);
-        }
-    }
-    item.as_array_of_tables().is_some_and(|array| {
-        let mut comments = Comments::default();
-        comments.visit_array_of_tables(array);
-        comments.0
-    })
-}
-
 fn merge_toml(target: &mut dyn toml_edit::TableLike, updates: &dyn toml_edit::TableLike) -> Result<(), String> {
     for (key, item) in updates.iter() {
         let Some(old) = target.get_mut(key) else {
             target.insert(key, item.clone());
             continue;
         };
-        if array_member_comments(old) {
-            return Err(ARRAY_COMMENTS.into());
-        }
         if let Some(table) = item.as_table_like() {
             merge_toml(old.as_table_like_mut().ok_or(SHAPE)?, table)?;
         } else if let Some(value) = old.as_value() {
@@ -426,6 +488,8 @@ mod tests {
                 json!({"action":"select","account":from_account,"revision":source_preview["revision"],
                 "keys":keys,"targetPlatform":Platform::HERE}),
             );
+            let current = route(false, json!({"action":"current","account":to_account,"revision":target_preview["revision"],"keys":keys}));
+            assert_eq!(current["rows"][0]["value"]["data"], "old");
             let transfer = Transfer {
                 account: to_account,
                 revision: target_preview["revision"].as_str().map(str::to_owned),
@@ -438,7 +502,7 @@ mod tests {
                 checked_patch(provider == Provider::Claude, &transfer.text, &transfer.keys, Platform::HERE, Platform::HERE, guest_source)
                     .unwrap();
             let view = reviewed.projection();
-            assert_eq!(reviewed.review_text(&key(&["model"]), &view["model"]), "\"new\"");
+            assert_eq!(reviewed.review_text(provider == Provider::Claude, &key(&["model"]), &view["model"]).text, "\"new\"");
             assert_eq!(std::fs::read_to_string(&destination).unwrap(), target);
             let written = route(false, json!({"action":"apply","transfer":transfer}));
             assert_eq!(written["status"], "saved");
@@ -513,12 +577,12 @@ mod tests {
         let before_row = preview(&before, Provider::Codex, false).unwrap()["rows"][0]["value"].clone();
         let after_row = preview(&after, Provider::Codex, false).unwrap()["rows"][0]["value"].clone();
         assert_eq!(before_row["data"], after_row["data"]);
-        assert_ne!(before_row["toml_value_hash"], after_row["toml_value_hash"]);
+        assert_ne!(before_row["toml"], after_row["toml"]);
         let original = Document::parse(false, "future='1979-05-27'").unwrap();
         let change = Document::parse(false, "future=1979-05-27").unwrap();
         let k = key(&["future"]);
-        assert_eq!(original.review_text(&k, &original.projection()["future"]), "\"1979-05-27\"");
-        assert_eq!(change.review_text(&k, &change.projection()["future"]), "1979-05-27");
+        assert_eq!(original.review_text(false, &k, &original.projection()["future"]).text, "\"1979-05-27\"");
+        assert_eq!(change.review_text(false, &k, &change.projection()["future"]).text, "1979-05-27");
     }
 
     #[test]
@@ -550,12 +614,65 @@ mod tests {
         for old in ["[[items]]\n# Keep this member\nname='old'\n", "[[items]]\nname='old' # Keep this member\n"] {
             let (_, target, file) = account(root.path(), Provider::Codex, "target", old);
             let view = preview(&target, Provider::Codex, false).unwrap();
-            assert_eq!(view["rows"][0]["array_comments"], true);
             let patch = Document::parse(false, "[[items]]\nname='new'").unwrap();
-            let error = apply_at(&target, Provider::Codex, patch, view["revision"].as_str(), |_| false).err();
-            assert_eq!(error.as_deref(), Some(ARRAY_COMMENTS));
+            let error = apply_at(&target, Provider::Codex, patch, view["revision"].as_str(), |_| false).unwrap();
+            assert!(matches!(error, ConfigWrite::CommentLoss { key: lost } if lost == key(&["items"])));
             assert_eq!(std::fs::read_to_string(file).unwrap(), old);
         }
+    }
+
+    #[test]
+    fn confirmation_reads_checked_destination_env_values_at_the_preview_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, target, file) =
+            account(root.path(), Provider::Claude, "target", r#"{"env":{"BASH_ENV":"./old.sh","OPENAI_API_KEY":"sk-fixture"}}"#);
+        let preview = preview(&target, Provider::Claude, false).unwrap();
+        assert!(preview["rows"][0]["value"].is_null());
+        let keys = BTreeSet::from([key(&["env", "BASH_ENV"]), key(&["env", "OPENAI_API_KEY"])]);
+        let current = inventory(&target, Provider::Claude, false, Some((&keys, preview["revision"].as_str()))).unwrap();
+        assert_eq!(current["rows"][0]["value"]["data"], "./old.sh");
+        assert!(current["rows"][1]["value"].is_null());
+        std::fs::write(&file, r#"{"env":{"BASH_ENV":"./changed.sh"}}"#).unwrap();
+        assert_eq!(inventory(&target, Provider::Claude, false, Some((&keys, preview["revision"].as_str()))).err().as_deref(), Some(STALE));
+    }
+
+    fn assert_comment_loss(original: &str, change: &str, expected: &[&str]) {
+        let old = Document::parse(false, original).unwrap();
+        let update = Document::parse(false, change).unwrap();
+        assert!(matches!(merge(Provider::Codex, original, old, update), Err(MergeError::CommentLoss(k)) if k == key(expected)));
+    }
+
+    #[test]
+    fn refuses_losing_a_nested_hook_array_header_comment() {
+        assert_comment_loss(
+            "[[hooks.Stop.hooks]] # Keep this header\ncommand = 'old'\n",
+            "[hooks.Stop]\nhooks = []\n",
+            &["hooks", "Stop", "hooks"],
+        );
+    }
+
+    #[test]
+    fn refuses_losing_an_array_members_detail_header_comment() {
+        assert_comment_loss("a=1\n[[items]]\n[items.detail] # Keep this detail\na=2\n", "a=4\n[[items]]\nnew=true\n", &["items"]);
+    }
+
+    #[test]
+    fn refuses_losing_a_shortened_array_members_duplicate_comment() {
+        assert_comment_loss("[[items]] # Keep both\na = 1\n[[items]] # Keep both\na = 2\n", "[[items]]\na = 3\n", &["items"]);
+    }
+
+    #[test]
+    fn refuses_losing_a_comment_in_an_ordinary_multiline_array() {
+        assert_comment_loss("a=1\nitems = [\n  'old', # Keep this element\n]\n# File footer\n", "a=4\nitems = ['new']\n", &["items"]);
+    }
+
+    #[test]
+    fn toml_comment_comparison_keeps_decor_and_ignores_hashes_in_strings() {
+        let original = "# Header\nitems = ['# A string'] # Inline\n# File footer\n";
+        let update = Document::parse(false, "items=['new']").unwrap();
+        let merged = merge(Provider::Codex, original, Document::parse(false, original).unwrap(), update).unwrap();
+        assert_eq!(toml_comments(original), toml_comments(&merged));
+        assert_eq!(toml_comments(original).len(), 3);
     }
 
     #[test]

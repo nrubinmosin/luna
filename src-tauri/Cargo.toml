@@ -61,6 +61,7 @@ hmac = "=0.12.1"
 httparse = "1.10.1"
 toml = "1"
 toml_edit = "0.25"
+toml_parser = "1"
 flate2 = "1"
 tar = "0.4"
 # A terminal emulator in memory, for showing an agent what its helper's

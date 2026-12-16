@@ -93,7 +93,7 @@ pub fn valid_paste_reply(action: &str, value: &Value) -> bool {
     };
     match action {
         "beforeLogin" | "afterLogin" => value.is_boolean(),
-        "preview" => Preview::deserialize(value).is_ok_and(|v| {
+        "preview" | "current" => Preview::deserialize(value).is_ok_and(|v| {
             v.revision.as_deref().is_none_or(hash)
                 && (v.rows.is_empty() || v.revision.is_some())
                 && valid_rows(v.rows.iter().map(|r| &r.key).collect())
@@ -102,7 +102,7 @@ pub fn valid_paste_reply(action: &str, value: &Value) -> bool {
                         !row.empty_table
                             && row.unavailable.is_none()
                             && bounded_value(&value.data)
-                            && value.toml_value_hash.as_deref().is_none_or(hash)
+                            && value.toml.as_ref().is_none_or(|text| text.len() <= 2 * MAX_VALUE)
                     })
                 })
         }),
@@ -111,6 +111,7 @@ pub fn valid_paste_reply(action: &str, value: &Value) -> bool {
                 hash(&revision) && durability_error.as_ref().is_none_or(|s| s.len() <= 4096)
             }
             Written::Conflict { revision } => revision.is_none(),
+            Written::CommentLoss { key } => valid_key(&key),
         }),
         _ => false,
     }
@@ -181,7 +182,7 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
                 })
         }),
         "account_settings_paste" => {
-            ["beforeLogin", "preview", "select", "apply"].into_iter().any(|action| valid_paste_reply(action, value))
+            ["beforeLogin", "preview", "current", "select", "apply"].into_iter().any(|action| valid_paste_reply(action, value))
         }
         "helper_settings" | "set_max_helpers" | "set_delegate_auto_compact_tokens" => typed::<settings::HelperSettings>(value),
         "agent_blocked_accounts" => typed::<Vec<String>>(value),
