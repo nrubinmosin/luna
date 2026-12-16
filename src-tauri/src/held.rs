@@ -339,6 +339,22 @@ impl Dir {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn private_child(&self, name: &str, make: bool) -> io::Result<Option<Dir>> {
+        one_name(name)?;
+        let Some(file) = sys::private_child(&self.file, name, make)? else { return Ok(None) };
+        let child = Dir { file };
+        if !self.same_mount(&child)? {
+            return Err(not_plain(name));
+        }
+        Ok(Some(child))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn modified(&self) -> io::Result<std::time::SystemTime> {
+        self.file.metadata()?.modified()
+    }
+
     pub(crate) fn entries(&self) -> io::Result<Vec<(String, EntryKind)>> {
         sys::entries(&self.file)
     }
@@ -1085,6 +1101,29 @@ mod sys {
 
     pub fn read_child(parent: &File, name: &str) -> io::Result<File> {
         open_dir_at(parent, &c(name)?)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn private_child(parent: &File, name: &str, make: bool) -> io::Result<Option<File>> {
+        let name = c(name)?;
+        // SAFETY: the live directory descriptor and a checked single name.
+        if make && unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+        let dir = match open_dir_at(parent, &name) {
+            Ok(dir) => dir,
+            Err(error) if !make && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let m = dir.metadata()?;
+        // SAFETY: geteuid has no preconditions.
+        if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 || crate::secret::has_unix_acl(&dir)? {
+            return Err(io::Error::other("The attachment directory is not private"));
+        }
+        Ok(Some(dir))
     }
 
     pub fn open_file(parent: &File, name: &str, access: super::FileAccess) -> io::Result<File> {

@@ -43,6 +43,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("resize_session", Lane::Send),
     ("kill_session", Lane::Call),
     ("delete_session", Lane::Call),
+    (luna_window::guest_attachment::COMMAND, Lane::Call),
     ("stop_all_sessions", Lane::Call),
     ("update_called_off", Lane::Call),
     ("orphan_sessions", Lane::Call),

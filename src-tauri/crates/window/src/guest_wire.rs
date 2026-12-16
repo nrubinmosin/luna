@@ -74,6 +74,7 @@ pub fn valid_reply(name: &str, value: &Value) -> bool {
     use crate::{accounts, dialogs, dto, library};
     use dialogs::{choice, helpers, rows};
     match name {
+        crate::guest_attachment::COMMAND => crate::guest_attachment::valid_reply(value),
         "ensure_claude_session" | "ensure_codex_session" => crate::term::valid_guest_attachment(value),
         "sessions_meta" => typed::<Vec<workspace::Look>>(value),
         "session_properties" => typed::<Option<dto::SessionProperties>>(value),
@@ -176,6 +177,7 @@ mod tests {
             crate::desktop::event::OPEN_CHAT,
             crate::desktop::event::UPDATE_PROGRESS,
             crate::status::event::POWER_STATE,
+            crate::guest_attachment::COMMAND,
         ] {
             assert!(!valid_event(name, &serde_json::json!({"id":"same","data":"test","offset":0}), 64));
         }

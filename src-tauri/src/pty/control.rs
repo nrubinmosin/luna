@@ -24,6 +24,15 @@ use std::sync::Arc;
 /// are. The page never sends it: xterm.js's replies take the keys' path as
 /// before.
 pub fn write_session(id: String, data: String, reply: Option<bool>) -> Result<(), String> {
+    write_for(id, data, reply, None)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn write_attachment_paste(id: String, generation: u64, data: String) -> Result<(), String> {
+    write_for(id, data, None, Some(generation))
+}
+
+fn write_for(id: String, data: String, reply: Option<bool>, generation: Option<u64>) -> Result<(), String> {
     let reply = reply == Some(true) && terminal_reply(&data);
     // A terminal query response is not a keystroke. A guest cannot send
     // input through a closing lease, even while another guest replies.
@@ -52,6 +61,9 @@ pub fn write_session(id: String, data: String, reply: Option<bool>) -> Result<()
     let state = manager();
     let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
     let s = sessions.get(&id).ok_or("no such session")?;
+    if generation.is_some_and(|g| g != s.generation || s.login_owner.is_some() || !s.alive.load(Ordering::SeqCst)) {
+        return Err("The attachment destination chat ended.".into());
+    }
     if reply {
         return s.input_tx.send(Input::Bytes(data.into_bytes()));
     }
@@ -1342,6 +1354,8 @@ impl PtyManager {
             crate::codex::session::release(&id);
 
             let _ = crate::media::clear_media(id.clone());
+            #[cfg(target_os = "linux")]
+            crate::guest_attachment::delete_chat(&id);
             for sub in ["hooks", "mcp"] {
                 let _ = std::fs::remove_file(crate::paths::data_dir().join(sub).join(format!("{}.json", crate::paths::id_file_name(&id))));
             }

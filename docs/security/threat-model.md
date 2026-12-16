@@ -235,11 +235,19 @@ B8 covers the receipt and confirmation checks.
 
 Each guest host adapter refuses local file reads, local openers,
 native pickers, app updates and power actions before calling a desktop
-handler. Guest output does not share the native output sinks. Explicit text
-paste is allowed, but file and image paste and file drops are unavailable.
+handler. Guest output does not share the native output sinks. The desktop
+starts a file or image transfer only after a person's paste or drop into a
+terminal pane. The window reads only the selected inputs and sends bytes over
+that pane's existing guest UI attachment.
 The host chooses this policy from the inspected attachment, not from an
 event or a path sent by the guest. An old NVIDIA sync offer cannot turn
 off the host's setting through a guest adapter.
+
+| STRIDE | Guest UI attachment threat | Status |
+| --- | --- | --- |
+| S, E, I | A guest initiates a desktop clipboard or file read | The terminal's local paste and drop handlers are the entry points. The command is Call-only and direction remains window to guest. It requires a matching guest UI hello, and the core refuses it on ordinary and shutdown-only connections. MCP has no such tool. A same-UID guest process able to claim the guest UI role can store its own bytes in its guest. It gains no desktop read. |
+| T, E | A reply inserts a false path or control sequence, or a stale action goes into a different chat | The window checks the request binding and every path against its expected chat, batch and sanitized filename. The core accepts single-component identifiers and checks the same PTY generation when it queues the paste. No filename can supply a terminal control character. Provider image recognition is the CLI's. Tests reject a forged path, a traversal name and an old generation. |
+| T, I, D | A path redirects writes, an upload fills storage or failed chunks leave partial files | The core uses held directories, refuses link and mount traversal and creates private directories and files. One chunk per window transfer is outstanding. Size, count, quota, concurrent transfers and lifetime are bounded. Ready requires every declared byte. Batches publish by rename, and cancel, disconnect, expiry and restart sweep staging. Active reservations are excluded from eviction. The same guest UID can modify or consume its own storage. Tests exercise linked and public folders, quota eviction, incomplete chunks, cancellation and relay EOF. |
 
 The host checks ownership against the registry and local engine before
 starting the relay. The guest hello's environment ID, revision, platform,

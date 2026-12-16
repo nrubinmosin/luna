@@ -396,22 +396,31 @@ foreground and background keep their colors.
 - **Paste:** Ctrl+V, Ctrl+Shift+V or Shift+Insert (Cmd+V on macOS). Text goes
   in as a paste the CLI can tell from typing, without the control characters
   it may hold (all but tabs and line breaks), so a pasted text never acts as
-  keys. What you type while a paste is on its way goes in after it. If the
+  keys. What you type while the clipboard is being read goes in after it. If the
   clipboard does not answer within 5 seconds the paste is dropped, the
   terminal says `[paste dropped: …]`, and what you typed goes on. While
   the terminal is coming back to a running chat it says
   `Reattaching to the session...` and takes no keys until it has caught up;
   if that takes too long, or output went missing on the way, it starts the
   chat over.
-- **Files:** files copied in Explorer and pasted, or dropped on a terminal from
+- **Files on This PC:** files copied in Explorer and pasted, or dropped on a terminal from
   outside the window, are typed in as their paths, each in quotes, the way
   the CLI attaches them. The paths point to the original files. A path with a
   control character in it (or, on Windows, a `"`) cannot be typed whole, and
   the files are not pasted.
-- **Images:** a screenshot or another picture on the clipboard, with no text
+- **Images on This PC:** a screenshot or another picture on the clipboard, with no text
   and no file beside it, presses the CLI's own image-paste key (Alt+V for
   Claude Code, Ctrl+V for Codex), which reads the clipboard itself; so does a
   paste when the window can read no clipboard format.
+- **Files and pictures in Docker chats:** paste a picture or copied files,
+  or drop files on the terminal. Luna copies the selected files into the
+  environment and pastes their guest paths. If the CLI recognizes a path
+  as an image, it attaches the picture. You can keep typing while the
+  transfer runs. Use **Cancel** to stop it. Switching panes or losing the
+  connection also cancels it. You can send up to 20 files at a time,
+  32 MiB each and 100 MiB total. Put folders in `projects` or clone them
+  there. Deleting the chat removes its copies. The environment keeps
+  up to 1 GiB of attachments and removes the oldest batches first.
 - **Scrolling:** the wheel, or Shift+PageUp and Shift+PageDown, go through the
   lines above the screen; typing goes back to the bottom. Where the CLI takes
   the mouse, the wheel is its.

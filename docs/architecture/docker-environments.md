@@ -581,6 +581,17 @@ the row. Window exit cannot interrupt this step. A cleanup error retains
 the row for retry. A crash before publishing the registry can leave a row
 whose local chat list is already gone.
 
+## Terminal attachments
+
+`guest_attachment` is a Call command on a matching guest UI connection.
+It checks the live PTY generation before opening or advancing a transfer.
+The guest stores chunks in a held private directory and publishes the
+completed batch with a directory rename. It checks the generation again
+when it queues the paste into the PTY. Cancellation, EOF or an expired
+transfer removes staging. Startup sweeps staging left by an interrupted
+core. The guest reserves space before writes and evicts completed batches
+oldest first under its 1 GiB quota. Chat deletion removes the chat's copies.
+
 ## Limits
 
 The legacy socket grants the guest real authority over Docker Desktop, including

@@ -283,6 +283,9 @@ pub enum TermDemo {
     Exited,
     /// The core being found: the pane waits and says so.
     Waiting,
+    AttachmentProgress,
+    AttachmentError,
+    AttachmentFolder,
 }
 
 impl Scene {
@@ -710,7 +713,13 @@ pub fn term_output(demo: TermDemo) -> String {
             s += "\x1b[2m─────────────────────────────────────────────────\x1b[0m\r\n";
             s += "  \x1b[2m? for shortcuts\x1b[0m\x1b[14;3H";
         }
-        TermDemo::Selection | TermDemo::Ime | TermDemo::Exited | TermDemo::Waiting => {
+        TermDemo::Selection
+        | TermDemo::Ime
+        | TermDemo::Exited
+        | TermDemo::Waiting
+        | TermDemo::AttachmentProgress
+        | TermDemo::AttachmentError
+        | TermDemo::AttachmentFolder => {
             s += "\x1b[1m> \x1b[0mwhat does the parser thread do?\r\n\r\n";
             s += "\x1b[38;2;217;119;87m⏺\x1b[0m It parses the session's output into the pane's grid, off the\r\n";
             s += "  window's thread, and wakes the pane once it has: the window\r\n";
@@ -888,6 +897,9 @@ pub fn scenes() -> Vec<Scene> {
             term("term-ime", TermDemo::Ime),
             term("term-exited", TermDemo::Exited),
             term("term-waiting", TermDemo::Waiting),
+            term("term-attachment-progress", TermDemo::AttachmentProgress),
+            term("term-attachment-error", TermDemo::AttachmentError),
+            term("term-attachment-folder", TermDemo::AttachmentFolder),
             chats("chats-1", chats_state(1, true)),
             chats("chats-targets", chats_state(1, true)),
             chats("chats-targets-three", compact_native()),

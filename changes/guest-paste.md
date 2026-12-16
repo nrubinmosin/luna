@@ -1,0 +1,3 @@
+Paste a screenshot or copied files into a Docker chat, or drop files on
+its terminal. Luna copies them into the environment and pastes their paths.
+The terminal shows transfer progress and lets you cancel.

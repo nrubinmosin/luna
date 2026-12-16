@@ -260,7 +260,7 @@ async fn show(scene: &Scene, opened: &Opened, scale: Option<u16>, cx: &mut Async
                 p.focus(window, cx);
                 p.replace_and_mark_text_in_range(None, "にほんご", Some(4..4), window, cx); // lang-check: allow
             }
-            _ => {}
+            _ => p.demo_attachment(demo, cx),
         });
         if demo == TermDemo::Exited {
             let exit = serde_json::json!({ "id": demo::session().id, "code": 0, "generation": 1 });

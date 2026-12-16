@@ -4180,6 +4180,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hmac",
  "httparse",
+ "image",
  "jiff",
  "libc",
  "log",
@@ -4243,6 +4244,7 @@ name = "luna-window"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "base64 0.23.1",
  "chrono",
  "futures",
  "gpui-base",
@@ -4251,10 +4253,12 @@ dependencies = [
  "gpui-pre-platform",
  "gpui-pre-windows",
  "image",
+ "libc",
  "log",
  "raw-window-handle",
  "serde",
  "serde_json",
+ "tempfile",
  "unicode-width",
  "windows 0.62.2",
 ]

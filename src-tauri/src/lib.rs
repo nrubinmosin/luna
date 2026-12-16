@@ -34,6 +34,8 @@ mod fake_cli;
 mod fingerprint;
 #[cfg(test)]
 mod golden;
+#[cfg(target_os = "linux")]
+mod guest_attachment;
 mod held;
 mod http;
 mod hub;

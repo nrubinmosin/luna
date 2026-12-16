@@ -17,7 +17,7 @@ compatibility. Luna keeps its service state in `paths::data_dir()`.
 | `desktop/notify.rs` | `show(Notice)`, `on_click(f)` |
 | `desktop/single.rs` | `claim(on_second) -> Claim` and the second launch's focus request |
 | `desktop/dialog.rs` | `folder`, `file` and their `_async` forms, `Ask` |
-| `desktop/clipboard.rs` | `read() -> Clip`, `write_text` |
+| `desktop/clipboard.rs` | `read() -> Clip`, `read_attachment() -> Clip`, `write_text` |
 | `desktop/window_state.rs` | `load`, `save`, `fit` |
 | `desktop/updater.rs` | `check`, `download`, `install`, `verify` |
 | `desktop/gsync.rs` | `ensure`, `turn_off`, `undo_from_args`: G-SYNC off for Luna's exe in NVIDIA's driver profiles |
@@ -124,7 +124,7 @@ nearest folder that is there; extensions are taken as `md`, `.md` or `*.md`.
 **Clipboard.** `read` returns what a paste would put in a terminal, the first
 of: files (CF_HDROP; Finder's file URLs, file reference URLs resolved through
 NSURL), text, an image. Text comes before an image because a spreadsheet's
-cells come with a picture of themselves. An image is never read: the window
+cells come with a picture of themselves. On This PC the window
 presses the CLI's image key for it (ADR-0030) and the CLI reads it, so `read`
 only asks whether one is on offer (`IsClipboardFormatAvailable` for CF_DIBV5,
 CF_DIB and the "PNG" a browser puts there; on macOS the pasteboard's types,
@@ -147,6 +147,13 @@ native host reads and writes in its place (native/desktop.rs `test_clip`),
 for a smoke run of the terminal; an image or nothing there reads as the text
 `[test clipboard: image key]`, since the CLI's real key would read the
 person's clipboard. That stand-in is compiled into the test build alone.
+
+An explicit paste into an environment terminal uses `read_attachment`.
+It reads the same formats in the same order and limits file selections
+to 20. A picture arrives as PNG. Windows accepts clipboard PNG or converts
+a DIB bitmap after releasing the clipboard. macOS accepts pasteboard PNG
+or converts TIFF. Clipboard access and conversion run off the UI thread.
+The test clipboard supplies a fixture PNG for an environment paste.
 
 **Window state.** `<data>/window-state.json` holds the window's normal
 bounds and whether it is maximized, in the coordinates the toolkit gives its

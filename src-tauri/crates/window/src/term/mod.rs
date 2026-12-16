@@ -40,6 +40,7 @@ mod element;
 mod io;
 #[cfg(test)]
 pub(crate) use io::HELD_GAP;
+mod attachment;
 mod keys;
 pub(crate) mod links;
 mod mouse;
@@ -312,6 +313,7 @@ pub struct TermPane {
     queue_full: bool,
     /// Counts the pastes asked, to match a clipboard read to its place.
     pastes: u64,
+    attachment: Option<attachment::Status>,
     selecting: bool,
     /// Buttons pressed while the program reports the mouse, by
     /// `button_index`, so overlapping presses release the right one.
@@ -413,6 +415,7 @@ impl TermPane {
             queue: VecDeque::new(),
             queue_full: false,
             pastes: 0,
+            attachment: None,
             selecting: false,
             pressed: [false; 3],
             last_cell: None,
@@ -456,6 +459,7 @@ impl TermPane {
         self.shown = false;
         self.attaching = None;
         self.queue.clear();
+        self.cancel_attachment();
         self.io.set_live(false);
         kill.then(|| std::mem::take(&mut self.login_starts))
     }
@@ -468,6 +472,7 @@ impl TermPane {
         }
         let now = Attachment::capture(&self.models.host);
         if self.scope.same_reader(&now) && !self.scope.same(&now) {
+            self.cancel_attachment();
             self.queue.clear();
             self.io.bind(now.clone());
             if self.login_scope.is_some() {
@@ -569,6 +574,7 @@ impl TermPane {
         if self.phase == Phase::Closing {
             return;
         }
+        self.cancel_attachment();
         self.scope = self.login_scope.as_ref().map(Attachment::refreshed_reader).unwrap_or_else(|| Attachment::capture(&self.models.host));
         if self.scope.ensure_current().is_err() {
             self.io.set_live(false);
@@ -781,6 +787,10 @@ impl TermPane {
     /// A pane waiting for its CLI or a connection resumes when visible.
     pub(crate) fn set_shown(&mut self, on: bool, cx: &mut Context<Self>) {
         self.shown = on;
+        if !on && self.scope.session_paths().is_guest() {
+            self.cancel_attachment();
+            self.queue.clear();
+        }
         if on {
             if self.phase == Phase::Waiting {
                 self.on_core(cx);
@@ -962,6 +972,7 @@ impl TermPane {
     /// Its own spawn exited: said in the pane, and the chat rests
     /// (`Workspace::on_exit`).
     fn exited(&mut self, cx: &mut Context<Self>) {
+        self.cancel_attachment();
         self.io.set_live(false);
         self.attaching = None;
         self.queue.clear();
@@ -1106,22 +1117,28 @@ impl TermPane {
     /// Input typed into the session: the view goes back to the bottom and a
     /// selection is dropped.
     fn type_in(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        {
-            let mut term = self.parser.term.lock();
-            if term.grid().display_offset() != 0 {
-                term.scroll_display(Scroll::Bottom);
-            }
-            term.selection = None;
-        }
+        self.follow_input();
         let sent = self.io.write(text);
         cx.notify();
         sent
+    }
+
+    fn follow_input(&self) {
+        let mut term = self.parser.term.lock();
+        if term.grid().display_offset() != 0 {
+            term.scroll_display(Scroll::Bottom);
+        }
+        term.selection = None;
     }
 
     /// Focus in and out, to a program that asked for them (mode 1004), each
     /// as a write of its own: the core tells such a write from a person's
     /// keys (docs/cli-compatibility.md, 2.1.325).
     fn report_focus(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if !focused && self.scope.session_paths().is_guest() {
+            self.cancel_attachment();
+            self.queue.clear();
+        }
         if self.mode().contains(TermMode::FOCUS_IN_OUT) {
             self.io.write(if focused { "\x1b[I" } else { "\x1b[O" });
         }
@@ -1240,14 +1257,29 @@ impl TermPane {
         if !self.enqueue(Queued::Paste(id, None), cx) {
             return;
         }
-        let read = self.models.host.read_clipboard();
+        let guest = self.scope.session_paths().is_guest();
+        let read = if guest && self.login_scope.is_none() {
+            self.models.host.read_attachment_clipboard()
+        } else {
+            self.models.host.read_clipboard()
+        };
         let timer = Box::pin(cx.background_executor().timer(CLIPBOARD_WAIT));
         cx.spawn(async move |this, cx| {
-            let clip = match futures::future::select(read, timer).await {
-                Either::Left((read, _)) => Some(read.inspect_err(|e| log::warn!("paste: {e}")).ok()),
-                Either::Right(_) => None,
+            let (clip, error) = match futures::future::select(read, timer).await {
+                Either::Left((Ok(clip), _)) => (Some(Some(clip)), None),
+                Either::Left((Err(error), _)) => (Some(None), Some(error)),
+                Either::Right(_) => (None, None),
             };
-            let _ = this.update(cx, |this, cx| this.pasted(id, clip, cx));
+            let _ = this.update(cx, |this, cx| {
+                if let Some(error) = error {
+                    if guest && this.queue.iter().any(|q| matches!(q, Queued::Paste(n, _) if *n == id)) {
+                        this.attachment_error(error, cx);
+                    } else {
+                        log::warn!("paste: {error}");
+                    }
+                }
+                this.pasted(id, clip, cx);
+            });
         })
         .detach();
     }
@@ -1274,11 +1306,19 @@ impl TermPane {
         }
         while self.queue.front().is_some_and(|q| !matches!(q, Queued::Paste(_, None))) {
             match self.queue.pop_front() {
-                Some(Queued::Paste(_, Some(Some(clip)))) => {
-                    if let Some(text) = self.clip_text(clip) {
-                        self.type_in(&text, cx);
+                Some(Queued::Paste(_, Some(Some(clip)))) => match clip {
+                    Clip::Files(paths) if self.scope.session_paths().is_guest() => {
+                        self.start_attachment(attachment::Source::Files(paths), cx);
                     }
-                }
+                    Clip::Png(png) if self.scope.session_paths().is_guest() => {
+                        self.start_attachment(attachment::Source::Picture(png), cx);
+                    }
+                    clip => {
+                        if let Some(text) = self.clip_text(clip) {
+                            self.type_in(&text, cx);
+                        }
+                    }
+                },
                 Some(Queued::Input(text)) => {
                     self.type_in(&text, cx);
                 }
@@ -1317,9 +1357,9 @@ impl TermPane {
     /// reading the clipboard.
     fn paste_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
         let target = self.models.host.session_paths();
-        if !target.is_guest()
-            && let Some(text) = paste::paths_text(paths, Quoting::for_target(target))
-        {
+        if target.is_guest() {
+            self.start_attachment(attachment::Source::Files(paths.to_vec()), cx);
+        } else if let Some(text) = paste::paths_text(paths, Quoting::for_target(target)) {
             let framed = self.paste_framed(&text);
             self.send_input(&framed, cx);
         }
@@ -1341,7 +1381,7 @@ impl TermPane {
     /// dragged over the pane and let go `inside` it are typed in.
     pub(crate) fn drag_released(&mut self, inside: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(paths) = self.dragging.take() else { return };
-        if inside && !self.models.host.session_paths().is_guest() && self.io.takes_input() {
+        if inside && self.io.takes_input() {
             self.focus(window, cx);
             self.paste_paths(&paths, cx);
         }
@@ -1694,6 +1734,7 @@ impl Render for TermPane {
         }
         let shell = self.models.shell.read(cx).palette();
         let palette = self.palette(cx);
+        let attachment = self.attachment_strip(cx);
         let strip = self.waiting(cx).map(|said| {
             div()
                 .id("term-waiting")
@@ -1793,6 +1834,13 @@ impl Render for TermPane {
             })
             .children(strip)
             .children(for_cli);
+        // The transfer buttons sit over the terminal without sending
+        // mouse presses into the CLI beneath them.
+        let terminal = if let Some(attachment) = attachment {
+            div().relative().size_full().child(terminal).child(attachment).into_any_element()
+        } else {
+            terminal.into_any_element()
+        };
         let overflow = match (self.phase, self.skills_unhidden) {
             (Phase::Live(_), 0) => None,
             (Phase::Live(_), 1) => Some("1 library skill visible (launch cap)".into()),
@@ -1814,7 +1862,7 @@ impl Render for TermPane {
             Some(notice) => {
                 div().size_full().flex().flex_col().child(notice).child(div().flex_1().min_h_0().child(terminal)).into_any_element()
             }
-            None => terminal.into_any_element(),
+            None => terminal,
         }
     }
 }

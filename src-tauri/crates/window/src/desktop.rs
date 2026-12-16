@@ -62,6 +62,10 @@ pub trait Desktop: Send + Sync + 'static {
     /// What a paste would put in a terminal.
     fn read_clipboard(&self) -> Pending<Clip>;
 
+    fn read_attachment_clipboard(&self) -> Pending<Clip> {
+        self.read_clipboard()
+    }
+
     /// Puts `text` on the clipboard in place of what was there.
     fn write_clipboard_text(&self, text: String) -> Pending<()>;
 
@@ -135,6 +139,8 @@ pub enum Clip {
     /// An image format is there, not read: the CLI reads it off the
     /// clipboard itself, at its image-paste key (so does a paste of `Empty`).
     Image,
+    /// PNG bytes read for an explicit paste into an environment terminal.
+    Png(Vec<u8>),
 }
 
 /// What to pick.

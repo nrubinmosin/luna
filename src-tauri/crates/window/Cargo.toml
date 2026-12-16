@@ -58,10 +58,14 @@ serde_json = "1"
 # the GPUI spike measured. Its own PTY and event loop are not used: a
 # session's PTY is the core's.
 alacritty_terminal = "=0.26.0"
+base64 = "0.23"
 # A composition's width in cells, for the IME's candidate window.
 unicode-width = "0.2"
 # The shots' PNGs (`shots` only); the version gpui already brings.
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # The virtual screen and the primary display's DPI, for off-screen bounds
 # (src/offscreen.rs), and which key is down for Ctrl+digit by the physical
@@ -74,6 +78,7 @@ gpui_windows = { package = "gpui-pre-windows", version = "=0.3.12" }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
+tempfile = "3"
 # TestAppContext, VisualTestContext and #[gpui::test].
 gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
 
