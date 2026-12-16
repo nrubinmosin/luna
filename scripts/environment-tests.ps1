@@ -492,7 +492,7 @@ function Invoke-Switch {
                 if ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', $path)) -cne $nonce) { throw 'A sentinel did not survive Refresh' }
             }
             if ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/git', 'rev-parse', 'HEAD')) -cne $repoHead) { throw 'Git HEAD did not survive Refresh' }
-            Record-Acceptance 'sameImageRefreshKeptBothVolumes'
+            Record-Acceptance 'sameImageRefreshKeptBothVolumes' @{ container = $after; image = $updateImageId }
             if ($Case -ceq 'EndToEnd') {
                 Record-Acceptance 'cleanReplacementAttachment'
                 Drive @('board-target this-pc')
@@ -676,8 +676,8 @@ function Invoke-Switch {
             try {
                 Assert-Engine
                 $fixtureImage = $imageId
-                if ($evidence.assertions.Contains('updatedWithSameVolumes')) {
-                    $receipt = $evidence.assertions['updatedWithSameVolumes']
+                $receipt = $evidence.assertions['sameImageRefreshKeptBothVolumes'] ?? $evidence.assertions['updatedWithSameVolumes']
+                if ($receipt) {
                     $id = $receipt.container
                     $fixtureImage = $receipt.image
                 }

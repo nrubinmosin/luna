@@ -512,10 +512,22 @@ function Assert-CorelessReplacement($Updated) {
 function Invoke-AcceptanceLifecycle([string[]]$Actions) {
     foreach ($action in $Actions) {
         $success = "drive: environment_$action succeeded"
+        $busy = "environment_${action}: another Docker environment operation is in progress"
         $before = @(Select-String -LiteralPath $log -SimpleMatch $success).Count
+        $observed = @{ busy = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count }
         Drive @("environment $action $name")
         Until "$action to complete successfully" {
-            @(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before
+            if (@(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before) { return $true }
+            $now = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count
+            if ($now -gt $observed.busy) {
+                # The guest monitor can briefly own the operation lock after
+                # replacement. Let the test window read the latest row again.
+                $observed.busy = $now
+                Drive @('panel close', 'panel settings')
+                Expect-Drive 'environment state' 'status: "(Running|Stopped)"' 30
+                Drive @("environment $action $name")
+            }
+            $false
         } 120
         $expected = if ($action -ceq 'start') { 'Running' } else { 'Stopped' }
         Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error None') 120
