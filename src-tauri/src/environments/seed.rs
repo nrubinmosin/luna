@@ -638,7 +638,7 @@ mod tests {
     fn seed_isolates_failed_accounts_before_restore_and_stores_a_private_snapshot() {
         use std::{fs, os::unix::fs::PermissionsExt};
         let root = tempfile::tempdir().unwrap();
-        let data = root.path().join("luna");
+        let data = root.path().join(".luna");
         let account = data.join("accounts/anthropic/one");
         let parent = root.path().join("anthropic/parent");
         fs::create_dir_all(&parent).unwrap();

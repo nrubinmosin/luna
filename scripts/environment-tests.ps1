@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('Provision', 'Image', 'Switch', 'Update', 'EndToEnd', 'ProviderProbe')][string]$Case,
     [switch]$Build,
     [switch]$BackgroundProbe,
+    [switch]$SkipApprovalTiming,
     [string]$WindowsExe = 'test-build/rm-luna-test.exe',
     [string]$LinuxCore = 'test-build/provision-artifacts/rm-luna-test-linux-x86_64',
     [string]$OpenSsl = 'openssl'
@@ -16,6 +17,7 @@ if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitec
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Use an ordinary Windows terminal' }
 if ($BackgroundProbe -and $Case -cne 'ProviderProbe') { throw '-BackgroundProbe requires ProviderProbe' }
+if ($SkipApprovalTiming -and $Case -cne 'EndToEnd') { throw '-SkipApprovalTiming requires EndToEnd' }
 $Sidecar = $true
 $version = 4
 if ($Build) {
@@ -292,7 +294,6 @@ function Invoke-Switch {
         $null = Assert-Container $id $entry.record.id 'container'
         $guestExe = "$root/.luna/luna"
         if ($Case -in 'EndToEnd', 'ProviderProbe') {
-            . "$PSScriptRoot/environment-acceptance.ps1"
             Assert-AcceptanceMount $entry
             Guest @('/usr/bin/touch', "$root/.luna/acceptance-fixture") | Out-Null
         }
@@ -696,6 +697,7 @@ $fixtureTag = $null
 $updateTag = $null
 $updateImageId = $null
 . "$PSScriptRoot/environment-cleanup.ps1"
+. "$PSScriptRoot/environment-acceptance.ps1"
 if ($Case -in 'Image', 'Update', 'EndToEnd') {
     . "$PSScriptRoot/env-image-verify.ps1"
 }
@@ -730,7 +732,7 @@ function Remove-AcceptanceWorkload([switch]$KeepReceipt) {
     $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $receipt) | ConvertFrom-Json
     $management = $evidence.assertions.settingsCreatedOwnedMounts
     if ($c.Id -cne $receipt -or $c.Config.Labels.$testLabel -cne $nonce -or $c.Config.Labels.$workloadOwner -cne $management.environment -or
-        $c.Config.Labels.'com.docker.compose.project' -cne $project -or $c.Image -cne $imageId -or $c.State.Running) {
+        $c.Config.Labels.'com.docker.compose.project' -cne $project -or $c.Image -cne $evidence.composeImage -or $c.State.Running) {
         throw "Compose workload identity changed or it is running ($receipt); left in place"
     }
     Assert-Engine
@@ -937,7 +939,6 @@ http:
     }
     if ((Driver @('status', $record.id)).welcome.sessions -ne 0) { throw 'The test guest unexpectedly has active sessions' }
 
-    . "$PSScriptRoot/environment-acceptance.ps1"
     Assert-AcceptanceMount (Checkpoint)
     $checkGuest = @(
         'test "$(id -u)" = 1000; test "$(id -g)" = 1000; test "$(id -G)" = 1000',

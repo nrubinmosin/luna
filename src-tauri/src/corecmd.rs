@@ -656,7 +656,7 @@ mod tests {
     #[test]
     fn a_listed_linux_folder_with_a_backslash_can_be_entered() {
         let root = std::env::temp_dir().join(format!("luna-folder-backslash-{}", crate::secret::random_hex(8)));
-        let folder = root.join(r"work/a\b");
+        let folder = root.join(r"projects/a\b");
         std::fs::create_dir_all(folder.join("nested")).unwrap();
         assert_eq!(folders::page(&root, "", None).unwrap()["entries"], json!([r"a\b"]));
         assert_eq!(folders::page(&root, folder.to_str().unwrap(), None).unwrap()["entries"], json!(["nested"]));

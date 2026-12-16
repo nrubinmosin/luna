@@ -166,6 +166,8 @@ container and an
 outside-work bind answered through `held-answer no`, `held-answer yes`
 and a real ten-minute timeout. Docker CLI stays connected across one
 minute before approval. It checks confinement, replacement, restart and resource removal.
+Use `-SkipApprovalTiming` for layout checks that still confirm approval
+and denial without waiting for the two timing assertions.
 
 The command works the same on Docker VMM and WSL 2. Run it again after
 switching backends for separate evidence. It does not change the backend or

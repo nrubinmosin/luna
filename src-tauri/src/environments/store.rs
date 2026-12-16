@@ -643,7 +643,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let store = Store::open(root).unwrap();
-        let mut entry = super::super::driver::tests::entry("work");
+        let mut entry = super::super::driver::test_creation_entry("work");
         let encode = |e: &Entry| serde_json::to_vec(&serde_json::json!({"schema":3,"flavor":FLAVOR,"entries":[e]})).unwrap();
         store.replace(REGISTRY, &encode(&entry)).unwrap();
         drop(store);

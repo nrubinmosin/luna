@@ -117,8 +117,7 @@ function Invoke-SidecarRequests {
         "http://docker/v1.45/containers/$id/json")
     if ($code -cne '404') { throw 'The guest could see its management container' }
     Record-Acceptance 'filteredSocket'
-    # Exercise both real clients. Alternate the ten-minute timeout between
-    # the fresh and migration runs. Only Luna's own window answers a hold.
+    # Exercise both real clients. Only Luna's own window answers a hold.
     $request = @'
 status=0
 if test "$4" = compose; then
@@ -164,7 +163,8 @@ printf '%s\n' "$status" > "$3.done"
         }
     }
     Record-Acceptance 'privateHomeMountsRefusedByDockerAndCompose'
-    foreach ($decision in 'no', 'yes', 'timeout') {
+    $decisions = if ($SkipApprovalTiming) { @('no', 'yes') } else { @('no', 'yes', 'timeout') }
+    foreach ($decision in $decisions) {
         $which = if ($decision -ceq 'yes') { 'cli' } elseif ($decision -ceq 'no') { 'compose' } else { $tool }
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $file = Invoke-BindProbe $which $decision '/tmp'
@@ -173,8 +173,10 @@ printf '%s\n' "$status" > "$3.done"
             foreach ($other in 'cli', 'compose') {
                 Confirm-BindOutcome (Invoke-BindProbe $other 'busy' '/tmp') 'Another question is open'
             }
-            Start-Sleep -Seconds 62
-            Expect-Drive 'dialogs' 'docker-held up'
+            if (!$SkipApprovalTiming) {
+                Start-Sleep -Seconds 62
+                Expect-Drive 'dialogs' 'docker-held up'
+            }
         }
         if ($decision -cne 'timeout') { Drive @("held-answer $decision") }
         $pattern = switch ($decision) {
@@ -370,9 +372,11 @@ function Require-AcceptanceComposeApproval($Chat) {
 }
 
 function Invoke-AcceptanceBind {
-    # The management image is already loaded by the signed descriptor. The
-    # workload uses that exact local image ID and does not pull or tag it.
-    $reference = $imageId
+    # The shared management image has reserved labels. Use an ordinary
+    # workload image already present in the engine, with pulls disabled.
+    $reference = 'alpine:3'
+    $evidence.composeImage = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', $reference)
+    if ($evidence.composeImage -cnotmatch '^sha256:[0-9a-f]{64}$') { throw 'No Alpine workload image ID' }
     $composeProject = "acceptance-$nonce"
     $manifest = @"
 name: $composeProject
