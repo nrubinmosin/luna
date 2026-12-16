@@ -886,7 +886,7 @@ fn requests(
         }
         match req.cmd.as_str() {
             luna_window::guest_attachment::COMMAND => {
-                let refused = || Err("Attachments require a guest UI connection.".into());
+                let refused = || Err(crate::corecmd::ATTACHMENT_NEEDS_GUEST_UI.into());
                 #[cfg(target_os = "linux")]
                 let result = attachments.as_ref().map_or_else(refused, |connection| connection.call(req.args));
                 #[cfg(not(target_os = "linux"))]

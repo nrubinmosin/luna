@@ -73,6 +73,7 @@ impl Connection {
         if crate::core_volume::root().is_none() {
             return Err("Attachments require an environment core.".into());
         }
+        let _maintenance = crate::environments::update::guest_command()?;
         let mut transfers = active();
         let request = match serde_json::from_value(args) {
             Ok(request) => request,
