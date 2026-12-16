@@ -154,7 +154,7 @@ python3 -m venv .venv
 .venv/bin/pip install --no-index luna_pip_smoke-1.0-py3-none-any.whl
 test "$(.venv/bin/luna-pip-smoke)" = ok
 pip install --user --no-index luna_pip_smoke-1.0-py3-none-any.whl
-uv tool install --offline --no-deps luna_uv_smoke-1.0-py3-none-any.whl
+uv tool install --offline --no-index luna_uv_smoke-1.0-py3-none-any.whl
 
 mkdir -p "$HOME/extra-node/bin"
 printf '#!/bin/sh\necho ok\n' > "$HOME/extra-node/bin/node"
