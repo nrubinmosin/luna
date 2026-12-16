@@ -462,6 +462,14 @@ mod tests {
         ("login", include_str!("testdata/codex-0.167.0-login-help.txt")),
         ("debug models", include_str!("testdata/codex-0.167.0-debug-models-help.txt")),
     ];
+    // 0.177.4 and 0.178.0 both mark -c deprecated but still accept it.
+    const CODEX_0_178_0_HELP: &[(&str, &str)] = &[
+        ("", include_str!("testdata/codex-0.178.0-help.txt")),
+        ("resume", include_str!("testdata/codex-0.178.0-resume-help.txt")),
+        ("app-server", include_str!("testdata/codex-0.178.0-app-server-help.txt")),
+        ("login", include_str!("testdata/codex-0.178.0-login-help.txt")),
+        ("debug models", include_str!("testdata/codex-0.178.0-debug-models-help.txt")),
+    ];
 
     #[test]
     fn a_file_flag_is_listed_beside_its_text_form() {
@@ -476,7 +484,12 @@ mod tests {
 
     #[test]
     fn the_checked_versions_list_every_flag_luna_passes() {
-        for (provider, helps) in [(Provider::Claude, CLAUDE_HELP), (Provider::Claude, CLAUDE_2_1_323_HELP), (Provider::Codex, CODEX_HELP)] {
+        for (provider, helps) in [
+            (Provider::Claude, CLAUDE_HELP),
+            (Provider::Claude, CLAUDE_2_1_323_HELP),
+            (Provider::Codex, CODEX_HELP),
+            (Provider::Codex, CODEX_0_178_0_HELP),
+        ] {
             for command in commands(provider) {
                 let help = helps.iter().find(|(p, _)| *p == command.path.join(" ")).map(|(_, h)| *h).expect("a fixture per command");
                 assert_eq!(missing(help, command), Vec::<&str>::new(), "{provider:?} {:?}", command.path);

@@ -1,0 +1,22 @@
+Render the raw model catalog as JSON
+
+Usage: codex debug models [OPTIONS]
+
+Options:
+      --bundled
+          Skip refresh and dump only the bundled catalog shipped with this binary
+
+  -c, --config <key=value>
+          Deprecated. Override a legacy configuration key.
+          
+          Prefer a dedicated flag or set the key in `config.toml`. Use dotted paths for nested keys.
+          Values are parsed as TOML or, if parsing fails, as literal strings.
+
+      --enable <FEATURE>
+          Enable a feature (repeatable)
+
+      --disable <FEATURE>
+          Disable a feature (repeatable)
+
+  -h, --help
+          Print help (see a summary with '-h')

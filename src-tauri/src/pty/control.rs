@@ -2622,6 +2622,36 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_scrolled_codex_draft_keeps_its_count_when_only_blank_lines_show() {
+        let id = "dr-codex-scrolled";
+        let terminal = notice_terminal(id, Provider::Codex, true);
+        let rule = "─".repeat(100);
+        for mark in ["»", "›"] {
+            for (row, arrow) in [(4, "↑"), (6, "↓")] {
+                terminal.show_output(&format!(
+                    "\x1b[2J\x1b[3;1H{rule}\x1b[4;1H\x1b[1m{mark}\x1b[m\x1b[{row};100H\x1b[2m{arrow}\x1b[m\x1b[7;1H{rule}\x1b[4;3H"
+                ));
+                assert_eq!(manager().composer(id), None);
+                assert!(!manager().can_type(id));
+                assert_eq!(manager().draft_count(id), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_blank_ultra_mark_never_clears_the_draft_count() {
+        let id = "dr-codex-ultra";
+        let terminal = notice_terminal(id, Provider::Codex, true);
+        terminal.show_output("\x1b[2J\x1b[4;1H\x1b[1m» \x1b[m\x1b[4;3H");
+        assert_eq!(manager().has_draft_at(id, 90_000), Some(true));
+        assert!(!manager().can_type(id));
+        assert_eq!(manager().draft_count(id), 1);
+        terminal.show_output("\x1b[2mAsk Codex to do anything\x1b[m\x1b[4;3H");
+        assert!(manager().can_type(id));
+        assert_eq!(manager().draft_count(id), 0);
+    }
+
+    #[test]
     fn a_readable_draft_still_holds_at_the_recheck() {
         let id = "dr-codex-typed";
         let terminal = notice_terminal(id, Provider::Codex, false);

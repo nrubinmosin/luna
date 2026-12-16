@@ -377,6 +377,7 @@ mod tests {
         assert!(codex_list_on(chat).is_none());
         let selecting = chat.replace("? for shortcuts", "ctrl+c copy · enter copy & follow · esc clear");
         assert!(codex_list_on(&selecting).is_none());
+        assert!(codex_list_on(&selecting.replace('›', "»")).is_none());
     }
 
     #[test]
