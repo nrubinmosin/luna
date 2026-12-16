@@ -389,8 +389,7 @@ services:
     cap_drop: [ALL]
     user: '1000:1000'
     labels:
-      ${workloadOwner}: $($entry.record.id)
-      ${testLabel}: $nonce
+      ${composeLabel}: $nonce
     entrypoint: [/bin/sh, -ec]
     command: ['cat /fixture/source /absolute/source > /fixture/result']
     volumes:

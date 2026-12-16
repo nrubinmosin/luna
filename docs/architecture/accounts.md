@@ -55,7 +55,7 @@ Each core lists, validates and changes its own accounts.
 Sign-in cleanup is keyed by target and login
 session ID, so another target can sign in to a same-named account while
 the first one closes. A Docker
-core uses `<volume>/luna/accounts` regardless of any saved native override.
+core uses `/home/agent/.luna/accounts` regardless of any saved native override.
 Direct absolute paths for an account still have to name an account listed
 under that core's root. The settings editor checks and formats text on that
 core, and sign-in is an ordinary PTY start on the same core. The two

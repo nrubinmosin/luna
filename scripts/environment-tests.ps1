@@ -54,6 +54,7 @@ $root = '/home/agent'
 $image = "env-luna:provision-$nonce$suffix"
 $testLabel = 'io.github.nrubinmosin.luna.provision-test'
 $workloadOwner = 'io.github.nrubinmosin.luna.workload'
+$composeLabel = 'luna.test.compose-run'
 $owner = 'io.github.nrubinmosin.luna.environment'
 $flavor = 'io.github.nrubinmosin.luna.flavor'
 $roleLabel = 'io.github.nrubinmosin.luna.role'
@@ -705,12 +706,12 @@ function Save-AcceptanceWorkloadReceipt([switch]$Required) {
     if (!$evidence.Contains('composeProject') -or $evidence.assertions.Contains('composeCreationReceipt')) { return }
     Assert-Engine
     $project = $evidence.composeProject
-    $filters = @('--filter', "label=$testLabel=$nonce", '--filter', "label=com.docker.compose.project=$project")
+    $filters = @('--filter', "label=$composeLabel=$nonce", '--filter', "label=com.docker.compose.project=$project")
     $until = [DateTimeOffset]::UtcNow.AddSeconds(1).ToUnixTimeSeconds()
     $raw = Docker-Checked (@('events', '--since', "$($evidence.composeSince)", '--until', "$until", '--filter', 'type=container',
         '--filter', 'event=create', '--format', '{{json .}}') + $filters) 10
     $receipts = @($raw -split "`n" | Where-Object { $_ } | ConvertFrom-Json | Where-Object {
-        $_.Actor.Attributes.$testLabel -ceq $nonce -and $_.Actor.Attributes.'com.docker.compose.project' -ceq $project
+        $_.Actor.Attributes.$composeLabel -ceq $nonce -and $_.Actor.Attributes.'com.docker.compose.project' -ceq $project
     } | ForEach-Object { $_.Actor.ID } | Sort-Object -Unique)
     $seen = Docker-Checked (@('container', 'ls', '-aq', '--no-trunc') + $filters)
     if (!$seen -and !$Required) { return }
@@ -731,7 +732,7 @@ function Remove-AcceptanceWorkload([switch]$KeepReceipt) {
     Assert-RemovalReceipt $receipt $seen
     $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $receipt) | ConvertFrom-Json
     $management = $evidence.assertions.settingsCreatedOwnedMounts
-    if ($c.Id -cne $receipt -or $c.Config.Labels.$testLabel -cne $nonce -or $c.Config.Labels.$workloadOwner -cne $management.environment -or
+    if ($c.Id -cne $receipt -or $c.Config.Labels.$composeLabel -cne $nonce -or $c.Config.Labels.$workloadOwner -cne $management.environment -or
         $c.Config.Labels.'com.docker.compose.project' -cne $project -or $c.Image -cne $evidence.composeImage -or $c.State.Running) {
         throw "Compose workload identity changed or it is running ($receipt); left in place"
     }
