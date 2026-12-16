@@ -485,9 +485,9 @@ pub struct Composer {
 
 /// The composer on a session's screen, read where the cursor is: both CLIs
 /// put the terminal's cursor at the caret. Its first row starts with the
-/// prompt mark — Claude Code's `❯` under a rule, Codex's `›`, which it draws
-/// dim on the prompts in the conversation and not on its composer — and it
-/// runs down to the rule under it, or the first blank row on older Codex.
+/// prompt mark — Claude Code's `❯` under a rule, Codex's `›` (`»` at Ultra),
+/// which it draws dim in the conversation. The frame or padding below
+/// the input separates it from the footer.
 /// None with the cursor hidden or anywhere else: a dialog, a picker, a mode
 /// with a mark of its own (`!`), a screen not drawn yet.
 #[cfg(test)]
@@ -502,15 +502,14 @@ fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
     if screen.hide_cursor() || (provider == Provider::Codex && modes.synchronized) {
         return None;
     }
-    let (cursor, _) = screen.cursor_position();
+    let (cursor, column) = screen.cursor_position();
     let first = |r: u16| screen.cell(r, 0).map_or("", |c| c.contents());
     let rule = |r: u16| first(r) == "─";
     let blank = |r: u16| (0..cols).all(|c| screen.cell(r, c).is_none_or(|x| x.contents().trim().is_empty()));
-    let mark = match provider {
-        Provider::Claude => "❯",
-        Provider::Codex => "›",
-    };
-    let top = (0..=cursor).rev().find(|&r| first(r) == mark)?;
+    let top = (0..=cursor).rev().find(|&r| match provider {
+        Provider::Claude => first(r) == "❯",
+        Provider::Codex => matches!(first(r), "›" | "»"),
+    })?;
     let end = match provider {
         Provider::Claude => {
             if top == 0 || !rule(top - 1) {
@@ -520,7 +519,8 @@ fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
             (top + 1..rows).find(|&r| rule(r)).unwrap_or(rows)
         }
         Provider::Codex => {
-            if screen.cell(top, 0).is_some_and(|c| c.dim()) {
+            let mark = screen.cell(top, 0)?;
+            if mark.dim() || (first(top) == "»" && !mark.bold()) {
                 return None;
             }
             // 0.177.4 frames the composer with rules. The footer follows
@@ -532,13 +532,40 @@ fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
                 run > 0 && cols - run <= 2 && (run..cols).all(|c| screen.cell(r, c).is_some_and(|x| x.contents().trim().is_empty()))
             };
             let framed = top > 0 && full_rule(top - 1);
-            let end = (top + 1..rows).find(|&r| rule(r) || (!framed && blank(r))).unwrap_or(rows);
-            // 0.177.4 runs even its ordinary prompt on the alternate
-            // screen. Require its complete frame there, never a lone mark.
-            if (screen.alternate_screen() || modes.alternate) && (!framed || end == rows || !full_rule(end)) {
-                return None;
+            let alternate = screen.alternate_screen() || modes.alternate;
+            if !framed && alternate {
+                // 0.178.0 can paint the composer instead of drawing rules.
+                // Its bold mark sits one row inside the block. Follow the
+                // fill down the left margin across blank lines in a draft.
+                if top == 0 || !mark.bold() || column < 2 || !blank(top - 1) {
+                    return None;
+                }
+                let bg = mark.bgcolor();
+                let end = if bg == vt100::Color::Default {
+                    // With 16 colors the padding is plain. A bare mark
+                    // without even the dim placeholder proves nothing.
+                    if !(2..cols).any(|c| screen.cell(top, c).is_some_and(|cell| !cell.contents().trim().is_empty())) {
+                        return None;
+                    }
+                    (top + 1..rows).find(|&r| rule(r) || blank(r))?
+                } else {
+                    let same = |r| screen.cell(r, 0).is_some_and(|cell| cell.bgcolor() == bg);
+                    if !same(top - 1) {
+                        return None;
+                    }
+                    (top + 1..rows).find(|&r| !same(r)).unwrap_or(rows) - 1
+                };
+                if end <= top || !blank(end) {
+                    return None;
+                }
+                end
+            } else {
+                let end = (top + 1..rows).find(|&r| rule(r) || (!framed && blank(r))).unwrap_or(rows);
+                if alternate && (end == rows || !full_rule(end)) {
+                    return None;
+                }
+                end
             }
-            end
         }
     };
     if cursor >= end {
@@ -1483,6 +1510,84 @@ mod tests {
         assert_eq!(read("\x1b[36;22m[Pasted Content 3500 chars]", (26, 30)).as_deref(), Some("[Pasted Content 3500 chars]"));
         assert_eq!(read("\x1b[mdraft191", (30, 3)), None);
         assert_eq!(read("\x1b[2mAsk Codex to do anything", (30, 21)), None, "Ctrl+R search has the cursor");
+    }
+
+    #[test]
+    fn codex_0178_reads_both_prompt_marks_with_and_without_rules() {
+        // ConPTY at 30 x 100, then 22 x 72. Low with TERM=xterm had
+        // blank padding. Ultra with xterm-256color had both rules.
+        for (mark, framed) in [("\x1b[1m›", false), ("\x1b[1;38;5;141m»", true)] {
+            for (rows, cols, top) in [(30, 100, 27), (22, 72, 18)] {
+                let rule = if framed { "─".repeat(cols as usize) } else { String::new() };
+                let read = |input: &str, cursor, hint| {
+                    let prompt = format!("{mark}\x1b[m {input}\x1b[m");
+                    let bytes = drawn(
+                        &[
+                            (1, 1, "\x1b[?1049h"),
+                            (top - 3, 3, "Local  \x1b[1mctrl+x b\x1b[22;2m cycle\x1b[m"),
+                            (top - 1, 1, &rule),
+                            (top, 1, &prompt),
+                            (top + 1, 1, &rule),
+                            (top + 2, 3, "GPT-6.3-Astra low · C:\\src"),
+                            (rows, 3, hint),
+                        ],
+                        cursor,
+                    );
+                    read_composer(&bytes, rows, cols, Provider::Codex).map(|c| c.text)
+                };
+                let empty = "\x1b[2mAsk Codex to do anything";
+                assert_eq!(read(empty, (top, 3), "← for agents · ? for shortcuts").as_deref(), Some(""));
+                assert_eq!(read("draft178", (top, 11), "").as_deref(), Some("draft178"));
+                let paste = "\x1b[36m[Pasted Content 3500 chars]";
+                assert_eq!(read(paste, (top, 30), "").as_deref(), Some("[Pasted Content 3500 chars]"));
+                assert_eq!(read(empty, (rows, 21), "\x1b[2mreverse-i-search: "), None);
+                assert_eq!(read(empty, (top + 2, 3), ""), None);
+            }
+        }
+    }
+
+    #[test]
+    fn codex_needs_more_than_a_mark_on_the_alternate_screen() {
+        let rule = "─".repeat(60);
+        let read = |above, prompt, below| {
+            let parts = [(1, 1, "\x1b[?1049h"), (4, 1, above), (5, 1, prompt), (6, 1, below)];
+            read_composer(&drawn(&parts, (5, 3)), 10, 60, Provider::Codex)
+        };
+        let empty = "\x1b[1m› \x1b[22;2mAsk Codex to do anything\x1b[m";
+        assert_eq!(read("", "\x1b[1m› ", ""), None);
+        assert_eq!(read("", "› draft", ""), None);
+        assert_eq!(read("", "\x1b[2m› history", ""), None);
+        assert_eq!(read("", empty, &rule), None);
+        assert_eq!(read(&rule, empty, ""), None);
+        assert_eq!(read("─ Worked for 1m ───", empty, ""), None);
+    }
+
+    #[test]
+    fn codex_0178_reads_the_padded_composer_through_blank_lines() {
+        let padding = format!("\x1b[48;5;237m{}\x1b[m", " ".repeat(72));
+        let read = |input: &str, cursor| {
+            let prompt = format!("\x1b[48;5;237;1m›\x1b[22m {input}\x1b[m");
+            let bytes = drawn(
+                &[
+                    (1, 1, "\x1b[?1049h"),
+                    (14, 3, "⚠ weekly limit: 14% left · /status"),
+                    (15, 1, &padding),
+                    (16, 1, &prompt),
+                    (17, 1, &padding),
+                    (18, 1, "\x1b[48;5;237m  second\x1b[m"),
+                    (19, 1, &padding),
+                    (20, 3, "GPT-6.3-Astra low · C:\\src"),
+                    (21, 3, "← for agents · ? for shortcuts"),
+                    (22, 3, "⚠ 1 warning · f2 to view"),
+                ],
+                cursor,
+            );
+            read_composer(&bytes, 22, 72, Provider::Codex).map(|c| c.text)
+        };
+        assert_eq!(read("first", (18, 9)).as_deref(), Some("first\n\nsecond"));
+        assert_eq!(read("", (16, 3)).as_deref(), Some("second"));
+        assert_eq!(read("first", (19, 3)), None);
+        assert_eq!(read("first", (20, 3)), None);
     }
 
     #[test]
