@@ -53,6 +53,8 @@ Luna is passed at every start ([What Luna passes at every start](#what-luna-pass
   exits with an error, the terminal stays so that what it said can be read,
   until you close it. Press **Shift+F6** to focus Close, then **Enter**, or
   click **×**. In the terminal, **Esc** goes to the CLI while it is running.
+  If you reopen sign-in while the last session is ending, the new window
+  opens with its frame focused while it waits.
   Closing the window ends the session. A Claude Code account whose login has run out
   (the server turned its refresh token down, and Luna or the CLI cleared its
   tokens) shows signed out with the same button, and helpers
