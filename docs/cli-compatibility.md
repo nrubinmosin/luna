@@ -22,7 +22,8 @@ and a one-time code during device sign-in. The probe checks both.
 ## Settings paste review
 
 The managed Windows Claude Code 2.1.348 executable contains the setting names
-`awsAuthRefresh`, `gcpAuthRefresh`, `enableAllProjectMcpServers`,
+`awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`,
+`otelHeadersHelper`, `fileSuggestion`, `enableAllProjectMcpServers`,
 `enabledPlugins`, `extraKnownMarketplaces` and `strictKnownMarketplaces`.
 Luna's inbound review also treats every Claude Code `env` entry as capable of
 changing execution or routing.

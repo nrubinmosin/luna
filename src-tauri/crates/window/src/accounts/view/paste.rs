@@ -511,6 +511,11 @@ impl Render for Paste {
         } else {
             ("Choose a source account".into(), self.groups(&p, cx))
         };
+        let scroll = match &self.review {
+            Some(review) if review.confirmation.is_some() => "paste-confirmation-scroll",
+            Some(_) => "paste-scroll",
+            None => "paste-sources-scroll",
+        };
         let mut body = div()
             .flex_1()
             .min_h_0()
@@ -519,7 +524,7 @@ impl Render for Paste {
             .gap(u(6.))
             .p(u(10.))
             .child(div().truncate().font_weight(FontWeight::BOLD).child(header))
-            .child(div().flex_1().min_h_0().flex().flex_col().child(ui::scroll("paste-scroll", &p, area)))
+            .child(div().flex_1().min_h_0().flex().flex_col().child(ui::scroll(scroll, &p, area)))
             .children(self.error.as_ref().map(|e| ui::alert(&p, Tone::Trouble, e.clone())));
         if let Some(review) = &self.review {
             let back = self.act(cx, |v, cx| {
@@ -536,7 +541,7 @@ impl Render for Paste {
             let apply = self.act(cx, Self::confirm);
             body = body.child(div().flex().justify_end().gap(u(8.)).child(ui::button("paste-back", &p, "Back", !self.saving, back)).child(
                 ui::primary(
-                    "paste-apply",
+                    if review.confirmation.is_some() { "paste-confirm-apply" } else { "paste-apply" },
                     &p,
                     if self.saving {
                         "Working..."

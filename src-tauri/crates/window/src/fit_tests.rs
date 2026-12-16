@@ -192,7 +192,7 @@ const OPENS: &[Opens] = &[
     popup("accounts-rules", "selectors-move", "selectors"),
     popup("accounts-paste-sources", "paste-source-0-1", "account-paste"),
     popup("accounts-paste-review", "paste-key-0", "account-paste"),
-    popup("accounts-paste-confirmation", "paste-apply", "account-paste"),
+    popup("accounts-paste-confirmation", "paste-confirm-apply", "account-paste"),
     popup("accounts-add", "accounts-create", "accounts"),
     popup("accounts-parent", "accounts-parent-claude-0", "accounts-parent-claude-list"),
     popup("accounts-rename", "accounts-rename-ok-0", "accounts"),
@@ -838,9 +838,20 @@ fn the_paste_review_scrolls_to_the_last_key_and_keeps_its_footer(cx: &mut TestAp
     let (_, vcx) = open(cx, &scene, at);
     let bounds = size(px(at.0), px(at.1));
     let footer = vcx.debug_bounds("paste-apply").unwrap();
-    assert!(vcx.debug_bounds("paste-key-3").is_some());
-    assert_eq!(out_of_reach(vcx, scene.name, &["paste-key-3"], bounds, Reach::Within("account-paste")), [],);
+    assert!(vcx.debug_bounds("paste-key-4").is_some());
+    assert_eq!(out_of_reach(vcx, scene.name, &["paste-key-4"], bounds, Reach::Within("account-paste")), [],);
     assert_eq!(vcx.debug_bounds("paste-apply"), Some(footer));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_paste_confirmation_button_fits_the_small_window(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene = demo::scenes().into_iter().find(|s| s.name == "accounts-paste-confirmation" && s.theme == ThemePref::Light).unwrap();
+    let at = *SIZES.last().unwrap();
+    let (_, vcx) = open(cx, &scene, at);
+    let bounds = size(px(at.0), px(at.1));
+    assert_eq!(out_of_reach(vcx, scene.name, &["paste-confirm-apply"], bounds, Reach::Within("account-paste")), []);
 }
 
 /// A frame with a Send button in it, for the check's own test: the frame on

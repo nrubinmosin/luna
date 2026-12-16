@@ -425,7 +425,9 @@ fn merge(provider: Provider, original: &str, target: Document, updates: Document
         }
         (Document::Toml(_), Document::Toml(updates)) => {
             let mut target: DocumentMut = original.parse().map_err(|_| INVALID)?;
-            let incoming: DocumentMut = toml::to_string(&updates).map_err(|_| INVALID)?.parse().map_err(|_| INVALID)?;
+            use toml_edit::visit_mut::VisitMut;
+            let mut incoming: DocumentMut = toml::to_string(&updates).map_err(|_| INVALID)?.parse().map_err(|_| INVALID)?;
+            PasteTables.visit_document_mut(&mut incoming);
             merge_toml(target.as_table_mut(), incoming.as_table())?;
             let text = target.to_string();
             if original.contains("\r\n") && original.matches("\r\n").count() == original.matches('\n').count() {
@@ -441,6 +443,17 @@ fn merge(provider: Provider, original: &str, target: Document, updates: Document
     Ok(result)
 }
 
+// A position from the source document can move a new array entry ahead
+// of the destination's existing headers. Use the destination's positions.
+struct PasteTables;
+
+impl toml_edit::visit_mut::VisitMut for PasteTables {
+    fn visit_table_mut(&mut self, table: &mut toml_edit::Table) {
+        table.set_position(None);
+        toml_edit::visit_mut::visit_table_mut(self, table);
+    }
+}
+
 fn merge_toml(target: &mut dyn toml_edit::TableLike, updates: &dyn toml_edit::TableLike) -> Result<(), String> {
     for (key, item) in updates.iter() {
         let Some(old) = target.get_mut(key) else {
@@ -449,10 +462,19 @@ fn merge_toml(target: &mut dyn toml_edit::TableLike, updates: &dyn toml_edit::Ta
         };
         if let Some(table) = item.as_table_like() {
             merge_toml(old.as_table_like_mut().ok_or(SHAPE)?, table)?;
+        } else if let Some(value) = old.as_value() {
+            // Keep an existing value in key/value form even if serialization
+            // of a selected array used the array-of-tables notation.
+            let mut next = item.clone().into_value().map_err(|_| SHAPE)?;
+            *next.decor_mut() = value.decor().clone();
+            *old = toml_edit::Item::Value(next);
         } else {
             let mut next = item.clone();
-            if let (Some(old), Some(next)) = (old.as_value(), next.as_value_mut()) {
-                *next.decor_mut() = old.decor().clone();
+            if let (Some(before), Some(after)) = (old.as_array_of_tables(), next.as_array_of_tables_mut()) {
+                for (before, after) in before.iter().zip(after.iter_mut()) {
+                    *after.decor_mut() = before.decor().clone();
+                    after.set_position(before.position());
+                }
             }
             *old = next;
         }
@@ -600,6 +622,29 @@ mod tests {
             assert!(result.contains(fragment), "{fragment:?}");
         }
         assert!(!result.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn paste_keeps_toml_array_key_comments_across_notations() {
+        let old = "# Header\nitems = [{ name = 'old' }] # inline\nkeep = true\n";
+        let patch = "[[items]]\nname = 'new'\n";
+        let source = Document::parse(Provider::Codex, patch).unwrap();
+        let original = Document::parse(Provider::Codex, old).unwrap();
+        let merged = merge(Provider::Codex, old, original, source).unwrap();
+        assert!(merged.starts_with("# Header\nitems = ["));
+        assert!(merged.contains("] # inline\nkeep = true\n"));
+        assert_eq!(merged.parse::<toml::Table>().unwrap()["items"].as_array().unwrap()[0]["name"].as_str(), Some("new"));
+
+        let old = "# Header\n[keep]\nflag = true\n[alsoKeep]\nflag = false\n[[items]] # inline\nname = 'old'\n";
+        let patch = "[[items]]\nname = 'first'\n[[items]]\nname = 'second'\n";
+        let source = Document::parse(Provider::Codex, patch).unwrap();
+        let original = Document::parse(Provider::Codex, old).unwrap();
+        let merged = merge(Provider::Codex, old, original, source).unwrap();
+        assert!(merged.starts_with("# Header\n[keep]\nflag = true\n"));
+        assert!(merged.contains("[[items]] # inline\n"));
+        let table = merged.parse::<toml::Table>().unwrap();
+        let names: Vec<_> = table["items"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["first", "second"]);
     }
 
     #[test]

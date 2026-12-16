@@ -253,7 +253,24 @@ fn redact(text: &str) -> String {
 }
 
 fn redact_word(word: &str, out: &mut String) {
-    const PREFIXES: &[&str] = &["sk-", "ghp_", "github_pat_", "glpat-", "xoxp-", "xoxb-", "xoxa-", "xoxr-", "xoxs-", "AKIA", "ASIA", "eyJ"];
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxp-",
+        "xoxb-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "AKIA",
+        "ASIA",
+        "eyJ",
+    ];
     if let Some(value) = word.strip_prefix("-u")
         && value.contains(':')
     {
@@ -327,7 +344,9 @@ fn redact_tokens(word: &str, out: &mut String, prefixes: &[&str]) {
 
 fn command_key(key: &str) -> bool {
     let key = folded(key);
-    ["command", "script", "helper", "refresh", "statusline", "notify", "executable"].iter().any(|hint| key.contains(hint))
+    ["command", "script", "helper", "refresh", "statusline", "notify", "executable", "credentialexport"]
+        .iter()
+        .any(|hint| key.contains(hint))
 }
 
 fn redact_value(key: Option<&str>, value: &Value) -> Value {
@@ -380,8 +399,7 @@ pub fn masked(path: &[String], value: &Value) -> String {
 pub fn reviewable(path: &[String], value: &Value) -> bool {
     let redacted = redact_value(display_key(path), value);
     redacted == *value
-        || strings(value, &|text| (text.contains(['`', '$', ';', '|', '\n', '\r', '<', '>']) || text.contains("&&")).then_some(()))
-            .is_none()
+        || strings(value, &|text| (text.contains(['`', '$', ';', '|', '&', '\n', '\r', '<', '>', '(', ')'])).then_some(())).is_none()
 }
 
 /// Unknown keys and unexpected types need review on the native side. Only
@@ -468,6 +486,9 @@ mod tests {
                 true,
                 &[
                     "awsAuthRefresh",
+                    "awsCredentialExport",
+                    "otelHeadersHelper",
+                    "fileSuggestion",
                     "gcpAuthRefresh",
                     "enableAllProjectMcpServers",
                     "enabledPlugins",
@@ -539,9 +560,13 @@ mod tests {
             assert!(safe.contains(visible));
         }
         assert!(!hidden(&key, &json!("task-worker")));
+        let export = ["awsCredentialExport".into()];
+        assert!(hidden(&export, &json!("./export-fixture")));
+        assert_eq!(masked(&export, &json!("./export-fixture")), "\"./export-fixture\"");
         let args = json!(["curl", "-u", "fixture:password", "https://example.test"]);
         assert!(hidden(&key, &args) && !masked(&key, &args).contains("fixture:password"));
         assert!(!reviewable(&key, &json!("curl -u fixture:$(format-fixture) https://example.test")));
+        assert!(!reviewable(&key, &json!("curl -u fixture:secret&run-fixture")));
 
         assert_ne!(key_label(&["a.b".into()]), key_label(&["a".into(), "b".into()]));
         assert_eq!(visible("a\u{202e}\u{2067}\u{1b}b"), "a\\u{202e}\\u{2067}\\u{1b}b");
