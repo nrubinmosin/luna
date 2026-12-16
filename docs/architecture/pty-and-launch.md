@@ -439,7 +439,9 @@ configuration writes.
   show a lone `›` with the first blank row ending the input. On the
   alternate screen, and for Ultra's bold `»` on either screen, Luna
   requires two rules (each may leave up to two blank cells at the right
-  edge) or blank padding above and below a bold prompt.
+  edge) or blank padding above and below a bold prompt. Inside the
+  rules, a dim `↑` on the first input row or `↓` on the last means
+  part of the draft is hidden. Luna holds delivery in either case.
   In a padded composer the cursor must be in column 3 or later.
   A background fill identifies the block across blank input lines.
   With plain padding the first blank row ends the input. An empty

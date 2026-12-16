@@ -561,6 +561,13 @@ fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
                 if strict && (end == rows || !full_rule(end)) {
                     return None;
                 }
+                // Codex marks hidden lines at the top and bottom of the
+                // input. Dropping these dim cells could leave a blank draft.
+                let indicator =
+                    |row, arrow: &str| (2..cols).filter_map(|c| screen.cell(row, c)).any(|cell| cell.dim() && cell.contents() == arrow);
+                if framed && (indicator(top, "↑") || indicator(end - 1, "↓")) {
+                    return None;
+                }
                 end
             }
         }
@@ -1528,7 +1535,7 @@ mod tests {
     fn codex_0178_reads_both_prompt_marks_with_and_without_rules() {
         // ConPTY at 30 x 100, then 22 x 72. Low with TERM=xterm had
         // blank padding. Ultra with xterm-256color had both rules.
-        for (mark, framed) in [("\x1b[1m›", false), ("\x1b[1;38;5;141m»", true)] {
+        for (mark, framed) in [("\x1b[1m›", false), ("\x1b[1m›", true), ("\x1b[1;38;5;141m»", true)] {
             for (rows, cols, top) in [(30, 100, 27), (22, 72, 18)] {
                 let rule = if framed { "─".repeat(cols as usize) } else { String::new() };
                 let read = |input: &str, cursor, hint| {
@@ -1549,6 +1556,9 @@ mod tests {
                 };
                 let empty = "\x1b[2mAsk Codex to do anything";
                 assert_eq!(read(empty, (top, 3), "← for agents · ? for shortcuts").as_deref(), Some(""));
+                assert_eq!(read("\x1b[2m↑", (top, 3), ""), None);
+                assert_eq!(read("\x1b[2m↓", (top, 3), ""), None);
+                assert_eq!(read("↑↓", (top, 5), "").as_deref(), Some("↑↓"));
                 assert_eq!(read("draft178", (top, 11), "").as_deref(), Some("draft178"));
                 let paste = "\x1b[36m[Pasted Content 3500 chars]";
                 assert_eq!(read(paste, (top, 30), "").as_deref(), Some("[Pasted Content 3500 chars]"));
