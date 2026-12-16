@@ -1306,7 +1306,7 @@ fn sidebar_folder_actions_stay_with_their_group_and_wait_for_its_link(cx: &mut T
     d.click(plus);
     let Some(Dialog::NewChat(dialog)) = d.dialog() else { panic!("missing folder dialog") };
     assert_eq!(d.state().focus_target(), Some(crate::identity::Target::ThisPc));
-    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
     assert!(dialog.read_with(d.cx, |v, cx| v.accounts(cx).is_empty()));
 }
 
@@ -1632,7 +1632,7 @@ fn quick_chat_uses_the_focused_copy_of_a_colliding_id_and_remembers_its_target(c
     d.cx.update(|window, cx| crate::focus_target(models.clone(), Some("c-parser"), window, cx));
     d.settle();
     let dialog = d.new_chat();
-    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
     d.escape();
     d.cx.dispatch_action(crate::keys::QuickChat);
     d.settle();
