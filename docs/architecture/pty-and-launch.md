@@ -433,14 +433,21 @@ configuration writes.
   `-c tui.terminal_title=["thread-id"]` and reads OSC 0/2 off the output
   ([providers](providers.md#reading-a-codex-session)).
 - The composer and draft are read off the screen (`pty::read_composer`): the
-  cursor stands at the caret in both CLIs. Claude Code's `❯` and Codex's
-  `›` sit between rules. Older Codex draws a blank row below the composer
-  instead. Codex requires a visible cursor in the composer outside
-  synchronized output (`?2026`). On the alternate screen even an ordinary
-  Codex prompt needs both rules to identify it. Each rule may leave up to
-  two blank cells at the right edge. The mode scanner
-  follows the same bytes as the emulator so a partial repaint cannot clear
-  a draft.
+  cursor stands at the caret in both CLIs. Claude Code's `❯` sits under
+  a rule. Codex requires a visible cursor in the composer outside
+  synchronized output (`?2026`). Older Codex on the primary screen can
+  show a lone `›` with the first blank row ending the input. On the
+  alternate screen, and for Ultra's bold `»` on either screen, Luna
+  requires two rules (each may leave up to two blank cells at the right
+  edge) or blank padding above and below a bold prompt. Inside the
+  rules, a dim `↑` on the first input row or `↓` on the last means
+  part of the draft is hidden. Luna holds delivery in either case.
+  In a padded composer the cursor must be in column 3 or later.
+  A background fill identifies the block across blank input lines.
+  With plain padding the first blank row ends the input. An empty
+  padded prompt requires the dim `Ask Codex to do anything` placeholder
+  and the cursor in column 3 on that row. The mode scanner follows the
+  same bytes as the emulator so a partial repaint cannot clear a draft.
 
 ## Invariants
 

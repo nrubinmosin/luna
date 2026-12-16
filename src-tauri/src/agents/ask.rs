@@ -419,9 +419,10 @@ pub(super) fn codex_list_on(screen: &str) -> Option<Ask> {
     let mut found: Vec<(usize, bool, String)> = Vec::new();
     let mut first = None;
     for i in (foot.saturating_sub(30)..foot).rev() {
-        // The composer's `›` below a numbered list: the conversation, with a
-        // footer of its own (a selection's "enter copy · esc clear").
-        if lines[i].starts_with('›') && numbered(lines[i]).is_none() {
+        // A composer below a numbered list belongs to the conversation,
+        // even with a selection's "enter copy · esc clear" footer. Only
+        // the single chevron can also mark the selected option.
+        if lines[i].starts_with('»') || (lines[i].starts_with('›') && numbered(lines[i]).is_none()) {
             return None;
         }
         if let Some(o) = numbered(lines[i]) {
