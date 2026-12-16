@@ -717,7 +717,7 @@ fn demo_scenes_do_not_render_docker_engine_paths() {
             NoopTextSystem.rasterize_glyph(params, bounds)
         }
         fn layout_line(&self, text: &str, size: Pixels, runs: &[FontRun]) -> LineLayout {
-            if text.contains("/var/lib/docker/volumes/") {
+            if text.contains("/var/lib/docker") {
                 *self.engine_path.lock().unwrap() = Some(text.into());
             }
             NoopTextSystem.layout_line(text, size, runs)
