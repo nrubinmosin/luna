@@ -329,13 +329,14 @@ impl Sidebar {
             Line::Rule,
             item(RowAction::Delete),
         ];
+        let width = u(208.);
         div()
             .absolute()
             .top_0()
             .left_0()
             .child(
                 deferred(anchored().position(menu_at.at).snap_to_window_with_margin(u(4.)).child(
-                    menu("sidebar-menu", p, u(184.), lines).on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    menu("sidebar-menu", p, width, lines).w(width).on_mouse_down_out(cx.listener(|this, _, window, cx| {
                         this.close_menu(window, cx);
                     })),
                 ))
