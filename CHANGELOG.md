@@ -8,6 +8,71 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-16
+
+Docker environments arrive: run Claude Code and Codex chats inside Linux
+containers on Docker Desktop, side by side with chats on This PC in one
+window. Codex 0.178.0's prompt is recognized again, and messages to Codex
+chats no longer wait behind a draft that is not there.
+
+### Added
+
+- **Docker environments.** On Windows with Docker Desktop (VMM or WSL 2),
+  create an environment in **Settings → Environments**. Each one runs its
+  own Luna core in a container, with its own accounts, chats and work
+  folder on Docker volumes. Luna connects to every running environment at
+  start; start a stopped one from Settings, the sidebar or **New chat**.
+  Settings offers a newer environment image when one is published and
+  keeps the volumes and work when you update.
+- Show chats from This PC and Docker environments side by side on one
+  board. Each pane shows its target. New chat and Accounts follow the
+  focused pane. Waiting and Ctrl+Shift+W cover all connected targets.
+- Choose where to run a chat in **New chat**, with that target's own
+  accounts, folders and models.
+- Choose a connected target in Accounts to manage its sign-ins, limits
+  and files. In an environment, Codex signs in with a link and a one-time
+  code you open in your computer's browser. Before a rename, review the
+  shared rules that use either name.
+- Environments receive Luna's settings and the Claude Code and Codex
+  settings parents from This PC. Settings shows which accounts are
+  waiting, which failed and which options Luna skipped.
+- Each environment has its own Library copy that agents there may edit.
+  Review incoming changes on This PC and accept or reject each item; only
+  your click accepts an edit, and Luna keeps the losing side of a conflict.
+
+### Changed
+
+- The sidebar groups chats by target and folder. Fold each target, see
+  its connection and usage warnings, or start a stopped environment.
+- Notifications and Docker questions name their target.
+- Work in an environment keeps the PC awake and delays scheduled power
+  actions. Tray Quit ends sessions in connected environments too and
+  leaves the containers running.
+- Codex chats and helpers trust new and edited project hooks on start and
+  resume in trusted folders. Turn off **Trust hooks in trusted Codex
+  folders** under **Settings → Agents** to review them again.
+
+### Fixed
+
+- Luna recognizes the Codex 0.178.0 prompt at Ultra effort and when Codex
+  hides the lines around it. Messages and notices reach an empty prompt and
+  still wait while you have a draft.
+- Luna no longer holds back messages and helper reports after mistaking
+  the footer below an empty Codex 0.177.4 prompt for a draft.
+- On Windows, desktop apps started by a chat or helper no longer keep the
+  PC awake or delay shutdown once the work ends.
+- When a pane reconnects to a running chat, you can scroll back through
+  earlier output Luna still holds.
+
+### Security
+
+- Sessions in an environment reach Docker only through Luna's filtering
+  proxy. Binds outside the work tree, privileged or host options and host
+  networking wait for your answer in Luna for up to ten minutes; other
+  projects' containers and images are refused.
+- Project files live on a separate volume from Luna's account data, so a
+  work bind cannot reach signed-in accounts.
+
 ## [0.27.1] - 2026-12-14
 
 Isolated Codex chats under a trusted root stop asking to review project
@@ -2537,7 +2602,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.27.1...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.28.0...HEAD
+[0.28.0]: https://github.com/nrubinmosin/luna/compare/v0.27.1...v0.28.0
 [0.27.1]: https://github.com/nrubinmosin/luna/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/nrubinmosin/luna/compare/v0.26.2...v0.27.0
 [0.26.2]: https://github.com/nrubinmosin/luna/compare/v0.26.1...v0.26.2
