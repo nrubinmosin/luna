@@ -417,7 +417,7 @@ pub fn dispatch_as(
             }
         }
         "account_settings_paste" => {
-            let request = serde_json::from_value(args).map_err(|_| "Invalid settings paste request.")?;
+            let request = serde_json::from_value(args).map_err(|_| "bad arguments: invalid settings paste request")?;
             account_settings::paste::command(request)
         }
         "read_account_config" => {
