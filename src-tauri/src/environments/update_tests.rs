@@ -224,6 +224,8 @@ impl Fixture {
                         c["Config"]["Labels"] = json!({});
                     } else if r.fault == Fault::WrongCandidateLayout {
                         c["Config"]["Labels"][LAYOUT_LABEL] = json!("3");
+                    } else if legacy {
+                        c["Config"]["Labels"].as_object_mut().unwrap().remove(LAYOUT_LABEL);
                     }
                     output(c)
                 }
@@ -1388,16 +1390,18 @@ fn removal_journal(f: &Fixture) {
 
 #[test]
 fn forget_after_journal_keeps_a_replacement_data_volume_and_docker_resources() {
-    let f = Fixture::new(Fault::ChangedVolume);
-    f.runtime.lock().unwrap().old = Some(false);
-    removal_journal(&f);
-    let saved = f.saved();
-    let status = lifecycle::status(&Some(Engine::new(&f.driver.docker).unwrap()), &saved, true);
-    assert!(!status.1 && status.2);
-    assert!(f.act(Action::Remove).is_err());
-    f.act(Action::Forget).unwrap();
-    assert!(f.actions().is_empty());
-    assert!(f.runtime.lock().unwrap().volume);
-    assert!(f.proxy.lock().unwrap().has_projects(&saved));
-    assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+    for original in [Some(false), None] {
+        let f = Fixture::new(Fault::ChangedVolume);
+        f.runtime.lock().unwrap().old = original;
+        removal_journal(&f);
+        let saved = f.saved();
+        let status = lifecycle::status(&Some(Engine::new(&f.driver.docker).unwrap()), &saved, true);
+        assert!(!status.1 && status.2);
+        assert!(f.act(Action::Remove).is_err());
+        f.act(Action::Forget).unwrap();
+        assert!(f.actions().is_empty());
+        assert!(f.runtime.lock().unwrap().volume);
+        assert!(f.proxy.lock().unwrap().has_projects(&saved));
+        assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+    }
 }
