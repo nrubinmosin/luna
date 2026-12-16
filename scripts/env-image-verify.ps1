@@ -100,13 +100,26 @@ function Get-EnvImageReleaseArgs([string]$Tag, [string]$Asset) {
         '--notes', 'Signed Luna environment image descriptor. This is not a Luna app release.')
 }
 
-function Test-EnvImageRecipe([string]$Reference, [string]$Container) {
+function Save-EnvImageTestNode([string]$Path) {
+    # This second release is a fixture for mise, outside the image being tested.
+    $version = 'v22.24.0'
+    $archive = "node-$version-linux-x64.tar.xz"
+    Invoke-WebRequest "https://nodejs.org/dist/$version/$archive" -OutFile $Path -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 120
+    if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ine 'd97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2') {
+        throw 'The Node version fixture has an unexpected SHA-256'
+    }
+    $version
+}
+
+function Test-EnvImageRecipe([string]$Reference, [string]$Container, [string]$Scratch) {
     $volumes = @()
     $id = $null
     $fixture = Join-Path $PSScriptRoot 'env-image-tools.test.sh'
+    $node = Join-Path $Scratch "$Container-node.tar.xz"
     $common = @('--pull', 'never', '--platform', $EnvImagePlatform, '--network', 'none',
         '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges=true', '--cpus', '4')
     try {
+        $selectedVersion = Save-EnvImageTestNode $node
         foreach ($suffix in 'home', 'projects') {
             # Use Docker's generated names so cleanup cannot hit another run.
             $volume = docker volume create
@@ -124,18 +137,23 @@ function Test-EnvImageRecipe([string]$Reference, [string]$Container) {
             $id = docker container create --name $Container @common --tmpfs /tmp:exec --workdir /home/agent/projects `
                 --mount "type=volume,source=$($volumes[0]),target=/home/agent,volume-nocopy" `
                 --mount "type=volume,source=$($volumes[1]),target=/home/agent/projects,volume-nocopy" `
-                --mount "type=bind,source=$fixture,target=/tools-test.sh,readonly" $Reference
+                --mount "type=bind,source=$fixture,target=/tools-test.sh,readonly" `
+                --mount "type=bind,source=$node,target=/tools-node.tar.xz,readonly" $Reference
             if ($LASTEXITCODE -or $id -cnotmatch '^[a-f0-9]{64}$') { throw 'Could not create the recipe test container' }
             docker container start $id | Out-Null
             if ($LASTEXITCODE) { throw 'Could not start the recipe test container' }
-            docker exec -u agent $id /bin/sh /tools-test.sh $phase
+            docker exec -u agent $id /bin/sh /tools-test.sh $phase /tools-node.tar.xz
             if ($LASTEXITCODE) { throw "The environment tool test failed ($phase)" }
             foreach ($mode in '-c', '-lc', '-ic', '-lic') {
                 docker exec -u agent $id /bin/bash $mode 'exec /bin/sh /tools-test.sh path'
                 if ($LASTEXITCODE) { throw "The environment PATH test failed (bash $mode)" }
             }
-            docker exec -u agent $id node --version
-            if ($LASTEXITCODE) { throw 'The environment PATH test failed (direct exec)' }
+            $bundled = docker exec -u agent $id /opt/node/bin/node --version
+            if ($LASTEXITCODE -or $bundled -ceq $selectedVersion) { throw 'Expected two distinct Node versions' }
+            $outside = docker exec -u agent $id node --version
+            if ($LASTEXITCODE -or $outside -cne $bundled) { throw 'Direct exec did not use bundled Node outside the project' }
+            $inside = docker exec -u agent -w /home/agent/projects/luna-tools-node $id node --version
+            if ($LASTEXITCODE -or $inside -cne $selectedVersion) { throw 'Direct exec did not use the project Node version' }
             docker container rm -f $id | Out-Null
             if ($LASTEXITCODE) { throw 'Could not remove the recipe test container' }
             $id = $null
@@ -143,5 +161,6 @@ function Test-EnvImageRecipe([string]$Reference, [string]$Container) {
     } finally {
         if ($id -cmatch '^[a-f0-9]{64}$') { docker container rm -f $id | Out-Null }
         foreach ($volume in $volumes) { docker volume rm $volume | Out-Null }
+        Remove-Item -LiteralPath $node -ErrorAction SilentlyContinue
     }
 }

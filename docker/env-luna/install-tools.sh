@@ -28,7 +28,6 @@ fetch "https://github.com/pnpm/pnpm/releases/download/v$pnpm/pnpm-linux-x64.tar.
     a53b536f534d100d1b1d7e7409495910bd52b2014a73156ae1dd463db8b61eaf
 mkdir -p /opt/pnpm
 tar -xzf pnpm.tar.gz --no-same-owner -C /opt/pnpm
-ln -s /opt/pnpm/pnpm /usr/local/bin/pnpm
 fetch "https://raw.githubusercontent.com/pnpm/pnpm/v$pnpm/LICENSE" pnpm-LICENSE \
     4b8e2a57502758b2d034ece9cabf19dd098c5609003ed8dbdafd085274f25bd9
 install -D -m 644 pnpm-LICENSE /usr/local/share/doc/pnpm/LICENSE
@@ -71,7 +70,8 @@ uv=0.13.16
 fetch "https://github.com/astral-sh/uv/releases/download/$uv/uv-x86_64-unknown-linux-gnu.tar.gz" uv.tar.gz \
     26978cb79bfc8ce241cbe9d991003bd83a261c4e585d54c8a02901ee4783f806
 tar -xzf uv.tar.gz --no-same-owner
-install -m 755 uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx /usr/local/bin/
+mkdir -p /opt/uv/bin
+install -m 755 uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx /opt/uv/bin/
 fetch "https://raw.githubusercontent.com/astral-sh/uv/$uv/LICENSE-APACHE" LICENSE-APACHE \
     c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4
 fetch "https://raw.githubusercontent.com/astral-sh/uv/$uv/LICENSE-MIT" LICENSE-MIT \

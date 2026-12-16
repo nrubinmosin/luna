@@ -560,6 +560,17 @@ function Invoke-AcceptanceChats {
     $chats = @(Observe @{ op = 'list' } | Sort-Object provider)
     if ($chats.Count -ne 2 -or $chats[0].provider -cne 'claude' -or $chats[1].provider -cne 'codex' -or
         !$chats[0].pid -or !$chats[1].pid -or $chats[0].pid -eq $chats[1].pid) { throw 'Missing distinct guest chat PIDs' }
+    $node = Join-Path $stage 'tools-node.tar.xz'
+    $guestNode = "$root/projects/tools-node.tar.xz"
+    try {
+        Save-EnvImageTestNode $node | Out-Null
+        Docker-Checked @('cp', $node, "${id}:$guestNode") 60 | Out-Null
+        $toolsTest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'env-image-tools.test.sh') -Raw
+        Guest @('/bin/sh', '-c', $toolsTest, 'tools-test', 'setup-path', $guestNode) 60 | Out-Null
+    } finally {
+        Remove-Item -LiteralPath $node -ErrorAction SilentlyContinue
+        Guest @('/usr/bin/rm', '-f', '--', $guestNode) | Out-Null
+    }
     # Keep both panes on the board through reattachment so each is laid out
     # and can receive its own repaint resize when the target comes back.
     Drive @('put 1 1', 'put 2 2')

@@ -281,12 +281,13 @@ put user executables in the home volume, where they stay available after
 an image update. Use `python -m venv .venv` for dependencies specific to a
 Python project.
 
-To select another tool version for a project, run `mise use node@24`
-from the project directory and run commands through mise, for example
-`mise exec -- node --version`. The project records the selection in
+To select another tool version for a project, run `mise use node@22`
+from the project directory. The project records the selection in
 `mise.toml`, and mise keeps the downloaded version in the home volume.
-Bare commands keep using the image's versions unless you activate mise
-in your shell.
+`node --version` uses that version inside the project. Outside the
+project, the bundled Node.js is the fallback unless you choose another
+version. The image already puts the mise shims on PATH, including in
+noninteractive shells.
 
 ## Docker commands in an environment
 

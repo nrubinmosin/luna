@@ -467,14 +467,15 @@ validated account paths as the window's launch flow. Sign-in still starts
 through the PTY, with the account path and the identity of a newly created
 account checked by the core.
 
-The layout 3 image places its root-owned executables before home-volume
-bin directories on PATH. The guest core gets that order directly from
-Docker, and passes it to Claude Code and Codex chats and helpers. Debian's
-login profile restores the same default for tool shells. The core uses
-the image's absolute Git and hook curl paths. The Docker guard uses
-absolute paths, and CLI launches use held managed executables. The image test puts
-writable copies of Git, curl and Docker in every home bin directory and
-checks that the image copies still resolve.
+The layout 3 image places system commands before home-volume bin directories
+on PATH. Mise shims and home bin directories precede the bundled languages.
+The guest core gets that order directly from Docker and passes it to Claude
+Code and Codex chats and helpers. Debian's login profile restores the same
+default for tool shells. The core uses the image's absolute Git and hook
+curl paths. The Docker guard uses absolute paths, and CLI launches use held
+managed executables. The image test puts writable copies of Git, curl and
+Docker in every home bin directory and checks that the image copies still
+resolve.
 
 The native core launcher removes both guest startup markers. On Windows,
 where guest guard startup is disabled, the desktop shell token path removes

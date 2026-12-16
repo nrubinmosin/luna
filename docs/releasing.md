@@ -356,6 +356,9 @@ their bundled notices under `/opt`, with copies of the notices for pnpm,
 GitHub CLI, uv and mise under `/usr/local/share/doc`. The image's SPDX SBOM
 includes the scanned OS and application packages and the image recipe's tool
 inventory for executables the scanner cannot identify.
+The image smoke test uses a second Node.js release to check mise's project
+selection. Its version and SHA-256 are in `scripts/env-image-verify.ps1`
+and can be refreshed from the Node release checksums independently.
 
 ### Bootstrap once
 

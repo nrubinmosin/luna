@@ -36,8 +36,8 @@ LABEL io.github.nrubinmosin.luna.installer-contract="1" io.github.nrubinmosin.lu
 ENV HOME=/home/agent SHELL=/bin/bash
 ENV NPM_CONFIG_PREFIX=/home/agent/.local/share/npm \
     PNPM_HOME=/home/agent/.local/share/pnpm
-# Keep the image's executables ahead of anything the agent can write.
-ENV PATH=/usr/local/bin:/opt/python/bin:/opt/node/bin:/opt/go/bin:/opt/rust/bin:/usr/bin:/bin:/home/agent/.local/bin:/home/agent/.local/share/mise/shims:/home/agent/.local/share/npm/bin:/home/agent/.local/share/pnpm/bin:/home/agent/.cargo/bin:/home/agent/go/bin
+# Keep system commands first and let project and user tools override the bundled languages.
+ENV PATH=/usr/local/bin:/usr/bin:/bin:/home/agent/.local/share/mise/shims:/home/agent/.local/bin:/home/agent/.local/share/npm/bin:/home/agent/.local/share/pnpm/bin:/home/agent/.cargo/bin:/home/agent/go/bin:/opt/node/bin:/opt/python/bin:/opt/pnpm:/opt/uv/bin:/opt/go/bin:/opt/rust/bin
 # Debian resets PATH before sourcing profile.d. Reuse the image PATH for login shells.
 RUN printf 'export PATH=%s\n' "$PATH" > /etc/profile.d/luna-path.sh
 USER agent

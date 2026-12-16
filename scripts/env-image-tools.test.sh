@@ -1,21 +1,64 @@
 #!/bin/sh
 set -eu
+export MISE_OFFLINE=true
 
 check_path() {
     test "$(id -u)" = 1000
     test "$HOME" = /home/agent
     test "$PWD" = "$HOME/projects"
+    system_path=/usr/local/bin:/usr/bin:/bin
+    case "$PATH" in "$system_path":*) ;; *) echo "System commands must be first on PATH" >&2; exit 1 ;; esac
+    for tool in node npm npx pnpm python python3 pip pip3 uv uvx go rustc cargo rustfmt cargo-clippy; do
+        if PATH=$system_path command -v "$tool"; then
+            echo "$tool in the system PATH would hide the project version" >&2
+            exit 1
+        fi
+    done
     for dir in "$HOME/.local/bin" "$HOME/.local/share/mise/shims" \
         "$NPM_CONFIG_PREFIX/bin" "$PNPM_HOME/bin" "$HOME/.cargo/bin" "$HOME/go/bin"; do
         case ":$PATH:" in *":$dir:"*) ;; *) echo "PATH omits $dir" >&2; exit 1 ;; esac
     done
     for tool in git curl docker; do
         test "$(command -v "$tool")" = "/usr/bin/$tool"
+        "$tool" --version >/dev/null
     done
     for tool in node npm pnpm python python3 pip uv go rustc cargo rustfmt cargo-clippy \
         gcc g++ make unzip xz ssh gh mise rg ps tini; do
         command -v "$tool"
     done
+}
+
+check_versions() {
+    bundled=$(/opt/node/bin/node --version)
+    selected=$("$HOME/extra-node/bin/node" --version)
+    test "$bundled" != "$selected"
+    test "$(node --version)" = "$bundled"
+    (
+        cd "$HOME/projects/luna-tools-node"
+        test "$(node --version)" = "$selected"
+    )
+}
+
+setup_path() {
+    # Plant the same names in every home bin that the guest core inherits.
+    for dir in "$HOME/.local/bin" "$HOME/.local/share/mise/shims" \
+        "$NPM_CONFIG_PREFIX/bin" "$PNPM_HOME/bin" "$HOME/.cargo/bin" "$HOME/go/bin"; do
+        mkdir -p "$dir"
+        for tool in curl git docker; do
+            printf '#!/bin/sh\nexit 99\n' > "$dir/$tool"
+            chmod +x "$dir/$tool"
+        done
+    done
+    mkdir -p "$HOME/extra-node" "$HOME/projects/luna-tools-node"
+    tar -xJf "$1" --strip-components=1 -C "$HOME/extra-node"
+    version=$("$HOME/extra-node/bin/node" --version)
+    mise link "node@${version#v}" "$HOME/extra-node"
+    (
+        cd "$HOME/projects/luna-tools-node"
+        mise use --pin "node@${version#v}"
+    )
+    check_path
+    check_versions
 }
 
 check_installs() {
@@ -28,12 +71,12 @@ check_installs() {
     for tool in luna-npm-smoke luna-pnpm-smoke luna-pip-smoke luna-uv-smoke luna-rust-smoke luna-go-smoke; do
         test "$("$tool")" = ok
     done
-    test "$(mise exec node@1.2.3 -- node)" = ok
 }
 
 case "$1" in
-    path) check_path; exit ;;
-    persisted) check_path; check_installs; exit ;;
+    path) check_path; check_versions; exit ;;
+    setup-path) setup_path "$2"; exit ;;
+    persisted) check_path; check_versions; check_installs; exit ;;
     install) ;;
     *) exit 2 ;;
 esac
@@ -56,17 +99,6 @@ go version
 cargo clippy --version
 docker buildx version
 docker compose version
-
-# Test with adversarial names in every home bin even when the profile runs.
-for dir in "$HOME/.local/bin" "$HOME/.local/share/mise/shims" \
-    "$NPM_CONFIG_PREFIX/bin" "$PNPM_HOME/bin" "$HOME/.cargo/bin" "$HOME/go/bin"; do
-    mkdir -p "$dir"
-    for tool in curl git docker; do
-        printf '#!/bin/sh\nexit 99\n' > "$dir/$tool"
-        chmod +x "$dir/$tool"
-    done
-done
-check_path
 
 work=$(mktemp -d "$PWD/tools.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -156,10 +188,6 @@ test "$(.venv/bin/luna-pip-smoke)" = ok
 pip install --user --no-index luna_pip_smoke-1.0-py3-none-any.whl
 uv tool install --offline --no-index luna_uv_smoke-1.0-py3-none-any.whl
 
-mkdir -p "$HOME/extra-node/bin"
-printf '#!/bin/sh\necho ok\n' > "$HOME/extra-node/bin/node"
-chmod +x "$HOME/extra-node/bin/node"
-mise link node@1.2.3 "$HOME/extra-node"
-mise reshim
-test -x "$HOME/.local/share/mise/shims/node"
+cd "$HOME/projects"
+setup_path "$2"
 check_installs

@@ -34,7 +34,7 @@ try {
         ($local.Contains('Descriptor') -and $local.Descriptor.digest -cne $digest)) {
         throw 'The attestation subject is not the loaded platform manifest'
     }
-    Test-EnvImageRecipe $tag $name
+    Test-EnvImageRecipe $tag $name $work.FullName
     & "$PSScriptRoot/env-image-manifest.ps1" -Tag env-v1 -Digest $digest -MinLuna $MinLuna -Out $manifest -Throwaway -OpenSsl $OpenSsl
     if (!$RecipeOnly) {
         & "$PSScriptRoot/env-image-sbom.ps1" -Reference $tag -Out $sbom
