@@ -65,7 +65,7 @@ pub fn gallery(p: &Palette) -> impl IntoElement {
     };
     let fields = line("Fields")
         .child(drop.render(p))
-        .child(tipped.render_tipped(p, true))
+        .child(tipped.render_tipped(p, true, &[]))
         .child(div().w(u(200.)).child(field(p, div().text_color(p.text_dim).child("new-skill-name"))));
     let badges = line("Badges")
         .child(status_chip(p, Status::Working))

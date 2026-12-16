@@ -192,7 +192,7 @@ impl LibraryPanel {
             on_toggle: self.act(page.cx, move |v, _, cx| v.toggle_menu(&key, cx)),
             on_close: self.act(page.cx, |v, _, cx| v.close_menu(cx)),
         }
-        .render_tipped_with(page.palette, self.tips, item_tips)
+        .render_tipped(page.palette, self.tips, item_tips)
         .focusable()
         .tab_stop(true)
         .focus(|style| style.bg(page.palette.raise))

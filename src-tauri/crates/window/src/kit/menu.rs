@@ -328,11 +328,7 @@ impl Dropdown {
     }
 
     /// Constrain long choices to the menu width and show their text on hover.
-    pub fn render_tipped(self, p: &Palette, tips: bool) -> Stateful<Div> {
-        self.render_tipped_with(p, tips, &[])
-    }
-
-    pub(crate) fn render_tipped_with(self, p: &Palette, tips: bool, item_tips: &[Option<SharedString>]) -> Stateful<Div> {
+    pub(crate) fn render_tipped(self, p: &Palette, tips: bool, item_tips: &[Option<SharedString>]) -> Stateful<Div> {
         let list_width = self.width.max(u(245.));
         self.draw(p, Some((list_width, tips)), false, if tips { item_tips } else { &[] })
     }
