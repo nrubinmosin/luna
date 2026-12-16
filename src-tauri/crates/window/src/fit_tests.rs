@@ -132,6 +132,7 @@ const OPENS: &[Opens] = &[
     opens("chats-targets-three", "env-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-group-start"),
     popup("chats-targets-empty", "close-empty-target", "empty-target"),
     popup("pane-menu", "menu-delete", "pane-menu"),
+    popup("pane-menu-narrow-left", "menu-copy-session-id", "pane-menu"),
     popup("pane-menu-bottom", "menu-delete", "pane-menu"),
     popup("properties-claude", "session-properties-close", "session-properties"),
     popup("properties-codex", "session-properties-close", "session-properties"),

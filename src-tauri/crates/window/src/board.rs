@@ -347,18 +347,6 @@ impl Board {
         cx.notify();
     }
 
-    fn copy_id(&self, id: &Place, cx: &mut Context<Self>) {
-        let Some(owner) = self.owner(id, cx) else { return };
-        let Some(session) = owner.workspace.read(cx).state.find(id.id()).and_then(|c| c.session_id.clone()) else { return };
-        let written = owner.host.write_clipboard_text(session);
-        cx.background_spawn(async move {
-            if let Err(e) = written.await {
-                log::warn!("copy the session id: {e}");
-            }
-        })
-        .detach();
-    }
-
     /// The delete dialog's question for chat `id`, the one gate a Delete
     /// goes through: nothing goes before it is answered.
     fn ask_delete(&self, id: &Place, window: &mut Window, cx: &mut Context<Self>) {
