@@ -167,7 +167,12 @@ outside-work bind answered through `held-answer no`, `held-answer yes`
 and a real ten-minute timeout. Docker CLI stays connected across one
 minute before approval. It checks confinement, replacement, restart and resource removal.
 Use `-SkipApprovalTiming` for layout checks that still confirm approval
-and denial without waiting for the two timing assertions.
+and denial without waiting for the two timing assertions. Add
+`-ProxyAnswers` to use the verified fixture proxy's control connection
+for the two `/tmp` requests. That combination exercises the proxy's
+decision path without driving the window's approval dialog.
+Both Update cases also replace the executable on the same signed image,
+check that projects and private data survive, and confirm Remove.
 
 The command works the same on Docker VMM and WSL 2. Run it again after
 switching backends for separate evidence. It does not change the backend or

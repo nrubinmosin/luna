@@ -163,13 +163,52 @@ printf '%s\n' "$status" > "$3.done"
         }
     }
     Record-Acceptance 'privateHomeMountsRefusedByDockerAndCompose'
+    $answer = @'
+import json, subprocess, sys, time
+
+environment, decision = sys.argv[1:]
+with subprocess.Popen(['/binvol/luna', '--docker-proxy-control'],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as control:
+    def exchange(command):
+        print(json.dumps({'version': 1, 'command': command}), file=control.stdin, flush=True)
+        reply = json.loads(control.stdout.readline())
+        if reply['version'] != 1 or not reply['accepted']:
+            raise RuntimeError('Fixture proxy refused control request')
+        return reply['held']
+
+    until = time.monotonic() + 25
+    while True:
+        held = exchange({'op': 'list'})
+        if held is not None:
+            if held['environment'] != environment or len(held['fields']) != 1 or not held['fields'][0].startswith('Docker VM path /tmp mounted at /fixture (read-only).'):
+                raise RuntimeError('Unexpected fixture approval scope')
+            exchange({'op': decision, 'id': held['id']})
+            break
+        if time.monotonic() >= until:
+            raise RuntimeError('The fixture did not produce the /tmp hold')
+        time.sleep(0.25)
+    control.stdin.close()
+'@
     $decisions = if ($SkipApprovalTiming) { @('no', 'yes') } else { @('no', 'yes', 'timeout') }
     foreach ($decision in $decisions) {
         $which = if ($decision -ceq 'yes') { 'cli' } elseif ($decision -ceq 'no') { 'compose' } else { $tool }
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $file = Invoke-BindProbe $which $decision '/tmp'
-        Expect-Drive 'dialogs' 'docker-held up' 25
-        if ($decision -ceq 'yes') {
+        if ($ProxyAnswers) {
+            $receipt = Checkpoint
+            Assert-Sidecar $receipt $id $imageId
+            $proxy = $receipt.sidecar.process.id
+            $operation = if ($decision -ceq 'yes') { 'approve' } else { 'deny' }
+            try {
+                Docker-Checked @('exec', '-u', '1001:0', $proxy, 'python3', '-c', (ConvertTo-BashScript $answer), $entry.record.id, $operation) 40 | Out-Null
+            } catch {
+                $reply = Guest @('/bin/sh', '-c', 'if test -f "$1.out"; then cat "$1.out"; fi', 'sh', $file)
+                throw "Fixture approval failed: $_`n$reply"
+            }
+        } else {
+            Expect-Drive 'dialogs' 'docker-held up' 25
+        }
+        if (!$ProxyAnswers -and $decision -ceq 'yes') {
             foreach ($other in 'cli', 'compose') {
                 Confirm-BindOutcome (Invoke-BindProbe $other 'busy' '/tmp') 'Another question is open'
             }
@@ -178,7 +217,7 @@ printf '%s\n' "$status" > "$3.done"
                 Expect-Drive 'dialogs' 'docker-held up'
             }
         }
-        if ($decision -cne 'timeout') { Drive @("held-answer $decision") }
+        if (!$ProxyAnswers -and $decision -cne 'timeout') { Drive @("held-answer $decision") }
         $pattern = switch ($decision) {
             'yes' { '' }
             'no' { 'approval denied' }

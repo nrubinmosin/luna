@@ -4,6 +4,7 @@ param(
     [switch]$Build,
     [switch]$BackgroundProbe,
     [switch]$SkipApprovalTiming,
+    [switch]$ProxyAnswers,
     [string]$WindowsExe = 'test-build/rm-luna-test.exe',
     [string]$LinuxCore = 'test-build/provision-artifacts/rm-luna-test-linux-x86_64',
     [string]$OpenSsl = 'openssl'
@@ -18,6 +19,7 @@ $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.Wind
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Use an ordinary Windows terminal' }
 if ($BackgroundProbe -and $Case -cne 'ProviderProbe') { throw '-BackgroundProbe requires ProviderProbe' }
 if ($SkipApprovalTiming -and $Case -cne 'EndToEnd') { throw '-SkipApprovalTiming requires EndToEnd' }
+if ($ProxyAnswers -and !$SkipApprovalTiming) { throw '-ProxyAnswers requires -SkipApprovalTiming' }
 $Sidecar = $true
 $version = 4
 if ($Build) {
@@ -69,6 +71,7 @@ Copy-Item -LiteralPath $WindowsExe -Destination $exe
 Copy-Item -LiteralPath $LinuxCore -Destination $core
 $report = Join-Path $stage 'report.json'
 $registry = Join-Path $stage 'docker-environments/registry.json'
+$port = $null
 
 if ($Case -in 'Switch', 'Update', 'EndToEnd', 'ProviderProbe') {
     # Refuse a mixed pair before building an image or creating any volumes.
@@ -114,6 +117,7 @@ function Invoke-ProvisionProcess([string]$Mode, [string[]]$Arguments, [int]$Seco
     $start.Environment['TMP'] = $stage
     $start.Environment['LUNA_TEST_LINUX_CORE'] = $core
     $start.Environment['LUNA_TEST_WINDOW'] = 'background'
+    if ($port) { $start.Environment['LUNA_TEST_UPDATE_REGISTRY'] = $port }
     if ($Case -cne 'ProviderProbe') { $start.Environment['LUNA_FAKE_CLI'] = '1' }
     if ($Interrupt) { $start.Environment['LUNA_TEST_PROVISION_INTERRUPT'] = $Interrupt }
     foreach ($arg in @('--environment-provision-test', $packet, 'fixture-process', "$Seconds", $Mode) + $Arguments) {
@@ -207,6 +211,7 @@ function Invoke-Switch {
     $start.Environment['LUNA_TEST_ENVIRONMENT_IMAGE'] = $imageId
     $start.Environment['LUNA_TEST_ENVIRONMENT_FAULT'] = $fault
     if ($Case -in 'Update', 'EndToEnd') { $start.Environment['LUNA_TEST_UPDATE_REGISTRY'] = $port }
+    if ($ProxyAnswers) { $start.Environment['LUNA_TEST_PROXY_ANSWERS'] = '1' }
     if ($Case -ceq 'EndToEnd') { $start.Environment['LUNA_TEST_SIGNED_CREATION'] = $port }
     if ($Case -ceq 'EndToEnd') {
         # Only the disposable fake-provider stage owns these two parents.
@@ -469,6 +474,25 @@ function Invoke-Switch {
                 Drive @("put 1 $chat", 'focus 1', 'text exit', 'keys enter')
             }
             Until 'reattached guest to become idle' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
+            Drive @('board-target this-pc')
+            Expect-Drive 'links' 'This PC Up.*board ThisPc'
+            $beforeRefresh = Checkpoint
+            # Trailing bytes change the staged ELF's digest while retaining
+            # the fixture's executable code and matching protocol fingerprint.
+            Add-Content -LiteralPath $core -AsByteStream -Value ([byte]1)
+            Wait-IdleUpdateFixture
+            $null = Driver @('refresh-signed', $entry.record.id)
+            $updated = Checkpoint
+            $after = $updated.record.containerId
+            if ($after -ceq $beforeRefresh.record.containerId -or $updated.core_hash -ceq $beforeRefresh.core_hash -or
+                $updated.record.imageDigest -cne $beforeRefresh.record.imageDigest -or $updated.volume_created -cne $entry.volume_created -or
+                $updated.sidecar.work_created -cne $entry.sidecar.work_created) { throw 'Refresh did not replace only the executable and container' }
+            Assert-Sidecar $updated $after $updateImageId
+            foreach ($path in @($accountSentinel, "$root/home-sentinel", "$root/.luna/data-sentinel", "$root/projects/update-sentinel")) {
+                if ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', $path)) -cne $nonce) { throw 'A sentinel did not survive Refresh' }
+            }
+            if ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/git', 'rev-parse', 'HEAD')) -cne $repoHead) { throw 'Git HEAD did not survive Refresh' }
+            Record-Acceptance 'sameImageRefreshKeptBothVolumes'
             if ($Case -ceq 'EndToEnd') {
                 Record-Acceptance 'cleanReplacementAttachment'
                 Drive @('board-target this-pc')
@@ -561,6 +585,21 @@ function Invoke-Switch {
                     throw 'Remove installed an unapproved guest edit'
                 }
                 Record-Acceptance 'libraryPendingAfterRemove'
+            } else {
+                Drive @('panel settings')
+                Expect-Drive 'environment state' 'status: "Running".*\) Up error None' 60
+                Drive @("environment remove $name")
+                Expect-Drive 'dialogs' 'environment-remove up'
+                Drive @('environment-confirm yes')
+                Expect-Drive 'environment state' 'environments: \[\].*\) Up error None' 120
+                Assert-Engine
+                foreach ($kind in 'volume', 'network', 'container') {
+                    $options = if ($kind -eq 'container') { @('-a') } else { @() }
+                    if (Docker-Checked (@($kind, 'ls', '-q', '--filter', "label=$owner=$($entry.record.id)") + $options)) {
+                        throw "Confirmed removal left resources ($kind)"
+                    }
+                }
+                Record-Acceptance 'confirmedRemoval'
             }
             Drive @('quit')
             if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
