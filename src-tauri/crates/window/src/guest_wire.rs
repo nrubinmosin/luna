@@ -80,7 +80,10 @@ pub fn has_reply_shape(name: &str) -> bool {
 
 pub fn valid_paste_reply(action: &str, value: &Value) -> bool {
     use crate::settings_paste::*;
-    if !within(value, &mut 32_000) || value.to_string().len() > MAX_REPLY {
+    if action == "select" {
+        return value.as_str().is_some_and(|text| !text.is_empty() && text.len() <= MAX_PATCH);
+    }
+    if !within(value, &mut { MAX_REPLY / 2 }) || value.to_string().len() > MAX_REPLY {
         return false;
     }
     let valid_rows = |keys: Vec<&Key>| {
@@ -96,22 +99,12 @@ pub fn valid_paste_reply(action: &str, value: &Value) -> bool {
                 && valid_rows(v.rows.iter().map(|r| &r.key).collect())
                 && v.rows.iter().all(|row| {
                     row.value.as_ref().is_none_or(|value| {
-                        !row.empty_table && bounded_value(&value.data) && value.toml_value_hash.as_deref().is_none_or(hash)
+                        !row.empty_table
+                            && row.unavailable.is_none()
+                            && bounded_value(&value.data)
+                            && value.toml_value_hash.as_deref().is_none_or(hash)
                     })
                 })
-        }),
-        "select" => value.as_str().is_some_and(|s| {
-            !s.is_empty()
-                && s.len() <= (MAX_REPLY / 2).div_ceil(3) * 4
-                && s.len().is_multiple_of(4)
-                && s.trim_end_matches('=').bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
-                && s.len() - s.trim_end_matches('=').len() <= 2
-        }),
-        "prepare" => Prepared::deserialize(value).is_ok_and(|v| {
-            hash(&v.seal)
-                && !v.rows.is_empty()
-                && valid_rows(v.rows.iter().map(|r| &r.key).collect())
-                && v.rows.iter().all(|row| row.new.len() <= 2 * MAX_VALUE && row.old.as_ref().is_none_or(|v| v.len() <= 2 * MAX_VALUE))
         }),
         "apply" => Written::deserialize(value).is_ok_and(|v| match v {
             Written::Saved { revision, durability_error, .. } => {
@@ -188,7 +181,7 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
                 })
         }),
         "account_settings_paste" => {
-            ["beforeLogin", "preview", "select", "prepare", "apply"].into_iter().any(|action| valid_paste_reply(action, value))
+            ["beforeLogin", "preview", "select", "apply"].into_iter().any(|action| valid_paste_reply(action, value))
         }
         "helper_settings" | "set_max_helpers" | "set_delegate_auto_compact_tokens" => typed::<settings::HelperSettings>(value),
         "agent_blocked_accounts" => typed::<Vec<String>>(value),

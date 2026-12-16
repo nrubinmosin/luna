@@ -248,12 +248,19 @@ everything. Choose **Review checked settings** to see what the destination
 will replace, then **Paste reviewed settings** to write those values. Other
 entries in a table stay in place. A checked array replaces the whole array.
 
-Suspected secrets and environment variables show names only on the first
-screen and start unchecked. The final review masks recognized secrets.
-Sign-ins, Codex trusted projects, hook trust, and MCP configuration stay
-local. Luna explains recognized platform differences. A copy from an
-environment to This PC starts unchecked. Review commands, permissions,
-routing and unknown settings before accepting them.
+Environment variables and suspected secrets start unchecked. Luna hides
+suspected secrets whole. When copying from an environment to This PC, only
+a few exact credential fields such as `env.ANTHROPIC_API_KEY` can stay hidden
+and still be pasted. For any other suspected secret in this direction,
+copy the setting by hand. Review commands, permissions, routing and
+unknown settings before accepting them. Sign-ins, Codex trusted projects,
+hook trust, and MCP configuration stay local.
+
+Paste shows up to 1,024 entries that fit its preview. A value larger than
+8 KiB or an array with more than 256 items is unavailable for paste.
+You can still select other entries. One selection can carry up to 128 KiB.
+An existing Codex array of tables
+with comments on its member keys must be edited by hand.
 
 Close active Codex sessions on the destination account before pasting to it.
 If the destination changed during review, start a fresh preview.

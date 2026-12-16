@@ -101,11 +101,12 @@ revision checks, bounded transfers and redacted diagnostics.
 Accounts offers Paste from for a deliberate, one-time copy. The window
 reads from the source attachment and writes to the destination attachment.
 Both CLIs use the same flow. Select individual settings, then review the
-fetched values as the destination will apply them. The destination binds
-that review to the payload and its own revision. Environment-to-PC copies
-start unchecked. This PC computes the warnings and masks recognized
-credentials in the final review. Login, trust and MCP credentials stay on
-their accounts. A busy Codex account or changed revision refuses the write.
+fetched values locally. The destination receives the exact payload only
+after confirmation, then checks its own revision before writing. A
+guest-to-PC copy shows each selected key and value whole, except for a
+fixed list of plain credential fields. Other suspected secrets must be
+copied by hand in that direction. Login, trust and MCP credentials stay
+on their accounts. A busy Codex account or changed revision refuses the write.
 
 Shared provider/name selectors for blocked accounts and Library reach
 apply to matching names everywhere. Accounts asks whether to move shared

@@ -353,10 +353,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
 
 pub fn account_paste(host: &FakeHost, source: bool) {
     host.respond(cmd::ACCOUNT_SETTINGS_PASTE, move |args| match args["action"].as_str() {
-        Some("select") => json!("e30="),
-        Some("prepare") => json!({"seal":"c".repeat(64),"rows":[
-            {"key":["statusLine","command"],"old":null,"new":"\"echo ready\"","review":true}
-        ]}),
+        Some("select") => json!(r#"{"statusLine":{"command":"echo ready"}}"#),
         _ => json!({"revision":"a".repeat(64),"rows": if source { json!([
             {"key":["model"],"value":{"data":"sonnet"},"empty_table":false},
             {"key":["env","ANTHROPIC_API_KEY"],"value":null,"empty_table":false},

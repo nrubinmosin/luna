@@ -465,16 +465,12 @@ fn with_config_writer<T>(
     let root = crate::accounts::accounts_root()?;
     // Take the CLI hold before the settings lock, then start the held
     // filesystem walk under the lock shared with root changes.
-    let _account = if require_idle {
-        let account = root.join(provider.accounts_dir()).join(name).to_string_lossy().into_owned();
-        #[cfg(target_os = "linux")]
-        if crate::background::blocks_guest_account(&account) {
-            return Err("A previous helper exit is unconfirmed".into());
-        }
-        Some(crate::account_use::hold(&[account])?)
-    } else {
-        None
-    };
+    let account = root.join(provider.accounts_dir()).join(name).to_string_lossy().into_owned();
+    #[cfg(target_os = "linux")]
+    if crate::background::blocks_guest_account(&account) {
+        return Err("A previous helper exit is unconfirmed".into());
+    }
+    let _account = if require_idle { Some(crate::account_use::hold(&[account])?) } else { None };
     let _editing = editing()?;
     if crate::accounts::accounts_root()? != root {
         return Err("The accounts root changed. Open the account again.".into());

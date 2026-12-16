@@ -175,7 +175,7 @@ guest rejects superseded connections and stale revisions.
 Settings delivery reports shared settings and Library progress. Each
 environment stores its own parent settings choices. To copy account
 settings between targets, the window uses the two separate UI links.
-The destination reviews the selected payload before writing it. Guest
+The window reviews the selected payload locally and sends it to the destination with the confirmed write. Guest
 parent sync on startup takes the same maintenance admission guard as a
 window call. See [settings scope](accounts.md#luna-settings-in-docker).
 

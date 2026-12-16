@@ -1,8 +1,8 @@
 ### Added
 
 - Paste selected Claude Code or Codex settings from an account on any
-  connected target. Choose entries, review the exact changes with recognized
-  secrets masked, and confirm the paste.
+  connected target. Choose entries, review the exact changes, and confirm the paste. Suspected secrets stay
+  hidden whole.
 
 ### Changed
 

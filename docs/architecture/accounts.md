@@ -455,26 +455,29 @@ identities. The Call-lane paste command first returns a bounded key inventory
 and an opaque revision. The window classifies the preview locally. The source
 reads only the selected values for transfer and checks its revision again.
 
-The destination prepares the final review from the fetched payload and the
-target's current file. It returns masked old and new values and a keyed
-receipt covering the exact payload, selected keys, target account and
-revision. After confirmation the destination verifies the receipt, parses
-and classifies the same payload again and uses the existing checked editor
-under the settings lock. Codex also takes the usage hold. Guest startup
-parent sync runs under the maintenance admission guard.
+The window parses the fetched payload locally and holds the exact text
+while it shows the final review. The destination receives those bytes
+only with the confirmed write. It independently checks the selected
+paths, inbound secret policy, platform and destination revision, then
+uses the checked editor under the settings lock. Codex also takes the
+usage hold. Both providers refuse writes when a guest helper exit remains
+unconfirmed. Guest startup parent sync takes maintenance admission.
 
-The preview includes unknown keys, omits empty source tables and lists nested
-entries by path. Arrays are replaced as a unit. Paste keeps destination-only
-entries and refuses a table-to-value change that would drop entries.
-TOML retains target key comments and formatting on untouched settings.
-Values under env and suspected secrets are hidden until selected for review.
-MCP definitions are kept local because arguments, URLs and arbitrary headers
-can contain credentials. Sign-in files, trusted projects and hook review
-state stay on their accounts. Cross-platform checks distinguish Windows,
-Linux and macOS paths. Environment-to-PC copies start unchecked and the
-review warns about execution, security, routing and unknown keys. Preview
-text escapes control and bidirectional characters. Payloads stay out of logs
-and editor drafts.
+The preview includes unknown keys, omits empty source tables and lists
+nested entries by path. Arrays are replaced as a unit. Paste keeps
+destination-only entries and refuses changes that would drop table entries
+or comments on members of a destination TOML array of tables. It caps the
+inventory and marks oversized values unavailable by row.
+
+The window shows a whole value or hides it. Suspected secret names are
+hidden whole. Environment variables start hidden. For a guest copy onto
+This PC, the exact reviewed key and value are shown before writing.
+The exception is a fixed list of scalar environment credentials that
+stay hidden. Other suspected secrets must be copied by hand. In other
+directions, a suspected secret starts unchecked, stays hidden after
+selection, and retains its risk warning. Sign-ins, Codex trusted projects,
+hook trust and MCP definitions stay on their accounts. Payloads stay out of
+logs and editor drafts.
 
 On the first successful environment sign-in, Luna offers to paste if the
 account still has no settings. A private marker lives beside the account
