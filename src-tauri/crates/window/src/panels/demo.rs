@@ -323,7 +323,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("accounts-device", vec!["panel accounts", "accounts-target work", "signin 1"]),
         ("accounts-rules", vec!["panel accounts", "accounts-target This PC", "rename 0", "rename-to office"]),
         ("accounts-paste-sources", vec!["panel accounts", "paste-settings 0"]),
-        ("accounts-paste-review", vec!["panel accounts", "paste-settings 0", "paste-settings source work"]),
+        ("accounts-paste-review", vec!["panel accounts", "accounts-target This PC", "paste-settings 0", "paste-settings source work"]),
         ("accounts-add", vec!["panel accounts", "adding"]),
         ("accounts-parent", vec!["panel accounts", "menu accounts-parent-claude"]),
         ("accounts-shared-single", vec!["panel accounts", "menu accounts-parent-codex"]),
@@ -346,7 +346,7 @@ pub fn account_paste(host: &FakeHost) {
         {"key":["model"],"value":"\"sonnet\"","hidden":false,"review":false},
         {"key":["env","ANTHROPIC_API_KEY"],"hidden":true,"review":false},
         {"key":["statusLine"],"value":"{\"command\":\"echo ready\"}","hidden":false,"review":true},
-        {"key":["logFile"],"hidden":false,"review":false,"reason":"Windows path"}
+        {"key":["logFile"],"hidden":false,"review":false,"reason":"Linux or other Unix path"}
     ]) } else { json!([{"key":["model"],"value":"\"opus\"","hidden":false,"review":false}]) }})
     });
     host.respond(
