@@ -155,8 +155,9 @@ mod tests {
 
     #[test]
     fn new_folder_requires_a_guest_ui_call_and_a_single_name() {
-        let args = |name| json!({"parent":"/home/agent/projects", "parent_id":"id", "name":name});
-        for name in ["", " ", ".", "..", "some/dir", "some\\dir", "tab\tname", "nul\0name", &"é".repeat(128)] {
+        let args = |name: &str| json!({"parent":"/home/agent/projects", "parent_id":"id", "name":name});
+        let overlong = "é".repeat(128);
+        for name in ["", " ", ".", "..", "some/dir", "some\\dir", "tab\tname", "nul\0name", &overlong] {
             assert!(create(args(name)).unwrap_err().starts_with("Enter a folder name"), "{name:?}");
         }
         assert!(create(json!({"parent":"/home/agent/projects/../.luna","parent_id":"id","name":"new"}))
