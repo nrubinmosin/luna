@@ -8,7 +8,7 @@ use super::login::{Closed, LoginWindow};
 use super::{Account, AccountsRoot, Identity, Limits, SyncReport, SyncState, badge, label};
 use crate::desktop::{Pick, PickKind};
 use crate::host::{Answer, Attachment};
-use crate::kit::{self as ui, Button, Confirm, DropItem, Dropdown, OnClick, Tone};
+use crate::kit::{self as ui, Button, Confirm, DropItem, Dropdown, OnClick, Tipped, Tone};
 use crate::models::{Models, NewEpoch};
 use crate::panels::{PanelLayer, Provider, ask, cmd};
 use crate::scale::u;
