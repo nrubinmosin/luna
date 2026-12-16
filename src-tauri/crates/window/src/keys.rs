@@ -155,6 +155,9 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-w", NextWaiting, Some(CONTEXT)),
         KeyBinding::new("ctrl-tab", NextBoard, Some(CONTEXT)),
         KeyBinding::new("f6", FocusChatList, Some(CONTEXT)),
+        // The sidebar's keyboard menu tabs through its own enabled items.
+        KeyBinding::new("tab", gpui::NoAction, Some(crate::sidebar::MENU_CONTEXT)),
+        KeyBinding::new("shift-tab", gpui::NoAction, Some(crate::sidebar::MENU_CONTEXT)),
         KeyBinding::new("shift-f6", FocusPaneControls, Some(CONTEXT)),
         KeyBinding::new("escape", ClosePeek, Some(CONTEXT)),
         KeyBinding::new("shift-escape", ForceClosePeek, Some(CONTEXT)),

@@ -33,6 +33,8 @@ const WIDTH: f32 = 232.;
 const INSET: f32 = 6.;
 const SLIDE: Duration = Duration::from_millis(150);
 
+pub(crate) const MENU_CONTEXT: &str = "LunaSidebarMenu";
+
 /// The space reserved beside the board even while the unpinned list is open.
 pub(crate) fn layout_width(pinned: bool) -> f32 {
     (if pinned { WIDTH } else { STRIP }) + 2. * INSET
@@ -348,11 +350,15 @@ impl Sidebar {
             .top_0()
             .left_0()
             .child(
-                deferred(anchored().position(menu_at.at).snap_to_window_with_margin(u(4.)).child(
-                    menu("sidebar-menu", p, u(176.), lines).on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                        this.close_menu(window, cx);
-                    })),
-                ))
+                deferred(
+                    anchored().position(menu_at.at).snap_to_window_with_margin(u(4.)).child(
+                        menu("sidebar-menu", p, u(176.), lines)
+                            .when(menu_at.keyboard.is_some(), |menu| menu.key_context(MENU_CONTEXT))
+                            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                                this.close_menu(window, cx);
+                            })),
+                    ),
+                )
                 .with_priority(1),
             )
             .into_any_element()

@@ -1857,20 +1857,22 @@ impl EntityInputHandler for TermPane {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(m) = self.marked.take()
-            && !m.text.is_empty()
-        {
-            self.send_input(&m.text, cx);
+        if let Some(m) = self.marked.take() {
+            if !m.text.is_empty() {
+                self.send_input(&m.text, cx);
+            }
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn replace_text_in_range(&mut self, _range: Option<Range<usize>>, text: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
+        let changed = self.marked.take().is_some();
         if !text.is_empty() {
             self.send_input(text, cx);
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     fn replace_and_mark_text_in_range(

@@ -92,6 +92,11 @@ fn terminal_tab_reaches_the_pty_with_the_component_root(cx: &mut TestAppContext)
     for id in ["c-parser", "c-codex"] {
         guest.workspace.update(w.cx, |ws, cx| ws.open_chat(id, cx));
         w.cx.run_until_parked();
+        let place = crate::state::Place::new(&guest.host.binding().target, id);
+        let board = w.view.read_with(w.cx, |v, _| v.board.clone());
+        w.cx.update(|window, cx| board.update(cx, |board, cx| board.focus_chat(&place, window, cx)));
+        w.cx.run_until_parked();
+        assert_eq!(w.focused_terminal().as_deref(), Some(id));
         w.keys("tab shift-tab ctrl-c");
         let typed: String =
             host.sends_of(cmd::WRITE_SESSION).iter().filter(|a| a["id"] == id).map(|a| a["data"].as_str().unwrap()).collect();
@@ -119,6 +124,8 @@ fn tab_moves_focus_outside_the_terminal_with_the_component_root(cx: &mut TestApp
     w.focus("c-parser");
     w.keys("f6 tab");
     check(&mut w, "chat list");
+    sidebar_keys(&mut w, "shift-f10 tab tab enter");
+    assert_eq!(*w.host.desktop.written.lock().unwrap(), ["0d6f1c2e-0000-4000-8000-000000000001"]);
     w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
     w.cx.run_until_parked();
     w.keys("tab");
@@ -207,6 +214,17 @@ fn redraw_counts(cx: &mut TestAppContext, panes: usize) {
 /// The fixture's chats kept, on board I in `layout`.
 fn chats(cx: &mut TestAppContext, layout: usize) -> W<'_> {
     open(cx, demo::kept(&demo::chats_state(layout, true)))
+}
+
+fn sidebar_keys(w: &mut W<'_>, keys: &str) {
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke};
+    let os = w.cx.update(|_, cx| cx.platform_info().os);
+    for key in keys.split_whitespace() {
+        let keystroke = Keystroke::parse_with_os(key, os).unwrap();
+        w.cx.simulate_event(KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+        w.cx.simulate_event(KeyUpEvent { keystroke });
+        w.cx.run_until_parked();
+    }
 }
 
 impl W<'_> {
@@ -3038,17 +3056,6 @@ mod clicks {
         assert!(w.cx.debug_bounds("rename-input").is_some(), "Tab reaches the pencil");
         sidebar_keys(&mut w, "escape f6 tab tab tab enter");
         assert!(w.cx.debug_bounds("delete").is_some(), "Tab reaches the bin");
-    }
-
-    fn sidebar_keys(w: &mut W<'_>, keys: &str) {
-        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke};
-        let os = w.cx.update(|_, cx| cx.platform_info().os);
-        for key in keys.split_whitespace() {
-            let keystroke = Keystroke::parse_with_os(key, os).unwrap();
-            w.cx.simulate_event(KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
-            w.cx.simulate_event(KeyUpEvent { keystroke });
-            w.cx.run_until_parked();
-        }
     }
 
     #[gpui::test]
