@@ -242,6 +242,18 @@ impl Paste {
         cx.notify();
     }
 
+    fn back(&mut self, cx: &mut Context<Self>) {
+        if let Some(review) = self.review.as_mut()
+            && review.confirmation.is_some()
+        {
+            review.confirmation = None;
+        } else {
+            self.review = None;
+        }
+        self.error = None;
+        cx.notify();
+    }
+
     fn set_checks(&mut self, check_safe: bool, cx: &mut Context<Self>) {
         if let Some(review) = self.review.as_mut().filter(|r| r.confirmation.is_none() && !self.saving) {
             for row in &mut review.rows {
@@ -465,15 +477,12 @@ async fn read_review(source: Source, target: Attachment, account: Account) -> Re
                     || (key.len() < old.key.len() && old.key.starts_with(key))
                     || (old.key == *key && old.empty_table)
             });
-            let reason = policy::private(key, value.unwrap_or(&Value::Null))
+            let reason = policy::key_is_secret(key)
+                .then_some(policy::SECRET)
+                .or_else(|| policy::private(key, value.unwrap_or(&Value::Null)))
                 .or_else(|| row.unavailable.map(policy::Unavailable::reason))
                 .or_else(|| before.and_then(|old| old.unavailable.map(policy::Unavailable::reason)))
-                .or_else(|| {
-                    (guarded
-                        && policy::inbound_refusal(key, value.unwrap_or(&Value::Null))
-                        && (value.is_some() || policy::key_is_secret(key)))
-                    .then_some(policy::SECRET)
-                })
+                .or_else(|| (guarded && value.is_some_and(|value| policy::inbound_refusal(key, value))).then_some(policy::SECRET))
                 .or_else(|| old_value.and_then(|before| policy::private(key, before)))
                 .or_else(|| shape.then_some("The target has a different setting shape here"))
                 .or_else(|| value.and_then(|value| policy::portable(key, value, platform(&source.scope), platform(&target))));
@@ -603,17 +612,7 @@ impl Render for Paste {
             .child(div().flex_1().min_h_0().flex().flex_col().child(ui::scroll(scroll, &p, area)))
             .children(self.error.as_ref().map(|e| ui::alert(&p, Tone::Trouble, e.clone())));
         if let Some(review) = &self.review {
-            let back = self.act(cx, |v, cx| {
-                if let Some(review) = v.review.as_mut()
-                    && review.confirmation.is_some()
-                {
-                    review.confirmation = None;
-                } else {
-                    v.review = None;
-                }
-                v.error = None;
-                cx.notify();
-            });
+            let back = self.act(cx, Self::back);
             let apply = self.act(cx, Self::confirm);
             body = body.child(div().flex().justify_end().gap(u(8.)).child(ui::button("paste-back", &p, "Back", !self.saving, back)).child(
                 ui::primary(
@@ -724,7 +723,9 @@ impl AccountsPanel {
                 "source" => paste.update(cx, |v, cx| v.pick_first(None, cx)),
                 "apply" => paste.update(cx, Paste::confirm),
                 action if action.starts_with("check ") => paste.update(cx, |v, cx| {
-                    if let Some(row) = action[6..].parse::<usize>().ok().and_then(|i| v.review.as_mut()?.rows.get_mut(i)) {
+                    if let Some(row) =
+                        action[6..].parse::<usize>().ok().and_then(|i| v.review.as_mut()?.rows.get_mut(i)).filter(|row| row.available)
+                    {
                         row.checked = true;
                         cx.notify();
                     }
@@ -832,16 +833,20 @@ mod tests {
     }
 
     #[gpui::test]
-    fn guest_destination_gets_the_selected_bytes_only_on_confirmation(cx: &mut gpui::TestAppContext) {
+    fn credential_keys_never_reach_the_destination_including_on_back(cx: &mut gpui::TestAppContext) {
         let (source_host, source) = host(Target::ThisPc, true);
         let id = EnvironmentId::try_from("b".repeat(32)).unwrap();
         let (guest, target) = host(Target::Docker(id), false);
         let source_account = account(Provider::Claude, "source");
         let target_account = account(Provider::Claude, "target");
+        let secret_key = "ghp_fixture";
         let content = r#"{"env":{"KEY":"sk-fixture"}} "#;
         source_host.respond(COMMAND, move |args| match args["action"].as_str() {
             Some("select") => json!(content),
-            _ => json!({"revision":"source","rows":[{"key":["env","KEY"],"value":null,"empty_table":false}]}),
+            _ => json!({"revision":"source","rows":[
+                {"key":["env","KEY"],"value":null,"empty_table":false},
+                {"key":["enabledPlugins", secret_key],"value":{"data":true},"empty_table":false}
+            ]}),
         });
         guest.respond(COMMAND, |args| match args["action"].as_str() {
             Some("apply") => json!({"status":"saved","revision":"done","durabilityError":null,"willOverwriteOnSync":false}),
@@ -857,9 +862,20 @@ mod tests {
         .unwrap();
         assert_eq!(review.rows[0].old.as_ref().map(|value| value.text.as_str()), Some("Value hidden"));
         assert!(!review.rows[0].checked && review.rows[0].warning);
+        assert_eq!(review.rows[1].reason, Some(policy::SECRET));
+        assert!(!review.rows[1].available && !review.rows[1].checked);
         review.rows[0].checked = true;
+        let secret_path = vec!["enabledPlugins".into(), secret_key.into()];
+        let secret_patch = json!({"enabledPlugins":{(secret_key):true}}).to_string();
+        let secret_manifest = BTreeSet::from([secret_path]);
+        for inbound in [false, true] {
+            assert!(
+                policy::checked_patch(true, &secret_patch, &secret_manifest, Platform::Linux, Platform::Linux, inbound)
+                    .is_err_and(|reason| reason == policy::SECRET)
+            );
+        }
         let (_mailbox, inbox) = crate::mailbox();
-        let host: Arc<dyn Host> = source_host;
+        let host: Arc<dyn Host> = source_host.clone();
         let popup = cx.update(|cx| {
             let models = crate::start(host, inbox, crate::ThemePref::Light, cx);
             cx.new(|_| Paste {
@@ -891,13 +907,21 @@ mod tests {
             assert_eq!(rows[0].old.as_ref().unwrap().text, "Value hidden");
             assert!(rows[0].warning);
         });
+        popup.update(cx, Paste::back);
+        cx.run_until_parked();
+        assert_eq!(guest.calls_of(COMMAND), before);
+        popup.read_with(cx, |v, _| assert!(v.review.as_ref().unwrap().confirmation.is_none()));
+        popup.update(cx, Paste::confirm);
+        cx.run_until_parked();
         popup.update(cx, Paste::confirm);
         cx.run_until_parked();
         let calls = guest.calls_of(COMMAND);
-        assert_eq!(calls.len(), 3);
-        assert_eq!(calls[2]["action"], "apply");
-        assert_eq!(calls[2]["transfer"]["text"], content);
-        assert_eq!(calls[2]["transfer"]["revision"], "target");
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[3]["action"], "apply");
+        assert_eq!(calls[3]["transfer"]["text"], content);
+        assert_eq!(calls[3]["transfer"]["revision"], "target");
+        assert!(guest.calls().iter().all(|(_, args)| !args.to_string().contains(secret_key)));
+        assert!(source_host.calls_of(COMMAND).iter().all(|args| !args.to_string().contains(secret_key)));
     }
 
     #[test]

@@ -473,13 +473,14 @@ comment multiset before and after the merge and identifies a responsible key
 if it would lose a comment. The inventory is capped and marks oversized values
 unavailable by row.
 
-The window shows a whole value or hides it. Suspected secret names are
-hidden whole. Environment variables start hidden. For a guest copy onto
-This PC, the exact reviewed key and value are shown before writing.
-The exception is a fixed list of scalar environment credentials that
-stay hidden. Other suspected secrets must be copied by hand. The review escapes invisible Unicode and shows an ASCII
-spelling for values that may run code and contain non-ASCII characters. In other
-directions, a suspected secret starts unchecked, stays hidden after
+The window shows a whole value or hides it. Credential-like key names are
+hidden and unavailable in every direction. Environment variables start hidden.
+For a guest copy onto This PC, the exact reviewed key and value are shown before
+writing. The exception is a fixed list of scalar environment credentials that
+stay hidden. Other suspected secrets must be copied by hand. The review escapes
+invisible Unicode and shows an ASCII spelling for values that may run code and
+contain non-ASCII characters. In other directions, a suspected secret value
+starts unchecked, stays hidden after
 selection, and retains its risk warning. Sign-ins, Codex trusted projects,
 hook trust and MCP definitions stay on their accounts. Payloads stay out of
 logs and editor drafts.

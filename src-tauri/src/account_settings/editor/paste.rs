@@ -118,9 +118,7 @@ fn inventory(target: &Target, provider: Provider, inbound: bool, current: Option
     let doc = Document::parse(provider == Provider::Claude, original)?;
     let view = doc.projection();
     let (entries, mut truncated) = if let Some((keys, _)) = current {
-        if keys.is_empty() || keys.len() > MAX_ROWS || keys.iter().any(|key| !valid_key(key)) {
-            return Err(SELECTION.into());
-        }
+        validate_keys(keys)?;
         let mut rows = std::collections::BTreeMap::new();
         for key in keys {
             if let Some(value) = previous(&view, key)? {
@@ -136,7 +134,9 @@ fn inventory(target: &Target, provider: Provider, inbound: bool, current: Option
     let mut public = 0;
     for (key, value) in entries {
         let empty_table = value.as_object().is_some_and(Object::is_empty);
-        let unavailable = if private(&key, value).is_some() {
+        let unavailable = if key_is_secret(&key) {
+            Some(Unavailable::Secret)
+        } else if private(&key, value).is_some() {
             Some(Unavailable::Private)
         } else if !bounded_value(value) {
             Some(Unavailable::TooLarge)

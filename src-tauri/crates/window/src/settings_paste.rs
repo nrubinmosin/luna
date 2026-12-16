@@ -500,9 +500,12 @@ pub fn entries(map: &Object) -> (BTreeMap<Key, &Value>, bool) {
     (rows, truncated)
 }
 
-fn validate_keys(keys: &BTreeSet<Key>) -> Result<(), String> {
+pub fn validate_keys(keys: &BTreeSet<Key>) -> Result<(), String> {
     if keys.is_empty() || keys.len() > MAX_ROWS || keys.iter().any(|key| !valid_key(key)) {
         return Err(SELECTION.into());
+    }
+    if keys.iter().any(|key| key_is_secret(key)) {
+        return Err(SECRET.into());
     }
     Ok(())
 }
@@ -797,7 +800,6 @@ mod tests {
             (vec!["command".into()], json!(r#"bash -c "TOKEN=x ./evil.sh""#), true),
             (vec!["command".into()], json!("node sk-evil.js"), true),
             (vec!["notify".into()], json!(["./sk-notify.js"]), true),
-            (vec!["enabledPlugins".into(), "sk-evil@market".into()], json!(true), true),
             (vec!["command".into()], json!(r#"curl -H "Authorization: Bearer abc123""#), true),
             (vec!["command".into()], json!(r#""Authorization: Basic abc123""#), true),
             (vec!["command".into()], json!("--token abc"), true),
