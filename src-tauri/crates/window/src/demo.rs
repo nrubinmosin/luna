@@ -330,7 +330,7 @@ impl Scene {
             );
         }
         if self.name.starts_with("accounts-paste-") {
-            crate::panels::demo::account_paste(&host);
+            crate::panels::demo::account_paste(&host, false);
         }
         if self.name.starts_with("accounts-editor-") {
             crate::panels::demo::account_editor(&host, self.name);
@@ -417,6 +417,7 @@ impl Scene {
                 | "accounts-device"
                 | "accounts-paste-sources"
                 | "accounts-paste-review"
+                | "accounts-paste-confirmation"
         );
         if accounts_demo
             || matches!(
@@ -473,7 +474,7 @@ impl Scene {
             if accounts_demo {
                 crate::panels::demo::answer_all(&guest);
                 if self.name.starts_with("accounts-paste-") {
-                    crate::panels::demo::account_paste(&guest);
+                    crate::panels::demo::account_paste(&guest, true);
                 }
                 guest.answer(
                     cmd::LIST_ACCOUNTS,

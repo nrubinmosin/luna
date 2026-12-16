@@ -1,6 +1,6 @@
 use super::*;
+use crate::settings_paste::{self as policy, Key, Platform, Prepared, Preview, Row, Written};
 use crate::{Targets, host::CommandSource, identity::Target};
-use serde::Deserialize;
 
 const COMMAND: &str = cmd::ACCOUNT_SETTINGS_PASTE;
 
@@ -17,23 +17,12 @@ struct Source {
     account: Account,
 }
 
-#[derive(Deserialize)]
-struct Preview {
-    revision: Option<String>,
-    rows: Vec<Setting>,
-}
-
-#[derive(Deserialize)]
-struct Setting {
-    key: Vec<String>,
-    value: Option<String>,
-    hidden: bool,
-    review: bool,
-    reason: Option<String>,
-}
-
 struct Choice {
-    setting: Setting,
+    key: Key,
+    value: Option<String>,
+    reason: Option<&'static str>,
+    warning: bool,
+    safe: bool,
     old: Option<String>,
     status: &'static str,
     hidden: bool,
@@ -48,15 +37,13 @@ struct Review {
     revision: String,
     target_revision: Option<String>,
     guarded: bool,
+    confirmation: Option<Confirmation>,
     rows: Vec<Choice>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Written {
-    status: String,
-    durability_error: Option<String>,
-    will_overwrite_on_sync: Option<bool>,
+struct Confirmation {
+    transfer: Value,
+    prepared: Prepared,
 }
 
 pub(super) struct Paste {
@@ -141,62 +128,97 @@ impl Paste {
         cx.notify();
     }
 
-    fn apply(&mut self, cx: &mut Context<Self>) {
+    fn confirm(&mut self, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
         let Some(review) = self.review.as_ref() else { return };
-        let selected: Vec<_> = review
-            .rows
-            .iter()
-            .filter(|row| row.checked && row.available)
-            .map(|row| json!({"key":row.setting.key, "value":row.setting.value}))
-            .collect();
-        if selected.is_empty() {
-            return;
-        }
+        let from = review.source.scope.clone();
+        let to = self.scope.clone();
         self.saving = true;
         self.error = None;
-        let to = self.scope.clone();
-        let from = review.source.scope.clone();
-        let args = json!({
-            "action":"select", "account":review.from, "revision":review.revision,
-            "keys":selected.iter().map(|row| &row["key"]).collect::<Vec<_>>(), "targetWindows":to.session_paths().windows(),
-        });
-        let mut write = json!({
-            "action":"apply", "account":review.to, "revision":review.target_revision,
-            "sourceWindows":from.session_paths().windows(), "selected":selected,
-        });
-        cx.spawn(async move |this, cx| {
-            let result = async {
-                write["encoded"] = quiet::<String>(&from, COMMAND, args).await?.into();
-                this.update(cx, |_, _| ()).map_err(|_| Attachment::CHANGED.to_owned())?;
-                from.ensure_current()?;
-                quiet::<Written>(&to, COMMAND, write).await
-            }
-            .await;
-            let _ = this.update(cx, |v, cx| {
-                v.saving = false;
-                match result {
-                    Ok(written) if written.status == "saved" => {
-                        v.review = None;
-                        let mut note = String::from("Settings pasted.");
-                        if written.will_overwrite_on_sync == Some(true) {
-                            note.push_str(" Parent sync can replace these settings.");
+        if let Some(confirmation) = &review.confirmation {
+            let args = json!({"action":"apply","transfer":confirmation.transfer,"seal":confirmation.prepared.seal});
+            cx.spawn(async move |this, cx| {
+                let result = match from.ensure_current() {
+                    Ok(()) => quiet::<Written>(&to, COMMAND, args).await,
+                    Err(error) => Err(error),
+                };
+                let _ = this.update(cx, |v, cx| {
+                    v.saving = false;
+                    match result {
+                        Ok(Written::Saved { will_overwrite_on_sync, durability_error, .. }) => {
+                            v.review = None;
+                            let mut note = String::from("Settings pasted.");
+                            if will_overwrite_on_sync {
+                                note.push_str(" Parent sync can replace these settings.");
+                            }
+                            if durability_error.is_some() {
+                                note.push_str(" Luna could not confirm the save reached the drive.");
+                            }
+                            v.saved = Some(note);
                         }
-                        if written.durability_error.is_some() {
-                            note.push_str(" Luna could not confirm the save reached the drive.");
+                        Ok(Written::Conflict { .. }) => {
+                            v.error = Some("The target settings changed. Go back and open a fresh preview.".into())
                         }
-                        v.saved = Some(note);
+                        Err(error) => v.error = Some(error),
                     }
-                    Ok(_) => v.error = Some("The target settings changed. Go back and open a fresh preview.".into()),
-                    Err(error) => v.error = Some(error),
-                }
-                cx.notify();
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            let keys: std::collections::BTreeSet<_> =
+                review.rows.iter().filter(|row| row.checked && row.available).map(|row| row.key.clone()).collect();
+            if keys.is_empty() {
+                self.saving = false;
+                return;
+            }
+            let select = json!({
+                "action":"select", "account":review.from, "revision":review.revision,
+                "keys":keys, "targetPlatform":platform(&to),
             });
-        })
-        .detach();
+            let mut transfer = json!({
+                "account":review.to, "revision":review.target_revision, "keys":keys,
+                "sourcePlatform":platform(&from), "sourceGuest":from.session_paths().is_guest(),
+            });
+            cx.spawn(async move |this, cx| {
+                let result = async {
+                    transfer["encoded"] = quiet::<String>(&from, COMMAND, select).await?.into();
+                    this.update(cx, |_, _| ()).map_err(|_| Attachment::CHANGED.to_owned())?;
+                    from.ensure_current()?;
+                    let prepared = quiet::<Prepared>(&to, COMMAND, json!({"action":"prepare","transfer":transfer})).await?;
+                    if prepared.rows.len() != keys.len()
+                        || prepared.rows.iter().map(|row| &row.key).collect::<std::collections::BTreeSet<_>>() != keys.iter().collect()
+                    {
+                        return Err("The selected settings differ from the review. Open Paste from again.".into());
+                    }
+                    Ok(Confirmation { transfer, prepared })
+                }
+                .await;
+                let _ = this.update(cx, |v, cx| {
+                    v.saving = false;
+                    if let Some(review) = v.review.as_mut() {
+                        match result {
+                            Ok(confirmation) => review.confirmation = Some(confirmation),
+                            Err(error) => v.error = Some(error),
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         cx.notify();
+    }
+
+    fn set_checks(&mut self, check_safe: bool, cx: &mut Context<Self>) {
+        if let Some(review) = self.review.as_mut().filter(|r| r.confirmation.is_none() && !self.saving) {
+            for row in &mut review.rows {
+                row.checked = check_safe && row.available && !row.hidden && row.safe;
+            }
+            cx.notify();
+        }
     }
 
     fn saving(&self) -> bool {
@@ -218,7 +240,7 @@ impl Paste {
     fn groups(&self, p: &Palette, cx: &Context<Self>) -> Div {
         let mut result = div().flex_1().min_h_0().flex().flex_col().gap(u(8.)).p(u(10.));
         for (i, group) in self.groups.iter().enumerate() {
-            let mut rows = ui::card(p).child(div().flex_none().font_weight(FontWeight::BOLD).child(group.name.clone()));
+            let mut rows = ui::card(p).child(div().flex_none().font_weight(FontWeight::BOLD).child(policy::visible(&group.name)));
             match (&group.scope, &group.accounts) {
                 (Some(scope), Some(accounts)) if scope.ensure_current().is_ok() => {
                     if accounts.is_empty() {
@@ -230,7 +252,11 @@ impl Paste {
                         rows = rows.child(ui::button(
                             &format!("paste-source-{i}-{n}"),
                             p,
-                            if same { format!("{} · destination", account.name) } else { account.name.clone() },
+                            if same {
+                                format!("{} · destination", policy::visible(&account.name))
+                            } else {
+                                policy::visible(&account.name)
+                            },
                             !same && !self.reading,
                             self.act(cx, move |v, cx| v.pick(source.clone(), cx)),
                         ));
@@ -248,8 +274,32 @@ impl Paste {
         let mut area = div().flex_1().min_h_0().flex().flex_col().gap(u(6.)).p(u(10.));
         if review.guarded {
             area = area.child(ui::alert(p, Tone::Attention,
-                "Review each setting before copying to This PC. Hooks and commands can run here. Permissions, sandbox, and approval settings affect what the CLI can do.",
+                "Review changes before copying to This PC. Settings can run commands, change what the CLI is allowed to do, or route its traffic elsewhere.",
             ));
+        }
+        if let Some(confirmation) = &review.confirmation {
+            for row in &confirmation.prepared.rows {
+                let mut card = ui::card(p).child(div().font_weight(FontWeight::BOLD).child(review_text(&policy::key_label(&row.key))));
+                if let Some(old) = &row.old {
+                    card = card.child(value_line(p, "Old", &policy::visible(old)));
+                }
+                card = card.child(value_line(p, "New", &policy::visible(&row.new)));
+                if review.guarded && row.review {
+                    card = card.child(ui::note(p, "Can affect commands, security, or routing."));
+                }
+                area = area.child(card);
+            }
+            return area;
+        }
+        if !review.rows.is_empty() {
+            area = area.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(u(8.))
+                    .child(ui::button("paste-check-safe", p, "Check all safe", !self.saving, self.act(cx, |v, cx| v.set_checks(true, cx))))
+                    .child(ui::button("paste-clear", p, "Clear", !self.saving, self.act(cx, |v, cx| v.set_checks(false, cx)))),
+            );
         }
         if review.rows.is_empty() {
             area = area.child(ui::note(p, "This account has no settings to copy."));
@@ -275,23 +325,23 @@ impl Paste {
                         row.available && !self.saving,
                         check,
                     ))
-                    .child(div().min_w_0().flex_1().truncate().font_weight(FontWeight::BOLD).child(row.setting.key.join(".")))
+                    .child(div().min_w_0().flex_1().truncate().font_weight(FontWeight::BOLD).child(policy::key_label(&row.key)))
                     .child(ui::note(p, row.status)),
             );
-            if let Some(reason) = &row.setting.reason {
-                card = card.child(ui::note(p, reason.clone()));
+            if let Some(reason) = row.reason {
+                card = card.child(ui::note(p, reason));
             } else if row.hidden {
-                card = card.child(ui::note(p, "Value hidden"));
+                card = card.child(ui::note(p, "Value hidden until selected for review"));
             } else {
                 if let Some(old) = &row.old {
                     card = card.child(value_line(p, "Old", old));
                 }
-                if let Some(value) = &row.setting.value {
+                if let Some(value) = &row.value {
                     card = card.child(value_line(p, "New", value));
                 }
             }
-            if review.guarded && row.setting.review && row.available {
-                card = card.child(ui::note(p, "Can run commands or change CLI security settings."));
+            if row.warning && row.available {
+                card = card.child(ui::note(p, "Can affect commands, security, or routing."));
             }
             area = area.child(card);
         }
@@ -300,7 +350,26 @@ impl Paste {
 }
 
 fn value_line(p: &Palette, label: &'static str, text: &str) -> Div {
-    div().flex().items_start().gap(u(8.)).child(ui::note(p, label)).child(div().min_w_0().flex_1().overflow_hidden().child(text.to_owned()))
+    div().flex().items_start().gap(u(8.)).child(ui::note(p, label)).child(div().min_w_0().flex_1().child(review_text(text)))
+}
+
+fn review_text(text: &str) -> String {
+    let mut result = String::new();
+    for (i, ch) in text.chars().enumerate() {
+        if i > 0 && i % 36 == 0 {
+            result.push('\u{200b}');
+        }
+        result.push(ch);
+    }
+    result
+}
+
+fn platform(scope: &Attachment) -> Platform {
+    if scope.session_paths().is_guest() { Platform::Linux } else { Platform::HERE }
+}
+
+fn shown(row: &Row) -> Option<&Value> {
+    row.value.as_ref().map(|public| &public.data)
 }
 
 async fn read_review(source: Source, target: Attachment, account: Account) -> Result<Review, String> {
@@ -314,7 +383,7 @@ async fn read_review(source: Source, target: Attachment, account: Account) -> Re
     let from = json!({"provider":account.provider,"name":source.account.name,"accountId":from.id});
     let to = json!({"provider":account.provider,"name":account.name,"accountId":to.id});
     let (source_file, target_file) = futures::try_join!(
-        quiet::<Preview>(&source.scope, COMMAND, json!({"action":"preview","account":from,"peerWindows":target.session_paths().windows()})),
+        quiet::<Preview>(&source.scope, COMMAND, json!({"action":"preview","account":from})),
         quiet::<Preview>(&target, COMMAND, json!({"action":"preview","account":to})),
     )?;
     let guarded = target.target() == &Target::ThisPc && source.scope.target() != &Target::ThisPc;
@@ -322,15 +391,28 @@ async fn read_review(source: Source, target: Attachment, account: Account) -> Re
     let rows = source_file
         .rows
         .into_iter()
-        .map(|mut setting| {
-            let before = old.get(&setting.key);
-            if setting.reason.is_none() && before.is_some_and(|row| row.reason.is_some()) {
-                setting.reason = Some("The target has account-specific data here.".into());
-            }
-            let hidden = setting.hidden || before.is_some_and(|row| row.hidden);
-            let unchanged = !hidden && before.is_some_and(|row| row.value == setting.value);
-            let available = setting.reason.is_none() && !unchanged;
-            let status = if setting.reason.is_some() {
+        .filter(|row| !row.empty_table)
+        .map(|row| {
+            let key = &row.key;
+            let before = old.get(key);
+            let value = shown(&row);
+            let old_value = before.and_then(shown);
+            let hidden = value.is_none_or(|value| policy::hidden(key, value))
+                || before.is_some() && old_value.is_none_or(|value| policy::hidden(key, value));
+            let shape = old.values().any(|old| {
+                (old.key.len() < key.len() && key.starts_with(&old.key) && !old.empty_table)
+                    || (key.len() < old.key.len() && old.key.starts_with(key))
+                    || (old.key == *key && old.empty_table)
+            });
+            let reason = policy::private(key, value.unwrap_or(&Value::Null))
+                .or_else(|| old_value.and_then(|before| policy::private(key, before)))
+                .or_else(|| shape.then_some("The target has a different setting shape here"))
+                .or_else(|| value.and_then(|value| policy::portable(key, value, platform(&source.scope), platform(&target))));
+            let unchanged = !hidden && old_value.is_some() && old_value == value;
+            let available = reason.is_none() && !unchanged;
+            let safe = !policy::needs_review(account.provider == Provider::Claude, key, value);
+            let warning = guarded && !safe;
+            let status = if reason.is_some() {
                 "Unavailable"
             } else if unchanged {
                 "Same"
@@ -342,9 +424,13 @@ async fn read_review(source: Source, target: Attachment, account: Account) -> Re
                 "Changed"
             };
             Choice {
-                old: before.and_then(|r| r.value.clone()),
+                old: (!hidden).then(|| old_value.map(|value| policy::masked(key, value))).flatten(),
+                value: (!hidden).then(|| value.map(|value| policy::masked(key, value))).flatten(),
                 checked: available && !hidden && !guarded,
-                setting,
+                key: row.key,
+                reason,
+                warning,
+                safe,
                 status,
                 hidden,
                 available,
@@ -359,6 +445,7 @@ async fn read_review(source: Source, target: Attachment, account: Account) -> Re
         revision: source_file.revision.unwrap_or_default(),
         rows,
         guarded,
+        confirmation: None,
     })
 }
 
@@ -370,7 +457,19 @@ fn quiet<T: serde::de::DeserializeOwned + 'static>(scope: &Attachment, command: 
         let reply = answer.await.map_err(|error| {
             match error.as_str() {
                 error if error == Attachment::CHANGED => Attachment::CHANGED,
+                "Luna cannot show the selected setting without hiding command syntax." => {
+                    "Luna cannot show the selected setting without hiding command syntax."
+                }
                 "The account settings file is malformed." => "The account settings file is malformed.",
+                "The target settings changed. Go back and open a fresh preview." => {
+                    "The target settings changed. Go back and open a fresh preview."
+                }
+                "The selected settings cannot be copied. Open Paste from again." => {
+                    "The selected settings cannot be copied. Open Paste from again."
+                }
+                "A selected key would replace a target setting of a different shape." => {
+                    "A selected key would replace a target setting of a different shape."
+                }
                 "The source settings changed. Open Paste from again." => "The source settings changed. Open Paste from again.",
                 "The settings are too large to copy at once." | "The settings file is larger than 4 MiB" => {
                     "The settings are too large to copy at once."
@@ -379,7 +478,17 @@ fn quiet<T: serde::de::DeserializeOwned + 'static>(scope: &Attachment, command: 
                 e if e.ends_with("is in use: a CLI is still running on it") => {
                     "The target account is busy. Close its CLI sessions and try again."
                 }
-                e if e.starts_with("A selected key is not portable.") => "A selected hidden value is not portable to the destination.",
+                "A selected key is not portable. PowerShell." => "A selected setting uses PowerShell.",
+                "A selected key is not portable. Windows executable or shell variable." => {
+                    "A selected setting uses a Windows executable or shell variable."
+                }
+                "A selected key is not portable. Windows sandbox table." => "A selected setting uses a Windows sandbox table.",
+                "A selected key is not portable. Windows path." => "A selected setting contains a Windows path.",
+                "A selected key is not portable. Linux absolute path." => "A selected setting contains an absolute Linux path.",
+                "A selected key is not portable. macOS absolute path." => "A selected setting contains an absolute macOS path.",
+                "A selected key is not portable. Absolute path from the source machine." => {
+                    "A selected setting contains an absolute path from the source machine."
+                }
                 _ => "Could not complete the settings paste. Check the account and core connection.",
             }
             .to_owned()
@@ -391,9 +500,12 @@ fn quiet<T: serde::de::DeserializeOwned + 'static>(scope: &Attachment, command: 
 impl Render for Paste {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.models.shell.read(cx).palette();
-        let title = format!("Paste settings into {} · {}", self.target, self.account.name);
+        let title = format!("Paste settings into {} · {}", policy::visible(&self.target), policy::visible(&self.account.name));
         let (header, area) = if let Some(review) = &self.review {
-            (format!("From {} · {}", review.source.group, review.source.account.name), self.rows(review, &p, cx))
+            (
+                format!("From {} · {}", policy::visible(&review.source.group), policy::visible(&review.source.account.name)),
+                self.rows(review, &p, cx),
+            )
         } else if let Some(saved) = &self.saved {
             (saved.clone(), div())
         } else {
@@ -411,16 +523,28 @@ impl Render for Paste {
             .children(self.error.as_ref().map(|e| ui::alert(&p, Tone::Trouble, e.clone())));
         if let Some(review) = &self.review {
             let back = self.act(cx, |v, cx| {
-                v.review = None;
+                if let Some(review) = v.review.as_mut()
+                    && review.confirmation.is_some()
+                {
+                    review.confirmation = None;
+                } else {
+                    v.review = None;
+                }
                 v.error = None;
                 cx.notify();
             });
-            let apply = self.act(cx, Self::apply);
+            let apply = self.act(cx, Self::confirm);
             body = body.child(div().flex().justify_end().gap(u(8.)).child(ui::button("paste-back", &p, "Back", !self.saving, back)).child(
                 ui::primary(
                     "paste-apply",
                     &p,
-                    if self.saving { "Pasting..." } else { "Paste checked settings" },
+                    if self.saving {
+                        "Working..."
+                    } else if review.confirmation.is_some() {
+                        "Paste reviewed settings"
+                    } else {
+                        "Review checked settings"
+                    },
                     !self.saving && review.rows.iter().any(|r| r.checked && r.available),
                     apply,
                 ),
@@ -517,7 +641,13 @@ impl AccountsPanel {
         if let Some(paste) = &self.paste {
             match action {
                 "source" => paste.update(cx, |v, cx| v.pick_first(None, cx)),
-                "apply" => paste.update(cx, Paste::apply),
+                "apply" => paste.update(cx, Paste::confirm),
+                action if action.starts_with("check ") => paste.update(cx, |v, cx| {
+                    if let Some(row) = action[6..].parse::<usize>().ok().and_then(|i| v.review.as_mut()?.rows.get_mut(i)) {
+                        row.checked = true;
+                        cx.notify();
+                    }
+                }),
                 action if action.starts_with("source ") => paste.update(cx, |v, cx| v.pick_first(Some(&action[7..]), cx)),
                 _ => return false,
             }
@@ -545,12 +675,12 @@ mod tests {
             COMMAND,
             if source {
                 json!({"revision":"source","rows":[
-                    {"key":["model"],"value":"\"new\"","review":false,"hidden":false},
-                    {"key":["env","KEY"],"review":false,"hidden":true},
-                    {"key":["hooks"],"value":"{}","review":true,"hidden":false}
+                    {"key":["model"],"value":{"data":"new"},"empty_table":false},
+                    {"key":["env","KEY"],"value":null,"empty_table":false},
+                    {"key":["hooks"],"value":{"data":[{"command":"echo ready"}]},"empty_table":false}
                 ]})
             } else {
-                json!({"revision":"target","rows":[{"key":["model"],"value":"\"old\"","review":false,"hidden":false}]})
+                json!({"revision":"target","rows":[{"key":["model"],"value":{"data":"old"},"empty_table":false}]})
             },
         );
         let link: Arc<dyn Host> = host.clone();
@@ -582,13 +712,41 @@ mod tests {
                 assert_eq!(review.guarded, guarded);
                 assert_eq!(review.rows[0].checked, !guarded);
                 assert_eq!(review.rows[0].old.as_deref(), Some("\"old\""));
-                assert!(!review.rows[1].checked && review.rows[1].setting.value.is_none());
+                assert!(!review.rows[1].checked && review.rows[1].value.is_none());
                 assert_eq!(review.rows[2].checked, !guarded);
                 assert_eq!(from_host.calls_of(COMMAND)[0]["account"]["accountId"], "source");
                 assert_eq!(to_host.calls_of(COMMAND)[0]["account"]["accountId"], "target");
                 assert_eq!(from_host.calls_of(COMMAND).len(), 1);
                 assert_eq!(to_host.calls_of(COMMAND).len(), 1);
             }
+        }
+    }
+
+    #[test]
+    fn paste_review_rejects_guest_flags_and_keeps_withheld_commands_unchecked() {
+        let (_, target) = host(Target::ThisPc, false);
+        let id = EnvironmentId::try_from("a".repeat(32)).unwrap();
+        let (guest, scope) = host(Target::Docker(id), true);
+        let from = Source { group: "guest".into(), scope, account: account(Provider::Claude, "source") };
+        guest.answer(
+            COMMAND,
+            json!({"revision":"source","rows":[
+                {"key":["awsAuthRefresh"],"value":null,"empty_table":false,"hidden":false,"review":false,"reason":"guest text"}
+            ]}),
+        );
+        assert!(futures::executor::block_on(read_review(from.clone(), target.clone(), account(Provider::Claude, "target"))).is_err());
+        guest.answer(
+            COMMAND,
+            json!({"revision":"source","rows":[
+                {"key":["awsAuthRefresh"],"empty_table":false},
+                {"key":["statusLine","command"],"value":{"data":"curl -u fixture:pass https://example.test"},"empty_table":false},
+                {"key":["hooks"],"value":null,"empty_table":true}
+            ]}),
+        );
+        let review = futures::executor::block_on(read_review(from, target, account(Provider::Claude, "target"))).unwrap();
+        assert_eq!(review.rows.len(), 2);
+        for row in review.rows {
+            assert!(row.warning && row.hidden && !row.checked && row.value.is_none());
         }
     }
 

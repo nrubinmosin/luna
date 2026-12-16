@@ -1200,6 +1200,16 @@ mod tests {
         {
             let own = OWN.iter().chain(panels::OWN).chain(dialogs::OWN).any(|(c, _)| c == cmd);
             assert!(own || environments::handles(cmd) || corecmd::lane(cmd) == Some(Lane::Call), "{cmd} has no answer in native.rs");
+            let guest_call = if corecmd::lane(cmd) == Some(Lane::Call) && target::guard(cmd).is_ok() {
+                Some(*cmd)
+            } else if *cmd == "write_account_config_checked" {
+                Some("save_account_config")
+            } else {
+                None
+            };
+            if let Some(guest_call) = guest_call {
+                assert!(luna_window::guest_wire::has_reply_shape(guest_call), "{guest_call} has no guest reply shape");
+            }
         }
         for cmd in luna_window::cmd::SENT.iter().chain(luna_window::desktop::cmd::SENT).chain(luna_window::panels::cmd::SENT) {
             let own = OWN_SENT.iter().chain(panels::OWN_SENT).any(|(c, _)| c == cmd);

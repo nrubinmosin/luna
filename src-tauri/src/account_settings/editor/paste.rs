@@ -1,20 +1,21 @@
-//! One-time transfers of selected settings. Raw selected values cross only
-//! the window's two attachments and never use the editor's draft store.
+//! One-time transfers through the window's two attachments.
 use super::*;
-use crate::account_settings::portability;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use luna_window::settings_paste::*;
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const INVALID: &str = "The account settings file is malformed.";
 const SELECTION: &str = "The selected settings cannot be copied. Open Paste from again.";
+const SHAPE: &str = "A selected key would replace a target setting of a different shape.";
 const CHANGED: &str = "The source settings changed. Open Paste from again.";
+const STALE: &str = "The target settings changed. Go back and open a fresh preview.";
+const MASKED_COMMAND: &str = "Luna cannot show the selected setting without hiding command syntax.";
 const TOO_LARGE: &str = "The settings are too large to copy at once.";
 
-type Key = Vec<String>;
 type Object = serde_json::Map<String, Value>;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Account {
     provider: Provider,
@@ -27,68 +28,114 @@ pub(crate) struct Account {
 pub(crate) enum Request {
     BeforeLogin { account: Account },
     AfterLogin { account: Account },
-    Preview { account: Account, peer_windows: Option<bool> },
-    Select { account: Account, revision: String, keys: BTreeSet<Key>, target_windows: bool },
-    Apply { account: Account, revision: Option<String>, encoded: String, source_windows: bool, selected: Vec<Picked> },
+    Preview { account: Account },
+    Select { account: Account, revision: String, keys: BTreeSet<Key>, target_platform: Platform },
+    Prepare { transfer: Transfer },
+    Apply { transfer: Transfer, seal: String },
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Picked {
-    key: Key,
-    value: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Preview {
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Transfer {
+    account: Account,
     revision: Option<String>,
-    rows: Vec<Row>,
+    encoded: String,
+    source_platform: Platform,
+    source_guest: bool,
+    keys: BTreeSet<Key>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Row {
-    key: Key,
-    value: Option<String>,
-    hidden: bool,
-    review: bool,
-    reason: Option<&'static str>,
+impl Transfer {
+    fn seal(&self) -> Result<String, String> {
+        static KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::secret::random_hex(32));
+        Ok(crate::secret::hmac_hex(KEY.as_bytes(), &serde_json::to_vec(self).map_err(|_| SELECTION)?))
+    }
+
+    fn reviewed(&self, seal: &str) -> Result<Document, String> {
+        if self.encoded.len() > MAX_REPLY || !hash(seal) || !crate::secret::same(seal, &self.seal()?) {
+            return Err(SELECTION.into());
+        }
+        self.updates()
+    }
+
+    fn updates(&self) -> Result<Document, String> {
+        validate_keys(&self.keys)?;
+        let updates = Document::parse(self.account.provider, &decoded(&self.encoded)?)?;
+        let view = updates.projection();
+        let rows = entries(&view)?;
+        if rows.len() != self.keys.len() || rows.keys().any(|key| !self.keys.contains(key)) {
+            return Err(SELECTION.into());
+        }
+        for (key, value) in rows {
+            eligible(&key, value, self.source_platform, Platform::HERE)?;
+        }
+        Ok(updates)
+    }
 }
 
 pub(crate) fn command(request: Request) -> Result<Value, String> {
+    serve(request, Account::open, |transfer, seal| {
+        let updates = transfer.reviewed(&seal)?;
+        let Account { provider, name, account_id } = transfer.account;
+        with_config_writer(provider, &name, &account_id, provider == Provider::Codex, |target, root| {
+            let result = apply_at(target, provider, updates, transfer.revision.as_deref(), transfer.source_guest, |updated| {
+                sync_child(root, provider, &name, &settings_sync_state(), Some(updated.as_bytes()))
+            })?;
+            bounded_json(&result)
+        })
+    })
+}
+
+fn serve(
+    request: Request,
+    open: impl FnOnce(&Account) -> Result<Target, String>,
+    apply: impl FnOnce(Transfer, String) -> Result<Value, String>,
+) -> Result<Value, String> {
     match request {
         Request::BeforeLogin { account } => Ok(login_offer(&account, false)?.into()),
         Request::AfterLogin { account } => Ok(login_offer(&account, true)?.into()),
-        Request::Preview { account, peer_windows } => {
-            let target = account.open()?;
-            let saved = target.read()?;
-            let doc = Document::parse(account.provider, text(account.provider, &saved)?)?;
-            let view = doc.projection()?;
-            let rows = entries(&view).map(|(key, value)| describe(&doc, key, value, peer_windows)).collect();
-            let preview = Preview { revision: saved.as_ref().map(paste_revision), rows };
-            bounded_json(&preview)
+        Request::Preview { account } => preview(&open(&account)?, account.provider),
+        Request::Select { account, revision, keys, target_platform } => {
+            select(&open(&account)?, account.provider, &revision, &keys, target_platform)
         }
-        Request::Select { account, revision, keys, target_windows } => {
-            let saved = account.open()?.read()?;
-            if saved.as_ref().map(paste_revision).as_deref() != Some(&revision) {
-                return Err(CHANGED.into());
-            }
-            let doc = Document::parse(account.provider, text(account.provider, &saved)?)?;
-            let values = doc.select(account.provider, &keys, cfg!(windows), target_windows)?;
-            Ok(encoded(&values)?.into())
-        }
-        Request::Apply { account, revision, encoded, source_windows, selected } => {
-            let updates = Document::parse(account.provider, &decoded(encoded)?)?;
-            updates.check_review(&selected)?;
-            with_config_writer(account.provider, &account.name, &account.account_id, |target, root| {
-                let result = apply_at(target, account.provider, updates, revision.as_deref(), source_windows, |updated| {
-                    sync_child(root, account.provider, &account.name, &settings_sync_state(), Some(updated.as_bytes()))
-                })?;
-                bounded_json(&result)
-            })
-        }
+        Request::Prepare { transfer } => prepare(&open(&transfer.account)?, &transfer),
+        Request::Apply { transfer, seal } => apply(transfer, seal),
     }
+}
+
+fn preview(target: &Target, provider: Provider) -> Result<Value, String> {
+    let saved = target.read()?;
+    let doc = Document::parse(provider, text(provider, &saved)?)?.projection();
+    let rows = entries(&doc)?
+        .into_iter()
+        .map(|(key, value)| {
+            let empty_table = value.as_object().is_some_and(Object::is_empty);
+            let value = (!empty_table && private(&key, value).is_none() && !hidden(&key, value)).then(|| Public { data: value.clone() });
+            Row { key, value, empty_table }
+        })
+        .collect();
+    bounded_json(&Preview { revision: saved.as_ref().map(paste_revision), rows })
+}
+
+fn select(target: &Target, provider: Provider, revision: &str, keys: &BTreeSet<Key>, to: Platform) -> Result<Value, String> {
+    let saved = target.read()?;
+    if saved.as_ref().map(paste_revision).as_deref() != Some(revision) {
+        return Err(CHANGED.into());
+    }
+    let doc = Document::parse(provider, text(provider, &saved)?)?;
+    let values = doc.select(keys, Platform::HERE, to)?;
+    Ok(encoded(&values)?.into())
+}
+
+fn prepare(target: &Target, transfer: &Transfer) -> Result<Value, String> {
+    let saved = target.read()?;
+    if saved.as_ref().map(paste_revision) != transfer.revision {
+        return Err(STALE.into());
+    }
+    let original = Document::parse(transfer.account.provider, text(transfer.account.provider, &saved)?)?;
+    let updates = transfer.updates()?;
+    let rows = effects(transfer.account.provider, &original, &updates, transfer.source_guest)?;
+    bounded_json(&Prepared { seal: transfer.seal()?, rows })
 }
 
 fn apply_at(
@@ -96,7 +143,7 @@ fn apply_at(
     provider: Provider,
     updates: Document,
     expected: Option<&str>,
-    source_windows: bool,
+    source_guest: bool,
     warning: impl FnOnce(&str) -> bool,
 ) -> Result<ConfigWrite, String> {
     let saved = target.read()?;
@@ -104,9 +151,10 @@ fn apply_at(
         return Ok(ConfigWrite::Conflict { revision: None });
     }
     let original = text(provider, &saved)?;
-    let updated = merge(provider, original, updates, source_windows, cfg!(windows))?;
-    // On Windows a snapshot keeps the original file open through its handle.
-    // Release it before the checked writer gets to the replacement.
+    let document = Document::parse(provider, original)?;
+    effects(provider, &document, &updates, source_guest)?;
+    let updated = merge(provider, original, document, updates)?;
+    // The Windows snapshot holds the original file open. Release it before replacement.
     let disk_revision = saved.map(|snapshot| snapshot.revision);
     let result = target.save(&updated, disk_revision.as_deref(), warning(&updated))?;
     Ok(match result {
@@ -158,8 +206,8 @@ fn login_offer_in(target: &Target, provider: Provider, after: bool) -> Result<bo
     }
     target.dir.create_new(SEEN, true).map_err(|e| target.error(e))?;
     let saved = target.read()?;
-    let view = Document::parse(provider, text(provider, &saved)?)?.projection()?;
-    let empty = entries(&view).all(|(key, value)| forbidden(&key, value).is_some());
+    let view = Document::parse(provider, text(provider, &saved)?)?.projection();
+    let empty = entries(&view)?.iter().all(|(key, value)| private(key, value).is_some() || value.is_object());
     Ok(empty)
 }
 
@@ -181,170 +229,64 @@ fn text(provider: Provider, saved: &Option<Snapshot>) -> Result<&str, String> {
 }
 
 fn bounded_json(value: &impl Serialize) -> Result<Value, String> {
-    // Reserve room for the reply envelope.
     let bytes = serde_json::to_vec(value).map_err(|_| TOO_LARGE)?;
-    if bytes.len() > crate::ipc::MAX_FRAME - 4096 {
+    if bytes.len() > MAX_REPLY {
         return Err(TOO_LARGE.into());
     }
     serde_json::from_slice(&bytes).map_err(|_| INVALID.into())
 }
 
 fn encoded(text: &str) -> Result<String, String> {
-    limit(text.len())?;
+    if text.len() > MAX_REPLY / 2 {
+        return Err(TOO_LARGE.into());
+    }
     Ok(STANDARD.encode(text))
 }
 
-fn decoded(encoded: String) -> Result<String, String> {
-    if encoded.len() > (SETTINGS_MAX as usize).div_ceil(3) * 4 {
+fn decoded(encoded: &str) -> Result<String, String> {
+    if encoded.len() > (MAX_REPLY / 2).div_ceil(3) * 4 {
         return Err(TOO_LARGE.into());
     }
     let bytes = STANDARD.decode(encoded).map_err(|_| SELECTION)?;
-    limit(bytes.len())?;
     String::from_utf8(bytes).map_err(|_| INVALID.into())
 }
 
-fn folded(key: &str) -> String {
-    key.chars().filter(char::is_ascii_alphanumeric).flat_map(char::to_lowercase).collect()
+fn validate_keys(keys: &BTreeSet<Key>) -> Result<(), String> {
+    if keys.is_empty() || keys.len() > MAX_ROWS || keys.iter().any(|key| !valid_key(key)) {
+        return Err(SELECTION.into());
+    }
+    Ok(())
 }
 
-fn forbidden(path: &[String], value: &Value) -> Option<&'static str> {
-    fn local(key: &str, parent: &str) -> Option<&'static str> {
-        match key {
-            "projects" | "trustedprojects" | "trustcodexhooks" | "hooktrust" | "hooksstate" | "trustedhooks" => {
-                Some("Account-specific trust")
+fn entries(map: &Object) -> Result<BTreeMap<Key, &Value>, String> {
+    fn gather<'a>(map: &'a Object, path: &mut Key, rows: &mut BTreeMap<Key, &'a Value>) -> Result<(), String> {
+        for (key, value) in map {
+            path.push(key.clone());
+            if !valid_key(path) || rows.len() >= MAX_ROWS {
+                return Err(TOO_LARGE.into());
             }
-            "state" if parent == "hooks" => Some("Account-specific hook trust"),
-            "auth" | "oauth" | "oauthaccount" | "signin" | "login" | "credentials" | "credentialstore" | "cliauthcredentialsstore" => {
-                Some("Account sign-in")
+            if private(path, &Value::Null).is_some() {
+                rows.insert(path.clone(), &Value::Null);
+            } else if let Some(table) = value.as_object().filter(|table| !table.is_empty()) {
+                gather(table, path, rows)?;
+            } else {
+                if !bounded_value(value) {
+                    return Err(TOO_LARGE.into());
+                }
+                rows.insert(path.clone(), value);
             }
-            "mcp" | "mcpservers" | "mcpauth" | "mcpoauth" | "mcpcredentials" | "mcpoauthcredentialsstore" => {
-                Some("MCP configuration may contain credentials")
-            }
-            _ => None,
+            path.pop();
         }
+        Ok(())
     }
-
-    fn nested(value: &Value, parent: &str) -> Option<&'static str> {
-        match value {
-            Value::Array(values) => values.iter().find_map(|value| nested(value, parent)),
-            Value::Object(map) => map.iter().find_map(|(key, value)| {
-                let key = folded(key);
-                local(&key, parent).or_else(|| nested(value, &key))
-            }),
-            _ => None,
-        }
-    }
-
-    if path.first().is_some_and(|key| key == "env") {
-        let mcp_credential = |key: &str| {
-            let key = folded(key);
-            key.contains("mcp")
-                && ["token", "authorization", "password", "secret", "credential", "apikey"].iter().any(|hint| key.contains(hint))
-        };
-        return (path.get(1).is_some_and(|key| mcp_credential(key))
-            || value.as_object().is_some_and(|entries| entries.keys().any(|key| mcp_credential(key))))
-        .then_some("MCP configuration may contain credentials");
-    }
-    let mut parent = String::new();
-    for key in path {
-        let key = folded(key);
-        if let Some(reason) = local(&key, &parent) {
-            return Some(reason);
-        }
-        parent = key;
-    }
-    nested(value, &parent)
-}
-
-fn sensitive(path: &[String], value: &Value) -> bool {
-    fn hint(text: &str) -> bool {
-        let key = folded(text);
-        [
-            "secret",
-            "password",
-            "passwd",
-            "apikey",
-            "credential",
-            "authorization",
-            "bearer",
-            "accesstoken",
-            "authtoken",
-            "refreshtoken",
-            "privatekey",
-            "clientid",
-            "headers",
-            "environment",
-            "openid",
-            "oauth",
-            "cookie",
-            "apikeyhelper",
-        ]
-        .iter()
-        .any(|hint| key.contains(hint))
-            || (key.contains("token") && !["max", "limit", "budget", "count", "window", "compact"].iter().any(|hint| key.contains(hint)))
-            || ["sk-", "ghp_", "github_pat_", "xoxb-", "eyJ"].iter().any(|prefix| text.contains(prefix))
-            || text.contains("://") && (text.contains('@') || text.contains('?'))
-    }
-    path.iter().any(|key| key == "env" || hint(key))
-        || portability::strings(value, &|text| (text == "env" || hint(text)).then_some(())).is_some()
-}
-
-fn review_on_this_pc(path: &[String], value: &Value) -> bool {
-    fn policy(key: &str) -> bool {
-        let key = folded(key);
-        [
-            "hook",
-            "command",
-            "statusline",
-            "notify",
-            "helper",
-            "permission",
-            "sandbox",
-            "approval",
-            "plugin",
-            "marketplace",
-            "shell",
-            "executable",
-            "binary",
-            "editor",
-            "launcher",
-            "script",
-        ]
-        .iter()
-        .any(|hint| key.contains(hint))
-    }
-    path.iter().any(|key| policy(key)) || portability::strings(value, &|text| policy(text).then_some(())).is_some()
-}
-
-fn describe(doc: &Document, key: Key, value: &Value, peer_windows: Option<bool>) -> Row {
-    let private = forbidden(&key, value);
-    let hidden = private.is_some() || sensitive(&key, value);
-    // Portability for hidden values is checked only when selected. The
-    // preview reports names and does not reveal what matched inside them.
-    let reason =
-        private.or_else(|| peer_windows.filter(|_| !hidden).and_then(|peer| portability::reason(&key, value, cfg!(windows), peer)));
-    let review = review_on_this_pc(&key, if hidden { &Value::Null } else { value });
-    let value = (!hidden).then(|| doc.display(&key, value));
-    Row { key, value, hidden, review, reason }
+    let mut rows = BTreeMap::new();
+    gather(map, &mut Vec::new(), &mut rows)?;
+    Ok(rows)
 }
 
 enum Document {
     Json(Object),
     Toml(toml::Table),
-}
-
-fn split(key: &str) -> bool {
-    matches!(key, "env" | "hooks")
-}
-
-fn entries(map: &Object) -> impl Iterator<Item = (Key, &Value)> {
-    map.iter().flat_map(|(key, value)| {
-        if let Some(children) = value.as_object().filter(|o| split(key) && !o.is_empty()) {
-            children.iter().map(|(name, value)| (vec![key.clone(), name.clone()], value)).collect::<Vec<_>>()
-        } else {
-            vec![(vec![key.clone()], value)]
-        }
-    })
 }
 
 impl Document {
@@ -355,157 +297,136 @@ impl Document {
         }
     }
 
-    fn projection(&self) -> Result<Object, String> {
-        match self {
-            Self::Json(map) => Ok(map.clone()),
-            Self::Toml(table) => match serde_json::to_value(table) {
-                Ok(Value::Object(map)) => Ok(map),
-                _ => Err(INVALID.into()),
-            },
+    fn projection(&self) -> Object {
+        fn table(table: &toml::Table) -> Object {
+            table.iter().map(|(key, value)| (key.clone(), project(value))).collect()
         }
-    }
-
-    fn display(&self, path: &[String], value: &Value) -> String {
-        match self {
-            Self::Json(_) => value.to_string(),
-            Self::Toml(table) => {
-                let item = &table[&path[0]];
-                path.get(1).map_or(item, |key| &item[key]).to_string()
+        fn project(value: &toml::Value) -> Value {
+            match value {
+                toml::Value::Table(map) => Value::Object(table(map)),
+                toml::Value::Array(items) => Value::Array(items.iter().map(project).collect()),
+                toml::Value::Datetime(_) => Value::String(value.to_string()),
+                toml::Value::Float(f) if !f.is_finite() => Value::String(value.to_string()),
+                _ => serde_json::to_value(value).unwrap_or(Value::Null),
             }
         }
+        match self {
+            Self::Json(map) => map.clone(),
+            Self::Toml(map) => table(map),
+        }
     }
 
-    fn check_review(&self, selected: &[Picked]) -> Result<(), String> {
-        let view = self.projection()?;
-        let expected = selected.iter().map(|row| (row.key.clone(), &row.value)).collect::<std::collections::BTreeMap<_, _>>();
-        let mut found = 0;
-        for (key, value) in entries(&view) {
-            found += 1;
-            let preview = expected.get(&key).ok_or(SELECTION)?;
-            if preview.as_ref().is_some_and(|text| self.display(&key, value) != *text) {
-                return Err(CHANGED.into());
-            }
-        }
-        if found == 0 || found != selected.len() {
-            return Err(SELECTION.into());
-        }
-        Ok(())
-    }
-
-    fn select(&self, provider: Provider, keys: &BTreeSet<Key>, from_windows: bool, to_windows: bool) -> Result<String, String> {
-        let view = self.projection()?;
-        let mut found = 0;
-        for (key, value) in entries(&view).filter(|(key, _)| keys.contains(key)) {
-            found += 1;
-            eligible(&key, value, from_windows, to_windows)?;
-        }
-        if keys.is_empty() || found != keys.len() {
-            return Err(SELECTION.into());
+    fn select(&self, keys: &BTreeSet<Key>, from: Platform, to: Platform) -> Result<String, String> {
+        validate_keys(keys)?;
+        let view = self.projection();
+        let rows = entries(&view)?;
+        for path in keys {
+            eligible(path, rows.get(path).ok_or(SELECTION)?, from, to)?;
         }
         match self {
             Self::Json(map) => {
                 let mut selected = Object::new();
                 for path in keys {
-                    let top = &path[0];
-                    if let Some(key) = path.get(1) {
-                        selected
-                            .entry(top.clone())
-                            .or_insert_with(|| Value::Object(Object::new()))
-                            .as_object_mut()
-                            .ok_or(SELECTION)?
-                            .insert(key.clone(), map[top][key].clone());
-                    } else {
-                        selected.insert(top.clone(), map[top].clone());
-                    }
+                    let top = map.get(&path[0]).ok_or(SELECTION)?;
+                    let value = path[1..].iter().try_fold(top, |node, key| node.get(key)).ok_or(SELECTION)?;
+                    insert_json(&mut selected, path, value.clone());
                 }
                 serde_json::to_string(&selected).map_err(|_| SELECTION.into())
             }
             Self::Toml(map) => {
                 let mut selected = toml::Table::new();
                 for path in keys {
-                    let top = &path[0];
-                    if let Some(key) = path.get(1) {
-                        selected
-                            .entry(top.clone())
-                            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-                            .as_table_mut()
-                            .ok_or(SELECTION)?
-                            .insert(key.clone(), map[top][key].clone());
-                    } else {
-                        selected.insert(top.clone(), map[top].clone());
-                    }
+                    let top = map.get(&path[0]).ok_or(SELECTION)?;
+                    let value = path[1..].iter().try_fold(top, |node, key| node.get(key)).ok_or(SELECTION)?;
+                    insert_toml(&mut selected, path, value.clone());
                 }
-                let text = toml::to_string(&selected).map_err(|_| SELECTION)?;
-                check_config(provider, &text)?;
-                Ok(text)
+                toml::to_string(&selected).map_err(|_| SELECTION.into())
             }
         }
     }
 }
 
-fn eligible(path: &[String], value: &Value, from_windows: bool, to_windows: bool) -> Result<(), String> {
-    if let Some(reason) = forbidden(path, value) {
-        return Err(format!("A selected key stays on its account. {reason}."));
+fn insert_json(table: &mut Object, path: &[String], value: Value) {
+    let (key, rest) = path.split_first().expect("nonempty path");
+    if rest.is_empty() {
+        table.insert(key.clone(), value);
+    } else {
+        let sub = table.entry(key.clone()).or_insert_with(|| Value::Object(Object::new())).as_object_mut().expect("checked table path");
+        insert_json(sub, rest, value);
     }
-    if let Some(reason) = portability::reason(path, value, from_windows, to_windows) {
+}
+
+fn insert_toml(table: &mut toml::Table, path: &[String], value: toml::Value) {
+    let (key, rest) = path.split_first().expect("nonempty path");
+    if rest.is_empty() {
+        table.insert(key.clone(), value);
+    } else {
+        let sub =
+            table.entry(key.clone()).or_insert_with(|| toml::Value::Table(toml::Table::new())).as_table_mut().expect("checked table path");
+        insert_toml(sub, rest, value);
+    }
+}
+
+fn eligible(path: &[String], value: &Value, from: Platform, to: Platform) -> Result<(), String> {
+    if private(path, value).is_some() || value.is_object() {
+        return Err(SELECTION.into());
+    }
+    if let Some(reason) = portable(path, value, from, to) {
         return Err(format!("A selected key is not portable. {reason}."));
     }
     Ok(())
 }
 
-fn merge(provider: Provider, original: &str, updates: Document, from_windows: bool, to_windows: bool) -> Result<String, String> {
-    let target = Document::parse(provider, original)?;
-    let old = target.projection()?;
-    let payload = updates.projection()?;
-    let mut keys = 0;
-    for (path, value) in entries(&payload) {
-        keys += 1;
-        eligible(&path, value, from_windows, to_windows)?;
-        if let Some(before) = old.get(&path[0]) {
-            if path.len() == 1 && split(&path[0]) && before.as_object().is_some_and(|table| !table.is_empty()) {
-                return Err("Expand the source setting before replacing a target table.".into());
-            }
-            if path.len() == 2 && !before.is_object() {
-                return Err("A selected key would replace a target setting of a different shape.".into());
-            }
-            let existing = path.get(1).map_or(Some(before), |key| before.get(key));
-            if existing.is_some_and(|value| forbidden(&path, value).is_some()) {
-                return Err("A selected key would replace account-specific target data.".into());
-            }
+fn previous<'a>(map: &'a Object, path: &[String]) -> Result<Option<&'a Value>, String> {
+    let (key, rest) = path.split_first().ok_or(SELECTION)?;
+    let Some(value) = map.get(key) else { return Ok(None) };
+    if rest.is_empty() {
+        if value.is_object() {
+            return Err(SHAPE.into());
         }
+        return Ok(Some(value));
     }
-    if keys == 0 {
-        return Err(SELECTION.into());
-    }
+    previous(value.as_object().ok_or(SHAPE)?, rest)
+}
+
+fn effects(provider: Provider, target: &Document, updates: &Document, source_guest: bool) -> Result<Vec<Effect>, String> {
+    let old = target.projection();
+    let guarded = source_guest && crate::core_volume::root().is_none();
+    entries(&updates.projection())?
+        .into_iter()
+        .map(|(key, value)| {
+            let before = previous(&old, &key)?;
+            if before.is_some_and(|before| private(&key, before).is_some()) {
+                return Err(SELECTION.into());
+            }
+            if guarded && !reviewable(&key, value) {
+                return Err(MASKED_COMMAND.into());
+            }
+            if before.is_some_and(|value| !bounded_value(value)) {
+                return Err(TOO_LARGE.into());
+            }
+            let old = before.map(|before| masked(&key, before));
+            let new = masked(&key, value);
+            if new.len() > 2 * MAX_VALUE || old.as_ref().is_some_and(|value| value.len() > 2 * MAX_VALUE) {
+                return Err(TOO_LARGE.into());
+            }
+            Ok(Effect { old, new, review: guarded && needs_review(provider == Provider::Claude, &key, Some(value)), key })
+        })
+        .collect()
+}
+
+fn merge(provider: Provider, original: &str, target: Document, updates: Document) -> Result<String, String> {
     let result = match (target, updates) {
         (Document::Json(mut target), Document::Json(updates)) => {
-            for (key, value) in updates {
-                if let Some(entries) = value.as_object().filter(|o| split(&key) && !o.is_empty()) {
-                    target
-                        .entry(key)
-                        .or_insert_with(|| Value::Object(Object::new()))
-                        .as_object_mut()
-                        .ok_or(SELECTION)?
-                        .extend(entries.clone());
-                } else {
-                    target.insert(key, value);
-                }
+            for (key, value) in entries(&updates)? {
+                insert_json(&mut target, &key, value.clone());
             }
             format!("{}\n", serde_json::to_string_pretty(&target).map_err(|_| INVALID)?)
         }
         (Document::Toml(_), Document::Toml(updates)) => {
             let mut target: DocumentMut = original.parse().map_err(|_| INVALID)?;
             let incoming: DocumentMut = toml::to_string(&updates).map_err(|_| INVALID)?.parse().map_err(|_| INVALID)?;
-            for (key, item) in incoming.iter() {
-                if let Some(entries) = item.as_table_like().filter(|t| split(key) && target.contains_key(key) && !t.is_empty()) {
-                    let to = target.get_mut(key).and_then(|item| item.as_table_like_mut()).ok_or(SELECTION)?;
-                    for (key, item) in entries.iter() {
-                        to.insert(key, item.clone());
-                    }
-                } else {
-                    target.insert(key, item.clone());
-                }
-            }
+            merge_toml(target.as_table_mut(), incoming.as_table())?;
             let text = target.to_string();
             if original.contains("\r\n") && original.matches("\r\n").count() == original.matches('\n').count() {
                 text.replace("\r\n", "\n").replace('\n', "\r\n")
@@ -520,6 +441,28 @@ fn merge(provider: Provider, original: &str, updates: Document, from_windows: bo
     Ok(result)
 }
 
+fn merge_toml(target: &mut dyn toml_edit::TableLike, updates: &dyn toml_edit::TableLike) -> Result<(), String> {
+    for (key, item) in updates.iter() {
+        let Some(old) = target.get_mut(key) else {
+            target.insert(key, item.clone());
+            continue;
+        };
+        if let Some(table) = item.as_table_like() {
+            merge_toml(old.as_table_like_mut().ok_or(SHAPE)?, table)?;
+        } else {
+            let mut next = item.clone();
+            if let (Some(old), Some(next)) = (old.as_value(), next.as_value_mut()) {
+                *next.decor_mut() = old.decor().clone();
+            }
+            *old = next;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) use tests::transfer_between_accounts;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,143 +472,200 @@ mod tests {
         parts.iter().map(|part| (*part).to_owned()).collect()
     }
 
+    fn account(root: &Path, provider: Provider, name: &str, settings: &str) -> (Account, Target, PathBuf) {
+        let path = root.join(provider.accounts_dir()).join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        let id = crate::accounts::held_local_account(root, &path).unwrap().id().unwrap();
+        let target = Target::open(root, provider, name, &id).unwrap();
+        let file = path.join(&target.file);
+        std::fs::write(&file, settings).unwrap();
+        (Account { provider, name: name.into(), account_id: id }, target, file)
+    }
+
+    pub(crate) fn transfer_between_accounts(guest_source: bool, relay: impl Fn(Value, &dyn Fn(Value) -> Value) -> Value) {
+        for (provider, source, target) in [
+            (Provider::Claude, r#"{"model":"new","env":{"SECRET_KEY":"fixture-secret"}}"#, r#"{"model":"old","keep":true}"#),
+            (Provider::Codex, "model='new'\n", "# Target header\nmodel='old' # inline\nkeep=true\n"),
+        ] {
+            let from_root = tempfile::tempdir().unwrap();
+            let to_root = tempfile::tempdir().unwrap();
+            let (from_account, _, _) = account(from_root.path(), provider, "source", source);
+            let (to_account, _, destination) = account(to_root.path(), provider, "target", target);
+            let route = |from: bool, args: Value| {
+                let root = if from { from_root.path() } else { to_root.path() };
+                let open = |account: &Account| Target::open(root, account.provider, &account.name, &account.account_id);
+                let respond = |request| {
+                    serve(serde_json::from_value(request).unwrap(), open, |transfer, seal| {
+                        let updates = transfer.reviewed(&seal)?;
+                        let target = open(&transfer.account)?;
+                        let result = apply_at(&target, provider, updates, transfer.revision.as_deref(), transfer.source_guest, |_| false)?;
+                        bounded_json(&result)
+                    })
+                    .unwrap()
+                };
+                if from == guest_source {
+                    relay(args, &respond)
+                } else {
+                    respond(args)
+                }
+            };
+            let source_preview = route(true, json!({"action":"preview","account":from_account}));
+            let target_preview = route(false, json!({"action":"preview","account":to_account}));
+            assert!(!source_preview.to_string().contains("fixture-secret"));
+            let keys = BTreeSet::from([key(&["model"])]);
+            let selected = route(
+                true,
+                json!({"action":"select","account":from_account,"revision":source_preview["revision"],
+                "keys":keys,"targetPlatform":Platform::HERE}),
+            );
+            let transfer = Transfer {
+                account: to_account,
+                revision: target_preview["revision"].as_str().map(str::to_owned),
+                encoded: selected.as_str().unwrap().into(),
+                source_platform: Platform::HERE,
+                source_guest: guest_source,
+                keys,
+            };
+            let prepared = route(false, json!({"action":"prepare","transfer":transfer}));
+            assert_eq!(prepared["rows"][0]["review"], guest_source);
+            assert_eq!(prepared["rows"][0]["new"], "\"new\"");
+            assert_eq!(std::fs::read_to_string(&destination).unwrap(), target);
+            let written = route(false, json!({"action":"apply","transfer":transfer,"seal":prepared["seal"]}));
+            assert_eq!(written["status"], "saved");
+            let saved = std::fs::read_to_string(destination).unwrap();
+            assert!(saved.contains("new") && saved.contains("keep"));
+            assert!(!saved.contains("fixture-secret"));
+            if provider == Provider::Codex {
+                assert!(saved.starts_with("# Target header\nmodel=\"new\" # inline\n"), "{saved}");
+            }
+        }
+    }
+
     #[test]
-    fn paste_preview_hides_secret_values_and_selected_env_entries_merge_individually() {
-        let doc = Document::parse(Provider::Claude, r#"{"env":{"WORKSPACE":"private-command","KEEP":"private-other"},"apiKeyHelper":"private-helper","unknown":{"password":"private-password"},"newOption":42}"#).unwrap();
-        let view = doc.projection().unwrap();
-        let rows: Vec<_> = entries(&view).map(|(key, value)| describe(&doc, key, value, None)).collect();
-        let preview = serde_json::to_string(&rows).unwrap();
-        assert!(!preview.contains("private-"));
-        assert!(preview.contains("WORKSPACE") && preview.contains("newOption"));
-        let secret = rows.iter().find(|row| row.key == key(&["env", "WORKSPACE"])).unwrap();
-        assert!(secret.hidden && !secret.review);
-        let selected =
-            doc.select(Provider::Claude, &BTreeSet::from([key(&["env", "WORKSPACE"]), key(&["newOption"])]), false, false).unwrap();
-        assert!(selected.contains("private-command"));
-        assert!(!selected.contains("private-other"));
-        let patch = Document::parse(Provider::Claude, &selected).unwrap();
-        let result = merge(Provider::Claude, r#"{"env":{"KEEP":"local"},"custom":true}"#, patch, false, false).unwrap();
+    fn paste_refuses_unreviewed_or_substituted_guest_payload_and_stale_target() {
+        let root = tempfile::tempdir().unwrap();
+        let (account, target, file) = account(root.path(), Provider::Claude, "target", "{}");
+        let revision = paste_revision(&target.read().unwrap().unwrap());
+        let keys = BTreeSet::from([key(&["env", "BASH_ENV"])]);
+        let mut transfer = Transfer {
+            account,
+            revision: Some(revision),
+            encoded: encoded(r#"{"env":{"BASH_ENV":"./local.sh"}}"#).unwrap(),
+            source_platform: Platform::HERE,
+            source_guest: true,
+            keys,
+        };
+        assert!(transfer.reviewed("").is_err());
+        let prepared = prepare(&target, &transfer).unwrap();
+        assert_eq!(prepared["rows"][0]["new"], "\"./local.sh\"");
+        assert_eq!(prepared["rows"][0]["review"], true);
+        let receipt = prepared["seal"].as_str().unwrap();
+        let original = std::mem::replace(&mut transfer.encoded, encoded(r#"{"env":{"BASH_ENV":"./different.sh"}}"#).unwrap());
+        assert!(transfer.reviewed(receipt).is_err());
+        transfer.encoded = original;
+        transfer.source_guest = false;
+        assert!(transfer.reviewed(receipt).is_err());
+        transfer.source_guest = true;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+        std::fs::write(&file, r#"{"keep":true}"#).unwrap();
+        let update = transfer.reviewed(receipt).unwrap();
+        let written = apply_at(&target, Provider::Claude, update, transfer.revision.as_deref(), true, |_| false).unwrap();
+        assert!(matches!(written, ConfigWrite::Conflict { .. }));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"keep":true}"#);
+    }
+
+    #[test]
+    fn paste_keeps_codex_trust_mcp_siblings_and_comments() {
+        let old = "# Header\r\n\r\n# Above the replaced key\r\nmodel='old' # on the replaced key\r\n[profiles.work]\r\napproval_policy='never'\r\n[profiles.local]\r\nmodel='local'\r\n[hooks.state]\r\nlocal='trusted'\r\n[projects.'/local']\r\ntrust_level='trusted'\r\n[mcp_servers.local]\r\ncommand='local-tool'\r\n";
+        let from = "model='new'\nfuture_option=1979-05-27\n[profiles.work]\nmodel='guest'\n[hooks.state]\nallow=true\n[mcp_servers.remote]\ntoken='fixture-secret'";
+        let source = Document::parse(Provider::Codex, from).unwrap();
+        for path in [key(&["hooks", "state"]), key(&["mcp_servers"])] {
+            assert!(source.select(&BTreeSet::from([path]), Platform::Linux, Platform::Linux).is_err());
+        }
+        let paths = BTreeSet::from([key(&["model"]), key(&["profiles", "work", "model"]), key(&["future_option"])]);
+        let patch = source.select(&paths, Platform::Linux, Platform::Linux).unwrap();
+        let update = Document::parse(Provider::Codex, &patch).unwrap();
+        let original = Document::parse(Provider::Codex, old).unwrap();
+        assert!(effects(Provider::Codex, &original, &update, true).is_ok());
+        let result = merge(Provider::Codex, old, original, update).unwrap();
+        assert!(result.starts_with("# Header\r\n\r\n# Above the replaced key\r\nmodel=\"new\" # on the replaced key\r\n"));
+        for fragment in [
+            "[profiles.work]\r\napproval_policy='never'\r\nmodel = \"guest\"",
+            "[profiles.local]\r\nmodel='local'",
+            "[hooks.state]\r\nlocal='trusted'",
+            "[projects.'/local']\r\ntrust_level='trusted'",
+            "[mcp_servers.local]\r\ncommand='local-tool'",
+            "future_option = 1979-05-27",
+        ] {
+            assert!(result.contains(fragment), "{fragment:?}");
+        }
+        assert!(!result.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn paste_merges_claude_leaves_and_preserves_literal_dotted_keys() {
+        let source = Document::parse(Provider::Claude, r#"{"env":{"COPY":"copy","SKIP":"skip"},"a.b":1,"a":{"b":2}}"#).unwrap();
+        let paths = BTreeSet::from([key(&["env", "COPY"]), key(&["a.b"]), key(&["a", "b"])]);
+        let selected = source.select(&paths, Platform::Linux, Platform::Linux).unwrap();
+        let old = r#"{"env":{"KEEP":"keep"},"a":{"other":3},"a.b":0}"#;
+        let target = Document::parse(Provider::Claude, old).unwrap();
+        let updates = Document::parse(Provider::Claude, &selected).unwrap();
+        let rows = effects(Provider::Claude, &target, &updates, false).unwrap();
+        assert_eq!(rows.iter().find(|row| row.key == key(&["a.b"])).unwrap().old.as_deref(), Some("0"));
+        let result = merge(Provider::Claude, old, target, updates).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&result).unwrap(),
-            json!({
-                "env":{"KEEP":"local","WORKSPACE":"private-command"},"custom":true,"newOption":42
-            })
+            json!({"env":{"COPY":"copy","KEEP":"keep"},"a.b":1,"a":{"b":2,"other":3}})
         );
     }
 
     #[test]
-    fn paste_keeps_codex_trust_mcp_and_unselected_toml_comments() {
-        let from = r#"
-model = "new" # Source comment must stay here.
-future_option = 1979-05-27
-[hooks]
-enabled = true
-[hooks.state]
-source = "private-hook-trust"
-[projects."/source"]
-trust_level = "trusted"
-[mcp_servers.remote]
-http_headers = { Authorization = "private-mcp-token" }
-"#;
-        let old = "# Keep this comment\r\nmodel='old'\r\nfeature = 7 # keep inline\r\n\r\n[hooks.state]\r\nlocal = 'trusted'\r\n[projects.'/local']\r\ntrust_level='trusted'\r\n[mcp_servers.local]\r\ncommand='local-tool'\r\n";
-        let doc = Document::parse(Provider::Codex, from).unwrap();
-        for path in [key(&["hooks", "state"]), key(&["projects"]), key(&["mcp_servers"])] {
-            let error = doc.select(Provider::Codex, &BTreeSet::from([path]), false, false).unwrap_err();
-            assert!(!error.contains("private-"));
-        }
-        let selected = doc
-            .select(Provider::Codex, &BTreeSet::from([key(&["model"]), key(&["future_option"]), key(&["hooks", "enabled"])]), false, false)
-            .unwrap();
-        assert!(!selected.contains("private-") && !selected.contains("Source comment"));
-        let result = merge(Provider::Codex, old, Document::parse(Provider::Codex, &selected).unwrap(), false, false).unwrap();
-        assert!(result.contains("[hooks.state]\r\nlocal = 'trusted'"));
-        assert!(result.contains("[projects.'/local']\r\ntrust_level='trusted'"));
-        assert!(result.contains("feature = 7 # keep inline\r\n"));
-        assert!(result.contains("[mcp_servers.local]\r\ncommand='local-tool'"));
-        assert!(result.contains("future_option = 1979-05-27"));
-        assert!(result.starts_with("# Keep this comment\r\n") || !result.contains("model='old'"));
-    }
-
-    #[test]
-    fn paste_portability_is_directional_and_applies_to_hidden_values_at_selection() {
-        let cases = [
-            (key(&["hooks", "Stop"]), json!({"command":"pwsh -File go.ps1"}), true, false, "PowerShell"),
-            (key(&["notify"]), json!(["notify.exe"]), true, false, "Windows executable"),
-            (key(&["windows"]), json!({"sandbox":"elevated"}), true, false, "Windows sandbox"),
-            (key(&["log_dir"]), json!("C:/some/logs"), true, false, "Windows path"),
-            (key(&["env", "WORK_ROOT"]), json!("/home/agent/projects"), false, true, "Unix path"),
-        ];
-        for (path, value, from, to, why) in cases {
-            assert!(eligible(&path, &value, from, to).unwrap_err().contains(why));
-            assert!(eligible(&path, &value, from, from).is_ok());
-        }
-        assert!(eligible(&key(&["hooks", "Stop"]), &json!({"command":"bash ./notify.sh"}), false, false).is_ok());
-        assert!(review_on_this_pc(&key(&["profiles"]), &json!({"some":{"approval_policy":"never"}})));
-        assert!(eligible(&key(&["profiles"]), &json!({"some":{"mcp_servers":{"a":{}}}}), false, false).is_err());
-    }
-
-    #[test]
-    fn paste_rejects_malformed_files_and_a_payload_that_differs_from_consent() {
-        for (provider, malformed, good) in [
-            (Provider::Claude, r#"{"model":"private-malformed""#, r#"{"model":"public"}"#),
-            (Provider::Codex, "model='private-malformed", "model='public'"),
+    fn paste_refuses_shape_changes_and_handles_empty_and_malformed_settings() {
+        for (provider, malformed, original, patch) in [
+            (Provider::Claude, "{", r#"{"x":{"keep":true}}"#, r#"{"x":"replace"}"#),
+            (Provider::Codex, "[", "[x]\nkeep = true", "x = 'replace'"),
         ] {
             assert_eq!(Document::parse(provider, malformed).err().as_deref(), Some(INVALID));
-            let update = Document::parse(provider, good).unwrap();
-            assert_eq!(merge(provider, malformed, update, false, false).unwrap_err(), INVALID);
-            let update = Document::parse(provider, good).unwrap();
-            assert!(update.check_review(&[Picked { key: key(&["different"]), value: None }]).is_err());
-            assert!(update.check_review(&[Picked { key: key(&["model"]), value: Some("\"something else\"".into()) }]).is_err());
-            assert!(update.check_review(&[Picked { key: key(&["model"]), value: Some("\"public\"".into()) }]).is_ok());
+            let original = Document::parse(provider, original).unwrap();
+            let patch = Document::parse(provider, patch).unwrap();
+            assert_eq!(effects(provider, &original, &patch, false).err().as_deref(), Some(SHAPE));
         }
-        let state = Document::parse(Provider::Codex, "[hooks.state]\nallow=true").unwrap();
-        assert!(merge(Provider::Codex, "", state, false, false).is_err());
-        let target = "[profiles.work.mcp_servers.local]\ncommand = 'tool'";
-        let patch = Document::parse(Provider::Codex, "[profiles.work]\nmodel = 'new'").unwrap();
-        assert!(merge(Provider::Codex, target, patch, false, false).is_err());
+        let root = tempfile::tempdir().unwrap();
+        let (_, target, _) = account(root.path(), Provider::Claude, "target", r#"{"hooks":{},"falseValue":null}"#);
+        let view = preview(&target, Provider::Claude).unwrap();
+        assert_eq!(view["rows"][1]["empty_table"], true);
+        assert!(view["rows"][0]["value"].get("data").is_some());
+        let rev = view["revision"].as_str().unwrap();
+        assert!(select(&target, Provider::Claude, rev, &BTreeSet::from([key(&["hooks"])]), Platform::Linux).is_err());
     }
 
     #[test]
-    fn paste_refuses_to_save_against_a_stale_target_revision() {
-        for (provider, file, before, changed, patch) in [
-            (Provider::Claude, "settings.json", "{}", r#"{"keeper":true}"#, r#"{"model":"new"}"#),
-            (Provider::Codex, "config.toml", "", "keeper = true # local\n", "model = 'new'"),
+    fn paste_portability_rechecks_hidden_values_and_distinguishes_linux_and_macos() {
+        for (path, value, from, to, why) in [
+            (key(&["hooks", "Stop", "command"]), json!("pwsh -File go.ps1"), Platform::Windows, Platform::Linux, "PowerShell"),
+            (key(&["notify"]), json!(["notify.exe"]), Platform::Windows, Platform::Linux, "Windows executable"),
+            (key(&["windows", "sandbox"]), json!("elevated"), Platform::Windows, Platform::Linux, "Windows sandbox"),
+            (key(&["log_dir"]), json!("C:/some/logs"), Platform::Windows, Platform::Mac, "Windows path"),
+            (key(&["env", "ROOT"]), json!("/home/agent/projects"), Platform::Linux, Platform::Mac, "Linux absolute path"),
+            (key(&["env", "ROOT"]), json!("/Users/home/projects"), Platform::Mac, Platform::Linux, "macOS absolute path"),
         ] {
-            let root = tempfile::tempdir().unwrap();
-            let account = root.path().join(provider.accounts_dir()).join("account");
-            std::fs::create_dir_all(&account).unwrap();
-            let path = account.join(file);
-            std::fs::write(&path, before).unwrap();
-            let id = crate::accounts::held_local_account(root.path(), &account).unwrap().id().unwrap();
-            let target = Target::open(root.path(), provider, "account", &id).unwrap();
-            let old = paste_revision(&target.read().unwrap().unwrap());
-            std::fs::write(&path, changed).unwrap();
-            let apply = |expected: &str| {
-                apply_at(&target, provider, Document::parse(provider, patch).unwrap(), Some(expected), cfg!(windows), |_| false).unwrap()
-            };
-            assert!(matches!(apply(&old), ConfigWrite::Conflict { .. }));
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
-            let fresh = paste_revision(&target.read().unwrap().unwrap());
-            assert!(matches!(apply(&fresh), ConfigWrite::Saved { .. }));
-            let saved = std::fs::read_to_string(&path).unwrap();
-            assert!(saved.contains("keeper") && saved.contains("new"));
+            let refusal = eligible(&path, &value, from, to).unwrap_err();
+            assert!(refusal.contains(why), "{path:?}: {refusal}");
+            assert!(eligible(&path, &value, from, from).is_ok());
         }
     }
 
     #[test]
     fn paste_offer_follows_a_successful_first_login_once_for_either_provider() {
-        for (provider, auth_file, auth) in [
-            (Provider::Claude, ".credentials.json", r#"{"claudeAiOauth":{"refreshToken":"fixture"}}"#),
-            (Provider::Codex, "auth.json", r#"{"tokens":{"refresh_token":"fixture","access_token":"fixture"}}"#),
+        for (provider, settings, auth_file, auth) in [
+            (Provider::Claude, r#"{"hooks":{}}"#, ".credentials.json", r#"{"claudeAiOauth":{"refreshToken":"fixture"}}"#),
+            (Provider::Codex, "", "auth.json", r#"{"tokens":{"refresh_token":"fixture","access_token":"fixture"}}"#),
         ] {
             let root = tempfile::tempdir().unwrap();
-            let account = root.path().join(provider.accounts_dir()).join("account");
-            std::fs::create_dir_all(&account).unwrap();
-            let id = crate::accounts::held_local_account(root.path(), &account).unwrap().id().unwrap();
-            let target = Target::open(root.path(), provider, "account", &id).unwrap();
+            let (_, target, file) = account(root.path(), provider, "target", settings);
             assert!(login_offer_in(&target, provider, false).unwrap());
             assert!(!login_offer_in(&target, provider, true).unwrap());
-            std::fs::write(account.join(auth_file), auth).unwrap();
+            std::fs::write(file.parent().unwrap().join(auth_file), auth).unwrap();
             assert!(!login_offer_in(&target, provider, false).unwrap());
             assert!(login_offer_in(&target, provider, true).unwrap());
             assert!(!login_offer_in(&target, provider, true).unwrap());

@@ -242,16 +242,20 @@ on the account you want to update. Pick a source of the same CLI. Unavailable
 targets appear disabled. Luna offers this once after the first environment
 sign-in if the account still has no settings. Select **Dismiss** to skip it.
 
-Review the new or changed keys and choose **Paste checked settings**.
-Each checked key replaces its destination value. Suspected secrets, including
-environment variables, show names only and start unchecked. Sign-ins,
-Codex trusted projects, hook trust, and MCP configuration stay local.
-Luna explains when a setting contains an incompatible path, executable,
-PowerShell command, or Windows sandbox table. When copying to This PC
-from an environment, check each setting you want. Hooks, commands and
-security settings can affect what runs on This PC.
+Choose the new or changed entries you want. **Check all safe** selects
+eligible settings that need no warning or secret review. **Clear** unchecks
+everything. Choose **Review checked settings** to see what the destination
+will replace, then **Paste reviewed settings** to write those values. Other
+entries in a table stay in place. A checked array replaces the whole array.
 
-If a CLI is using the destination account, close those sessions before
-pasting. If the destination changed during review, start a fresh preview.
+Suspected secrets and environment variables show names only on the first
+screen and start unchecked. The final review masks recognized secrets.
+Sign-ins, Codex trusted projects, hook trust, and MCP configuration stay
+local. Luna explains recognized platform differences. A copy from an
+environment to This PC starts unchecked. Review commands, permissions,
+routing and unknown settings before accepting them.
+
+Close active Codex sessions on the destination account before pasting to it.
+If the destination changed during review, start a fresh preview.
 Existing environment settings from earlier Luna versions stay in the
 account.

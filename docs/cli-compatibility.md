@@ -19,6 +19,20 @@ the operator without interpreting the query or copying the label.
 In the Linux guest, Codex 0.178.0 displayed `https://auth.openai.com/codex/device`
 and a one-time code during device sign-in. The probe checks both.
 
+## Settings paste review
+
+The managed Windows Claude Code 2.1.348 executable contains the setting names
+`awsAuthRefresh`, `gcpAuthRefresh`, `enableAllProjectMcpServers`,
+`enabledPlugins`, `extraKnownMarketplaces` and `strictKnownMarketplaces`.
+Luna's inbound review also treats every Claude Code `env` entry as capable of
+changing execution or routing.
+
+The Codex 0.178.0 executable contains `openai_base_url`, `chatgpt_base_url`,
+`model_provider`, `model_providers` and `profiles`. Its generated app-server
+config schema includes `approval_policy`, `sandbox_mode` and
+`model_provider`. Luna reviews those settings and every profile entry on a
+copy from a guest to This PC. Unknown keys in either provider require review.
+
 ## Provider templates
 
 The Windows test-build binaries contain the following configuration names.

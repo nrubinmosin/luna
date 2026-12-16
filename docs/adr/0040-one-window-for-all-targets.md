@@ -100,11 +100,12 @@ revision checks, bounded transfers and redacted diagnostics.
 
 Accounts offers Paste from for a deliberate, one-time copy. The window
 reads from the source attachment and writes to the destination attachment.
-Both CLIs use the same flow. Preview each setting and select the ones to
-replace. Secret-like values are hidden until they are explicitly selected for
-transfer, and login, trust and MCP credentials stay on their accounts.
-Environment-to-PC copies start unchecked and warn about commands and policy.
-A busy account or changed revision refuses the write.
+Both CLIs use the same flow. Select individual settings, then review the
+fetched values as the destination will apply them. The destination binds
+that review to the payload and its own revision. Environment-to-PC copies
+start unchecked. This PC computes the warnings and masks recognized
+credentials in the final review. Login, trust and MCP credentials stay on
+their accounts. A busy Codex account or changed revision refuses the write.
 
 Shared provider/name selectors for blocked accounts and Library reach
 apply to matching names everywhere. Accounts asks whether to move shared

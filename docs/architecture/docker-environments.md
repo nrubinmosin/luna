@@ -156,8 +156,9 @@ Creation, Start, Prepare and discovery share the launch transaction.
 2. The singleton winner retires the last generation's tied jobs and
    verifies the shared settings, Library and its private snapshot. Each
    guest job carries its own kernel boot, PID namespace and init start
-   time. An unconfirmed job blocks automatic resume and account settings
-   writes for the affected account, or all accounts if unidentified.
+   time. An unconfirmed job blocks automatic resume and writes that
+   require an idle account for the affected account, or all accounts if
+   the job is unidentified.
    The relay commits the exact start receipt before automatic work.
    Contenders acknowledge contention and wait for the winner's discovery.
 3. Only a verified start publishes discovery and restores automatic work.
@@ -174,7 +175,9 @@ guest rejects superseded connections and stale revisions.
 Settings delivery reports shared settings and Library progress. Each
 environment stores its own parent settings choices. To copy account
 settings between targets, the window uses the two separate UI links.
-See [settings scope](accounts.md#luna-settings-in-docker).
+The destination reviews the selected payload before writing it. Guest
+parent sync on startup takes the same maintenance admission guard as a
+window call. See [settings scope](accounts.md#luna-settings-in-docker).
 
 ## Host ownership
 

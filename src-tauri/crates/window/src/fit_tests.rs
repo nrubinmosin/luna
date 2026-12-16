@@ -192,6 +192,7 @@ const OPENS: &[Opens] = &[
     popup("accounts-rules", "selectors-move", "selectors"),
     popup("accounts-paste-sources", "paste-source-0-1", "account-paste"),
     popup("accounts-paste-review", "paste-key-0", "account-paste"),
+    popup("accounts-paste-confirmation", "paste-apply", "account-paste"),
     popup("accounts-add", "accounts-create", "accounts"),
     popup("accounts-parent", "accounts-parent-claude-0", "accounts-parent-claude-list"),
     popup("accounts-rename", "accounts-rename-ok-0", "accounts"),

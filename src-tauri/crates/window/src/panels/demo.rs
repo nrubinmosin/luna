@@ -330,6 +330,17 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("accounts-rename", vec!["panel accounts", "rename 0"]),
         ("accounts-delete", vec!["panel accounts", "delete 0"]),
         ("accounts-signin", vec!["panel accounts", "signin 2"]),
+        (
+            "accounts-paste-confirmation",
+            vec![
+                "panel accounts",
+                "accounts-target This PC",
+                "paste-settings 0",
+                "paste-settings source work",
+                "paste-settings check 2",
+                "paste-settings apply",
+            ],
+        ),
         ("accounts-editor-json", vec!["panel accounts", "edit-account 0"]),
         ("accounts-editor-toml", vec!["panel accounts", "edit-account 2"]),
         ("accounts-editor-invalid", vec!["panel accounts", "edit-account 0", "config text {", "config save"]),
@@ -340,14 +351,19 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
     ]
 }
 
-pub fn account_paste(host: &FakeHost) {
-    host.respond(cmd::ACCOUNT_SETTINGS_PASTE, |args| {
-        json!({"revision":"preview","rows": if args["peerWindows"].is_boolean() { json!([
-        {"key":["model"],"value":"\"sonnet\"","hidden":false,"review":false},
-        {"key":["env","ANTHROPIC_API_KEY"],"hidden":true,"review":false},
-        {"key":["statusLine"],"value":"{\"command\":\"echo ready\"}","hidden":false,"review":true},
-        {"key":["logFile"],"hidden":false,"review":false,"reason":"Linux or other Unix path"}
-    ]) } else { json!([{"key":["model"],"value":"\"opus\"","hidden":false,"review":false}]) }})
+pub fn account_paste(host: &FakeHost, source: bool) {
+    host.respond(cmd::ACCOUNT_SETTINGS_PASTE, move |args| match args["action"].as_str() {
+        Some("select") => json!("e30="),
+        Some("prepare") => json!({"seal":"c".repeat(64),"rows":[
+            {"key":["statusLine","command"],"old":null,"new":"\"echo ready\"","review":true}
+        ]}),
+        _ => json!({"revision":"a".repeat(64),"rows": if source { json!([
+            {"key":["model"],"value":{"data":"sonnet"},"empty_table":false},
+            {"key":["env","ANTHROPIC_API_KEY"],"value":null,"empty_table":false},
+            {"key":["statusLine","command"],"value":{"data":"echo ready"},"empty_table":false},
+            {"key":["alwaysThinkingEnabled"],"value":{"data":true},"empty_table":false},
+            {"key":["logFile"],"value":{"data":"/home/agent/logs"},"empty_table":false}
+        ]) } else { json!([{"key":["model"],"value":{"data":"opus"},"empty_table":false}]) }}),
     });
     host.respond(
         cmd::EDIT_ACCOUNT_IDENTITY,

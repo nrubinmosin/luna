@@ -1,7 +1,8 @@
 ### Added
 
 - Paste selected Claude Code or Codex settings from an account on any
-  connected target. Review changes and select which keys to copy first.
+  connected target. Choose entries, review the exact changes with recognized
+  secrets masked, and confirm the paste.
 
 ### Changed
 

@@ -451,25 +451,30 @@ unreadable file fails the transaction.
 
 Accounts on any connected target can paste from another account of the
 same provider. The window captures both attachments and account folder
-identities. The Call-lane account settings paste command first returns
-a redacted key inventory and an opaque revision. The source sends only
-the selected settings, with its revision checked again. The target checks
-the selection and visible preview values before merging under the settings
-lock and account usage hold in the existing editor. The held-directory
-save rechecks the target revision before replacement. JSON is serialized
-again. TOML replaces selected items in the target document so untouched
-comments and formatting survive. The files on disk and IPC frames have
-size caps. Payloads never enter the editor draft or logs.
+identities. The Call-lane paste command first returns a bounded key inventory
+and an opaque revision. The window classifies the preview locally. The source
+reads only the selected values for transfer and checks its revision again.
 
-The preview includes unknown keys. Environment variables and Codex hook
-entries are reviewed individually. Suspected secrets are hidden and
-selected by name. MCP definitions are kept local because arguments, URLs
-and arbitrary headers can contain credentials. Sign-in files, trusted
-projects and hook review state stay on their accounts. Cross-platform
-checks flag recognized Windows or Unix paths, Windows shell commands and
-executables, and Windows sandbox tables. Commands and paths travel as
-written when eligible. Guest-to-PC paste starts unchecked, including
-hooks and execution and policy settings.
+The destination prepares the final review from the fetched payload and the
+target's current file. It returns masked old and new values and a keyed
+receipt covering the exact payload, selected keys, target account and
+revision. After confirmation the destination verifies the receipt, parses
+and classifies the same payload again and uses the existing checked editor
+under the settings lock. Codex also takes the usage hold. Guest startup
+parent sync runs under the maintenance admission guard.
+
+The preview includes unknown keys, omits empty source tables and lists nested
+entries by path. Arrays are replaced as a unit. Paste keeps destination-only
+entries and refuses a table-to-value change that would drop entries.
+TOML retains target key comments and formatting on untouched settings.
+Values under env and suspected secrets are hidden until selected for review.
+MCP definitions are kept local because arguments, URLs and arbitrary headers
+can contain credentials. Sign-in files, trusted projects and hook review
+state stay on their accounts. Cross-platform checks distinguish Windows,
+Linux and macOS paths. Environment-to-PC copies start unchecked and the
+review warns about execution, security, routing and unknown keys. Preview
+text escapes control and bidirectional characters. Payloads stay out of logs
+and editor drafts.
 
 On the first successful environment sign-in, Luna offers to paste if the
 account still has no settings. A private marker lives beside the account

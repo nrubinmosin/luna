@@ -356,6 +356,7 @@ pub fn sync_on_start() {
         return;
     }
     std::thread::spawn(|| {
+        let Ok(_admission) = crate::environments::update::guest_command() else { return };
         let s = crate::settings::get();
         for (provider, parent) in [(Provider::Claude, &s.settings_parents.claude), (Provider::Codex, &s.settings_parents.codex)] {
             if parent.is_some() {
