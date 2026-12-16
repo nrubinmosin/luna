@@ -256,13 +256,18 @@ function Invoke-Switch {
             } finally { $reader.Dispose() }
         } $Seconds
     }
-    function Start-Chat([string]$Path, [int]$Account) {
+    function Start-Chat([string]$Path, [int]$Account, [switch]$Tools) {
         Drive @("dialog new-chat $Path", "newchat account $Account")
         # Native fixture files live under this checkout's test-build. The
         # normal default offers a worktree there, which the fixture must not
         # ask the provider to create.
         if ($Path -ceq $nativeWork -or $Case -in 'Update', 'EndToEnd', 'ProviderProbe') { Drive @('newchat worktree') }
-        Expect-Drive 'dialogs' 'new-chat up.*can create true'
+        if ($Tools) {
+            Expect-Drive 'dialogs' 'new-chat up.*tools false'
+            Drive @('newchat tools')
+        }
+        $ready = if ($Tools) { 'new-chat up.*tools true, can create true' } else { 'new-chat up.*can create true' }
+        Expect-Drive 'dialogs' $ready
         Drive @('newchat create')
     }
     function Native-Fakes {
@@ -336,7 +341,7 @@ function Invoke-Switch {
             Start-Chat "$root/projects" 1
             Until 'first guest fake' { @(Guest-Fakes $id).Count -eq 1 }
         }
-        Start-Chat "$root/projects" 2
+        Start-Chat "$root/projects" 2 -Tools:($Case -ceq 'EndToEnd')
         Until 'both guest fakes' {
             $p = @(Guest-Fakes $id)
             $p.Count -eq 2 -and $p[0] -like 'claude:*' -and $p[1] -like 'codex:*'
