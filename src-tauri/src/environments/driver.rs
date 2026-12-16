@@ -448,7 +448,7 @@ impl Driver {
     /// candidate may be the only running container in the journal.
     pub(super) fn observe(entry: &Entry, discover: bool, running: &mut bool) -> Result<Option<super::control::Link>, ObserveError> {
         *running = false;
-        if entry.record.container_id.is_none() && entry.update.as_ref().and_then(|j| j.candidate.as_ref()).is_none() {
+        if entry.record.container_id.is_none() && entry.update.is_none() {
             return Ok(None);
         }
         Self::without_registry()?.inspect_control(entry, discover, running)

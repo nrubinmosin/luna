@@ -694,6 +694,7 @@ fn dispatch_wind_down(until: Instant, send: impl FnOnce() -> Result<(), String>)
 
 fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Command>) {
     let id = &entry.record.id;
+    let pending_candidate = entry.update.as_ref().is_some_and(|journal| journal.candidate.is_none());
     let mut link: Option<Link> = None;
     let mut retry = Backoff::default();
     let mut inactive = Duration::ZERO;
@@ -711,8 +712,8 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
         }
         let started;
         // Stopped containers park until an attachment, registry change
-        // or final shutdown probe. A running coreless guest still gets
-        // the staggered discovery cadence.
+        // or final shutdown probe. Keep the staggered discovery cadence
+        // for coreless guests and for update candidates without a receipt.
         let command = if report.lock().unwrap_or_else(|e| e.into_inner()).stopped {
             rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         } else {
@@ -819,7 +820,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 inactive = if link.is_some() { Duration::ZERO } else { inactive_delay(id, inactive) };
                 wait = inactive.max(BEAT);
                 record.delivery = delivery.clone();
-                record.stopped = !running;
+                record.stopped = !running && !pending_candidate;
                 record.set(id, started, idle.then_some(inactive + FRESH), None);
                 drop(record);
                 if moved {
