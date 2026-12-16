@@ -324,7 +324,11 @@ impl Scene {
                         {"id":"gone","name":"detached","containerId":"gone","status":"Needs recovery","fingerprint":"gone","volume":"detached-luna","removable":true},
                         {"id":"wrong","name":"replaced","status":"Needs recovery","fingerprint":"wrong","volume":"replaced-luna","provisioning":"replacedVolume"},
                         {"id":"other","name":"previous","containerId":"recorded","status":"Different Docker engine","fingerprint":"other","volume":"previous-luna"},
-                        {"id":"receipt","name":"archive","status":"Needs recovery","fingerprint":"lost","volume":"archive-luna","provisioning":"missingReceipt"},
+                        {
+                            "id":"receipt","name":"archive","status":"Cleanup blocked by a receipt or resource mismatch",
+                            "fingerprint":"lost","volume":"archive-luna","provisioning":"legacyLayout","recreate":true,
+                            "forgetResources":["container archive-luna","volume archive-luna","volume archive-work-v2"],
+                        },
                     ],
                 }),
             );
