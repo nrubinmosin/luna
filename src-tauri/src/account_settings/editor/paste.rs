@@ -320,7 +320,7 @@ fn describe(doc: &Document, key: Key, value: &Value, peer_windows: Option<bool>)
     // preview reports names and does not reveal what matched inside them.
     let reason =
         private.or_else(|| peer_windows.filter(|_| !hidden).and_then(|peer| portability::reason(&key, value, cfg!(windows), peer)));
-    let review = review_on_this_pc(&key, value);
+    let review = review_on_this_pc(&key, if hidden { &Value::Null } else { value });
     let value = (!hidden).then(|| doc.display(&key, value));
     Row { key, value, hidden, review, reason }
 }
@@ -528,22 +528,24 @@ mod tests {
 
     #[test]
     fn paste_preview_hides_secret_values_and_selected_env_entries_merge_individually() {
-        let doc = Document::parse(Provider::Claude, r#"{"env":{"WORKSPACE":"private-env","KEEP":"private-other"},"apiKeyHelper":"private-helper","unknown":{"password":"private-password"},"newOption":42}"#).unwrap();
+        let doc = Document::parse(Provider::Claude, r#"{"env":{"WORKSPACE":"private-command","KEEP":"private-other"},"apiKeyHelper":"private-helper","unknown":{"password":"private-password"},"newOption":42}"#).unwrap();
         let view = doc.projection().unwrap();
         let rows: Vec<_> = entries(&view).map(|(key, value)| describe(&doc, key, value, None)).collect();
         let preview = serde_json::to_string(&rows).unwrap();
         assert!(!preview.contains("private-"));
         assert!(preview.contains("WORKSPACE") && preview.contains("newOption"));
+        let secret = rows.iter().find(|row| row.key == key(&["env", "WORKSPACE"])).unwrap();
+        assert!(secret.hidden && !secret.review);
         let selected =
             doc.select(Provider::Claude, &BTreeSet::from([key(&["env", "WORKSPACE"]), key(&["newOption"])]), false, false).unwrap();
-        assert!(selected.contains("private-env"));
+        assert!(selected.contains("private-command"));
         assert!(!selected.contains("private-other"));
         let patch = Document::parse(Provider::Claude, &selected).unwrap();
         let result = merge(Provider::Claude, r#"{"env":{"KEEP":"local"},"custom":true}"#, patch, false, false).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&result).unwrap(),
             json!({
-                "env":{"KEEP":"local","WORKSPACE":"private-env"},"custom":true,"newOption":42
+                "env":{"KEEP":"local","WORKSPACE":"private-command"},"custom":true,"newOption":42
             })
         );
     }
