@@ -947,7 +947,7 @@ impl LibraryPanel {
                     .items_center()
                     .gap(u(6.))
                     .child(div().flex_none().text_color(p.text_dim).child("Library folder"))
-                    .child(ui::well(p, ui::path_text(p, o.root.clone())).flex_1().id("lib-root").tip(
+                    .child(ui::well(p, ui::target_path(p, self.scope_host.session_paths(), &o.root)).flex_1().id("lib-root").tip(
                         self.tips,
                         p,
                         vec![o.root.clone().into()],
@@ -976,7 +976,15 @@ impl LibraryPanel {
                     .child(status),
             )
             .children(self.incoming_banner(p, cx))
-            .children(o.source_problem.as_ref().map(|problem| self.short_text("lib-source-problem", problem.clone(), Some(p.error), p)))
+            .children(o.source_problem.as_ref().map(|problem| {
+                self.short_text_tipped(
+                    "lib-source-problem",
+                    self.scope_host.session_paths().display_message(problem).into_owned(),
+                    problem.clone().into(),
+                    Some(p.error),
+                    p,
+                )
+            }))
             .children(o.removal_confirmation.as_ref().filter(|_| !self.models.host.session_paths().is_guest()).map(|pending| {
                 let token = pending.token.clone();
                 div()
@@ -1033,10 +1041,21 @@ impl LibraryPanel {
     }
 
     fn short_text(&self, id: impl Into<SharedString>, label: String, color: Option<Hsla>, p: &Palette) -> Stateful<Div> {
-        div().id(id.into()).flex_1().min_w_0().truncate().when_some(color, |d, color| d.text_color(color)).child(label.clone()).tip(
+        self.short_text_tipped(id, label.clone(), label.into(), color, p)
+    }
+
+    fn short_text_tipped(
+        &self,
+        id: impl Into<SharedString>,
+        label: String,
+        tip: SharedString,
+        color: Option<Hsla>,
+        p: &Palette,
+    ) -> Stateful<Div> {
+        div().id(id.into()).flex_1().min_w_0().truncate().when_some(color, |d, color| d.text_color(color)).child(label).tip(
             self.tips,
             p,
-            vec![label.into()],
+            vec![tip],
         )
     }
 
@@ -1306,14 +1325,18 @@ impl LibraryPanel {
                 .on_link_click(|_, _, _, _| {})
         });
         let source = doc.file.as_ref().map(|f| f.path.clone());
+        let paths = self.scope_host.session_paths();
+        let text = paths.display_message(&said).into_owned();
         let status = match kind {
             StatusKind::Plain if source.as_ref() == Some(&said) => ui::note(p, "Up to date"),
-            StatusKind::Plain => ui::note(p, said),
-            StatusKind::Working => ui::alert(p, Tone::Working, said),
-            StatusKind::Attention => ui::alert(p, Tone::Attention, said),
-            StatusKind::Trouble => ui::alert(p, Tone::Trouble, said),
-            StatusKind::Done => ui::alert(p, Tone::Done, said),
-        };
+            StatusKind::Plain => ui::note(p, text),
+            StatusKind::Working => ui::alert(p, Tone::Working, text),
+            StatusKind::Attention => ui::alert(p, Tone::Attention, text),
+            StatusKind::Trouble => ui::alert(p, Tone::Trouble, text),
+            StatusKind::Done => ui::alert(p, Tone::Done, text),
+        }
+        .id("lib-editor-status-text")
+        .tip(self.tips && paths.is_guest(), p, vec![said.into()]);
         div()
             .flex_1()
             .min_w_0()
@@ -1384,7 +1407,16 @@ impl LibraryPanel {
                                 .min_w_0()
                                 .min_h_0()
                                 .gap(u(3.))
-                                .children(source.map(|path| self.short_text("lib-editor-path", path, Some(p.text_dim), p).flex_none()))
+                                .children(source.map(|path| {
+                                    self.short_text_tipped(
+                                        "lib-editor-path",
+                                        paths.display(&path).into_owned(),
+                                        path.into(),
+                                        Some(p.text_dim),
+                                        p,
+                                    )
+                                    .flex_none()
+                                }))
                                 .child(
                                     ui::inset(p, Editor::new(&state).h_full().bg(p.well).disabled(!loaded))
                                         .min_h_0()

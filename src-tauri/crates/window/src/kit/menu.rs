@@ -319,21 +319,25 @@ pub fn caret(open: bool, color: gpui::Hsla, enabled: bool) -> Div {
 
 impl Dropdown {
     pub fn render(self, p: &Palette) -> Stateful<Div> {
-        self.draw(p, None, false)
+        self.draw(p, None, false, &[])
     }
 
     /// Constrain a long list label to the supplied width and offer its text on hover.
     pub fn render_fitted(self, p: &Palette, list_width: Pixels, tips: bool) -> Stateful<Div> {
-        self.draw(p, Some((list_width, tips)), true)
+        self.draw(p, Some((list_width, tips)), true, &[])
     }
 
     /// Constrain long choices to the menu width and show their text on hover.
     pub fn render_tipped(self, p: &Palette, tips: bool) -> Stateful<Div> {
-        let list_width = self.width.max(u(245.));
-        self.draw(p, Some((list_width, tips)), false)
+        self.render_tipped_with(p, tips, &[])
     }
 
-    fn draw(self, p: &Palette, fitted: Option<(Pixels, bool)>, tip_face: bool) -> Stateful<Div> {
+    pub(crate) fn render_tipped_with(self, p: &Palette, tips: bool, item_tips: &[Option<SharedString>]) -> Stateful<Div> {
+        let list_width = self.width.max(u(245.));
+        self.draw(p, Some((list_width, tips)), false, if tips { item_tips } else { &[] })
+    }
+
+    fn draw(self, p: &Palette, fitted: Option<(Pixels, bool)>, tip_face: bool, item_tips: &[Option<SharedString>]) -> Stateful<Div> {
         let Dropdown { id, face, open, enabled, width, items, on_toggle, on_close } = self;
         let fg = if enabled { p.text } else { disabled_text(p) };
         let (hover, shadows) = (hovered(p), sunk(p));
@@ -371,7 +375,7 @@ impl Dropdown {
                 &format!("{id}-list"),
                 p,
                 fitted.map_or(width, |(list_width, _)| list_width),
-                grouped(&id, items),
+                grouped(&id, items, item_tips),
                 fitted.map(|(_, tips)| tips),
                 None,
             )
@@ -391,7 +395,7 @@ impl Dropdown {
 
 /// The list's lines: each item, and a group's heading before its first.
 /// Items keep their numbers (`{id}-{i}`) whatever the headings between them.
-fn grouped(id: &str, items: Vec<DropItem>) -> Vec<Line> {
+fn grouped(id: &str, items: Vec<DropItem>, item_tips: &[Option<SharedString>]) -> Vec<Line> {
     let mut out = Vec::with_capacity(items.len());
     let mut under: Option<SharedString> = None;
     for (i, item) in items.into_iter().enumerate() {
@@ -400,7 +404,11 @@ fn grouped(id: &str, items: Vec<DropItem>) -> Vec<Line> {
         }
         under.clone_from(&item.group);
         let DropItem { label, chosen, enabled, group, pick } = item;
-        out.push(Line::Item(MenuItem::new(format!("{id}-{i}"), label, pick).ticked(chosen).enabled(enabled).indent(group.is_some())));
+        let mut item = MenuItem::new(format!("{id}-{i}"), label, pick).ticked(chosen).enabled(enabled).indent(group.is_some());
+        if let Some(Some(tip)) = item_tips.get(i) {
+            item = item.truncate(true, vec![tip.clone()]);
+        }
+        out.push(Line::Item(item));
     }
     out
 }

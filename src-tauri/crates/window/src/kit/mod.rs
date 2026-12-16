@@ -27,6 +27,7 @@ pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, p
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
 pub use choice::{check, radio, stepper, switch};
 pub(crate) use frame::alert_content;
+pub(crate) use frame::target_path;
 pub use frame::{
     Confirm, Tone, account_meter, alert, card, field, frame, frame_title, frame_with_controls, inset, meter, note, path_text, row, section,
     setting_row, well,

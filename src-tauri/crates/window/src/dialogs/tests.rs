@@ -133,6 +133,41 @@ fn a_deferred_picker_result_cannot_cross_to_another_target(cx: &mut TestAppConte
     assert!(d.drawn("guest-folder-current"));
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_guest_browses_home_and_selects_the_folder_it_creates(cx: &mut TestAppContext) {
+    use crate::{
+        SessionPaths,
+        cmd::{FOLDER_CHILDREN, PROJECT_FOLDER_CREATE},
+    };
+    let mut d = open_as(cx, |host| {
+        host.session_paths_as(SessionPaths::GuestLinux(1));
+        host.answer(
+            FOLDER_CHILDREN,
+            json!({
+                "path":"/home/agent/projects","parent":"/home/agent","entries":[],"next":null,"id":"projects-id"
+            }),
+        );
+        host.answer(PROJECT_FOLDER_CREATE, Value::Null);
+    });
+    let dialog = d.new_chat();
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
+    d.drive("newchat", "browse");
+    assert_eq!(d.calls(FOLDER_CHILDREN), vec![json!({"path":"/home/agent/projects", "cursor":null})]);
+    d.drive("newchat", "new-folder");
+    d.cx.simulate_input("fresh");
+    d.settle();
+    d.click("guest-folder-create");
+    assert_eq!(
+        d.calls(PROJECT_FOLDER_CREATE),
+        vec![json!({
+            "parent":"/home/agent/projects","parent_id":"projects-id","name":"fresh"
+        })]
+    );
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects/fresh");
+    assert!(!d.drawn("guest-folder-create"));
+}
+
 #[gpui::test]
 fn lifecycle_ignores_a_status_read_from_before_start(cx: &mut TestAppContext) {
     use crate::panels::{self, cmd};

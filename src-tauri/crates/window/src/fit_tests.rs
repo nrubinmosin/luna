@@ -218,6 +218,7 @@ const OPENS: &[Opens] = &[
     popup("dialog-new-chat-starting", "newchat-cancel", "newchat"),
     popup("dialog-new-chat-connecting", "newchat-cancel", "newchat"),
     popup("dialog-new-chat-guest-folder", "guest-folder-use", "newchat"),
+    popup("dialog-new-chat-guest-folder-create", "guest-folder-create", "newchat"),
     popup("dialog-new-chat-codex", "newchat-create", "newchat"),
     popup("dialog-new-chat-accounts", "newchat-account-0", "newchat-account-list"),
     popup("dialog-new-chat-models", "newchat-model-0", "newchat-model-list"),
@@ -670,6 +671,71 @@ fn library_split_has_usable_content_at_the_smallest_size(cx: &mut TestAppContext
         let content = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} was not drawn"));
         assert!(content.size.height >= px(64.) && content.size.width >= px(125.), "{id}: {}", rect(content));
         assert!(panel.contains(&content.origin) && panel.contains(&content.bottom_right()), "{id} is outside Library: {}", rect(content));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn demo_scenes_do_not_render_docker_engine_paths() {
+    use gpui::{
+        DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout, NoopTextSystem, PlatformTextSystem, RenderGlyphParams,
+        TestDispatcher, TextRenderingMode,
+    };
+    use std::{borrow::Cow, sync::Arc};
+
+    #[derive(Default)]
+    struct CheckedText {
+        engine_path: Mutex<Option<String>>,
+    }
+
+    impl PlatformTextSystem for CheckedText {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> gpui::Result<()> {
+            NoopTextSystem.add_fonts(fonts)
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            NoopTextSystem.all_font_names()
+        }
+        fn font_id(&self, descriptor: &Font) -> gpui::Result<FontId> {
+            NoopTextSystem.font_id(descriptor)
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem.font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> gpui::Result<Bounds<f32>> {
+            NoopTextSystem.typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> gpui::Result<Size<f32>> {
+            NoopTextSystem.advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            NoopTextSystem.glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> gpui::Result<Bounds<DevicePixels>> {
+            NoopTextSystem.glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(&self, params: &RenderGlyphParams, bounds: Bounds<DevicePixels>) -> gpui::Result<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem.rasterize_glyph(params, bounds)
+        }
+        fn layout_line(&self, text: &str, size: Pixels, runs: &[FontRun]) -> LineLayout {
+            if text.contains("/var/lib/docker/volumes/") {
+                *self.engine_path.lock().unwrap() = Some(text.into());
+            }
+            NoopTextSystem.layout_line(text, size, runs)
+        }
+        fn recommended_rendering_mode(&self, font_id: FontId, font_size: Pixels) -> TextRenderingMode {
+            NoopTextSystem.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    let text = Arc::new(CheckedText::default());
+    let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), Some("demo paths"), text.clone());
+    cx.executor().allow_parking();
+    for scene in demo::scenes().iter().filter(|s| s.theme == ThemePref::Light) {
+        let (_, vcx) = open(&mut cx, scene, SIZES[0]);
+        let leaked = text.engine_path.lock().unwrap().take();
+        assert!(leaked.is_none(), "{} rendered a Docker engine path: {leaked:?}", scene.name);
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
     }
 }
 

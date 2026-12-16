@@ -86,6 +86,7 @@ pub fn valid_reply(name: &str, value: &Value) -> bool {
         "worktree_removals" => typed::<Vec<workspace::Removing>>(value),
         "list_accounts" => typed::<Vec<workspace::Account>>(value),
         "folder_children" => typed::<crate::guest_folders::Page>(value),
+        "project_folder_create" => value.is_null(),
         "cli_status" => typed::<Option<settings::CliStatus>>(value),
         "cli_versions" => typed::<Option<settings::CliVersions>>(value),
         "library_overview"
@@ -187,6 +188,8 @@ mod tests {
     fn guest_replies_do_not_change_shape_or_admit_desktop_actions() {
         let valid = serde_json::json!({"path":"/work","parent":"/","entries":["Project"],"next":null});
         assert!(valid_reply("folder_children", &valid));
+        assert!(valid_reply("project_folder_create", &Value::Null));
+        assert!(!valid_reply("project_folder_create", &serde_json::json!({"path":"/etc"})));
         assert!(!valid_reply("folder_children", &serde_json::json!({"path":7,"entries":[]})));
         assert!(!valid_reply("update_install", &Value::Null));
         assert!(!valid_reply("power_state", &Value::Null));

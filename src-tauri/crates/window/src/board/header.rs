@@ -15,7 +15,7 @@ use crate::theme::Palette;
 use crate::workspace::Live;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    AnyElement, AppContext, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
     StatefulInteractiveElement, Styled, Window, canvas, deferred, div, px,
 };
 use gpui_component::input::Input;
@@ -331,10 +331,14 @@ impl Board {
 
         let folder = FolderKey::for_chat(&ws.state, id);
         let paths = owner.host.session_paths();
+        let guest_path = folder
+            .as_ref()
+            .filter(|_| paths.is_guest())
+            .map(|key| live.cwd.as_deref().filter(|path| path.starts_with('/')).or(key.reported.as_deref()).unwrap_or(&key.saved));
+        let guest_label = guest_path.map(|path| paths.display(path));
         let folder_label = folder.as_ref().map(|key| {
             if paths.is_guest() {
-                let path = key.reported.as_deref().unwrap_or(&key.saved);
-                return (paths.leaf(path), Some(path), key.reported.is_some());
+                return (guest_label.as_deref().unwrap_or_default(), guest_path, key.reported.is_some());
             }
             match self.repositories.get(key).and_then(|lookup| lookup.answer.as_ref()) {
                 Some(Some(repo)) => (repo.name.as_str(), Some(repo.path.as_str()), repo.worktree),
@@ -547,6 +551,18 @@ impl Board {
         }
         if !lines.is_empty() {
             lines.push(Line::Rule);
+        }
+        if let Some(path) = guest_path.map(str::to_owned) {
+            let host = owner.host.clone();
+            lines.push(self.action("copy-folder", "Copy folder path".into(), vec![path.clone().into()], cx, move |_, _, cx| {
+                let written = host.write_clipboard_text(path.clone());
+                cx.background_spawn(async move {
+                    if let Err(e) = written.await {
+                        log::warn!("copy the folder path: {e}");
+                    }
+                })
+                .detach();
+            }));
         }
         for id in [ChatId::Luna, ChatId::Session] {
             let (key, label) = id.item();

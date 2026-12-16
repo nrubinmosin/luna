@@ -236,7 +236,10 @@ async fn show(scene: &Scene, opened: &Opened, scale: Option<u16>, cx: &mut Async
             if let Some(id) = place.local() {
                 host.output(id, demo::term_output(TermDemo::Selection).as_bytes());
             } else if let Some(guest) = host.guest.get() {
-                guest.output(place.id(), b"> Run the parser tests\r\n\r\nWorking in /work/parser\r\n12 tests passed.\r\n\r\n> ");
+                guest.output(
+                    place.id(),
+                    b"> Run the parser tests\r\n\r\nWorking in /home/agent/projects/parser\r\n12 tests passed.\r\n\r\n> ",
+                );
             }
         }
         return;

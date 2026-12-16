@@ -5,7 +5,7 @@ use crate::chat_ids::ChatId;
 use crate::dto::LinkState;
 use crate::identity::Target;
 use crate::kit::paint::source_list_shadow;
-use crate::kit::{Button, Line, MenuItem, R_CARD, Tipped, badge, face, list, menu, selected_text, status_dot, status_fill, tips_on};
+use crate::kit::{Button, Line, MenuItem, R_CARD, Tipped, badge, face, list, menu, selected_text, status_dot, tips_on};
 use crate::models::Models;
 use crate::state::Place;
 mod groups;
@@ -13,13 +13,13 @@ use crate::motion::{self, EASE_OUT};
 use crate::rename::Renaming;
 use crate::scale::u;
 use crate::selector::Selector;
-use crate::state::{Chat, Folder, Status, board_label};
+use crate::state::{Chat, Folder, board_label};
 use crate::theme::{Palette, gb};
 use crate::workspace::{Live, Workspace};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, FontWeight, HoverListenerMode, InteractiveElement,
-    IntoElement, KeyDownEvent, Modifiers, MouseButton, ParentElement, PathBuilder, Pixels, Point, Render, ScrollHandle, SharedString,
+    AnyElement, App, AppContext, Bounds, Context, Div, Entity, FocusHandle, FontWeight, HoverListenerMode, InteractiveElement, IntoElement,
+    KeyDownEvent, Modifiers, MouseButton, ParentElement, PathBuilder, Pixels, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div, point, px, rgb,
 };
 use gpui_component::input::Input;
@@ -506,7 +506,7 @@ impl Sidebar {
             }))
             .tip(self.tips, p, lines)
             .child(measure)
-            .child(bead(p, status, cx))
+            .child(status_dot(p, status))
             .child(name)
             .children(draft.map(|tag| {
                 let width = if live.prompt_hidden { 78. } else { 60. };
@@ -539,6 +539,7 @@ impl Sidebar {
 
     fn section(&self, p: &Palette, folder: &Folder, chats: &[Chat], group: &Group, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let ws = group.models.workspace.clone();
+        let paths = group.models.host.session_paths();
         let folder_id = folder.id.clone();
         let label = key(&group.target, format!("folder-{folder_id}"));
         let new_here = {
@@ -575,14 +576,11 @@ impl Sidebar {
             .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.toggle_folder(&folder_id, cx)))
             .tip(self.tips, p, vec![SharedString::from(folder.path.clone())])
             .child(div().w(u(10.)).flex_none().child(if folder.open { "▾" } else { "▸" }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::BOLD)
-                    .child(group.models.host.session_paths().leaf(&folder.path).to_owned()),
-            )
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(if paths.is_guest() {
+                paths.display(&folder.path).into_owned()
+            } else {
+                paths.leaf(&folder.path).to_owned()
+            }))
             .child(div().flex_none().child(chats.len().to_string()))
             .child(new_here);
         let rows: Vec<AnyElement> = if folder.open {
@@ -619,7 +617,7 @@ impl Sidebar {
                             .justify_center()
                             .tip(self.tips, p, lines)
                             .on_click(move |_, _, cx| ws_entity.update(cx, |w, cx| w.show_chat(&id, cx)))
-                            .child(bead(p, ws.shown_status(chat, cx), cx))
+                            .child(status_dot(p, ws.shown_status(chat, cx)))
                             .into_any_element(),
                     );
                 }
@@ -864,23 +862,6 @@ impl Render for Sidebar {
             .child(frame)
             .children(row_menu)
     }
-}
-
-fn bead(p: &Palette, status: Status, cx: &App) -> AnyElement {
-    let color = status_fill(p, status).0;
-    let bead = status_dot(p, status);
-    if status != Status::Working || motion::still(cx) {
-        return bead.into_any_element();
-    }
-    let ring = div().absolute().rounded_full().bg(color).with_animation(
-        "working-dot",
-        Animation::new(Duration::from_secs(2)).repeat(),
-        move |el, t| {
-            let spread = EASE_OUT.at((t / 0.55).min(1.));
-            el.inset(u(-5. * spread)).opacity(0.42 * (1. - spread))
-        },
-    );
-    div().relative().flex_none().size(u(8.)).child(ring).child(bead.relative()).into_any_element()
 }
 
 enum Glyph {

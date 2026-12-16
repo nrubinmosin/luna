@@ -811,7 +811,7 @@ impl Render for AccountsPanel {
         } else {
             rows.extend([heading(&p, "Add account"), self.add_row(&p, cx)]);
             if let Some(e) = &self.error {
-                rows.push(ui::alert(&p, Tone::Trouble, e.clone()));
+                rows.push(ui::alert(&p, Tone::Trouble, self.models.host.session_paths().display_message(e).into_owned()));
             }
             if self.native() {
                 let other = self.other_blocks();
@@ -1197,7 +1197,11 @@ impl AccountsPanel {
             || if self.root_error.is_some() { "Accounts folder unavailable" } else { "Reading the accounts folder..." },
             |r| r.path.as_str(),
         );
-        ui::card(p).children(self.root_error.as_ref().map(|error| ui::alert(p, Tone::Trouble, error.clone()))).child(
+        let paths = self.models.host.session_paths();
+        ui::card(p).children(self.root_error.as_ref().map(|error| {
+            ui::alert(p, Tone::Trouble, paths.display_message(error).into_owned())
+                .id("accounts-root-error").tip(tips && paths.is_guest(), p, vec![error.clone().into()])
+        })).child(
             div()
                 .flex()
                 .items_center()
@@ -1206,7 +1210,7 @@ impl AccountsPanel {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(label("accounts-root-path", p, path, true, tips))
+                        .child(super::path_label("accounts-root-path", p, paths, path, tips))
                         .child(ui::note(
                             p,
                             "Claude Code accounts live under anthropic/, Codex accounts under openai/. Move your account folders before changing the location. Running sessions keep their paths.",
@@ -1246,7 +1250,7 @@ impl AccountsPanel {
     fn question_text(&self, a: &Account, id: &Identity, cx: &gpui::App) -> String {
         let mut text = format!(
             "Deletes the folder {} and the login stored in it. Nothing signs you out anywhere else, and nothing here can bring it back.",
-            id.path
+            self.models.host.session_paths().display(&id.path)
         );
         let chats = self.models.workspace.read(cx).chats_on(a.provider.into(), &a.name);
         if !chats.is_empty() {

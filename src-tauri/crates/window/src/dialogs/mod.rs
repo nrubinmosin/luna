@@ -19,6 +19,7 @@ mod delete;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
 mod docker_guard;
+
 pub(crate) mod environment_remove;
 pub mod held;
 pub(crate) mod helpers;
@@ -569,7 +570,11 @@ impl Render for DialogLayer {
         } else {
             layer.items_center().justify_center().bg(crate::kit::scrim(&p)).child(open.view())
         };
-        crate::motion::fade_in(open.name(), layer)
+        if matches!(open, Dialog::DockerGuard(_) | Dialog::Crash(_) | Dialog::Held(_)) {
+            layer.into_any_element()
+        } else {
+            crate::motion::fade_in(open.name(), layer)
+        }
     }
 }
 
@@ -690,6 +695,11 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 }
                 "folder" => v.picked(arg, cx),
                 "browse" => v.pick_folder(window, cx),
+                "new-folder" => {
+                    if let Some((browser, _)) = &v.browser {
+                        browser.update(cx, |browser, cx| browser.new_folder(window, cx));
+                    }
+                }
                 "account" => {
                     let account = arg.parse::<usize>().ok().and_then(|n| v.accounts(cx).get(n.wrapping_sub(1)).cloned());
                     if let Some(a) = account {

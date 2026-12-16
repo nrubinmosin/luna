@@ -358,7 +358,7 @@ impl Render for Viewer {
             .bg(kit::head(&p))
             .shadow(kit::under_bar(&p));
         let name = Path::new(&view.path).file_name().and_then(|name| name.to_str()).unwrap_or(&view.path);
-        let path = display_path(&view.path);
+        let path = display_path(&view.scope.session_paths().display(&view.path));
         header = header.child(
             div()
                 .flex()
@@ -370,7 +370,7 @@ impl Render for Viewer {
                 .child(kit::path_text(&p, path.clone()).flex_1().min_w(u(if show_editor { 20. } else { 34. })).id("viewer-path").tip(
                     tips,
                     &p,
-                    vec![path],
+                    vec![display_path(&view.path)],
                 )),
         );
         if view.markdown && matches!(view.read, Some(Ok(_))) {
@@ -400,7 +400,7 @@ impl Render for Viewer {
         );
         let (body, footer, color): (_, SharedString, _) = match &mut view.read {
             None => (center("Reading file…", kit::Tone::Working, &p), "Reading".into(), p.info),
-            Some(Err(error)) => read_error(error, show_editor, &p, cx),
+            Some(Err(error)) => read_error(&view.scope.session_paths().display_message(error), show_editor, &p, cx),
             Some(Ok(doc)) => {
                 let body = if view.source {
                     if let Some(start) = doc.jump.take() {

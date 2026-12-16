@@ -339,6 +339,7 @@ pub mod cmd {
     pub const OPEN_SESSION_FOLDER: &str = "open_session_folder";
     /// One page of guest directory names. An empty path starts in guest work.
     pub const FOLDER_CHILDREN: &str = "folder_children";
+    pub const PROJECT_FOLDER_CREATE: &str = "project_folder_create";
     /// Input for a session: `{ id, data }`.
     pub const WRITE_SESSION: &str = "write_session";
     /// A session's PTY size: `{ id, cols, rows, pixelWidth, pixelHeight }`,
@@ -406,6 +407,7 @@ pub mod cmd {
         SESSION_PROPERTIES,
         OPEN_SESSION_FOLDER,
         FOLDER_CHILDREN,
+        PROJECT_FOLDER_CREATE,
         WINDOW_STATE,
         FLUSH_WINDOW_STATE,
         LIST_ACCOUNTS,

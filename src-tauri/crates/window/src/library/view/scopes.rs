@@ -167,9 +167,21 @@ impl LibraryPanel {
             .child(self.preview(&page))
     }
 
-    fn picker(&self, id: &str, face: String, items: Vec<DropItem>, width: f32, page: &Placement<'_>) -> Stateful<Div> {
+    fn picker(
+        &self,
+        id: &str,
+        face: String,
+        items: Vec<DropItem>,
+        width: f32,
+        page: &Placement<'_>,
+        item_tips: &[Option<SharedString>],
+    ) -> Stateful<Div> {
         let key = id.to_owned();
-        let caption = face.clone();
+        let caption = items
+            .iter()
+            .position(|item| item.chosen)
+            .and_then(|i| item_tips.get(i).cloned().flatten())
+            .unwrap_or_else(|| face.clone().into());
         Dropdown {
             id: key.clone(),
             face: face.into(),
@@ -180,20 +192,21 @@ impl LibraryPanel {
             on_toggle: self.act(page.cx, move |v, _, cx| v.toggle_menu(&key, cx)),
             on_close: self.act(page.cx, |v, _, cx| v.close_menu(cx)),
         }
-        .render_tipped(page.palette, self.tips)
+        .render_tipped_with(page.palette, self.tips, item_tips)
         .focusable()
         .tab_stop(true)
         .focus(|style| style.bg(page.palette.raise))
-        .tip(self.tips, page.palette, vec![caption.into()])
+        .tip(self.tips, page.palette, vec![caption])
     }
 
     fn where_picker(&self, id: &str, page: &Placement<'_>) -> Stateful<Div> {
+        let paths = self.scope_host.session_paths();
         let mut items: Vec<_> = std::iter::once(None)
             .chain(page.overview.folders.iter().map(Some))
             .map(|folder| {
                 let path = folder.map(|f| f.path.clone());
                 DropItem {
-                    label: path.clone().unwrap_or_else(|| "Everywhere".into()).into(),
+                    label: path.as_deref().map_or_else(|| "Everywhere".into(), |path| paths.display(path).into_owned()).into(),
                     chosen: page.folder.map(|f| &f.path) == path.as_ref(),
                     enabled: true,
                     group: None,
@@ -214,8 +227,13 @@ impl LibraryPanel {
                 v.add_folder(w, cx);
             }),
         });
-        let face = page.folder.map_or_else(|| "Everywhere".into(), |f| f.path.clone());
-        self.picker(id, face, items, 190., page)
+        let face = page.folder.map_or_else(|| "Everywhere".into(), |f| paths.display(&f.path).into_owned());
+        let item_tips = if paths.is_guest() {
+            std::iter::once(None).chain(page.overview.folders.iter().map(|f| Some(f.path.clone().into()))).collect()
+        } else {
+            Vec::new()
+        };
+        self.picker(id, face, items, 190., page, &item_tips)
     }
 
     fn where_bar(&self, page: &Placement<'_>) -> Div {
@@ -443,7 +461,9 @@ impl LibraryPanel {
         let path = page.folder.map(|f| f.path.clone());
         let summary = match (page.folder, decides, &from) {
             (Some(current), Some(source), _) if current.path != source.path => {
-                format!("As {} says · {}", self.models.host.session_paths().leaf(&source.path), folder_summary(reach, &self.scope, o))
+                let paths = self.scope_host.session_paths();
+                let label = if paths.is_guest() { paths.display(&source.path) } else { paths.leaf(&source.path).into() };
+                format!("As {label} says · {}", folder_summary(reach, &self.scope, o))
             }
             (Some(_), None, _) => format!("As outside · {}", folder_summary(reach, &self.scope, o)),
             (Some(_), Some(_), _) => folder_summary(reach, &self.scope, o),
@@ -515,7 +535,7 @@ impl LibraryPanel {
                     }
                 })
                 .collect();
-            line = line.child(self.picker(&format!("lib-except-{key}"), "Except…".into(), items, 92., page));
+            line = line.child(self.picker(&format!("lib-except-{key}"), "Except…".into(), items, 92., page, &[]));
         }
         let mut row = div().flex().flex_col().gap(u(2.)).child(line);
         if let Some(folder) = page.folder {
@@ -723,8 +743,8 @@ impl LibraryPanel {
             .items_center()
             .gap(u(6.))
             .child(div().font_weight(FontWeight::BOLD).child("Session preview"))
-            .child(self.picker("lib-preview-role", self.preview_role.label().into(), role_items, 88., page))
-            .when_some(account, |d, a| d.child(self.picker("lib-preview-account", a.key(), account_items, 145., page)))
+            .child(self.picker("lib-preview-role", self.preview_role.label().into(), role_items, 88., page, &[]))
+            .when_some(account, |d, a| d.child(self.picker("lib-preview-account", a.key(), account_items, 145., page, &[])))
             .child(self.where_picker("lib-preview-where", page))
             .children(toggle);
         let mut lines = div().flex().flex_col().gap(u(2.)).pb(u(3.));
@@ -817,7 +837,8 @@ impl LibraryPanel {
         };
         let (verdict, origin) = verdict(placed.audience, self.preview_role, scope, reach, folder.is_some(), problem.as_deref());
         let source = if let Some(folder) = folder {
-            let label = self.models.host.session_paths().leaf(&folder.path).to_owned();
+            let paths = self.scope_host.session_paths();
+            let label = if paths.is_guest() { paths.display(&folder.path) } else { paths.leaf(&folder.path).into() };
             if page.folder.is_some_and(|current| current.path != folder.path) {
                 format!("outer folder {label}")
             } else {
@@ -897,8 +918,14 @@ impl LibraryPanel {
             .gap(u(6.))
             .p(u(10.))
             .child(
-                self.short_text("lib-map-where", folder.map_or_else(|| "Everywhere".to_owned(), |f| f.path.clone()), Some(p.text_dim), p)
-                    .flex_none(),
+                self.short_text_tipped(
+                    "lib-map-where",
+                    folder.map_or_else(|| "Everywhere".to_owned(), |f| self.scope_host.session_paths().display(&f.path).into_owned()),
+                    folder.map_or_else(|| "Everywhere".into(), |f| f.path.clone().into()),
+                    Some(p.text_dim),
+                    p,
+                )
+                .flex_none(),
             )
             .when(columns.is_empty(), |d| d.child(ui::note(p, "There are no skills in the library.")))
             .children(scopes.chunks(per_group).enumerate().map(|(group, scopes)| {

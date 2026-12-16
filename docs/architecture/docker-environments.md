@@ -328,6 +328,20 @@ mount and refuses other mount changes on its held directory walk. The
 relay preserves the driver markers and `LUNA_DOCKER_PROXY=2` for the core.
 Provider launches drop all three.
 
+Window path labels derive from the originating attachment's
+`SessionPaths`. The home abbreviation is for display, and the folder
+browser expands it before sending a request. Both providers' cwd
+readings enter the same workspace model. Hover text and Copy use full
+guest paths, as does Docker approval.
+
+The browser sends `project_folder_create` over the matching guest UI's
+Call lane. Its arguments identify a browsed parent and a single new
+name. The core walks to the parent through held directories, checks
+its identity against the browse result, and calls `mkdirat` on that
+handle. The projects mount is the only permitted transition. A rename
+within that mount cannot redirect creation to a replacement directory.
+The window applies a successful reply only to the original attachment.
+
 The guest runs as `agent` with all capabilities dropped and
 no-new-privileges. It joins its own bridge and mounts the filtered socket
 volume read-only at `/run`. The image resolves `/var/run` there.
