@@ -227,13 +227,31 @@ with a parent set. Sync replaces each child's settings with the parent's.
 It preserves logins, Codex trusted projects, and each Codex account's hook
 grants. An invalid Codex child config is left in place.
 
-**Copy on every start** controls local copies on **This PC**. A selected
-parent also supplies a [template to environments](settings.md) on startup
-and after edits, even with that checkbox off. The guest has no separate
-parent. New and renamed accounts receive the latest template. Account
-files, sign-in and unsaved editor drafts stay separate for each target.
+Parent sync applies within the selected target. Each environment and
+This PC have their own parents and Copy on every start choice.
 
 Docker settings sync needs a guest volume on ext4, XFS, Btrfs, overlayfs,
 or tmpfs that reports file birth times. On an unsupported filesystem,
 including network filesystems, FUSE, 9p, and virtiofs, guest sync never
-writes settings. Failed accounts skip automatic helper resumes. Check the delivery status in **Settings → Environments**.
+writes settings.
+
+## Paste settings from another account
+
+Open **Accounts**, choose the destination target, then select **Paste from...**
+on the account you want to update. Pick a source of the same CLI. Unavailable
+targets appear disabled. Luna offers this once after the first environment
+sign-in if the account still has no settings. Select **Dismiss** to skip it.
+
+Review the new or changed keys and choose **Paste checked settings**.
+Each checked key replaces its destination value. Suspected secrets, including
+environment variables, show names only and start unchecked. Sign-ins,
+Codex trusted projects, hook trust, and MCP configuration stay local.
+Luna explains when a setting contains an incompatible path, executable,
+PowerShell command, or Windows sandbox table. When copying to This PC
+from an environment, check each setting you want. Hooks, commands and
+security settings can affect what runs on This PC.
+
+If a CLI is using the destination account, close those sessions before
+pasting. If the destination changed during review, start a fresh preview.
+Existing environment settings from earlier Luna versions stay in the
+account.

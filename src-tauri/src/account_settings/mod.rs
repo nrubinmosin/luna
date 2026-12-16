@@ -25,13 +25,14 @@ use toml_edit::DocumentMut;
 
 mod editor;
 mod files;
+mod portability;
 mod sync;
-pub(crate) mod templates;
 #[cfg(test)]
 mod testkit;
 
 // Every file of the module reaches the others' items through `use super::*`,
 // and the rest of the crate keeps its `crate::account_settings::X` paths.
+pub(crate) use editor::paste;
 pub(crate) use editor::{
     check_account_config, edit_account_identity, format_account_config, read_account_config, write_account_config_checked,
 };

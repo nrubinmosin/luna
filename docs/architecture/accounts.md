@@ -29,7 +29,7 @@
 
 Guest enumeration inspects candidate names under a held provider directory,
 skips unrelated or vanished entries, and records account identities without
-keeping their descriptors. Guest template delivery reopens one destination
+keeping their descriptors. Guest parent sync reopens one destination
 at a time under the usage hold and settings edit lock.
 It checks the device, inode and birth time and drains a provider-directory
 watch after reopening. Any removal, move-out, or move-in invalidates the
@@ -444,61 +444,40 @@ continue to consume these through their existing launch paths.
 
 Account roots, Codex trust, account health, library source and per-folder
 paths remain local. The delivery report counts skipped host paths without
-naming them. The guest resolves its own volume paths. It disables
-keep-awake and its own parent sync. A missing Luna settings file uses
-defaults. A malformed or unreadable file fails the transaction.
+naming them. The guest resolves its own volume paths and disables
+keep-awake. Parent selection and Copy on every start are local to each
+core. A missing Luna settings file uses defaults. A malformed or
+unreadable file fails the transaction.
 
-`account_settings/templates.rs` reads only a selected parent's ordinary
-single-link settings file through held directories. No parent leaves
-that provider alone. Two matching, nonblank reads guard against an
-editor saving in place. Heartbeats reopen and check identity, link count,
-size and modification time. An unchanged file reuses the parsed document.
-A syntactically valid partial write stable for at least 100 ms can pass.
-An edit that preserves identity, size and modification time can escape
-detection. A missing, unreadable, linked, malformed or blank
-parent cancels queued copies only for its provider and adds a diagnostic.
-A positive
-list projects portable preferences, permissions, hooks and sandbox choices
-without comments, login data, environment variables, MCP configuration or
-local trust. Claude `permissions.additionalDirectories` and `plansDirectory`
-and Codex `sandbox_workspace_write.writable_roots` and `log_dir` map
-explicit accounts and library roots to their guest volume equivalents.
-Relative paths stay relative. Unmapped absolute paths, Windows
-executables, PowerShell commands and Windows sandbox tables are skipped.
-Portable command text stays intact, including a quoted or unquoted
-Claude project variable followed by a relative hook path. A null marks
-a skipped scalar. Each list entry, including a skip or a translated
-directory, carries an HMAC-SHA256 identifier. The native core generates
-a random 256-bit key in its private `template-marker.key` on This PC.
-The guest can correlate repeated identifiers but cannot check guesses
-against a public hash of an omitted value. The original host paths stay local.
-Deny rules skip the secret-word heuristic and travel unless a host path
-makes them inapplicable.
-A guest checks the projection again before applying it.
+Accounts on any connected target can paste from another account of the
+same provider. The window captures both attachments and account folder
+identities. The Call-lane account settings paste command first returns
+a redacted key inventory and an opaque revision. The source sends only
+the selected settings, with its revision checked again. The target checks
+the selection and visible preview values before merging under the settings
+lock and account usage hold in the existing editor. The held-directory
+save rechecks the target revision before replacement. JSON is serialized
+again. TOML replaces selected items in the target document so untouched
+comments and formatting survive. The files on disk and IPC frames have
+size caps. Payloads never enter the editor draft or logs.
 
-`templates/guest.rs` keeps one desired revision and per-account receipts
-by provider, name and directory identity. It takes the usage hold without
-waiting under the edit lock. Busy accounts keep their existing files and
-only the newest template is retried. A matching provider hash advances a
-receipt without rewriting the account on unrelated changes. A deleted
-file forces reapplication. A private, verified `.luna-template.json` in
-the account follows renames and restarts. A scalar is installed only
-when absent or still equal to the last installed value. The guest stores
-hashes of installed scalar values and individual list entries,
-including the matcher for a hook handler. A skip preserves ownership
-only for the same source hash, irrespective of group or list position.
-Changing an entry to an unrelated, inapplicable path removes the old
-entry. The writer records the previous and proposed ownership with the
-exact proposed config hash before replacement. Recovery uses the proposed
-ownership only when the file matches that hash. Verification then trims
-the receipt. Invalid and oversized receipts start with no ownership.
-The delivery report warns that existing local rules need review until
-the next successful clean application. A linked
-receipt still fails the account. Matching
-guest-local entries stay local, including deny rules. The writer sweeps
-stale temporary files under the edit lock, uses the native
-Codex copy routine for projects and reviewed hooks, and verifies a private
-atomic replacement through the held directory. Shared blocked-account
+The preview includes unknown keys. Environment variables and Codex hook
+entries are reviewed individually. Suspected secrets are hidden and
+selected by name. MCP definitions are kept local because arguments, URLs
+and arbitrary headers can contain credentials. Sign-in files, trusted
+projects and hook review state stay on their accounts. Cross-platform
+checks flag recognized Windows or Unix paths, Windows shell commands and
+executables, and Windows sandbox tables. Commands and paths travel as
+written when eligible. Guest-to-PC paste starts unchecked, including
+hooks and execution and policy settings.
+
+On the first successful environment sign-in, Luna offers to paste if the
+account still has no settings. A private marker lives beside the account
+files and follows the account if renamed. Old template bookkeeping has
+no reader or writer. Existing account settings from earlier deliveries
+are ordinary local settings.
+
+Shared blocked-account
 and library reach keys select the same provider and name everywhere.
 Guest deletion leaves these selectors unchanged. A rename checks
 `account_selectors` on This PC. If agent blocks or named Library rules

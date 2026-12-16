@@ -23,7 +23,7 @@ const START: &str = "cccccccccccccccccccccccccccccccc";
 fn seed() -> Value {
     use sha2::{Digest, Sha256};
     let payload = json!({
-        "templates":{"claude":null,"codex":null},"maxHelpers":7,"agentBlockedAccounts":[],"delegateAutoCompactTokens":0,"copyOnSelect":"off",
+        "maxHelpers":7,"agentBlockedAccounts":[],"delegateAutoCompactTokens":0,"copyOnSelect":"off",
         "library":{"instructions":{"notes":["all"]},"audience":{"instructions":{"notes":"chats"}}}
     })
     .to_string();
@@ -31,8 +31,8 @@ fn seed() -> Value {
     let library = json!({"source":"b".repeat(64),"items":{},"hashes":{}});
     let revision = format!("{:x}", Sha256::digest(serde_json::to_vec(&json!(["b".repeat(64), {}, []])).unwrap()));
     json!({"startId":START,"environment":"0123456789abcdef0123456789abcdef","library":library,"snapshot":{
-        "version":3,"coordinator":"a".repeat(32),"payload":payload,"drainEpoch":null,
-        "desired":{"settings":{"hash":hash,"sequence":1},"templates":1,"library":revision}
+        "version":4,"coordinator":"a".repeat(32),"payload":payload,"drainEpoch":null,
+        "desired":{"settings":{"hash":hash,"sequence":1},"library":revision}
     }})
 }
 

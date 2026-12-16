@@ -298,7 +298,7 @@ impl Scene {
                     "revision": 0, "available": true, "canCreate": true,
                     "environments": [{
                         "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),"volume":"work-luna","fingerprint":"shown","status":"Running","removable":true,
-                        "settingsDelivery": (self.name == "settings-environments").then_some("Settings pending · Waiting for codex/work · Skipped codex Windows sandbox"),
+                        "settingsDelivery": (self.name == "settings-environments").then_some("Settings pending · Library applied"),
                         "digest":format!("sha256:{}", "a".repeat(64)), "offeredDigest":format!("sha256:{}", "b".repeat(64))
                     }],
                 }),
@@ -406,7 +406,15 @@ impl Scene {
             host.fail(command, Some(why));
         }
         let (mailbox, inbox) = mailbox();
-        let accounts_demo = matches!(self.name, "accounts-targets" | "accounts-guest" | "accounts-rules" | "accounts-device");
+        let accounts_demo = matches!(
+            self.name,
+            "accounts-targets"
+                | "accounts-guest"
+                | "accounts-rules"
+                | "accounts-device"
+                | "accounts-paste-sources"
+                | "accounts-paste-review"
+        );
         if accounts_demo
             || matches!(
                 self.name,

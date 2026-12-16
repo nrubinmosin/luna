@@ -2,7 +2,6 @@
 //! coordinator, one guest process and a strictly increasing request number.
 //! The application build and the ordinary command protocol play no part.
 use super::{hex, seed, EnvironmentId};
-use crate::account_settings::templates::Report;
 use crate::library::exchange as library;
 use crate::{
     corelink::transport::Relay,
@@ -18,7 +17,7 @@ pub(crate) const OPEN: u8 = 6;
 const ASK: u8 = 7;
 const REPLY: u8 = 8;
 const LIMIT: usize = 4096;
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 const MIN: u16 = 1;
 const CHUNK: usize = 2400;
 const REFRESH: &str = "The guest control protocol is incompatible. This environment needs Refresh.";
@@ -105,7 +104,6 @@ enum Action {
     Unseal,
     Stop,
     WindDown,
-    TemplateStatus(seed::Revision),
     Settings { offset: usize, data: String, last: bool },
     Activity { epoch: u64, closing: bool },
     PowerCommit { epoch: u64 },
@@ -156,7 +154,6 @@ enum Outcome {
     More,
     Library { size: usize },
     Applied(seed::Revision),
-    Accounts(Report),
     Rejected(seed::Failure),
     Stopping,
     Busy,
@@ -174,7 +171,7 @@ struct Transfer {
 impl Transfer {
     fn append(&mut self, version: u16, offset: usize, data: String, last: bool) -> io::Result<Option<Vec<u8>>> {
         let start = self.started.get_or_insert_with(std::time::Instant::now);
-        if version < 2 || start.elapsed() > Duration::from_secs(12) || offset != self.bytes.len() || data.len() > CHUNK * 4 / 3 {
+        if version < 3 || start.elapsed() > Duration::from_secs(12) || offset != self.bytes.len() || data.len() > CHUNK * 4 / 3 {
             return Err(invalid());
         }
         let bytes = STANDARD.decode(data).map_err(|_| invalid())?;
@@ -311,6 +308,7 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
             return Err(invalid());
         }
         let result = match action {
+            Action::Settings { .. } if version < 3 => Outcome::Rejected(seed::Failure::Refresh),
             Action::Settings { offset, data, last } => match transfer.append(version, offset, data, last)? {
                 None => Outcome::More,
                 Some(bytes) => match seed::live(&bytes, &coordinator, connection) {
@@ -318,15 +316,6 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                     Err(why) => Outcome::Rejected(why),
                 },
             },
-            Action::TemplateStatus(revision) => {
-                if version < 2 {
-                    return Err(invalid());
-                }
-                match seed::progress(connection, &revision) {
-                    Ok(report) => Outcome::Accounts(report),
-                    Err(why) => Outcome::Rejected(why),
-                }
-            }
             Action::Status => Outcome::State(status()),
             Action::Seal => match Maintenance::take(dir) {
                 Ok(held) => {
@@ -469,7 +458,7 @@ impl Link {
         // and Quit even if a different release cannot attest quiet.
         link.build_matches =
             matches!(&welcome, Welcome::Accepted { release:Some((v,fp)),.. } if v==env!("CARGO_PKG_VERSION") && fp==env!("LUNA_CORE_FP"));
-        link.power = matches!(&welcome, Welcome::Accepted { power: true, version: 2, .. });
+        link.power = matches!(&welcome, Welcome::Accepted { power: true, version: 2.., .. });
         if matches!(&welcome, Welcome::Accepted { library: true, version: 2.., .. }) {
             link.library = Some(library::Cursor::connected());
         }
@@ -554,16 +543,8 @@ impl Link {
         Ok(response.result)
     }
 
-    pub fn accounts(&mut self, revision: &seed::Revision) -> Result<Result<Report, seed::Failure>, String> {
-        match self.ask(Action::TemplateStatus(revision.clone()))? {
-            Outcome::Accounts(report) => Ok(Ok(report.sanitize())),
-            Outcome::Rejected(why) => Ok(Err(why)),
-            _ => Err(INVALID.into()),
-        }
-    }
-
     pub fn sync(&mut self, snapshot: &seed::Snapshot) -> Result<Result<seed::Revision, seed::Failure>, String> {
-        if self.version < 2 {
+        if self.version < 3 {
             return Ok(Err(seed::Failure::Refresh));
         }
         let bytes = snapshot.encode().map_err(|e| e.message())?;
@@ -719,7 +700,8 @@ mod tests {
     #[test]
     fn both_sides_check_the_protocol_range_and_process_binding_independently_of_the_ui_build() {
         let expected = open().guest;
-        for (min, max, compatible) in [(0, 0, false), (0, 1, true), (1, 1, true), (1, 9, true), (2, 9, true), (3, 9, false), (2, 1, false)]
+        for (min, max, compatible) in
+            [(0, 0, false), (0, 1, true), (1, 1, true), (1, 9, true), (2, 9, true), (3, 9, true), (4, 9, false), (2, 1, false)]
         {
             let client = Open { min, max, ..open() };
             let server = Open { min, max, ..open() };
@@ -739,7 +721,7 @@ mod tests {
             incarnation: ipc::incarnation(),
             library: version >= 2,
         };
-        assert!(open().verify(reply(3, ipc::incarnation())).is_err());
+        assert!(open().verify(reply(4, ipc::incarnation())).is_err());
         assert!(open().verify(reply(0, ipc::incarnation())).is_err());
         assert!(open().verify(reply(1, "wrong".into())).is_err());
         assert!(open().accept(None).is_err());
@@ -769,22 +751,8 @@ mod tests {
     }
 
     #[test]
-    fn account_failures_and_pending_names_share_one_bounded_reply() {
-        let names = vec![format!("claude/{}", "a".repeat(64)); 30];
-        let accounts =
-            Report { pending: names.clone(), failures: names, more: u32::MAX, failed_more: u32::MAX, ..Default::default() }.sanitize();
-        let reply = ipc::encode(REPLY, &Response { seq: u64::MAX, result: Outcome::Accounts(accounts) }).unwrap();
-        assert!(reply.len() < LIMIT);
-    }
-
-    #[test]
-    fn chunked_template_round_trip_respects_the_control_limit() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("anthropic/parent");
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut settings = crate::settings::Settings { accounts_root: Some(root.path().to_str().unwrap().into()), ..Default::default() };
-        settings.settings_parents.claude = Some("parent".into());
-        std::fs::write(dir.join("settings.json"), json!({"model":"m".repeat(CHUNK*3)}).to_string()).unwrap();
+    fn chunked_settings_round_trip_respects_the_control_limit() {
+        let settings = crate::settings::Settings { agent_blocked_accounts: vec!["x".repeat(CHUNK * 3)], ..Default::default() };
         let bytes = seed::Snapshot::from_settings(settings, &mut None).unwrap().0.encode().unwrap();
         assert!(bytes.len() > CHUNK);
         let mut transfer = Transfer::default();
@@ -796,23 +764,23 @@ mod tests {
             let frame = ipc::encode(ASK, &Request { seq, action }).unwrap();
             assert!(frame.len() < LIMIT);
             let Action::Settings { offset, data, last } = request(&mut frame.as_slice(), seq, false).unwrap() else { panic!() };
-            assert_eq!(transfer.append(2, offset, data, last).unwrap().as_ref(), last.then_some(&bytes));
+            assert_eq!(transfer.append(3, offset, data, last).unwrap().as_ref(), last.then_some(&bytes));
         }
     }
 
     #[test]
-    fn settings_are_complete_bounded_ordered_and_v2_only() {
+    fn settings_are_complete_bounded_ordered_and_v3_only() {
         let mut transfer = Transfer::default();
         let data = STANDARD.encode(vec![1; CHUNK]);
-        assert!(transfer.append(1, 0, data.clone(), true).is_err());
-        assert!(transfer.append(2, 1, data.clone(), false).is_err());
-        assert!(transfer.append(2, 0, STANDARD.encode([1]), false).is_err());
-        assert!(transfer.append(2, 0, data.clone(), false).unwrap().is_none());
-        assert!(transfer.append(2, 0, data, true).is_err());
-        assert_eq!(transfer.append(2, CHUNK, STANDARD.encode([2]), true).unwrap().unwrap().len(), CHUNK + 1);
+        assert!(transfer.append(2, 0, data.clone(), true).is_err());
+        assert!(transfer.append(3, 1, data.clone(), false).is_err());
+        assert!(transfer.append(3, 0, STANDARD.encode([1]), false).is_err());
+        assert!(transfer.append(3, 0, data.clone(), false).unwrap().is_none());
+        assert!(transfer.append(3, 0, data, true).is_err());
+        assert_eq!(transfer.append(3, CHUNK, STANDARD.encode([2]), true).unwrap().unwrap().len(), CHUNK + 1);
         assert!(transfer.bytes.is_empty());
         transfer.bytes.resize(seed::MAX, 0);
-        assert!(transfer.append(2, seed::MAX, STANDARD.encode([1]), true).is_err());
+        assert!(transfer.append(3, seed::MAX, STANDARD.encode([1]), true).is_err());
     }
 
     #[test]

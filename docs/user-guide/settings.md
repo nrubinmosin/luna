@@ -58,40 +58,9 @@ local. If **Attach** reports that the guest needs **Refresh**, choose
 without starting helpers. Signs of unfinished sessions or unexpected
 processes still prevent maintenance.
 
-Choose a parent in **Accounts → Shared settings** on **This PC** to send
-its portable Claude Code or Codex preferences to every environment.
-**Settings → Environments** shows whether delivery succeeded, failed or
-is waiting for named accounts. Finish work on a busy account to let it
-take the latest edit. A missing, blank or invalid parent leaves that
-provider's files alone. If a guest account cannot be updated, Luna names
-it and skips automatic helper resumes there. Other accounts still work.
-
-If Luna cannot confirm that a previous helper stopped, Settings lists
-the affected accounts as pending. If a damaged record has no account
-name, all accounts wait. You can still start work manually. Luna checks
-again automatically. This warning alone does not prevent an idle exit.
-If the warning persists, finish other work before
-restarting the container. A rebuilt template receipt means Luna can no
-longer tell which existing rules it supplied. Review those rules,
-especially permissions, on the guest.
-
-Templates fill missing settings and update values Luna supplied. A local
-edit to a scalar setting takes precedence. Removing a field or list entry
-from a parent removes its copy. Guest-only entries and skipped settings
-stay in place. Moving entries does not change which ones Luna manages.
-Replacing a rule with a different, unsupported one removes the old copy.
-Luna filters permission rules, folders and hook commands
-individually. Deny rules travel even if they mention a sensitive word,
-unless they name a host path. Account logins and trust stay local.
-
-In Claude's `additionalDirectories` and `plansDirectory` and Codex's
-`writable_roots` and `log_dir`, Luna translates paths under the accounts
-and library roots. Relative folders stay relative. It skips other absolute
-paths, including Unix paths and drive paths like `//e/...`. It skips Windows
-sandbox settings and commands it recognizes as Windows-specific or
-containing an absolute host path. It sends accepted commands unchanged.
-Review them before sharing a parent. Embedded secrets in text can travel
-with it. The skipped list shows categories only.
+**Settings → Environments** shows delivery of shared Luna settings and
+the Library. Use [Paste from in Accounts](accounts.md#paste-settings-from-another-account)
+for a one-time copy of Claude Code or Codex settings.
 
 - **Start** starts the container and checks the guest core without switching
   windows. It requires an environment that supports idle shutdown.

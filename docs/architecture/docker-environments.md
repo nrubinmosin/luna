@@ -148,76 +148,32 @@ unreachable from the window until it goes idle and the operator runs
 Refresh.
 Creation, Start, Prepare and discovery share the launch transaction.
 
-1. `environments/seed.rs` projects This PC settings and both provider
-   templates into one document, assigns a sequence and hashes the payload.
-   Envelope v3 binds the coordinator incarnation, environment ID, random
-   start ID, matching settings and template revisions and the required
-   Library revision. Older envelopes require Refresh. A draining rule
-   supplies its odd epoch. The native core streams the manifest and contents
-   with the settings in chunks of up to 64 KiB before the hello on
-   `docker exec -i -u agent <id> <exe> relay-seeded <start ID>`.
-2. The relay checks the IDs and forwards the bounded envelope to the
-   child on a private socket. Only the singleton winner applies it.
-   A contender losing the lock acknowledges contention with the start
-   ID and its relay waits for the winner's discovery. EOF cannot stand
-   in for that acknowledgment.
-   Before applying templates the winner ends the previous core's tied jobs
-   and checks saved turns. Every saved guest helper, keeper tie and
-   pending job carries its own kernel boot, PID namespace and init start
-   ticks. Only a different start on that record proves staleness. A failed
-   write of `guest-retirement.json` cannot make newer jobs appear stale.
-   A missing start identity cannot prove a restart.
-   Restore takes the same snapshot, recovering valid helpers even if
-   a neighboring record is malformed. A turn without proof of exit
-   delays template writes and automatic resume on its own account.
-   Unreadable records without an identifiable account delay all accounts.
-   Manual work stays available. Later passes check surviving jobs without
-   signaling processes of new turns. A container restart clears stamped
-   evidence. Unreadable records without a stamp remain uncertain until
-   repaired or replaced. An old job alone does not veto idle exit.
-   Under the settings lock the winner merges the allowed fields, writes atomically,
-   reads back the complete file, compares bytes and decodes the saved
-   settings. It saves and checks a private copy of the complete snapshot
-   in `guest-settings.json`. The winner attempts every selected account
-   before acknowledging the start ID and revision on the same socket.
-   The relay allows 16 seconds for the receipt and commits the exact
-   verified start over that socket. A late acknowledgment after relay
-   timeout cannot authorize automatic work. A busy writer blocks launch.
-   An unsafe or invalid account blocks only
-   its own helpers from resuming automatically. The delivery report names
-   failed accounts and other accounts can proceed.
-   A retry can finish partially applied work without replaying a stale
-   snapshot from disk.
-   A failed start returns the reason through the original exec. No settings
-   values appear in arguments or diagnostics.
-3. Only a verified start can publish discovery, restore chats and helpers,
-   take pending spawns or start the notifier. A validation probe skips
-   both seeding and automatic work.
+1. The native core projects the shared Luna settings into an envelope.
+   Seed v4 binds the coordinator, environment, random start ID, settings
+   sequence and hash, and the required Library revision. It sends the
+   envelope over stdin in chunks up to 64 KiB before the guest hello.
+   Older seeds require Refresh.
+2. The singleton winner retires the last generation's tied jobs and
+   verifies the shared settings, Library and its private snapshot. Each
+   guest job carries its own kernel boot, PID namespace and init start
+   time. An unconfirmed job blocks automatic resume and account settings
+   writes for the affected account, or all accounts if unidentified.
+   The relay commits the exact start receipt before automatic work.
+   Contenders acknowledge contention and wait for the winner's discovery.
+3. Only a verified start publishes discovery and restores automatic work.
+   Validation probes skip both seeding and automatic work.
 
-While connected the worker samples This PC settings and selected parent
-file metadata on each heartbeat. A change to either template advances the same
-revision as a settings edit. The hash includes skip markers but excludes
-the original skipped values and comments.
-Control v2 carries one ordered settings transfer at a time in chunks of at most
-2,400 bytes, with a 512 KiB total limit. A large template can exhaust
-the 12-second transfer deadline even below that limit. Partial transfers disappear
-with the link. A busy writer retries the newest revision on the next
-heartbeat. Other refusals delay retries of the same revision for 30
-seconds, doubling up to five minutes. A new revision bypasses the delay.
-Automatic shutdown offers the current revision again if needed, waits
-for pending delivery and vetoes changes during confirmation. Explicit
-shutdown skips this check. The guest rejects older revisions from the
-same coordinator and superseded connections.
+Control v3 accepts ordered settings transfers of up to 512 KiB, in 2,400-byte
+chunks, with a 12-second deadline. Older control peers can still perform
+maintenance and report that settings need Refresh. Partial transfers disappear
+with the link. A busy writer retries the newest revision on the next heartbeat.
+Other refusals back off at 30 seconds up to five minutes. New revisions
+bypass the delay. Automatic shutdown waits for pending delivery. The
+guest rejects superseded connections and stale revisions.
 
-A receipt for the snapshot alone does not complete live delivery. The
-host also asks for account progress and previous-job holds on that
-connection and revision. The guest retries the current document on these
-polls, on account creation or rename and every 30 seconds during an
-outage. It never needs a local parent. `SettingsDelivery` reports desired
-and applied revisions, pending or failed delivery, up to 24 waiting
-and 24 failed account keys, overflow counts, skipped categories and
-counts of machine-local fields. Invalid or directional labels count as
-overflow. The Settings row subscribes to native delivery changes.
+Settings delivery reports shared settings and Library progress. Each
+environment stores its own parent settings choices. To copy account
+settings between targets, the window uses the two separate UI links.
 See [settings scope](accounts.md#luna-settings-in-docker).
 
 ## Host ownership
@@ -368,7 +324,7 @@ symlink, copy its link text instead. Across trees make separate files.
 The initializer copies `work`, `home` and `luna/accounts` without following
 links. It restores directory modification times after copying children
 and verifies those times, paths, counts, sizes and link targets, plus SHA-256
-of every regular account file, including any template receipts stored
+of every regular account file, including any local settings stored
 there. It assigns them to the agent and syncs
 both volumes. A retry before the seed checkpoint clears just these new
 trees and repeats the copy. A later retry skips copying. The driver

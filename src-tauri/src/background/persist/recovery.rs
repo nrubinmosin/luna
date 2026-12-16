@@ -47,10 +47,7 @@ impl Waiting {
         self.pending.iter().any(|p| p.account.as_deref().is_none_or(|a| a == path))
     }
 
-    pub fn affected(&self) -> impl Iterator<Item = Option<&str>> {
-        self.pending.iter().map(|p| p.account.as_deref())
-    }
-
+    #[cfg(test)]
     pub fn any(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -103,12 +100,10 @@ fn account_path(path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
-    let Some(volume) = crate::core_volume::root() else { return true };
+    let Ok(root) = crate::accounts::default_accounts_root() else { return false };
     let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else { return false };
     crate::accounts::validate_name(name).is_ok()
-        && [Provider::Claude, Provider::Codex]
-            .iter()
-            .any(|p| volume.join("luna/accounts").join(p.accounts_dir()).join(name).to_str() == Some(path))
+        && [Provider::Claude, Provider::Codex].iter().any(|p| root.join(p.accounts_dir()).join(name).to_str() == Some(path))
 }
 
 fn recover(
@@ -150,14 +145,24 @@ fn recover(
     (retired, waiting)
 }
 
-pub(crate) fn retire_guest() -> (Retired, Waiting) {
-    recover(
+static WAITING: std::sync::LazyLock<Mutex<Waiting>> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn blocks_guest_account(path: &str) -> bool {
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    waiting.scan();
+    waiting.blocks(path)
+}
+
+pub(crate) fn retire_guest() -> Retired {
+    let (retired, waiting) = recover(
         &crate::paths::data_dir().join("guest-retirement.json"),
         &saved_file(),
         container_start(),
         keeper::retire_guest,
         crate::secret::write_private_synced,
-    )
+    );
+    *WAITING.lock().unwrap_or_else(|e| e.into_inner()) = waiting;
+    retired
 }
 
 #[cfg(test)]

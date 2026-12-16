@@ -283,10 +283,10 @@ function Invoke-Switch {
         $claudeParent = Join-Path $stage 'accounts/anthropic/template'
         $codexParent = Join-Path $stage 'accounts/openai/template'
         $null = New-Item -ItemType Directory -Path $claudeParent, $codexParent
-        $claudeTemplate = Join-Path $claudeParent 'settings.json'
-        $codexTemplate = Join-Path $codexParent 'config.toml'
-        [IO.File]::WriteAllText($claudeTemplate, '{"effortLevel":"medium"}')
-        [IO.File]::WriteAllText($codexTemplate, 'model_reasoning_effort = "medium"')
+        $claudeParentFile = Join-Path $claudeParent 'settings.json'
+        $codexParentFile = Join-Path $codexParent 'config.toml'
+        [IO.File]::WriteAllText($claudeParentFile, '{"model":"native-parent-fixture","effortLevel":"medium"}')
+        [IO.File]::WriteAllText($codexParentFile, 'model = "native-parent-fixture"')
         $devToken = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
         $start.Environment['LUNA_DEV_TOKEN'] = $devToken
         $start.Environment['LUNA_DEV_FOLDER'] = $nativeWork
@@ -452,7 +452,7 @@ function Invoke-Switch {
         # while the native reader continues to serve This PC.
         Expect-Drive 'links' "This PC Up, $name Up" 60
         if ($Case -ceq 'EndToEnd') {
-            Assert-GuestTemplates 'medium'
+            Assert-GuestSettingsIsolated
             Assert-AcceptanceAccounts
             Start-ChatOnStoppedEnvironment
         } else {

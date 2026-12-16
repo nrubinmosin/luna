@@ -1,0 +1,605 @@
+use super::*;
+use crate::{Targets, host::CommandSource, identity::Target};
+use serde::Deserialize;
+
+const COMMAND: &str = cmd::ACCOUNT_SETTINGS_PASTE;
+
+struct Group {
+    name: String,
+    scope: Option<Attachment>,
+    accounts: Option<Vec<Account>>,
+}
+
+#[derive(Clone)]
+struct Source {
+    group: String,
+    scope: Attachment,
+    account: Account,
+}
+
+#[derive(Deserialize)]
+struct Preview {
+    revision: Option<String>,
+    rows: Vec<Setting>,
+}
+
+#[derive(Deserialize)]
+struct Setting {
+    key: Vec<String>,
+    value: Option<String>,
+    hidden: bool,
+    review: bool,
+    reason: Option<String>,
+}
+
+struct Choice {
+    setting: Setting,
+    old: Option<String>,
+    status: &'static str,
+    hidden: bool,
+    checked: bool,
+    available: bool,
+}
+
+struct Review {
+    source: Source,
+    from: Value,
+    to: Value,
+    revision: String,
+    target_revision: Option<String>,
+    guarded: bool,
+    rows: Vec<Choice>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Written {
+    status: String,
+    durability_error: Option<String>,
+    will_overwrite_on_sync: Option<bool>,
+}
+
+pub(super) struct Paste {
+    account: Account,
+    scope: Attachment,
+    target: String,
+    groups: Vec<Group>,
+    review: Option<Review>,
+    reading: bool,
+    saving: bool,
+    saved: Option<String>,
+    error: Option<String>,
+    close: OnClick,
+    models: Models,
+}
+
+impl Paste {
+    pub fn new(models: Models, account: Account, scope: Attachment, close: OnClick, cx: &mut Context<Self>) -> Self {
+        let target = crate::target_name(scope.target(), cx).unwrap_or("Target").to_owned();
+        let groups: Vec<_> = cx
+            .global::<Targets>()
+            .0
+            .iter()
+            .map(|(name, models)| Group {
+                name: name.clone(),
+                scope: targets::connected(models, cx).then(|| Attachment::capture(&models.host)),
+                accounts: None,
+            })
+            .collect();
+        let requests: Vec<_> =
+            groups.iter().map(|g| g.scope.as_ref().map(|scope| quiet::<Vec<Account>>(scope, cmd::LIST_ACCOUNTS, json!({})))).collect();
+        let provider = account.provider;
+        cx.spawn(async move |this, cx| {
+            let answers = futures::future::join_all(requests.into_iter().map(|read| async move {
+                read?.await.ok().map(|mut list| {
+                    list.retain(|a| a.provider == provider);
+                    list
+                })
+            }))
+            .await;
+            let _ = this.update(cx, |v, cx| {
+                for (group, answer) in v.groups.iter_mut().zip(answers) {
+                    if answer.is_none() {
+                        group.scope = None;
+                    }
+                    group.accounts = answer;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Self { account, scope, target, groups, review: None, reading: false, saving: false, saved: None, error: None, close, models }
+    }
+
+    fn act(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> OnClick {
+        let this = cx.weak_entity();
+        Rc::new(move |_, cx| {
+            let _ = this.update(cx, &f);
+        })
+    }
+
+    fn pick(&mut self, source: Source, cx: &mut Context<Self>) {
+        if self.reading || self.saving {
+            return;
+        }
+        let target = self.scope.clone();
+        let account = self.account.clone();
+        self.error = None;
+        self.reading = true;
+        cx.spawn(async move |this, cx| {
+            let result = read_review(source, target, account).await;
+            let _ = this.update(cx, |v, cx| {
+                v.reading = false;
+                match result {
+                    Ok(review) => v.review = Some(review),
+                    Err(error) => v.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let Some(review) = self.review.as_ref() else { return };
+        let selected: Vec<_> = review
+            .rows
+            .iter()
+            .filter(|row| row.checked && row.available)
+            .map(|row| json!({"key":row.setting.key, "value":row.setting.value}))
+            .collect();
+        if selected.is_empty() {
+            return;
+        }
+        self.saving = true;
+        self.error = None;
+        let to = self.scope.clone();
+        let from = review.source.scope.clone();
+        let args = json!({
+            "action":"select", "account":review.from, "revision":review.revision,
+            "keys":selected.iter().map(|row| &row["key"]).collect::<Vec<_>>(), "targetWindows":to.session_paths().windows(),
+        });
+        let mut write = json!({
+            "action":"apply", "account":review.to, "revision":review.target_revision,
+            "sourceWindows":from.session_paths().windows(), "selected":selected,
+        });
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                write["encoded"] = quiet::<String>(&from, COMMAND, args).await?.into();
+                this.update(cx, |_, _| ()).map_err(|_| Attachment::CHANGED.to_owned())?;
+                from.ensure_current()?;
+                quiet::<Written>(&to, COMMAND, write).await
+            }
+            .await;
+            let _ = this.update(cx, |v, cx| {
+                v.saving = false;
+                match result {
+                    Ok(written) if written.status == "saved" => {
+                        v.review = None;
+                        let mut note = String::from("Settings pasted.");
+                        if written.will_overwrite_on_sync == Some(true) {
+                            note.push_str(" Parent sync can replace these settings.");
+                        }
+                        if written.durability_error.is_some() {
+                            note.push_str(" Luna could not confirm the save reached the drive.");
+                        }
+                        v.saved = Some(note);
+                    }
+                    Ok(_) => v.error = Some("The target settings changed. Go back and open a fresh preview.".into()),
+                    Err(error) => v.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn saving(&self) -> bool {
+        self.saving
+    }
+
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub fn pick_first(&mut self, cx: &mut Context<Self>) {
+        let source = self.groups.iter().find_map(|group| {
+            let scope = group.scope.as_ref()?;
+            let account = group.accounts.as_ref()?.iter().find(|a| scope.target() != self.scope.target() || a.name != self.account.name)?;
+            Some(Source { group: group.name.clone(), scope: scope.clone(), account: account.clone() })
+        });
+        if let Some(source) = source {
+            self.pick(source, cx);
+        }
+    }
+
+    fn groups(&self, p: &Palette, cx: &Context<Self>) -> Div {
+        let mut result = div().flex().flex_col().gap(u(8.)).p(u(10.));
+        for (i, group) in self.groups.iter().enumerate() {
+            let mut rows = ui::card(p).child(div().flex_none().font_weight(FontWeight::BOLD).child(group.name.clone()));
+            match (&group.scope, &group.accounts) {
+                (Some(scope), Some(accounts)) if scope.ensure_current().is_ok() => {
+                    if accounts.is_empty() {
+                        rows = rows.child(ui::note(p, format!("No {} accounts", self.account.provider.label())));
+                    }
+                    for (n, account) in accounts.iter().enumerate() {
+                        let same = scope.target() == self.scope.target() && account.name == self.account.name;
+                        let source = Source { group: group.name.clone(), scope: scope.clone(), account: account.clone() };
+                        rows = rows.child(ui::button(
+                            &format!("paste-source-{i}-{n}"),
+                            p,
+                            if same { format!("{} · destination", account.name) } else { account.name.clone() },
+                            !same && !self.reading,
+                            self.act(cx, move |v, cx| v.pick(source.clone(), cx)),
+                        ));
+                    }
+                }
+                (Some(_), None) => rows = rows.child(ui::note(p, "Reading accounts...")),
+                _ => rows = rows.child(ui::button(&format!("paste-unavailable-{i}"), p, "Unavailable", false, Rc::new(|_, _| {}))),
+            }
+            result = result.child(rows);
+        }
+        result
+    }
+
+    fn rows(&self, review: &Review, p: &Palette, cx: &Context<Self>) -> Div {
+        let mut area = div().flex().flex_col().gap(u(6.)).p(u(10.));
+        if review.guarded {
+            area = area.child(ui::alert(p, Tone::Attention,
+                "Review each setting before copying to This PC. Hooks and commands can run here. Permissions, sandbox, and approval settings affect what the CLI can do.",
+            ));
+        }
+        if review.rows.is_empty() {
+            area = area.child(ui::note(p, "This account has no settings to copy."));
+        }
+        for (i, row) in review.rows.iter().enumerate() {
+            let check = self.act(cx, move |v, cx| {
+                if !v.saving
+                    && let Some(row) = v.review.as_mut().and_then(|r| r.rows.get_mut(i)).filter(|r| r.available)
+                {
+                    row.checked = !row.checked;
+                    cx.notify();
+                }
+            });
+            let mut card = ui::card(p).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .child(ui::button(
+                        &format!("paste-key-{i}"),
+                        p,
+                        if row.checked { "☑" } else { "☐" },
+                        row.available && !self.saving,
+                        check,
+                    ))
+                    .child(div().min_w_0().flex_1().truncate().font_weight(FontWeight::BOLD).child(row.setting.key.join(".")))
+                    .child(ui::note(p, row.status)),
+            );
+            if let Some(reason) = &row.setting.reason {
+                card = card.child(ui::note(p, reason.clone()));
+            } else if row.hidden {
+                card = card.child(ui::note(p, "Value hidden"));
+            } else {
+                if let Some(old) = &row.old {
+                    card = card.child(value_line(p, "Old", old));
+                }
+                if let Some(value) = &row.setting.value {
+                    card = card.child(value_line(p, "New", value));
+                }
+            }
+            if review.guarded && row.setting.review && row.available {
+                card = card.child(ui::note(p, "Can run commands or change CLI security settings."));
+            }
+            area = area.child(card);
+        }
+        area
+    }
+}
+
+fn value_line(p: &Palette, label: &'static str, text: &str) -> Div {
+    div().flex().items_start().gap(u(8.)).child(ui::note(p, label)).child(div().min_w_0().flex_1().overflow_hidden().child(text.to_owned()))
+}
+
+async fn read_review(source: Source, target: Attachment, account: Account) -> Result<Review, String> {
+    let identity = |scope: &Attachment, account: &Account| {
+        quiet::<Identity>(scope, cmd::EDIT_ACCOUNT_IDENTITY, json!({"provider":account.provider,"name":account.name}))
+    };
+    let (from, to) = futures::try_join!(identity(&source.scope, &source.account), identity(&target, &account))?;
+    if source.scope.target() == target.target() && from.id == to.id {
+        return Err("Choose another account.".into());
+    }
+    let from = json!({"provider":account.provider,"name":source.account.name,"accountId":from.id});
+    let to = json!({"provider":account.provider,"name":account.name,"accountId":to.id});
+    let (source_file, target_file) = futures::try_join!(
+        quiet::<Preview>(&source.scope, COMMAND, json!({"action":"preview","account":from,"peerWindows":target.session_paths().windows()})),
+        quiet::<Preview>(&target, COMMAND, json!({"action":"preview","account":to})),
+    )?;
+    let guarded = target.target() == &Target::ThisPc && source.scope.target() != &Target::ThisPc;
+    let old: HashMap<_, _> = target_file.rows.into_iter().map(|row| (row.key.clone(), row)).collect();
+    let rows = source_file
+        .rows
+        .into_iter()
+        .map(|setting| {
+            let before = old.get(&setting.key);
+            let hidden = setting.hidden || before.is_some_and(|row| row.hidden);
+            let unchanged = !hidden && before.is_some_and(|row| row.value == setting.value);
+            let available = setting.reason.is_none() && !unchanged;
+            let status = if setting.reason.is_some() {
+                "Unavailable"
+            } else if unchanged {
+                "Same"
+            } else if before.is_none() {
+                "New"
+            } else if hidden {
+                "Existing"
+            } else {
+                "Changed"
+            };
+            Choice {
+                old: before.and_then(|r| r.value.clone()),
+                checked: available && !hidden && !guarded,
+                setting,
+                status,
+                hidden,
+                available,
+            }
+        })
+        .collect();
+    Ok(Review {
+        source,
+        from,
+        to,
+        target_revision: target_file.revision,
+        revision: source_file.revision.unwrap_or_default(),
+        rows,
+        guarded,
+    })
+}
+
+/// Guest replies can carry arbitrary strings. Neither formatting errors nor
+/// raw command errors from these reads go to a log or an alert.
+fn quiet<T: serde::de::DeserializeOwned + 'static>(scope: &Attachment, command: &'static str, args: Value) -> Answer<T> {
+    let answer = scope.command(command, args);
+    Box::pin(async move {
+        let reply = answer.await.map_err(|error| {
+            match error.as_str() {
+                error if error == Attachment::CHANGED => Attachment::CHANGED,
+                "The account settings file is malformed." => "The account settings file is malformed.",
+                "The source settings changed. Open Paste from again." => "The source settings changed. Open Paste from again.",
+                "The settings are too large to copy at once." | "The settings file is larger than 4 MiB" => {
+                    "The settings are too large to copy at once."
+                }
+                "A previous helper exit is unconfirmed" => "A previous helper exit is unconfirmed.",
+                e if e.ends_with("is in use: a CLI is still running on it") => {
+                    "The target account is busy. Close its CLI sessions and try again."
+                }
+                e if e.starts_with("A selected key is not portable.") => "A selected hidden value is not portable to the destination.",
+                _ => "Could not complete the settings paste. Check the account and core connection.",
+            }
+            .to_owned()
+        })?;
+        serde_json::from_value(reply).map_err(|_| "Could not read the settings paste response. Refresh the environment if needed.".into())
+    })
+}
+
+impl Render for Paste {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.models.shell.read(cx).palette();
+        let title = format!("Paste settings into {} · {}", self.target, self.account.name);
+        let (header, area) = if let Some(review) = &self.review {
+            (format!("From {} · {}", review.source.group, review.source.account.name), self.rows(review, &p, cx))
+        } else if let Some(saved) = &self.saved {
+            (saved.clone(), div())
+        } else {
+            ("Choose a source account".into(), self.groups(&p, cx))
+        };
+        let mut body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(u(6.))
+            .p(u(10.))
+            .child(div().truncate().font_weight(FontWeight::BOLD).child(header))
+            .child(div().flex_1().min_h_0().child(ui::scroll("paste-scroll", &p, area)))
+            .children(self.error.as_ref().map(|e| ui::alert(&p, Tone::Trouble, e.clone())));
+        if let Some(review) = &self.review {
+            let back = self.act(cx, |v, cx| {
+                v.review = None;
+                v.error = None;
+                cx.notify();
+            });
+            let apply = self.act(cx, Self::apply);
+            body = body.child(div().flex().justify_end().gap(u(8.)).child(ui::button("paste-back", &p, "Back", !self.saving, back)).child(
+                ui::primary(
+                    "paste-apply",
+                    &p,
+                    if self.saving { "Pasting..." } else { "Paste checked settings" },
+                    !self.saving && review.rows.iter().any(|r| r.checked && r.available),
+                    apply,
+                ),
+            ));
+        }
+        let frame = ui::frame(&p, "account-paste", title, u(720.), self.close.clone(), body).h(u(600.));
+        div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().bg(ui::scrim(&p)).occlude().child(frame)
+    }
+}
+
+pub(super) async fn before_login(scope: &Attachment, account: &Account, expected: Option<&str>) -> Option<(String, bool)> {
+    let identity =
+        quiet::<Identity>(scope, cmd::EDIT_ACCOUNT_IDENTITY, json!({"provider":account.provider,"name":account.name})).await.ok()?;
+    if expected.is_some_and(|id| id != identity.id) {
+        return None;
+    }
+    let eligible = quiet::<bool>(
+        scope,
+        COMMAND,
+        json!({
+            "action":"beforeLogin", "account":{"provider":account.provider,"name":account.name,"accountId":identity.id}
+        }),
+    )
+    .await
+    .unwrap_or(false);
+    Some((identity.id, eligible))
+}
+
+pub(super) fn after_login(scope: &Attachment, account: &Account, id: &str) -> Answer<bool> {
+    quiet(scope, COMMAND, json!({"action":"afterLogin","account":{"provider":account.provider,"name":account.name,"accountId":id}}))
+}
+
+impl AccountsPanel {
+    pub(super) fn open_paste(&mut self, account: Account, window: &mut Window, cx: &mut Context<Self>) {
+        if self.paste.is_some() || self.editor.is_some() || self.login.is_some() || self.mutating_account || self.changing_root {
+            return;
+        }
+        let Some(scope) = self.current() else { return };
+        let close = self.act(cx, Self::close_paste);
+        let models = self.models.clone();
+        let popup = cx.new(|cx| Paste::new(models, account, scope, close, cx));
+        self.paste_offer = None;
+        self.menu = None;
+        self.focus.focus(window, cx);
+        self.paste = Some(popup);
+        cx.notify();
+    }
+
+    pub(super) fn close_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.paste.as_ref().is_some_and(|popup| !popup.read(cx).saving()) {
+            self.paste = None;
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn paste_offer_row(&self, account: &Account, p: &Palette, cx: &Context<Self>) -> Div {
+        let start = account.clone();
+        ui::row(
+            p,
+            format!("{} · Copy settings from another account?", account.name),
+            None,
+            div()
+                .flex()
+                .gap(u(8.))
+                .child(ui::button(
+                    "paste-offer-open",
+                    p,
+                    "Paste from...",
+                    true,
+                    self.act_on_display(cx, move |v, window, cx| v.open_paste(start.clone(), window, cx)),
+                ))
+                .child(ui::button(
+                    "paste-offer-dismiss",
+                    p,
+                    "Dismiss",
+                    true,
+                    self.act(cx, |v, _, cx| {
+                        v.paste_offer = None;
+                        cx.notify();
+                    }),
+                )),
+        )
+    }
+
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn paste_drive(&mut self, action: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Ok(index) = action.parse::<usize>() {
+            if let Some(account) = self.accounts.as_ref().and_then(|accounts| accounts.get(index)).cloned() {
+                self.open_paste(account, window, cx);
+                return true;
+            }
+        }
+        if let Some(paste) = &self.paste {
+            match action {
+                "source" => paste.update(cx, Paste::pick_first),
+                "apply" => paste.update(cx, Paste::apply),
+                _ => return false,
+            }
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Host, SessionPaths, demo::FakeHost, identity::EnvironmentId};
+    use std::sync::Arc;
+
+    fn host(target: Target, source: bool) -> (Arc<FakeHost>, Attachment) {
+        let host = FakeHost::new();
+        if target != Target::ThisPc {
+            host.session_paths_as(SessionPaths::GuestLinux(1));
+        }
+        *host.target.lock().unwrap() = target;
+        host.reconnect(1);
+        host.answer(cmd::EDIT_ACCOUNT_IDENTITY, json!({"id":if source {"source"} else {"target"},"path":"/account"}));
+        host.answer(
+            COMMAND,
+            if source {
+                json!({"revision":"source","rows":[
+                    {"key":["model"],"value":"\"new\"","review":false,"hidden":false},
+                    {"key":["env","KEY"],"review":false,"hidden":true},
+                    {"key":["hooks"],"value":"{}","review":true,"hidden":false}
+                ]})
+            } else {
+                json!({"revision":"target","rows":[{"key":["model"],"value":"\"old\"","review":false,"hidden":false}]})
+            },
+        );
+        let link: Arc<dyn Host> = host.clone();
+        (host, Attachment::capture(&link))
+    }
+
+    fn account(provider: Provider, name: &str) -> Account {
+        Account { provider, name: name.into(), path: "/account".into(), blocked: None }
+    }
+
+    #[test]
+    fn paste_preview_reads_each_target_over_its_own_link_and_guards_this_pc() {
+        let a = Target::Docker(EnvironmentId::try_from("a".repeat(32)).unwrap());
+        let b = Target::Docker(EnvironmentId::try_from("b".repeat(32)).unwrap());
+        for provider in Provider::ALL {
+            for (from, to, guarded) in [
+                (Target::ThisPc, Target::ThisPc, false),
+                (Target::ThisPc, a.clone(), false),
+                (a.clone(), Target::ThisPc, true),
+                (a.clone(), b.clone(), false),
+                (a.clone(), a.clone(), false),
+            ] {
+                let (from_host, from_link) = host(from, true);
+                let (to_host, to_link) = host(to, false);
+                let from = Source { group: "source".into(), scope: from_link, account: account(provider, "source") };
+                let review = futures::executor::block_on(read_review(from, to_link, account(provider, "target"))).unwrap();
+                assert_eq!(review.target_revision.as_deref(), Some("target"));
+                assert_eq!(review.revision, "source");
+                assert_eq!(review.guarded, guarded);
+                assert_eq!(review.rows[0].checked, !guarded);
+                assert_eq!(review.rows[0].old.as_deref(), Some("\"old\""));
+                assert!(!review.rows[1].checked && review.rows[1].setting.value.is_none());
+                assert_eq!(review.rows[2].checked, !guarded);
+                assert_eq!(from_host.calls_of(COMMAND)[0]["account"]["accountId"], "source");
+                assert_eq!(to_host.calls_of(COMMAND)[0]["account"]["accountId"], "target");
+                assert_eq!(from_host.calls_of(COMMAND).len(), 1);
+                assert_eq!(to_host.calls_of(COMMAND).len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn paste_preview_refuses_a_replaced_link_and_does_not_log_reply_data() {
+        let (_, target) = host(Target::ThisPc, false);
+        let id = EnvironmentId::try_from("a".repeat(32)).unwrap();
+        let (guest, scope) = host(Target::Docker(id), true);
+        let from = Source { group: "guest".into(), scope, account: account(Provider::Codex, "source") };
+        guest.fail(COMMAND, Some("a reply containing fixture-secret"));
+        let error =
+            futures::executor::block_on(read_review(from.clone(), target.clone(), account(Provider::Codex, "target"))).err().unwrap();
+        assert!(!error.contains("fixture-secret"));
+        guest.reconnect(2);
+        let error = futures::executor::block_on(read_review(from, target, account(Provider::Codex, "target"))).err().unwrap();
+        assert_eq!(error, Attachment::CHANGED);
+    }
+}
