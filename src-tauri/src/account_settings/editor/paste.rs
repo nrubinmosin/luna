@@ -105,7 +105,10 @@ fn apply_at(
     }
     let original = text(provider, &saved)?;
     let updated = merge(provider, original, updates, source_windows, cfg!(windows))?;
-    let result = target.save(&updated, saved.as_ref().map(|s| s.revision.as_str()), warning(&updated))?;
+    // On Windows a snapshot keeps the original file open through its handle.
+    // Release it before the checked writer gets to the replacement.
+    let disk_revision = saved.map(|snapshot| snapshot.revision);
+    let result = target.save(&updated, disk_revision.as_deref(), warning(&updated))?;
     Ok(match result {
         ConfigWrite::Conflict { .. } => ConfigWrite::Conflict { revision: None },
         saved => saved,
