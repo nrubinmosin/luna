@@ -634,7 +634,7 @@ fn held_account_at(root: &Path, dir: &Path, opened: std::io::Result<crate::held:
         .child_dir(name, false)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .ok_or_else(|| format!("{} is not there", dir.display()))?;
-    if !provider.same_device(&account).map_err(|e| format!("{}: {e}", dir.display()))? {
+    if !provider.same_mount(&account).map_err(|e| format!("{}: {e}", dir.display()))? {
         return Err(format!("{} is another drive mounted in the accounts folder", dir.display()));
     }
     Ok(account)
@@ -713,7 +713,7 @@ fn held_parent_at<'a>(
     };
     let held = root_dir.child_dir(provider_name, false).map_err(|e| format!("{}: {e}", provider.display()))?;
     if let Some(held) = &held {
-        if !root_dir.same_device(held).map_err(|e| format!("{}: {e}", provider.display()))? {
+        if !root_dir.same_mount(held).map_err(|e| format!("{}: {e}", provider.display()))? {
             return Err(format!("{} is another drive mounted in the accounts folder — Luna deletes nothing there", provider.display()));
         }
     }

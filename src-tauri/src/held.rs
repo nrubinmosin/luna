@@ -18,14 +18,29 @@
 //! `renameat` (`renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np`'s
 //! `RENAME_EXCL` on macOS, `linkat` elsewhere, where nothing may be
 //! replaced) and `unlinkat` on the descriptors; a removal never crosses into
-//! another device (`st_dev`), a mount inside the tree. A mount is found by its
-//! device alone: a bind mount of another tree on the same device is not seen,
-//! and a removal descends into it. Luna ships no Linux build and bind mounts
-//! are rare on macOS, so no mount table is read for it (threat model, B5).
+//! another device (`st_dev`). On Linux it also checks mount IDs on open
+//! directories, including bind mounts on the same device.
 
 use std::fs::File;
 use std::io;
 use std::path::Path;
+
+#[cfg(target_os = "linux")]
+fn mount(file: &File) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: the live descriptor identifies the directory and stat
+    // points to writable memory for the result.
+    if unsafe { libc::statx(file.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_MNT_ID, stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statx succeeded and initialized the output.
+    let stat = unsafe { stat.assume_init() };
+    if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+        return Err(io::Error::other("mount identity unavailable"));
+    }
+    Ok(stat.stx_mnt_id)
+}
 
 fn settings_temp(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix)
@@ -290,22 +305,12 @@ impl Dir {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn same_mount(&self, other: &Self) -> io::Result<bool> {
-        use std::os::fd::AsRawFd;
-        fn mount(file: &File) -> io::Result<u64> {
-            let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
-            // SAFETY: the live descriptor identifies the directory and stat
-            // points to writable memory for the result.
-            if unsafe { libc::statx(file.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_MNT_ID, stat.as_mut_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: statx succeeded and initialized the output.
-            let stat = unsafe { stat.assume_init() };
-            if stat.stx_mask & libc::STATX_MNT_ID == 0 {
-                return Err(io::Error::other("mount identity unavailable"));
-            }
-            Ok(stat.stx_mnt_id)
-        }
         Ok(mount(&self.file)? == mount(&other.file)?)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn same_mount(&self, other: &Self) -> io::Result<bool> {
+        self.same_device(other)
     }
 
     /// The folder `name` in this one, opened as itself (a link or any other
@@ -1336,10 +1341,12 @@ mod sys {
         Ok(out)
     }
 
-    /// Walks the tree `dir` is open on, each folder opened as itself and on
-    /// `top`'s device; removes what it walks where `remove`. Only a mount on
-    /// another device is refused: a bind mount on the same device looks like
-    /// any folder here (see the module's note).
+    #[cfg(target_os = "linux")]
+    pub(super) fn check_mount(parent: &File, child: &File, name: &str) -> io::Result<()> {
+        same_device(super::mount(parent)?, super::mount(child)?, name)
+    }
+
+    /// Walks the tree `dir` is open on and removes each entry where `remove`.
     // `dev_t` and `ino_t` are u64 on Linux, narrower elsewhere.
     #[allow(clippy::unnecessary_cast)]
     fn walk(dir: &File, top: u64, remove: bool) -> io::Result<()> {
@@ -1348,6 +1355,8 @@ mod sys {
             if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
                 same_device(top, st.st_dev as u64, &shown(&name))?;
                 let child = open_dir_at(dir, &name)?;
+                #[cfg(target_os = "linux")]
+                check_mount(dir, &child, &shown(&name))?;
                 // What was opened is what was looked at.
                 let m = child.metadata()?;
                 if m.dev() != st.st_dev as u64 || m.ino() != st.st_ino as u64 {
@@ -1377,6 +1386,8 @@ mod sys {
     /// the one emptied stays, empty.
     #[allow(clippy::unnecessary_cast)]
     pub fn remove_tree(parent: &File, dir: File, name: &str, top: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        check_mount(parent, &dir, name)?;
         walk(&dir, top, false)?;
         walk(&dir, top, true)?;
         let held = dir.metadata()?;
@@ -1687,5 +1698,20 @@ mod tests {
     fn another_device_is_not_removed_into() {
         assert!(same_device(7, 7, "x").is_ok());
         assert!(same_device(7, 8, "mnt").unwrap_err().to_string().contains("mounted"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deletion_refuses_a_same_device_proc_bind_mount() {
+        let parent = File::open("/proc").unwrap();
+        let child = File::open("/proc/sys").unwrap();
+        assert_eq!(sys::device(&parent).unwrap(), sys::device(&child).unwrap());
+        // Docker mounts /proc/sys separately. Some native Linux
+        // installations expose it on the parent mount instead.
+        if mount(&parent).unwrap() != mount(&child).unwrap() {
+            assert!(sys::check_mount(&parent, &child, "sys").unwrap_err().to_string().contains("mounted"));
+        } else {
+            assert!(sys::check_mount(&File::open("/").unwrap(), &parent, "proc").is_err());
+        }
     }
 }
