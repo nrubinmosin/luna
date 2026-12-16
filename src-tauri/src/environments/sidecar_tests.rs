@@ -156,7 +156,7 @@ impl Resources {
             ["network", "inspect", ..] => data(r.bridge.as_ref().unwrap()),
             ["network", "create", .., n] => {
                 let id = "f".repeat(64);
-                r.bridge = Some(json!({"Id":id,"Name":n,"Scope":"local","Driver":"bridge","Labels":fake_labels(&e,"bridge")}));
+                r.bridge = Some(json!({"Id":id,"Name":n,"Scope":"local","Driver":"bridge","Labels":fake_labels(e,"bridge")}));
                 reply(&id)
             }
             ["network", "rm", id] => {
@@ -180,7 +180,7 @@ impl Resources {
                 let image = args.iter().find(|arg| digest(arg)).expect("proxy image");
                 let p = Process { installer, id: if installer { "1" } else { "2" }.repeat(64), hash: hash.clone(), image: (*image).into() };
                 assert!(args.contains(&p.hash.as_str()));
-                r.process = Some(process(&e, &p, false));
+                r.process = Some(process(e, &p, false));
                 if r.timeout {
                     return Err("timeout".into());
                 }
