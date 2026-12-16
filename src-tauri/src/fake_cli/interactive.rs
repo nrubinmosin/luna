@@ -65,6 +65,11 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
             #[cfg(target_os = "linux")]
             "acceptance-compose" | "acceptance-refuse" => config.guard_fixture(provider, false, cwd, line)?,
             #[cfg(target_os = "linux")]
+            "acceptance-tools-path" => {
+                environment_tools(cwd)?;
+                "LUNA-FAKE-TOOLS-PATH".into()
+            }
+            #[cfg(target_os = "linux")]
             "acceptance-power" => {
                 // Leave the registry busy until the fixture has sampled
                 // the native power report. A second line ends the turn.
@@ -120,6 +125,18 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
         }
         write!(out, "\r\n\x1b[K{result}\r\n{}", composer(provider, ""))?;
         out.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn environment_tools(cwd: &Path) -> Result<()> {
+    let fixture = include_str!("../../../scripts/env-image-tools.test.sh");
+    for mode in ["-c", "-lc"] {
+        let output = Command::new("/bin/bash").current_dir(cwd).args([mode, fixture, "tools-test", "path"]).output()?;
+        if !output.status.success() {
+            return Err(format!("environment tool PATH failed (bash {mode}): {}", String::from_utf8_lossy(&output.stderr)).into());
+        }
     }
     Ok(())
 }

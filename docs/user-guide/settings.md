@@ -268,6 +268,26 @@ create new provider directories that inherit the protected root ACL.
 Check the dated backups before removing them yourself.
 They keep their original permissions and may remain exposed.
 
+## Developer tools in an environment
+
+A new environment includes Git, GitHub CLI (`gh`), Node.js LTS with npm
+and pnpm, Python with pip, venv and uv, Go, Rust with Cargo, rustfmt and
+Clippy, GCC, G++, make, unzip, xz, OpenSSH and mise. Chats, helpers and
+shells run as `agent` in the environment.
+
+Use the package manager as usual. `npm install -g`, `pnpm add -g`,
+`pip install --user`, `uv tool install`, `cargo install` and `go install`
+put user executables in the home volume, where they stay available after
+an image update. Use `python -m venv .venv` for dependencies specific to a
+Python project.
+
+To select another tool version for a project, run `mise use node@24`
+from the project directory and run commands through mise, for example
+`mise exec -- node --version`. The project records the selection in
+`mise.toml`, and mise keeps the downloaded version in the home volume.
+Bare commands keep using the image's versions unless you activate mise
+in your shell.
+
 ## Docker commands in an environment
 
 New environments get a filtered Docker socket. For a risky operation

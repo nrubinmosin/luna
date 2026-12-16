@@ -101,8 +101,47 @@ function Get-EnvImageReleaseArgs([string]$Tag, [string]$Asset) {
 }
 
 function Test-EnvImageRecipe([string]$Reference, [string]$Container) {
-    docker run --rm --name $Container --pull never --platform $EnvImagePlatform --network none `
-        --read-only --cap-drop ALL --entrypoint /bin/sh $Reference -ec `
-        'test "$(id -u)" = 1000; for tool in git curl rg ps tini; do command -v "$tool"; done; test -x /usr/local/bin/entrypoint.sh; test -x /usr/local/bin/init-volume.sh; test -x /usr/local/bin/install-core.sh; test "$(readlink -f /var/run)" = /run; docker --version; docker buildx version; docker compose version'
-    if ($LASTEXITCODE) { throw 'The environment recipe smoke test failed' }
+    $volumes = @()
+    $id = $null
+    $fixture = Join-Path $PSScriptRoot 'env-image-tools.test.sh'
+    $common = @('--pull', 'never', '--platform', $EnvImagePlatform, '--network', 'none',
+        '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges=true', '--cpus', '4')
+    try {
+        foreach ($suffix in 'home', 'projects') {
+            # Use Docker's generated names so cleanup cannot hit another run.
+            $volume = docker volume create
+            if ($LASTEXITCODE -or $volume -cnotmatch '^[a-f0-9]{64}$') { throw 'Could not create a recipe test volume' }
+            $volumes += $volume
+        }
+        docker run --rm @common --user 0:0 --cap-add CHOWN --cap-add DAC_OVERRIDE `
+            --mount "type=volume,source=$($volumes[0]),target=/luna-seed,volume-nocopy" `
+            --mount "type=volume,source=$($volumes[1]),target=/luna-work,volume-nocopy" `
+            --entrypoint /usr/local/bin/init-volume.sh $Reference
+        if ($LASTEXITCODE) { throw 'Could not initialize the recipe test volumes' }
+
+        # Recreate the container with the same home and project volumes as Update does.
+        foreach ($phase in 'install', 'persisted') {
+            $id = docker container create --name $Container @common --tmpfs /tmp:exec --workdir /home/agent/projects `
+                --mount "type=volume,source=$($volumes[0]),target=/home/agent,volume-nocopy" `
+                --mount "type=volume,source=$($volumes[1]),target=/home/agent/projects,volume-nocopy" `
+                --mount "type=bind,source=$fixture,target=/tools-test.sh,readonly" $Reference
+            if ($LASTEXITCODE -or $id -cnotmatch '^[a-f0-9]{64}$') { throw 'Could not create the recipe test container' }
+            docker container start $id | Out-Null
+            if ($LASTEXITCODE) { throw 'Could not start the recipe test container' }
+            docker exec -u agent $id /bin/sh /tools-test.sh $phase
+            if ($LASTEXITCODE) { throw "The environment tool test failed ($phase)" }
+            foreach ($mode in '-c', '-lc', '-ic', '-lic') {
+                docker exec -u agent $id /bin/bash $mode 'exec /bin/sh /tools-test.sh path'
+                if ($LASTEXITCODE) { throw "The environment PATH test failed (bash $mode)" }
+            }
+            docker exec -u agent $id node --version
+            if ($LASTEXITCODE) { throw 'The environment PATH test failed (direct exec)' }
+            docker container rm -f $id | Out-Null
+            if ($LASTEXITCODE) { throw 'Could not remove the recipe test container' }
+            $id = $null
+        }
+    } finally {
+        if ($id -cmatch '^[a-f0-9]{64}$') { docker container rm -f $id | Out-Null }
+        foreach ($volume in $volumes) { docker volume rm $volume | Out-Null }
+    }
 }

@@ -15,10 +15,15 @@ RUN --mount=type=bind,from=tls,source=/etc/ssl/certs/ca-certificates.crt,target=
     && apt-get -o Acquire::https::CaInfo=/tmp/bootstrap-ca.crt -o Acquire::Check-Valid-Until=false update --error-on=any \
     && (cd /var/lib/apt/lists && sha256sum --strict -c /tmp/inrelease.sha256) \
     && apt-get -o Acquire::https::CaInfo=/tmp/bootstrap-ca.crt install -y --no-install-recommends \
-    python3 git curl ca-certificates ripgrep procps tini docker-cli docker-compose libgtk-3-0t64 \
+    git curl ca-certificates ripgrep procps tini docker-cli docker-compose libgtk-3-0t64 \
+    gcc g++ make libc6-dev unzip xz-utils openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 agent && useradd -u 1000 -g 1000 -M -s /bin/bash agent \
-    && mkdir /luna-seed
+    && mkdir /luna-seed \
+    && find /usr -xdev -type f -perm /6000 -exec chmod a-s {} +
+
+RUN --mount=type=bind,source=install-tools.sh,target=/tmp/install-tools.sh \
+    /bin/sh /tmp/install-tools.sh
 
 # Keep /var/run -> /run. The driver mounts a read-only directory there.
 COPY --from=plugins /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
@@ -27,5 +32,13 @@ RUN test "$(readlink -f /var/run)" = /run && docker buildx version && docker com
 
 COPY --chmod=0755 entrypoint.sh init-volume.sh install-core.sh /usr/local/bin/
 LABEL io.github.nrubinmosin.luna.installer-contract="1" io.github.nrubinmosin.luna.layout="3"
+
+ENV HOME=/home/agent SHELL=/bin/bash
+ENV NPM_CONFIG_PREFIX=/home/agent/.local/share/npm \
+    PNPM_HOME=/home/agent/.local/share/pnpm
+# Keep the image's executables ahead of anything the agent can write.
+ENV PATH=/usr/local/bin:/opt/python/bin:/opt/node/bin:/opt/go/bin:/opt/rust/bin:/usr/bin:/bin:/home/agent/.local/bin:/home/agent/.local/share/mise/shims:/home/agent/.local/share/npm/bin:/home/agent/.local/share/pnpm/bin:/home/agent/.cargo/bin:/home/agent/go/bin
+# Debian resets PATH before sourcing profile.d. Reuse the image PATH for login shells.
+RUN printf 'export PATH=%s\n' "$PATH" > /etc/profile.d/luna-path.sh
 USER agent
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]

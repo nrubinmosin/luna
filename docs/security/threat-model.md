@@ -467,6 +467,15 @@ validated account paths as the window's launch flow. Sign-in still starts
 through the PTY, with the account path and the identity of a newly created
 account checked by the core.
 
+The layout 3 image places its root-owned executables before home-volume
+bin directories on PATH. The guest core gets that order directly from
+Docker, and passes it to Claude Code and Codex chats and helpers. Debian's
+login profile restores the same default for tool shells. The core uses
+the image's absolute Git and hook curl paths. The Docker guard uses
+absolute paths, and CLI launches use held managed executables. The image test puts
+writable copies of Git, curl and Docker in every home bin directory and
+checks that the image copies still resolve.
+
 The native core launcher removes both guest startup markers. On Windows,
 where guest guard startup is disabled, the desktop shell token path removes
 the guest volume marker from the merged profile environment.
@@ -1046,7 +1055,7 @@ independent of B6's app-latest endpoint and precedes B8's engine checks.
 | --- | --- | --- |
 | S, T, E | A registry, locator, or app signature substitutes image code | mitigated: bounded envelope, separate compiled Ed25519 key and signing domain, signature checked before claims, one exact repository/platform, schema and Luna floor. Pull and create by the signed platform manifest digest. Check the registry-qualified digest and OS/architecture on image inspect, and the engine's immutable image ID and requested reference before starting the container. Release builds with no authenticated baseline fail closed. The separate Linux core asset also binds purpose, exact app version, filename and target under B6. |
 | T, R | Build output or an unrelated attestation reaches the signing key | mitigated: package-write build and OIDC provenance jobs have no signing key. The protected tag-only sign job runs no build code. It checks out the reviewed source SHA, reads the registry manifest/config, and checks verified SLSA provenance against the exact subject, repository, workflow, tag and commit before it signs. Publish has contents write alone. |
-| T | The package mirror replays an older signed Debian index during the image build | mitigated: HTTPS, APT's Debian signature checks, and exact snapshot `InRelease` hashes verified for all suites before package installation. |
+| T | The package mirror or an upstream release host substitutes a dependency during the image build | mitigated: HTTPS, APT's Debian signature checks, and exact snapshot `InRelease` hashes verified for all suites before package installation. Each upstream archive and additional license download is checked against its pinned SHA-256 before use. The release attests a scan of the tested image to the same platform digest as its build provenance. |
 | T, D | A stale publish, replay, interrupted update, or concurrent Luna process rolls back the image | mitigated: the publisher retains numbered releases independently of order. The pointer advances only to larger tags and compares the previous blob SHA. The whole baseline descriptor uses the same target-version claim checks as downloaded descriptors. Selecting it offline and accepting remote candidates both advance the private version and digest floor atomically under the registry lock and an exclusive private image floor lock. Concurrent creates and replacements pin the floor with shared locks. Equal version with a different digest and invalid state fail closed. |
 | I | Image discovery discloses a token or account path | mitigated: fixed public endpoints, no request credentials, no account/project paths. The Docker guest makes no discovery request on the host's behalf. |
 | D | The service withholds new descriptors or registry content | accepted: no hard expiry for offline use. The locator can be frozen or unavailable, and a new installation cannot infer the latest release number. The bundled floor/baseline bounds replay, and existing installations retain the last verified compatible descriptor. This does not make registry content available offline. |

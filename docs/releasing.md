@@ -332,6 +332,31 @@ The same GHCR digest identifies the provenance subject, the signed
 descriptor, and the engine pull and create reference. GHCR retention must
 keep the per-run tags for every digest still used by a supported app.
 
+### Tool and package pins
+
+Bump these pins by hand with their checksums in
+`docker/env-luna/install-tools.sh`, following
+[ADR-0029](adr/0029-dependencies-move-by-hand.md). Pick the Linux x86-64
+artifact and check its upstream digest independently before updating the
+recipe. The build downloads and verifies every archive before extracting it.
+
+| What ships | Where to get the next version and checksum |
+| --- | --- |
+| Git, GCC, G++, make, libc headers, unzip, xz, and OpenSSH client | Use a new [Debian snapshot](https://snapshot.debian.org/) when refreshing Debian packages. Update both archive timestamps in the Dockerfile and record the checksums of the three authenticated suite indexes in `docker/env-luna/inrelease.sha256`. Review the installed versions and verify the corresponding Debian copyright files. |
+| Node.js LTS and its bundled npm | Use the active LTS in the [Node release index](https://nodejs.org/dist/index.json). Verify its signed `SHASUMS256.txt` and take the `linux-x64.tar.xz` entry. |
+| pnpm | Use the [pnpm release](https://github.com/pnpm/pnpm/releases) digest for `pnpm-linux-x64.tar.gz`. Verify and pin the tagged license file too. |
+| CPython, pip and venv | Use the latest stable CPython from the [Python Build Standalone releases](https://github.com/astral-sh/python-build-standalone/releases). Update the CPython version, release date and SHA-256 for the glibc `install_only_stripped` archive. The archive includes pip and the license texts. |
+| Go | Use the [Go download list](https://go.dev/dl/) and the listed checksum for `linux-amd64.tar.gz`. |
+| Rust | Take the release date and the five Linux `xz_hash` entries for rustc, rust-std, cargo, rustfmt and clippy from [Rust's stable channel manifest](https://static.rust-lang.org/dist/channel-rust-stable.toml). Verify its signature when moving the pin. |
+| GitHub CLI, uv, mise | Use the Linux release asset digests from [GitHub CLI](https://github.com/cli/cli/releases), [uv](https://github.com/astral-sh/uv/releases) and [mise](https://github.com/jdx/mise/releases). Check the tagged uv license files when moving uv. |
+| SBOM scanner | Update the [Syft](https://github.com/anchore/syft/releases) version and Linux amd64 image digest together in `scripts/env-image-sbom.ps1`. |
+
+Debian's notices are under `/usr/share/doc`. The upstream archives retain
+their bundled notices under `/opt`, with copies of the notices for pnpm,
+GitHub CLI, uv and mise under `/usr/local/share/doc`. The image's SPDX SBOM
+includes the scanned OS and application packages and the image recipe's tool
+inventory for executables the scanner cannot identify.
+
 ### Bootstrap once
 
 1. In GitHub's repository settings, create the `env-release` environment.
@@ -391,8 +416,9 @@ descriptor in its `--load` metadata. The preliminary `--load` recipe check
 builds a separate image with a random label, so its digest differs from
 the release digest. The tag build verifies the `--push` descriptor, resolves
 the pushed digest from the registry with `docker pull`, and smoke-tests
-that image. The workflow then attests and signs the pushed digest. Clients
-pull the image by that same digest.
+that image. The workflow scans the tested image with pinned Syft, attests
+the SPDX SBOM and build provenance against the pushed digest, and signs the
+same digest for Luna clients. The workflow retains the SBOM as an artifact.
 
 For local rehearsal, enable the same image store. **Switching from the
 classic store hides its existing images and containers until you switch
@@ -402,7 +428,8 @@ images**, and select **Apply**. For Docker Engine, set
 `features.containerd-snapshotter` to `true` in `daemon.json` and restart
 Docker. Then run
 `./scripts/env-image-dry-run.ps1 -Out test-build`.
-It verifies an independently published OCI provenance fixture with `gh`
+It scans the locally built image without publishing it, verifies an
+independently published OCI provenance fixture with `gh`
 and proves that a mismatched Debian index pin prevents package installation.
 It never executes or publishes the external OCI fixture.
 

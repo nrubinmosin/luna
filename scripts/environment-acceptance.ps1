@@ -585,6 +585,8 @@ function Invoke-AcceptanceChats {
         # the previous turn's end during the wait and signal a dropped call.
         Observe @{ op = 'helper'; id = $chat.id } 40 | Out-Null
         Record-Acceptance "$($chat.provider)HelperTurn"
+        Type-Chat $row 'acceptance-tools-path'
+        Until 'guest chat tool PATH' { (Observe @{ op = 'inspect'; id = $chat.id; marker = 'LUNA-FAKE-TOOLS-PATH' }).screen }
         $fingerprints += @{ provider = $chat.provider; pid = $chat.pid; chat = $chat.id; conversation = $seen.conversation }
         $marker = New-AcceptanceMarker
         $markers += "LUNA-FAKE-SCROLL $($chat.id)"
