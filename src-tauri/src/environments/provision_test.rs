@@ -233,7 +233,7 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
     let data = crate::paths::exe_dir().ok_or("guest executable must have a directory")?;
     core_volume::init(&data)?;
     crate::paths::set_data_dir(data.clone());
-    let volume = core_volume::root().ok_or("not a Docker environment")?;
+    core_volume::root().ok_or("not a Docker environment")?;
     if let [op, request] = args.as_slice() {
         if op == "guest-acceptance" {
             return super::acceptance_test::request(ctl()?.ok_or("guest core is not running")?, request);
@@ -248,7 +248,7 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
         return super::guard::provision_bind_check(image);
     }
     let root = accounts::accounts_root()?;
-    if root != volume.join("luna/accounts") {
+    if root != data.join("accounts") {
         return Err("the core did not use the provisioned volume's accounts root".into());
     }
     let refused = data.parent().unwrap().join("outside-accounts");
@@ -260,7 +260,7 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
         if !PathBuf::from(&account.account.path).starts_with(&root) {
             return Err("account created outside the environment's accounts root".into());
         }
-        let outside = data.parent().unwrap().join("work");
+        let outside = data.parent().unwrap().join("projects");
         if crate::boundary::account(&outside.to_string_lossy()).is_ok() {
             return Err("a non-account path was accepted".into());
         }

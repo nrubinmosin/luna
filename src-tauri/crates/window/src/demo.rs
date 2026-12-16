@@ -304,10 +304,10 @@ impl Scene {
                 }),
             );
         }
-        if matches!(self.name, "settings-environments-legacy" | "settings-environments-recreate") {
+        if matches!(self.name, "settings-environments-legacy" | "settings-environments-remove-legacy") {
             host.answer(crate::panels::cmd::ENVIRONMENT_LIST,json!({
                 "revision":0,"available":true,"canCreate":true,"environments":[
-                    {"id":"a".repeat(32),"name":"work","status":"Recreate to continue","recreate":true,"volume":"work-luna","fingerprint":"shown","removable":true},
+                    {"id":"a".repeat(32),"name":"work","status":"Older environment layout","provisioning":"legacyLayout","recreate":true,"volume":"work-luna","fingerprint":"shown","removable":true},
                     {"id":"b".repeat(32),"name":"docs (archive)","status":"Archived","recreate":true,"volume":"docs-luna","fingerprint":"old","removable":true}
                 ]
             }));

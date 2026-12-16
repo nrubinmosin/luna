@@ -13,7 +13,6 @@ pub(crate) enum Action {
     Stop,
     Remove,
     Forget,
-    Recreate,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -25,7 +24,6 @@ pub(crate) struct Request {
     #[serde(default)]
     pub discard_library: bool,
     pub confirmed_volume: Option<String>,
-    pub reviewed: Option<String>,
 }
 
 pub(in crate::environments) fn fingerprint(e: &Entry) -> String {
@@ -39,6 +37,11 @@ pub(super) fn status(engine: &mut Option<Engine<'_>>, e: &Entry, checking: bool)
     if checking && engine.as_ref().is_some_and(|probe| probe.id != e.record.engine_id) {
         return ("Different Docker engine", false);
     }
+    if e.require_current().is_err() {
+        let removable =
+            checking && engine.as_ref().is_some_and(|probe| e.update.is_some() || e.missing_receipt() || preflight(probe, e).is_ok());
+        return ("Older environment layout", removable);
+    }
     if e.recovery || e.update.is_some() {
         return ("Needs recovery", false);
     }
@@ -47,17 +50,6 @@ pub(super) fn status(engine: &mut Option<Engine<'_>>, e: &Entry, checking: bool)
     }
     let Some(probe) = engine else { return ("Engine unavailable", false) };
     let result = preflight(probe, e);
-    if e.removal.is_none() && result.is_ok() {
-        if e.archive() {
-            return ("Archived", true);
-        }
-        if e.retiring() {
-            return ("Resume Recreate", true);
-        }
-        if e.ready && e.require_current().is_err() {
-            return ("Recreate to continue", true);
-        }
-    }
     match result {
         Ok(_) if e.removal.is_some() => ("Needs recovery", true),
         Ok(Some(State::Running)) if !e.ready => ("Needs recovery", true),
@@ -68,7 +60,7 @@ pub(super) fn status(engine: &mut Option<Engine<'_>>, e: &Entry, checking: bool)
             *engine = None;
             ("Engine unavailable", false)
         }
-        Err(_) => ("Needs recovery", e.source().is_some()),
+        Err(_) => ("Needs recovery", false),
     }
 }
 
@@ -90,7 +82,7 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
 ) -> Result<Option<String>, String> {
     let mut retained = Vec::new();
     let e = &store.entry;
-    let destructive = matches!(action, Action::Remove | Action::Forget | Action::Recreate);
+    let destructive = matches!(action, Action::Remove | Action::Forget);
     if request.discard_library && action != Action::Remove
         || request.fingerprint != fingerprint(e)
         || request.confirmed_volume.as_ref() != destructive.then_some(&e.record.volume)
@@ -98,16 +90,28 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
         return Err("The environment or confirmation changed. Check Settings again.".into());
     }
     if e.archive() && Store::snapshot(&store.root)?.iter().any(|other| other.source().is_some_and(|(id, _)| id == &e.record.id)) {
-        return Err("Finish or remove the replacement before deleting the archive.".into());
+        return Err("Remove the incomplete replacement before removing its source volume.".into());
     }
-    if action == Action::Remove && (e.source().is_some() || e.lost_candidate()) {
+    if matches!(action, Action::Start | Action::Stop) {
+        e.require_current()?;
+    }
+    let legacy = e.require_current().is_err();
+    if action == Action::Remove && (e.source().is_some() || e.lost_candidate() || (legacy && (e.update.is_some() || e.missing_receipt()))) {
         let docker = docker()?;
         let engine = Engine::new(docker.borrow())?;
+        engine.check_entry(e)?;
         progress(Progress::CheckingActivity);
         // An unpublished copy cannot have admitted work. A lost
         // replacement receipt can still have a ready original.
         if e.ready && !request.discard_library {
-            prepare_removal(&engine, e, false)?;
+            if e.update.is_some() && legacy {
+                if e.record.container_id.as_deref().map(|id| engine.has_container(id)).transpose()?.unwrap_or(false) {
+                    stop(&engine, e)?;
+                }
+                preserve_library(&engine, e, || artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy())?;
+            } else {
+                prepare_removal(&engine, e, false)?;
+            }
         }
         forget(&engine, &mut store, progress, &mut retained)?;
     } else if action == Action::Forget {
@@ -136,15 +140,13 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
             return Err(RECOVERY.into());
         }
         if action == Action::Start && e.maintenance != logic::MAINTENANCE_VERSION {
-            return Err("Recreate this environment to support Start and idle shutdown.".into());
+            return Err("Remove this environment and create it again to enable Start and idle shutdown.".into());
         }
         let docker = docker()?;
         let engine = Engine::new(docker.borrow())?;
         engine.check_entry(e)?;
         match action {
-            Action::Recreate => return recreate(&engine, store, request, progress),
             Action::Start => {
-                e.require_current()?;
                 seed_supported(e)?;
                 progress(Progress::Starting);
                 let entry = ready(e)?.clone();
@@ -183,142 +185,6 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
             retained.join(", ")
         )
     }))
-}
-
-fn recreate(engine: &Engine<'_>, mut store: Target, request: &Request, progress: &dyn Fn(Progress)) -> Result<Option<String>, String> {
-    let e = ready(&store.entry)?;
-    if e.layout2() || !image::layout_enabled() {
-        return Err("Recreate is only available for legacy environments.".into());
-    }
-    engine.owned_volume(e)?;
-    exclusive(engine, &e.record.volume, e.record.container_id.as_deref())?;
-    if e.archive() && Store::snapshot(&store.root)?.iter().any(|other| !other.archive() && other.record.name == e.record.name) {
-        return Err("Remove or forget the replacement before recreating from this archive.".into());
-    }
-    sidecar::preflight(true)?;
-    progress(Progress::Downloading);
-    let image = super::super::coordinator::select(&e.record.name)?;
-    let _pin = image::pin(&store.root, &image)?;
-    let bytes = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy()?;
-    let hash = format!("{:x}", Sha256::digest(&bytes));
-    let next = Driver::new_entry(engine, e.record.name.clone(), &image, hash)?;
-    progress(Progress::CheckingActivity);
-    let notice = scan(engine, e, &next.image_id)?;
-    review_copy(&e.record.volume, &notice, request.reviewed.as_deref())?;
-    if !e.archive() {
-        retire(engine, &mut store)?;
-    }
-    engine.owned_volume(&store.entry)?;
-    exclusive(engine, &store.entry.record.volume, None)?;
-    let next = store.replace(next)?;
-    update::fault("after-archive")?;
-    progress(Progress::Starting);
-    Driver::complete(engine, next, &image, bytes).map(|_| None)
-}
-
-// The same signed program scans before retirement and copies from the
-// immutable source mount. Never mount a socket, work or destination here.
-fn scan(engine: &Engine<'_>, e: &Entry, image: &str) -> Result<String, String> {
-    engine.owned_volume(e)?;
-    let labels = labels(e, "scan");
-    let mount = format!("type=volume,source={},target=/luna-old,readonly,volume-nocopy", e.record.volume);
-    let bytes = engine.call(
-        &[
-            "run",
-            "--rm",
-            "--pull",
-            "never",
-            "--network",
-            "none",
-            "--read-only",
-            "--user",
-            "0:0",
-            "--cap-drop",
-            "ALL",
-            "--cap-add",
-            "DAC_OVERRIDE",
-            "--security-opt",
-            GUARD,
-            "--label",
-            &labels[0],
-            "--label",
-            &labels[1],
-            "--label",
-            &labels[2],
-            "--mount",
-            &mount,
-            "--entrypoint",
-            "/usr/bin/python3",
-            image,
-            "-I",
-            "-B",
-            "/usr/local/bin/recreate.py",
-            "scan",
-        ],
-        Input::None,
-        Duration::from_secs(30 * 60),
-    )?;
-    let output = std::str::from_utf8(&bytes).map_err(|_| RECOVERY)?.trim();
-    if let Some(why) = output.strip_prefix("Cannot copy ") {
-        return Err(format!("Cannot copy {why}. Fix the source and retry Recreate."));
-    }
-    Ok(output.strip_prefix("Checked").ok_or("The source scan did not finish.")?.to_owned())
-}
-
-fn review_copy(volume: &str, notice: &str, reviewed: Option<&str>) -> Result<(), String> {
-    // The scanner escapes line breaks in names. Only the first line
-    // describes changes to copied files. Runtime paths can come and go.
-    let (links, runtime) = notice.split_once('\n').unwrap_or((notice, ""));
-    let stable = format!("Review before Recreate ({volume}).{}", links.trim_end());
-    if notice.trim().is_empty() || reviewed.and_then(|s| s.lines().next()) == Some(stable.as_str()) {
-        return Ok(());
-    }
-    Err(format!("{stable}\n{runtime} Choose Recreate again to accept these changes."))
-}
-
-#[test]
-fn runtime_leftovers_do_not_invalidate_a_copy_review() {
-    let old = review_copy("v", " hard link a\nFIFO b", None).unwrap_err();
-    assert!(old.contains("FIFO b"));
-    assert!(review_copy("v", " hard link a\nsocket c", Some(&old)).is_ok());
-    assert!(review_copy("v", " hard link d\nsocket c", Some(&old)).is_err());
-    assert!(review_copy("other", " hard link a", Some(&old)).is_err());
-    let sockets = review_copy("v", " \nsocket a", None).unwrap_err();
-    assert!(review_copy("v", " \nsocket b", Some(&sockets)).is_ok());
-}
-
-pub(super) fn retire(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
-    sidecar::check_removal(engine, store)?;
-    let e = &store.entry;
-    engine.owned_volume(e)?;
-    let id = e.record.container_id.as_deref().ok_or(RECOVERY)?;
-    exclusive(engine, &e.record.volume, Some(id))?;
-    if !e.retiring() {
-        // Once sealed and idle the old guest can never be restarted. The
-        // receipt survives a crash both before and after container removal.
-        if present(engine, e, false, Some(id))? {
-            stop(engine, e)?;
-        }
-        exclusive(engine, &e.record.volume, Some(id))?;
-        store.entry.migration = Some(super::super::store::Migration::Retiring);
-        store.save()?;
-        interrupt("after-retiring")?;
-    } else if engine.has_container(id)? && engine.existing(e)? != State::Stopped {
-        return Err(RECOVERY.into());
-    }
-    let e = &store.entry;
-    let id = e.record.container_id.as_deref().ok_or(RECOVERY)?;
-    if present(engine, e, false, Some(id))? {
-        update::stopped(engine, e)?;
-        engine.run(&["container", "rm", id])?;
-        interrupt("after-retire-container")?;
-        if present(engine, e, false, Some(id))? {
-            return Err(RECOVERY.into());
-        }
-    }
-    sidecar::remove(engine, store)?;
-    engine.owned_volume(&store.entry)?;
-    Ok(())
 }
 
 fn clear_workspace(root: &std::path::Path, id: &EnvironmentId) -> std::io::Result<()> {
@@ -467,14 +333,6 @@ fn holders(engine: &Engine<'_>, name: &str, except: Option<&str>) -> Result<Vec<
     Ok(users)
 }
 
-pub(super) fn exclusive(engine: &Engine<'_>, name: &str, except: Option<&str>) -> Result<(), String> {
-    let users = holders(engine, name, except)?;
-    if users.is_empty() {
-        return Ok(());
-    }
-    Err(format!("Recreate blocked. These containers still mount {name} and could use its sign-ins: {}. Remove those containers in Docker Desktop first.",users.join(", ")))
-}
-
 // Docker has no conditional volume removal. A failed removal is
 // retryable unless the engine confirms a container still pins the volume.
 pub(super) fn forget_volume(engine: &Engine<'_>, name: &str, retained: &mut Vec<String>) -> Result<(), String> {
@@ -566,8 +424,8 @@ pub(super) fn preserve_library(engine: &Engine<'_>, e: &Entry, exporter: impl Fn
     let legacy = e.seed_version < 3;
     let bytes = if legacy { exporter()? } else { Vec::new() };
     let digest = if legacy { format!("{:x}", Sha256::digest(&bytes)) } else { e.core_hash.clone() };
-    let data = format!("{}/luna", e.record.root());
-    let mount = format!("type=volume,source={},target={},volume-nocopy,readonly", e.record.volume, e.record.root());
+    let data = e.data();
+    let mount = format!("type=volume,source={},target={},volume-nocopy,readonly", e.record.volume, e.root());
     let tags = labels(e, "library");
     let mut args = vec![
         "run",

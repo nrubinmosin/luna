@@ -30,17 +30,28 @@ pub(crate) fn init(data: &Path) -> Result<(), String> {
 }
 
 fn check_layout(volume: &Path, data: &Path) -> Result<(), String> {
-    let expected = || "The environment needs a plain engine volume with Luna data directly inside it".to_owned();
-    let relative = volume.strip_prefix("/var/lib/docker/volumes").map_err(|_| expected())?;
-    let parts: Vec<_> = relative.iter().collect();
-    if parts.len() != 2 || parts[1] != "_data" || data != volume.join("luna") {
+    let expected = || "The environment needs its data and projects volumes at /home/agent and /home/agent/projects".to_owned();
+    if volume != Path::new(crate::environments::HOME)
+        || data != Path::new(crate::environments::DATA)
+        || volume.canonicalize().ok().as_deref() != Some(volume)
+    {
         return Err(expected());
     }
-    if std::fs::canonicalize(volume).is_ok_and(|real| real == volume) && std::fs::symlink_metadata(volume).is_ok_and(|meta| meta.is_dir()) {
-        Ok(())
-    } else {
-        Err(expected())
+    #[cfg(target_os = "linux")]
+    {
+        use crate::held::Dir;
+        let parent = Dir::viewer_root(Path::new("/home")).map_err(|_| expected())?;
+        let home = parent.browser_child("agent").map_err(|_| expected())?;
+        let projects = home.browser_child("projects").map_err(|_| expected())?;
+        let data = home.browser_child(".luna").map_err(|_| expected())?;
+        if parent.same_mount(&home).map_err(|_| expected())?
+            || home.same_mount(&projects).map_err(|_| expected())?
+            || !home.same_mount(&data).map_err(|_| expected())?
+        {
+            return Err(expected());
+        }
     }
+    Ok(())
 }
 
 /// Never take a persisted host override as authority to select a guest

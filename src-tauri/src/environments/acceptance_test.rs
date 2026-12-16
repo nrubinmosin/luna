@@ -61,7 +61,7 @@ enum Request {
 pub(crate) fn observe(args: Value) -> Result<Value, String> {
     let request = serde_json::from_value::<Request>(args).map_err(|e| format!("bad arguments: {e}"))?;
     let root = crate::core_volume::root().ok_or("not a disposable Docker guest")?;
-    if !root.join("luna/acceptance-fixture").is_file() {
+    if !root.join(".luna/acceptance-fixture").is_file() {
         return Err("acceptance observations were not enabled for this guest".into());
     }
     let manager = pty::manager();

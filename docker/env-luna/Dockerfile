@@ -25,7 +25,7 @@ COPY --from=plugins /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/loc
 COPY --from=plugins /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 RUN test "$(readlink -f /var/run)" = /run && docker buildx version && docker compose version
 
-COPY --chmod=0755 entrypoint.sh init-volume.sh recreate.py install-core.sh /usr/local/bin/
-LABEL io.github.nrubinmosin.luna.installer-contract="1" io.github.nrubinmosin.luna.layout="2"
+COPY --chmod=0755 entrypoint.sh init-volume.sh install-core.sh /usr/local/bin/
+LABEL io.github.nrubinmosin.luna.installer-contract="1" io.github.nrubinmosin.luna.layout="3"
 USER agent
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]

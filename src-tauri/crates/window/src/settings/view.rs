@@ -391,7 +391,7 @@ impl SettingsPanel {
                 Err(_) => Err("The environment workspace closed.".into()),
             };
             if let Some((ws, host)) = workspace
-                && (reply.is_err() || !matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET | cmd::ENVIRONMENT_RECREATE))
+                && (reply.is_err() || !matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET))
             {
                 if let Some(confirmed) = host.pending_removal() {
                     // Let Settings move on to other environments meanwhile.
@@ -411,9 +411,7 @@ impl SettingsPanel {
                 }
             }
             #[cfg(luna_test)]
-            if reply.is_ok()
-                && matches!(command, cmd::ENVIRONMENT_START | cmd::ENVIRONMENT_STOP | cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_RECREATE)
-            {
+            if reply.is_ok() && matches!(command, cmd::ENVIRONMENT_START | cmd::ENVIRONMENT_STOP | cmd::ENVIRONMENT_REMOVE) {
                 log::warn!("drive: {command} succeeded");
             }
             let fallback = if reply.is_err() { ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({})).await.ok() } else { None };
@@ -448,34 +446,22 @@ impl SettingsPanel {
         if self.changing_environment || self.environments.is_none() {
             return;
         }
-        let Some(mut args) = row.lifecycle(revision, command) else { return };
-        if matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET | cmd::ENVIRONMENT_RECREATE) {
+        let Some(args) = row.lifecycle(revision, command) else { return };
+        if matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET) {
             let id = row.id.clone();
             let this = cx.weak_entity();
             use crate::dialogs::environment_remove::{self, Action};
-            let action = if command == cmd::ENVIRONMENT_RECREATE {
-                Action::Recreate
-            } else if command == cmd::ENVIRONMENT_REMOVE {
+            let action = if command == cmd::ENVIRONMENT_REMOVE {
                 Action::Remove
             } else if row.other_engine() && !matches!(row.provisioning, Some(super::Provisioning::MissingReceipt)) {
                 Action::ForgetOtherEngine
             } else {
                 Action::ForgetMissingReceipt
             };
-            let review = self
-                .error
-                .as_ref()
-                .map(|(_, text)| text)
-                .filter(|text| action == Action::Recreate && text.starts_with(&format!("Review before Recreate ({}).", row.volume)))
-                .cloned();
-            if let Some(warning) = &review {
-                args["reviewed"] = json!(warning);
-            }
             environment_remove::open(
                 row.name.clone(),
                 row.volume.clone(),
                 action,
-                (row.blockers.clone(), review),
                 move |discard, cx| {
                     let mut args = args;
                     if discard {
@@ -508,7 +494,6 @@ impl SettingsPanel {
             }
             "start" | "stop" | "remove" | "forget" | "recreate" => {
                 let command = match action {
-                    "recreate" => cmd::ENVIRONMENT_RECREATE,
                     "start" => cmd::ENVIRONMENT_START,
                     "stop" => cmd::ENVIRONMENT_STOP,
                     "forget" => cmd::ENVIRONMENT_FORGET,
@@ -1125,10 +1110,8 @@ impl SettingsPanel {
                     "Removal incomplete"
                 } else if let Some(provisioning) = row.provisioning {
                     provisioning.label()
-                } else if row.legacy() || row.status == "Archived" {
-                    ""
                 } else if row.recreate {
-                    "Recreate to support updates"
+                    "Remove and create again to enable updates"
                 } else if recovering {
                     "Update needs recovery"
                 } else if refresh {
@@ -1138,7 +1121,8 @@ impl SettingsPanel {
                 } else {
                     ""
                 };
-                let attachment = if row.status == "Stopped" || row.legacy() || row.status == "Archived" {
+                let legacy = matches!(row.provisioning, Some(super::Provisioning::LegacyLayout));
+                let attachment = if row.status == "Stopped" || legacy {
                     ""
                 } else {
                     guest.as_ref().map_or("Not attached", |g| crate::link_label(g, cx))
@@ -1164,7 +1148,7 @@ impl SettingsPanel {
                     .flex()
                     .gap(u(6.))
                     .when(width < 780., |d| d.flex_col().items_end())
-                    .when(!row.legacy() && row.status != "Archived", |d| {
+                    .when(!legacy, |d| {
                         d.child(
                             div()
                                 .flex()
@@ -1202,7 +1186,6 @@ impl SettingsPanel {
                             div()
                                 .flex()
                                 .gap(u(6.))
-                                .when(row.legacy(), |d| d.child(lifecycle(cmd::ENVIRONMENT_RECREATE, "Recreate")))
                                 .when(row.can_attach() && !row.removing, |d| {
                                     d.child(if row.status == "Running" {
                                         lifecycle(cmd::ENVIRONMENT_STOP, "Stop")

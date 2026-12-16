@@ -82,13 +82,6 @@ function Remove-FixtureSidecar($Entry) {
 function Remove-ManagementFixtures {
     if (!(Test-Path -LiteralPath $registry)) { return }
     if ($Case -ceq 'EndToEnd' -and $evidence.Contains('assertions') -and $evidence.assertions['confirmedRemoval']) { return }
-    # Before retirement (and after discarding a failed copy) the only
-    # receipt can still name the original volume. Keep Checkpoint strict
-    # for the replacement and use the exact legacy name only in this case.
-    if ($Recreate) {
-        $rows = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries
-        if ($rows.Count -eq 1 -and $rows[0].record.volume -ceq $legacyVolume) { $volume = $legacyVolume }
-    }
     $entry = Checkpoint
     $managementName = if ($entry.Contains('slot')) { "luna-env-$($entry.slot)$suffix" } else { $volume }
     $renamingId = $null
@@ -175,7 +168,6 @@ function Invoke-FixtureCleanup {
         }
         $inventory = @($volume, $foreign)
         if ($Sidecar) { $inventory += $workVolume }
-        if ($Recreate) { $inventory += $legacyVolume }
         foreach ($candidate in $inventory) {
             try {
                 Assert-Engine

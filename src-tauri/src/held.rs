@@ -288,6 +288,26 @@ impl Dir {
         Ok(sys::device(&self.file)? == sys::device(&other.file)?)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn same_mount(&self, other: &Self) -> io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        fn mount(file: &File) -> io::Result<u64> {
+            let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+            // SAFETY: the live descriptor identifies the directory and stat
+            // points to writable memory for the result.
+            if unsafe { libc::statx(file.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_MNT_ID, stat.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: statx succeeded and initialized the output.
+            let stat = unsafe { stat.assume_init() };
+            if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+                return Err(io::Error::other("mount identity unavailable"));
+            }
+            Ok(stat.stx_mnt_id)
+        }
+        Ok(mount(&self.file)? == mount(&other.file)?)
+    }
+
     /// The folder `name` in this one, opened as itself (a link or any other
     /// reparse point there refused), made where `make` and it is not there;
     /// None where it is not there and not made.

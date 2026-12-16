@@ -246,6 +246,28 @@ fn work_and_socket_rewrites() {
 }
 
 #[test]
+fn projects_are_mountable_and_the_rest_of_the_guest_home_is_private() {
+    let root = tempfile::tempdir().unwrap();
+    let mut p = proxy(root.path());
+    p.config.guest_work = "/home/agent/projects".into();
+    std::fs::create_dir(&p.work).unwrap();
+    let (container, risks) =
+        prepare(&p, json!({"Mounts":[{"Type":"bind","Source":"/home/agent/projects/service","Target":"/service"}]})).unwrap();
+    assert!(risks.is_empty());
+    assert_eq!(container["HostConfig"]["Mounts"][0]["Source"], "work");
+    assert_eq!(container["HostConfig"]["Mounts"][0]["VolumeOptions"]["Subpath"], "service");
+
+    for source in ["/home", "/home/agent", "/home/agent/.luna/accounts", "/home/agent/library", "/home/agent/projects-other"] {
+        for host in [
+            json!({"Binds":[format!("{source}:/app")]}),
+            json!({"Mounts":[{"Type":"bind","Source":source,"Target":"/app","ReadOnly":true}]}),
+        ] {
+            assert!(matches!(prepare(&p, host), Err(Error::Denied("the environment home is private"))), "{source}");
+        }
+    }
+}
+
+#[test]
 fn receipts_survive_restart_and_names_become_ids() {
     let root = tempfile::tempdir().unwrap();
     let key = "a".repeat(64);

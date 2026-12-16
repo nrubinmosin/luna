@@ -151,25 +151,21 @@ using Linux containers, run:
 ./scripts/environment-tests.ps1 -Case EndToEnd -Build
 ```
 
-Stage `alpine:3` locally. The default run exercises layout 2. A Compose
-bind writes into a missing work directory. Attached Compose must print the
-probe's marker and return its exit code 23 with `--exit-code-from`.
-A directory-to-link swap checks
-isolation from Luna data. BuildKit builds a scratch image, and Ryuk
-0.12.0 removes a disposable target through the filtered socket. Ryuk is
-pulled by digest when absent and removed afterward. Use `-Legacy` for the
-original layout. Add `-Recreate` instead to begin with a legacy fixture,
-check startup refusal, interrupt after archival, discard the replacement and recreate it through Settings. Compare SHA-256
-of disposable work, home and fake account files, verify the old chat list
-and volume remain and remove the archive explicitly.
+Stage `alpine:3` locally. The run exercises layout 3. Compose uses a
+relative and an absolute projects bind in one workload. The proxy also
+creates a missing projects subdirectory for a bind. Attached Compose must
+print the probe's marker and return exit code 23 with the requested
+service's exit code. The run checks private home paths and link handling.
+BuildKit builds a scratch image, and Ryuk 0.12.0 removes a disposable target
+through the filtered socket. Ryuk is pulled by digest when absent and removed
+afterward. The registry and lifecycle unit tests cover legacy removal and
+refused startup.
 The default run interrupts Update after installer and proxy creation,
 verifies rollback and checks the CLI, raw socket, a hidden foreign
 container and an
 outside-work bind answered through `held-answer no`, `held-answer yes`
 and a real ten-minute timeout. Docker CLI stays connected across one
-minute before approval. The fresh and migration cases exercise timeout
-messages from Docker CLI and Compose respectively. It checks confinement, replacement,
-restart and resource removal.
+minute before approval. It checks confinement, replacement, restart and resource removal.
 
 The command works the same on Docker VMM and WSL 2. Run it again after
 switching backends for separate evidence. It does not change the backend or

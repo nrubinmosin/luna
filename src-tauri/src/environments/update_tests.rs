@@ -75,7 +75,7 @@ struct Fixture {
 impl Fixture {
     fn new(fault: Fault) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let mut old = entry("work");
+        let mut old = super::super::tests::raw_fixture("work");
         old.record.container_id = Some(OLD.into());
         old.volume_created = Some(verify_volume(&old, &volume(&old)).unwrap());
         old.seed_id = Some("d".repeat(64));
@@ -126,7 +126,7 @@ impl Fixture {
         let engine = runtime.clone();
         let path = root.path().to_owned();
         let next_hash = format!("{:x}", Sha256::digest(b"next core"));
-        let named = format!("{}/luna/luna-{next_hash}", old.record.root());
+        let named = format!("{}/luna-{next_hash}", old.data());
         let docker = Docker::scripted(move |args| {
             let mut r = engine.lock().unwrap();
             let output = |v: Value| Ok(v.to_string().into_bytes());
@@ -349,7 +349,7 @@ impl Fixture {
                 ["container", "rm", OLD] => {
                     assert_eq!(r.old, Some(false));
                     let current = &Store::snapshot(&path)?[0];
-                    if current.removal.is_none() && !current.retiring() && !current.missing_receipt() {
+                    if current.removal.is_none() && !current.missing_receipt() {
                         assert_eq!(r.new, Some(true));
                     }
                     if r.fault == Fault::BeforeRemove {
@@ -436,7 +436,7 @@ fn attachment_cannot_follow_a_replacement_container() {
 }
 
 #[test]
-fn new_start_cannot_race_recreate() {
+fn new_start_cannot_race_update() {
     let f = Fixture::new(Fault::None);
     f.driver
         .update_with(
@@ -678,7 +678,7 @@ fn occupied_canonical_name_is_not_touched_or_adopted() {
 
 #[test]
 fn old_guest_or_installer_cannot_enter_maintenance() {
-    for (fault, why) in [(Fault::OldGuest, "must be recreated"), (Fault::OldInstaller, "does not declare installer contract 1")] {
+    for (fault, why) in [(Fault::OldGuest, "Remove this environment"), (Fault::OldInstaller, "does not declare installer contract 1")] {
         let f = Fixture::new(fault);
         assert!(f.run().unwrap_err().contains(why));
         assert!(f.actions().is_empty() && f.saved().update.is_none());
@@ -699,7 +699,7 @@ fn older_guest_refuses_same_digest_core_refresh() {
         .driver
         .update_with(Target::open(&f.driver.root, &f.request.id).unwrap(), &f.request, &f.image, || Ok(b"next core".to_vec()), |_| {})
         .unwrap_err()
-        .contains("must be recreated"));
+        .contains("Remove this environment"));
     assert!(f.actions().is_empty() && f.saved().update.is_none());
 }
 
@@ -719,7 +719,6 @@ impl Fixture {
             id: e.record.id.clone(),
             expected_revision: 0,
             fingerprint: lifecycle::fingerprint(&e),
-            reviewed: None,
             discard_library: false,
             confirmed_volume: matches!(action, Action::Remove | Action::Forget).then_some(e.record.volume),
         }
@@ -988,7 +987,7 @@ fn lifecycle_partial_creation_and_forget() {
 fn lifecycle_forget_wrong_volume_requires_an_absent_stamp_on_the_same_engine() {
     let mut f = Fixture::new(Fault::None);
     f.edit(|e| {
-        *e = entry("work");
+        *e = super::super::tests::raw_fixture("work");
         e.recovery = true;
         e.recovery_reason = Some(RecoveryReason::WrongVolume);
         e.volume_created = Some(verify_volume(e, &volume(e)).unwrap());
@@ -1054,7 +1053,7 @@ fn lifecycle_old_guest_and_stale_fingerprint_are_rejected_before_docker() {
     let mut f = Fixture::new(Fault::OldGuest);
     f.runtime.lock().unwrap().old = Some(false);
     f.driver.docker = Docker::scripted(|args| panic!("unexpected call {args:?}"));
-    assert!(f.act(Action::Start).unwrap_err().contains("Recreate"));
+    assert!(f.act(Action::Start).unwrap_err().contains("Remove"));
     for action in [Action::Start, Action::Stop, Action::Remove, Action::Forget] {
         let mut stale = f.intent(action);
         stale.fingerprint = "0".repeat(64);
@@ -1188,59 +1187,14 @@ fn lifecycle_registry_refuses_conflicting_or_malformed_journals() {
 }
 
 #[test]
-fn recreate_requires_idle_and_resumes_retirement_without_removing_project_data() {
-    let busy = Fixture::new(Fault::Busy);
-    let engine = Engine::new(&busy.driver.docker).unwrap();
-    let mut store = Target::open(&busy.driver.root, &busy.request.id).unwrap();
-    assert!(lifecycle::retire(&engine, &mut store).is_err());
-    assert!(!busy.saved().retiring());
-    assert!(busy.actions().is_empty());
-
-    let f = Fixture::new(Fault::None);
-    let engine = Engine::new(&f.driver.docker).unwrap();
-    for point in ["after-retiring", "after-retire-container"] {
-        let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
-        interrupt_at(point);
-        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lifecycle::retire(&engine, &mut store))).unwrap_err();
-        assert!(crash.downcast_ref::<String>().unwrap().contains(point));
-        let e = f.saved();
-        assert!(e.retiring());
-        assert!(e.require_layout(false).is_err());
-        assert!(e.require_layout(true).is_err());
-        assert!(f.runtime.lock().unwrap().volume);
-    }
-    let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
-    lifecycle::retire(&engine, &mut store).unwrap();
-    assert_eq!(f.actions(), ["stop old", "rm old"]);
-}
-
-#[test]
-fn legacy_update_recovers_without_restarting_either_guest() {
-    for (point, expected) in
-        [("before-candidate-receipt", OLD), ("after-stop", OLD), ("after-create", OLD), ("after-remove", NEW), ("after-rename", NEW)]
-    {
-        let f = Fixture::new(Fault::None);
-        f.interrupted(point);
-        let before = f.actions().len();
-        let engine = Engine::new(&f.driver.docker).unwrap();
-        let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
-        let result = reconcile(&engine, &mut store, true).unwrap();
-        assert_eq!(result.container_id.as_deref(), Some(expected));
-        assert!(f.saved().update.is_none());
-        assert!(!f.actions()[before..].iter().any(|a| a.starts_with("start ")));
-        assert_eq!(engine.existing(&f.saved()), Ok(State::Stopped));
-    }
-}
-
-#[test]
-fn legacy_candidate_conflict_allows_forget_or_recovery_after_manual_removal() {
+fn candidate_conflict_allows_forget_or_recovery_after_manual_removal() {
     for forget in [false, true] {
         let f = Fixture::new(Fault::None);
         f.interrupted("before-candidate-receipt");
         f.runtime.lock().unwrap().fault = Fault::ForeignCandidate;
         let engine = Engine::new(&f.driver.docker).unwrap();
         let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
-        assert!(reconcile(&engine, &mut store, true).unwrap_err().contains("conflict"));
+        assert!(reconcile(&engine, &mut store).unwrap_err().contains("conflict"));
         assert!(store.entry.lost_candidate());
         assert_eq!(f.actions(), ["stop old", "create new"]);
         if forget {
@@ -1254,24 +1208,10 @@ fn legacy_candidate_conflict_allows_forget_or_recovery_after_manual_removal() {
                 r.fault = Fault::None;
                 r.new = None;
             }
-            reconcile(&engine, &mut store, true).unwrap();
+            reconcile(&engine, &mut store).unwrap();
             assert!(store.entry.update.is_none() && !store.entry.recovery);
         }
     }
-}
-
-#[test]
-fn recreate_accepts_a_missing_guest_but_refuses_a_second_volume_user() {
-    let f = Fixture::new(Fault::None);
-    let engine = Engine::new(&f.driver.docker).unwrap();
-    let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
-    let n = &store.entry.record.volume;
-    let why = lifecycle::exclusive(&engine, n, None).unwrap_err();
-    assert!(why.contains(n) && why.contains(OLD));
-    f.runtime.lock().unwrap().old = None;
-    lifecycle::retire(&engine, &mut store).unwrap();
-    assert!(store.entry.retiring());
-    assert!(f.actions().is_empty());
 }
 
 #[test]
@@ -1281,7 +1221,7 @@ fn remove_keeps_the_original_library_when_a_replacement_receipt_was_lost() {
     f.runtime.lock().unwrap().fault = Fault::ForeignCandidate;
     let engine = Engine::new(&f.driver.docker).unwrap();
     let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
-    assert!(reconcile(&engine, &mut store, true).is_err());
+    assert!(reconcile(&engine, &mut store).is_err());
     assert!(store.entry.lost_candidate() && store.entry.ready);
     drop(store);
     f.runtime.lock().unwrap().fault = Fault::ExportFailed;
@@ -1302,4 +1242,23 @@ fn older_volumes_require_a_successful_export_or_explicit_discard() {
     let mut request = f.intent(Action::Stop);
     request.discard_library = true;
     assert!(f.lifecycle(Action::Stop, &request).is_err());
+}
+
+#[test]
+fn legacy_environment_refuses_start_and_ui_attach_and_removes_verified_resources() {
+    let f = Fixture::new(Fault::None);
+    f.edit(|e| {
+        e.extra.remove("scripted_raw_engine");
+    });
+    let old = f.saved();
+    let mut request = f.intent(Action::Remove);
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    assert_eq!(lifecycle::status(&mut Some(engine), &old, true), ("Older environment layout", true));
+    assert!(f.act(Action::Start).unwrap_err().contains("older Luna"));
+    assert!(f.driver.prepare::<()>(&old.record.id, OLD, || panic!("legacy start")).unwrap_err().contains("older Luna"));
+    assert!(f.actions().is_empty());
+    request.discard_library = true;
+    f.lifecycle(Action::Remove, &request).unwrap();
+    assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+    assert_eq!(f.actions(), ["stop old", "rm old", "rm volume"]);
 }

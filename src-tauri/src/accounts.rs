@@ -43,7 +43,7 @@ pub(crate) fn accounts_root_for(
 }
 
 fn guest_accounts_root(volume: &Path) -> Result<PathBuf, String> {
-    let path = volume.join("luna/accounts");
+    let path = volume.join(".luna/accounts");
     if fs::canonicalize(&path).is_ok_and(|real| real == path) && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
         Ok(path)
     } else {
@@ -128,7 +128,7 @@ pub(crate) struct GuestProvider {
 fn guest_child(parent: &crate::held::Dir, name: &str) -> Result<Option<crate::held::Dir>, String> {
     let child = parent.read_child(name).map_err(|e| format!("{name}: {e}"))?;
     if let Some(dir) = &child {
-        if !parent.same_device(dir).map_err(|e| e.to_string())? {
+        if !parent.same_mount(dir).map_err(|e| e.to_string())? {
             return Err(format!("{name} is on another filesystem"));
         }
     }
@@ -139,10 +139,10 @@ fn guest_child(parent: &crate::held::Dir, name: &str) -> Result<Option<crate::he
 pub(crate) fn guest_provider(volume: &Path, provider: Provider) -> Result<Option<GuestProvider>, String> {
     use crate::held::Dir;
     let root = Dir::open_itself(volume).map_err(|e| e.to_string())?;
-    let data = guest_child(&root, "luna")?.ok_or("The environment's data folder is missing")?;
+    let data = guest_child(&root, ".luna")?.ok_or("The environment's data folder is missing")?;
     let accounts = guest_child(&data, "accounts")?.ok_or("The environment's accounts folder is missing")?;
     let provider_name = provider.accounts_dir();
-    let path = volume.join("luna/accounts").join(provider_name);
+    let path = volume.join(".luna/accounts").join(provider_name);
     Ok(guest_child(&accounts, provider_name)?.map(|dir| GuestProvider { dir, path, provider }))
 }
 
@@ -349,7 +349,7 @@ mod tests {
     fn guest_account_listing_ignores_non_account_names() {
         use std::os::unix::ffi::OsStrExt;
         let volume = std::env::temp_dir().join(format!("luna-guest-names-{}", crate::secret::random_hex(8)));
-        let tree = volume.join("luna/accounts/anthropic");
+        let tree = volume.join(".luna/accounts/anthropic");
         fs::create_dir_all(tree.join("work")).unwrap();
         fs::create_dir(tree.join(std::ffi::OsStr::from_bytes(b"invalid-\xff"))).unwrap();
         fs::create_dir(tree.join("work.lock")).unwrap();

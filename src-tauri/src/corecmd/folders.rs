@@ -43,14 +43,14 @@ pub(super) fn page(volume: &Path, path: &str, cursor: Option<&str>) -> Result<Va
     use crate::held::Dir;
     use serde_json::json;
 
-    let start = volume.join("work");
+    let start = volume.join("projects");
     let path = if path.is_empty() { start } else { crate::boundary::absolute(path)? };
     let suffix = path.strip_prefix(volume).map_err(|_| "The browser cannot leave the environment volume")?;
     let mut held = Dir::viewer_root(volume).map_err(|e| e.to_string())?;
-    for part in suffix {
+    for (depth, part) in suffix.iter().enumerate() {
         let name = part.to_str().ok_or("The folder path is not UTF-8")?;
         let child = held.browser_child(name).map_err(|e| e.to_string())?;
-        if !held.same_device(&child).map_err(|e| e.to_string())? {
+        if !held.same_mount(&child).map_err(|e| e.to_string())? && !(depth == 0 && name == "projects") {
             return Err("The browser cannot cross to another filesystem".into());
         }
         held = child;

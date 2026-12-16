@@ -108,7 +108,7 @@ fn account_path(path: &str) -> bool {
     crate::accounts::validate_name(name).is_ok()
         && [Provider::Claude, Provider::Codex]
             .iter()
-            .any(|p| volume.join("luna/accounts").join(p.accounts_dir()).join(name).to_str() == Some(path))
+            .any(|p| volume.join(".luna/accounts").join(p.accounts_dir()).join(name).to_str() == Some(path))
 }
 
 fn recover(

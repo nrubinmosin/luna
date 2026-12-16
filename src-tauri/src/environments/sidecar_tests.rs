@@ -9,8 +9,6 @@ use std::sync::{Arc, Mutex};
 struct Resources {
     volumes: BTreeMap<String, Value>,
     bridge: Option<Value>,
-    guests: BTreeMap<String, Value>,
-    copies: usize,
     process: Option<Value>,
     bad_hash: bool,
     timeout: bool,
@@ -65,45 +63,6 @@ fn fixture(e: &Entry) -> (Docker, Arc<Mutex<Resources>>) {
         let reply = |v: &str| Ok(v.as_bytes().to_vec());
         match args {
             ["info", ..] => data(&engine_fixture(&e.record.engine_id)),
-            ["container", "create", ..] if e.layout2() && !args.contains(&"/bin/sh") => {
-                let seed = args.contains(&INITIALIZER);
-                let id = if seed { "4" } else { "5" }.repeat(64);
-                let work = format!("{}/work", e.record.root());
-                assert!(args.contains(&work_mount(&e, if seed { "/luna-work" } else { &work }).as_str()));
-                assert_eq!(args.contains(&"LUNA_RECREATE_SOURCE=1"), seed);
-                assert!(r.guests.insert(id.clone(), layout_container(&e, &id, seed)).is_none());
-                reply(&id)
-            }
-            ["container", "ls", .., "{{.ID}} {{.Names}}"] if e.layout2() => {
-                let id = "4".repeat(64);
-                if r.guests.contains_key(&id) {
-                    reply(&format!("{id} initializer"))
-                } else {
-                    reply("")
-                }
-            }
-            ["container", "ls", ..] if e.layout2() => {
-                let id = r
-                    .guests
-                    .iter()
-                    .find(|(id, v)| args[5] == format!("id={id}") || args[5] == format!("name=^{}$", v["Name"].as_str().unwrap()));
-                reply(id.map_or("", |(id, _)| id))
-            }
-            ["container", "inspect", .., id] if r.guests.contains_key(*id) => data(&r.guests[*id]),
-            ["container", "stop", "--time", "2", id] if r.guests.contains_key(*id) => {
-                r.guests.get_mut(*id).unwrap()["State"] = json!({"Running":false,"Status":"exited"});
-                reply(id)
-            }
-            ["container", "start", "-a", id] => {
-                r.copies += 1;
-                r.guests.get_mut(*id).unwrap()["State"] = json!({"Running":false,"Status":"exited","ExitCode":0});
-                reply(id)
-            }
-            ["container", "rm", id] if r.guests.contains_key(*id) => {
-                assert_eq!(container_state(&r.guests[*id]), Ok(State::Stopped));
-                r.guests.remove(*id);
-                reply(id)
-            }
             ["volume", "ls", ..] => {
                 reply(r.volumes.keys().find(|n| args.iter().any(|a| a.contains(n.as_str()))).map_or("", String::as_str))
             }
@@ -237,7 +196,11 @@ fn remove_or_retry_after_each_interrupted_create() {
             assert!(crash.downcast_ref::<String>().unwrap().contains(point));
             drop(store);
             let mut store = Target::open(dir.path(), &id).unwrap();
-            if retry {
+            let missing_volume_receipt = matches!(point, "before-bin-receipt" | "before-state-receipt" | "before-socket-receipt");
+            if retry && missing_volume_receipt {
+                assert!(provision(&engine, &mut store).is_err());
+                assert!(shared.lock().unwrap().removed.is_empty());
+            } else if retry {
                 prepare(&engine, &mut store);
                 launch_fixture(&engine, &mut store).unwrap();
                 live(&engine, &store.entry).unwrap();
@@ -245,7 +208,7 @@ fn remove_or_retry_after_each_interrupted_create() {
             remove(&engine, &mut store).unwrap();
             let r = shared.lock().unwrap();
             assert!(r.process.is_none() && r.bridge.is_none() && r.volumes.is_empty());
-            assert_eq!(r.drains, usize::from(retry));
+            assert_eq!(r.drains, usize::from(retry && !missing_volume_receipt));
         }
     }
 }
@@ -476,16 +439,14 @@ fn creation_stamp_detects_same_second_volume_replacement() {
 
 fn layout_container(e: &Entry, id: &str, seed: bool) -> Value {
     let mut c = container_fixture(e, id, seed, false);
-    c["Mounts"][0]["Source"] = json!(e.record.mountpoint());
     if !seed {
         c["Mounts"].as_array_mut().unwrap().pop();
         c["HostConfig"]["NetworkMode"] = json!(name(e, "bridge"));
         c["HostConfig"]["GroupAdd"] = Value::Null;
+        c["Config"]["Env"].as_array_mut().unwrap().push(json!("LUNA_DOCKER_PROXY=2"));
     }
-    let marker = if seed { "LUNA_RECREATE_SOURCE=1" } else { "LUNA_DOCKER_PROXY=2" };
-    c["Config"]["Env"].as_array_mut().unwrap().push(json!(marker));
-    let work = format!("{}/work", e.record.root());
-    let extra = if seed { [("work", "/luna-work"), ("source", "/luna-old")] } else { [("work", work.as_str()), ("socket", "/run")] };
+    let work = e.projects();
+    let extra = if seed { vec![("work", "/luna-work")] } else { vec![("work", work.as_str()), ("socket", "/run")] };
     for (role, dest) in extra {
         let n = name(e, role);
         c["Mounts"].as_array_mut().unwrap().push(json!({
@@ -499,236 +460,21 @@ fn layout_container(e: &Entry, id: &str, seed: bool) -> Value {
     c
 }
 
-fn next_layout() -> Entry {
-    let mut e = super::super::tests::entry("work");
-    e.record.volume = e.record.name.versioned("luna");
-    e.sidecar = Some(crate::environments::store::Sidecar { version: 2, work_created: None, volumes: vec![], network: None, process: None });
-    e
-}
-
 #[test]
-fn layout_two_uses_a_separate_subpath_source_and_read_only_archive() {
-    let mut e = next_layout();
-    assert!(e.require_layout(true).is_ok());
+fn layout_three_verifies_nested_projects_and_isolates_the_data_volume() {
+    let mut e = crate::environments::driver::test_creation_entry("work");
+    e.sidecar = Some(crate::environments::store::Sidecar::new());
+    assert!(e.require_current().is_ok());
     let cfg: Value = serde_json::from_str(&config(&e)).unwrap();
-    assert_eq!(cfg["work_volume"], e.record.name.versioned("work"));
-    assert_eq!(cfg["guest_work"], format!("{}/work", e.record.root()));
+    assert_eq!(cfg["work_volume"], e.record.name.projects());
+    assert_eq!(cfg["guest_work"], "/home/agent/projects");
     assert!(has(&cfg["private_volumes"], &e.record.volume));
     assert_ne!(name(&e, "work"), e.record.volume);
-    e.migration = Some(crate::environments::store::Migration::CopyFrom { id: crate::environments::fresh_id(), stamp: "stamp".into() });
     for seed in [false, true] {
         let id = "e".repeat(64);
         let mut c = layout_container(&e, &id, seed);
         assert_eq!(verify_container(&e, &id, seed, &c), Ok(State::Stopped));
-        c["Mounts"][2]["RW"] = json!(true);
-        assert!(verify_container(&e, &id, seed, &c).is_err());
-        c["Mounts"][2]["RW"] = json!(false);
         c["Mounts"][1]["Source"] = json!(e.record.mountpoint());
         assert!(verify_container(&e, &id, seed, &c).is_err());
     }
-}
-
-#[test]
-fn recreate_reopens_each_checkpoint_keeps_the_archive_and_copies_once() {
-    use crate::environments::store::Migration;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path();
-    let mut old = tests::sample();
-    old.sidecar = None;
-    old.ready = true;
-    old.seed_removed = true;
-    old.record.container_id = Some("d".repeat(64));
-    let source = super::super::tests::volume(&old);
-    old.volume_created = Some(volume_stamp(&source).unwrap());
-    assert!(old.require_layout(false).is_ok());
-    assert!(old.require_layout(true).unwrap_err().contains("Recreate to continue"));
-    let workspace = path.join("window").join(format!("environment-{}", old.record.id.as_str()));
-    std::fs::create_dir_all(&workspace).unwrap();
-    let chat = workspace.join("chats.json");
-    std::fs::write(&chat, b"history").unwrap();
-    old.migration = Some(Migration::Retiring);
-    let old_target = Target::insert(path, old.clone()).unwrap();
-    let next = next_layout();
-    let id = next.record.id.clone();
-    // A changed image floor or Linux build can make retrying the
-    // original replacement impossible. Its removal unpins the archive.
-    let mut stale = next_layout();
-    stale.record.image_version = 2;
-    let stale = old_target.replace(stale).unwrap();
-    stale.remove().unwrap();
-    let archive = Target::open(path, &old.record.id).unwrap();
-    let target = archive.replace(next).unwrap();
-    let (docker, shared) = fixture(&target.entry);
-    shared.lock().unwrap().volumes.insert(old.record.volume.clone(), source.clone());
-    let engine = Engine::new(&docker).unwrap();
-    let image = ImageDescriptor::from_verified_manifest(
-        crate::environments::REPOSITORY,
-        &target.entry.record.image_digest,
-        1,
-        crate::environments::PLATFORM,
-    )
-    .unwrap();
-    drop(target);
-    for point in [
-        "after-volume",
-        "before-work-receipt",
-        "after-work-volume",
-        "before-seed-receipt",
-        "after-seed-create",
-        "after-layout-copy",
-        "before-guest-receipt",
-        "after-create",
-        "after-seed-removal",
-        "after-copy-commit",
-    ] {
-        let store = Target::open(path, &id).unwrap();
-        let archive = Target::open(path, &old.record.id).unwrap();
-        assert!(archive.entry.archive());
-        assert!(archive.entry.require_layout(false).is_err());
-        assert!(archive.remove().is_err());
-        update::tests::interrupt_at(point);
-        let crash =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Driver::complete(&engine, store, &image, vec![]))).unwrap_err();
-        assert!(crash.downcast_ref::<String>().unwrap().contains(point));
-        assert_eq!(std::fs::read(&chat).unwrap(), b"history");
-        assert_eq!(shared.lock().unwrap().volumes[&old.record.volume], source);
-    }
-    let next = Target::open(path, &id).unwrap();
-    assert!(next.entry.seed_removed && next.entry.source().is_none());
-    assert_eq!(shared.lock().unwrap().copies, 1);
-    assert_eq!(Store::snapshot(path).unwrap().len(), 2);
-}
-
-#[test]
-fn removing_interrupted_replacements_releases_the_archive_and_checks_every_identity() {
-    use crate::environments::store::Migration;
-    for (point, foreign) in [("before-work-receipt", false), ("before-work-receipt", true), ("after-copy-commit", false)] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path();
-        let mut old = tests::sample();
-        old.sidecar = None;
-        old.ready = true;
-        old.seed_removed = true;
-        old.record.container_id = Some("d".repeat(64));
-        old.migration = Some(Migration::Retiring);
-        let source = super::super::tests::volume(&old);
-        old.volume_created = Some(volume_stamp(&source).unwrap());
-        let target = Target::insert(path, old.clone()).unwrap().replace(next_layout()).unwrap();
-        let e = target.entry.clone();
-        let (docker, shared) = fixture(&e);
-        shared.lock().unwrap().volumes.insert(old.record.volume.clone(), source.clone());
-        let engine = Engine::new(&docker).unwrap();
-        let image = ImageDescriptor::from_verified_manifest(
-            crate::environments::REPOSITORY,
-            &e.record.image_digest,
-            1,
-            crate::environments::PLATFORM,
-        )
-        .unwrap();
-        update::tests::interrupt_at(point);
-        let crash =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Driver::complete(&engine, target, &image, vec![]))).unwrap_err();
-        assert!(crash.downcast_ref::<String>().unwrap().contains(point));
-        let target = Target::open(path, &e.record.id).unwrap();
-        let work = name(&e, "work");
-        if let Some(id) = &target.entry.record.container_id {
-            // Docker started the guest before Luna could publish readiness.
-            assert!(!target.entry.ready && target.entry.source().is_none());
-            let mut probe = Some(Engine::new(&docker).unwrap());
-            {
-                let mut r = shared.lock().unwrap();
-                let guest = r.guests.get_mut(id).unwrap();
-                guest["State"] = json!({"Running":true,"Status":"running"});
-                guest["Config"]["Labels"][ROLE] = json!("foreign");
-            }
-            assert!(!lifecycle::status(&mut probe, &target.entry, true).1);
-            shared.lock().unwrap().guests.get_mut(id).unwrap()["Config"]["Labels"][ROLE] = json!("container");
-            assert!(lifecycle::status(&mut probe, &target.entry, true).1);
-        } else {
-            assert!(target.entry.sidecar.as_ref().unwrap().work_created.is_none());
-            assert!(shared.lock().unwrap().volumes.contains_key(&work));
-            if foreign {
-                shared.lock().unwrap().volumes.get_mut(&work).unwrap()["Labels"][OWNER] = json!("foreign");
-            }
-        }
-        let request = lifecycle::Request {
-            id: e.record.id,
-            expected_revision: 0,
-            reviewed: None,
-            discard_library: false,
-            confirmed_volume: Some(e.record.volume.clone()),
-            fingerprint: lifecycle::fingerprint(&target.entry),
-        };
-        let notice = lifecycle::apply(target, || Ok(&docker), lifecycle::Action::Remove, &request, &|_| {}).unwrap();
-        assert_eq!(notice.as_ref().is_some_and(|s| s.contains(&work)), foreign);
-        let r = shared.lock().unwrap();
-        assert_eq!(r.volumes.contains_key(&work), foreign);
-        assert!(!r.volumes.contains_key(&e.record.volume));
-        assert!(r.guests.is_empty());
-        assert_eq!(r.volumes[&old.record.volume], source);
-        assert!(Target::open(path, &old.record.id).unwrap().replace(next_layout()).is_ok());
-    }
-}
-
-#[test]
-fn forget_a_replaced_copy_volume_releases_the_archive_without_deleting_the_impostor() {
-    use crate::environments::store::Migration;
-    let dir = tempfile::tempdir().unwrap();
-    let mut old = tests::sample();
-    old.sidecar = None;
-    old.ready = true;
-    old.seed_removed = true;
-    old.record.container_id = Some("d".repeat(64));
-    old.migration = Some(Migration::Retiring);
-    let mut target = Target::insert(dir.path(), old.clone()).unwrap().replace(next_layout()).unwrap();
-    target.entry.volume_created = Some("original".into());
-    target.entry.recovery = true;
-    target.entry.recovery_reason = Some(RecoveryReason::ReplacedVolume);
-    target.save().unwrap();
-    let e = &target.entry;
-    let name = e.record.volume.clone();
-    let (docker, shared) = fixture(e);
-    let mut volume = super::super::tests::volume(e);
-    volume["Mountpoint"] = json!(e.record.mountpoint());
-    shared.lock().unwrap().volumes.insert(name.clone(), volume.clone());
-    let request = lifecycle::Request {
-        id: e.record.id.clone(),
-        expected_revision: 0,
-        reviewed: None,
-        discard_library: false,
-        confirmed_volume: Some(name.clone()),
-        fingerprint: lifecycle::fingerprint(e),
-    };
-    let notice = lifecycle::apply(target, || Ok(&docker), lifecycle::Action::Forget, &request, &|_| {}).unwrap().unwrap();
-    assert!(notice.contains(&name));
-    assert_eq!(shared.lock().unwrap().volumes[&name], volume);
-    let archive = Target::open(dir.path(), &old.record.id).unwrap();
-    assert!(archive.replace(next_layout()).is_ok());
-}
-
-#[test]
-fn recovery_clears_an_initializer_name_conflict_after_manual_removal() {
-    use crate::environments::store::Migration;
-    let dir = tempfile::tempdir().unwrap();
-    let mut old = tests::sample();
-    old.sidecar = None;
-    old.ready = true;
-    old.seed_removed = true;
-    old.record.container_id = Some("d".repeat(64));
-    old.migration = Some(Migration::Retiring);
-    let mut target = Target::insert(dir.path(), old).unwrap().replace(next_layout()).unwrap();
-    target.entry.volume_created = Some("saved".into());
-    target.entry.recovery = true;
-    target.entry.recovery_reason = Some(RecoveryReason::NameConflict);
-    target.save().unwrap();
-    let (docker, shared) = fixture(&target.entry);
-    let id = "4".repeat(64);
-    let mut foreign = layout_container(&target.entry, &id, true);
-    foreign["Config"]["Labels"][ROLE] = json!("other");
-    shared.lock().unwrap().guests.insert(id.clone(), foreign);
-    let engine = Engine::new(&docker).unwrap();
-    assert!(resume_copy(&engine, &mut target).is_err());
-    assert!(shared.lock().unwrap().guests.remove(&id).is_some());
-    resume_copy(&engine, &mut target).unwrap();
-    assert!(!target.entry.recovery && target.entry.recovery_reason.is_none());
 }

@@ -262,6 +262,10 @@ Claude Code and Codex retain their ordinary permission prompts.
 
 ### Legacy layout and Recreate
 
+[ADR-0041](0041-short-environment-paths.md) supersedes this section.
+The following describes layout 2.
+
+
 Use the signed env-v3 or newer baseline and installer contract 1 to
 enable layout 2 and block legacy start and attachment together. Both
 the original raw-socket layout and the transitional single-volume

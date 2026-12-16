@@ -32,7 +32,7 @@ pub(super) fn name(e: &Entry, role: &str) -> String {
         return e.record.name.volume();
     }
     if role == "work" {
-        return e.record.name.versioned("work");
+        return if e.layout3() { e.record.name.projects() } else { e.record.name.versioned("work") };
     }
     format!("luna-env-{}-{role}{SUFFIX}", e.record.id.as_str())
 }
@@ -44,10 +44,10 @@ pub(super) fn guest_mount(e: &Entry) -> String {
 fn config(e: &Entry) -> String {
     json!({"environment": e.record.id.as_str(), "control_uid":1001,"gid":1000,
         "default_network":name(e,"bridge"),"socket_volume":name(e,"socket"),
-        "guest_work":format!("{}/work",e.record.root()),
+        "guest_work":e.projects(),
         // Layout 1 still shares its work tree with Luna data. No subpath
         // inside that volume is a boundary, so refuse work binds.
-        "work_as_owner":e.layout2(),"work_volume":e.layout2().then(||name(e,"work")),"private_volumes":[e.record.volume,name(e,"bin"),name(e,"state")]
+        "work_as_owner":e.separate_projects(),"work_volume":e.separate_projects().then(||name(e,"work")),"private_volumes":[e.record.volume,name(e,"bin"),name(e,"state")]
     })
     .to_string()
 }
@@ -112,7 +112,7 @@ pub(super) fn work_mount(e: &Entry, dest: &str) -> String {
 }
 
 pub(super) fn verify_work(engine: &Engine<'_>, e: &Entry, removing: bool) -> Result<bool, String> {
-    if !e.layout2() {
+    if !e.separate_projects() {
         return Ok(false);
     }
     let existing = engine.volume(&name(e, "work"))?;
@@ -133,7 +133,7 @@ pub(super) fn verify_work(engine: &Engine<'_>, e: &Entry, removing: bool) -> Res
 
 pub(super) fn provision_work(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
     let e = &store.entry;
-    if !e.layout2() {
+    if !e.separate_projects() {
         return Ok(());
     }
     if e.sidecar.as_ref().unwrap().work_created.is_some() {
@@ -142,11 +142,8 @@ pub(super) fn provision_work(engine: &Engine<'_>, store: &mut Target) -> Result<
     }
     let n = name(e, "work");
     engine.check_entry(e)?;
-    if let Some(v) = engine.volume(&n)? {
-        if volume(e, "work", &v).is_err() {
-            return needs_recovery(store, RecoveryReason::MissingSidecarReceipt);
-        }
-        engine.run(&["volume", "rm", &n])?;
+    if engine.volume(&n)?.is_some() {
+        return needs_recovery(store, RecoveryReason::MissingSidecarReceipt);
     }
     let result = allocate_volume(engine, e, "work", &n);
     let stamp = journal(store, result)?;
@@ -159,8 +156,10 @@ pub(super) fn provision_work(engine: &Engine<'_>, store: &mut Target) -> Result<
 fn allocate_volume(engine: &Engine<'_>, e: &Entry, role: &str, n: &str) -> Result<String, String> {
     let l = labels(e, role);
     let nonce = volume_nonce();
-    let reply =
-        engine.run(&["volume", "create", "--driver", "local", "--label", &l[0], "--label", &l[1], "--label", &l[2], "--label", &nonce, n]);
+    let reply = engine.run(&[
+        "volume", "create", "--driver", "local", "--label", &l[0], "--label", &l[1], "--label", &l[2], "--label", &l[3], "--label", &nonce,
+        n,
+    ]);
     let Some(v) = engine.volume(n)? else {
         return Err(reply.err().unwrap_or_else(|| RECOVERY.into()));
     };
@@ -192,7 +191,7 @@ fn allocate(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
         }
         if let Some(v) = existing {
             volume(e, role, &v)?;
-            engine.run(&["volume", "rm", &n])?;
+            return Err(CONFLICT.into());
         }
         let stamp = allocate_volume(engine, e, role, &n)?;
         interrupt(["before-bin-receipt", "before-state-receipt", "before-socket-receipt"][i])?;
@@ -216,6 +215,8 @@ fn allocate(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
             &l[1],
             "--label",
             &l[2],
+            "--label",
+            &l[3],
             &name(e, "bridge"),
         ]);
         let actual = network(engine, e)?;
@@ -300,8 +301,8 @@ fn verify(e: &Entry, p: &Process, c: &Value) -> Result<State, String> {
     let specific = if p.installer {
         mounts.len() == 3 && cfg["User"] == "0:0" && empty(&host["GroupAdd"]) && initializer_caps(&host["CapAdd"]) && empty(&host["Tmpfs"])
     } else {
-        mounts.len() == 4 + usize::from(e.layout2())
-            && (!e.layout2() || mounted(e, c, "work", "/work", true))
+        mounts.len() == 4 + usize::from(e.separate_projects())
+            && (!e.separate_projects() || mounted(e, c, "work", "/work", true))
             && cfg["User"] == USER
             && host["GroupAdd"] == json!(["1000"])
             && empty(&host["CapAdd"])
@@ -466,9 +467,11 @@ fn create(engine: &Engine<'_>, store: &mut Target, e: &Entry, hash: &str, instal
         &l[1],
         "--label",
         &l[2],
+        "--label",
+        &l[3],
     ];
     let work = work_mount(e, "/work");
-    if e.layout2() && !installer {
+    if e.separate_projects() && !installer {
         args.extend(["--mount", &work]);
     }
     for mount in &mounts {
@@ -597,7 +600,7 @@ fn live(engine: &Engine<'_>, e: &Entry) -> Result<(), String> {
         || !hash_matches(engine, p)?
         // A restart clears the private tmpfs. Supply only our verified
         // full ID for the narrow work-owner operation inside this sidecar.
-        || (e.layout2() && !engine.run(&["exec","-u",USER,&p.id,"/bin/sh","-euc",
+        || (e.separate_projects() && !engine.run(&["exec","-u",USER,&p.id,"/bin/sh","-euc",
             r#"umask 077; printf '%s' "$1" > /control/self.new; mv -fT /control/self.new /control/self"#,
             "work-owner",&p.id])?.is_empty())
         || engine.run(&[
@@ -696,7 +699,7 @@ fn remove_storage(engine: &Engine<'_>, e: &Entry, mut retained: Option<&mut Vec<
         .iter()
         .enumerate()
         .map(|(i, (role, _))| (*role, s.volumes.get(i)))
-        .chain(e.layout2().then_some(("work", s.work_created.as_ref())))
+        .chain(e.separate_projects().then_some(("work", s.work_created.as_ref())))
     {
         let n = name(e, role);
         if let Some(v) = engine.volume(&n)? {

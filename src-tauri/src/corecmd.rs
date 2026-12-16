@@ -591,17 +591,17 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("luna-guest-accounts-{}", std::process::id()));
         fs::create_dir(&tmp).unwrap();
         let tmp = fs::canonicalize(tmp).unwrap();
-        let ours = tmp.join("luna/accounts/anthropic/work");
+        let ours = tmp.join(".luna/accounts/anthropic/work");
         let other = tmp.join("other/anthropic/work");
         fs::create_dir_all(&ours).unwrap();
         fs::create_dir_all(&other).unwrap();
         let root = crate::accounts::accounts_root_for(Some(other.to_str().unwrap()), Some(&tmp), || panic!("host default")).unwrap();
-        assert_eq!(root, tmp.join("luna/accounts"));
+        assert_eq!(root, tmp.join(".luna/accounts"));
         assert!(crate::boundary::account_in(ours.to_str().unwrap(), &root).is_ok());
         assert!(crate::boundary::account_in(other.to_str().unwrap(), &root).is_err());
         for name in ["accounts", "library"] {
-            assert!(crate::core_volume::reject_override(Some(&tmp), "/outside", &tmp.join("luna"), name).is_err());
-            assert!(crate::core_volume::reject_override(Some(&tmp), "", &tmp.join("luna"), name).is_ok());
+            assert!(crate::core_volume::reject_override(Some(&tmp), "/outside", &tmp.join(".luna"), name).is_err());
+            assert!(crate::core_volume::reject_override(Some(&tmp), "", &tmp.join(".luna"), name).is_ok());
             assert!(crate::core_volume::reject_override(None, "/outside", Path::new("/data"), name).is_ok());
         }
         fs::rename(&root, tmp.join("moved")).unwrap();
@@ -615,7 +615,7 @@ mod tests {
     fn folder_children_is_bounded() {
         use std::fs;
         let root = std::env::temp_dir().join(format!("luna-guest-folders-{}", std::process::id()));
-        let work = root.join("work");
+        let work = root.join("projects");
         fs::create_dir_all(&work).unwrap();
         for i in 0..(folders::MAX_ENTRIES * 2) {
             fs::create_dir(work.join(format!("{i:04}{}", "\"".repeat(240)))).unwrap();

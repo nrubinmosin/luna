@@ -102,35 +102,16 @@ with it. The skipped list shows categories only.
   If Luna reports an unexplained loss of the guest core, choose **Attach**
   to reconnect. Let any remaining work finish and try **Stop** again.
   The same check applies to **Refresh** and **Remove**.
-- **Recreate to continue** means the environment uses an older Docker
-  layout. Finish any work, then choose **Recreate**. Luna stops the idle
-  environment and copies your projects, home folder and accounts, including
-  sign-ins, CLI transcripts and memory. Allow enough space for both copies.
-  Remove any other containers using that volume first, even stopped
-  ones. The dialog lists them. Otherwise two environments could use the
-  same sign-ins. Luna skips sockets and FIFOs, including any created
-  after the scan. Hard links across project,
-  home and account folders become separate files. If Luna finds any of
-  these, it shows a list before retiring the old environment. Review it
-  and choose **Recreate** again to proceed. Changing sockets and FIFOs
-  do not require another confirmation. Luna checks file counts, sizes
-  and folder modification times and compares account contents before
-  releasing the archive.
-  The replacement starts with an empty Luna chat list and no helpers.
-  The guest library and Luna settings stay in the archive. If a copy
-  fails, retry with the same name. If that build is no longer available,
-  remove or forget the replacement and choose **Recreate** on the
-  archive. For an unfinished legacy creation, remove it and create again.
-  The old environment cannot start again. Its volume and chat list on this
-  PC stay under **(archive)** until you remove that entry. You can also
-  remove an old environment without recreating it.
+- **Older environment layout** means the environment was made by an older
+  Luna version. Back up anything you want to keep, remove the old
+  environment in Settings, and create it again. The old entry stays
+  visible for removal. Luna cannot start or attach to it.
 - **Remove** asks you to confirm the exact Docker volume. It permanently
   deletes the environment's containers, volumes, accounts, projects, Luna
   data and the chat list for this environment on this PC. The shared image
   stays. Luna stages pending Library edits on This PC for review first,
-  including edits left in an archive. If the export fails, repair it and
-  retry or explicitly choose **Discard unsaved Library edits**. Recreate
-  itself leaves the original Library in the archive.
+  If the export fails, repair it and retry or choose
+  **Discard unsaved Library edits**.
   If interrupted, check the volume again and choose **Resume removal**.
   If the container was deleted in Docker Desktop, **Remove** is still
   available when Luna verifies the remaining volume and confirms the
@@ -300,14 +281,16 @@ instructions to retry while the question is open. Changing the command
 can trigger another question. Denying, closing the dialog, losing the Luna
 connection or letting the question expire grants nothing.
 
-Layout 2 uses the proxy for Docker approvals. Luna adds no Docker hook
+The proxy handles Docker approvals. Luna adds no Docker hook
 to Claude Code or Codex. Both CLIs keep their ordinary permissions.
 Docker and Compose explain refusals in their output. Classic builds, image
 loads and uploaded imports skip approval. Choose free output names. A
 classic build can silently replace a shared base tag another client uses.
 
-Docker and Compose can bind paths under your work folder. Other paths may
-require approval or be refused. A read-only socket still allows requests.
+Docker and Compose can bind paths under /home/agent/projects, the starting
+folder. Compose accepts relative paths within projects and absolute paths
+under that folder. The rest of /home/agent is private. Other host paths
+may require approval or be refused. A read-only socket still allows requests.
 If Docker Desktop exposes TCP port 2375, turn off **Expose daemon on
 tcp://localhost:2375** before starting an environment. This does not change
 how sessions running on This PC use Docker.

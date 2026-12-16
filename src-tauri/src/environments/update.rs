@@ -46,9 +46,6 @@ pub(crate) struct RecoveryOffer {
 }
 
 pub(crate) struct Row {
-    pub archived: bool,
-    pub archive_ready: bool,
-    pub blockers: Option<String>,
     pub record: EnvironmentRecord,
     pub supported: bool,
     pub needs_seed_refresh: bool,
@@ -63,8 +60,7 @@ pub(crate) struct Row {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Provisioning {
-    IncompleteLegacy,
-    IncompleteCopy,
+    LegacyLayout,
     RetryCreation,
     MissingReceipt,
     WrongVolume,
@@ -77,7 +73,7 @@ pub(crate) enum Provisioning {
 pub(crate) const MAINTENANCE_VERSION: u32 = 1;
 pub(super) const INSTALLER_LABEL: &str = "io.github.nrubinmosin.luna.installer-contract";
 pub(super) const INSTALLER_VERSION: &str = "1";
-pub(super) const RECREATE: &str = "This environment must be recreated to support image updates.";
+pub(super) const RECREATE: &str = "Remove this environment and create it again to enable updates.";
 
 pub(super) fn guest_supports(id: &EnvironmentId, welcome: &crate::ipc::Welcome) -> bool {
     welcome.maintenance == MAINTENANCE_VERSION && welcome.guest.as_ref() == Some(&crate::ipc::GuestIdentity::expected(id.clone().into()))

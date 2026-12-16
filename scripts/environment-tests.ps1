@@ -3,8 +3,6 @@ param(
     [Parameter(Mandatory)][ValidateSet('Provision', 'Image', 'Switch', 'Update', 'EndToEnd', 'ProviderProbe')][string]$Case,
     [switch]$Build,
     [switch]$BackgroundProbe,
-    [switch]$Legacy,
-    [switch]$Recreate,
     [string]$WindowsExe = 'test-build/rm-luna-test.exe',
     [string]$LinuxCore = 'test-build/provision-artifacts/rm-luna-test-linux-x86_64',
     [string]$OpenSsl = 'openssl'
@@ -18,10 +16,8 @@ if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitec
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Use an ordinary Windows terminal' }
 if ($BackgroundProbe -and $Case -cne 'ProviderProbe') { throw '-BackgroundProbe requires ProviderProbe' }
-if ($Legacy -and $Case -cne 'EndToEnd') { throw '-Legacy exercises the previous EndToEnd layout' }
-$Sidecar = $Case -ceq 'EndToEnd' -and !$Legacy
-if ($Recreate -and !$Sidecar) { throw '-Recreate requires EndToEnd with the proxy' }
-$version = if ($Sidecar) { 3 } else { 1 }
+$Sidecar = $true
+$version = 4
 if ($Build) {
     if ($Case -notin 'EndToEnd', 'ProviderProbe') { throw '-Build is for EndToEnd or ProviderProbe' }
     & "$PSScriptRoot/test-build.ps1"
@@ -45,16 +41,14 @@ Assert-LinuxCoreFile $LinuxCore
 $nonce = [guid]::NewGuid().ToString('n')
 $suffix = '-luna-test'
 $parent = '/var/lib/docker/volumes/'
-$tail = '/_data/luna/core/core-0000000000000000.sock'
-$maxName = 107 - $parent.Length - $tail.Length - $suffix.Length
+$maxName = 255 - '-projects-test'.Length
 $name = ('p' + $nonce + ('x' * $maxName)).Substring(0, $maxName)
-$legacyVolume = "$name$suffix"
-$volume = if ($Sidecar) { "$name-luna-v2-test" } else { $legacyVolume }
-$workVolume = "$name-work-v2-test"
+$volume = "$name$suffix"
+$workVolume = "$name-projects-test"
 $mountpoint = "$parent$volume/_data"
 $collision = "foreign-$($nonce.Substring(0, 12))"
 $foreign = "$collision$suffix"
-$root = "$parent$legacyVolume/_data"
+$root = '/home/agent'
 $image = "env-luna:provision-$nonce$suffix"
 $testLabel = 'io.github.nrubinmosin.luna.provision-test'
 $workloadOwner = 'io.github.nrubinmosin.luna.workload'
@@ -115,7 +109,6 @@ function Invoke-ProvisionProcess([string]$Mode, [string[]]$Arguments, [int]$Seco
     $start.Environment['USERPROFILE'] = $stage
     $start.Environment['TEMP'] = $stage
     $start.Environment['TMP'] = $stage
-    if (!$Sidecar) { $start.Environment['LUNA_TEST_LEGACY_LAYOUT'] = '1' }
     $start.Environment['LUNA_TEST_LINUX_CORE'] = $core
     $start.Environment['LUNA_TEST_WINDOW'] = 'background'
     if ($Case -cne 'ProviderProbe') { $start.Environment['LUNA_FAKE_CLI'] = '1' }
@@ -188,71 +181,6 @@ function Assert-RemovalReceipt([string]$Receipt, [string]$Observed) {
     }
 }
 
-function New-LegacyFixture {
-    # This child process alone predates the release switch.
-    $Sidecar = $false
-    $record = Driver @('create-signed', $name, "$version", $port)
-    $fill = @'
-cd "$1"
-umask 077
-mkdir -p luna/accounts/anthropic/recreate-fake work/nested
-chmod 0755 work/nested
-mkfifo home/recreate-fifo
-python3 -I -c 'import socket; socket.socket(socket.AF_UNIX).bind("home/S.gpg-agent")'
-touch luna/library/archived
-touch luna/accounts/anthropic/recreate-fake/template-receipt
-for f in home/recreate-home work/recreate-work luna/accounts/anthropic/recreate-fake/transcript; do
-    head -c 8192 /dev/urandom > "$f"
-    sha256sum "$f"
-done
-ln work/recreate-work home/hard-link
-ln -s ../work/recreate-work home/original-link
-ln -P home/original-link home/linked-link
-mkdir -p work/dates/child
-touch work/dates/child/item
-touch -d @1700000000.123456789 work/dates work/dates/child
-touch luna/not-carried
-'@
-    $hashes = Docker-Checked @('exec', '-u', 'agent', $record.containerId, '/bin/sh', '-ec', (ConvertTo-BashScript $fill), 'sh', $root)
-    Driver @('stop-idle', $record.id) | Out-Null
-    $workspace = Join-Path $stage "window/environment-$($record.id)"
-    New-Item -ItemType Directory -Path $workspace | Out-Null
-    $marker = Join-Path $workspace 'retained'
-    [IO.File]::WriteAllText($marker, $nonce)
-    @{ record = $record; hashes = $hashes; marker = $marker }
-}
-
-function Assert-Recreated {
-    $old = $previous.record
-    $archived = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries | Where-Object { $_.record.id -ceq $old.id }
-    $v = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $legacyVolume) | ConvertFrom-Json
-    if ($entry.record.id -ceq $old.id -or $archived.migration -cne 'Archive' -or
-        $v.Labels.$owner -cne $old.id -or !(Test-VolumeStamp $v $archived.volume_created) -or
-        [IO.File]::ReadAllText($previous.marker) -cne $nonce -or
-        (Docker-Checked @('container', 'ls', '-aq', '--filter', "id=$($old.containerId)"))) { throw 'Incorrect archive after Recreate' }
-    Guest @('/bin/sh', '-ec',
-        'cd "$1"; test ! -e luna/not-carried; test ! -e luna/library/archived; test ! -e home/recreate-fifo; test ! -e home/S.gpg-agent; test -f luna/accounts/anthropic/recreate-fake/template-receipt; rm luna/accounts/anthropic/recreate-fake/template-receipt; printf "%s\n" "$2" | sha256sum --strict -c -; rm -f luna/accounts/anthropic/recreate-fake/transcript; rmdir luna/accounts/anthropic/recreate-fake',
-        'sh', $root, $previous.hashes) | Out-Null
-    Guest @('/bin/sh', '-ec',
-        'cd "$1"; for link in home/original-link home/linked-link; do test "$(readlink "$link")" = ../work/recreate-work; done',
-        'sh', $root) | Out-Null
-    Guest @('python3', '-I', '-c',
-        'import os,sys; assert all(os.stat(sys.argv[1]+p).st_mtime_ns == 1700000000123456789 for p in ("/work/dates","/work/dates/child"))',
-        $root) | Out-Null
-    Record-Acceptance 'recreatedWorkHomeAccountsAndKeptArchive' $old.id
-    # The first snapshot has the archive name while Docker verification
-    # is still pending. Remove is enabled only on the checked row.
-    Expect-Drive 'environment state' '[(]archive[)].*?status: "Archived".*?removable: true' 90
-    Drive @("environment remove $name (archive)")
-    Expect-Drive 'dialogs' 'environment-remove up'
-    Drive @('environment-confirm yes')
-    Until 'archive removal' { (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -eq 1 } 60
-    if ((Test-Path -LiteralPath $previous.marker) -or (Docker-Checked @('volume', 'ls', '-q', '--filter', "name=^$legacyVolume$"))) {
-        throw 'Removing the archive left its volume or workspace'
-    }
-    Record-Acceptance 'archiveRemoved'
-}
-
 function Invoke-Switch {
     $drive = Join-Path $stage 'drive.txt'
     $log = Join-Path $stage 'luna.log'
@@ -272,7 +200,6 @@ function Invoke-Switch {
     $start.Environment['LUNA_TEST_DRIVE'] = $drive
     $null = $start.Environment.Remove('LUNA_FAKE_CLI')
     if ($Case -cne 'ProviderProbe') { $start.Environment['LUNA_FAKE_CLI'] = '1' }
-    if (!$Sidecar) { $start.Environment['LUNA_TEST_LEGACY_LAYOUT'] = '1' }
     $start.Environment['LUNA_TEST_LINUX_CORE'] = $core
     $start.Environment['LUNA_TEST_ENVIRONMENT_IMAGE'] = $imageId
     $start.Environment['LUNA_TEST_ENVIRONMENT_FAULT'] = $fault
@@ -355,73 +282,19 @@ function Invoke-Switch {
         }
         Drive @('panel settings')
         Expect-Drive 'environment state' 'environment Some.*available: true, can_create: true.*\) Up error None'
-        if ($Recreate) {
-            Expect-Drive 'environment state' 'Recreate to continue'
-            $cut = Join-Path $assetDir 'update-fault.txt'
-            # A stopped client can still restart with these credentials.
-            $pin = Docker-Checked @('container', 'create', '--pull', 'never', '--network', 'none',
-                '--label', 'luna.test=w13b2', '--label', "luna.test.run=$nonce", '--name', "pin-$nonce",
-                '--mount', "type=volume,source=$legacyVolume,target=/old,readonly,volume-nocopy", $imageId)
-            try {
-                Drive @('panel close', 'panel settings')
-                Expect-Drive 'environment state' "pin-$nonce" 90
-                Drive @("environment recreate $name")
-                Expect-Drive 'dialogs' 'environment-remove up'
-                Drive @('environment-confirm yes')
-                Expect-Drive 'dialogs' 'environment-remove up'
-                Drive @('dialog none')
-                Expect-Drive 'dialogs' 'no dialog up'
-                Record-Acceptance 'blockedWhileOldWorkloadExists'
-            } finally {
-                $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $pin) | ConvertFrom-Json
-                Assert-RemovalReceipt $pin $c.Id
-                if ($c.Config.Labels.'luna.test.run' -cne $nonce -or $c.State.Running) { throw 'Volume user fixture changed' }
-                Docker-Checked @('container', 'rm', $pin) | Out-Null
-            }
-            Drive @('panel close', 'panel settings')
-            Expect-Drive 'environment state' 'blockers: None, status: "Recreate to continue"' 90
-            [IO.File]::WriteAllText($cut, 'before-work-receipt')
-            foreach ($round in 1, 2) {
-                Drive @("environment recreate $name")
-                Expect-Drive 'dialogs' 'environment-remove up'
-                Drive @('environment-confirm yes')
-                if ($round -eq 1) {
-                    Expect-Drive 'environment state' 'Review before Recreate.*S.gpg-agent' 90
-                    Expect-Drive 'environment state' 'status: "Recreate to continue".*Review before Recreate.*hard link' 90
-                }
-            }
-            Expect-Drive 'environment state' 'Interrupted at the before-work-receipt checkpoint' 120
-            [IO.File]::WriteAllText($cut, '')
-            # The work volume exists without its receipt. A different
-            # release can discard this copy and resume from the archive.
-            Expect-Drive 'environment state' 'IncompleteCopy.*?removable: true' 90
-            Drive @("environment remove $name")
-            Expect-Drive 'dialogs' 'environment-remove up'
-            Drive @('environment-confirm yes')
-            Until 'discarded replacement' { (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -eq 1 } 60
-            Expect-Drive 'environment state' 'archive_ready: true' 90
-            foreach ($round in 1, 2) {
-                Drive @("environment recreate $name (archive)")
-                Expect-Drive 'dialogs' 'environment-remove up'
-                Drive @('environment-confirm yes')
-                if ($round -eq 1) { Expect-Drive 'environment state' 'archive_ready: true.*Review before Recreate.*recreate-fifo' 90 }
-            }
-            Record-Acceptance 'resumedRecreateFromArchive'
-        } elseif ($Case -cne 'Update') { Drive @("environment create $name") }
+        if ($Case -cne 'Update') { Drive @("environment create $name") }
         Until 'Settings-created environment' {
             if (-not (Test-Path -LiteralPath $registry)) { return $false }
-            if ($Recreate -and !((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries | Where-Object { $_.record.volume -ceq $volume })) { return $false }
             (Checkpoint).ready
         } 180
         $entry = Checkpoint
         $id = $entry.record.containerId
         $null = Assert-Container $id $entry.record.id 'container'
-        $guestExe = "$root/luna/luna"
+        $guestExe = "$root/.luna/luna"
         if ($Case -in 'EndToEnd', 'ProviderProbe') {
             . "$PSScriptRoot/environment-acceptance.ps1"
             Assert-AcceptanceMount $entry
-            if ($Recreate) { Assert-Recreated }
-            Guest @('/usr/bin/touch', "$root/luna/acceptance-fixture") | Out-Null
+            Guest @('/usr/bin/touch', "$root/.luna/acceptance-fixture") | Out-Null
         }
         if ($Case -ceq 'ProviderProbe') {
             try { Invoke-ProviderProbe } catch {
@@ -435,17 +308,17 @@ function Invoke-Switch {
             return
         }
         $null = Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec',
-            'umask 077; printf "luna disposable fake accounts v1\n" > "$1/luna-test-fake-root"', 'sh', "$root/luna")
+            'umask 077; printf "luna disposable fake accounts v1\n" > "$1/luna-test-fake-root"', 'sh', "$root/.luna")
         $fixtureAccounts = @{}
         foreach ($provider in 'claude', 'codex') {
             $account = Docker-Checked @('exec', '-u', 'agent', $id, $guestExe, 'fake-cli-provision', $provider, "$provider-fake")
-            if ($account -cnotlike "$root/luna/accounts/*/$provider-fake") { throw "Unexpected guest account path: $account" }
+            if ($account -cnotlike "$root/.luna/accounts/*/$provider-fake") { throw "Unexpected guest account path: $account" }
             $fixtureAccounts[$provider] = $account
         }
         if ($Case -in 'Update', 'EndToEnd') {
             $accountSentinel = "$account/luna-update-sentinel"
             $repoHead = Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec',
-                'umask 077; printf %s "$1" > "$2"; git init -q; printf %s "$1" > update-sentinel; git add update-sentinel; git -c user.email=fixture@example.invalid -c user.name=Fixture commit -qm fixture; git rev-parse HEAD',
+                'umask 077; printf %s "$1" > "$2"; printf %s "$1" > "$HOME/home-sentinel"; printf %s "$1" > "$HOME/.luna/data-sentinel"; git init -q; printf %s "$1" > update-sentinel; git add update-sentinel; git -c user.email=fixture@example.invalid -c user.name=Fixture commit -qm fixture; git rev-parse HEAD',
                 'sh', $nonce, $accountSentinel)
         }
         # No Attach click. The window discovers the new running guest
@@ -458,10 +331,10 @@ function Invoke-Switch {
         } else {
             Drive @('panel close', "board-target $name")
             Expect-Drive 'links' "This PC Up, $name Up board Docker"
-            Start-Chat "$root/work" 1
+            Start-Chat "$root/projects" 1
             Until 'first guest fake' { @(Guest-Fakes $id).Count -eq 1 }
         }
-        Start-Chat "$root/work" 2
+        Start-Chat "$root/projects" 2
         Until 'both guest fakes' {
             $p = @(Guest-Fakes $id)
             $p.Count -eq 2 -and $p[0] -like 'claude:*' -and $p[1] -like 'codex:*'
@@ -540,9 +413,11 @@ function Invoke-Switch {
                 throw 'Replacement did not preserve the environment and volume identity or retire the original container'
             }
             if ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/git', 'rev-parse', 'HEAD')) -cne $repoHead -or
-                (Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/work/update-sentinel")) -cne $nonce -or
-                (Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', $accountSentinel)) -cne $nonce) {
-                throw 'Account or repository contents did not survive the update'
+                (Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/projects/update-sentinel")) -cne $nonce -or
+                (Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', $accountSentinel)) -cne $nonce -or
+                (Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/home-sentinel")) -cne $nonce -or
+                (Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/.luna/data-sentinel")) -cne $nonce) {
+                throw 'An account, home, Luna data or project sentinel did not survive the update'
             }
             if ($Case -ceq 'EndToEnd') {
                 foreach ($path in $fixtureAccounts.Values) {
@@ -550,13 +425,13 @@ function Invoke-Switch {
                         throw 'An account sentinel did not survive update'
                     }
                 }
-                if ($Sidecar) {
-                    Assert-Sidecar $updated $after $updateImageId
-                    if ($updated.sidecar.process.id -ceq $entry.sidecar.process.id) { throw 'Update reused the previous sidecar' }
-                } elseif ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/work/acceptance-bind/result")) -cne $nonce) {
-                    throw 'Compose bind result did not survive update'
+                Assert-Sidecar $updated $after $updateImageId
+                if ($updated.sidecar.process.id -ceq $entry.sidecar.process.id) { throw 'Update reused the previous sidecar' }
+                if ($updated.sidecar.work_created -cne $entry.sidecar.work_created -or
+                    (Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/projects/acceptance-bind/result")) -cne "$nonce$nonce") {
+                    throw 'Projects volume or Compose bind result did not survive update'
                 }
-                Record-Acceptance 'recreatedWithSameVolume' @{ container = $after; image = $updateImageId }
+                Record-Acceptance 'updatedWithSameVolumes' @{ container = $after; image = $updateImageId }
                 # Discovery must start a seeded core after the probe.
                 # An orderly exit then leaves it down for coreless Stop.
                 Assert-CorelessReplacement $updated
@@ -603,7 +478,7 @@ function Invoke-Switch {
                 Invoke-AcceptanceLifecycle @('start')
                 Drive @('panel close', "board-target $name")
                 Expect-Drive 'links' "This PC Up, $name Up board Docker"
-                if (!@(Guest-Fakes $after).Count) { Start-Chat "$root/work" 1 }
+                if (!@(Guest-Fakes $after).Count) { Start-Chat "$root/projects" 1 }
                 Until 'guest fake for Quit' { @(Guest-Fakes $after).Count -gt 0 }
                 Drive @('board-target this-pc')
                 Expect-Drive 'links' 'This PC Up.*board ThisPc'
@@ -746,8 +621,8 @@ function Invoke-Switch {
             try {
                 Assert-Engine
                 $fixtureImage = $imageId
-                if ($evidence.assertions.Contains('recreatedWithSameVolume')) {
-                    $receipt = $evidence.assertions['recreatedWithSameVolume']
+                if ($evidence.assertions.Contains('updatedWithSameVolumes')) {
+                    $receipt = $evidence.assertions['updatedWithSameVolumes']
                     $id = $receipt.container
                     $fixtureImage = $receipt.image
                 }
@@ -760,7 +635,7 @@ function Invoke-Switch {
                 Assert-RemovalReceipt $id $current.record.containerId
                 $owned = Assert-Container $id $entry.record.id 'container' $current.image_id
                 if ($owned.Config.Labels.$testLabel -cne $nonce) { throw 'Fixture label changed' }
-                $guestExe = "$root/luna/luna"
+                $guestExe = "$root/.luna/luna"
                 if ($current.Contains('named_core') -and $current.named_core) { $guestExe = "$guestExe-$($current.core_hash)" }
                 Observe @{ op = 'end-fakes' } | Out-Null
                 Until 'remaining disposable fakes to exit' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 } 15
@@ -844,7 +719,8 @@ function Save-AcceptanceWorkloadReceipt([switch]$Required) {
     # reconnect and update have had time to fill the daemon's event buffer.
     Record-Acceptance 'composeCreationReceipt' $receipt
 }
-function Remove-AcceptanceWorkload {
+function Remove-AcceptanceWorkload([switch]$KeepReceipt) {
+    if ($evidence.assertions['composeCleaned']) { return }
     Save-AcceptanceWorkloadReceipt
     $receipt = $evidence.assertions['composeCreationReceipt']
     if (!$receipt) { return }
@@ -859,6 +735,7 @@ function Remove-AcceptanceWorkload {
     }
     Assert-Engine
     Docker-Checked @('container', 'rm', $receipt) | Out-Null
+    if ($KeepReceipt) { Record-Acceptance 'composeCleaned' }
 }
 $probeFailed = $false
 try {
@@ -950,26 +827,21 @@ http:
             $next.envelope | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $assetDir 'update-fixture.json') -Encoding utf8NoBOM
             [IO.File]::WriteAllText($key, $original.key)
             [IO.File]::WriteAllText((Join-Path $assetDir 'update-version.txt'), "env-v$($version+1)")
-            if ($Recreate) {
-                $previous = New-LegacyFixture
-                Driver @('start', $previous.record.id) -Refused 'Recreate to continue' | Out-Null
-                Record-Acceptance 'legacyStartRefused'
-            }
-            if ($Case -ceq 'Update') { $null = Driver @('create-signed', $name, '1', $port) }
+            if ($Case -ceq 'Update') { $null = Driver @('create-signed', $name, "$version", $port) }
             Invoke-Switch
             return
         }
         Docker-Checked @('image', 'rm', $imageId) | Out-Null
-        & "$PSScriptRoot/env-image-manifest.ps1" -Tag env-v1 -Digest $digest -MinLuna '0.1.0' -Out $fixture -Throwaway -FixturePublicKey $key -OpenSsl $OpenSsl
-        $record = Driver @('create-signed', $name, '1', $port)
+        & "$PSScriptRoot/env-image-manifest.ps1" -Tag "env-v$version" -Digest $digest -MinLuna '0.1.0' -Out $fixture -Throwaway -FixturePublicKey $key -OpenSsl $OpenSsl
+        $record = Driver @('create-signed', $name, "$version", $port)
         $reference = "$address/env-luna@$digest"
         $c = Assert-Container $record.containerId $record.id 'container'
-        if ($c.Config.Image -cne $reference -or $record.imageDigest -cne $digest -or $record.imageVersion -ne 1 -or
+        if ($c.Config.Image -cne $reference -or $record.imageDigest -cne $digest -or $record.imageVersion -ne $version -or
             (Driver @('status', $record.id)).welcome.sessions -ne 0) { throw 'Creation did not use the signed digest' }
 
         $bad = 'sha256:' + '0' * 64
-        & "$PSScriptRoot/env-image-manifest.ps1" -Tag env-v2 -Digest $bad -MinLuna '0.1.0' -Out $fixture -Throwaway -FixturePublicKey $key -OpenSsl $OpenSsl
-        Driver @('create-signed', $collision, '2', $port) -Refused "could not pull the authenticated environment image $address/env-luna@$bad" | Out-Null
+        & "$PSScriptRoot/env-image-manifest.ps1" -Tag "env-v$($version+1)" -Digest $bad -MinLuna '0.1.0' -Out $fixture -Throwaway -FixturePublicKey $key -OpenSsl $OpenSsl
+        Driver @('create-signed', $collision, "$($version+1)", $port) -Refused "could not pull the authenticated environment image $address/env-luna@$bad" | Out-Null
         if ((Docker-Checked @('volume', 'ls', '-q', '--filter', "name=^$foreign$")) -or
             (Docker-Checked @('container', 'ls', '-aq', '--filter', "name=^/$foreign$"))) {
             throw 'The wrong digest left a provisioned resource'
@@ -1012,7 +884,7 @@ http:
         '--cap-drop', 'ALL', '--cap-add', 'CHOWN', '--cap-add', 'DAC_OVERRIDE', '--security-opt', 'no-new-privileges=true', '--user', '0:0',
         '--label', "$testLabel=$nonce", '--entrypoint', '/bin/sh',
         '--mount', "type=volume,source=$volume,target=/fixture,volume-nocopy", $imageId,
-        '-ec', 'test ! -e /fixture/home; mkdir -m 700 /fixture/work; printf %s "$1" > /fixture/work/provision-sentinel; chown -R 1000:1000 /fixture/work',
+        '-ec', 'test ! -e /fixture/.luna; printf %s "$1" > /fixture/provision-sentinel; chown 1000:1000 /fixture/provision-sentinel',
         'sh', $nonce)
     if ($partialId -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid partial fixture holder ID' }
     Assert-Engine
@@ -1041,7 +913,7 @@ http:
     Driver @('create', $name, $imageId) -Interrupt 'after-exe-install' -Refused 'interrupted at after-exe-install checkpoint' | Out-Null
     $installed = Checkpoint
     if ($installed.record.containerId -cne $createdId -or $installed.ready) { throw 'Installation checkpoint did not retain the container' }
-    $beforeRetryHash = Docker-Checked @('exec', '-u', 'agent', $createdId, '/usr/bin/sha256sum', "$root/luna/luna")
+    $beforeRetryHash = Docker-Checked @('exec', '-u', 'agent', $createdId, '/usr/bin/sha256sum', "$root/.luna/luna")
 
     $record = Driver @('create', $name, $imageId)
     $duplicate = Driver @('create', $name, $imageId)
@@ -1053,8 +925,8 @@ http:
     $management = Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "label=$owner=$($record.id)",
         '--filter', "label=$roleLabel=container", '--filter', "label=$flavor=test")
     if ($management -cne $id -or
-        (Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/cat', "$root/work/provision-sentinel")) -cne $nonce -or
-        (Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/sha256sum', "$root/luna/luna")) -cne $beforeRetryHash) {
+        (Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/cat', "$root/provision-sentinel")) -cne $nonce -or
+        (Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/sha256sum', "$root/.luna/luna")) -cne $beforeRetryHash) {
         throw 'Retry did not keep one container, the partially seeded data, and the installed executable'
     }
     $container = Assert-Container $id $record.id 'container'
@@ -1063,46 +935,38 @@ http:
         $container.Config.Env -cnotcontains 'LUNA_FAKE_CLI=1') {
         throw 'The container does not carry its environment ID, volume root, and fixture offline mode'
     }
-    if ($container.Mounts.Count -ne 2 -or -not ($container.Mounts | Where-Object { $_.Name -ceq $volume -and $_.Source -ceq $root -and $_.Destination -ceq $root }) -or
-        -not ($container.Mounts | Where-Object { $_.Type -ceq 'bind' -and $_.Destination -ceq '/var/run/docker.sock' })) {
-        throw 'Unexpected environment mount list'
-    }
     if ((Driver @('status', $record.id)).welcome.sessions -ne 0) { throw 'The test guest unexpectedly has active sessions' }
 
+    . "$PSScriptRoot/environment-acceptance.ps1"
+    Assert-AcceptanceMount (Checkpoint)
     $checkGuest = @(
-        'test "$(id -u)" = 1000; test "$(id -g)" = 1000; case " $(id -G) " in *" 0 "*) ;; *) exit 1 ;; esac',
+        'test "$(id -u)" = 1000; test "$(id -g)" = 1000; test "$(id -G)" = 1000',
         'grep -Eq "^CapEff:[[:space:]]+0+$" /proc/self/status; grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status',
         'test -S /var/run/docker.sock; docker version --format "{{.Server.Version}}"; docker compose version',
-        'for dir in "$HOME" "$PWD" "${HOME%/home}/luna/accounts" "${HOME%/home}/luna/library"; do test "$(stat -c "%a:%u:%g" "$dir")" = 700:1000:1000; done',
-        'ldd "${HOME%/home}/luna/luna" | grep "libgtk-3.so"',
-        'set -- "${HOME%/home}"/luna/core/core-*.sock; test "$#" = 1 && test -S "$1" && test "${#1}" = 107'
+        'test "$HOME:$PWD" = /home/agent:/home/agent/projects',
+        'for dir in "$HOME" "$HOME/library" "$HOME/.luna" "$HOME/.luna/accounts" "$HOME/.luna/library"; do test "$(stat -c "%a:%u:%g" "$dir")" = 700:1000:1000; done',
+        'test "$(stat -c "%a:%u:%g" "$PWD")" = 770:1000:1000',
+        'ldd "$HOME/.luna/luna" | grep "libgtk-3.so"',
+        'set -- "$HOME"/.luna/core/core-*.sock; test "$#" = 1 && test -S "$1" && test "$1" = "/home/agent/.luna/core/$(basename "$1")"'
     ) -join "`n"
     Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec', $checkGuest) | Out-Host
-    Docker-Checked @('exec', '-u', 'agent', $id, "$root/luna/luna", '--environment-provision-test',
-        "$root/luna/guard.json", 'guest-guard', $imageId) | Out-Null
-    $guard = Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/cat', "$root/luna/guard.json") | ConvertFrom-Json
-    if ($guard.environment -cne $record.id -or $guard.work -cne "$root/work" -or $guard.ownWork -cne 'pass' -or
-        $guard.outside -cne 'ask') {
-        throw 'The guard did not use the provisioned ID and workspace or classified a bind incorrectly'
-    }
-    Write-Host 'Provisioned guard: own-work bind passed, outside bind asked (classification only)'
-    $wrongVolume = Docker-Checked @('exec', '-u', 'agent', '-e', "LUNA_ENVIRONMENT_VOLUME=$root/work", $id,
-        "$root/luna/luna", '--environment-provision-test', "$root/luna/wrong-volume.json", 'guest-accounts') -AllowFailure
-    $refusal = Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/cat', "$root/luna/wrong-volume.json") | ConvertFrom-Json
-    if ($wrongVolume.Code -ne 1 -or $refusal.error -cnotlike '*Luna data directly inside it*') {
+    $wrongVolume = Docker-Checked @('exec', '-u', 'agent', '-e', "LUNA_ENVIRONMENT_VOLUME=$root/projects", $id,
+        "$root/.luna/luna", '--environment-provision-test', "$root/.luna/wrong-volume.json", 'guest-accounts') -AllowFailure
+    $refusal = Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/cat', "$root/.luna/wrong-volume.json") | ConvertFrom-Json
+    if ($wrongVolume.Code -ne 1 -or $refusal.error -cnotlike '*data and projects volumes*') {
         throw 'The guest core reader did not reject an inconsistent volume marker'
     }
-    Docker-Checked @('exec', '-u', 'agent', $id, "$root/luna/luna", '--environment-provision-test', "$root/luna/provision.json", 'guest-accounts') | Out-Null
-    $accounts = Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/cat', "$root/luna/provision.json") | ConvertFrom-Json
-    if ($accounts.root -cne "$root/luna/accounts" -or $accounts.accounts.Count -ne 2 -or
-        ($accounts.accounts | Where-Object { $_.path -cnotlike "$root/luna/accounts/*/provision-test" })) {
+    Docker-Checked @('exec', '-u', 'agent', $id, "$root/.luna/luna", '--environment-provision-test', "$root/.luna/provision.json", 'guest-accounts') | Out-Null
+    $accounts = Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/cat', "$root/.luna/provision.json") | ConvertFrom-Json
+    if ($accounts.root -cne "$root/.luna/accounts" -or $accounts.accounts.Count -ne 2 -or
+        ($accounts.accounts | Where-Object { $_.path -cnotlike "$root/.luna/accounts/*/provision-test" })) {
         throw 'Guest accounts were not created inside the volume'
     }
 
     $wrongHash = '0' * 64
     $failed = Docker-Checked @('exec', '-i', '-u', 'agent', $id, '/usr/local/bin/install-core.sh', $wrongHash) -AllowFailure
     if (-not $failed.Code) { throw 'A copy with the wrong hash was accepted' }
-    $actual = Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/sha256sum', "$root/luna/luna")
+    $actual = Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/sha256sum', "$root/.luna/luna")
     if (($actual -split ' ')[0] -ine (Get-FileHash -LiteralPath $core).Hash) { throw 'A failed copy changed the installed executable' }
     Assert-Engine
     $null = Assert-Container $id $record.id 'container'
@@ -1110,7 +974,7 @@ http:
     Docker-Checked @('container', 'stop', '-t', '3', $id) | Out-Null
     $after = Driver @('start', $record.id)
     if ($after.record.containerId -cne $id -or $after.welcome.sessions -ne 0) { throw 'The environment did not restart as itself' }
-    if ((Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/cat', "$root/work/provision-sentinel")) -cne $nonce) {
+    if ((Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/cat', "$root/provision-sentinel")) -cne $nonce) {
         throw 'Volume content did not survive the second start'
     }
     Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec', $checkGuest) | Out-Host

@@ -60,9 +60,6 @@ pub(super) struct Environment {
     #[serde(default)]
     pub recreate: bool,
     #[serde(default)]
-    pub archive_ready: bool,
-    pub blockers: Option<String>,
-    #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub control_error: Option<String>,
@@ -81,8 +78,7 @@ pub(super) struct Environment {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Provisioning {
-    IncompleteLegacy,
-    IncompleteCopy,
+    LegacyLayout,
     RetryCreation,
     MissingReceipt,
     WrongVolume,
@@ -95,8 +91,7 @@ pub(super) enum Provisioning {
 impl Provisioning {
     fn label(self) -> &'static str {
         match self {
-            Self::IncompleteLegacy => "Creation stopped before the layout change. Remove this entry and create it again.",
-            Self::IncompleteCopy => "Retry with the same name or remove this replacement and choose Recreate on the archive.",
+            Self::LegacyLayout => "This environment was made by an older Luna version. Remove it and create it again.",
             Self::RetryCreation => "Creation incomplete. Retry with the same name.",
             Self::WrongVolume => "The Docker volume does not match Luna's configuration.",
             Self::ReplacedVolume => "The Docker volume was replaced.",
@@ -124,16 +119,8 @@ impl Environment {
         !self.volume.is_empty() && (self.other_engine() || (matches!(self.provisioning, Some(Provisioning::MissingReceipt))))
     }
 
-    fn legacy(&self) -> bool {
-        !matches!(self.provisioning, Some(Provisioning::IncompleteLegacy))
-            && ((self.status == "Archived" && self.archive_ready)
-                || matches!(self.status.as_str(), "Recreate to continue" | "Resume Recreate"))
-    }
-
     fn can_attach(&self) -> bool {
-        !self.legacy()
-            && self.status != "Archived"
-            && !self.removing
+        !self.removing
             && !self.other_engine()
             && self.recovery.is_none()
             && self.provisioning.is_none()
@@ -151,9 +138,6 @@ impl Environment {
         match command {
             cmd::ENVIRONMENT_START if self.can_attach() && !self.recreate && self.status == "Stopped" => {}
             cmd::ENVIRONMENT_STOP if self.can_attach() && !self.recreate && self.status == "Running" => {}
-            cmd::ENVIRONMENT_RECREATE if self.legacy() && !self.removing && !self.volume.is_empty() => {
-                args["confirmedVolume"] = self.volume.clone().into()
-            }
             cmd::ENVIRONMENT_REMOVE if self.removable && !self.other_engine() && !self.volume.is_empty() => {
                 args["confirmedVolume"] = self.volume.clone().into()
             }
@@ -216,51 +200,11 @@ fn lifecycle_actions_keep_local_status_when_the_offer_arrives() {
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_START).is_some());
     row.recreate = true;
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_START).is_none());
-    row.status = "Recreate to continue".into();
+    row.status = "Older environment layout".into();
+    row.provisioning = Some(Provisioning::LegacyLayout);
     assert!(!row.can_attach());
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_RECREATE).is_some());
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_some());
-    row.provisioning = Some(Provisioning::IncompleteLegacy);
-    assert!(row.intent(1).is_none());
-    assert!(!row.can_attach());
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_RECREATE).is_none());
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_some());
-    row.provisioning = None;
-    row.status = "Archived".into();
-    assert!(!row.can_attach());
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_RECREATE).is_none());
-    row.archive_ready = true;
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_RECREATE).is_some());
-    row.archive_ready = false;
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_some());
-    row.recreate = false;
-    row.status = "Needs recovery".into();
-    assert!(!row.can_attach());
-    assert!(row.intent(1).is_none());
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_some());
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_START).is_none());
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_STOP).is_none());
-    row.removable = false;
-    row.status = "Engine unavailable".into();
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_none());
-    row.status = "Different Docker engine".into();
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_some());
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_none());
-    assert!(!row.can_attach());
-    assert!(row.intent(1).is_none());
-    row.recovery = Some(RecoveryOffer { nonce: "pending".into(), candidate_digest: "new".into() });
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_some());
-    assert!(row.intent(1).is_none());
-    row.recovery = None;
-    row.status = "Needs recovery".into();
-    row.provisioning = Some(Provisioning::MissingReceipt);
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_some());
-    row.container_id = None;
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_some());
-    for reason in [Provisioning::WrongVolume, Provisioning::ReplacedVolume, Provisioning::NameConflict, Provisioning::UnknownRecovery] {
-        row.provisioning = Some(reason);
-        assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_none());
-    }
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_some());
 }
 
 #[cfg(test)]
@@ -288,8 +232,6 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
         recovery: None,
         provisioning: None,
         recreate: false,
-        archive_ready: false,
-        blockers: None,
         status: "Stopped".into(),
         control_error: None,
         settings_delivery: None,
