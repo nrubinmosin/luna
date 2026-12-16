@@ -115,7 +115,10 @@ pub(super) fn verify_work(engine: &Engine<'_>, e: &Entry, removing: bool) -> Res
     if !e.separate_projects() {
         return Ok(false);
     }
-    let existing = engine.volume(&name(e, "work"))?;
+    verify_work_volume(e, engine.volume(&name(e, "work"))?, removing)
+}
+
+pub(super) fn verify_work_volume(e: &Entry, existing: Option<Value>, removing: bool) -> Result<bool, String> {
     let stamp = e.sidecar.as_ref().unwrap().work_created.as_ref();
     match existing {
         Some(v) => {

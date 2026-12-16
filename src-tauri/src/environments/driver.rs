@@ -757,17 +757,30 @@ impl<'a> Engine<'a> {
 
     fn running_receipt(&self, entry: &Entry) -> Result<Option<Entry>, String> {
         self.check_entry(entry)?;
+        if let Some(name) = pending_candidate_name(entry) {
+            let running = match self.container_named(&name)? {
+                Some(id) => self.recorded_running(&id)?,
+                None => false,
+            };
+            if running {
+                return Err("An unrecorded update replacement is running. Check Docker Desktop and recover the environment.".into());
+            }
+        }
         let candidate = entry.update.as_ref().map(|j| update::candidate(entry, j));
         let mut running = None;
         for receipt in std::iter::once(entry).chain(candidate.as_ref()) {
             let Some(id) = receipt.record.container_id.as_deref() else { continue };
-            let out =
-                self.run(&["container", "ls", "--all", "--no-trunc", "--filter", &format!("id={id}"), "--format", "{{.ID}} {{.State}}"])?;
-            if recorded_running(id, &out)? && running.replace(receipt.clone()).is_some() {
+            if self.recorded_running(id)? && running.replace(receipt.clone()).is_some() {
                 return Err("Multiple containers are running. Recover the environment.".into());
             }
         }
         Ok(running)
+    }
+
+    fn recorded_running(&self, id: &str) -> Result<bool, String> {
+        let out =
+            self.run(&["container", "ls", "--all", "--no-trunc", "--filter", &format!("id={id}"), "--format", "{{.ID}} {{.State}}"])?;
+        recorded_running(id, &out)
     }
 
     fn has_container(&self, id: &str) -> Result<bool, String> {
@@ -1189,6 +1202,11 @@ fn container_name(e: &Entry, seed: bool) -> String {
     } else {
         e.record.volume.clone()
     }
+}
+
+fn pending_candidate_name(e: &Entry) -> Option<String> {
+    let update = e.update.as_ref().filter(|j| j.candidate.is_none())?;
+    Some(container_name(&update::candidate(e, update), false))
 }
 
 fn initializer_caps(value: &Value) -> bool {

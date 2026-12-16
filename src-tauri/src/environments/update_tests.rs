@@ -42,6 +42,7 @@ enum Fault {
     ForeignCandidate,
     WrongCandidateLayout,
     InspectTimeout,
+    WorkTimeout,
     Paused,
     ExportFailed,
     ChangedVolume,
@@ -140,6 +141,11 @@ impl Fixture {
         let resources = proxy.clone();
         let docker = Docker::scripted(move |args| {
             if old.layout3() && sidecar::interruptions::Resources::handles(&old, args) {
+                if matches!(args, ["volume", "inspect", .., name] if *name == sidecar::name(&old, "work"))
+                    && engine.lock().unwrap().fault == Fault::WorkTimeout
+                {
+                    return Err("Docker projects volume inspection timed out".into());
+                }
                 return resources.lock().unwrap().call(&old, args);
             }
             let mut r = engine.lock().unwrap();
@@ -239,11 +245,15 @@ impl Fixture {
                     assert_eq!(args[5], format!("volume={}", old.record.volume));
                     Ok(if r.old.is_some() { format!("{OLD} {},alias/child", old.record.volume).into_bytes() } else { vec![] })
                 }
-                ["container", "ls", .., "{{.ID}} {{.State}}"] if r.fault == Fault::LostCore || legacy => Ok(match r.old {
-                    Some(true) if r.fault == Fault::Paused => format!("{OLD} paused").into_bytes(),
-                    Some(true) => format!("{OLD} running").into_bytes(),
-                    _ => vec![],
-                }),
+                ["container", "ls", .., "{{.ID}} {{.State}}"] => {
+                    let (id, running) = if args[5] == format!("id={OLD}") { (OLD, r.old) } else { (NEW, r.new) };
+                    Ok(match running {
+                        Some(true) if r.fault == Fault::Paused => format!("{id} paused").into_bytes(),
+                        Some(true) => format!("{id} running").into_bytes(),
+                        Some(false) => format!("{id} exited").into_bytes(),
+                        None => vec![],
+                    })
+                }
                 ["container", "ls", ..] => {
                     let filter = args[5];
                     let id = match filter {
@@ -257,7 +267,6 @@ impl Fixture {
                         f if f == format!("name=^/{}$", old.record.volume) && r.old.is_some() => OLD,
                         f if f == format!("name=^/{}$", old.record.volume) && r.renamed => NEW,
                         f if f == format!("name=^/{}$", old.record.volume) && r.fault == Fault::Occupied => FOREIGN,
-                        f if f.starts_with("name=") && r.fault == Fault::ForeignCandidate => NEW,
                         f if f.starts_with("name=")
                             && r.new.is_some()
                             && Store::snapshot(&path)?[0]
@@ -527,6 +536,7 @@ fn foreign_replacement_is_untouched() {
     assert!(f.run().is_err());
     assert!(f.actions().is_empty() && f.saved().update.is_none());
     let f = Fixture::new(Fault::ForeignCandidate);
+    f.runtime.lock().unwrap().new = Some(false);
     assert!(f.run().unwrap_err().contains("recovery"));
     assert_eq!(f.actions(), ["stop old"]);
     assert_eq!(f.saved().update.unwrap().phase, Phase::Creating);
@@ -1004,7 +1014,7 @@ fn lifecycle_partial_creation_and_forget() {
 }
 
 #[test]
-fn lifecycle_forget_wrong_volume_requires_a_docker_answer() {
+fn lifecycle_forget_without_a_volume_checkpoint_can_finish_offline() {
     let f = Fixture::new(Fault::None);
     f.edit(|e| {
         *e = current_fixture("work");
@@ -1028,8 +1038,7 @@ fn lifecycle_forget_wrong_volume_requires_a_docker_answer() {
         runtime.old = None;
         runtime.fault = Fault::Offline;
     }
-    assert!(f.act(Action::Forget).is_err());
-    f.runtime.lock().unwrap().fault = Fault::None;
+    assert_eq!(lifecycle::status(&None, &f.saved(), true), ("Engine unavailable", false, true));
     f.act(Action::Forget).unwrap();
     assert!(f.actions().is_empty());
     assert!(f.runtime.lock().unwrap().volume);
@@ -1059,7 +1068,7 @@ fn lifecycle_forget_rechecks_the_other_engine_and_never_mutates_docker() {
     let entry = f.saved();
     let request = f.intent(Action::Forget);
     let probe = Some(Engine::new(&f.driver.docker).unwrap());
-    assert_eq!(lifecycle::status(&probe, &entry, true), ("Different Docker engine", false, false));
+    assert_eq!(lifecycle::status(&probe, &entry, true), ("Different Docker engine", false, true));
     assert_eq!(lifecycle::status(&None, &entry, true), ("Engine unavailable", false, false));
 
     // The Settings snapshot still names a different engine. Neither a
@@ -1076,8 +1085,8 @@ fn lifecycle_forget_rechecks_the_other_engine_and_never_mutates_docker() {
         assert_eq!(args[0], "info");
         Ok(engine_fixture("other-desktop").to_string().into_bytes())
     });
-    assert!(f.lifecycle(Action::Forget, &request).is_err());
-    assert_eq!(f.saved().record.id, entry.record.id);
+    f.lifecycle(Action::Forget, &request).unwrap();
+    assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
 }
 
 #[test]
@@ -1226,12 +1235,15 @@ fn candidate_conflict_allows_forget_or_recovery_after_manual_removal() {
         f.interrupted("before-candidate-receipt");
         f.runtime.lock().unwrap().fault = Fault::ForeignCandidate;
         let engine = Engine::new(&f.driver.docker).unwrap();
-        let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
-        assert!(reconcile(&engine, &mut store).unwrap_err().contains("conflict"));
-        assert!(store.entry.lost_candidate());
+        {
+            let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+            assert!(reconcile(&engine, &mut store).unwrap_err().contains("conflict"));
+            assert!(store.entry.lost_candidate());
+        }
         assert_eq!(f.actions(), ["stop old", "create new"]);
+        let probe = Some(engine);
+        assert!(lifecycle::status(&probe, &f.saved(), true).2);
         if forget {
-            drop(store);
             f.act(Action::Forget).unwrap();
             assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
             assert!(f.runtime.lock().unwrap().new.is_some());
@@ -1241,10 +1253,52 @@ fn candidate_conflict_allows_forget_or_recovery_after_manual_removal() {
                 r.fault = Fault::None;
                 r.new = None;
             }
-            reconcile(&engine, &mut store).unwrap();
+            let saved = f.saved();
+            assert_eq!(lifecycle::status(&probe, &saved, true), ("Needs recovery", false, false));
+            assert!(settings_row(saved, true).recovery.is_some());
+            assert!(f.act(Action::Forget).is_err());
+            let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+            reconcile(probe.as_ref().unwrap(), &mut store).unwrap();
             assert!(store.entry.update.is_none() && !store.entry.recovery);
         }
     }
+}
+
+#[test]
+fn a_running_unrecorded_candidate_vetoes_idle_observation() {
+    let f = Fixture::new(Fault::None);
+    f.interrupted("before-candidate-receipt");
+    let saved = f.saved();
+    assert!(saved.update.as_ref().unwrap().candidate.is_none());
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    f.runtime.lock().unwrap().new = Some(true);
+    assert!(matches!(engine.running_receipt(&saved), Err(why) if why.contains("unrecorded update replacement is running")));
+    assert!(f.driver.observe_entry(&saved, false).is_err());
+    f.runtime.lock().unwrap().new = Some(false);
+    assert!(engine.running_receipt(&saved).unwrap().is_none());
+    assert_eq!(f.actions(), ["stop old", "create new"]);
+}
+
+#[test]
+fn forget_checks_a_replaced_projects_volume_and_requires_a_stopped_guest() {
+    let f = Fixture::new(Fault::None);
+    let saved = f.saved();
+    let probe = Some(Engine::new(&f.driver.docker).unwrap());
+    f.proxy.lock().unwrap().replace_projects(&saved);
+    assert!(!lifecycle::status(&probe, &saved, true).2);
+    assert!(f.act(Action::Forget).is_err());
+    {
+        let mut r = f.runtime.lock().unwrap();
+        r.old = Some(false);
+        r.fault = Fault::WorkTimeout;
+    }
+    assert!(!lifecycle::status(&probe, &saved, true).2);
+    assert!(f.act(Action::Forget).is_err());
+    f.runtime.lock().unwrap().fault = Fault::None;
+    assert!(lifecycle::status(&probe, &saved, true).2);
+    f.act(Action::Forget).unwrap();
+    assert!(f.actions().is_empty());
+    assert!(f.proxy.lock().unwrap().has_projects(&saved));
 }
 
 #[test]

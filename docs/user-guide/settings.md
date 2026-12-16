@@ -122,8 +122,11 @@ with it. The skipped list shows categories only.
   Luna offers Forget when a lasting receipt or resource mismatch blocks
   cleanup and the original engine confirms the guest and any replacement
   are stopped or absent. A running or paused guest keeps its registration.
-  If Docker is unavailable, retry when it responds. If Settings reports
-  **Different Docker engine**, switch back to the original engine.
+  If Settings reports **Different Docker engine**, Forget clears the
+  local registration while the listed resources may remain on the previous
+  engine. Luna cannot check whether anything is running there. If Docker
+  is unavailable, Forget is available only for a missing ownership receipt
+  before the first volume checkpoint.
 
 If a replaced volume blocks **Resume removal**, Forget can clear the
 registration after Docker confirms the guest is stopped or absent.

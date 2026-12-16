@@ -450,12 +450,17 @@ impl SettingsPanel {
         if matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET) {
             let id = row.id.clone();
             let this = cx.weak_entity();
-            use crate::dialogs::environment_remove::{self, Action};
+            use crate::dialogs::environment_remove::{self, Action, ForgetEngine};
             let action = if command == cmd::ENVIRONMENT_REMOVE {
                 Action::Remove
             } else {
                 let Some(resources) = &row.forget_resources else { return };
-                Action::Forget(resources.clone())
+                let engine = match row.status.as_str() {
+                    "Different Docker engine" => ForgetEngine::Other,
+                    "Engine unavailable" => ForgetEngine::Unavailable,
+                    _ => ForgetEngine::Current,
+                };
+                Action::Forget { resources: resources.clone(), engine }
             };
             environment_remove::open(
                 row.name.clone(),

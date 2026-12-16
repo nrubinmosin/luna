@@ -9,7 +9,13 @@ type Submit = Box<dyn FnOnce(bool, &mut App)>;
 
 pub(crate) enum Action {
     Remove,
-    Forget(Vec<String>),
+    Forget { resources: Vec<String>, engine: ForgetEngine },
+}
+
+pub(crate) enum ForgetEngine {
+    Current,
+    Other,
+    Unavailable,
 }
 
 pub(crate) struct View {
@@ -58,12 +64,10 @@ impl Render for View {
             let _ = layer.update(cx, |l, cx| l.close(window, cx));
         });
         let view = cx.weak_entity();
-        let forget = matches!(self.action, Action::Forget(_));
+        let forget = matches!(self.action, Action::Forget { .. });
         let action = if forget { "Forget" } else { "Remove" };
         let explanation = match &self.action {
-            Action::Forget(_) => {
-                "Luna will delete the registration and chat list on this PC. Docker containers and volumes, including any accounts and projects they contain, stay in Docker Desktop."
-            }
+            Action::Forget { .. } => "Luna will delete only the registration and chat list on this PC.",
             Action::Remove if self.discard => {
                 "Luna will skip the final Library export. Removing the volumes permanently discards unsaved edits, accounts, projects and Luna data. Luna also deletes the containers and local chat list."
             }
@@ -79,8 +83,19 @@ impl Render for View {
             .child(format!("{action} {}?", self.name))
             .child(explanation)
             .child(div().font_weight(gpui::FontWeight::BOLD).child("This cannot be undone."));
-        if let Action::Forget(resources) = &self.action {
-            body = body.child("Recorded Docker resources").children(resources.iter().cloned());
+        if let Action::Forget { resources, engine } = &self.action {
+            let note = match engine {
+                ForgetEngine::Current => {
+                    "Docker containers and volumes, including any accounts and projects they contain, stay in Docker Desktop."
+                }
+                ForgetEngine::Other => {
+                    "These resources may remain on the previous Docker engine. Luna cannot check whether anything is running there."
+                }
+                ForgetEngine::Unavailable => {
+                    "Luna has no volume creation receipt. Docker is unavailable, so Luna cannot check whether these resources exist or are running."
+                }
+            };
+            body = body.child(note).child("Docker resource names").children(resources.iter().cloned());
         } else {
             let weak = view.clone();
             body = body.child(format!("Docker data volume {}", self.volume)).child(ui::check(

@@ -32,33 +32,43 @@ pub(in crate::environments) fn fingerprint(e: &Entry) -> String {
 }
 
 pub(super) fn status(engine: &Option<Engine<'_>>, e: &Entry, checking: bool) -> (&'static str, bool, bool) {
-    // Only a successful Desktop probe supplies an ID. A backend switch can
-    // strand even a journaled operation, which belongs to the original engine.
-    if checking && engine.as_ref().is_some_and(|probe| probe.id != e.record.engine_id) {
-        return ("Different Docker engine", false, false);
-    }
     if !checking {
         return (if e.layout3() { "Checking" } else { "Older environment layout" }, false, false);
     }
-    let Some(probe) = engine else { return ("Engine unavailable", false, false) };
-    if probe.check_current().is_err() {
-        return ("Engine unavailable", false, false);
+    let Some(probe) = engine.as_ref().filter(|probe| probe.check_current().is_ok()) else {
+        return ("Engine unavailable", false, offline_forget(e));
+    };
+    if probe.id != e.record.engine_id {
+        // The current engine has conclusively changed. Forgetting the
+        // registration carries no authority on either engine.
+        return ("Different Docker engine", false, true);
     }
     let result = preflight(probe, e);
     let recoverable_create = e.missing_receipt()
         && e.volume_created.is_some()
         && matches!(e.recovery_reason, Some(RecoveryReason::MissingContainerReceipt | RecoveryReason::MissingSeedReceipt));
-    if recoverable_create && (result.is_ok() || result.as_ref().is_err_and(|error| error.blocked)) {
+    if recoverable_create && (result.is_ok() || result.as_ref().is_err_and(PreflightError::is_blocked)) {
         return if stopped_receipts(probe, e).is_ok() {
             ("Needs recovery", true, false)
         } else {
             ("Docker guest state could not be verified as stopped. Retry.", false, false)
         };
     }
-    let blocked = result.as_ref().is_err_and(|error| error.blocked)
-        || (result.is_ok() && (e.lost_candidate() || e.missing_receipt() && e.volume_created.is_none()))
+    let candidate_conflict = if e.lost_candidate() {
+        match conflicting_candidate(probe, e) {
+            Ok(true) => true,
+            Ok(false) if e.layout3() => return ("Needs recovery", false, false),
+            Ok(false) => false,
+            Err(_) => return ("Docker resources could not be verified. Retry.", false, false),
+        }
+    } else {
+        false
+    };
+    let blocked = result.as_ref().is_err_and(PreflightError::is_blocked)
+        || (result.is_ok() && (candidate_conflict || e.missing_receipt() && e.volume_created.is_none()))
         || (matches!(result, Ok(None)) && e.missing_receipt() && e.recovery_reason == Some(RecoveryReason::MissingUpdateOriginal));
-    if blocked && (!e.layout3() || e.removal.is_some() || e.missing_receipt()) {
+    let projects_mismatch = result.as_ref().is_err_and(|error| error.blockage == Some(Blockage::Projects));
+    if blocked && (!e.layout3() || e.removal.is_some() || e.missing_receipt() || projects_mismatch) {
         return if stopped_receipts(probe, e).is_ok() {
             ("Cleanup blocked by a receipt or resource mismatch", false, true)
         } else {
@@ -78,7 +88,7 @@ pub(super) fn status(engine: &Option<Engine<'_>>, e: &Entry, checking: bool) -> 
         };
     }
     if e.missing_receipt() && e.update.is_none() {
-        return if result.is_ok() || result.as_ref().is_err_and(|error| error.blocked) {
+        return if result.is_ok() || result.as_ref().is_err_and(PreflightError::is_blocked) {
             ("Needs recovery", true, false)
         } else {
             ("Docker resources could not be verified. Retry.", false, false)
@@ -95,6 +105,20 @@ pub(super) fn status(engine: &Option<Engine<'_>>, e: &Entry, checking: bool) -> 
         Ok(_) => ("Needs recovery", true, false),
         Err(_) => ("Docker resources could not be verified. Retry.", false, false),
     }
+}
+
+fn offline_forget(e: &Entry) -> bool {
+    e.missing_receipt() && e.volume_created.is_none() && e.record.container_id.is_none() && e.seed_id.is_none() && e.update.is_none()
+}
+
+fn conflicting_candidate(engine: &Engine<'_>, e: &Entry) -> Result<bool, String> {
+    let name = pending_candidate_name(e).ok_or(RECOVERY)?;
+    let Some(id) = engine.container_named(&name)? else { return Ok(false) };
+    let c = engine.inspect("container", &id)?;
+    if c["Id"] != id || c["Name"] != format!("/{name}") {
+        return Err(RECOVERY.into());
+    }
+    Ok(!owned(e, &c["Config"]["Labels"], "container"))
 }
 
 pub(in crate::environments) fn run(
@@ -158,8 +182,8 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
         }
         remove_incomplete(&engine, &mut store, progress, &mut retained)?;
     } else if action == Action::Forget {
-        let docker = docker()?;
-        let probe = Some(Engine::new(docker.borrow())?);
+        let docker = docker();
+        let probe = docker.as_ref().ok().and_then(|docker| Engine::new(docker.borrow()).ok());
         progress(Progress::CheckingActivity);
         let (reason, _, can_forget) = status(&probe, e, true);
         if !can_forget {
@@ -307,18 +331,28 @@ fn stopped_receipts(engine: &Engine<'_>, e: &Entry) -> Result<(), String> {
 
 struct PreflightError {
     reason: String,
-    blocked: bool,
+    blockage: Option<Blockage>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Blockage {
+    Receipt,
+    Projects,
 }
 
 impl PreflightError {
     fn blocked(reason: impl Into<String>) -> Self {
-        Self { reason: reason.into(), blocked: true }
+        Self { reason: reason.into(), blockage: Some(Blockage::Receipt) }
+    }
+
+    fn is_blocked(&self) -> bool {
+        self.blockage.is_some()
     }
 }
 
 impl From<String> for PreflightError {
     fn from(reason: String) -> Self {
-        Self { reason, blocked: false }
+        Self { reason, blockage: None }
     }
 }
 
@@ -367,6 +401,13 @@ fn preflight(engine: &Engine<'_>, e: &Entry) -> Result<Option<State>, PreflightE
         return Err(PreflightError::blocked(RECOVERY));
     }
     let volume = removal_volume(engine, e)?;
+    let projects_recorded = e.separate_projects() && e.sidecar.as_ref().is_some_and(|s| s.work_created.is_some());
+    if projects_recorded {
+        let existing = engine.volume(&sidecar::name(e, "work"))?;
+        let removing = e.removal.as_ref().is_some_and(|j| j.phase == RemovalPhase::RemovingVolume);
+        sidecar::verify_work_volume(e, existing, removing)
+            .map_err(|reason| PreflightError { reason, blockage: Some(Blockage::Projects) })?;
+    }
     let mut management = None;
     for (seed, id) in receipts(e) {
         if !present(engine, e, seed, id)? {
@@ -380,7 +421,9 @@ fn preflight(engine: &Engine<'_>, e: &Entry) -> Result<Option<State>, PreflightE
         let state = container_state(&c)?;
         if seed || e.ready || !e.seed_removed {
             verify_container(e, id, seed, &c).map_err(PreflightError::blocked)?;
-            sidecar::verify_work(engine, e, false)?;
+            if !projects_recorded {
+                sidecar::verify_work(engine, e, false)?;
+            }
         } else if c["Id"] != id || c["Name"] != format!("/{}", container_name(e, false)) || !owned(e, &c["Config"]["Labels"], "container") {
             return Err(PreflightError::blocked(RECOVERY));
         }

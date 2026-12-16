@@ -555,8 +555,16 @@ or resource mismatch must block cleanup, such as a replaced data volume
 after removal was journaled. Under the target lock, the host rechecks the
 original engine and verifies that the recorded guest, initializer and update
 replacement are stopped or absent. It also checks their exact names for
-unrecorded containers. A failed probe, paused or running container, or
-different engine keeps the registration and its monitor.
+unrecorded containers. A paused or running container on the original engine
+keeps the registration and its monitor. When the current engine answers with
+a different ID, Forget can retire the registration without checking the old
+engine. If Docker is unavailable, only a missing receipt before the first
+volume checkpoint allows Forget. Neither exception gives Luna authority over
+any Docker resources.
+
+The monitor looks for an unrecorded update replacement by exact name.
+A running replacement keeps the power and Quit hold. The lookup never
+records it or opens a control connection.
 
 Explicit Remove can clean up verifiable resources after an interrupted
 creation. A verified cutover can already have removed the original. Confirm
