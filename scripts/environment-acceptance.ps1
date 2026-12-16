@@ -206,7 +206,7 @@ RUN=w13b2-$1
 RYUK=$2
 ROOT=$3
 labels=(--label luna.test=w13b2 --label luna.test.run="$1")
-test "$PWD" = "$ROOT/work"
+test "$PWD" = "$ROOT/projects"
 docker buildx version
 docker compose version
 if ! test -d nested; then mkdir -m 0755 nested; fi
@@ -252,12 +252,12 @@ cat attached.log
 test "$status" = 23
 grep -Fq "attached-$1" attached.log
 docker compose -p "$RUN" down --timeout 1
-touch "$ROOT/luna/private-marker"
+touch "$ROOT/.luna/private-marker"
 mkdir swap
 for i in 1 2; do
     docker create --name "$RUN-swap" "${labels[@]}" --pull=never -v "$PWD/swap:/mnt:ro" alpine:3 /bin/sh -c 'test ! -e /mnt/private-marker'
     mv swap real
-    ln -s ../luna swap
+    ln -s ../.luna swap
     if docker start "$RUN-swap"; then
         timeout 15 docker wait "$RUN-swap" | grep -Fx 0
     fi

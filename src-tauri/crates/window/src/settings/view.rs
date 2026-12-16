@@ -492,7 +492,7 @@ impl SettingsPanel {
                 self.environment_name.update(cx, |input, cx| input.set_value(name.to_owned(), window, cx));
                 self.create_environment(cx);
             }
-            "start" | "stop" | "remove" | "forget" | "recreate" => {
+            "start" | "stop" | "remove" | "forget" => {
                 let command = match action {
                     "start" => cmd::ENVIRONMENT_START,
                     "stop" => cmd::ENVIRONMENT_STOP,
