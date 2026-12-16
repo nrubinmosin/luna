@@ -809,7 +809,8 @@ mod tests {
         // Arguments of the wrong shape: each listed command gets as far as
         // reading them, and none runs.
         for (cmd, _) in COMMANDS {
-            let err = dispatch(cmd, json!("not an object")).unwrap_err();
+            let guest_ui = (*cmd == "project_folder_create").then(crate::pty::GuestUi::default);
+            let err = dispatch_as(cmd, json!("not an object"), None, crate::agents::update_call_offs(), guest_ui).unwrap_err();
             assert!(err.contains("bad arguments"), "{cmd}: {err}");
         }
         // The call dispatcher refuses protocol commands and retired calls.
