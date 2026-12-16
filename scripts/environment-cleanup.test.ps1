@@ -176,4 +176,123 @@ if (!$recorded.guardAllowedCompose) { throw 'The verified fake receipt was not r
     }
     if ($cleanup.Count -ne 1 -or $cleanup[0] -notlike "*$proxy*Unclaimed object*") { throw 'Unclaimed sidecar missing from evidence' }
 }
-Write-Host 'Environment cleanup and Compose approval tests passed'
+& {
+    . "$PSScriptRoot/environment-probe.ps1"
+    $name = 'fixture'
+    $entry = @{ record = @{ id = 'disposable' } }
+    $live = @(@{ provider = 'claude'; id = 'first' }, @{ provider = 'codex'; id = 'second' })
+    $commands = [Collections.Generic.List[string]]::new()
+    $seated = 'Some("first"), Some("second")'
+    function Get-ProbeReply($Command, $Pattern) {
+        if ($Command -eq 'dump') {
+            if ("drive: board 1 layout 2 seats [$seated] peek None keyboard terminal" -notmatch $Pattern) { throw 'Unexpected board query' }
+            return $Matches[1]
+        }
+        '2'
+    }
+    function Drive([string[]]$Lines) { $commands.AddRange($Lines) }
+    function Expect-Drive($Command, $Pattern) { $commands.Add("$Command $Pattern") }
+    function Observe($Request) {
+        if ($Request.id -cne $expected) { throw 'Wrong probe session' }
+        @{ prompt = $true; guard = $true; mcp = $true; screen = $true }
+    }
+    foreach ($row in $live) {
+        $commands.Clear()
+        $expected = $row.id
+        Invoke-ProbeTurn $row
+        $deny = if ($row.provider -ceq 'claude') { 'keys escape' } else { 'guard-deny second' }
+        $i = $commands.IndexOf($deny)
+        if ($i -lt 0 -or $commands[$i - 1] -eq 'dialog none' -or
+            ($commands -join ',') -notmatch 'luna-acceptance-unknown.*luna_session_list') {
+            throw 'Missing refusal or MCP request'
+        }
+    }
+    function Observe { @{ prompt = $true; guard = $false } }
+    Must-Refuse { Invoke-ProbeTurn $live[0] } 'authenticated pre-tool decision'
+    function Observe { @{ id = 'unrelated' } }
+    $commands.Clear()
+    Must-Refuse { Stop-InterruptedProbe } 'Incomplete probe chat identities'
+    if ($commands.Count -ne 1 -or $commands[0] -cne 'panel none') { throw 'Input reached an unverified session' }
+    function Observe { @{ id = 'login:claude:acceptance-claude' } }
+    function Driver { @{ welcome = @{ sessions = 0 } } }
+    Stop-InterruptedProbe
+    if (!$commands.Contains('delete 0') -or !$commands.Contains('yes')) { throw 'Interrupted login left an account' }
+    & {
+        function Get-ProbeReply { $reply }
+        $reply = 'overflow'
+        Must-Refuse { Invoke-ProbeLogin claude } 'exceeded the probe limit'
+        $reply = 'dropped'
+        Must-Refuse { Invoke-ProbeLogin submit } 'dropped the reply'
+    }
+    $root = '/fixture'
+    function Observe($Request) {
+        if ($Request.op -ceq 'list') { return $survivors }
+        $commands.Add("$($Request.op) $($Request.id)")
+        @{ prompt = $true; exited = $true }
+    }
+    $live[0].account = "$root/luna/accounts/anthropic/acceptance-claude"
+    $live[1].account = "$root/luna/accounts/openai/acceptance-codex"
+    foreach ($row in $live) { $row.cwd = "$root/work" }
+    foreach ($row in $live) {
+        $survivors = @($row)
+        $seated = if ($row.provider -ceq 'claude') { 'Some("first"), None' } else { 'Some("first"), Some("second")' }
+        $commands.Clear()
+        Stop-InterruptedProbe
+        $pane = if ($row.provider -ceq 'claude') { 1 } else { 2 }
+        if (!$commands.Contains("arm $($row.id)") -or !$commands.Contains("focus $pane") -or
+            ($commands -join ',') -notmatch 'text /exit,keys enter,inspect .*delete 0,.*yes,.*delete 0,.*yes') {
+            throw "Failed to clean up a lone $($row.provider) chat and both accounts"
+        }
+    }
+    $seated = 'Some("unrelated"), None'
+    $commands.Clear()
+    Must-Refuse { Stop-InterruptedProbe } 'verified guest chat has no pane'
+    if ($commands.Contains('text /exit')) { throw 'Input reached a different pane' }
+    $survivors = @($live[0], $live[0])
+    Must-Refuse { Stop-InterruptedProbe } 'Incomplete probe chat identities'
+    $survivors = @($live[0], $live[1].Clone())
+    $survivors[1].account = $live[0].account
+    $commands.Clear()
+    Must-Refuse { Stop-InterruptedProbe } 'Incomplete probe chat identities'
+    if ($commands.Contains('text /exit') -or $commands.Contains('delete 0')) { throw 'Cleanup trusted a different account' }
+    & {
+        $RepoRoot = Split-Path -Parent $PSScriptRoot
+        function New-ProbeDirectory {}
+        function Invoke-Switch { if ($failRun) { throw 'Original error' } }
+        function Remove-ProbeDirectory { throw 'Cleanup error' }
+        $failRun = $true
+        Must-Refuse { Invoke-BackgroundProbe } 'Original error'
+        $failRun = $false
+        Must-Refuse { Invoke-BackgroundProbe } 'Cleanup error'
+    }
+    if ($IsWindows) {
+        . "$PSScriptRoot/lib.ps1"
+        . "$PSScriptRoot/release-lib.ps1"
+        $RepoRoot = Join-Path $RepoRoot "test-build/probe-check-$([guid]::NewGuid().ToString('n'))"
+        $build = New-Item -ItemType Directory -Force (Join-Path $RepoRoot 'test-build')
+        $handoff = Join-Path $RepoRoot 'test-build/probe-signin'
+        & {
+            $handoff = $build.FullName
+            Must-Refuse { Remove-ProbeDirectory } 'Unexpected probe directory'
+        }
+        New-ProbeDirectory
+        try {
+            if (!(Get-Acl -LiteralPath $handoff).AreAccessRulesProtected) { throw 'Expected a private directory' }
+            $reply = Join-Path $handoff 'in.txt'
+            $pending = @{}
+            if (Test-ProbeReplyReady $reply $pending) { throw 'Accepted an absent file' }
+            [IO.File]::WriteAllText($reply, 'part')
+            if (Test-ProbeReplyReady $reply $pending) { throw 'Accepted a first write' }
+            [IO.File]::AppendAllText($reply, ' two')
+            if (Test-ProbeReplyReady $reply $pending) { throw 'Accepted a changing file' }
+            if (!(Test-ProbeReplyReady $reply $pending)) { throw 'Ignored a stable file' }
+            [IO.File]::WriteAllText((Join-Path $handoff 'out.txt'), 'fixture')
+            $extra = New-Item -ItemType Directory -Path (Join-Path $handoff 'editor')
+            [IO.File]::WriteAllText((Join-Path $extra 'temp'), 'fixture')
+        } finally { Remove-ProbeDirectory }
+        if (Test-Path -LiteralPath $handoff) { throw 'The handoff survived cleanup' }
+        [IO.Directory]::Delete($build.FullName)
+        [IO.Directory]::Delete($RepoRoot)
+    }
+}
+Write-Host 'Environment cleanup, Compose approval and background probe tests passed'

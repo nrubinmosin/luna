@@ -217,6 +217,8 @@ enum Job {
 
 /// The pane's end of its parser.
 pub struct Parser {
+    #[cfg(luna_test)]
+    pub(super) signin: super::probe::Source,
     pub term: Shared,
     /// Once the history reaches its cap, the oldest surviving row may be a
     /// continuation even when the history is shorter after a resize.
@@ -387,7 +389,11 @@ impl Parser {
         let woken = Arc::new(AtomicBool::new(false));
         let state = SinkState { jobs: Some(jobs.clone()), held: None, end: None, round: 0, next: None, relay: None };
         let sink = Arc::new(Sink { state: Mutex::new(state), budget: budget.clone(), tx });
+        #[cfg(luna_test)]
+        let signin = super::probe::Source::default();
         let thread = Thread {
+            #[cfg(luna_test)]
+            signin: signin.clone(),
             term: term.clone(),
             history_truncated: history_truncated.clone(),
             listener,
@@ -399,7 +405,20 @@ impl Parser {
         if let Err(e) = spawned {
             log::error!("the terminal's parser did not start: {e}");
         }
-        (Parser { term, history_truncated, jobs, sink, budget, woken, on_parsed }, rx)
+        (
+            Parser {
+                #[cfg(luna_test)]
+                signin,
+                term,
+                history_truncated,
+                jobs,
+                sink,
+                budget,
+                woken,
+                on_parsed,
+            },
+            rx,
+        )
     }
 
     /// The bench's probe, told of every parse from now on.
@@ -584,6 +603,8 @@ impl Drop for Parser {
 
 /// The parser thread's own.
 struct Thread {
+    #[cfg(luna_test)]
+    signin: super::probe::Source,
     listener: Listener,
     term: Shared,
     history_truncated: Arc<AtomicBool>,
@@ -622,6 +643,13 @@ impl Thread {
                     },
                 },
             };
+            #[cfg(luna_test)]
+            match &job {
+                Job::Boundary => self.signin.replace(&[]),
+                Job::Replay(replay) => self.signin.replace(&replay.backlog),
+                Job::Live(bytes, ..) => self.signin.append(bytes),
+                _ => {}
+            }
             let woke = match job {
                 Job::Live(b, relay, _charge) => {
                     Budget::release(&self.listener.budget.output, b.len());
@@ -844,7 +872,7 @@ fn advance(parser: &mut Processor, term: &mut Term<Listener>, bytes: &[u8]) {
 /// could make one as long as it liked. Kept across chunks; the terminator
 /// always goes through, so the sequence still ends where it did.
 #[derive(Default)]
-struct OscCap {
+pub(super) struct OscCap {
     state: OscState,
 }
 
@@ -858,7 +886,7 @@ enum OscState {
 }
 
 impl OscCap {
-    fn cap<'a>(&mut self, input: &'a [u8]) -> Cow<'a, [u8]> {
+    pub(super) fn cap<'a>(&mut self, input: &'a [u8]) -> Cow<'a, [u8]> {
         let mut out: Option<Vec<u8>> = None;
         for (i, &b) in input.iter().enumerate() {
             let keep = self.step(b);

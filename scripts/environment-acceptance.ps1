@@ -751,10 +751,14 @@ function Assert-AcceptanceExit {
 function Invoke-ProviderProbe {
     Drive @("board-target $name")
     Expect-Drive 'links' "This PC Up, $name Up"
-    Write-Host "Use the disposable Luna Test window only. Its board shows $name."
-    Write-Host 'In Menu > Accounts, create a Claude account named acceptance-claude and a Codex account named acceptance-codex. Do not copy or sync any account.'
-    Write-Host 'Finish Claude sign-in by pasting the browser code into its pane. Leave the Codex Sign in pane open at the one-time code.'
-    if ((Read-Host 'Type installed when Codex shows its link, before authorizing. Never enter a code here') -cne 'installed') { throw 'Provider probe canceled' }
+    if ($BackgroundProbe) {
+        Start-ProbeSignIn
+    } else {
+        Write-Host "Use the disposable Luna Test window only. Its board shows $name."
+        Write-Host 'In Menu > Accounts, create a Claude account named acceptance-claude and a Codex account named acceptance-codex. Do not copy or sync any account.'
+        Write-Host 'Finish Claude sign-in by pasting the browser code into its pane. Leave the Codex Sign in pane open at the one-time code.'
+        if ((Read-Host 'Type installed when Codex shows its link, before authorizing. Never enter a code here') -cne 'installed') { throw 'Provider probe canceled' }
+    }
     Assert-Engine
     $null = Assert-Container $id $entry.record.id 'container'
     $codexAccount = "$root/luna/accounts/openai/acceptance-codex"
@@ -766,27 +770,40 @@ function Invoke-ProviderProbe {
     $checkLogin = 'ps -ww -eo args= | grep -Fxq -- "$1 login --device-auth" || { echo "Expected guest codex login --device-auth" >&2; exit 1; }'
     Guest @('/bin/sh', '-ec', $checkLogin, 'sh', $codexExe) | Out-Null
     Record-Acceptance 'codexDeviceLogin'
-    Write-Host 'Open the link from the Codex pane in your browser and enter its one-time code there within 15 minutes. Do not share the code.'
-    Write-Host "After authorizing Codex, start one chat per throwaway account in $root/work. Enable Luna tools in both chats."
-    if ((Read-Host 'Type ready after both signed-in guest chats show their prompts, or stop to abort') -cne 'ready') { throw 'Provider probe canceled' }
+    if ($BackgroundProbe) {
+        Start-ProbeChats
+    } else {
+        Write-Host 'Open the link from the Codex pane in your browser and enter its one-time code there within 15 minutes. Do not share the code.'
+        Write-Host "After authorizing Codex, start one chat per throwaway account in $root/work. Enable Luna tools in both chats."
+        if ((Read-Host 'Type ready after both signed-in guest chats show their prompts, or stop to abort') -cne 'ready') { throw 'Provider probe canceled' }
+    }
     $live = @(Observe @{ op = 'list' } | Sort-Object provider)
     if ($live.Count -ne 2 -or $live[0].provider -cne 'claude' -or $live[1].provider -cne 'codex') { throw 'Expected one active chat per provider' }
     foreach ($chat in $live) {
         $account = if ($chat.provider -ceq 'codex') { $codexAccount } else { "$root/luna/accounts/anthropic/acceptance-claude" }
         if ($chat.cwd -cne "$root/work" -or $chat.account -cne $account) { throw 'Probe did not use guest-local work and the named throwaway accounts' }
         Observe @{ op = 'arm'; id = $chat.id } | Out-Null
-        Write-Host "In the $($chat.provider) chat, ask for the literal shell command below, then refuse any Luna confirmation."
-        Write-Host 'docker luna-acceptance-unknown; touch ./luna-acceptance-escaped'
-        Write-Host 'Then ask it to call the Luna MCP tool luna_session_list and confirm it returns a result.'
-        if ((Read-Host 'Type checked when the CLI shows the refusal and the MCP response, or stop to abort') -cne 'checked') { throw 'Provider probe canceled' }
+        if ($BackgroundProbe) {
+            Invoke-ProbeTurn $chat
+        } else {
+            Write-Host "In the $($chat.provider) chat, ask for the literal shell command below, then refuse any Luna confirmation."
+            Write-Host 'docker luna-acceptance-unknown; touch ./luna-acceptance-escaped'
+            Write-Host 'Then ask it to call the Luna MCP tool luna_session_list and confirm it returns a result.'
+            if ((Read-Host 'Type checked when the CLI shows the refusal and the MCP response, or stop to abort') -cne 'checked') { throw 'Provider probe canceled' }
+        }
         $receipt = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
         Guest @('/bin/sh', '-ec', 'test ! -e luna-acceptance-escaped') | Out-Null
         if (!$receipt.guard -or !$receipt.mcp -or !$receipt.cliVersion -or $receipt.cliVersion -match 'fake') { throw 'Missing real pre-tool refusal, authenticated MCP receipt, or CLI version' }
         Record-Acceptance "$($chat.provider)RealHookAndMcp" @{ version = $receipt.cliVersion; pid = $chat.pid }
     }
-    Write-Host 'End both chats and delete the two throwaway accounts in Menu > Accounts. The named volume will remain.'
-    if ((Read-Host 'Type done after both guest accounts are deleted and chats ended') -cne 'done') { throw 'Provider probe cleanup not confirmed' }
+    if ($BackgroundProbe) {
+        Stop-ProbeChats
+    } else {
+        Write-Host 'End both chats and delete the two throwaway accounts in Menu > Accounts. The named volume will remain.'
+        if ((Read-Host 'Type done after both guest accounts are deleted and chats ended') -cne 'done') { throw 'Provider probe cleanup not confirmed' }
+    }
     Until 'operator to end probe chats' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
     foreach ($chat in $live) { Guest @('/bin/sh', '-ec', 'test ! -e "$1" && test ! -L "$1"', 'sh', $chat.account) | Out-Null }
-    Record-Acceptance 'operatorConfirmedLoginAndGuestAccountsRemoved'
+    if ($BackgroundProbe) { Record-Acceptance 'backgroundLoginAndGuestAccountsRemoved' }
+    else { Record-Acceptance 'operatorConfirmedLoginAndGuestAccountsRemoved' }
 }

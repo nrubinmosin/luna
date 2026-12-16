@@ -195,6 +195,11 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
     #[cfg(luna_test)]
     fn test_tray_quit(&self) {}
 
+    #[cfg(luna_test)]
+    fn probe_signin(&self, _challenge: &str, _submit: bool) -> std::io::Result<Option<String>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     /// A command answered off the window's thread: the future resolves when
     /// the answer is there, and the window waits for it on a task, never on
     /// its thread.

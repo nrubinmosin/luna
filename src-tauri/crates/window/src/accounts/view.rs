@@ -1365,6 +1365,12 @@ impl AccountsPanel {
         } else {
             String::new()
         };
+        if self.models.host.session_paths().is_guest() && std::env::var("LUNA_TEST_PROVIDER_PROBE").as_deref() == Ok(target) {
+            let fixture = |a: &Account| a.name == format!("acceptance-{}", a.provider.key());
+            let count = self.accounts.as_ref().filter(|list| list.iter().all(fixture)).map(Vec::len);
+            let deleting = self.deleting.as_ref().is_some_and(|(a, _, _)| fixture(a));
+            return format!("target {target} probe {count:?} deleting {deleting}");
+        }
         format!("target {target} accounts [{names}] rename-ready {ready}")
     }
 

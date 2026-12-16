@@ -593,6 +593,7 @@ pub(crate) fn describe(cx: &App) -> String {
                 v.target_description(cx)
             )
         }
+        Some(Dialog::DockerGuard(v)) if v.read(cx).settled() => "docker-guard up, answered".into(),
         Some(d) => format!("{} up", d.name()),
     }
 }
@@ -663,6 +664,11 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 }),
                 _ => layer.update(cx, |l, cx| l.close(window, cx)),
             }
+            true
+        }
+        #[cfg(any(test, luna_test))]
+        ("guard-deny", Some(Dialog::DockerGuard(v))) => {
+            v.update(cx, |v, cx| v.deny_probe(rest, cx));
             true
         }
         ("held-answer", Some(Dialog::Held(_))) if matches!(rest, "yes" | "no") => {

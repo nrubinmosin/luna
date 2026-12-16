@@ -232,6 +232,22 @@ fn lifecycle_discard_requires_an_explicit_choice_in_remove(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn probe_denies_the_displayed_session_once(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));
+    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
+    d.settle();
+    d.drive("guard-deny", "another-session");
+    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
+    d.drive("guard-deny", "c-parser");
+    d.drive("guard-deny", "c-parser");
+    let calls = d.calls(cmd::DOCKER_GUARD_ANSWER);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["session"], "c-parser");
+    assert_eq!(calls[0]["command"], "docker stop shared-db");
+    assert_eq!(calls[0]["allow"], false);
+}
+
+#[gpui::test]
 #[cfg(debug_assertions)]
 fn docker_approval_needs_an_explicit_click_for_the_displayed_command(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));

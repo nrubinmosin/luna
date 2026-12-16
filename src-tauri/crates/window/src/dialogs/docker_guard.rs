@@ -67,6 +67,18 @@ impl View {
         crate::target_name(self.scope.target(), cx).unwrap_or("Disconnected environment").to_owned()
     }
 
+    #[cfg(any(test, luna_test))]
+    pub(super) fn deny_probe(&mut self, session: &str, cx: &mut Context<Self>) {
+        if self.ask.session == session {
+            self.decide(false, cx);
+        }
+    }
+
+    #[cfg(luna_test)]
+    pub(super) fn settled(&self) -> bool {
+        matches!(self.outcome, Some((Tone::Done, _)))
+    }
+
     fn decide(&mut self, allow: bool, cx: &mut Context<Self>) {
         if self.answered {
             return;

@@ -45,6 +45,8 @@ pub(crate) mod links;
 mod mouse;
 mod parser;
 pub mod paste;
+#[cfg(luna_test)]
+mod probe;
 
 #[cfg(any(test, feature = "shots"))]
 pub mod bench;
@@ -362,6 +364,10 @@ impl TermPane {
         cx: &mut Context<Self>,
     ) -> TermPane {
         let (parser, rx) = Parser::start(80, 24);
+        #[cfg(luna_test)]
+        if let Some(scope) = &login_scope {
+            parser.signin.enable_for(scope, &spec, cx);
+        }
         let focus = cx.focus_handle();
         let subscriptions = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
@@ -1061,15 +1067,11 @@ impl TermPane {
     /// Input for the session, from the IME or a drop: typed now, or, while a
     /// paste waits for the clipboard, after it; dropped while the session
     /// takes none.
-    fn send_input(&mut self, text: &str, cx: &mut Context<Self>) {
+    fn send_input(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         if !self.accepts_input(cx) {
-            return;
+            return false;
         }
-        if self.queue.is_empty() {
-            self.type_in(text, cx);
-        } else {
-            self.enqueue(Queued::Input(text.to_owned()), cx);
-        }
+        if self.queue.is_empty() { self.type_in(text, cx) } else { self.enqueue(Queued::Input(text.to_owned()), cx) }
     }
 
     /// `q` behind the pastes still reading the clipboard, up to `QUEUE_MAX`:
@@ -1103,7 +1105,7 @@ impl TermPane {
 
     /// Input typed into the session: the view goes back to the bottom and a
     /// selection is dropped.
-    fn type_in(&mut self, text: &str, cx: &mut Context<Self>) {
+    fn type_in(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         {
             let mut term = self.parser.term.lock();
             if term.grid().display_offset() != 0 {
@@ -1111,8 +1113,9 @@ impl TermPane {
             }
             term.selection = None;
         }
-        self.io.write(text);
+        let sent = self.io.write(text);
         cx.notify();
+        sent
     }
 
     /// Focus in and out, to a program that asked for them (mode 1004), each
@@ -1276,7 +1279,9 @@ impl TermPane {
                         self.type_in(&text, cx);
                     }
                 }
-                Some(Queued::Input(text)) => self.type_in(&text, cx),
+                Some(Queued::Input(text)) => {
+                    self.type_in(&text, cx);
+                }
                 Some(Queued::Key(key)) => {
                     if let Some(bytes) = keys::encode(&key.key(), self.key_modes()) {
                         self.type_in(&String::from_utf8_lossy(&bytes), cx);

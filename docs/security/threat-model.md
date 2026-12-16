@@ -189,6 +189,23 @@ B1 is not reused.
 
 ### B2. Window process to core process (the core's endpoint, `endpoint/`, `ipc.rs`), and the window's own commands (`native.rs`)
 
+The Windows test build's opt-in background ProviderProbe exposes one
+operator sign-in prompt at a time in a private local directory. Only the
+test driver can request it, for the focused, identity-bound login of a
+named disposable account on the expected guest. The test parser bounds
+OSC payloads at 64 KiB, retains the latest challenge across redraws and
+stops before submitting a reply. It reports overflow after 128 KiB of PTY
+output without a challenge. The app
+checks Claude's exact HTTPS origin and authorize path on the OSC 8
+destination or Codex's device page and code. It keeps prompt text out
+of the driver and log, creates
+`out.txt` exclusively and accepts one bounded, private, single-line
+`in.txt` for the same Claude challenge (`native/probe.rs`,
+`term/probe.rs`). No endpoint or MCP command exposes these operations.
+The operator must verify the provider and intended guest. Same-user
+processes can read the handoff and a killed harness can leave files
+behind. See [the probe procedure](../testing.md#background-probe-on-windows).
+
 Account, Library and CLI management, including settings reads and writes, are
 available to admitted same-user peers. They use the Call lane only. Requests
 are bounded by the endpoint frame limit and deserialized in `corecmd.rs`.

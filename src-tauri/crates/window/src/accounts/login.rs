@@ -267,6 +267,21 @@ impl Render for LoginWindow {
                 ui::note(&p, message).px(u(8.)).pb(u(4.)).flex_none()
             }))
             .child(screen);
+        let frame = ui::frame(&p, "login", "Sign in", u(680.), close, body).h(u(500.));
+        // Give the background fixture enough terminal rows to show a whole
+        // wrapped sign-in address alongside the CLI's onboarding banner.
+        #[cfg(luna_test)]
+        let frame = if self.scope.session_paths().is_guest()
+            && std::env::var("LUNA_TEST_WINDOW").as_deref() == Ok("background")
+            && std::env::var("LUNA_TEST_PROVIDER_PROBE")
+                .ok()
+                .as_deref()
+                .is_some_and(|name| crate::target_name(self.scope.target(), cx) == Some(name))
+        {
+            frame.size_full()
+        } else {
+            frame
+        };
         div()
             .id("login-scrim")
             .absolute()
@@ -278,6 +293,6 @@ impl Render for LoginWindow {
             .justify_center()
             .bg(ui::scrim(&p))
             .occlude()
-            .child(ui::frame(&p, "login", "Sign in", u(680.), close, body).h(u(500.)))
+            .child(frame)
     }
 }

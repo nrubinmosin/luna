@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Provision', 'Image', 'Switch', 'Update', 'EndToEnd', 'ProviderProbe')][string]$Case,
     [switch]$Build,
+    [switch]$BackgroundProbe,
     [switch]$Legacy,
     [switch]$Recreate,
     [string]$WindowsExe = 'test-build/rm-luna-test.exe',
@@ -16,6 +17,7 @@ if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitec
 }
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Use an ordinary Windows terminal' }
+if ($BackgroundProbe -and $Case -cne 'ProviderProbe') { throw '-BackgroundProbe requires ProviderProbe' }
 if ($Legacy -and $Case -cne 'EndToEnd') { throw '-Legacy exercises the previous EndToEnd layout' }
 $Sidecar = $Case -ceq 'EndToEnd' -and !$Legacy
 if ($Recreate -and !$Sidecar) { throw '-Recreate requires EndToEnd with the proxy' }
@@ -265,7 +267,8 @@ function Invoke-Switch {
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     foreach ($key in @($start.Environment.Keys | Where-Object { $_ -like 'LUNA_*' })) { $null = $start.Environment.Remove($key) }
-    if ($Case -cne 'ProviderProbe') { $start.Environment['LUNA_TEST_WINDOW'] = 'background' }
+    if ($BackgroundProbe) { $start.Environment['LUNA_TEST_PROVIDER_PROBE'] = $name }
+    if ($BackgroundProbe -or $Case -cne 'ProviderProbe') { $start.Environment['LUNA_TEST_WINDOW'] = 'background' }
     $start.Environment['LUNA_TEST_DRIVE'] = $drive
     $null = $start.Environment.Remove('LUNA_FAKE_CLI')
     if ($Case -cne 'ProviderProbe') { $start.Environment['LUNA_FAKE_CLI'] = '1' }
@@ -421,7 +424,14 @@ function Invoke-Switch {
             Guest @('/usr/bin/touch', "$root/luna/acceptance-fixture") | Out-Null
         }
         if ($Case -ceq 'ProviderProbe') {
-            Invoke-ProviderProbe
+            try { Invoke-ProviderProbe } catch {
+                if ($BackgroundProbe) {
+                    try { Stop-InterruptedProbe } catch {
+                        Write-Warning 'Probe cleanup could not be verified. Treat the guest volume as holding live credentials.'
+                    }
+                }
+                throw
+            }
             return
         }
         $null = Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec',
@@ -850,6 +860,7 @@ function Remove-AcceptanceWorkload {
     Assert-Engine
     Docker-Checked @('container', 'rm', $receipt) | Out-Null
 }
+$probeFailed = $false
 try {
     if ($Case -in 'Image', 'Update', 'EndToEnd') {
         $registryContext = Join-Path $stage 'registry'
@@ -980,7 +991,10 @@ http:
     $imageId = $built
 
     if ($Case -in 'Switch', 'ProviderProbe') {
-        Invoke-Switch
+        if ($BackgroundProbe) {
+            . "$PSScriptRoot/environment-probe.ps1"
+            Invoke-BackgroundProbe
+        } else { Invoke-Switch }
         return
     }
 
@@ -1101,6 +1115,12 @@ http:
     }
     Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec', $checkGuest) | Out-Host
     Write-Host "Provision passed for $name using $id (evidence in $stage)"
+} catch {
+    $probeFailed = $BackgroundProbe
+    throw
 } finally {
-    Invoke-FixtureCleanup
+    try { Invoke-FixtureCleanup } catch {
+        if (!$probeFailed) { throw }
+        Write-Warning "Fixture cleanup also failed: $_"
+    }
 }

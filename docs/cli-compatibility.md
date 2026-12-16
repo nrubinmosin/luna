@@ -8,6 +8,17 @@ means seen across the versions Luna has shipped with and not tied to one.
 When a CLI update breaks something, add the observation here with the version,
 and check the other CLI for the same behavior (AGENTS.md, "Both providers").
 
+## Background provider probe
+
+In the guest, Claude Code 2.1.348 offers sign-in through an OSC 8 link
+to `https://claude.ai/oauth/authorize` with an opaque query. The PTY
+stream contains no separate OAuth fields such as `client_id` or
+`code_challenge`. The test window passes that exact destination to
+the operator without interpreting the query or copying the label.
+
+In the Linux guest, Codex 0.178.0 displayed `https://auth.openai.com/codex/device`
+and a one-time code during device sign-in. The probe checks both.
+
 ## Provider templates
 
 The Windows test-build binaries contain the following configuration names.

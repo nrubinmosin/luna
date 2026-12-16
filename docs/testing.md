@@ -268,6 +268,44 @@ and revoke those sessions before reusing or disposing of it. Do not share the ra
 logs, credential files, device codes, or tokens. The existing native
 [live suite](#3-live) is independent of this procedure.
 
+##### Background probe on Windows
+
+For an offscreen run, use
+`./scripts/environment-tests.ps1 -Case ProviderProbe -Build -BackgroundProbe`.
+This mode uses the same fresh guest, real quota and receipt checks. The
+test window drives Accounts, New chat and both chats. It declines Claude's
+permission question in that terminal and sends Deny for the corresponding
+Codex question in Luna. No interactive console answers are needed.
+
+The test window reads the named login PTY before rendering. For Claude
+it requires an OSC 8 destination on `https://claude.ai/oauth/authorize`
+and preserves the opaque query verbatim. It ignores plain text links.
+For Codex it checks the OpenAI device page and code. The window uses the
+current screen for onboarding and keeps the latest challenge while the
+operator signs in. If the first 128 KiB of output contain no challenge,
+the probe reports overflow. A dropped reply also fails the probe.
+
+The operator still signs in personally. Use only the private folder
+`test-build/probe-signin/` in this checkout. Keep its contents out of chat,
+screenshots, shell history, clipboard managers and reports.
+
+1. When Claude is ready, open `out.txt` locally. Check the provider's
+   domain and sign in in your browser. Save the browser reply as one UTF-8
+   line in `in.txt` there within 20 minutes. After the file size and write
+   time stabilize, the test window consumes the reply only for the same
+   challenge and deletes the file.
+2. After the probe verifies device login, open the new `out.txt`. Check the
+   OpenAI domain and enter the displayed code there within 15 minutes.
+   Only authorize the disposable guest you just started.
+
+Close the files after use. The probe removes the whole private directory
+on normal exit and handled failures. After a failure it also attempts to
+exit each verified work chat and remove the disposable accounts, even if
+only one chat started. If interrupted, check for leftovers
+and follow the retained-volume guidance above. An unexpected CLI prompt
+can time out the run. The acceptance evidence records the two authenticated
+receipts per provider, never the sign-in text.
+
 ## Fuzzing
 
 Luna reads both CLIs' transcripts, and a prompt-injected agent decides much of

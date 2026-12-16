@@ -379,6 +379,19 @@ fn selection_by_drag_word_and_line_and_copy(cx: &mut TestAppContext) {
     assert_eq!(p.take(), "\x03");
 }
 
+#[cfg(luna_test)]
+#[gpui::test]
+fn probe_signin_reports_dropped_input(cx: &mut TestAppContext) {
+    let p = open(cx);
+    p.host.refuse(cmd::WRITE_SESSION, 1);
+    p.view.update(p.cx, |pane, cx| {
+        assert_eq!(pane.probe_reply("fixture", cx), "dropped");
+        assert_eq!(pane.probe_reply("fixture", cx), "entered");
+        pane.io.set_typing(false);
+        assert_eq!(pane.probe_reply("fixture", cx), "dropped");
+    });
+}
+
 #[gpui::test]
 fn paste_is_bracketed_when_the_program_asks(cx: &mut TestAppContext) {
     let mut p = open(cx);

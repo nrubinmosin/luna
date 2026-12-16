@@ -34,6 +34,8 @@ mod files;
 mod import;
 mod pane_folder;
 mod panels;
+#[cfg(all(luna_test, windows))]
+mod probe;
 pub(crate) mod state_file;
 mod target;
 
@@ -222,6 +224,14 @@ impl Host for NativeHost {
         if self.guest.is_none() {
             desktop::quit();
         }
+    }
+
+    #[cfg(all(luna_test, windows))]
+    fn probe_signin(&self, challenge: &str, submit: bool) -> io::Result<Option<String>> {
+        if self.guest.is_none() || !self.attachment_current() || !crate::background() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        probe::handoff(&crate::paths::data_dir(), challenge, submit)
     }
 
     fn offers_environments(&self) -> bool {
