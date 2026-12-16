@@ -796,6 +796,7 @@ pub(super) fn turn_over_with(id: &str, code: Option<i32>, start: impl FnOnce(&st
         let Some(e) = r.entries.get_mut(id) else { return };
         e.run = None;
         e.turns_ended += 1;
+        crate::library::exchange::save_point();
         // A send whose text this process took may have its debt still to go
         // in. What it never took in is no move any more: it goes again with
         // the next process (`sort_out_untaken`, below), which answers it.

@@ -178,6 +178,10 @@ pub fn scenes(theme: ThemePref) -> Vec<Scene> {
             &[("c-codex", "busy", true), ("c-site", "busy", true), ("c-parser", "waiting", false)],
         ),
     )];
+    panel.events[0].1["summary"]["busy"] = json!(3);
+    panel.events[0].1["summary"]["remote"] = json!([{
+        "target": "Linux", "name": "Parser", "reason": "working", "processes": ["cargo"]
+    }]);
     panel.act = Some(|v, cx| v.open_popover(Popover::Power, cx));
 
     let mut crowded = base("status-accounts-many", theme);

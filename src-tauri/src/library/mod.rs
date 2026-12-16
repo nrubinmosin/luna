@@ -65,6 +65,7 @@ use std::sync::Mutex;
 
 mod audience;
 mod commands;
+pub(crate) mod exchange;
 mod files;
 mod folders;
 mod overview;
@@ -245,8 +246,8 @@ struct Dirs {
 
 impl Dirs {
     fn open_root(&self) -> std::io::Result<crate::held::Dir> {
-        if crate::core_volume::root().is_some() {
-            let parent = crate::held::Dir::open_itself(&self.data)?;
+        if let Some(volume) = crate::core_volume::root() {
+            let parent = crate::held::Dir::open_itself(volume)?;
             let library = parent.child_dir("library", false)?.ok_or(std::io::ErrorKind::NotFound)?;
             if !parent.same_device(&library)? {
                 return Err(std::io::Error::other("The library is on another filesystem"));
@@ -262,7 +263,7 @@ impl Dirs {
     fn for_source(source: Option<&str>) -> Dirs {
         let data = crate::paths::data_dir();
         let source = if crate::core_volume::root().is_some() { None } else { source };
-        let root = source.map(PathBuf::from).unwrap_or_else(|| data.join("library"));
+        let root = source.map(PathBuf::from).unwrap_or_else(|| crate::core_volume::root().unwrap_or(&data).join("library"));
         Dirs { root, data, is_default: source.is_none() }
     }
     fn instructions(&self) -> PathBuf {

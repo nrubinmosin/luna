@@ -107,10 +107,8 @@ impl Io {
     }
 
     /// Input for the session: dropped while it takes none.
-    pub fn write(&self, data: &str) {
-        if self.takes_input() {
-            self.write_as(data, false);
-        }
+    pub fn write(&self, data: &str) -> bool {
+        self.takes_input() && self.write_as(data, false)
     }
 
     /// A reply to the program's query (a size, a color, the device's
@@ -123,14 +121,16 @@ impl Io {
         }
     }
 
-    fn write_as(&self, data: &str, reply: bool) {
+    fn write_as(&self, data: &str, reply: bool) -> bool {
         if !self.live.get() || data.is_empty() {
-            return;
+            return false;
         }
         let args = if reply { json!({ "id": self.id, "data": data, "reply": true }) } else { json!({ "id": self.id, "data": data }) };
         if let Err(e) = self.host.borrow().send(cmd::WRITE_SESSION, args) {
             log::warn!("write_session: {e}");
+            return false;
         }
+        true
     }
 
     /// The pane laid out at `size` at `now` (the executor's clock): sent when

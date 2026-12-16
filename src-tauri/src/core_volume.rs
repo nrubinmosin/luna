@@ -1,5 +1,5 @@
-//! The one persistent volume a Docker core owns. The driver supplies its
-//! engine-visible path to the relay, which passes it to the core at startup.
+//! The Docker core's data volume. The driver supplies the stable guest
+//! path to the relay, which passes it to the core at startup.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -50,7 +50,10 @@ pub(crate) fn private_root(data: &Path, name: &str) -> PathBuf {
 }
 
 pub(crate) fn reject_override(volume: Option<&Path>, path: &str, data: &Path, name: &str) -> Result<(), String> {
-    if volume.is_some() && !path.is_empty() && Path::new(path) != private_root(data, name) {
+    if volume.is_some()
+        && !path.is_empty()
+        && Path::new(path) != private_root(if name == "library" { volume.unwrap_or(data) } else { data }, name)
+    {
         return Err(format!("The environment keeps its {name} in its own volume"));
     }
     Ok(())

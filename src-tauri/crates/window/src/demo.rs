@@ -5,16 +5,24 @@
 
 use crate::dto::{Core, CoreState, LinkState, ThemePref};
 use crate::host::{Answer, Host, Inbox, Mailbox, OutputSink, cmd, mailbox};
+use crate::identity::{EnvironmentId, Qualified, Target};
 use crate::term::SessionSpec;
 use crate::term::paste::Provider;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+fn work_target() -> Target {
+    Target::Docker(EnvironmentId::try_from("0123456789abcdef0123456789abcdef".to_owned()).unwrap())
+}
+
 type Responder = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 
 #[derive(Default)]
 pub struct FakeHost {
+    #[cfg(test)]
+    pub(crate) coordinator: Mutex<Option<(String, u64)>>,
+    pub(crate) target: Mutex<Target>,
     session_paths: Mutex<crate::SessionPaths>,
     revision: Mutex<Option<u64>>,
     answers: Mutex<HashMap<String, Value>>,
@@ -22,6 +30,8 @@ pub struct FakeHost {
     calls: Mutex<Vec<(String, Value)>>,
     sends: Mutex<Vec<(String, Value)>>,
     outputs: Mutex<HashMap<String, Arc<dyn OutputSink>>>,
+    #[cfg(feature = "shots")]
+    pub(crate) guest: std::sync::OnceLock<Arc<FakeHost>>,
     /// Sends of a command it refuses yet, by name (`refuse`).
     refusals: Mutex<HashMap<String, usize>>,
     /// Answers worked out from a call's arguments (`respond`), asked before
@@ -127,24 +137,30 @@ impl FakeHost {
     /// at `offset`.
     pub fn output_at(&self, session: &str, data: &[u8], offset: Option<u64>) -> bool {
         let sink = self.outputs.lock().unwrap().get(session).cloned();
-        sink.is_some_and(|s| s.bytes_at(data, offset, self.attachment_revision()))
+        sink.is_some_and(|s| s.bytes_at(data, offset, self.binding().revision))
     }
 }
 
 impl Host for FakeHost {
-    fn attachment_revision(&self) -> Option<u64> {
-        *self.revision.lock().unwrap()
+    fn binding(&self) -> crate::identity::Binding {
+        crate::identity::Binding {
+            #[cfg(test)]
+            coordinator: self.coordinator.lock().unwrap().clone(),
+            target: self.target.lock().unwrap().clone(),
+            revision: *self.revision.lock().unwrap(),
+            ..Default::default()
+        }
     }
 
-    fn call_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Answer {
-        if self.attachment_revision() != revision {
+    fn call_bound(&self, binding: &crate::identity::Binding, cmd: &str, args: Value) -> Answer {
+        if self.binding() != *binding {
             return Box::pin(async { Err(crate::host::Attachment::CHANGED.into()) });
         }
         self.call(cmd, args)
     }
 
-    fn send_bound(&self, revision: Option<u64>, cmd: &str, args: Value) -> Result<(), String> {
-        if self.attachment_revision() != revision {
+    fn send_bound(&self, binding: &crate::identity::Binding, cmd: &str, args: Value) -> Result<(), String> {
+        if self.binding() != *binding {
             return Err(crate::host::Attachment::CHANGED.into());
         }
         self.send(cmd, args)
@@ -247,9 +263,9 @@ pub struct Scene {
     /// Then the driver's lines, one after another (panels/mod.rs `drive`):
     /// the panel opened and what is done in it.
     pub drive: Vec<&'static str>,
-    /// What a session prints once the driver's lines are done: its id, and
+    /// What a session prints once the driver's lines are done: its target, id and
     /// the text (the sign-in terminal's CLI).
-    pub output: Option<(&'static str, String)>,
+    pub output: Option<(Qualified<&'static str>, String)>,
 }
 
 /// What a scene's terminal shows.
@@ -279,19 +295,28 @@ impl Scene {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
-                    "revision": 0, "activeId": null, "available": true, "canCreate": true,
+                    "revision": 0, "available": true, "canCreate": true,
                     "environments": [{
                         "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),"volume":"work-luna","fingerprint":"shown","status":"Running","removable":true,
+                        "settingsDelivery": (self.name == "settings-environments").then_some("Settings pending · Waiting for codex/work · Skipped codex Windows sandbox"),
                         "digest":format!("sha256:{}", "a".repeat(64)), "offeredDigest":format!("sha256:{}", "b".repeat(64))
                     }],
                 }),
             );
         }
+        if matches!(self.name, "settings-environments-legacy" | "settings-environments-recreate") {
+            host.answer(crate::panels::cmd::ENVIRONMENT_LIST,json!({
+                "revision":0,"available":true,"canCreate":true,"environments":[
+                    {"id":"a".repeat(32),"name":"work","status":"Recreate to continue","recreate":true,"volume":"work-luna","fingerprint":"shown","removable":true},
+                    {"id":"b".repeat(32),"name":"docs (archive)","status":"Archived","recreate":true,"volume":"docs-luna","fingerprint":"old","removable":true}
+                ]
+            }));
+        }
         if matches!(self.name, "settings-environments-trouble" | "settings-environments-forget" | "settings-environments-other-engine") {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
-                    "revision": 0, "activeId": null, "available": true, "canCreate": true,
+                    "revision": 0, "available": true, "canCreate": true,
                     "updateError":"The environment image signature is invalid.",
                     "environments":[
                         {"id":"ready","name":"work","volume":"work-luna","fingerprint":"shown","status":"Stopped","removable":true},
@@ -381,6 +406,84 @@ impl Scene {
             host.fail(command, Some(why));
         }
         let (mailbox, inbox) = mailbox();
+        let accounts_demo = matches!(self.name, "accounts-targets" | "accounts-guest" | "accounts-rules" | "accounts-device");
+        if accounts_demo
+            || matches!(
+                self.name,
+                "chats-targets"
+                    | "chats-targets-three"
+                    | "dialog-new-chat-targets"
+                    | "dialog-new-chat-starting"
+                    | "chats-targets-notices"
+                    | "chats-targets-empty"
+                    | "settings-environments"
+                    | "settings-environments-remove"
+            )
+        {
+            let guest = FakeHost::new();
+            guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+            *guest.target.lock().unwrap() = work_target();
+            guest.answer(cmd::CORE_STATE, json!({"state":"up","core":core(),"revision":1}));
+            let mut catalog = chats_state(1, true);
+            catalog.folders[0].path = "/work/parser".into();
+            let parser = catalog.find_mut("c-parser").unwrap();
+            parser.worktree_path = None;
+            parser.worktree = false;
+            parser.provider = Provider::Codex;
+            parser.account = "personal".into();
+            if self.name == "chats-targets-empty" {
+                catalog = Default::default();
+            }
+            if accounts_demo || matches!(self.name, "chats-targets-three" | "dialog-new-chat-targets" | "dialog-new-chat-starting") {
+                crate::dialogs::demo::answer_all(&guest);
+                catalog.new_chat.last_folder = Some("/work/parser".into());
+                compact_catalog(&mut catalog);
+                let stopped = FakeHost::new();
+                stopped.session_paths_as(crate::SessionPaths::GuestLinux(2));
+                *stopped.target.lock().unwrap() = Target::Docker(EnvironmentId::try_from("b".repeat(32)).unwrap());
+                stopped.answer(cmd::CORE_STATE, json!({"state":"stopped","revision":1}));
+                if self.name == "dialog-new-chat-starting" {
+                    host.answer(crate::panels::cmd::ENVIRONMENT_LIST, json!({
+                        "revision":7,"available":true,"canCreate":true,
+                        "environments":[{"id":"b".repeat(32),"name":"staging","fingerprint":"fp","status":"Stopped","containerId":"container"}]
+                    }));
+                    host.defer(crate::panels::cmd::ENVIRONMENT_START);
+                }
+                let mut saved = catalog.clone();
+                saved.clear_board(0);
+                saved.folders[0].path = "/work/site".into();
+                saved.find_mut("c-parser").unwrap().name = "Site layout".into();
+                stopped.answer(cmd::WINDOW_STATE, kept(&saved));
+                // Attach out of order. The registry puts work first.
+                mailbox.attachment(2, "staging".into(), stopped);
+            }
+            let saved = if self.name == "chats-targets-notices" { json!({"readError": "Access denied."}) } else { kept(&catalog) };
+            guest.answer(cmd::WINDOW_STATE, saved);
+            if accounts_demo {
+                crate::panels::demo::answer_all(&guest);
+                guest.answer(
+                    cmd::LIST_ACCOUNTS,
+                    json!([
+                        {"provider":"claude","name":"work","path":"/luna/accounts/anthropic/work"},
+                        {"provider":"codex","name":"main","path":"/luna/accounts/openai/main"}
+                    ]),
+                );
+                if self.name == "accounts-rules" {
+                    guest.answer(
+                        cmd::LIST_ACCOUNTS,
+                        json!([{"provider":"claude","name":"office","path":"/luna/accounts/anthropic/office"}]),
+                    );
+                }
+                guest.answer(crate::panels::cmd::CODEX_LIMITS, json!({"signedIn":false}));
+            } else {
+                guest.answer(cmd::LIST_ACCOUNTS, accounts());
+            }
+            guest.answer(cmd::SESSIONS_META, looks());
+            guest.answer(cmd::ENSURE_CODEX_SESSION, attached("", 1));
+            #[cfg(feature = "shots")]
+            let _ = host.guest.set(guest.clone());
+            mailbox.attachment(1, "work".into(), guest);
+        }
         (host, mailbox, inbox)
     }
 
@@ -458,7 +561,7 @@ pub fn chats_state(layout: usize, pinned: bool) -> crate::state::WindowState {
     state.clear_board(0);
     state.set_layout(layout);
     for (i, id) in ["c-parser", "c-codex", "c-notes", "c-old"].iter().take(layout).enumerate() {
-        state.put(i, id);
+        state.put(i, *id);
     }
     state.active = Some("c-parser".into());
     state.active_pane = 0;
@@ -466,6 +569,19 @@ pub fn chats_state(layout: usize, pinned: bool) -> crate::state::WindowState {
     // As a later run keeps it: the host took 0.19's choices then.
     state.prefs_to_import = None;
     state
+}
+
+fn compact_native() -> crate::state::WindowState {
+    let mut state = chats_state(1, true);
+    compact_catalog(&mut state);
+    state
+}
+
+fn compact_catalog(state: &mut crate::state::WindowState) {
+    for folder in &mut state.folders {
+        folder.chats.retain(|c| c.id == "c-parser");
+    }
+    state.tidy();
 }
 
 /// The state a terminal scene keeps: the demo chat alone, in one pane.
@@ -693,6 +809,11 @@ pub fn scenes() -> Vec<Scene> {
             #[cfg(not(feature = "shots"))]
             let _ = (w, cx);
         });
+        let mut empty_target = chats("chats-targets-empty", chats_state(1, true));
+        empty_target.window_act = Some(|_, window, cx| {
+            let guest = cx.global::<crate::Targets>().0[1].1.clone();
+            crate::focus_target(guest, None, window, cx);
+        });
         let mut sidebar_state = chats_state(2, true);
         sidebar_state.find_mut("c-parser").unwrap().name = "A long chat title that should show an ellipsis in the sidebar".into();
         let mut sidebar_overlay = chats("sidebar-overlay", chats_state(2, false));
@@ -735,7 +856,10 @@ pub fn scenes() -> Vec<Scene> {
         part.kept = json!({ "saved": newer, "kept": r"C:\Luna\window\chats.kept-20261119-101500.json" });
         let mut aside = one("notice-aside", up.clone(), vec![]);
         aside.kept = json!({ "saved": null, "aside": r"C:\Luna\window\chats.unreadable-20261119-101500.json" });
+        let mut notices = chats("chats-targets-notices", chats_state(2, true));
+        notices.kept = part.kept.clone();
         out.extend([
+            notices,
             one("board", up.clone(), vec![]),
             one("core-starting", link(LinkState::Starting, None, None), vec![]),
             one("core-replacing", up.clone(), vec![up.clone(), link(LinkState::Starting, None, None)]),
@@ -753,6 +877,9 @@ pub fn scenes() -> Vec<Scene> {
             term("term-exited", TermDemo::Exited),
             term("term-waiting", TermDemo::Waiting),
             chats("chats-1", chats_state(1, true)),
+            chats("chats-targets", chats_state(1, true)),
+            chats("chats-targets-three", compact_native()),
+            empty_target,
             chats("chats-2", chats_state(2, true)),
             overflow,
             chats("chats-3", chats_state(3, true)),
@@ -799,6 +926,18 @@ pub fn scenes() -> Vec<Scene> {
                     }));
                     scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
                 }
+                "library-incoming" => {
+                    scene.answers.push((crate::panels::cmd::ENVIRONMENT_LIST, json!({})));
+                    scene.answers.push((
+                        crate::panels::cmd::LIBRARY_INBOX,
+                        json!([
+                            {"id":"1","target":"work","item":"skills/code-review","conflict":true,
+                            "request":"notes requested Accept","view":"shown","ageSeconds":42,
+                            "page":0,"pages":2,"diff":"Changed SKILL.md\n- 17 bytes · SHA-256 8c0f1d56d37057d771a29d413b73c4585a32042cc2bc42dc756d0ec510deb5b8\n+ 41 bytes · SHA-256 c3344b2daf089a262958873bf761992e06be2c0f0b6666bda8daff4c9f17df6d\n\n- Check the tests.\n+ Run the tests and include a reproduction."},
+                            {"id":"2","target":"sandbox","item":"instructions/project.md","view":"second","diff":"Added\n+ Review changes."}
+                        ]),
+                    ));
+                }
                 "library-paused" | "library-replacement" => {
                     let mut overview = crate::panels::demo::overview();
                     let replacement = name == "library-replacement";
@@ -818,12 +957,28 @@ pub fn scenes() -> Vec<Scene> {
                     });
                     scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
                 }
+                "accounts-rules" => {
+                    scene.answers.push((crate::panels::cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/work"])));
+                    scene.answers.push((
+                        crate::panels::cmd::ACCOUNT_SELECTORS,
+                        json!({"revision":"revision","from":["agent block"],"to":["skill review"]}),
+                    ));
+                }
+                "accounts-targets" => {
+                    scene.answers.push((crate::panels::cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/home", "codex/office"])))
+                }
                 // Chats on the account the question names.
                 "accounts-delete" => scene.kept = kept(&chats_state(2, true)),
                 // Four panes: a bottom one's badge.
                 "dialog-helpers-badge-bottom" => scene.kept = kept(&chats_state(4, true)),
+                "dialog-new-chat-targets" | "dialog-new-chat-starting" => scene.kept = kept(&compact_native()),
+                "dialog-new-chat-connecting" => scene.core = CoreState { revision: 1, ..link(LinkState::Starting, None, None) },
                 n if n.starts_with("dialog-") => scene.kept = kept(&chats_state(2, true)),
-                "accounts-signin" => scene.output = Some(("login:codex:main", login_output())),
+                "accounts-signin" => scene.output = Some((Qualified(Target::ThisPc, "login:codex:main"), login_output())),
+                "accounts-device" => {
+                    let output = "Codex · Device sign-in\r\n\r\nEnter this one-time code in your browser: DEMO-1234\r\n";
+                    scene.output = Some((Qualified(work_target(), "login:codex:main"), output.into()));
+                }
                 _ => {}
             }
             out.push(scene);

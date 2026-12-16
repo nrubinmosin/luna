@@ -132,8 +132,8 @@ async fn prepare(host: &Attachment, make: &Make) -> Result<(), String> {
 }
 
 /// The chat `make` describes, named `chat N` unless it has a name.
-fn build(make: &Make, ws: &Workspace) -> Chat {
-    let board = ws.state.board;
+fn build(make: &Make, ws: &Workspace, cx: &App) -> Chat {
+    let board = ws.boards(cx).board;
     let n = ws.state.chats().filter(|c| c.board == board).count() + 1;
     let name = make.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
     let mut chat = Chat {
@@ -189,7 +189,7 @@ pub(crate) async fn create(models: &Models, host: &Attachment, make: Make, cx: &
     // Refused while the list has not come or an update installs, before
     // anything is asked of the host, and again once the checks are done.
     let ws = models.workspace.clone();
-    if let Some(why) = cx.update(|cx| ws.read(cx).list_wait()) {
+    if let Some(why) = cx.update(|cx| ws.read(cx).creation_wait(cx)) {
         return Err(why);
     }
     cx.update(|cx| ws.read(cx).unfrozen())?;
@@ -197,17 +197,18 @@ pub(crate) async fn create(models: &Models, host: &Attachment, make: Make, cx: &
     cx.update(|cx| {
         ws.update(cx, |w, cx| {
             host.ensure_current()?;
-            if let Some(why) = w.list_wait() {
+            if let Some(why) = w.creation_wait(cx) {
                 return Err(why);
             }
             w.unfrozen()?;
-            let chat = build(&make, w);
+            let chat = build(&make, w, cx);
             let id = chat.id.clone();
             if make.from_helper {
                 w.list_chat(&make.folder, chat, cx);
             } else {
-                w.add_chat(&make.folder, chat, true, cx);
+                w.add_chat(&make.folder, chat, true, cx)?;
                 w.remember_start(&make.folder, &make.account, cx);
+                w.remember_chat_target(cx);
             }
             Ok(id)
         })
@@ -240,11 +241,10 @@ impl Workspace {
     /// the account Luna lists at the path it runs on, into the folder a
     /// Claude Code worktree was made in, else the one it runs in, and onto
     /// the board on screen. A Codex worktree's folder, under the account's
-    /// own, is not offered to the new-chat dialog. None without such an
-    /// account or while frozen for an update.
-    pub fn adopt_orphan(&mut self, o: &Orphan, cx: &mut Context<Self>) -> Option<Placed> {
-        let provider = o.provider?;
-        let account = self.orphan_account(o)?.name.clone();
+    /// own, is not offered to the new-chat dialog.
+    pub fn adopt_orphan(&mut self, o: &Orphan, cx: &mut Context<Self>) -> Result<Placed, String> {
+        let provider = o.provider.ok_or("The session's provider is unknown.")?;
+        let account = self.orphan_account(o).ok_or("The account is no longer listed.")?.name.clone();
         let paths = self.state.session_paths;
         let project = (provider == Provider::Claude).then(|| claude_worktree_folder(paths, &o.cwd)).flatten();
         let folder = project.clone().unwrap_or_else(|| o.cwd.clone());
@@ -263,7 +263,7 @@ impl Workspace {
             status: Status::Resting,
             provider,
             account,
-            board: self.state.board,
+            board: self.boards(cx).board,
             worktree: in_worktree,
             worktree_path: in_worktree.then(|| o.cwd.clone()),
             session_id: o.session_id.clone(),
@@ -297,19 +297,6 @@ impl Workspace {
             }
         }
         self.add_chat(&folder, chat, !codex_worktree, cx)
-    }
-
-    /// Seats a chat listed before, where it will be seen; None while frozen
-    /// for an update (it stays listed, seated by the person later).
-    pub fn place_chat(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Placed> {
-        if self.frozen() {
-            log::warn!("chat {id} not seated: {}", crate::workspace::FROZEN);
-            return None;
-        }
-        let placed = self.state.auto_place(id);
-        self.focus_request = Some(id.to_owned());
-        self.changed(cx);
-        Some(placed)
     }
 
     /// Where the last chat was made: folder and account have no settings
@@ -406,10 +393,10 @@ impl Workspace {
     }
 
     /// The chat on screen, if any: the one a new chat should take after.
-    pub fn working_on(&self) -> Option<&Chat> {
-        let s = &self.state;
-        let id = s.peeked_chat().or_else(|| s.seat(s.active_pane)).or(s.active.as_deref())?;
-        s.find(id)
+    pub fn working_on(&self, cx: &App) -> Option<&Chat> {
+        let focused = self.boards(cx).home_chat().filter(|p| self.place(p.id(), cx) == **p);
+        let id = focused.map(|p| p.id()).or(self.state.active.as_deref())?;
+        self.state.find(id)
     }
 
     /// The account a new chat opens on: `last`, the one the last chat was
@@ -442,10 +429,17 @@ impl Workspace {
 /// go on, when the folder is not trusted in the account (whether to trust it
 /// is the person's to say, and the dialog is where it is asked), or when
 /// creating fails and the reason wants showing.
-pub fn quick_chat(models: &Models, window: &mut gpui::Window, cx: &mut App) {
+pub fn quick_chat(window: &mut gpui::Window, cx: &mut App) {
+    let Some(models) = crate::focused_models(cx) else { return };
+    if !models.host.attachment_current()
+        || models.core.read(cx).link().state != crate::dto::LinkState::Up
+        || models.workspace.read(cx).environment_start.pending()
+    {
+        return super::new_chat_for(models, None, window, cx);
+    }
     let handle = window.window_handle();
     let ws = models.workspace.read(cx);
-    let near = ws.working_on().cloned();
+    let near = ws.working_on(cx).cloned();
     let (folder, account) = {
         let s = &ws.state;
         let near_folder = near.as_ref().and_then(|c| s.folder_of(&c.id)).map(|f| f.path.clone());
@@ -462,9 +456,8 @@ pub fn quick_chat(models: &Models, window: &mut gpui::Window, cx: &mut App) {
         (folder, account)
     };
     let (worktree, tools) = ws.start_in(&folder);
-    let models = models.clone();
     let Some(account) = account.filter(|_| !folder.is_empty()) else {
-        super::open_new_chat((!folder.is_empty()).then_some(folder), window, cx);
+        super::new_chat_for(models, (!folder.is_empty()).then_some(folder), window, cx);
         return;
     };
     let host = Attachment::capture(&models.host);
@@ -474,7 +467,7 @@ pub fn quick_chat(models: &Models, window: &mut gpui::Window, cx: &mut App) {
             && host.ensure_current().is_ok()
         {
             log::info!("quick chat: the dialog takes it from here: {why}");
-            let _ = handle.update(cx, |_, window, cx| super::open_new_chat(Some(folder), window, cx));
+            let _ = handle.update(cx, |_, window, cx| super::new_chat_for(models, Some(folder), window, cx));
         }
     })
     .detach();

@@ -1,9 +1,13 @@
 # The window and panes
 
-The window shows the workspace of one selected core. Switch between
-**This PC** and a Docker environment in Settings. A disconnected guest
-link does not mean its sessions stopped. While looking at a guest,
-host file openers, app installation and power controls are unavailable.
+Luna stays connected to **This PC** and all running Docker environments.
+A single board can hold panes from several targets. A disconnected
+environment can still have running sessions. Only This PC can open files on the desktop,
+install app updates or control power.
+
+Notices above the board name the target they belong to. If Luna cannot
+read an environment's chat list, restore the file and click **Retry**
+on that line. You can do this while working in another pane.
 
 Luna's native window has a sidebar of chats, a board of terminal panes and a
 status bar. The title bar holds the board controls, Menu and the theme switch. Drag it
@@ -156,6 +160,19 @@ that is not a window's place is put aside as
 cannot be read at all is left alone and the window's place not saved that
 run.
 
+**Shared boards.** The five boards and their dividers belong to the
+window. Open a chat from any target in the sidebar. If it opens over the
+board, use **To board** to give it a pane. Switching focus leaves the
+other terminals running. Stopping an environment leaves its places on
+the board. Removing the environment clears just its places in every layout.
+
+On the first start with saved layouts for separate targets, Luna combines
+them board by board. It keeps existing positions and divider sizes where
+they conflict, then fills free places. Chats that do not fit remain in the
+sidebar. An empty window can inherit an environment's layout and focus.
+Older versions ignore environment panes and can lose their positions if
+they save the board again.
+
 **Title bar.** Five fixed boards, I to V (the 0.19 window's groups, no more
 added or removed), the layouts 1 to 4 (panes), **Clear board** (empties the
 board's panes and evens out its dividers, every chat stays listed), **Auto-tile** (on: a new chat with
@@ -168,9 +185,12 @@ and Auto-tile move into Menu too. A board's or a layout's button names itself (a
 key) when the pointer rests on it. You can click any board's button, including
 one whose sidebar is empty.
 
-**Sidebar.** The current board's chats are grouped by their launch
-folders. Click a folder header to fold it or open it. Its **+** starts a
-new chat in that folder. The pin beside **+ New chat** keeps the list
+**Sidebar.** The current board's chats are grouped by target, then launch
+folder. Use the arrow beside a target to fold its list. A stopped
+environment has a **Start** button. Click a folder header to fold it or open it. Its **+** starts a
+new chat in that folder on that target. **+ New chat** lets you
+[choose the target](chats.md#creating-a-chat) and start a stopped
+environment. The pin beside it keeps the list
 open. Unpin it for a narrow strip of status dots, with a marker on the
 selected chat. Hover over the strip to open the list across the board,
 then move away to close it. Green dots pulse while a chat is working.
@@ -178,8 +198,8 @@ Yellow means waiting for you, aqua means busy in the background, and a
 plain dot means resting.
 
 A chat row shows its account, any draft in its composer, and its pane
-number. With one pane, the number is its place in the list (what
-**Ctrl+digit** reaches). On the selected row or the row under the pointer,
+number. With one pane, the number is its place in the focused target's list (what
+**Ctrl+digit** reaches). Folded groups and folders have no row shortcuts. On the selected row or the row under the pointer,
 the pencil and bin take the place of the account. Use them to rename a
 chat or open the delete confirmation. The right-click menu also offers
 **Copy ID**, with a short ID as a hint. It copies the full Claude Code
@@ -243,7 +263,7 @@ peek whatever has the keyboard. The peek's top line says which it is now.
 | Ctrl+1..4 | the keyboard into that pane; with one pane, that chat of the list |
 | Alt+1..4 | hold the chat in that pane up over the board (the peek); the same key again puts it back |
 | Ctrl+Shift+W | the next chat waiting for you |
-| Ctrl+Tab | the next board with chats in its sidebar, wrapping from V to I. Chats in folded folders count. If no other board has chats, stay on the current board. Ctrl+Shift+Tab is Claude Code's. |
+| Ctrl+Tab | the next board with chats on any target, wrapping from V to I. Chats in folded folders count. If no other board has chats, stay on the current board. Ctrl+Shift+Tab is Claude Code's. |
 | Esc | close a menu, a rename, or a peek whose terminal you have not clicked or typed in; otherwise it goes to the CLI |
 | Shift+Esc | close the peek |
 | Ctrl+= or Ctrl++ / Ctrl+- / Ctrl+0 (Cmd on macOS) | window scale a step up / a step down / back to 100% |
@@ -258,12 +278,11 @@ Ctrl+- or Ctrl+0, so the window takes them wherever the keyboard is.
 Claude Code's undo is Ctrl+_ (Ctrl+Shift+-), which goes to it; Ctrl+- is
 the window's, as it is Windows Terminal's.
 
-While Luna's core is not running (being restarted, say), every chat's status
-reads **no core** rather than what it last did, and Ctrl+Shift+W finds
-nothing; it comes back as soon as the core does.
+While a target's core is unavailable, its chats show **no core** and
+Ctrl+Shift+W skips them. Chats on other targets keep working.
 
 A chat that starts waiting sends a desktop notification if enabled in Settings.
-Clicking it opens the chat.
+With multiple targets the notification names the target. Click it to open that chat.
 
 ## The status bar
 
@@ -277,14 +296,18 @@ and the CLIs' chips gather under a **...** button.
   the count is positive. A chat counts as background when its turn has ended
   and its CLI still has a background job running. The counts follow the core:
   a session whose state is unknown (such as a shell with no hooks) counts as
-  working, as it keeps the PC awake. While the core is disconnected, the
-  visible counts show zero. When there are waiting chats, click **waiting**
-  or press Ctrl+Shift+W to go to the next one.
+  working, as it keeps the PC awake. **Waiting** counts chats across all
+  connected targets. Click it or press Ctrl+Shift+W to go to the next one,
+  even on another target. The other chat counts follow the focused target
+  and show zero while it is disconnected.
 - **Helpers**: the aqua **N helpers** pill counts the helpers with a turn
   running and opens the list for all chats. The yellow **waiting for you**
   pill appears when a helper needs an answer or permission. Click it to
   open the Waiting tab. The status bar keeps both labels at narrow widths
   and moves account pills into **+N** as needed.
+- With multiple targets the bar names the focused target. The sidebar
+  also shows the fullest usage meter at 90% or more for each connected
+  target, even when its group is folded.
 - **Accounts**: each Claude Code account has an orange pill and each Codex
   account has a gray pill. A red dot signals an account agents are blocked
   from using. A hollow dot and muted pill signal a signed-out account.

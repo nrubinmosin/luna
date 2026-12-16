@@ -129,6 +129,8 @@ const fn narrow(o: Opens) -> Opens {
 
 const OPENS: &[Opens] = &[
     popup("peek", "peek-close", "peek"),
+    opens("chats-targets-three", "env-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-group-start"),
+    popup("chats-targets-empty", "close-empty-target", "empty-target"),
     popup("pane-menu", "menu-delete", "pane-menu"),
     popup("pane-menu-bottom", "menu-delete", "pane-menu"),
     popup("properties-claude", "session-properties-close", "session-properties"),
@@ -164,6 +166,7 @@ const OPENS: &[Opens] = &[
     popup("library-split", "lib-save", "library"),
     popup("library-folder", "lib-folder-remove", "library"),
     popup("library-system", "lib-compare", "library"),
+    popup("library-incoming", "lib-accept", "lib-inbox"),
     popup("library-overview", "lib-overview-sheet-close", "lib-overview-sheet"),
     popup("library-problems", "lib-problem-list-close", "lib-problem-list"),
     popup("library-paused", "lib-confirm-layout", "library"),
@@ -171,6 +174,8 @@ const OPENS: &[Opens] = &[
     popup("library-source-missing", "lib-change", "library"),
     popup("settings", "settings-close", "settings"),
     popup("settings-environments", "environment-attach-0", "settings"),
+    popup("settings-environments-legacy", "environment_recreate-0", "settings"),
+    popup("settings-environments-recreate", "environment-confirm", "environment-remove"),
     popup("settings-environments-remove", "environment-confirm", "environment-remove"),
     popup("settings-environments-forget", "environment-confirm", "environment-remove"),
     popup("settings-environments-other-engine", "environment-confirm", "environment-remove"),
@@ -181,6 +186,10 @@ const OPENS: &[Opens] = &[
     popup("settings-updates", "settings-close", "settings"),
     popup("settings-update-confirm", "update-install", "update-panel"),
     popup("accounts", "accounts-create", "accounts"),
+    popup("accounts-targets", "accounts-unblock-0", "accounts"),
+    popup("accounts-guest", "accounts-signin-1", "accounts"),
+    popup("accounts-device", "login-close", "login"),
+    popup("accounts-rules", "selectors-move", "selectors"),
     popup("accounts-add", "accounts-create", "accounts"),
     popup("accounts-parent", "accounts-parent-claude-0", "accounts-parent-claude-list"),
     popup("accounts-rename", "accounts-rename-ok-0", "accounts"),
@@ -204,6 +213,9 @@ const OPENS: &[Opens] = &[
     popup("viewer-binary-editor", "viewer-error-editor", "viewer"),
     popup("viewer-missing", "viewer-close", "viewer"),
     popup("dialog-new-chat", "newchat-create", "newchat"),
+    popup("dialog-new-chat-targets", "newchat-target-2", "newchat"),
+    popup("dialog-new-chat-starting", "newchat-cancel", "newchat"),
+    popup("dialog-new-chat-connecting", "newchat-cancel", "newchat"),
     popup("dialog-new-chat-guest-folder", "guest-folder-use", "newchat"),
     popup("dialog-new-chat-codex", "newchat-create", "newchat"),
     popup("dialog-new-chat-accounts", "newchat-account-0", "newchat-account-list"),
@@ -214,6 +226,7 @@ const OPENS: &[Opens] = &[
     popup("dialog-new-chat-worktree", "newchat-worktree", "newchat"),
     popup("dialog-new-chat-no-git", "newchat-create", "newchat"),
     popup("dialog-delete", "delete-yes", "delete"),
+    popup("dialog-docker-held", "held-allow", "docker-held"),
     popup("dialog-docker-guard", "docker-guard-allow", "docker-guard"),
     popup("dialog-delete-helpers", "delete-yes", "delete"),
     popup("dialog-helpers", "helper-h-review", "helpers"),
@@ -623,6 +636,27 @@ fn scroll_away(cx: &mut VisualTestContext, face: &'static str, item: &'static st
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn library_incoming_keeps_both_decisions_in_reach_without_scrolling(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene = demo::scenes()
+        .into_iter()
+        .find(|scene| scene.name == "library-incoming" && scene.theme == ThemePref::Light)
+        .expect("Library incoming scene");
+    for at in SIZES {
+        let (_view, vcx) = open(cx, &scene, at);
+        let window = size(px(at.0), px(at.1));
+        for id in ["lib-inbox", "lib-inbox-close", "lib-reject", "lib-accept"] {
+            let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing at {at:?}"));
+            assert_eq!(misfit(b, clips::of(id), window), None, "{id} at {at:?}");
+            assert!(!covered(vcx, id, b, window), "{id} covered at {at:?}");
+        }
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn library_split_has_usable_content_at_the_smallest_size(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let scene = demo::scenes()
@@ -774,7 +808,7 @@ fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
                 || matches!(selector, "environment-name" | "environment-create")
         }
         Some("accounts-ask") => selector == "accounts" || (selector.starts_with("accounts-") && !selector.starts_with("accounts-ask-")),
-        Some("login" | "account-editor" | "config-question" | "config-kept") => {
+        Some("selectors" | "login" | "account-editor" | "config-question" | "config-kept") => {
             selector == "accounts"
                 || selector.starts_with("accounts-")
                 || (frame == Some("config-question") && selector.starts_with("config-") && !selector.starts_with("config-question-"))

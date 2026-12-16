@@ -6,6 +6,7 @@
 //! scripts/gpui-shots.ps1; later slices add their scenes to demo.rs.
 
 use crate::demo::{self, FakeHost, Scene, TermDemo};
+use crate::identity::{Qualified, Target};
 use crate::models::Models;
 use crate::term::TermPane;
 use crate::{font, offscreen, root, theme};
@@ -231,8 +232,12 @@ async fn show(scene: &Scene, opened: &Opened, scale: Option<u16>, cx: &mut Async
     }
     let Some(demo) = scene.terminal else {
         let shown = cx.update(|cx| models.workspace.read(cx).state.shown());
-        for id in shown {
-            host.output(&id, demo::term_output(TermDemo::Selection).as_bytes());
+        for place in shown {
+            if let Some(id) = place.local() {
+                host.output(id, demo::term_output(TermDemo::Selection).as_bytes());
+            } else if let Some(guest) = host.guest.get() {
+                guest.output(place.id(), b"> Run the parser tests\r\n\r\nWorking in /work/parser\r\n12 tests passed.\r\n\r\n> ");
+            }
         }
         return;
     };
@@ -278,10 +283,14 @@ async fn drive(scene: &Scene, opened: &Opened, cx: &mut AsyncApp) {
         }
     }
     // The session of a terminal the driver opened prints.
-    if let Some((id, text)) = &scene.output {
+    if let Some((Qualified(target, id), text)) = &scene.output {
         cx.background_executor().timer(STEP).await;
-        opened.host.output(id, text.as_bytes());
-        let panes = cx.update(|cx| opened.models.panes_of(id, cx));
+        let host = match target {
+            Target::ThisPc => &opened.host,
+            Target::Docker(_) => opened.host.guest.get().expect("the scene has a guest"),
+        };
+        host.output(id, text.as_bytes());
+        let panes = cx.update(|cx| crate::target_models(target, cx).expect("the scene has this target").panes_of(id, cx));
         for pane in panes {
             pane.update(cx, |p, _| p.parser().settle());
         }

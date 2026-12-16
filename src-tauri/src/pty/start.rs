@@ -712,6 +712,7 @@ fn not_a_helper(id: &str) -> Result<(), String> {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn ensure_claude_session(
+    guest_ui: Option<super::GuestUi>,
     id: String,
     folder: String,
     account_path: String,
@@ -740,7 +741,7 @@ pub async fn ensure_claude_session(
     let on = account_path.clone();
     // Built only if no process is running (see `spawn`).
     let bound = account_id.clone();
-    spawn(id.clone(), &on, bound.as_deref(), attach, move || {
+    spawn(guest_ui, id.clone(), &on, bound.as_deref(), attach, move || {
         #[cfg(luna_test)]
         crate::fake_cli::prefix(Provider::Claude, &account_path)?;
         if let Some(account_id) = &account_id {
@@ -911,11 +912,21 @@ pub async fn ensure_claude_session(
     .await
 }
 
+fn codex_login_args(in_environment: bool) -> Vec<String> {
+    let mut args = vec!["login".to_owned()];
+    // The host browser cannot reach a callback on the guest's loopback.
+    if in_environment {
+        args.push("--device-auth".to_owned());
+    }
+    args
+}
+
 /// A Codex session. `folder` is where it runs: the project, which `worktree`
 /// has Codex leave for a checkout of its own (`--worktree`), or a worktree it
 /// made earlier, to resume in. `login` runs `codex login` instead of a chat.
 #[allow(clippy::too_many_arguments)]
 pub async fn ensure_codex_session(
+    guest_ui: Option<super::GuestUi>,
     id: String,
     folder: String,
     account_path: String,
@@ -938,7 +949,7 @@ pub async fn ensure_codex_session(
     let on = account_path.clone();
     // Built only if no process is running (see `spawn`).
     let bound = account_id.clone();
-    spawn(id.clone(), &on, bound.as_deref(), attach, move || {
+    spawn(guest_ui, id.clone(), &on, bound.as_deref(), attach, move || {
         #[cfg(luna_test)]
         crate::fake_cli::prefix(Provider::Codex, &account_path)?;
         if let Some(account_id) = &account_id {
@@ -946,7 +957,7 @@ pub async fn ensure_codex_session(
         }
         if login {
             let envs = vec![("CODEX_HOME", account_path.clone())];
-            let args = vec!["login".to_string()];
+            let args = codex_login_args(crate::core_volume::root().is_some());
             let applied = vec![crate::applied::Item::Account.with(format!("CODEX_HOME={account_path}"))];
             let describe = "login".into();
             return Ok(Launch {
@@ -1453,6 +1464,7 @@ mod tests {
         fn ensure(self, id: &str) -> impl std::future::Future<Output = Result<Attached, String>> {
             let s = |v: Option<&str>| v.map(str::to_owned);
             ensure_claude_session(
+                None,
                 id.into(),
                 self.folder,
                 self.account,
@@ -2161,6 +2173,7 @@ mod tests {
         fn ensure(self, id: &str) -> impl std::future::Future<Output = Result<Attached, String>> {
             let s = |v: Option<&str>| v.map(str::to_owned);
             ensure_codex_session(
+                None,
                 id.into(),
                 self.folder,
                 self.account,
@@ -2429,7 +2442,15 @@ mod tests {
     }
 
     #[test]
-    fn golden_codex_login_is_the_bare_command() {
+    fn codex_login_uses_device_auth_only_in_an_environment() {
+        let guest = codex_login_args(true);
+        assert_eq!(guest, ["login", "--device-auth"]);
+        crate::cli::probe_covers(Provider::Codex, &guest).unwrap();
+        assert_eq!(codex_login_args(false), ["login"]);
+    }
+
+    #[test]
+    fn golden_native_codex_login_is_the_bare_command() {
         const ID: &str = "golden-codex-login";
         let r = Redact::for_chat(ID);
         let s = CodexAsk {

@@ -105,6 +105,8 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("create_account", Lane::Call),
     ("account_identity", Lane::Call),
     ("edit_account_identity", Lane::Call),
+    ("account_selectors", Lane::Call),
+    ("move_account_selectors", Lane::Call),
     ("rename_account", Lane::Call),
     ("read_account_config", Lane::Call),
     ("check_account_config", Lane::Call),
@@ -133,6 +135,23 @@ pub const COMMANDS: &[(&str, Lane)] = &[
 /// The lane `cmd` comes on, or None for a command the window may not pass on.
 pub fn lane(cmd: &str) -> Option<Lane> {
     COMMANDS.iter().find(|(c, _)| *c == cmd).map(|&(_, l)| l)
+}
+
+/// Shared account policy and parent templates have a single writer.
+pub(crate) fn shared_account_command(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "account_selectors"
+            | "move_account_selectors"
+            | "set_agent_account"
+            | "set_settings_parent"
+            | "set_settings_sync_on_start"
+            | "sync_settings_now"
+            | "library_set_audience"
+            | "library_set_instructions"
+            | "library_set_accounts"
+            | "library_set_folder_skill"
+    )
 }
 
 /// A checked argument into the plain one the function takes: a typed path
@@ -213,9 +232,9 @@ macro_rules! call {
         let _a = call!(@args $args, $($name : $ty),*);
         Ok(serde_json::to_value(crate::runtime::block_on($f($(_a.$name.arg()),*))).map_err(|e| e.to_string())?)
     }};
-    (wait res $args:expr, $f:path $(, $name:ident : $ty:ty)*) => {{
+    (wait res $args:expr, $f:path $(; $context:expr)? $(, $name:ident : $ty:ty)*) => {{
         let _a = call!(@args $args, $($name : $ty),*);
-        Ok(serde_json::to_value(crate::runtime::block_on($f($(_a.$name.arg()),*))?).map_err(|e| e.to_string())?)
+        Ok(serde_json::to_value(crate::runtime::block_on($f($($context,)? $(_a.$name.arg()),*))?).map_err(|e| e.to_string())?)
     }};
 }
 
@@ -223,7 +242,7 @@ macro_rules! call {
 /// runs each on a thread of its own, keystrokes and the few that must keep
 /// their order excepted (`in_order`).
 pub fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
-    dispatch_as(cmd, args, None, crate::agents::update_call_offs())
+    dispatch_as(cmd, args, None, crate::agents::update_call_offs(), None)
 }
 
 /// `dispatch`, asked on a connection from the window process `asker`
@@ -231,23 +250,32 @@ pub fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
 /// update's asker (`agents::freeze_for_update`). `call_offs`: the update's
 /// call offs counted as the request was read, which an update's stop is
 /// held to (`agents::freeze_for_update`).
-pub fn dispatch_as(cmd: &str, args: Value, asker: Option<crate::agents::Window>, call_offs: u64) -> Result<Value, String> {
+pub fn dispatch_as(
+    cmd: &str,
+    args: Value,
+    asker: Option<crate::agents::Window>,
+    call_offs: u64,
+    guest_ui: Option<crate::pty::GuestUi>,
+) -> Result<Value, String> {
     use crate::{account_settings, accounts, agents, power, pty};
     let _maintenance = crate::environments::update::guest_command()?;
     if lane(cmd).is_none() {
         return Err(format!("the core has no command {cmd}"));
+    }
+    if shared_account_command(cmd) && crate::core_volume::root().is_some() {
+        return Err("Shared account settings belong to This PC.".into());
     }
     // A command with no arguments may come with none at all.
     let args = if args.is_null() { Value::Object(Default::default()) } else { args };
     match cmd {
         #[cfg(all(luna_test, target_os = "linux"))]
         "environment_acceptance" => crate::environments::provision_test::observe(args),
-        "ensure_claude_session" => call!(wait res args, pty::ensure_claude_session,
+        "ensure_claude_session" => call!(wait res args, pty::ensure_claude_session; guest_ui,
             id: String, folder: AbsPath, account_path: AccountPath, model: String, effort: String,
             permission_mode: String, worktree: bool, worktree_name: Option<String>, resume: Option<String>,
             tools: Option<bool>, read_only: Option<bool>, agent: Option<String>, account_id: Option<String>,
             attach: Option<pty::Start>, mode_from: Option<luna_window::dto::ModeSource>),
-        "ensure_codex_session" => call!(wait res args, pty::ensure_codex_session,
+        "ensure_codex_session" => call!(wait res args, pty::ensure_codex_session; guest_ui,
             id: String, folder: AbsPath, account_path: AccountPath, model: Option<String>, effort: String,
             approval: String, sandbox: String, worktree: Option<bool>, resume: Option<String>, login: bool,
             tools: Option<bool>, account_id: Option<String>, attach: Option<pty::Start>, mode_from: Option<luna_window::dto::ModeSource>,
@@ -257,7 +285,7 @@ pub fn dispatch_as(cmd: &str, args: Value, asker: Option<crate::agents::Window>,
             call!(res args, pty::resize_session, id: String, cols: u16, rows: u16, pixel_width: Option<u16>, pixel_height: Option<u16>,
                 reattach: Option<[u64; 2]>)
         }
-        "kill_session" => call!(wait res args, pty::kill_session, id: String),
+        "kill_session" => call!(wait res args, pty::kill_session; guest_ui, id: String),
         "kill_orphan" => call!(wait res args, pty::kill_orphan, id: String, start: pty::Start),
         "orphan_live" => call!(ok args, pty::orphan_live, id: String, start: pty::Start),
         "delete_session" => call!(wait res args, pty::delete_session, id: String),
@@ -372,8 +400,23 @@ pub fn dispatch_as(cmd: &str, args: Value, asker: Option<crate::agents::Window>,
         "create_account" => call!(res args, accounts::create_account, provider: Provider, name: String),
         "account_identity" => call!(res args, accounts::account_identity, provider: Provider, name: String),
         "edit_account_identity" => call!(res args, account_settings::edit_account_identity, provider: Provider, name: String),
+        "account_selectors" => call!(res args, crate::library::account_selectors, provider: Provider, name: String, to: String),
+        "move_account_selectors" => {
+            call!(res args, crate::library::move_account_selectors, provider: Provider, name: String, to: String, revision: String)
+        }
         "rename_account" => {
-            call!(res args, accounts::rename_account, provider: Provider, name: String, to: String, path: AbsPath, id: String)
+            let a = call!(@args args, provider: Provider, name: String, to: String, path: AbsPath, id: String,
+                selectors: Option<crate::library::SelectorChoice>);
+            let path: String = a.path.arg();
+            match accounts::rename_account(a.provider, a.name, a.to, path.clone(), a.id.clone(), a.selectors) {
+                Ok(account) => answer(account),
+                // Only an explicit refusal with the original identity still
+                // in place is distinguishable from a lost guest reply.
+                Err(why) if guest_ui.is_some() && accounts::still_the_account(&path, &a.id).is_ok() => {
+                    Ok(serde_json::json!({"refused":why}))
+                }
+                Err(why) => Err(why),
+            }
         }
         "read_account_config" => {
             let a = call!(@args args, provider: Provider, name: String, account_id: String);
@@ -816,6 +859,18 @@ mod tests {
             let why = ["not a usable path", "account folder", "Documents directory"];
             assert!(err.starts_with("bad arguments") && why.iter().any(|w| err.contains(w)), "{cmd}: {err}");
         }
+    }
+
+    #[test]
+    fn selector_commands_validate_names_and_answers_before_changing_settings() {
+        for cmd in ["account_selectors", "move_account_selectors"] {
+            assert!(matches!(lane(cmd), Some(Lane::Call)));
+            let args = json!({"provider":"codex","name":"bad/path","to":"work","revision":"old"});
+            assert!(dispatch(cmd, args).unwrap_err().contains("invalid characters"));
+        }
+        let args = json!({"provider":"codex","name":"work","to":"new","id":"id","path":std::env::current_dir().unwrap(),
+            "selectors":{"revision":"test","moveShared":true,"extra":1}});
+        assert!(dispatch("rename_account", args).unwrap_err().contains("bad arguments"));
     }
 
     #[test]

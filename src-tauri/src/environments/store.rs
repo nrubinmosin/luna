@@ -3,7 +3,7 @@ use crate::held::Dir;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) const DIRECTORY: &str = "docker-environments";
 const REGISTRY: &str = "registry.json";
@@ -11,11 +11,26 @@ const LOCK: &str = "registry.lock";
 const MAX: u64 = 1 << 20;
 // Older journals could have recorded IDs recovered by name. Do not trust
 // those receipts under the create-output-only rule.
-const SCHEMA: u32 = 3;
+const SCHEMA: u32 = 5;
+const NEWER: &str = "This Docker environment registry needs a newer version of Luna.";
+
+// An additive field must survive another build's checkpoint. Sorted keys
+// also keep the serialized receipt stable across independent reads.
+pub(super) type Extra = std::collections::BTreeMap<String, serde_json::Value>;
+
+// Keep pre-control receipts readable by the strict schema-5 decoder.
+// A receipt requiring control must still fail closed on that build.
+pub(super) fn no_seed(version: &u16) -> bool {
+    *version == 0
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<Migration>,
+    // Missing only on the original raw-engine layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar: Option<Sidecar>,
     pub record: EnvironmentRecord,
     pub image_id: String,
     pub core_hash: String,
@@ -26,6 +41,10 @@ pub(super) struct Entry {
     pub ready: bool,
     #[serde(default)]
     pub maintenance: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub control: bool,
+    #[serde(default, skip_serializing_if = "no_seed")]
+    pub seed_version: u16,
     pub recovery: bool,
     // Schema 3 also has entries that predate recording why creation stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -38,13 +57,16 @@ pub(super) struct Entry {
     pub update: Option<super::update::Journal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal: Option<Removal>,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Removal {
     pub nonce: String,
     pub phase: RemovalPhase,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -55,6 +77,8 @@ pub(super) enum RemovalPhase {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub(super) enum RecoveryReason {
+    MissingUpdateOriginal,
+    MissingSidecarReceipt,
     MissingVolumeReceipt,
     MissingSeedReceipt,
     MissingContainerReceipt,
@@ -63,8 +87,154 @@ pub(super) enum RecoveryReason {
     ReplacedVolume,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Sidecar {
+    pub version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_created: Option<String>,
+    // Creation stamps for bin, state and socket, in that order.
+    pub volumes: Vec<String>,
+    pub network: Option<String>,
+    pub process: Option<Process>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Process {
+    pub id: String,
+    pub installer: bool,
+    pub image: String,
+    pub hash: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) enum Migration {
+    Retiring,
+    Archive,
+    CopyFrom { id: super::EnvironmentId, stamp: String },
+}
+
+impl Sidecar {
+    pub fn new() -> Option<Self> {
+        #[cfg(luna_test)]
+        if std::env::var("LUNA_TEST_LEGACY_LAYOUT").as_deref() == Ok("1") {
+            return None;
+        }
+        Some(Self {
+            version: if super::image::layout_enabled() { 2 } else { 1 },
+            work_created: None,
+            volumes: vec![],
+            network: None,
+            process: None,
+        })
+    }
+
+    fn valid(&self, e: &Entry) -> bool {
+        (match self.version {
+            1 => self.work_created.is_none(),
+            2 => self.work_created.as_ref().map_or(e.seed_id.is_none(), |stamp| !stamp.is_empty() && e.volume_created.is_some()),
+            _ => false,
+        }) && self.volumes.len() <= 3
+            && self.volumes.iter().all(|stamp| !stamp.is_empty())
+            && (self.volumes.is_empty() || e.seeded)
+            && self.network.as_ref().is_none_or(|id| self.volumes.len() == 3 && hex(id, 64))
+            && (e.record.container_id.is_none() || self.network.is_some())
+            && self.process.as_ref().is_none_or(|p| {
+                e.record.container_id.is_some()
+                    && hex(&p.id, 64)
+                    && digest(&p.image)
+                    && hex(&p.hash, 64)
+                    && (p.image == e.image_id || e.update.as_ref().is_some_and(|j| j.image_id == p.image))
+                    && Some(&p.id) != e.record.container_id.as_ref()
+                    && Some(&p.id) != e.seed_id.as_ref()
+                    && e.update.as_ref().and_then(|j| j.candidate.as_ref()) != Some(&p.id)
+            })
+    }
+}
+
 impl Entry {
+    pub fn layout2(&self) -> bool {
+        self.sidecar.as_ref().is_some_and(|s| s.version == 2)
+    }
+    pub fn archive(&self) -> bool {
+        matches!(self.migration, Some(Migration::Archive))
+    }
+    pub fn retiring(&self) -> bool {
+        matches!(self.migration, Some(Migration::Retiring))
+    }
+    pub fn source(&self) -> Option<(&super::EnvironmentId, &str)> {
+        match &self.migration {
+            Some(Migration::CopyFrom { id, stamp }) => Some((id, stamp)),
+            _ => None,
+        }
+    }
+    pub fn require_current(&self) -> Result<(), String> {
+        self.require_layout(super::image::layout_enabled())
+    }
+    pub fn require_layout(&self, enabled: bool) -> Result<(), String> {
+        if enabled && !self.layout2() && !self.ready {
+            return Err("Creation stopped before the layout change. Remove this entry and create it again.".into());
+        }
+        if self.archive() || self.retiring() || (enabled && !self.layout2()) {
+            return Err("Recreate to continue. Legacy Docker environments cannot start or attach.".into());
+        }
+        Ok(())
+    }
+    fn valid_layout(&self, entries: &[Entry]) -> bool {
+        let r = &self.record;
+        if r.volume != if self.layout2() { r.name.versioned("luna") } else { r.name.volume() } {
+            return false;
+        }
+        match &self.migration {
+            Some(Migration::Archive | Migration::Retiring) => {
+                !self.layout2() && self.ready && self.update.is_none() && (!self.recovery || self.missing_receipt())
+            }
+            Some(Migration::CopyFrom { id, stamp }) => {
+                self.layout2()
+                    && !self.seed_removed
+                    && !stamp.is_empty()
+                    && entries.iter().any(|e| {
+                        e.archive()
+                            && e.record.id == *id
+                            && e.record.name == r.name
+                            && e.record.engine_id == r.engine_id
+                            && e.volume_created.as_ref() == Some(stamp)
+                            && e.removal.is_none()
+                    })
+            }
+            None => true,
+        }
+    }
+
+    pub fn lost_candidate(&self) -> bool {
+        self.recovery_reason == Some(RecoveryReason::NameConflict)
+            && self.update.as_ref().is_some_and(|j| j.phase == super::update::Phase::Creating && j.candidate.is_none())
+    }
+
+    pub fn retry_copy_create(&self) -> bool {
+        self.failed_copy()
+            && matches!(
+                self.recovery_reason,
+                Some(RecoveryReason::NameConflict | RecoveryReason::MissingContainerReceipt | RecoveryReason::MissingSeedReceipt)
+            )
+    }
+
+    pub fn failed_copy(&self) -> bool {
+        self.source().is_some() && self.recovery && self.recovery_reason.is_some()
+    }
+
     pub fn missing_receipt(&self) -> bool {
+        if self.recovery_reason == Some(RecoveryReason::MissingUpdateOriginal) {
+            return self.recovery && self.update.as_ref().is_some_and(|j| !j.phase.verified() && j.candidate.is_some());
+        }
+        if self.lost_candidate() || self.failed_copy() {
+            return true;
+        }
+        if self.recovery_reason == Some(RecoveryReason::MissingSidecarReceipt) {
+            return self.recovery && self.sidecar.is_some();
+        }
         self.recovery
             && !self.ready
             && self.record.container_id.is_none()
@@ -81,19 +251,32 @@ impl Entry {
 pub(super) struct Store {
     pub(super) dir: Dir,
     _lock: StoreLock,
+    root: PathBuf,
     pub entries: Vec<Entry>,
+    extra: Extra,
 }
 
 pub(super) struct StoreLock(File);
 
 impl StoreLock {
     fn take(path: &Path) -> Result<Self, String> {
+        Self::acquire(path, false, 0)
+    }
+
+    fn acquire(path: &Path, shared: bool, wait_ms: u64) -> Result<Self, String> {
         let lock = crate::secret::open_private(path).map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => "another Docker environment operation is in progress".into(),
-            std::fs::TryLockError::Error(e) => e.to_string(),
-        })?;
-        Ok(Self(lock))
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        loop {
+            let result = if shared { lock.try_lock_shared() } else { lock.try_lock() };
+            match result {
+                Ok(()) => return Ok(Self(lock)),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err("another Docker environment operation is in progress".into()),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
+            }
+        }
     }
 }
 
@@ -107,11 +290,30 @@ impl Drop for StoreLock {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Registry {
     schema: u32,
     flavor: String,
     entries: Vec<Entry>,
+    #[serde(flatten)]
+    extra: Extra,
+}
+
+enum Loaded {
+    Current(Registry),
+    Newer,
+}
+
+impl Loaded {
+    fn empty() -> Self {
+        Self::Current(Registry { schema: SCHEMA, flavor: FLAVOR.into(), entries: Vec::new(), extra: Extra::new() })
+    }
+
+    fn current(self) -> Result<Registry, String> {
+        match self {
+            Self::Current(registry) => Ok(registry),
+            Self::Newer => Err(NEWER.into()),
+        }
+    }
 }
 
 impl Store {
@@ -119,8 +321,22 @@ impl Store {
     /// whole files into place, so an attach holding the lock cannot hide
     /// either the selected target or the route back to This PC.
     pub fn snapshot(root: &Path) -> Result<Vec<Entry>, String> {
+        Ok(Self::read(root)?.current()?.entries)
+    }
+
+    // Only the compatible core can observe a newer registry. Let it
+    // replace us. Missing or corrupt evidence within our schema still
+    // holds automatic shutdown.
+    pub fn monitored(root: &Path) -> Result<Option<Vec<Entry>>, String> {
+        match Self::read(root)? {
+            Loaded::Current(registry) => Ok(Some(registry.entries)),
+            Loaded::Newer => Ok(None),
+        }
+    }
+
+    fn read(root: &Path) -> Result<Loaded, String> {
         let root = Dir::open_itself(root).map_err(|e| e.to_string())?;
-        let Some(dir) = root.read_child(DIRECTORY).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
+        let Some(dir) = root.read_child(DIRECTORY).map_err(|e| e.to_string())? else { return Ok(Loaded::empty()) };
         Self::load(&dir)
     }
 
@@ -129,33 +345,76 @@ impl Store {
         let path = root.join(DIRECTORY);
         crate::secret::private_dir(&path).map_err(|e| e.to_string())?;
         let dir = Dir::open_itself(&path).map_err(|e| e.to_string())?;
-        // Never block the window on another process's pull or provisioning.
-        let lock = StoreLock::take(&path.join(LOCK))?;
-        let entries = Self::load(&dir)?;
+        // Only short registry transactions wait for another commit.
+        // Never wait on a target lock while holding registry.lock.
+        let lock = StoreLock::acquire(&path.join(LOCK), false, 300)?;
+        let Registry { entries, extra, .. } = Self::load(&dir)?.current()?;
         // Only this registry's interrupted writes, and only while locked.
         dir.sweep_temps(REGISTRY).map_err(|e| e.to_string())?;
-        Ok(Self { dir, _lock: lock, entries })
+        Ok(Self { dir, _lock: lock, root: root.into(), entries, extra })
     }
 
     pub(super) fn maintenance(root: &Path, id: &super::EnvironmentId) -> Result<StoreLock, String> {
         StoreLock::take(&root.join(DIRECTORY).join(format!("maintenance-{}.lock", id.as_str())))
     }
 
-    fn load(dir: &Dir) -> Result<Vec<Entry>, String> {
-        let Some(file) = dir.open_file(REGISTRY).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
+    /// An observer never waits for foreground work. A foreground owner
+    /// waits only for the inspection already in the guest, without
+    /// holding the registry or letting a second observer cut in line.
+    pub(super) fn observing(root: &Path, id: &super::EnvironmentId) -> Result<StoreLock, String> {
+        // Serialize the nonblocking ownership check with Target::claim.
+        // Never hold maintenance when a foreground actor can try to claim.
+        let _registry = Store::open(root)?;
+        let inspection = Self::inspection(root, id, false)?;
+        drop(Self::maintenance(root, id)?);
+        Ok(inspection)
+    }
+
+    fn inspection(root: &Path, id: &super::EnvironmentId, foreground: bool) -> Result<StoreLock, String> {
+        StoreLock::acquire(&root.join(DIRECTORY).join(format!("inspect-{}.lock", id.as_str())), false, if foreground { 5000 } else { 0 })
+    }
+
+    /// A retry shares only the final launch gate. Maintenance closes it
+    /// after taking the target lock and before inspecting the PID namespace.
+    pub(super) fn relay_gate(root: &Path, id: &super::EnvironmentId, shared: bool) -> Result<StoreLock, String> {
+        StoreLock::acquire(&root.join(DIRECTORY).join(format!("relay-{}.lock", id.as_str())), shared, if shared { 0 } else { 3000 })
+    }
+
+    // A pull or swap must not hold registry.lock. Only advancing the
+    // signed image floor conflicts with creates, which can run together.
+    pub(super) fn image_lock(&self, shared: bool) -> Result<StoreLock, String> {
+        StoreLock::acquire(&self.root.join(DIRECTORY).join("image-floor.lock"), shared, 0)
+    }
+
+    fn load(dir: &Dir) -> Result<Loaded, String> {
+        let Some(file) = dir.open_file(REGISTRY).map_err(|e| e.to_string())? else { return Ok(Loaded::empty()) };
         crate::secret::private_file(&file).map_err(|e| e.to_string())??;
         let mut bytes = Vec::new();
         file.take(MAX + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX {
             return Err("Docker environment registry exceeds its size limit".into());
         }
-        let registry: Registry = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        if registry.schema != SCHEMA || registry.flavor != FLAVOR {
+        // A future schema may also change the shape of entries or
+        // introduce unknown enum variants. Read the header independently.
+        #[derive(Deserialize)]
+        struct Header {
+            schema: u32,
+            flavor: String,
+        }
+        let header: Header = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if header.flavor == FLAVOR && header.schema > SCHEMA {
+            return Ok(Loaded::Newer);
+        }
+        if !matches!(header.schema, 3..=SCHEMA) || header.flavor != FLAVOR {
             return Err("wrong Docker environment registry schema or build flavor".into());
         }
+        let registry: Registry = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         for (i, entry) in registry.entries.iter().enumerate() {
             let r = &entry.record;
-            if r.volume != r.name.volume()
+            if (header.schema == 3 && entry.sidecar.is_some())
+                || (header.schema < SCHEMA && (entry.migration.is_some() || entry.layout2()))
+                || entry.sidecar.as_ref().is_some_and(|s| !s.valid(entry))
+                || !entry.valid_layout(&registry.entries)
                 || !digest(&r.image_digest)
                 || (!cfg!(luna_test) && r.image_version == 0)
                 || !digest(&entry.image_id)
@@ -170,7 +429,7 @@ impl Store {
                 || (entry.recovery_reason.is_some() && !entry.recovery)
                 || entry.removal.as_ref().is_some_and(|j| {
                     entry.update.is_some()
-                        || entry.recovery
+                        || (entry.recovery && !entry.missing_receipt())
                         || !hex(&j.nonce, 32)
                         || entry.volume_created.as_ref().is_none_or(String::is_empty)
                         || (j.phase == RemovalPhase::RemovingContainers && entry.seed_id.is_none())
@@ -182,17 +441,24 @@ impl Store {
                         || entry.slot.as_ref() == Some(&update.nonce)
                         || (update.candidate.is_some() && update.candidate == r.container_id)
                 })
-                || registry.entries[..i].iter().any(|e| e.record.id == r.id || e.record.name == r.name)
+                || registry.entries[..i].iter().any(|e| {
+                    e.record.id == r.id || e.record.volume == r.volume || (e.record.name == r.name && !e.archive() && !entry.archive())
+                })
             {
                 return Err("invalid Docker environment registry entry".into());
             }
         }
-        Ok(registry.entries)
+        Ok(Loaded::Current(registry))
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let bytes = serde_json::to_vec(&Registry { schema: SCHEMA, flavor: FLAVOR.into(), entries: self.entries.clone() })
-            .map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(&Registry {
+            schema: SCHEMA,
+            flavor: FLAVOR.into(),
+            entries: self.entries.clone(),
+            extra: self.extra.clone(),
+        })
+        .map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX {
             return Err("Docker environment registry is full".into());
         }
@@ -219,9 +485,292 @@ impl Store {
     }
 }
 
+/// Long operations keep just one receipt and its maintenance lock. Each
+/// checkpoint reloads the latest registry and edits only that receipt.
+/// A stale writer must never restore a deleted row or undo a sibling's work.
+pub(super) struct Target {
+    pub(super) root: PathBuf,
+    _maintenance: StoreLock,
+    committed: Vec<u8>,
+    pub entry: Entry,
+}
+
+impl Target {
+    pub fn open(root: &Path, id: &super::EnvironmentId) -> Result<Self, String> {
+        let target = Self::claim(root, id)?;
+        drop(Store::inspection(root, id, true)?);
+        Ok(target)
+    }
+
+    fn claim(root: &Path, id: &super::EnvironmentId) -> Result<Self, String> {
+        let store = Store::open(root)?;
+        let entry = store.entries.iter().find(|e| e.record.id == *id).ok_or("Unknown Docker environment")?;
+        Self::lock(root, entry.clone())
+    }
+
+    pub fn insert(root: &Path, entry: Entry) -> Result<Self, String> {
+        let mut store = Store::open(root)?;
+        if store.entries.iter().any(|e| {
+            (e.record.name == entry.record.name && !e.archive()) || e.record.volume == entry.record.volume || e.record.id == entry.record.id
+        }) {
+            return Err("The environment was already registered. Check Settings again.".into());
+        }
+        let target = Self::lock(root, entry)?;
+        store.entries.push(target.entry.clone());
+        store.save()?;
+        Ok(target)
+    }
+
+    fn lock(root: &Path, entry: Entry) -> Result<Self, String> {
+        let maintenance = Store::maintenance(root, &entry.record.id)?;
+        let committed = serde_json::to_vec(&entry).map_err(|e| e.to_string())?;
+        Ok(Self { root: root.into(), _maintenance: maintenance, committed, entry })
+    }
+
+    fn current(&self) -> Result<(Store, usize), String> {
+        let store = Store::open(&self.root)?;
+        let i = store.entries.iter().position(|e| e.record.id == self.entry.record.id).ok_or("The environment disappeared")?;
+        if serde_json::to_vec(&store.entries[i]).map_err(|e| e.to_string())? != self.committed {
+            return Err("The environment changed during maintenance.".into());
+        }
+        Ok((store, i))
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        // Never publish a dangling candidate image to the shared registry,
+        // even if a future maintenance path forgets to retire its proxy.
+        if self.entry.sidecar.as_ref().is_some_and(|s| !s.valid(&self.entry)) {
+            return Err("The sidecar receipt does not match this environment.".into());
+        }
+        let (mut store, i) = self.current()?;
+        store.entries[i] = self.entry.clone();
+        store.save()?;
+        self.committed = serde_json::to_vec(&self.entry).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // A single registry rename archives the old ID and claims the name
+    // for the replacement. No scan can see two active copies.
+    pub fn replace(self, mut next: Entry) -> Result<Self, String> {
+        let (mut store, i) = self.current()?;
+        if !(self.entry.retiring() || self.entry.archive())
+            || next.record.engine_id != self.entry.record.engine_id
+            || next.record.name != self.entry.record.name
+            || !next.layout2()
+            || store.entries.iter().any(|e| {
+                e.record.id == next.record.id
+                    || e.record.volume == next.record.volume
+                    || (!e.archive() && e.record.id != self.entry.record.id && e.record.name == next.record.name)
+            })
+        {
+            return Err("Invalid replacement receipt".into());
+        }
+        next.migration = Some(Migration::CopyFrom {
+            id: self.entry.record.id.clone(),
+            stamp: self.entry.volume_created.clone().ok_or("Missing source stamp")?,
+        });
+        store.entries[i].migration = Some(Migration::Archive);
+        let target = Self::lock(&self.root, next)?;
+        store.entries.push(target.entry.clone());
+        store.save()?;
+        Ok(target)
+    }
+
+    pub fn remove(self) -> Result<(), String> {
+        let (mut store, i) = self.current()?;
+        if store.entries.iter().any(|e| e.source().is_some_and(|(id, _)| id == &self.entry.record.id)) {
+            return Err("The replacement still needs its source archive.".into());
+        }
+        store.entries.remove(i);
+        store.save()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_receipts_omit_new_fields_and_checkpoints_keep_extensions() {
+        let mut entry = super::super::driver::test_creation_entry("a");
+        entry.control = false;
+        entry.seed_version = 0;
+        entry.record.container_id = Some("d".repeat(64));
+        entry.volume_created = Some("then".into());
+        entry.seed_id = Some("e".repeat(64));
+        entry.seeded = true;
+        entry.seed_removed = true;
+        entry.ready = true;
+        entry.update = Some(super::super::update::Journal {
+            phase: super::super::update::Phase::Planned,
+            was_running: true,
+            nonce: "f".repeat(32),
+            image_id: entry.image_id.clone(),
+            digest: entry.record.image_digest.clone(),
+            version: 1,
+            core_hash: entry.core_hash.clone(),
+            candidate: None,
+            control: false,
+            seed_version: 0,
+            extra: Extra::new(),
+        });
+        let id = entry.record.id.clone();
+        let mut other = super::super::driver::test_creation_entry("b");
+        other.volume_created = Some("then".into());
+        other.removal = Some(Removal { nonce: "a".repeat(32), phase: RemovalPhase::RemovingVolume, extra: Extra::new() });
+        let mut doc =
+            serde_json::to_value(Registry { schema: SCHEMA, flavor: FLAVOR.into(), entries: vec![entry, other], extra: Extra::new() })
+                .unwrap();
+        let row = &mut doc["entries"][0];
+        for field in ["control", "seed_version"] {
+            assert!(row.get(field).is_none());
+            assert!(row["update"].get(field).is_none());
+        }
+        row["future"] = serde_json::json!({"flag":false, "parts":[1, null]});
+        row["record"]["future"] = "value".into();
+        row["update"]["future"] = 42.into();
+        doc["entries"][1]["removal"]["future"] = true.into();
+        doc["future"] = serde_json::json!([{}, 2]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        Store::open(root).unwrap().replace(REGISTRY, &serde_json::to_vec(&doc).unwrap()).unwrap();
+        let mut target = Target::open(root, &id).unwrap();
+        assert_eq!(target.entry.seed_version, 0);
+        let update = target.entry.update.as_mut().unwrap();
+        assert_eq!(update.seed_version, 0);
+        update.was_running = false;
+        target.save().unwrap();
+        doc["entries"][0]["update"]["was_running"] = false.into();
+        let saved = std::fs::read(root.join(DIRECTORY).join(REGISTRY)).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&saved).unwrap(), doc);
+    }
+
+    #[test]
+    fn schema_three_raw_receipts_upgrade_before_any_sidecar_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = Store::open(root).unwrap();
+        let mut entry = super::super::driver::test_creation_entry("work");
+        let encode = |e: &Entry| serde_json::to_vec(&serde_json::json!({"schema":3,"flavor":FLAVOR,"entries":[e]})).unwrap();
+        store.replace(REGISTRY, &encode(&entry)).unwrap();
+        drop(store);
+        let mut store = Store::open(root).unwrap();
+        assert!(store.entries[0].sidecar.is_none());
+        entry.sidecar = Some(Sidecar { version: 1, network: None, work_created: None, volumes: vec![], process: None });
+        store.replace(REGISTRY, &encode(&entry)).unwrap();
+        assert!(Store::snapshot(root).is_err());
+        let four = |e: &Entry| serde_json::to_vec(&serde_json::json!({"schema":4,"flavor":FLAVOR,"entries":[e]})).unwrap();
+        store.replace(REGISTRY, &four(&entry)).unwrap();
+        assert!(Store::snapshot(root).unwrap()[0].require_layout(true).is_err());
+        let mut split = entry.clone();
+        split.sidecar.as_mut().unwrap().version = 2;
+        split.record.volume = split.record.name.versioned("luna");
+        store.replace(REGISTRY, &four(&split)).unwrap();
+        assert!(Store::snapshot(root).is_err());
+        store.entries[0] = entry;
+        store.save().unwrap();
+        let bytes = store.dir.open_file(REGISTRY).unwrap().unwrap();
+        let doc: serde_json::Value = serde_json::from_reader(bytes).unwrap();
+        assert_eq!(doc["schema"], SCHEMA);
+        assert!(Store::snapshot(root).unwrap()[0].sidecar.is_some());
+    }
+
+    #[test]
+    fn only_a_newer_same_flavor_registry_can_defer_observation_to_a_newer_core() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = Store::open(root).unwrap();
+        let write = |schema, flavor| {
+            let bytes = serde_json::to_vec(&serde_json::json!({"schema":schema,"flavor":flavor,"entries":{"newShape":true}})).unwrap();
+            store.replace(REGISTRY, &bytes).unwrap();
+        };
+        write(SCHEMA, FLAVOR);
+        assert!(Store::monitored(root).is_err());
+        write(SCHEMA + 1, "other");
+        assert!(Store::monitored(root).is_err());
+        write(SCHEMA + 1, FLAVOR);
+        drop(store);
+        assert_eq!(Store::snapshot(root).unwrap_err(), NEWER);
+        assert_eq!(Store::open(root).err().unwrap(), NEWER);
+        assert!(Store::monitored(root).unwrap().is_none());
+    }
+
+    #[test]
+    fn checkpoints_merge_across_targets_even_after_a_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a = Target::insert(root, super::super::driver::test_creation_entry("a")).unwrap();
+        let mut b = Target::insert(root, super::super::driver::test_creation_entry("b")).unwrap();
+        assert!(Target::open(root, &a.entry.record.id).is_err());
+        assert!(Target::insert(root, super::super::driver::test_creation_entry("a")).is_err());
+        a.remove().unwrap();
+        b.entry.volume_created = Some("time".into());
+        b.save().unwrap();
+        let snapshot = Store::snapshot(root).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].record.id, b.entry.record.id);
+        assert_eq!(snapshot[0].volume_created.as_deref(), Some("time"));
+    }
+
+    #[test]
+    fn foreground_waits_for_observation_without_holding_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let id = Target::insert(root, super::super::driver::test_creation_entry("a")).unwrap().entry.record.id;
+        let active = Store::observing(root, &id).unwrap();
+        let target = Target::claim(root, &id).unwrap();
+        assert!(Store::observing(root, &id).is_err());
+        std::thread::scope(|scope| {
+            let preparing = scope.spawn(|| Store::inspection(root, &id, true));
+            assert!(Store::open(root).is_ok());
+            assert!(!preparing.is_finished());
+            drop(active);
+            assert!(preparing.join().unwrap().is_ok());
+            assert!(Store::observing(root, &id).is_err());
+            drop(target);
+            assert!(Store::observing(root, &id).is_ok());
+        });
+    }
+
+    #[test]
+    fn maintenance_closes_only_its_own_relay_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a = Target::insert(root, super::super::driver::test_creation_entry("a")).unwrap();
+        let b = Target::insert(root, super::super::driver::test_creation_entry("b")).unwrap();
+        let gate = Store::relay_gate(root, &a.entry.record.id, false).unwrap();
+        assert!(Store::relay_gate(root, &a.entry.record.id, true).is_err());
+        assert!(Store::relay_gate(root, &b.entry.record.id, true).is_ok());
+        drop(gate);
+        let _ui = Store::relay_gate(root, &a.entry.record.id, true).unwrap();
+        assert!(Store::relay_gate(root, &a.entry.record.id, true).is_ok());
+    }
+
+    #[test]
+    fn changed_receipt_is_never_overwritten_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = Target::insert(dir.path(), super::super::driver::test_creation_entry("work")).unwrap();
+        let mut other = Store::open(dir.path()).unwrap();
+        other.entries[0].core_hash = "e".repeat(64);
+        other.save().unwrap();
+        drop(other);
+        assert!(target.save().is_err());
+        assert!(target.remove().is_err());
+        assert_eq!(Store::snapshot(dir.path()).unwrap()[0].core_hash, "e".repeat(64));
+    }
+
+    #[test]
+    fn concurrent_creates_pin_the_floor_without_holding_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Store::open(dir.path()).unwrap().image_lock(true).unwrap();
+        let second = Store::open(dir.path()).unwrap().image_lock(true).unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.image_lock(false).is_err());
+        drop(first);
+        assert!(store.image_lock(false).is_err());
+        drop(second);
+        assert!(store.image_lock(false).is_ok());
+    }
 
     #[test]
     fn settings_can_read_the_committed_registry_while_attach_holds_the_lock() {
@@ -229,9 +778,11 @@ mod tests {
         assert!(Store::snapshot(root.path()).unwrap().is_empty());
         let mut writer = Store::open(root.path()).unwrap();
         let name = super::super::EnvironmentName::try_from("work".to_owned()).unwrap();
-        let id = super::super::EnvironmentId::fresh();
+        let id = super::super::fresh_id();
         let digest = format!("sha256:{}", "a".repeat(64));
         writer.entries.push(Entry {
+            migration: None,
+            sidecar: None,
             record: EnvironmentRecord {
                 id: id.clone(),
                 volume: name.volume(),
@@ -239,6 +790,7 @@ mod tests {
                 engine_id: "engine".into(),
                 image_digest: digest.clone(),
                 image_version: 1,
+                extra: Extra::new(),
                 container_id: None,
             },
             image_id: digest,
@@ -253,6 +805,9 @@ mod tests {
             slot: None,
             named_core: false,
             maintenance: 0,
+            control: false,
+            seed_version: 0,
+            extra: Extra::new(),
             update: None,
             removal: None,
         });
@@ -267,7 +822,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
         let mut file = store.dir.create_new(REGISTRY, true).unwrap();
-        serde_json::to_writer(&mut file, &Registry { schema: 2, flavor: FLAVOR.into(), entries: Vec::new() }).unwrap();
+        serde_json::to_writer(&mut file, &Registry { schema: 2, flavor: FLAVOR.into(), entries: Vec::new(), extra: Extra::new() }).unwrap();
         drop(file);
         drop(store);
         assert_eq!(Store::open(root.path()).err().unwrap(), "wrong Docker environment registry schema or build flavor");

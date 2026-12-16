@@ -21,7 +21,7 @@ Use-BuildLock {
     $image = Build-Image luna-linuxcheck linux-check.Dockerfile
     # Why the crate is rebuilt each time: Invoke-LinuxCargo.
     Invoke-LinuxCargo 'linux check' $build $image @"
-cargo clean --locked -p luna -p luna-window
+cargo clean --locked -p luna -p luna-window -p luna-docker-proxy
 cargo test --locked --workspace --lib --bins --tests $Filter
 "@
 }

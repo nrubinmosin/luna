@@ -11,7 +11,7 @@ use luna_window::desktop::{
     event, Clip, CoreId, LocalPending, Notice, Offer, OnDisplay, Parent, Pending, Pick, PickKind, Placement, Rect, Screen, UpdateCheck,
     CORE_CHANGED,
 };
-use luna_window::{Mailbox, Request};
+use luna_window::{Host, Mailbox, Request};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -225,7 +225,9 @@ fn leave_by(way: Way) {
     }
     if !request(Request::Quit) {
         if let Some((way, leaving)) = take_way() {
-            finish(way, leaving);
+            let guests = super::environments::close_guests();
+            let _ = super::environments::flush_workspaces(super::QUIT_FLUSH);
+            finish(way, leaving, guests);
         }
         crate::lifecycle::end_process();
     }
@@ -235,14 +237,14 @@ fn leave_by(way: Way) {
 /// (or there is no window): the run marked as ended on purpose, then the
 /// core shut down (Quit) or the new window started (Restart window). As the
 /// Windows session ends neither: the core and the window go with it.
-pub(super) fn finish(way: Way, leaving: crate::lifecycle::Leaving) {
+pub(super) fn finish(way: Way, leaving: crate::lifecycle::Leaving, guests: Vec<crate::environments::EnvironmentId>) {
     leaving.go();
     let ending = crate::sysmenu::session_ending();
     match way {
         Way::Quit => {
             crate::lifecycle::exiting(crate::lifecycle::QUIT_REASON);
-            if !ending && super::environments::native_selected() {
-                crate::corelink::shut_down();
+            if !ending && !crate::corelink::quit_all(guests) {
+                crate::log::warn("core", "Quit was not confirmed by This PC.");
             }
         }
         Way::Restart(exe) => {
@@ -293,7 +295,7 @@ pub(super) fn restart_window(_: Value) -> Result<Value, String> {
 /// The tray's Quit: the window, once its chat list is written, then the core
 /// and its sessions. The core goes after the window, not before: a window
 /// that could not write its list stays, and stays with its core.
-fn quit() {
+pub(super) fn quit() {
     leave_by(Way::Quit);
 }
 
@@ -346,21 +348,28 @@ impl luna_window::Desktop for NativeHost {
     }
 
     fn notify(&self, n: Notice) -> Result<(), String> {
-        if self.guest.is_some() || self.check_current().is_err() {
+        if self.guest.is_some() || self.check_current().is_err() || !super::environments::notification_current(&n.origin) {
             return Ok(());
         }
         let notice = notify::Notice {
             title: n.title,
             body: n.body,
-            click: luna_window::desktop::ToastClick { generation: self.generation, chat_id: n.chat_id },
+            click: luna_window::desktop::ToastClick { origin: n.origin, chat_id: n.chat_id },
             sound: n.sound,
         };
         // Elsewhere the call stays as it was: macOS wants its notifications
         // from the main run loop, and the re-entry seen is Windows COM's.
         #[cfg(windows)]
         {
-            let generation = self.generation;
-            queue_toast(move || if super::environments::current(generation) { notify::show(notice) } else { Ok(()) })
+            let origin = notice.click.origin.clone();
+            let desktop = self.binding();
+            queue_toast(move || {
+                if crate::corelink::native_binding() == desktop && super::environments::notification_current(&origin) {
+                    notify::show(notice)
+                } else {
+                    Ok(())
+                }
+            })
         }
         #[cfg(not(windows))]
         {
@@ -403,10 +412,11 @@ impl luna_window::Desktop for NativeHost {
             PickKind::Folder => Box::pin(dialog::folder_async(&ask, parent)),
             PickKind::File => Box::pin(dialog::file_async(&ask, parent)),
         };
-        let generation = self.generation;
+        let origin = self.binding();
+        let host = self.clone();
         Box::pin(async move {
             let result = picked.await;
-            if super::environments::current(generation) {
+            if host.attachment_current() && host.binding() == origin {
                 Ok(result)
             } else {
                 Err("the core attachment changed".into())

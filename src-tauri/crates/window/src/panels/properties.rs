@@ -313,6 +313,7 @@ impl PropertiesPanel {
 
     fn related(&self, key: &str, target: &RelatedSession, view: &Rows<'_>, p: &Palette) -> AnyElement {
         let id = target.id.clone();
+        let owner = self.models.clone();
         let title = format!("{} · {id}", target.title);
         div()
             .flex()
@@ -330,7 +331,7 @@ impl PropertiesPanel {
                     .small()
                     .flat()
                     .enabled(id != "[redacted]")
-                    .on_click(move |window, cx| super::open_properties(&id, window, cx))
+                    .on_click(move |window, cx| super::properties_from_pane(owner.clone(), &id, window, cx))
                     .render(p)
                     .tip(self.tips, p, vec![format!("Properties for {}", target.title).into()]),
             )
@@ -607,12 +608,20 @@ impl PropertiesPanel {
                             .render(p)
                             .into_any_element(),
                     )
+                } else if self.scope.session_paths().is_guest() {
+                    // A guest receipt cannot address the Library on This PC.
+                    None
                 } else {
                     selection.map(|sel| {
+                        let scope = self.scope.clone();
                         Button::new(action_id, "Open")
                             .small()
                             .flat()
-                            .on_click(move |window, cx| super::select_library_entry(sel.clone(), window, cx))
+                            .on_click(move |window, cx| {
+                                if scope.ensure_current().is_ok() {
+                                    super::select_library_entry(sel.clone(), window, cx);
+                                }
+                            })
                             .render(p)
                             .into_any_element()
                     })

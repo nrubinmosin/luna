@@ -58,6 +58,7 @@ pub fn said(link: &CoreState, was_up: bool) -> Option<Said> {
                 true,
             )
         }
+        LinkState::Stopped => (Tone::Waiting, "This environment is stopped. Use Start in the sidebar.".into(), false),
         LinkState::Down => {
             let why = link.error.as_ref().map(|e| format!(" ({e})")).unwrap_or_default();
             (
@@ -120,16 +121,17 @@ impl Render for Banner {
             let (tone, text) = match core.link().state {
                 LinkState::Up => return div().id("core-banner"),
                 LinkState::Starting => (Tone::Waiting, "Connecting to the environment's Luna core."),
-                LinkState::Mismatch => {
-                    (Tone::Decide, "The environment's Luna core is a different version or build. Its sessions were left running.")
-                }
-                _ => (Tone::Trouble, "The environment is unavailable. Use Settings to attach again or select This PC."),
+                LinkState::Stopped => (Tone::Waiting, "This environment is stopped. Use Start in the sidebar."),
+                LinkState::Mismatch => (Tone::Decide, "This environment needs Refresh. Finish its sessions before refreshing in Settings."),
+                _ => (Tone::Trouble, "The environment is unavailable. Check its connection in Settings."),
             };
+            let text = if tone == Tone::Trouble { core.link().error.as_deref().unwrap_or(text) } else { text };
             Said { tone, text: text.into(), restart: false }
         } else {
             let Some(said) = said(core.link(), core.was_up()) else { return div().id("core-banner") };
             said
         };
+        let text = crate::target_text(&self.models.host.binding().target, said.text, cx);
         let p = self.models.shell.read(cx).palette();
         let models = self.models.clone();
         let restart = (said.restart && !self.held).then(|| {
@@ -150,7 +152,7 @@ impl Render for Banner {
             .py(u(4.))
             .bg(crate::kit::bar(fill(&p, said.tone)))
             .text_color(p.on_status)
-            .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(SharedString::from(said.text)))
+            .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(SharedString::from(text)))
             .children(restart)
     }
 }

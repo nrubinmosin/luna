@@ -30,7 +30,7 @@ Two principles shape everything else:
 | Process | What it is | Lives in |
 | --- | --- | --- |
 | **Window** | `rm-luna.exe` (cargo's `luna`): the native GPUI window, its tray, desktop services and updater | `native.rs` and `crates/window/`; `lib.rs`, `corelink.rs`, `desktop/`, `sysmenu.rs`, `lifecycle.rs` |
-| **Core** | the same exe with `--core`, no window; on Windows started from a copy under `<data>/core/<fingerprint>/` | `coreproc.rs`, `corecmd.rs`, everything that runs sessions |
+| **Core** | the same exe with `--core`, no window; on Windows started from a copy under `<data>/core/<copy key>/` | `coreproc.rs`, `corecmd.rs`, everything that runs sessions |
 | **CLI children** | `claude` / `codex` in a pty, or `claude -p` / `codex app-server` per turn for background helpers | `pty/`, `background/` |
 | **Exit watcher** | `--watch-exit <pid>`: logs how the previous process ended | `lifecycle.rs` |
 | **Keeper** (off Windows) | `--keep-ties`: ends a dead core's helper jobs | `keeper/` |

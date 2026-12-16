@@ -66,11 +66,13 @@ fn mismatched_core_data_dir_cannot_nominate_a_fake_root() {
     assert_eq!(provisioned_accounts(&exe, &own).and_then(Scope::required).unwrap(), own.join("accounts"));
     #[cfg(windows)]
     {
-        let core = own.join("core").join(env!("LUNA_CORE_FP"));
+        let core = own.join("core").join(crate::ipc::copy_key());
         fs::create_dir_all(&core).unwrap();
         let copy = core.join("luna-core.exe");
         assert_eq!(provisioned_accounts(&copy, &own).and_then(Scope::required).unwrap(), own.join("accounts"));
         assert!(provisioned_accounts(&copy, &elsewhere).and_then(Scope::required).is_err());
+        let other = own.join("core").join("different-build").join("luna-core.exe");
+        assert!(provisioned_accounts(&other, &own).and_then(Scope::required).is_err());
     }
 }
 

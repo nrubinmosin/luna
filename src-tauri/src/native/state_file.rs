@@ -8,9 +8,10 @@
 //! - A file that is there and cannot be read (shared, denied) is no list:
 //!   the window is told (`readError`), imports nothing and writes nothing
 //!   over it, and asks again for Retry or on the next start.
-//! - A file that is no JSON, or of no shape this build knows, is put aside
-//!   under a name of its own (`chats.unreadable-<stamp>.json`) before the
-//!   window starts empty. One that reads but not all of it (another
+//! - If the JSON or list shape is invalid, an environment catalog stays
+//!   in place for Retry. This PC sets its list aside under a name of its
+//!   own (`chats.unreadable-<stamp>.json`) before starting empty.
+//!   One that reads but not all of it (another
 //!   version, a chat of a CLI this build does not know; luna_window's
 //!   `WindowState::read`) is copied as it was (`chats.kept-<stamp>.json`)
 //!   before the window, which reads what it can, writes over it.
@@ -127,14 +128,25 @@ fn fresh_name(dir: &Path, what: &str) -> PathBuf {
 /// list is to be imported. `codexBypassMoved` where the move's file is
 /// there, whatever the list says.
 pub(super) fn load(data: &Path, import: impl FnOnce() -> Result<Option<HashMap<String, String>>, String>) -> Value {
-    let mut answer = load_list(data, import);
+    load_for(data, import, false)
+}
+
+/// A guest catalog also owns the evidence for pruning the shared board.
+/// Leave unreadable input in place so every retry, including after a
+/// restart, fails closed until the catalog has been restored.
+pub(super) fn load_guest(data: &Path) -> Value {
+    load_for(data, || Ok(None), true)
+}
+
+fn load_for(data: &Path, import: impl FnOnce() -> Result<Option<HashMap<String, String>>, String>, guest: bool) -> Value {
+    let mut answer = load_list(data, import, guest);
     if answer.get("readError").is_none() && data.join(DIR).join(BYPASS_MOVED).exists() {
         answer["codexBypassMoved"] = true.into();
     }
     answer
 }
 
-fn load_list(data: &Path, import: impl FnOnce() -> Result<Option<HashMap<String, String>>, String>) -> Value {
+fn load_list(data: &Path, import: impl FnOnce() -> Result<Option<HashMap<String, String>>, String>, guest: bool) -> Value {
     let dir = data.join(DIR);
     let file = dir.join(FILE);
     let bytes = match read(&file) {
@@ -146,6 +158,9 @@ fn load_list(data: &Path, import: impl FnOnce() -> Result<Option<HashMap<String,
         Ok(v) if is_chat_list(&v) => v,
         read => {
             let why = read.map_or_else(|e| e.to_string(), |_| "it holds no chat list".into());
+            if guest {
+                return json!({ "readError": format!("{} does not read ({why}). Restore the file and retry.", file.display()) });
+            }
             let aside = fresh_name(&dir, "unreadable");
             return match std::fs::rename(&file, &aside) {
                 Ok(()) => {
@@ -373,6 +388,22 @@ mod tests {
         assert!(answer["readError"].is_string(), "{answer}");
         assert!(answer.get("saved").is_none());
         assert!(file(&data).is_dir(), "left as it was");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn unreadable_guest_catalog_stays_pending_until_restored() {
+        let data = scratch("guest-read");
+        for text in ["{not json", r#"{"bounds":{"x":0}}"#] {
+            write(&data, text).unwrap();
+            for _ in 0..2 {
+                let answer = load_guest(&data);
+                assert!(answer["readError"].is_string() && answer.get("saved").is_none());
+                assert_eq!(std::fs::read_to_string(file(&data)).unwrap(), text);
+            }
+            write(&data, &list(2)).unwrap();
+            assert_eq!(chats_of(&load_guest(&data)), 2);
+        }
         let _ = std::fs::remove_dir_all(&data);
     }
 

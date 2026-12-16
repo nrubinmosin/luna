@@ -102,6 +102,7 @@ fn start_pane(provider: Provider, account: &str, cwd: &str, resume: Option<Strin
     let args = (cwd.to_string(), account.to_string());
     match provider {
         Provider::Claude => crate::runtime::block_on(pty::ensure_claude_session(
+            None,
             id,
             args.0,
             args.1,
@@ -119,6 +120,7 @@ fn start_pane(provider: Provider, account: &str, cwd: &str, resume: Option<Strin
             None,
         ))?,
         Provider::Codex => crate::runtime::block_on(pty::ensure_codex_session(
+            None,
             id,
             args.0,
             args.1,
@@ -159,6 +161,9 @@ fn action(id: &str, input: &str, output: &str) -> Result<()> {
 
 fn spawn_helper(parent: &str, provider: Provider, prompt: &str) -> Result<String> {
     let params = agents::SpawnParams {
+        folder: crate::core_volume::root()
+            .filter(|_| prompt == "acceptance-library-edit")
+            .map(|r| r.join("library/skills/acceptance-review").to_string_lossy().into_owned()),
         provider: Some(provider.as_str().into()),
         prompt: prompt.into(),
         permission_mode: (provider == Provider::Claude).then(|| "default".into()),
@@ -170,7 +175,9 @@ fn spawn_helper(parent: &str, provider: Provider, prompt: &str) -> Result<String
 }
 
 pub(crate) fn helper_turn_finishes_once(parent: &str, provider: Provider) -> Result<()> {
-    helper_reply(parent, provider, "fake helper turn", ANSWER).map(|_| ())
+    let edit =
+        provider == Provider::Claude && crate::core_volume::root().is_some_and(|r| r.join("library/skills/acceptance-review").is_dir());
+    helper_reply(parent, provider, if edit { "acceptance-library-edit" } else { "fake helper turn" }, ANSWER).map(|_| ())
 }
 
 fn helper_reply(parent: &str, provider: Provider, prompt: &str, expected: &str) -> Result<String> {
@@ -205,7 +212,7 @@ fn verify_guard(accounts: &Path, work: &str, asks: &mpsc::Receiver<Value>) -> Re
         frame["allow"] = Value::Bool(true);
         Ok(frame)
     };
-    let answer = |args| crate::corecmd::dispatch_as("docker_guard_answer", args, Some(agents::Window::of(std::process::id())), 0);
+    let answer = |args| crate::corecmd::dispatch_as("docker_guard_answer", args, Some(agents::Window::of(std::process::id())), 0, None);
     for provider in Provider::ALL {
         let account = accounts.join(provider.accounts_dir()).join("smoke");
         let account = account.to_str().ok_or("fake guard account path is not UTF-8")?;

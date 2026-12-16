@@ -157,6 +157,125 @@ pub(super) fn chosen<'a>(lib: &'a LibrarySettings, have: impl Fn(&str) -> bool, 
     Ok(best.and_then(|(_, n)| n))
 }
 
+/// An answer belongs to the two names and the selector set shown. A
+/// template or health refresh alone does not invalidate the question.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SelectorChoice {
+    revision: String,
+    move_shared: bool,
+}
+
+/// Only This PC sees the names of files and skills involved in the choice.
+#[derive(serde::Serialize)]
+pub(crate) struct SelectorReview {
+    revision: String,
+    from: Vec<String>,
+    to: Vec<String>,
+}
+
+fn named_rules(s: &crate::settings::Settings, key: &str) -> Vec<String> {
+    let mut rules = Vec::new();
+    if s.agent_blocked_accounts.iter().any(|k| k == key) {
+        rules.push("agent block".into());
+    }
+    let lib = &s.library;
+    let mut note = |reach: &[String], name: &dyn Fn() -> String| {
+        for entry in reach {
+            if entry == key {
+                rules.push(name());
+            } else if entry.strip_prefix('!') == Some(key) {
+                rules.push(format!("excluded from {}", name()));
+            }
+        }
+    };
+    note(&lib.no_instructions, &|| "no instructions".into());
+    for (name, reach) in &lib.instructions {
+        note(reach, &|| format!("instructions {name}"));
+    }
+    for (name, reach) in &lib.skills {
+        note(reach, &|| format!("skill {name}"));
+    }
+    for folder in &lib.folders {
+        for (name, reach) in &folder.skills {
+            note(reach, &|| format!("skill {name} in {}", folder.path));
+        }
+    }
+    rules
+}
+
+fn selector_revision(s: &crate::settings::Settings, from: &str, to: &str) -> Result<Option<String>, String> {
+    use sha2::{Digest, Sha256};
+    if named_rules(s, from).is_empty() && named_rules(s, to).is_empty() {
+        return Ok(None);
+    }
+    let bytes = serde_json::to_vec(&(from, to, &s.agent_blocked_accounts, &s.library)).map_err(|e| e.to_string())?;
+    Ok(Some(format!("{:x}", Sha256::digest(bytes))))
+}
+
+fn selector_keys(provider: Provider, name: &str, to: &str) -> Result<(String, String), String> {
+    if crate::core_volume::root().is_some() {
+        return Err("Shared account settings belong to This PC.".into());
+    }
+    crate::accounts::validate_name(name)?;
+    crate::accounts::validate_name(to)?;
+    Ok((format!("{}/{name}", provider.as_str()), format!("{}/{to}", provider.as_str())))
+}
+
+pub(crate) fn account_selectors(provider: Provider, name: String, to: String) -> Result<Option<SelectorReview>, String> {
+    let (from, to) = selector_keys(provider, &name, &to)?;
+    let s = crate::settings::get_checked()?;
+    Ok(selector_revision(&s, &from, &to)?.map(|revision| SelectorReview {
+        revision,
+        from: named_rules(&s, &from),
+        to: named_rules(&s, &to),
+    }))
+}
+
+pub(crate) fn check_selector_choice(
+    s: &crate::settings::Settings,
+    from: &str,
+    to: &str,
+    choice: Option<&SelectorChoice>,
+) -> Result<(), String> {
+    if selector_revision(s, from, to)?.as_deref() != choice.map(|c| c.revision.as_str()) {
+        return Err("Shared account settings changed. Check them on This PC.".into());
+    }
+    Ok(())
+}
+
+/// Called under the settings write lock, also for a native rename with
+/// no question. A newly added selector needs its own decision.
+pub(crate) fn apply_selector_choice(
+    s: &mut crate::settings::Settings,
+    from: &str,
+    to: &str,
+    choice: Option<&SelectorChoice>,
+    carry: CarryAlong,
+) -> Result<(), String> {
+    check_selector_choice(s, from, to, choice)?;
+    if choice.is_some_and(|c| c.move_shared) {
+        if s.agent_blocked_accounts.iter().any(|k| k == to) {
+            s.agent_blocked_accounts.retain(|k| k != from);
+        } else {
+            for k in s.agent_blocked_accounts.iter_mut().filter(|k| *k == from) {
+                *k = to.to_owned();
+            }
+        }
+        carry(&mut s.library);
+    }
+    Ok(())
+}
+
+/// A guest's folder already moved. Only the two shared selectors on
+/// This PC follow it, never a native folder, parent or ledger entry.
+pub(crate) fn move_account_selectors(provider: Provider, name: String, to: String, revision: String) -> Result<(), String> {
+    let (from, to) = selector_keys(provider, &name, &to)?;
+    let choice = SelectorChoice { revision, move_shared: true };
+    let _guard = lock()?;
+    crate::settings::update_checked(|s| apply_selector_choice(s, &from, &to, Some(&choice), &|lib| rename_account(lib, &from, Some(&to))))
+}
+
 /// An account renamed (`to`) or deleted (None), as `provider/name`: every
 /// reach that named it follows. A folder's reach left empty stays, keeping
 /// the skill from every account there, as it kept it from all but that one.
@@ -415,6 +534,43 @@ mod tests {
         assert!(set_instruction_reach(&mut lib, None, except_home).is_err());
         let role = r#"{"instructions":{"main":["all","!claude"]},"audience":{"roles":{"instructions":{"main":["chat"]}}}}"#;
         assert_eq!(serde_json::from_str::<LibrarySettings>(role).unwrap().instructions["main"], reach(&["all", "!claude"]));
+    }
+
+    #[test]
+    fn selector_destination_alone_requires_consent() {
+        let mut s = crate::settings::Settings::default();
+        let (old, new) = ("codex/work", "codex/office");
+        s.agent_blocked_accounts.push(new.into());
+        assert!(selector_revision(&s, old, new).unwrap().is_some());
+        s.agent_blocked_accounts.clear();
+        s.library.no_instructions = reach(&[new]);
+        assert!(selector_revision(&s, old, new).unwrap().is_some());
+    }
+
+    #[test]
+    fn selector_choice_is_bound_to_both_names_and_the_current_rules() {
+        let mut s = crate::settings::Settings::default();
+        let (old, new) = ("codex/work", "codex/office");
+        let carry = |lib: &mut LibrarySettings| rename_account(lib, old, Some(new));
+        s.agent_blocked_accounts.push("claude/work".into());
+        s.library.no_instructions = reach(&["codex"]);
+        assert!(selector_revision(&s, old, new).unwrap().is_none());
+        s.library.skills.insert("review".into(), reach(&["all", "!codex/work"]));
+        let mut choice = SelectorChoice { revision: selector_revision(&s, old, new).unwrap().unwrap(), move_shared: true };
+        assert!(apply_selector_choice(&mut s, old, new, None, &carry).is_err());
+        assert!(apply_selector_choice(&mut s, old, "codex/other", Some(&choice), &carry).is_err());
+        s.agent_blocked_accounts.push(old.into());
+        assert!(apply_selector_choice(&mut s, old, new, Some(&choice), &carry).is_err());
+        choice.revision = selector_revision(&s, old, new).unwrap().unwrap();
+        choice.move_shared = false;
+        apply_selector_choice(&mut s, old, new, Some(&choice), &carry).unwrap();
+        assert_eq!(s.agent_blocked_accounts, ["claude/work", old]);
+        assert_eq!(s.library.skills["review"], ["all", "!codex/work"]);
+        choice.move_shared = true;
+        apply_selector_choice(&mut s, old, new, Some(&choice), &carry).unwrap();
+        assert_eq!(s.agent_blocked_accounts, ["claude/work", new]);
+        assert_eq!(s.library.skills["review"], ["all", "!codex/office"]);
+        assert!(apply_selector_choice(&mut s, old, new, Some(&choice), &carry).is_err());
     }
 
     #[test]

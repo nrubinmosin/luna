@@ -102,6 +102,9 @@ ending in LF or CRLF. Run the test executable with
 `fake-cli-provision codex <new-account-name>` to create a fresh account.
 The command refuses existing accounts and records the new directory's
 identity outside the accounts tree. The smoke runners do this themselves.
+On Windows the fake recognizes the running core copy under the same
+`core/<copy key>` directory the launcher chooses. A different copy
+directory cannot select the original provisioned root.
 A copied `luna-test-fake-cli.json` marker never qualifies an account, and
 neither provider's credential file may be present.
 
@@ -121,11 +124,11 @@ The smoke checks the list's authenticated caller, rejects swapped live
 tokens, and observes accepted and rejected hook deliveries at the hub.
 Continuing in the fake after a status hook does not prove delivery.
 
-The focused Linux smoke reads the driver's ID and volume markers against a
-private fixture volume after the native checks. It runs both providers'
-real guard hook configuration in a
-pane and in a helper without Luna MCP tools. The fakes report the guard
-decision without running the proposed command. The smoke checks Claude's
+The focused Linux smoke for legacy guests reads the driver's ID and volume
+markers against a private fixture volume after the native checks. It runs
+both providers' real guard hook configuration in a pane and in a helper
+without Luna MCP tools. The fakes report the guard decision without
+running the proposed command. The smoke checks Claude's
 native ask in chat and sign-in panes, rejected chat credentials, and denial,
 exact retry, and replay refusal through the window's core command. For both
 helper providers, it approves after the denied turn exits and retries in
@@ -148,6 +151,26 @@ using Linux containers, run:
 ./scripts/environment-tests.ps1 -Case EndToEnd -Build
 ```
 
+Stage `alpine:3` locally. The default run exercises layout 2. A Compose
+bind writes into a missing work directory. Attached Compose must print the
+probe's marker and return its exit code 23 with `--exit-code-from`.
+A directory-to-link swap checks
+isolation from Luna data. BuildKit builds a scratch image, and Ryuk
+0.12.0 removes a disposable target through the filtered socket. Ryuk is
+pulled by digest when absent and removed afterward. Use `-Legacy` for the
+original layout. Add `-Recreate` instead to begin with a legacy fixture,
+check startup refusal, interrupt after archival, discard the replacement and recreate it through Settings. Compare SHA-256
+of disposable work, home and fake account files, verify the old chat list
+and volume remain and remove the archive explicitly.
+The default run interrupts Update after installer and proxy creation,
+verifies rollback and checks the CLI, raw socket, a hidden foreign
+container and an
+outside-work bind answered through `held-answer no`, `held-answer yes`
+and a real ten-minute timeout. Docker CLI stays connected across one
+minute before approval. The fresh and migration cases exercise timeout
+messages from Docker CLI and Compose respectively. It checks confinement, replacement,
+restart and resource removal.
+
 The command works the same on Docker VMM and WSL 2. Run it again after
 switching backends for separate evidence. It does not change the backend or
 migrate resources between engines. Omit `-Build` to reuse a matching pair
@@ -156,28 +179,49 @@ Linux artifact. The script refuses mismatched fingerprints.
 
 It uses a unique background test window, signed test fixtures on a local
 loopback registry, and new guest-local fake accounts. No host account is
-cloned or signed in. The checks cover Settings creation and mounts, distinct
+cloned or signed in. The driver opens Accounts, switches to the environment,
+renames the fake Claude account, verifies the guest directory and the
+unchanged This PC list, then restores the name. Each fake chat runs one helper before the first
+scripted prompt. This keeps a delayed Codex turn completion from making
+the synthetic wait look abandoned. The test stops the new environment,
+starts it from New chat and verifies the first guest Claude session before
+adding Codex. The checks cover Settings creation and mounts, distinct
 guest PIDs and conversation IDs from Luna's readers, recognized composers,
 unique input and observed PTY sizes, actual authenticated hook and MCP
-receipts, and a denied shell fixture that must leave no sentinel. A real
-Compose service with a labeled container and a relative own-work bind copies
-a nonce from one file to another. The project creates no network, image or
-named volume. Loss of the selected relay and a separate switch to This PC
-exercise the repainted CLI screen, target isolation, unchanged guest identities
-and further input. Before the relay drops and after each reattach, both
-chats' seeded markers must be in scrollback and absent from the viewport.
+receipts and provider-specific shell decisions. The filtered path checks
+for an explanation without a retry prompt on Codex and a CLI question on
+interactive Claude. The legacy path checks the command refusal and a
+Compose service that copies a nonce through a relative bind. The test
+drops the guest UI relay, checks both CLI screens after reconnecting and
+opens a third pane on This PC beside both guest chats. After the native
+fake exits the guests must keep their identities, accept further input
+and retain their seeded markers in scrollback outside the viewport. The
+independent guest control relay keeps its PID throughout.
+A disposable MCP dev caller must get a dry-run acknowledgment from
+the test build before it can request a six-hour rule. The test checks a
+busy guest session in the reply and disarms in the cleanup block. The test
+build never sends a power action to the OS.
 Both headless helpers finish once. Active work prevents an image update.
 After clean exits, update preserves the volume, both account
-sentinels, the repository and bind result, and allows a clean attachment.
-Settings then switches back to This PC, stops, starts and stops the guest,
-and confirms removal of the disposable environment. The test checks Docker
+sentinels, the repository and bind result. The test checks guest settings
+before restoration and a live revision change through guest control.
+It checks automatic startup of the replacement, asks the idle guest
+to wind down and verifies that retries leave it down. It then inspects
+and stops the coreless replacement before starting it and attaching again.
+With This PC focused, Settings stops and starts the guest. The test checks
+that the visible Codex pane resumes, exits it, stops the guest again and
+starts it once more. With fake
+sessions on both targets, tray Quit must leave the container running
+and both sessions gone. A fresh coordinator must honor the guest's
+orderly Quit before Settings stops and removes the environment. The test checks Docker
 state at each step and verifies that the registry entry, host chat list,
 management container and volume are gone.
 
 The bounded `test-build/provision-*/acceptance.json` records results as they
 are checked, with the daemon identity, Docker kernel/backend and fixture
 resource IDs. Cleanup only addresses that run's receipts, verifies the
-labels again, and leaves any remaining named volumes in place. It does not prune.
+labels again, and leaves any remaining named volumes in place. A failure
+before Compose starts skips only the Compose cleanup. The test does not prune.
 Inspect the cleanup record if a workload or core was left running. A run
 with the fakes proves Luna and the Docker integration, not real provider
 permissions or login. Signing uses fixtures only, not the production key
@@ -193,13 +237,15 @@ After the fake case, an operator can run the separate procedure:
 
 Run this case yourself. It opens a disposable visible Luna Test window for
 the sign-in and refusal prompts. In **Menu → Accounts**, add the two accounts
-with the names the script gives. Complete Claude Code's sign-in there. Let
-the Codex sign-in pane install its CLI, then close that pane when it offers
-browser login. The script prints a `docker exec` command that uses the
-disposable container's full ID, its managed Codex executable and the fresh
-guest `CODEX_HOME`. Run it in another terminal and complete `login
---device-auth` yourself. That flow needs no guest browser callback on the
-Windows host. Do not copy tokens or use a real account folder, settings
+with the names the script gives. Paste Claude Code's browser code into its
+pane as usual. For Codex, first enable device code login in ChatGPT security
+settings or ask your workspace admin to enable it. Leave the Codex sign-in
+pane open when the link and one-time code appear. Type `installed` in the
+script so it can check the fresh guest account and verify that the pane
+is running `codex login --device-auth` before authorization. Then
+open the link in your host browser and enter the code there within 15 minutes.
+Check that the pane closes on success. Never share the code.
+Do not copy tokens or use a real account folder, settings
 parent, or sync source. No source account is accessed, so there is no
 source credential fingerprint to compare. The guest accounts will use real
 quota.
@@ -221,6 +267,44 @@ interrupted before deletion, treat the volume as holding live credentials
 and revoke those sessions before reusing or disposing of it. Do not share the raw
 logs, credential files, device codes, or tokens. The existing native
 [live suite](#3-live) is independent of this procedure.
+
+##### Background probe on Windows
+
+For an offscreen run, use
+`./scripts/environment-tests.ps1 -Case ProviderProbe -Build -BackgroundProbe`.
+This mode uses the same fresh guest, real quota and receipt checks. The
+test window drives Accounts, New chat and both chats. It declines Claude's
+permission question in that terminal and sends Deny for the corresponding
+Codex question in Luna. No interactive console answers are needed.
+
+The test window reads the named login PTY before rendering. For Claude
+it requires an OSC 8 destination on `https://claude.ai/oauth/authorize`
+and preserves the opaque query verbatim. It ignores plain text links.
+For Codex it checks the OpenAI device page and code. The window uses the
+current screen for onboarding and keeps the latest challenge while the
+operator signs in. If the first 128 KiB of output contain no challenge,
+the probe reports overflow. A dropped reply also fails the probe.
+
+The operator still signs in personally. Use only the private folder
+`test-build/probe-signin/` in this checkout. Keep its contents out of chat,
+screenshots, shell history, clipboard managers and reports.
+
+1. When Claude is ready, open `out.txt` locally. Check the provider's
+   domain and sign in in your browser. Save the browser reply as one UTF-8
+   line in `in.txt` there within 20 minutes. After the file size and write
+   time stabilize, the test window consumes the reply only for the same
+   challenge and deletes the file.
+2. After the probe verifies device login, open the new `out.txt`. Check the
+   OpenAI domain and enter the displayed code there within 15 minutes.
+   Only authorize the disposable guest you just started.
+
+Close the files after use. The probe removes the whole private directory
+on normal exit and handled failures. After a failure it also attempts to
+exit each verified work chat and remove the disposable accounts, even if
+only one chat started. If interrupted, check for leftovers
+and follow the retained-volume guidance above. An unexpected CLI prompt
+can time out the run. The acceptance evidence records the two authenticated
+receipts per provider, never the sign-in text.
 
 ## Fuzzing
 

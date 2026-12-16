@@ -4183,6 +4183,7 @@ dependencies = [
  "jiff",
  "libc",
  "log",
+ "luna-docker-proxy",
  "luna-window",
  "minisign-verify",
  "nix 0.32.0",
@@ -4209,10 +4210,32 @@ dependencies = [
  "tauri-winrt-notification",
  "tempfile",
  "tokio",
+ "toml 1.2.1+spec-1.1.0",
  "toml_edit 0.25.19+spec-1.1.0",
  "tray-icon",
  "vt100",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "luna-docker-proxy"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "form_urlencoded",
+ "futures-util",
+ "getrandom 0.4.3",
+ "h2",
+ "http",
+ "httparse",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

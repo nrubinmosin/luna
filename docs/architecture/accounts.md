@@ -29,13 +29,13 @@
 
 Guest enumeration inspects candidate names under a held provider directory,
 skips unrelated or vanished entries, and records account identities without
-keeping their descriptors. Guest settings sync holds the parent and reopens
-one destination at a time under the usage hold and settings edit lock.
+keeping their descriptors. Guest template delivery reopens one destination
+at a time under the usage hold and settings edit lock.
 It checks the device, inode and birth time and drains a provider-directory
 watch after reopening. Any removal, move-out, or move-in invalidates the
 snapshot, regardless of the reported spelling. Luna's account mutations
-invalidate earlier snapshots under the edit lock. A copy whose source or destination
-continuity cannot be proven through admission is skipped and logged.
+invalidate earlier snapshots under the edit lock. A copy whose destination
+continuity cannot be proven through admission fails with a redacted status.
 File reads and replacement use the held account directories without
 following links. An external rename after admission can change the name
 of the directory the copy writes to. The native sync path retains its
@@ -49,7 +49,12 @@ the account's a link or junction, and inside the root once resolved), and
 the native window's is bound to the folder its question named, by path and
 identity on the drive (`account_identity`, `delete_account_checked`).
 
-The selected core lists, validates and changes its own accounts. A Docker
+Accounts initially selects the focused pane's core, defaulting to This PC.
+Switching targets replaces the panel and cancels any pending sign-in.
+Each core lists, validates and changes its own accounts.
+Sign-in cleanup is keyed by target and login
+session ID, so another target can sign in to a same-named account while
+the first one closes. A Docker
 core uses `<volume>/luna/accounts` regardless of any saved native override.
 Direct absolute paths for an account still have to name an account listed
 under that core's root. The settings editor checks and formats text on that
@@ -88,9 +93,8 @@ accounts root's device), holds the account's to the identity asked about
 where there is one, and removes it through that handle
 (`held::Dir::remove_tree`): a link inside goes as itself, a mount inside
 refuses the removal before anything goes. List is a readdir of the two
-subfolders. A fresh account gets no file. A rename carries every chat, the
-agents' list, the settings parent and all the library keeps of the account
-along (docs/architecture/library.md, "Reaches"), refused while a chat or
+subfolders. A fresh account gets no file. A rename carries local chats, the native
+settings parent and the Library ledger along. Luna refuses it while a chat or
 helper runs on it, an idle or restored helper included
 (`background::uses_account`) and a start waiting for its library pass
 (`library::lay_out_for`), asked again under the library's lock. A rename and a
@@ -429,3 +433,91 @@ temporary files.
 | Token endpoint answers anything else | "token refresh failed"; retried after 5 minutes |
 | File unparseable | error shown; the editor requires explicit force to save invalid text |
 | CLI outside Luna writes concurrently | can race; documented in the row |
+
+## Luna settings in Docker
+
+The [guest launch transaction](docker-environments.md#discovery-and-seeded-starts)
+and later control updates share an allowlist. This PC supplies the blocked
+agent accounts, helper limit, delegate compaction setting, copy-on-select
+preference and library reach and audience choices. Claude Code and Codex
+continue to consume these through their existing launch paths.
+
+Account roots, Codex trust, account health, library source and per-folder
+paths remain local. The delivery report counts skipped host paths without
+naming them. The guest resolves its own volume paths. It disables
+keep-awake and its own parent sync. A missing Luna settings file uses
+defaults. A malformed or unreadable file fails the transaction.
+
+`account_settings/templates.rs` reads only a selected parent's ordinary
+single-link settings file through held directories. No parent leaves
+that provider alone. Two matching, nonblank reads guard against an
+editor saving in place. Heartbeats reopen and check identity, link count,
+size and modification time. An unchanged file reuses the parsed document.
+A syntactically valid partial write stable for at least 100 ms can pass.
+An edit that preserves identity, size and modification time can escape
+detection. A missing, unreadable, linked, malformed or blank
+parent cancels queued copies only for its provider and adds a diagnostic.
+A positive
+list projects portable preferences, permissions, hooks and sandbox choices
+without comments, login data, environment variables, MCP configuration or
+local trust. Claude `permissions.additionalDirectories` and `plansDirectory`
+and Codex `sandbox_workspace_write.writable_roots` and `log_dir` map
+explicit accounts and library roots to their guest volume equivalents.
+Relative paths stay relative. Unmapped absolute paths, Windows
+executables, PowerShell commands and Windows sandbox tables are skipped.
+Portable command text stays intact, including a quoted or unquoted
+Claude project variable followed by a relative hook path. A null marks
+a skipped scalar. Each list entry, including a skip or a translated
+directory, carries an HMAC-SHA256 identifier. The native core generates
+a random 256-bit key in its private `template-marker.key` on This PC.
+The guest can correlate repeated identifiers but cannot check guesses
+against a public hash of an omitted value. The original host paths stay local.
+Deny rules skip the secret-word heuristic and travel unless a host path
+makes them inapplicable.
+A guest checks the projection again before applying it.
+
+`templates/guest.rs` keeps one desired revision and per-account receipts
+by provider, name and directory identity. It takes the usage hold without
+waiting under the edit lock. Busy accounts keep their existing files and
+only the newest template is retried. A matching provider hash advances a
+receipt without rewriting the account on unrelated changes. A deleted
+file forces reapplication. A private, verified `.luna-template.json` in
+the account follows renames and restarts. A scalar is installed only
+when absent or still equal to the last installed value. The guest stores
+hashes of installed scalar values and individual list entries,
+including the matcher for a hook handler. A skip preserves ownership
+only for the same source hash, irrespective of group or list position.
+Changing an entry to an unrelated, inapplicable path removes the old
+entry. The writer records the previous and proposed ownership with the
+exact proposed config hash before replacement. Recovery uses the proposed
+ownership only when the file matches that hash. Verification then trims
+the receipt. Invalid and oversized receipts start with no ownership.
+The delivery report warns that existing local rules need review until
+the next successful clean application. A linked
+receipt still fails the account. Matching
+guest-local entries stay local, including deny rules. The writer sweeps
+stale temporary files under the edit lock, uses the native
+Codex copy routine for projects and reviewed hooks, and verifies a private
+atomic replacement through the held directory. Shared blocked-account
+and library reach keys select the same provider and name everywhere.
+Guest deletion leaves these selectors unchanged. A rename checks
+`account_selectors` on This PC. If agent blocks or named Library rules
+include or exclude either key, Accounts lists both sets of rules and
+matching targets. It includes busy and archived registrations in the
+unchecked list. A destination-only rule requires consent to rename.
+Only rules on the old key can move. The revision covers the two provider-qualified names, agent
+blocks and Library settings. The native settings writer rechecks it
+under the write lock. Neither choice moves an account folder on any
+other target.
+
+On This PC the selector decision belongs to the existing rollback
+transaction in `rename_account_held`. Before a guest rename the window
+reads the revision again over the original native link, including the
+case where neither name had rules. A change refuses the rename. The
+guest answers an explicit refusal only if the original folder still
+has the checked identity. A lost or ambiguous reply leaves a dismissible
+workspace warning even if the panel is gone. Only after a successful reply does
+a confirmed move call `move_account_selectors` on the captured native
+link. This second write cannot change any account path, parent or
+ledger. If it fails, local chats still follow the completed rename
+and a notice asks the user to check the shared settings.

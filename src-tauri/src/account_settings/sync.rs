@@ -159,10 +159,6 @@ fn sync(provider: Provider) -> Result<SyncReport, String> {
         Provider::Codex => s.settings_parents.codex,
     }
     .ok_or("No parent account chosen")?;
-    #[cfg(target_os = "linux")]
-    if let Some(volume) = crate::core_volume::root() {
-        return sync_guest(volume, provider, &parent_name);
-    }
     let accounts: Vec<_> = crate::accounts::list_accounts()?.into_iter().filter(|a| a.provider == provider).collect();
     let parent = accounts.iter().find(|a| a.name == parent_name).ok_or_else(|| format!("The parent account \"{parent_name}\" is gone"))?;
     let mut report = SyncReport::default();
@@ -191,12 +187,14 @@ fn report_sync(provider: Provider, parent: &str, report: &SyncReport) {
     }
 }
 
-#[cfg(target_os = "linux")]
+// Exercise snapshot invalidation between enumeration and admission with
+// a local source and destination. Production guests have no parent.
+#[cfg(all(test, target_os = "linux"))]
 fn sync_guest(volume: &Path, provider: Provider, parent_name: &str) -> Result<SyncReport, String> {
     sync_guest_seeing(volume, provider, parent_name, |_| ())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn sync_guest_seeing(
     volume: &Path,
     provider: Provider,
@@ -206,7 +204,7 @@ fn sync_guest_seeing(
     sync_guest_identifying(volume, provider, parent_name, before_copy, crate::accounts::guest_sync::identity)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn sync_guest_identifying(
     volume: &Path,
     provider: Provider,
@@ -217,7 +215,7 @@ fn sync_guest_identifying(
     sync_guest_watching(volume, provider, parent_name, before_copy, identify, crate::accounts::guest_sync::Watch::new)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn sync_guest_watching(
     volume: &Path,
     provider: Provider,
@@ -245,7 +243,7 @@ fn sync_guest_watching(
 
     let gone = || format!("The parent account \"{parent_name}\" is gone");
     let tree = crate::accounts::guest_provider(volume, provider)?.ok_or_else(gone)?;
-    let (mut snapshot, accounts) = tree.sync_snapshot(&identify, open_watch)?;
+    let (mut snapshot, accounts) = tree.sync_snapshot(&identify, open_watch, editing().as_ref().map_err(Clone::clone))?;
     let parent = accounts.iter().find(|a| a.info.name == parent_name).ok_or_else(gone)?;
     let source = snapshot.reopen(parent, &identify);
     let name = match provider {
@@ -295,7 +293,15 @@ fn sync_guest_watching(
     Ok(report)
 }
 
+fn local_parents() -> Result<(), String> {
+    if crate::core_volume::root().is_some() {
+        return Err("Manage account settings templates on This PC.".into());
+    }
+    Ok(())
+}
+
 pub fn sync_settings_now(provider: Provider) -> Result<SyncReport, String> {
+    local_parents()?;
     sync(provider)
 }
 
@@ -313,6 +319,7 @@ pub fn settings_sync_state() -> SyncState {
 }
 
 pub fn set_settings_parent(provider: Provider, parent: Option<String>) -> Result<SyncState, String> {
+    local_parents()?;
     if let Some(name) = &parent {
         crate::accounts::validate_name(name)?;
     }
@@ -324,6 +331,7 @@ pub fn set_settings_parent(provider: Provider, parent: Option<String>) -> Result
 }
 
 pub fn set_settings_sync_on_start(on: bool) -> Result<SyncState, String> {
+    local_parents()?;
     crate::settings::update(|s| s.settings_sync_on_start = on)?;
     Ok(settings_sync_state())
 }
@@ -331,7 +339,7 @@ pub fn set_settings_sync_on_start(on: bool) -> Result<SyncState, String> {
 /// Once per core, off the startup path: a parent's settings onto the rest,
 /// for each provider that has a parent. The core knows which accounts are in use.
 pub fn sync_on_start() {
-    if !crate::settings::get().settings_sync_on_start {
+    if local_parents().is_err() || !crate::settings::get().settings_sync_on_start {
         return;
     }
     std::thread::spawn(|| {

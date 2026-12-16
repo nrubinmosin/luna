@@ -397,7 +397,8 @@ pub(crate) const CLAUDE_ALLOWED_LUNA_TOOLS: &str = concat!(
     "mcp__luna__luna_session_list,mcp__luna__luna_session_get,mcp__luna__luna_session_send,",
     "mcp__luna__luna_session_answer,mcp__luna__luna_session_wait,mcp__luna__luna_session_stop,mcp__luna__luna_session_delete,",
     "mcp__luna__luna_message_list,mcp__luna__luna_report_get,mcp__luna__luna_account_list,mcp__luna__luna_account_get,",
-    "mcp__luna__luna_run_list,mcp__luna__luna_guide_get,mcp__luna__luna_notification_send,mcp__luna__luna_power_set",
+    "mcp__luna__luna_run_list,mcp__luna__luna_guide_get,mcp__luna__luna_notification_send,mcp__luna__luna_power_set,",
+    "mcp__luna__luna_library_incoming_list,mcp__luna__luna_library_incoming_decide",
 );
 
 /// Luna's MCP server as Codex's `-c` overrides.

@@ -179,7 +179,7 @@ fn create_below(account: &Path, components: &[&str]) -> Result<PathBuf> {
 fn anchor(exe: &Path) -> Option<&Path> {
     let dir = exe.parent()?;
     if cfg!(windows)
-        && dir.ends_with(Path::new("core").join(env!("LUNA_CORE_FP")))
+        && dir.ends_with(Path::new("core").join(crate::ipc::copy_key()))
         && exe.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with("-core"))
     {
         dir.parent()?.parent()

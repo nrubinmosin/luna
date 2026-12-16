@@ -142,6 +142,8 @@ struct Record {
     /// The boot it was written in: of another, all it names ended with that.
     #[serde(default)]
     boot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    container_start: Option<String>,
     /// What else in an environment says it is of this job (`also_marked`): for a
     /// process born since the job began, as what a core let go of may have it too.
     #[serde(default)]
@@ -149,4 +151,17 @@ struct Record {
     #[serde(default)]
     since: u64,
     leaders: Vec<Leader>,
+}
+
+// A namespace number and init's start ticks can both repeat after a reboot.
+#[cfg(target_os = "linux")]
+pub(crate) fn container_start() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let ns = std::fs::metadata("/proc/self/ns/pid").ok()?.ino();
+    Some(format!("{}:{}:{ns}", kernel_boot_id()?, inspect_start(1).ok()??))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn stale_start(record: Option<&str>, current: Option<&str>) -> bool {
+    matches!((record,current),(Some(a),Some(b)) if a!=b)
 }

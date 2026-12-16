@@ -1434,7 +1434,7 @@ fn a_rows_kill_asks_and_ends_only_that_session_as_the_process_shown(cx: &mut Tes
     s.models.workspace.update(s.cx, |w, cx| {
         let mut adopted = w.state.chats().next().unwrap().clone();
         adopted.id = "s-1".into();
-        w.add_chat("C:\\w", adopted, false, cx);
+        w.add_chat("C:\\w", adopted, false, cx).unwrap();
     });
     s.cx.run_until_parked();
     s.click("orphan-kill-yes-0");
@@ -1657,7 +1657,7 @@ fn kill_all_kills_only_the_sessions_the_person_was_asked_about(cx: &mut TestAppC
     s.models.workspace.update(s.cx, |w, cx| {
         let mut adopted = w.state.chats().next().unwrap().clone();
         adopted.id = "s-3".into();
-        w.add_chat("C:\\w", adopted, false, cx);
+        w.add_chat("C:\\w", adopted, false, cx).unwrap();
     });
     assert!(s.host.resolve(cmd::ORPHAN_SESSIONS, Ok(json!([row("s-1", 21), row("s-3", 13)]))));
     s.cx.run_until_parked();

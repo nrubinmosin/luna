@@ -62,7 +62,14 @@ pub fn chip(state: &PowerState, now_ms: u64) -> Chip {
 
 /// The sessions keeping the PC awake, by name and what they do.
 pub fn holders(state: &PowerState, name: impl Fn(&str) -> String) -> Vec<String> {
-    state.summary.sessions.iter().filter(|s| s.busy).map(|s| format!("{} — {}", name(&s.id), s.doing())).collect()
+    state
+        .summary
+        .sessions
+        .iter()
+        .filter(|s| s.busy)
+        .map(|s| format!("This PC · {} — {}", name(&s.id), s.doing()))
+        .chain(state.summary.remote.iter().map(|h| h.line()))
+        .collect()
 }
 
 /// The sessions an armed rule waits on: mid-turn, running something, or
@@ -70,7 +77,14 @@ pub fn holders(state: &PowerState, name: impl Fn(&str) -> String) -> Vec<String>
 /// goes.
 pub fn blockers(state: &PowerState, name: impl Fn(&str) -> String) -> Vec<String> {
     let blocks = |s: &&SessionActivity| s.busy || (s.turn == Turn::Waiting && s.stalled.is_none());
-    state.summary.sessions.iter().filter(blocks).map(|s| format!("{} — {}", name(&s.id), s.doing())).collect()
+    state
+        .summary
+        .sessions
+        .iter()
+        .filter(blocks)
+        .map(|s| format!("This PC · {} — {}", name(&s.id), s.doing()))
+        .chain(state.summary.remote.iter().map(|h| h.line()))
+        .collect()
 }
 
 /// The sessions counted as done though their turn did not finish: stopped on
@@ -109,7 +123,7 @@ pub fn awake(state: &PowerState) -> Option<String> {
     if !state.holding {
         return None;
     }
-    let busy = state.summary.sessions.iter().filter(|s| s.busy).count();
+    let busy = state.summary.busy.max(state.summary.sessions.iter().filter(|s| s.busy).count());
     Some(if busy > 0 { format!("awake · {busy}") } else { "awake".into() })
 }
 
@@ -124,6 +138,20 @@ mod tests {
 
     fn name(id: &str) -> String {
         format!("chat {id}")
+    }
+
+    #[test]
+    fn guest_holders_name_the_target_session_and_process() {
+        let mut state = PowerState::default();
+        state.summary.remote.push(super::super::dto::RemoteHolder {
+            target: "tools".into(),
+            name: "Compile".into(),
+            reason: "working".into(),
+            processes: vec!["cargo".into()],
+        });
+        let lines = holders(&state, |s| s.into());
+        assert_eq!(lines, ["tools · Compile — working (cargo)"]);
+        assert_eq!(blockers(&state, |s| s.into()), lines);
     }
 
     #[test]
@@ -166,8 +194,8 @@ mod tests {
             summary: Summary { sessions: vec![running, session("b", Turn::Waiting, true), stopped], ..Default::default() },
             ..Default::default()
         };
-        assert_eq!(holders(&s, name), ["chat a — background: cargo.exe", "chat b — waiting for you"]);
-        assert_eq!(blockers(&s, name), ["chat a — background: cargo.exe", "chat b — waiting for you"]);
+        assert_eq!(holders(&s, name), ["This PC · chat a — background: cargo.exe", "This PC · chat b — waiting for you"]);
+        assert_eq!(blockers(&s, name), ["This PC · chat a — background: cargo.exe", "This PC · chat b — waiting for you"]);
         assert_eq!(stalled(&s, name), ["chat c — stopped on a usage limit"]);
         assert_eq!(awake(&s).as_deref(), Some("awake · 2"));
         // Asking beside work it started says both.

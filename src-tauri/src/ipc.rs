@@ -29,6 +29,11 @@ pub const EVENT: u8 = 3;
 /// Window → core, never answered: keystrokes and resizes, which must reach
 /// the session in the order they were made and are worth nothing late.
 pub const SEND: u8 = 5;
+/// Acknowledgment only on the dedicated tray Quit connection, after
+/// the native core has frozen new work. Never an ordinary request.
+pub(crate) const QUIT_FLUSHED: u8 = 11;
+pub(crate) const QUIT_ROLE: &str = "ui-quit";
+pub(crate) const LOCAL_QUIT_ONLY: &str = "Only local shutdown is available on this connection.";
 
 #[derive(Serialize, Deserialize)]
 pub struct Req {
@@ -91,7 +96,7 @@ impl GuestIdentity {
         Self { revision: 1, environment_id, flavor: crate::environments::FLAVOR.into(), platform: crate::environments::PLATFORM.into() }
     }
 
-    fn of_this_process() -> Option<Self> {
+    pub(crate) fn of_this_process() -> Option<Self> {
         crate::core_volume::root()?;
         let id = crate::environments::EnvironmentId::try_from(std::env::var(crate::environments::GUEST_ENV).ok()?).ok()?;
         Some(Self::expected(id.into()))
@@ -106,6 +111,8 @@ impl GuestIdentity {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Welcome {
+    #[serde(default)]
+    pub incarnation: Option<String>,
     pub pid: u32,
     pub version: String,
     pub build: String,
@@ -141,12 +148,26 @@ pub struct Welcome {
     pub guest: Option<GuestIdentity>,
     #[serde(default)]
     pub maintenance: u32,
+    #[serde(default)]
+    pub environment_work: bool,
+}
+
+/// One random value for discovery and every hello and info response.
+/// The kernel boot ID can be common to many guest processes.
+pub(crate) fn incarnation() -> String {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| crate::secret::random_hex(16)).clone()
 }
 
 impl Welcome {
+    pub fn has_incarnation(&self) -> bool {
+        self.incarnation.as_ref().is_some_and(|s| s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    }
+
     pub fn of_this_process(started: u64) -> Welcome {
         let (helpers, left_only) = crate::background::running_counts();
         Welcome {
+            incarnation: Some(incarnation()),
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").into(),
             build: env!("LUNA_BUILD").into(),
@@ -157,6 +178,7 @@ impl Welcome {
             stopped_for_update: crate::agents::stopped_for_update(),
             refused: crate::elevation::refusal().map(String::from),
             guest: GuestIdentity::of_this_process(),
+            environment_work: crate::environments::coordinator::busy(),
             maintenance: crate::core_volume::root().map_or(0, |_| crate::environments::update::MAINTENANCE_VERSION),
         }
     }
@@ -168,6 +190,8 @@ impl Welcome {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Discovery {
+    #[serde(default)]
+    pub incarnation: Option<String>,
     pub pid: u32,
     /// The core process's creation time, epoch ms: after a reboot the pid is
     /// often some other program's, and only this tells the two apart without
@@ -242,6 +266,30 @@ impl Found {
 /// and on Windows the copies of the exe the core runs from.
 pub fn core_dir() -> PathBuf {
     crate::paths::data_dir().join("core")
+}
+
+/// Keep the 16-hex directory shape recognized by the old-copy sweep.
+/// A window-only update can keep a running native core, but the next
+/// launch must run the version that provisions this window's Linux exe.
+pub(crate) fn copy_key() -> String {
+    copy_key_for(env!("CARGO_PKG_VERSION"), crate::environments::image::environments_enabled())
+}
+
+fn copy_key_for(version: &str, docker: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let fingerprint = env!("LUNA_CORE_FP");
+    if docker {
+        format!("{:x}", Sha256::digest(format!("{fingerprint}:{version}")))[..16].to_owned()
+    } else {
+        fingerprint.to_owned()
+    }
+}
+
+#[test]
+fn docker_core_copy_tracks_the_release_even_with_the_same_fingerprint() {
+    assert_ne!(copy_key_for("1.0.0", true), copy_key_for("1.0.1", true));
+    assert_eq!(copy_key_for("1.0.1", true).len(), 16);
+    assert_eq!(copy_key_for("1.0.0", false), env!("LUNA_CORE_FP"));
 }
 
 pub(crate) fn prepare_core_dir() -> io::Result<PathBuf> {
@@ -329,6 +377,7 @@ mod tests {
     #[test]
     fn discovery_carries_no_credential() {
         let d = Discovery {
+            incarnation: Some(incarnation()),
             pid: 42,
             created_ms: 7,
             #[cfg(target_os = "linux")]
@@ -340,7 +389,10 @@ mod tests {
         };
         let written: serde_json::Value = serde_json::to_value(&d).unwrap();
         let keys: Vec<&str> = written.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["pid", "createdMs", "proto", "endpoint"]);
+        let welcome = Welcome::of_this_process(1);
+        assert!(welcome.has_incarnation());
+        assert_eq!(welcome.incarnation, d.incarnation);
+        assert_eq!(keys, ["incarnation", "pid", "createdMs", "proto", "endpoint"]);
         let text = serde_json::to_string(&d).unwrap();
         assert!(!text.contains("token") && !text.contains("port"), "{text}");
         // And it reads back as what it is.

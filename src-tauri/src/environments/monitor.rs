@@ -1,0 +1,1131 @@
+//! One independent control pipe and retry schedule per guest. Heartbeats
+//! can veto replacement. Only a fresh decision under admission permits it.
+use super::{
+    control::{Link, Sealed},
+    driver::{Driver, GuestState, ObserveError, LOST},
+    seed::{Failure, Revision, Skipped, Snapshot},
+    store::{Entry, Store},
+    EnvironmentId,
+};
+use std::collections::HashMap;
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+const FRESH: Duration = Duration::from_secs(20);
+const BEAT: Duration = Duration::from_secs(4);
+const UNKNOWN: &str = "A Docker environment is busy or its state cannot be confirmed.";
+const FAILED: &str = "The control observer stopped. Luna will retry.";
+const RETRY: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct Fleet {
+    newer: bool,
+    checked: Option<Instant>,
+    targets: HashMap<EnvironmentId, Target>,
+}
+
+struct Worker {
+    commands: mpsc::Sender<Command>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Target {
+    proxy: Option<super::approvals::Watch>,
+    name: String,
+    receipt: Vec<u8>,
+    report: Arc<Mutex<Observation>>,
+    worker: Option<Worker>,
+    retry: Option<Instant>,
+    delay: Duration,
+}
+
+type Decision = Result<Option<Sealed>, String>;
+enum Command {
+    Wake,
+    Closing(u64, crate::power::Pulse, Instant, mpsc::Sender<Closed>),
+    Quit(Instant, mpsc::Sender<QuitResult>),
+    Check(bool, mpsc::Sender<Decision>),
+    WindDown(Instant, mpsc::Sender<Result<(), String>>),
+}
+
+#[derive(Default)]
+struct Observation {
+    pulse: Option<(Instant, crate::power::Pulse)>,
+    incompatible: bool,
+    mismatch: bool,
+    connected: bool,
+    stopped: bool,
+    valid_after: Option<Instant>,
+    idle_until: Option<Instant>,
+    reason: Option<&'static str>,
+    delivery: Delivery,
+}
+
+impl Observation {
+    fn row_status(&self, proxy_offline: bool) -> (Option<String>, Option<&'static str>) {
+        let summary = (self.connected || matches!(self.delivery.state, DeliveryState::Failed(_))).then(|| self.delivery.summary());
+        let proxy = (self.connected && proxy_offline).then_some("Docker proxy unavailable. Luna will retry.");
+        (summary, self.reason.or(proxy))
+    }
+
+    fn disconnected(&mut self) {
+        self.connected = false;
+        self.pulse = None;
+        self.idle_until = None;
+        self.stopped = false;
+        self.delivery.disconnect();
+    }
+
+    fn failed(&mut self, id: &EnvironmentId, started: Instant, error: &ObserveError) {
+        self.disconnected();
+        let reason = match error {
+            ObserveError::Launch(why) => {
+                if let Some(failure) = Failure::reported(why) {
+                    // Report this launch's refusal even if an earlier
+                    // live transfer was backing off on the same revision.
+                    let mut failed = Delivery::default();
+                    let _ = failed.update(Snapshot::current(), |_| Ok(Err(failure)));
+                    self.delivery = failed;
+                    failure.message()
+                } else {
+                    reason_for(why)
+                }
+            }
+            // The delivery query retains the last settings error. The
+            // environment row shows the current problem, including a loss.
+            ObserveError::Control(why) => reason_for(why),
+        };
+        self.set(id, started, None, Some(reason));
+    }
+
+    fn fresh_idle(&self) -> bool {
+        self.stopped || self.idle_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    fn set(&mut self, id: &EnvironmentId, started: Instant, idle_for: Option<Duration>, reason: Option<&'static str>) {
+        if self.valid_after.is_some_and(|t| t >= started) {
+            return;
+        }
+        self.idle_until = idle_for.map(|duration| started + duration);
+        if let Some(why) = reason.filter(|why| Some(*why) != self.reason) {
+            crate::log::warn("core", &format!("guest control for {}: {why}", id.as_str()));
+        }
+        self.reason = reason;
+    }
+}
+
+impl Target {
+    fn report(&self) -> std::sync::MutexGuard<'_, Observation> {
+        self.report.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn send(&self, command: Command) -> Result<(), String> {
+        self.worker.as_ref().ok_or(UNKNOWN)?.commands.send(command).map_err(|_| UNKNOWN.into())
+    }
+
+    fn failed(&mut self, id: &EnvironmentId) {
+        self.delay = (self.delay * 2).clamp(RETRY, Duration::from_secs(60));
+        self.retry = Some(Instant::now() + self.delay);
+        let mut report = self.report();
+        report.disconnected();
+        report.set(id, Instant::now(), None, Some(FAILED));
+    }
+
+    fn supervise(&mut self, id: &EnvironmentId, spawn: impl FnOnce() -> std::io::Result<Worker>) {
+        if let Some(worker) = &self.worker {
+            if !worker.thread.is_finished() {
+                if self.report().reason != Some(FAILED) {
+                    self.delay = Duration::ZERO
+                }
+                return;
+            }
+            self.worker = None;
+            self.failed(id);
+        }
+        if self.retry.is_some_and(|next| Instant::now() < next) {
+            return;
+        }
+        self.retry = None;
+        match spawn() {
+            Ok(worker) => self.worker = Some(worker),
+            Err(_) => self.failed(id),
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| !worker.thread.is_finished()) && self.report().fresh_idle()
+    }
+}
+
+static FLEET: LazyLock<Mutex<Option<Fleet>>> = LazyLock::new(Default::default);
+static SCANNING: Mutex<()> = Mutex::new(());
+
+impl Fleet {
+    fn holds(&self) -> bool {
+        self.checked.is_none_or(|t| t.elapsed() >= FRESH) || self.targets.values().any(|t| !t.idle())
+    }
+
+    fn registry(&mut self, snapshot: Result<Option<Vec<Entry>>, String>) {
+        match snapshot {
+            Ok(entries) => {
+                let newer = entries.is_none();
+                if self.newer != newer {
+                    self.checked = None;
+                }
+                self.newer = newer;
+                // Even a receipt added and removed between two reads must
+                // invalidate a countdown or an outstanding power decision.
+                if self.reconcile(entries.unwrap_or_default()) {
+                    crate::activity::touch();
+                }
+            }
+            Err(_) => self.checked = None,
+        }
+    }
+
+    fn reconcile(&mut self, entries: Vec<Entry>) -> bool {
+        let mut next = HashMap::new();
+        let mut changed = self.checked.is_none();
+        for entry in entries {
+            if entry.archive() {
+                continue;
+            }
+            let id = entry.record.id.clone();
+            let Ok(receipt) = serde_json::to_vec(&entry) else {
+                self.checked = None;
+                return true;
+            };
+            changed |= self.targets.get(&id).is_none_or(|t| t.receipt != receipt);
+            let mut target = self
+                .targets
+                .remove(&id)
+                .filter(|target| target.receipt == receipt)
+                .unwrap_or_else(|| Target { receipt, ..Target::default() });
+            let connected = target.report().connected;
+            if !connected {
+                target.proxy = None;
+            } else if target.proxy.as_ref().is_none_or(|w| w.finished()) {
+                target.proxy = super::approvals::watch(&entry);
+            }
+            target.name = entry.record.name.as_str().into();
+            let report = Arc::clone(&target.report);
+            target.supervise(&id, || {
+                let (commands, rx) = mpsc::channel();
+                let thread = std::thread::Builder::new().name("luna-guest-control".into()).spawn(move || observe(entry, report, rx))?;
+                Ok(Worker { commands, thread })
+            });
+            next.insert(id, target);
+        }
+        // A leftover target left the fleet or became an archive. Archives
+        // carry no activity and must not reset every subsequent countdown.
+        changed |= !self.targets.is_empty();
+        self.targets = next;
+        self.checked = Some(Instant::now());
+        changed
+    }
+
+    fn checks(&self) -> Result<Checks, String> {
+        if self.holds() {
+            return Err(UNKNOWN.into());
+        }
+        let mut checks = Checks::default();
+        for target in self.targets.values() {
+            let group = if target.report().connected { &mut checks.live } else { &mut checks.inactive };
+            group.push(target.worker.as_ref().ok_or(UNKNOWN)?.commands.clone());
+        }
+        Ok(checks)
+    }
+}
+
+#[derive(Default)]
+struct Checks {
+    inactive: Vec<mpsc::Sender<Command>>,
+    live: Vec<mpsc::Sender<Command>>,
+}
+
+pub(super) fn watch() {
+    if !super::image::environments_enabled() {
+        return;
+    }
+    *FLEET.lock().unwrap_or_else(|e| e.into_inner()) = Some(Fleet::default());
+    refresh();
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(2));
+        refresh();
+    });
+}
+
+pub(super) fn refresh() {
+    if FLEET.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        return;
+    }
+    // Serialize only snapshots, never Docker I/O. A late snapshot must
+    // not reintroduce a receipt after removal or replacement.
+    let _scan = SCANNING.lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = Store::monitored(&crate::paths::data_dir());
+    let mut fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fleet) = fleet.as_mut() else { return };
+    fleet.registry(snapshot);
+}
+
+#[cfg(not(test))]
+pub(super) fn shutdown() {
+    // Drop the approval pipes only after the control endpoint has had
+    // a chance to return an explicit denial to any waiting clients.
+    let root = crate::paths::data_dir();
+    if FLEET.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        return;
+    }
+    let Ok(Some(entries)) = Store::monitored(&root) else { return };
+    use super::driver::sidecar;
+    std::thread::scope(|scope| {
+        for entry in entries.iter().filter(|e| sidecar::recorded(e)) {
+            let path = &root;
+            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                if sidecar::shutdown(path, entry).is_err() {
+                    crate::log::warn("core", &format!("Docker proxy shutdown not confirmed for {}", entry.record.id.as_str()));
+                }
+            });
+        }
+    });
+    *FLEET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub(super) fn held() -> bool {
+    FLEET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(Fleet::holds)
+}
+
+pub(super) fn row_status(id: &EnvironmentId) -> (Option<String>, Option<&'static str>) {
+    let fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(target) = fleet.as_ref().and_then(|f| f.targets.get(id)) else { return (None, None) };
+    let report = target.report();
+    report.row_status(target.proxy.as_ref().is_some_and(|p| p.offline()))
+}
+
+pub(super) fn wind_down(id: &EnvironmentId) -> Result<(), String> {
+    let until = Instant::now() + Duration::from_secs(12);
+    let (send, recv) = mpsc::channel();
+    FLEET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|f| f.targets.get(id))
+        .ok_or(UNKNOWN)?
+        .send(Command::WindDown(until, send))?;
+    recv.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| UNKNOWN)?
+}
+
+pub(super) fn confirm() -> Result<Vec<Sealed>, String> {
+    refresh();
+    let checks = match FLEET.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(fleet) => fleet.checks()?,
+        None => return Ok(Vec::new()),
+    };
+    let revision = || Snapshot::current().map(|(doc, _)| doc.revision().clone());
+    let before = (!checks.live.is_empty()).then(revision);
+    let seals = decide(checks)?;
+    if before.is_some_and(|version| version != revision()) || !seals.iter().all(Sealed::valid) {
+        return Err(UNKNOWN.into());
+    }
+    Ok(seals)
+}
+
+fn decide(checks: Checks) -> Result<Vec<Sealed>, String> {
+    // Coreless probes can take longer than a live seal's lease. Keep
+    // parallelism within each phase and a single overall deadline.
+    let until = Instant::now() + Duration::from_secs(12);
+    let mut seals = Vec::new();
+    for (live, group) in [(false, checks.inactive), (true, checks.live)] {
+        let mut replies = Vec::new();
+        for worker in group {
+            let (send, recv) = mpsc::channel();
+            worker.send(Command::Check(live, send)).map_err(|_| UNKNOWN)?;
+            replies.push(recv);
+        }
+        for answer in replies {
+            if let Some(sealed) = answer.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| UNKNOWN)?? {
+                seals.push(sealed);
+            }
+        }
+    }
+    if seals.iter().all(Sealed::valid) {
+        Ok(seals)
+    } else {
+        Err(UNKNOWN.into())
+    }
+}
+
+pub(super) fn invalidate(id: &EnvironmentId) {
+    if let Some(target) = FLEET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|f| f.targets.get(id)) {
+        let mut report = target.report();
+        report.disconnected();
+        report.valid_after = Some(Instant::now());
+        let _ = target.send(Command::Wake);
+    }
+}
+
+// Scoped to this coordinator process and immutable container receipt.
+// A replacement gets a first contact. A rollback to a seen container
+// retains its history even if the worker has been replaced.
+#[derive(Default)]
+struct History {
+    observed: bool,
+    recovered: bool,
+    uncertain: bool,
+}
+impl History {
+    fn should_start(&self, state: GuestState) -> Result<bool, String> {
+        match state {
+            GuestState::Live | GuestState::Quit => Ok(false),
+            GuestState::QuitPending => Err(super::driver::QUIT_PENDING.into()),
+            GuestState::Lost if self.recovered => Err(LOST.into()),
+            GuestState::Lost => Ok(true),
+            GuestState::Idle if self.uncertain => Err(LOST.into()),
+            GuestState::Idle => Ok(!self.observed),
+        }
+    }
+
+    fn claim(&mut self, state: GuestState) -> Result<(), String> {
+        if !self.should_start(state)? {
+            return Err(UNKNOWN.into());
+        }
+        // A clean first contact is serialized by the target lock. Only
+        // a Welcome proves this coordinator observed a running core. A
+        // recovery with no reply, however, consumes the one attempt.
+        if state == GuestState::Lost {
+            self.uncertain = true;
+            self.recovered = true;
+        }
+        Ok(())
+    }
+
+    fn refused(&mut self, state: GuestState) {
+        if state == GuestState::Lost {
+            self.uncertain = false;
+            self.recovered = false;
+        }
+    }
+
+    fn live(&mut self) {
+        self.observed = true;
+        self.uncertain = false;
+    }
+}
+
+type Histories = HashMap<(EnvironmentId, String), History>;
+fn history<T>(entry: &Entry, f: impl FnOnce(&mut History) -> T) -> T {
+    static STARTS: LazyLock<Mutex<Histories>> = LazyLock::new(Default::default);
+    let key = (entry.record.id.clone(), entry.record.container_id.clone().expect("pinned container"));
+    f(STARTS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default())
+}
+
+pub(super) fn should_start(entry: &Entry, state: GuestState) -> Result<bool, String> {
+    history(entry, |h| h.should_start(state))
+}
+
+pub(super) fn claim_start(entry: &Entry, state: GuestState) -> Result<(), String> {
+    history(entry, |h| h.claim(state))
+}
+
+pub(super) fn refused(entry: &Entry, state: GuestState) {
+    history(entry, |h| h.refused(state));
+}
+
+pub(super) fn live(entry: &Entry) {
+    history(entry, History::live);
+}
+
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Delivery {
+    desired: Option<Revision>,
+    #[serde(skip)]
+    received: Option<Revision>,
+    applied: Option<Revision>,
+    accounts: crate::account_settings::templates::Report,
+    state: DeliveryState,
+    library: Option<String>,
+    skipped: Skipped,
+    #[serde(skip)]
+    retry_after: Option<Instant>,
+    #[serde(skip)]
+    delay: Duration,
+}
+
+#[derive(Clone, Default, serde::Serialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase", tag = "status", content = "reason")]
+enum DeliveryState {
+    Applied,
+    #[default]
+    Pending,
+    Failed(Failure),
+}
+
+impl Delivery {
+    fn summary(&self) -> String {
+        let mut line = match self.state {
+            DeliveryState::Applied => "Settings applied".to_owned(),
+            DeliveryState::Pending => "Settings pending".to_owned(),
+            DeliveryState::Failed(error) => format!("Settings failed. {}", error.message()),
+        };
+        let a = &self.accounts;
+        if a.previous_job {
+            line.push_str(" · Previous helper exit unconfirmed. Restart the container if this persists.");
+        }
+        if a.rebuilt {
+            line.push_str(" · Rebuilt damaged template receipt. Check local rules.");
+        }
+        for (label, names, extra) in [("Failed accounts", &a.failures, a.failed_more), ("Waiting for", &a.pending, a.more)] {
+            if names.is_empty() && extra == 0 {
+                continue;
+            }
+            line.push_str(&format!(" · {label} "));
+            line.push_str(&names.join(", "));
+            if extra != 0 {
+                if !names.is_empty() {
+                    line.push_str(" and ");
+                }
+                line.push_str(&format!("{extra} more"));
+            }
+        }
+        if !self.skipped.templates.is_empty() {
+            line.push_str(" · Skipped ");
+            line.push_str(&self.skipped.templates.iter().cloned().collect::<Vec<_>>().join(", "));
+        }
+        line.push_str(" · ");
+        line.push_str(self.library.as_deref().unwrap_or("Library pending"));
+        line
+    }
+
+    fn disconnect(&mut self) {
+        self.library = None;
+        self.received = None;
+        self.applied = None;
+        if self.state == DeliveryState::Applied {
+            self.state = DeliveryState::Pending;
+        }
+    }
+
+    fn settled(&self) -> bool {
+        // A terminal refusal is reported and retried with backoff. A
+        // busy writer still owes the latest revision an attempt.
+        let acknowledged = self.received.is_some() && self.received == self.desired;
+        (self.state != DeliveryState::Pending || (acknowledged && self.accounts.previous_job)) && !self.accounts.waiting()
+    }
+
+    fn refresh(&mut self, link: &mut Link) -> Result<(), String> {
+        self.update(Snapshot::current(), |doc| link.sync(doc))?;
+        if self.state == DeliveryState::Applied {
+            if let Some(revision) = &self.received {
+                let result = link.accounts(revision)?;
+                self.progress(result);
+            }
+        }
+        Ok(())
+    }
+
+    fn progress(&mut self, result: Result<crate::account_settings::templates::Report, Failure>) {
+        self.accounts = result.as_ref().ok().cloned().unwrap_or_default();
+        self.state = match result {
+            Err(Failure::Busy) => DeliveryState::Pending,
+            Err(error) => {
+                self.received = None;
+                self.defer(error)
+            }
+            Ok(report) if report.failed => self.defer(Failure::Apply),
+            Ok(report) if report.previous_job || report.waiting() => DeliveryState::Pending,
+            Ok(_) => DeliveryState::Applied,
+        };
+        self.applied = if self.state == DeliveryState::Applied { self.received.clone() } else { None };
+    }
+
+    fn defer(&mut self, why: Failure) -> DeliveryState {
+        self.delay = (self.delay * 2).clamp(Duration::from_secs(30), Duration::from_secs(300));
+        self.retry_after = Some(Instant::now() + self.delay);
+        DeliveryState::Failed(why)
+    }
+
+    fn before_seal(&self) -> Result<(), String> {
+        self.settled().then_some(()).ok_or_else(|| UNKNOWN.into())
+    }
+
+    fn update(
+        &mut self,
+        snapshot: Result<(Snapshot, Skipped), Failure>,
+        mut send: impl FnMut(&Snapshot) -> Result<Result<Revision, Failure>, String>,
+    ) -> Result<(), String> {
+        let (snapshot, skipped) = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.desired = None;
+                self.accounts = Default::default();
+                self.state = DeliveryState::Failed(error);
+                return Ok(());
+            }
+        };
+        if self.desired.as_ref() != Some(snapshot.revision()) {
+            self.accounts = Default::default();
+            self.delay = Duration::ZERO;
+        } else if self.retry_after.is_some_and(|t| t > Instant::now()) {
+            return Ok(());
+        }
+        self.retry_after = None;
+        self.desired = Some(snapshot.revision().clone());
+        self.skipped = skipped;
+        self.state = if self.received == self.desired {
+            DeliveryState::Applied
+        } else {
+            match send(&snapshot)? {
+                Ok(rev) if &rev == snapshot.revision() => {
+                    self.received = Some(rev);
+                    DeliveryState::Applied
+                }
+                Ok(_) | Err(Failure::Busy) => DeliveryState::Pending,
+                Err(why) => self.defer(why),
+            }
+        };
+        Ok(())
+    }
+}
+
+pub(super) fn delivery(id: &EnvironmentId) -> Delivery {
+    let mut delivery = FLEET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|f| f.targets.get(id))
+        .map(|t| t.report().delivery.clone())
+        .unwrap_or_default();
+    match Snapshot::current() {
+        Ok((doc, skipped)) => {
+            if delivery.desired.as_ref() != Some(doc.revision()) {
+                delivery.accounts = Default::default();
+                delivery.desired = Some(doc.revision().clone());
+                delivery.state = DeliveryState::Pending;
+            }
+            delivery.skipped = skipped;
+        }
+        Err(e) => delivery.state = DeliveryState::Failed(e),
+    }
+    delivery
+}
+
+fn poll(
+    entry: &Entry,
+    link: &mut Option<Link>,
+    delivery: &mut Delivery,
+    running: &mut bool,
+) -> Result<(bool, Option<crate::power::Pulse>), ObserveError> {
+    if link.is_none() {
+        delivery.disconnect();
+        *link = Driver::observe(entry, true, running)?;
+    }
+    match link {
+        Some(link) => {
+            let status = link.status()?;
+            if !status.sealed {
+                delivery.refresh(link)?;
+                delivery.library = Some(link.library(entry.record.id.as_str(), entry.record.name.as_str())?);
+            }
+            let pulse = link.activity(crate::power::epoch(), false)?;
+            let quiet = link.build_matches && pulse.as_ref().is_some_and(crate::power::Pulse::quiet);
+            Ok((status.free() && delivery.settled() && quiet, pulse))
+        }
+        None => Ok((true, None)),
+    }
+}
+
+// Never echo Docker stderr or any guest-supplied payload to the log or UI.
+fn reason_for(error: &str) -> &'static str {
+    match error {
+        LOST => LOST,
+        super::driver::QUIT_PENDING => super::driver::QUIT_PENDING,
+        "Guest control needs Refresh." => "Guest control needs Refresh.",
+        "Docker Desktop is unavailable." => "Docker Desktop is unavailable.",
+        _ => "Unable to verify guest control. Check Docker Desktop and the environment in Settings.",
+    }
+}
+
+fn inactive_delay(id: &EnvironmentId, previous: Duration) -> Duration {
+    let stagger = u64::from_str_radix(&id.as_str()[..4], 16).unwrap_or_default() % 15;
+    (previous * 2).clamp(Duration::from_secs(60 + stagger), Duration::from_secs(300))
+}
+
+#[derive(Default)]
+struct Backoff {
+    delay: Duration,
+    healthy: Option<Instant>,
+}
+
+impl Backoff {
+    fn success(&mut self, connected: bool) {
+        // A peer can evict a just-admitted connection. Only a stable
+        // stream of heartbeats or confirmed inactivity clears the delay.
+        if !connected || self.healthy.get_or_insert_with(Instant::now).elapsed() >= FRESH {
+            *self = Self::default();
+        }
+    }
+
+    fn failure(&mut self, error: &ObserveError) -> Duration {
+        // Retrying a launch, even after a busy writer, repeats the
+        // inspection and starts another process. A live sync does neither.
+        let limit = if matches!(error, ObserveError::Launch(_)) { 300 } else { 60 };
+        self.healthy = None;
+        self.delay = (self.delay * 2).clamp(RETRY, Duration::from_secs(limit));
+        self.delay
+    }
+}
+
+fn dispatch_wind_down(until: Instant, send: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if Instant::now() >= until {
+        return Err(UNKNOWN.into());
+    }
+    send()
+}
+
+fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Command>) {
+    let id = &entry.record.id;
+    let mut link: Option<Link> = None;
+    let mut retry = Backoff::default();
+    let mut inactive = Duration::ZERO;
+    let mut wait = Duration::ZERO;
+    let mut delivery = Delivery::default();
+    let mut running = false;
+    let mut published = None;
+    loop {
+        // Publish the same summary as the initial registry read. Never
+        // hold the observation lock while notifying window readers.
+        let current = row_status(id);
+        if published.as_ref() != Some(&current) {
+            crate::emit::to_ui("environment://delivery", serde_json::json!({"id":id.as_str(),"summary":current.0,"error":current.1}));
+            published = Some(current);
+        }
+        let started;
+        // Stopped containers park until an attachment, registry change
+        // or final shutdown probe. A running coreless guest still gets
+        // the staggered discovery cadence.
+        let command = if report.lock().unwrap_or_else(|e| e.into_inner()).stopped {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(wait)
+        };
+        let result = match command {
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Ok(Command::Closing(epoch, before, until, reply)) => {
+                report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();
+                if let Some(mut live) = link.take() {
+                    if Instant::now() < until && delivery.settled() {
+                        let sent = Instant::now();
+                        if let Ok(Some(now)) = live.activity(epoch, true) {
+                            if accepts(&before, &now, epoch, until) {
+                                let _ = reply.send(Closed { live, proof: now, sent });
+                            }
+                        }
+                    }
+                }
+                wait = RETRY;
+                continue;
+            }
+            Ok(Command::Quit(until, reply)) => {
+                report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();
+                let result = quit_target(
+                    until,
+                    link.take(),
+                    || Driver::observe(&entry, false, &mut false),
+                    |mut live| live.end_sessions(crate::power::epoch(), true).is_ok(),
+                );
+                let _ = reply.send(result);
+                wait = RETRY;
+                continue;
+            }
+            Ok(Command::Check(expected_live, reply)) => {
+                // Do not reconnect a lost live link under the last idle
+                // heartbeat. Stopped and coreless receipts need a new probe.
+                let decision = match (expected_live, link.take()) {
+                    (true, Some(mut live)) => {
+                        // A local edit can race the last heartbeat. Offer
+                        // it before sealing and veto if the writer is busy.
+                        delivery.refresh(&mut live).and_then(|()| delivery.before_seal()).and_then(|()| live.seal().map(Some))
+                    }
+                    (false, None) => {
+                        Driver::observe(&entry, false, &mut false).map_err(|_| UNKNOWN.to_string()).and_then(|found| match found {
+                            None => Ok(None),
+                            Some(_) => Err(UNKNOWN.into()),
+                        })
+                    }
+                    _ => Err(UNKNOWN.into()),
+                };
+                if !matches!(decision, Ok(None)) {
+                    report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();
+                    wait = RETRY;
+                }
+                let _ = reply.send(decision);
+                continue;
+            }
+            Ok(Command::WindDown(until, reply)) => {
+                let _ = reply.send(dispatch_wind_down(until, || {
+                    link.take().ok_or_else(|| UNKNOWN.to_owned()).and_then(|mut live| live.wind_down())
+                }));
+                wait = RETRY;
+                report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();
+                continue;
+            }
+            command => {
+                if super::coordinator::frozen() {
+                    wait = Duration::from_millis(250);
+                    continue;
+                }
+                if matches!(command, Ok(Command::Wake)) {
+                    // A UI reattachment must not tear down a live control pipe.
+                    inactive = Duration::ZERO;
+                }
+                started = Instant::now();
+                let previous = link.is_some();
+                let result = poll(&entry, &mut link, &mut delivery, &mut running);
+                if result.is_ok() && !previous && link.is_some() {
+                    crate::log::info("core", &format!("guest control connected for {}", id.as_str()));
+                }
+                result
+            }
+        };
+        let mut record = report.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok((idle, pulse)) => {
+                if record.valid_after.is_some_and(|at| at >= started) {
+                    wait = RETRY;
+                    continue;
+                }
+                let moved = record.connected != link.is_some()
+                    || record.reason.is_some()
+                    || record.pulse.as_ref().map(|(_, p)| p.stamp) != pulse.as_ref().map(|p| p.stamp);
+                record.pulse = pulse.map(|p| (started, p));
+                record.incompatible = link.as_ref().is_some_and(|l| !l.supports_power());
+                record.mismatch = link.as_ref().is_some_and(|l| !l.build_matches);
+                record.connected = link.is_some();
+                retry.success(record.connected);
+                inactive = if link.is_some() { Duration::ZERO } else { inactive_delay(id, inactive) };
+                wait = inactive.max(BEAT);
+                record.delivery = delivery.clone();
+                record.stopped = !running;
+                record.set(id, started, idle.then_some(inactive + FRESH), None);
+                drop(record);
+                if moved {
+                    crate::activity::touch();
+                }
+            }
+            Err(error) => {
+                record.failed(id, started, &error);
+                drop(record);
+                link = None;
+                wait = retry.failure(&error);
+                crate::activity::touch();
+            }
+        }
+    }
+}
+
+mod power;
+use power::{accepts, quit_target, Closed, QuitResult};
+pub(crate) use power::{add_activity, quit_all, wake_links, Barrier};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_delivery_updates_preserve_the_proxy_warning_until_it_recovers() {
+        let mut state = Observation { connected: true, ..Default::default() };
+        let (pending, proxy) = state.row_status(true);
+        assert!(proxy.unwrap().contains("Docker proxy"));
+        state.delivery.state = DeliveryState::Applied;
+        let (applied, warning) = state.row_status(true);
+        assert_ne!(applied, pending);
+        assert_eq!(warning, proxy);
+        assert_eq!(state.row_status(false), (applied, None));
+        state.reason = Some(UNKNOWN);
+        assert_eq!(state.row_status(true).1, Some(UNKNOWN));
+        state.connected = false;
+        state.reason = None;
+        assert_eq!(state.row_status(true), (None, None));
+    }
+
+    #[test]
+    fn settings_row_includes_library_progress_and_refusal() {
+        let mut d = Delivery::default();
+        assert!(d.summary().contains("Library pending"));
+        for summary in ["Library applied", "Library failed · Source unavailable"] {
+            d.library = Some(summary.into());
+            assert!(d.summary().contains(summary));
+        }
+        d.disconnect();
+        assert!(d.summary().contains("Library pending"));
+    }
+
+    #[test]
+    fn unconfirmed_jobs_and_rebuilt_receipts_have_visible_delivery_reasons() {
+        let mut d = Delivery::default();
+        let doc = Snapshot::from_settings(crate::settings::Settings::default(), &mut None).unwrap();
+        d.update(Ok(doc), |d| Ok(Ok(d.revision().clone()))).unwrap();
+        d.progress(Ok(crate::account_settings::templates::Report {
+            previous_job: true,
+            pending: vec!["claude/held".into()],
+            rebuilt: true,
+            ..Default::default()
+        }));
+        let summary = d.summary();
+        assert!(summary.contains("Previous helper") && summary.contains("claude/held") && summary.contains("Rebuilt"));
+        assert_eq!(d.state, DeliveryState::Pending);
+        d.before_seal().unwrap();
+        let mut both = d.accounts.clone();
+        both.account_busy = true;
+        d.progress(Ok(both));
+        assert!(d.before_seal().is_err());
+    }
+
+    #[test]
+    fn handing_a_link_to_closure_or_quit_invalidates_the_idle_sample() {
+        let mut report = Observation {
+            connected: true,
+            idle_until: Some(Instant::now() + FRESH),
+            pulse: Some((Instant::now(), Default::default())),
+            ..Default::default()
+        };
+        report.disconnected();
+        assert!(!report.connected && !report.fresh_idle() && report.pulse.is_none());
+    }
+
+    #[test]
+    fn first_contact_orderly_exit_and_one_recovery_per_container() {
+        let mut h = History::default();
+        assert!(h.should_start(GuestState::QuitPending).is_err());
+        assert!(!h.should_start(GuestState::Live).unwrap());
+        assert!(!h.should_start(GuestState::Quit).unwrap());
+        assert!(h.should_start(GuestState::Idle).unwrap());
+        h.claim(GuestState::Idle).unwrap();
+        assert!(h.should_start(GuestState::Idle).unwrap());
+        h.live();
+        assert!(!h.should_start(GuestState::Idle).unwrap());
+        h.claim(GuestState::Lost).unwrap();
+        h.refused(GuestState::Lost);
+        h.claim(GuestState::Lost).unwrap();
+        assert!(h.claim(GuestState::Lost).is_err());
+        assert!(h.should_start(GuestState::Idle).is_err());
+        h.live();
+        assert!(!h.should_start(GuestState::Idle).unwrap());
+        assert!(h.should_start(GuestState::Lost).is_err());
+        let mut found = History::default();
+        found.live();
+        assert!(!found.should_start(GuestState::Idle).unwrap());
+    }
+
+    #[test]
+    fn busy_writer_vetoes_automatic_shutdown_until_the_latest_attempt_settles() {
+        let doc = Snapshot::from_settings(crate::settings::Settings::default(), &mut None).unwrap();
+        let mut delivery = Delivery::default();
+        delivery.update(Ok(doc.clone()), |_| Ok(Err(Failure::Busy))).unwrap();
+        assert!(delivery.before_seal().is_err());
+        assert!(!delivery.settled());
+        delivery.update(Ok(doc.clone()), |d| Ok(Ok(d.revision().clone()))).unwrap();
+        delivery.progress(Ok(crate::account_settings::templates::Report { pending: vec!["codex/work".into()], ..Default::default() }));
+        assert!(delivery.before_seal().is_err());
+        assert!(delivery.applied.is_none());
+        assert!(delivery.summary().contains("codex/work"));
+        delivery.update(Ok(doc), |_| panic!("already received")).unwrap();
+        delivery.progress(Ok(Default::default()));
+        delivery.before_seal().unwrap();
+        assert_eq!(delivery.applied, delivery.desired);
+        assert!(delivery.settled());
+    }
+
+    #[test]
+    fn hard_refusals_survive_disconnect_and_back_off_until_an_edit() {
+        assert_eq!(Failure::reported("Guest control needs Refresh."), None);
+        assert_eq!(reason_for("Guest control needs Refresh."), "Guest control needs Refresh.");
+        let mut settings = crate::settings::Settings::default();
+        let mut seq = None;
+        let doc = Snapshot::from_settings(settings.clone(), &mut seq).unwrap();
+        for why in [Failure::Apply, Failure::Invalid, Failure::Stale] {
+            let mut report = Observation::default();
+            report.delivery.update(Ok(doc.clone()), |_| Ok(Err(why))).unwrap();
+            report.disconnected();
+            assert_eq!(report.delivery.state, DeliveryState::Failed(why));
+            let id = super::super::fresh_id();
+            for error in [LOST, "Docker Desktop is unavailable."] {
+                report.failed(&id, Instant::now(), &ObserveError::Control(error.into()));
+                assert_eq!(report.reason, Some(error));
+                assert_eq!(report.delivery.state, DeliveryState::Failed(why));
+            }
+            report.delivery.update(Ok(doc.clone()), |_| panic!("sent too soon")).unwrap();
+            settings.max_helpers += 1;
+            let newer = Snapshot::from_settings(settings.clone(), &mut seq).unwrap();
+            report.delivery.update(Ok(newer), |d| Ok(Ok(d.revision().clone()))).unwrap();
+            assert_eq!(report.delivery.state, DeliveryState::Applied);
+        }
+    }
+
+    #[test]
+    fn busy_delivery_retries_only_the_latest_revision() {
+        let mut status = Delivery::default();
+        let mut seq = None;
+        let mut settings = crate::settings::Settings::default();
+        let first = Snapshot::from_settings(settings.clone(), &mut seq).unwrap();
+        let stale = first.0.revision().clone();
+        status.update(Ok(first), |_| Ok(Err(Failure::Busy))).unwrap();
+        assert_eq!(status.state, DeliveryState::Pending);
+        settings.max_helpers += 1;
+        let latest = Snapshot::from_settings(settings, &mut seq).unwrap();
+        status.update(Ok(latest.clone()), |_| Ok(Ok(stale.clone()))).unwrap();
+        assert_eq!(status.state, DeliveryState::Pending);
+        status
+            .update(Ok(latest.clone()), |s| {
+                assert!(s.revision().sequence > stale.sequence);
+                Ok(Ok(s.revision().clone()))
+            })
+            .unwrap();
+        assert_eq!(status.state, DeliveryState::Applied);
+        status.update(Ok(latest), |_| panic!("duplicate write")).unwrap();
+        status.update(Err(Failure::Unreadable), |_| panic!("read failed")).unwrap();
+        assert_eq!(status.state, DeliveryState::Failed(Failure::Unreadable));
+    }
+
+    #[test]
+    fn archived_volumes_do_not_keep_resetting_the_power_countdown() {
+        let mut fleet = Fleet::default();
+        let mut entry = super::super::driver::test_creation_entry("a");
+        assert!(fleet.reconcile(vec![entry.clone()]));
+        entry.migration = Some(super::super::store::Migration::Archive);
+        assert!(fleet.reconcile(vec![entry.clone()]));
+        assert!(!fleet.reconcile(vec![entry]));
+        assert!(fleet.targets.is_empty());
+        assert!(!fleet.holds());
+    }
+
+    #[test]
+    fn inactive_observations_clear_holds_until_invalidated_or_stale() {
+        let mut fleet = Fleet::default();
+        assert!(fleet.holds());
+        fleet.reconcile(vec![]);
+        assert!(!fleet.holds());
+        let id = super::super::fresh_id();
+        let mut entry = super::super::driver::test_creation_entry("a");
+        entry.record.id = id.clone();
+        entry.recovery = true;
+        fleet.reconcile(vec![entry]);
+        let until = Instant::now() + Duration::from_secs(2);
+        while fleet.holds() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let target = &fleet.targets[&id];
+        assert!(target.report().stopped);
+        target.report().stopped = false;
+        target.report().idle_until = Some(Instant::now() - FRESH);
+        assert!(fleet.holds());
+        let old = Instant::now();
+        target.report().valid_after = Some(Instant::now());
+        target.report().set(&id, old, Some(FRESH), None);
+        assert!(fleet.holds());
+        let mut wait = inactive_delay(&id, Duration::ZERO);
+        assert!(wait >= Duration::from_secs(60));
+        for _ in 0..5 {
+            wait = inactive_delay(&id, wait)
+        }
+        assert_eq!(wait, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn launch_or_loss_after_an_idle_heartbeat_vetoes_replacement() {
+        for failure in [Some("a launch raced the seal"), None] {
+            let id = super::super::fresh_id();
+            let (commands, rx) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let Command::Check(true, reply) = rx.recv().unwrap() else { panic!() };
+                if let Some(reason) = failure {
+                    reply.send(Err(reason.into())).unwrap()
+                }
+            });
+            let target = Target { worker: Some(Worker { commands, thread }), ..Target::default() };
+            target.report().connected = true;
+            target.report().set(&id, Instant::now(), Some(FRESH), None);
+            let fleet = Fleet { newer: false, checked: Some(Instant::now()), targets: HashMap::from([(id, target)]) };
+            assert!(!fleet.holds());
+            assert!(decide(fleet.checks().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn expired_wind_down_is_never_sent() {
+        assert!(dispatch_wind_down(Instant::now(), || panic!("sent after timeout")).is_err());
+    }
+
+    #[test]
+    fn slow_inactive_probe_finishes_before_the_live_lease_starts() {
+        let (inactive, probe) = mpsc::channel();
+        let (live, seal) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let Command::Check(false, reply) = probe.recv().unwrap() else { panic!() };
+            assert!(matches!(seal.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            reply.send(Ok(None)).unwrap();
+            let Command::Check(true, reply) = seal.recv().unwrap() else { panic!() };
+            reply.send(Err("busy".into())).unwrap();
+        });
+        assert!(matches!(decide(Checks {inactive: vec![inactive], live:vec![live]}), Err(e) if e=="busy"));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn refused_starts_back_off_even_when_a_settings_writer_is_busy() {
+        for why in [Failure::Busy.message(), Failure::Apply.message(), "no reply"] {
+            let error = ObserveError::Launch(why.into());
+            let mut retry = Backoff::default();
+            for seconds in [2, 4, 8, 16, 32, 64, 128, 256, 300, 300] {
+                assert_eq!(retry.failure(&error), Duration::from_secs(seconds));
+            }
+            retry.success(false);
+            assert_eq!(retry.failure(&error), RETRY);
+        }
+    }
+
+    #[test]
+    fn repeated_evictions_back_off_until_the_link_is_stable() {
+        let error = ObserveError::Control(LOST.into());
+        let mut retry = Backoff::default();
+        for seconds in [2, 4, 8, 16, 32, 60, 60] {
+            retry.success(true);
+            assert_eq!(retry.failure(&error), Duration::from_secs(seconds));
+        }
+        retry.healthy = Some(Instant::now() - FRESH);
+        retry.success(true);
+        assert_eq!(retry.failure(&error), RETRY);
+    }
+
+    #[test]
+    fn spawn_failure_and_panic_are_supervised_with_bounded_backoff() {
+        let id = super::super::fresh_id();
+        let mut target = Target::default();
+        target.supervise(&id, || Err(std::io::Error::other("no thread")));
+        assert_eq!(target.report().reason, Some(FAILED));
+        target.supervise(&id, || panic!("too early"));
+        let worker = || {
+            let (commands, _) = mpsc::channel();
+            Ok(Worker { commands, thread: std::thread::spawn(|| panic!("observer panic")) })
+        };
+        target.retry = None;
+        target.supervise(&id, worker);
+        while !target.worker.as_ref().unwrap().thread.is_finished() {
+            std::thread::yield_now()
+        }
+        target.supervise(&id, || panic!("too early"));
+        assert!(!target.idle());
+        assert_eq!(target.delay, RETRY * 2);
+        for _ in 0..10 {
+            target.retry = None;
+            target.supervise(&id, || Err(std::io::Error::other("no thread")));
+        }
+        assert_eq!(target.delay, Duration::from_secs(60));
+        target.retry = None;
+        target.supervise(&id, worker);
+        assert!(target.worker.is_some());
+    }
+}

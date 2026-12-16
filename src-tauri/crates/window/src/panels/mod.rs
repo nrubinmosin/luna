@@ -39,6 +39,8 @@ use serde_json::Value;
 /// `library_write_checked`, the draft's, `account_identity`,
 /// `delete_account_checked`, which are the native window's own.
 pub mod cmd {
+    pub const LIBRARY_INBOX: &str = "library_inbox";
+    pub const LIBRARY_REVIEW: &str = "library_review";
     pub const LIBRARY_OVERVIEW: &str = "library_overview";
     pub const LIBRARY_SYNC: &str = "library_sync";
     pub const LIBRARY_SET_SOURCE: &str = "library_set_source";
@@ -100,6 +102,8 @@ pub mod cmd {
     /// The window's own (`crate::cmd`): the chat list asks for it too.
     pub const LIST_ACCOUNTS: &str = crate::cmd::LIST_ACCOUNTS;
     pub const CREATE_ACCOUNT: &str = "create_account";
+    pub const ACCOUNT_SELECTORS: &str = "account_selectors";
+    pub const MOVE_ACCOUNT_SELECTORS: &str = "move_account_selectors";
     pub const RENAME_ACCOUNT: &str = "rename_account";
     /// `{ provider, name }`: `{ path, id }`, the folder the Delete... question
     /// names.
@@ -129,9 +133,10 @@ pub mod cmd {
 
     pub const ENVIRONMENT_LIST: &str = "environment_list";
     pub const ENVIRONMENT_CREATE: &str = "environment_create";
-    pub const ENVIRONMENT_SELECT: &str = "environment_select";
+    pub const ENVIRONMENT_ATTACH: &str = "environment_attach";
     pub const ENVIRONMENT_START: &str = "environment_start";
     pub const ENVIRONMENT_STOP: &str = "environment_stop";
+    pub const ENVIRONMENT_RECREATE: &str = "environment_recreate";
     pub const ENVIRONMENT_REMOVE: &str = "environment_remove";
     pub const ENVIRONMENT_FORGET: &str = "environment_forget";
     pub const ENVIRONMENT_UPDATE: &str = "environment_update";
@@ -141,14 +146,17 @@ pub mod cmd {
     pub const CALLED: &[&str] = &[
         ENVIRONMENT_LIST,
         ENVIRONMENT_CREATE,
-        ENVIRONMENT_SELECT,
+        ENVIRONMENT_ATTACH,
         ENVIRONMENT_START,
         ENVIRONMENT_STOP,
+        ENVIRONMENT_RECREATE,
         ENVIRONMENT_REMOVE,
         ENVIRONMENT_FORGET,
         ENVIRONMENT_UPDATE,
         ENVIRONMENT_RECOVER,
         ENVIRONMENT_UPDATE_PROGRESS,
+        LIBRARY_INBOX,
+        LIBRARY_REVIEW,
         LIBRARY_OVERVIEW,
         LIBRARY_SYNC,
         LIBRARY_SET_SOURCE,
@@ -189,6 +197,8 @@ pub mod cmd {
         CLI_UPDATE_NOW,
         CLI_ROLL_BACK,
         CREATE_ACCOUNT,
+        ACCOUNT_SELECTORS,
+        MOVE_ACCOUNT_SELECTORS,
         RENAME_ACCOUNT,
         ACCOUNT_IDENTITY,
         EDIT_ACCOUNT_IDENTITY,
@@ -225,13 +235,28 @@ pub mod event {
     pub const ALL: &[&str] = &[CLI_STATUS, CLI_CANARY, ACCOUNT_HEALTH];
 }
 
+/// Even a new stamp on the same live reader invalidates pending account decisions.
+pub(crate) fn reconcile_accounts(models: &Models, cx: &mut App) {
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+    if let Some(Open::Accounts(a)) = layer.read(cx).open.clone()
+        && a.read(cx).belongs_to(models)
+    {
+        a.update(cx, |a, cx| a.reconcile(cx));
+    }
+}
+
 /// One of the panels' events, to the open panel it is about.
-pub(crate) fn on_event(name: &str, payload: &Value, cx: &mut App) {
+pub(crate) fn on_event(models: &Models, name: &str, payload: &Value, cx: &mut App) {
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
     if name == event::ACCOUNT_HEALTH {
-        if let Some(Open::Accounts(a)) = layer.read(cx).open.clone() {
+        if let Some(Open::Accounts(a)) = layer.read(cx).open.clone()
+            && a.read(cx).belongs_to(models)
+        {
             a.update(cx, |a, cx| a.reload_accounts(cx));
         }
+        return;
+    }
+    if models.host.session_paths().is_guest() {
         return;
     }
     let Some(Open::Settings(s)) = layer.read(cx).open.clone() else { return };
@@ -432,6 +457,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 pub struct PanelLayer {
     models: Models,
     pub(crate) open: Option<Open>,
+    library_request: Option<String>,
     focus: FocusHandle,
 }
 
@@ -441,11 +467,14 @@ struct Layer(gpui::WeakEntity<PanelLayer>);
 impl gpui::Global for Layer {}
 
 impl PanelLayer {
+    pub(crate) fn focus_target(&mut self, models: Models) {
+        self.models = models;
+    }
     pub fn new(models: Models, cx: &mut Context<Self>) -> PanelLayer {
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
         let layer = Layer(cx.weak_entity());
         cx.set_global(layer);
-        PanelLayer { models, open: None, focus: cx.focus_handle() }
+        PanelLayer { models, library_request: None, open: None, focus: cx.focus_handle() }
     }
 
     pub fn shown(&self) -> Option<Panel> {
@@ -458,14 +487,29 @@ impl PanelLayer {
         if self.shown() == Some(panel) {
             return;
         }
-        let models = self.models.clone();
+        let models = if panel == Panel::Accounts {
+            let Some(models) = crate::focused_models(cx) else { return };
+            models
+        } else if matches!(panel, Panel::Settings | Panel::Library) {
+            let Some(native) = crate::target_models(&crate::identity::Target::ThisPc, cx) else { return };
+            native
+        } else {
+            self.models.clone()
+        };
         let layer = cx.weak_entity();
         self.open = Some(match panel {
             Panel::Library => Open::Library(cx.new(|cx| LibraryPanel::new(models, layer, window, cx))),
             Panel::Settings => Open::Settings(cx.new(|cx| SettingsPanel::new(models, layer, window, cx))),
             Panel::Accounts => Open::Accounts(cx.new(|cx| AccountsPanel::new(models, layer, window, cx))),
             Panel::Properties => {
-                if let Some(id) = models.workspace.read(cx).state.active.clone() {
+                if let Some(id) = models
+                    .workspace
+                    .read(cx)
+                    .boards(cx)
+                    .home_chat()
+                    .filter(|p| p.target() == models.host.binding().target)
+                    .map(|p| p.id().to_owned())
+                {
                     self.open_properties(&id, window, cx);
                 }
                 return;
@@ -480,7 +524,10 @@ impl PanelLayer {
     }
 
     fn open_properties(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let models = self.models.clone();
+        self.properties_for(self.models.clone(), id, window, cx);
+    }
+
+    fn properties_for(&mut self, models: Models, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let layer = cx.weak_entity();
         self.open = Some(Open::Properties(cx.new(|cx| properties::PropertiesPanel::new(id, models, layer, cx))));
         self.focus.focus(window, cx);
@@ -531,6 +578,13 @@ pub fn open(panel: Panel, window: &mut Window, cx: &mut App) {
     }
 }
 
+pub(crate) fn properties_from_pane(models: Models, id: &str, window: &mut Window, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |l, cx| l.properties_for(models, id, window, cx));
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
 pub(crate) fn open_properties(id: &str, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| l.open_properties(id, window, cx));
@@ -548,9 +602,45 @@ pub(super) fn select_library_entry(sel: crate::library::Sel, window: &mut Window
     }
 }
 
+pub(crate) fn incoming(request: Option<&str>, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |l, cx| {
+            l.library_request = request.map(str::to_owned);
+            if let Some(Open::Library(v)) = &l.open {
+                v.update(cx, |panel, cx| panel.refresh_incoming(cx));
+            }
+            cx.notify();
+        });
+    }
+}
+
 impl Render for PanelLayer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(open) = &self.open else { return div().id("panels") };
+        let Some(open) = &self.open else {
+            let Some(request) = &self.library_request else { return div().id("panels") };
+            let p = self.models.shell.read(cx).palette();
+            let this = cx.weak_entity();
+            let review = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |l, cx| {
+                    if l.open.is_some() {
+                        return;
+                    }
+                    l.open(Panel::Library, window, cx);
+                    if let Some(Open::Library(v)) = &l.open {
+                        v.update(cx, |v, cx| v.show_incoming(cx));
+                    }
+                });
+            });
+            return div().id("panels").absolute().top(crate::title_bar::height()).left_0().right_0().occlude().child(
+                crate::kit::card(&p)
+                    .flex()
+                    .items_center()
+                    .p(u(6.))
+                    .gap(u(8.))
+                    .child(div().min_w_0().flex_1().truncate().child(format!("Library review requested • {request}")))
+                    .child(crate::kit::button("open-library-review", &p, "Review", true, review)),
+            );
+        };
         let p = self.models.shell.read(cx).palette();
         div()
             .id("panels")
@@ -597,7 +687,12 @@ pub(crate) fn describe(cx: &App) -> String {
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return "no panels".into() };
     match &layer.read(cx).open {
         None => "no panel up".into(),
-        Some(Open::Accounts(v)) => format!("accounts up, sign-in {}", v.read(cx).login_state(cx).unwrap_or_else(|| "none".into())),
+        Some(Open::Library(v)) => format!("library up, incoming {}", v.read(cx).incoming_item()),
+        Some(Open::Accounts(v)) => format!(
+            "accounts up, sign-in {}, {}",
+            v.read(cx).login_state(cx).unwrap_or_else(|| "none".into()),
+            v.read(cx).account_state(cx)
+        ),
         Some(open) => format!("{} up", open.panel().name()),
     }
 }
@@ -707,6 +802,11 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             library.update(cx, |l, cx| l.sync_now(cx));
             true
         }
+        ("library-incoming", Some(Open::Library(v))) => {
+            v.update(cx, |v, cx| v.show_incoming(cx));
+            true
+        }
+        ("library-accept", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_accept(rest, cx)),
         ("library-overview" | "library-problems", Some(Open::Library(v))) => {
             v.clone().update(cx, |v, cx| if verb == "library-overview" { v.show_map(cx) } else { v.show_layout_problems(cx) });
             true
@@ -805,6 +905,14 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         ("config", Some(Open::Accounts(v))) => {
             let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
             v.clone().update(cx, |v, cx| v.editor_drive(action, text, window, cx))
+        }
+        ("accounts-target", Some(Open::Accounts(v))) => {
+            v.update(cx, |v, cx| v.pick_target(rest, window, cx));
+            true
+        }
+        ("rename-to", Some(Open::Accounts(v))) => {
+            v.update(cx, |v, cx| v.rename_to(rest, window, cx));
+            true
         }
         ("rename", Some(Open::Accounts(v))) => match rest.parse::<usize>() {
             Ok(i) => {

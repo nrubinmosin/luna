@@ -23,7 +23,7 @@ ranks none of the CLIs' modes.
 | --- | --- |
 | `hub.rs` | loopback HTTP: `/hook/<chat>/<secret>`, `/mcp` (bearer); a thread per request in bounded lanes (`admit.rs`: 64 connections reading headers, 32 hooks, 128 MCP calls; a full lane answers 503); the POST is authenticated before its body is read; headers get 5 s, bodies 30 s, a hook body 64 KiB, an MCP body 4 MiB |
 | `mcp/mod.rs` | JSON-RPC, one message per POST: `initialize` (with `instructions`; protocol `2025-06-18`, `2025-03-26` or `2024-11-05`), `ping`, `tools/list`, `tools/call`, and the notification that cancels a call (a notification gets 202 and no body); `mcp::Call` per call in flight |
-| `mcp/tools.rs` | the sixteen `luna_<resource>_<verb>` tools (`REMOVED`: the old names, refused with the current list) |
+| `mcp/tools.rs` | sixteen shared tools and two This PC Library tools (`REMOVED`: the old names, refused with the current list) |
 | `mcp/args.rs`, `mcp/dispatch.rs`, `mcp/guide.rs` | strict arguments (`arguments_fit`); each call to the agent layer and its log line; the guide by topic (`TOPICS`) |
 | `agents/registry.rs` | the `Registry` behind one lock (`reg()`): tokens (by SHA-256), `Known` sessions, lineage, spawns under way, debts, waits, receipts, names, groups, helpers taken over |
 | `agents/owed.rs` | answers owed (`Owed`), `hand_over` and its undo |

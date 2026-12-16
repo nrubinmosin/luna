@@ -4,7 +4,8 @@ The user's own instructions files and skills, which belong to them rather than
 to any repository, laid out into the accounts and folders each is meant for.
 User-facing behavior: [user guide](../user-guide/library.md).
 
-The selected core owns the Library source, its ledger and copies. An
+The window opens the Library on This PC from every board. Each core
+owns its own Library source, ledger and copies. An
 environment starts with Luna's built-in system texts and its own editable
 `<volume>/luna/library`. It does not import the desktop's Library, accounts,
 credentials or sync settings. A guest has the same editing and layout
@@ -53,21 +54,23 @@ Each skill and instructions file has a **reach** in `settings.json`: `all`,
 `closeness` evaluates the most specific match, with exclusions winning ties.
 For example, `["all", "!claude/home"]` applies to future accounts too, and
 `["all", "!claude", "claude/work"]` includes a specific Claude Code account
-alongside all Codex accounts. Named includes and exclusions both follow
-renames and are dropped on deletion. An account a reach stops taking in
-loses the copy Luna manages for that entry.
+alongside all Codex accounts. Named includes and exclusions follow
+renames only when the user chooses **Move rules** in Accounts. Deleting
+a native account drops its named reaches. Deleting a guest account leaves
+them alone. When an account falls outside an entry's reach, Luna removes
+the copy it manages for that account.
 
-An account's rename carries along, under the pass lock from before its folder
-moves to after the settings are written (`rename_account_held`): its reaches,
-the ledger's notes of every copy under its folder (`written`, re-keyed by path
-prefix, a change of case included, as some lookups take a key as it is).
-Codex's folder plugins lie in the account and move with it. Settings that will
-not write put the account's folder back, then the ledger as it was, or,
-where a folder would not move back, with that folder's notes where it now is;
-the error names what stayed where. A deletion, under the same lock, cleans the
-settings (reaches) and then the ledger's notes under the
-folder, each step one that a second deletion of a folder already gone
-finishes; its folder copies go at the next pass, as copies no longer wanted.
+`rename_account_held` holds the pass lock from before the folder move
+through the settings write. It updates the path prefix of the ledger's
+`written` entries even for a change of case. Codex's folder plugins move
+with the account. If the settings write fails, Luna restores the folder
+and ledger. If rollback cannot move the folder back, the ledger follows
+its actual location and the error identifies what stayed where.
+
+Deletion takes the same lock, removes named reaches for a native account
+and clears the local ledger entries under the folder. Retrying completes
+these steps even when the folder is already gone. The next pass removes
+unwanted copies in project folders.
 
 A session's start (a chat's, a helper's turn) counts its account as in use
 from before its pass waits for the lock until its process is counted itself
@@ -681,3 +684,74 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 | The lock file cannot be opened or locked (tried three times, 50 ms apart; a disk that cannot lock files) | changes and layout passes are refused with `Nothing laid out: no lock on ...`. A session or a helper's turn starts without its pass and Luna logs it. The overview still reads |
 | Sessions started outside Luna | see the account's copies only, not folder skills |
 | A Claude Code session's plugin will not write, or a link stands in its place | the session starts without its folder skills, said as `library.skills-off`; a link at `session-skills` or the session's folder is left alone, logged, never written or removed through; a leftover of a core that died or a refused launch is swept ten minutes after it was made, once its session is neither running nor a helper |
+
+## Environment working copies
+
+`library/exchange` treats an item as a complete skill directory, one
+instructions file or one system override. A manifest hashes a canonical
+map of item names and bytes with the source incarnation (path and held
+directory identity). The empty digest represents absence. The native
+core scans before connected layouts, on connection, after an accepted
+return and every minute per connected target. The guest coalesces turn
+and pane exits on a worker, also scanning before layout and on a timer.
+No tracker or pane lock waits for disk or the control pipe.
+
+The guest migrates an existing `luna/library` to `library` beside the
+private data directory before the first seed. This puts the editable
+copy within helper admission. An existing item that differs is a return.
+All subsequent offers update only clean items or those still matching a
+decision by operation ID and submitted hash. Guest-local work can
+therefore coexist with a verified host revision. Guest layout uses the
+existing reach settings, account ledger and inventory confirmations.
+Only the originating environment receives its inventory token back,
+after the window confirms that inventory.
+
+Both sides keep `library-conflicts` in Luna data outside the source.
+`guest.json` journals bases and pending operations. Each operation has a
+random ID and binds the source, item, base hash and submitted hash.
+`incoming.json` indexes host submissions by target ID and operation ID.
+A decision stays queued for its target until a matching receipt comes
+back from that target. Only then can it enter the 512-entry replay
+history. Each target has room for 1,024 pending items and up to 2,048
+pending and unconfirmed items combined. When full, the host defers new
+submissions and keeps existing decisions. A newer save needs a new review.
+The host binds a view token to the row, requester, source, old and
+new names, current hashes and exclusions. The window pages the file
+inventory and both versions of every changed text. Accept requires the
+last page and per-file binary confirmation.
+The native core rechecks the view under the Library lock. Only the
+matching window's coordinator operation can accept or reject. A tool
+request expires after 120 seconds without deciding the edit. Listing
+opens existing data read-only and inspects just the requested items.
+An excluded item gets its own diagnostic and cannot be accepted.
+Other items stay reviewable.
+
+Resolving or superseding a submission archives its bytes before the
+host acknowledges it. Both sides retain archives by content hash.
+The host sweeps only temporary submissions and index rows once the
+updated inbox is durable. Each replacement first archives both versions
+and records `install.json`. A rename records both names in the same intent
+and restores the source if the destination cannot be published.
+Luna moves the old entry aside on the same filesystem and publishes a
+staged replacement without clobbering a new entry. Scanning recovers an
+interrupted move against the same source identity. The lock serializes
+Luna, but cannot exclude a separate editor at the final filesystem
+operation. Keep backups. Same-UID guest code controls its own copy.
+
+The supported source has at most 512 items, 4,096 regular files and
+4 MiB of content. An item can occupy 2 MiB and a file 1 MiB. The wire
+limit is 7 MiB per Library document. Both ends validate names, types,
+link counts, case collisions and sizes. Skill side files may be binary.
+Excluded keys travel as exclusions so their absence cannot remove a
+copy. A missing required inventory pauses delivery. A guest starting
+during that pause keeps its copy until a verified manifest arrives.
+Settings rows report delivery and exclusions. Case collisions are
+checked inside each snapshot. Before the first delivery, a different
+spelling of a host name proposes a move of that item. A move pairs old
+and new names by spelling or content hash and travels as one edit.
+The guest uses the journaled pair to recognize an accepted move even
+if the content changed after the first scan. Clean removals run
+before additions. Receipts, decisions and final exports drain in pages
+of up to 128 edits. Each target can stage a full snapshot of additions
+and a full snapshot of deletions. The final read-only export includes
+all pages under a 14 MiB cap. A slow volume can still delay a start.

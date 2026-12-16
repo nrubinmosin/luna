@@ -1,0 +1,1037 @@
+use super::{
+    Error, Result,
+    control::{Control, Details},
+    deny,
+    model::{self, OWNER, hex_id, identifier, name, parse},
+    strict,
+    wire::{self, Reader, Request, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+// Keep permits through serialization and downstream writes, including
+// slow readers. Long-running relays release them after the response head.
+struct Permit<'a>(&'a AtomicUsize);
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+impl<'a> Permit<'a> {
+    fn take(active: &'a AtomicUsize) -> Result<Self> {
+        active.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 4).then_some(n + 1)).map_err(|_| Error::Denied("proxy busy"))?;
+        Ok(Self(active))
+    }
+}
+
+const MAX_EXECS: usize = 256;
+// Reconcile against a complete engine inventory before expiring an unresolved stamp.
+const GRACE: u64 = 600;
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+const MAX_PENDING: usize = 1024;
+const STAMP: &str = "io.github.nrubinmosin.luna.receipt";
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub environment: String,
+    pub gid: u32,
+    pub control_uid: u32,
+    pub guest_work: String,
+    pub default_network: String,
+    pub work_volume: Option<String>,
+    #[serde(default)]
+    pub work_as_owner: bool,
+    pub socket_volume: String,
+    private_volumes: Vec<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receipts {
+    environment: String,
+    containers: BTreeSet<String>,
+    #[serde(default)]
+    pending: BTreeSet<String>,
+    #[serde(skip)]
+    removed: VecDeque<String>,
+    networks: BTreeSet<String>,
+    volumes: BTreeMap<String, String>,
+    execs: BTreeMap<String, String>,
+    #[serde(default)]
+    started: BTreeSet<String>,
+    #[serde(default)]
+    pending_at: BTreeMap<String, u64>,
+    #[serde(default)]
+    pending_images: BTreeMap<String, String>,
+    #[serde(default)]
+    exec_at: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub writable: BTreeSet<String>,
+}
+pub struct Proxy {
+    pub config: Config,
+    pub control: Control,
+    pub work: PathBuf,
+    pub images: std::sync::Arc<crate::images::Images>,
+    pub engine: PathBuf,
+    private: PathBuf,
+    receipts: Mutex<Receipts>,
+    buffered: AtomicUsize,
+}
+
+fn owned(value: &Value, env: &str) -> bool {
+    value["Labels"][OWNER] == env
+}
+fn id(value: &Value) -> Result<String> {
+    value["Id"].as_str().filter(|s| hex_id(s)).map(str::to_owned).ok_or(Error::Engine)
+}
+fn output(client: &mut Reader, (status, body): (u16, Value)) -> Result<Option<Response>> {
+    if status >= 400 {
+        wire::error_response(client.get_mut(), status)?;
+        return Ok(None);
+    }
+    let data = if status == 204 || status == 304 { Vec::new() } else { serde_json::to_vec(&body)? };
+    wire::reply(client.get_mut(), status, &data)?;
+    Ok(None)
+}
+fn not_found<T>() -> Result<T> {
+    Err(Error::Missing)
+}
+
+pub fn save_file(private: &std::path::Path, name: &str, state: &impl Serialize) -> Result<()> {
+    let path = private.join(format!("{name}.new"));
+    let mut file = OpenOptions::new().mode(0o600).custom_flags(libc::O_NOFOLLOW).write(true).truncate(true).create(true).open(&path)?;
+    file.write_all(&serde_json::to_vec(state)?)?;
+    file.sync_all()?;
+    fs::rename(path, private.join(format!("{name}.json")))?;
+    fs::File::open(private)?.sync_all()?;
+    Ok(())
+}
+
+impl Proxy {
+    pub fn new(config: Config, engine: PathBuf, private: PathBuf, work: PathBuf) -> io::Result<Self> {
+        if config.gid == 0
+            || !identifier(&config.environment)
+            || !identifier(&config.default_network)
+            || matches!(config.default_network.as_str(), "host" | "none" | "bridge" | "default")
+            || hex_id(&config.default_network)
+            || !config.guest_work.starts_with('/')
+            || config.guest_work.ends_with('/')
+            || config.private_volumes.is_empty()
+            || config.private_volumes.iter().any(|v| !identifier(v) || Some(v) == config.work_volume.as_ref() || *v == config.socket_volume)
+            || config.work_volume.as_ref().is_some_and(|v| *v == config.socket_volume || !identifier(v))
+            || !identifier(&config.socket_volume)
+        {
+            return Err(io::Error::other("invalid sidecar configuration"));
+        }
+        let receipts: Receipts = match fs::read(private.join("receipts.json")) {
+            Ok(bytes) => strict(&bytes).map_err(|_| io::Error::other("invalid receipts"))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Receipts { environment: config.environment.clone(), ..Default::default() },
+            Err(e) => return Err(e),
+        };
+        if receipts.environment != config.environment {
+            return Err(io::Error::other("wrong environment"));
+        }
+        Ok(Self {
+            images: crate::images::Images::new(engine.clone(), private.clone(), &config.environment)?,
+            config,
+            engine,
+            private,
+            work,
+            control: Control::default(),
+            receipts: Mutex::new(receipts),
+            buffered: AtomicUsize::new(0),
+        })
+    }
+    fn save(&self, state: &Receipts) -> Result<()> {
+        save_file(&self.private, "receipts", state)
+    }
+    pub fn reserved(&self, v: &str) -> bool {
+        Some(v) == self.config.work_volume.as_deref()
+            || v == self.config.socket_volume
+            || self.config.private_volumes.iter().any(|p| p == v)
+    }
+    // Never pass a client-supplied executable, user or container to exec.
+    // The host installs our ID on a private tmpfs after verifying the
+    // sidecar and binary. The helper is an unprivileged work owner.
+    pub fn prepare_sources(&self, paths: &[&str]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if !self.config.work_as_owner {
+            return paths.iter().try_for_each(|path| model::ensure_source(&self.work, path));
+        }
+        let owner = std::fs::read_to_string("/control/self")?;
+        if !hex_id(&owner) {
+            return Err(Error::Engine);
+        }
+        let data = serde_json::to_string(paths)?;
+        if data.len() > 65536 {
+            return deny("too many project bind paths");
+        }
+        let payload = json!({"Cmd":["/binvol/luna","--docker-proxy-work",data],"User":"1000:1000","Privileged":false});
+        let (201, created) = Response::json(&self.engine, "POST", &format!("/containers/{owner}/exec"), &payload)? else {
+            return Err(Error::Engine);
+        };
+        let key = id(&created)?;
+        if Response::json(&self.engine, "POST", &format!("/exec/{key}/start"), &json!({"Detach":true}))?.0 != 200 {
+            return Err(Error::Engine);
+        }
+        for _ in 0..50 {
+            let v = self.get(&format!("/exec/{key}/json"))?;
+            if v["ContainerID"] != owner || v["ID"] != key {
+                return Err(Error::Engine);
+            }
+            if v["Running"] == false && !v["ExitCode"].is_null() {
+                if v["ExitCode"] == 0 {
+                    return Ok(());
+                }
+                return deny(
+                    "project bind source must be a readable file or directory without symlinks and its parent must allow creation",
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        deny("project folder creation timed out")
+    }
+    fn get(&self, path: &str) -> Result<Value> {
+        match Response::json(&self.engine, "GET", path, &Value::Null)? {
+            (200, value) => Ok(value),
+            (404, _) => not_found(),
+            _ => Err(Error::Engine),
+        }
+    }
+
+    fn volume_owned(&self, v: &Value, r: &Receipts) -> bool {
+        let Some(key) = v["Name"].as_str() else { return false };
+        !self.reserved(key)
+            && owned(v, &self.config.environment)
+            && v["Driver"] == "local"
+            && (v["Options"].is_null() || v["Options"] == json!({}))
+            && r.volumes.get(key).is_some_and(|stamp| v["Labels"][STAMP] == *stamp)
+    }
+    pub fn volume(&self, key: &str, r: &Receipts) -> Result<Value> {
+        if !identifier(key) || !r.volumes.contains_key(key) || self.reserved(key) {
+            return not_found();
+        }
+        let v = self.get(&format!("/volumes/{key}"))?;
+        if v["Name"] != key || !self.volume_owned(&v, r) {
+            return not_found();
+        }
+        Ok(v)
+    }
+    fn resource(&self, kind: &str, key: &str, r: &Receipts) -> Result<String> {
+        if !identifier(key) {
+            return not_found();
+        }
+        let container = kind == "containers";
+        let suffix = if container { "/json" } else { "" };
+        let v = self.get(&format!("/{kind}/{key}{suffix}"))?;
+        let key = id(&v)?;
+        if if container {
+            r.containers.contains(&key) && owned(&v["Config"], &r.environment)
+        } else {
+            r.networks.contains(&key) && owned(&v, &r.environment) && v["Driver"] == "bridge"
+        } {
+            Ok(key)
+        } else {
+            not_found()
+        }
+    }
+    pub fn network(&self, key: &str, r: &Receipts) -> Result<String> {
+        self.resource("networks", key, r)
+    }
+    fn container(&self, key: &str, r: &Receipts) -> Result<String> {
+        self.resource("containers", key, r)
+    }
+
+    fn list(&self, req: &Request, r: &mut Receipts) -> Result<Value> {
+        req.check(if req.path == "/containers/json" { &["filters", "all", "size", "limit"] } else { &["filters"] }, false, false)?;
+        let limit = match req.param("limit") {
+            Some("-1") | None => 0,
+            Some(n) => n.parse::<usize>().map_err(|_| Error::Denied("invalid limit"))?,
+        };
+        // Docker's positive limit also selects stopped containers. Send
+        // that part upstream, but count only the rows visible to the caller.
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        for (k, v) in &req.query {
+            if k == "limit" || (k == "all" && limit > 0) {
+                continue;
+            }
+            if req.path == "/containers/json" && k == "filters" {
+                let filters: BTreeMap<String, Value> = strict(v.as_bytes())?;
+                if filters.keys().any(|key| matches!(key.as_str(), "before" | "since")) {
+                    return deny("unsupported list cursor");
+                }
+            }
+            query.append_pair(k, v);
+        }
+        if limit > 0 {
+            query.append_pair("all", "1");
+        }
+        let mut body = self.get(&format!("{}?{}", req.path, query.finish()))?;
+        if req.path == "/containers/json" && r.recover_list(body.as_array().ok_or(Error::Engine)?) {
+            self.save(r)?;
+        }
+        if req.path == "/volumes" {
+            if let Some(items) = body["Volumes"].as_array_mut() {
+                items.retain(|v| self.volume_owned(v, r))
+            } else {
+                body["Volumes"] = json!([])
+            }
+            body["Warnings"] = Value::Null;
+        } else {
+            let ids = if req.path == "/networks" { &r.networks } else { &r.containers };
+            body.as_array_mut()
+                .ok_or(Error::Engine)?
+                .retain(|v| owned(v, &r.environment) && v["Id"].as_str().is_some_and(|key| ids.contains(key)));
+        }
+        if limit > 0 {
+            body.as_array_mut().ok_or(Error::Engine)?.truncate(limit)
+        }
+        Ok(body)
+    }
+
+    fn create(&self, client: &Reader, req: &Request) -> Result<(u16, Value)> {
+        let mut r = self.receipts.lock().unwrap();
+        let mut risks = Vec::new();
+        let mut volume = None;
+        let mut exec = None;
+        let mut path = req.path.clone();
+        let mut details = Details::default();
+        let stamp = format!("{:032x}", super::control::random()?);
+        let body = match req.path.as_str() {
+            "/containers/create" => {
+                req.check(&["name", "platform"], true, false)?;
+                if let Some(key) = req.param("name") {
+                    name(key)?
+                }
+                let mut create: model::Create = parse(&req.body)?;
+                risks = create.prepare(self, &r)?;
+                if !risks.is_empty() {
+                    details.image = create.Image.clone().unwrap_or_default();
+                    details.target = req.param("name").unwrap_or("(automatic name)").into();
+                    details.command = create.Cmd.clone().unwrap_or_default();
+                    details.entrypoint = create.Entrypoint.clone().unwrap_or_default();
+                }
+                create.Labels.as_mut().unwrap().insert(STAMP.into(), stamp.clone());
+                serde_json::to_value(create)?
+            }
+            "/volumes/create" => {
+                req.check(&[], true, false)?;
+                let mut v: model::Volume = parse(&req.body)?;
+                v.check(self)?;
+                let key = v.Name.clone().unwrap();
+                match self.get(&format!("/volumes/{key}")) {
+                    Ok(existing) if self.volume_owned(&existing, &r) => return Ok((201, existing)),
+                    Ok(_) => return Ok((409, Value::Null)),
+                    Err(Error::Missing) => (),
+                    Err(e) => return Err(e),
+                }
+                let stamp = format!("{:032x}", super::control::random()?);
+                v.Labels.as_mut().unwrap().insert(STAMP.into(), stamp.clone());
+                volume = Some((key, stamp));
+                serde_json::to_value(v)?
+            }
+            "/networks/create" => {
+                req.check(&[], true, false)?;
+                let mut n: model::Network = parse(&req.body)?;
+                n.check(&r.environment)?;
+                if n.Name.as_ref() == Some(&self.config.default_network) {
+                    return deny("reserved network");
+                }
+                n.CheckDuplicate = Some(true);
+                serde_json::to_value(n)?
+            }
+            _ => {
+                req.check(&[], true, false)?;
+                if r.execs.len() >= MAX_EXECS {
+                    return deny("too many pending execs");
+                }
+                let target = req.path.trim_start_matches("/containers/").trim_end_matches("/exec");
+                let key = self.container(target, &r)?;
+                path = format!("/containers/{key}/exec");
+                let e: model::Exec = parse(&req.body)?;
+                if e.Privileged == Some(true) {
+                    let inspected = self.get(&format!("/containers/{key}/json"))?;
+                    if id(&inspected)? != key || !owned(&inspected["Config"], &r.environment) {
+                        return not_found();
+                    }
+                    details.image = inspected["Config"]["Image"].as_str().ok_or(Error::Engine)?.into();
+                    details.command = e.Cmd.clone().unwrap_or_default();
+                    details.target = format!("{target} ({key})");
+                    risks.push("Privileged exec".into())
+                }
+                exec = Some(key);
+                serde_json::to_value(e)?
+            }
+        };
+        let mut expected_image = None;
+        if !risks.is_empty() || path == "/containers/create" {
+            drop(r);
+            if !risks.is_empty() {
+                use sha2::{Digest, Sha256};
+                // Include both the canonical input and the resolution of
+                // names to IDs. Exclude only the random per-create stamp.
+                let mut prepared = body.clone();
+                if path == "/containers/create"
+                    && let Some(labels) = prepared["Labels"].as_object_mut()
+                {
+                    labels.remove(STAMP);
+                }
+                let mut original: Value = serde_json::from_slice(&req.body)?;
+                original.sort_all_objects();
+                prepared.sort_all_objects();
+                let mut query = req.query.clone();
+                query.sort_unstable();
+                let digest = Sha256::digest(serde_json::to_vec(&(&req.method, &req.path, query, &path, original, prepared))?).into();
+                self.control.hold(client, &self.config.environment, risks, details, digest, req.short_wait)?;
+            }
+            if path == "/containers/create" {
+                let source = body["Image"].as_str().ok_or(Error::Denied("missing image"))?;
+                expected_image = Some(self.images.container_image(source)?);
+            }
+            r = self.receipts.lock().unwrap();
+            // Names might have moved during approval or image inspection.
+            if let Some(key) = &exec {
+                if self.container(key, &r)? != *key {
+                    return not_found();
+                }
+            } else {
+                let mut fresh: model::Create = parse(&req.body)?;
+                fresh.prepare(self, &r)?;
+                fresh.Labels.as_mut().unwrap().insert(STAMP.into(), stamp.clone());
+                if serde_json::to_value(fresh)? != body {
+                    return deny("request changed during approval");
+                }
+            }
+        }
+        // Persist a single-use creation stamp before sending. A timeout
+        // can lose the response even though the engine created the object.
+        if let Some(image) = &expected_image {
+            if r.pending.len() >= MAX_PENDING {
+                return deny("too many pending creates");
+            }
+            let prepared: model::Create = serde_json::from_value(body.clone())?;
+            prepared.materialize(self, &mut r)?;
+            r.pending_images.insert(stamp.clone(), image.clone());
+            r.pending.insert(stamp.clone());
+            r.pending_at.insert(stamp.clone(), now());
+            self.save(&r)?;
+        }
+        if exec.is_some() && r.execs.len() >= MAX_EXECS {
+            return deny("too many pending execs");
+        }
+        let result = Response::json(&self.engine, "POST", &req.target(&path), &body)?;
+        if let Some(expected) = expected_image
+            && result.0 < 500
+        {
+            r.pending.remove(&stamp);
+            r.pending_at.remove(&stamp);
+            r.pending_images.remove(&stamp);
+            if result.0 != 201 {
+                self.save(&r)?
+            } else {
+                // Preserve Config.Image for ps and Compose. No list or event
+                // can claim the new ID while the check is outstanding.
+                let key = id(&result.1)?;
+                drop(r);
+                let actual = self.get(&format!("/containers/{key}/json"));
+                if !matches!(actual,Ok(ref v) if v["Id"]==key && v["Image"]==expected) {
+                    let cleanup = Response::json(&self.engine, "DELETE", &format!("/containers/{key}?force=1&v=1"), &Value::Null);
+                    self.save(&self.receipts.lock().unwrap())?;
+                    if !matches!(cleanup, Ok((204 | 404, _))) {
+                        return Err(Error::Engine);
+                    }
+                    return deny("container image changed during creation");
+                }
+                r = self.receipts.lock().unwrap();
+            }
+        }
+        if result.0 == 201 {
+            if let Some((key, stamp)) = volume {
+                if result.1["Name"] != key || result.1["Labels"][STAMP] != stamp || !owned(&result.1, &r.environment) {
+                    return Ok((409, Value::Null));
+                }
+                r.volumes.insert(key, stamp);
+            } else if let Some(key) = exec {
+                let exec_id = id(&result.1)?;
+                r.exec_at.insert(exec_id.clone(), now());
+                r.execs.insert(exec_id, key);
+            } else if path == "/networks/create" {
+                r.networks.insert(id(&result.1)?);
+            } else {
+                r.containers.insert(id(&result.1)?);
+            }
+            self.save(&r)?;
+        }
+        Ok(result)
+    }
+
+    pub fn dispatch(&self, client: &mut Reader, req: Request) -> Result<Option<Response>> {
+        let permit = Permit::take(&self.buffered)?;
+        let parts = req.path[1..].split('/').collect::<Vec<_>>();
+        let method = req.method.as_str();
+        let route = (method, parts.as_slice());
+        match route {
+            ("POST", ["build"] | ["images", "load" | "create"]) => {
+                let (response, operation) = self.images.begin(&req, &self.config)?;
+                drop(permit);
+                drop(req);
+                operation.stream(response, client.get_mut());
+                return Ok(None);
+            }
+            ("POST", ["images", middle @ .., "tag"]) if !middle.is_empty() => {
+                return output(client, self.images.tag(&req, &middle.join("/"))?);
+            }
+            ("DELETE", ["images", middle @ ..]) if !middle.is_empty() => {
+                return output(client, self.images.remove(&req, &middle.join("/"))?);
+            }
+            ("GET", ["events"]) => {
+                req.check(&["since", "until", "filters"], false, false)?;
+                let response = Response::open(&self.engine, method, &req.target("/events"), &[], false)?;
+                drop(permit);
+                let _ = response.events(client.get_mut(), |event| self.event_visible(event));
+                return Ok(None);
+            }
+            ("POST", [kind @ ("containers" | "volumes" | "networks"), "prune"]) => return output(client, (200, self.prune(&req, kind)?)),
+            ("GET" | "HEAD", ["_ping"]) => {
+                req.check(&[], false, false)?;
+                self.get("/version")?;
+                // A native core may have exited between Drain and Docker
+                // stop. A new owner must replace that process on adoption.
+                if self.control.draining() {
+                    wire::reply(client.get_mut(), 503, &[])?;
+                    return Ok(None);
+                }
+                let body = if method == "HEAD" { "" } else { "OK" };
+                write!(
+                    client.get_mut(),
+                    "HTTP/1.1 200 OK\r\nAPI-Version: {}\r\nOSType: linux\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{body}",
+                    wire::VERSION
+                )?;
+                return Ok(None);
+            }
+            ("GET", ["version"]) => {
+                req.check(&[], false, false)?;
+                let mut v = self.get("/version")?;
+                v["ApiVersion"] = json!(wire::VERSION);
+                v["MinAPIVersion"] = json!(wire::VERSION);
+                // Docker CLI 26 displays the nested component versions.
+                if let Some(components) = v["Components"].as_array_mut() {
+                    for engine in components.iter_mut().filter(|c| c["Name"] == "Engine") {
+                        engine["Details"]["ApiVersion"] = json!(wire::VERSION);
+                        engine["Details"]["MinAPIVersion"] = json!(wire::VERSION);
+                    }
+                }
+                return output(client, (200, v));
+            }
+            ("GET", ["info"]) => {
+                req.check(&[], false, false)?;
+                let v = self.get("/info")?;
+                // Attached Compose uses the engine clock to subscribe to
+                // container events before it starts the services.
+                let info = json!({
+                    "OSType":"linux", "Architecture":v["Architecture"], "ServerVersion":v["ServerVersion"],
+                    "NCPU":v["NCPU"], "MemTotal":v["MemTotal"], "SystemTime":v["SystemTime"].as_str(),
+                });
+                return output(client, (200, info));
+            }
+            ("GET", ["images", "json"]) => req.check(&["all", "filters", "digests", "shared-size"], false, false)?,
+            ("GET", ["images", middle @ .., "json"])
+                if !middle.is_empty()
+                    && middle.iter().all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.:@".contains(&c))) =>
+            {
+                req.check(&["platform"], false, false)?
+            }
+            ("GET", ["containers", "json"] | ["volumes"] | ["networks"]) => {
+                let list = self.list(&req, &mut self.receipts.lock().unwrap())?;
+                return output(client, (200, list));
+            }
+            ("POST", ["containers" | "networks" | "volumes", "create"] | ["containers", _, "exec"]) => {
+                let result = self.create(client, &req)?;
+                return output(client, result);
+            }
+            _ => return self.target(client, &req, &parts),
+        }
+        Ok(Some(Response::open(&self.engine, method, &req.target(&req.path), &[], false)?))
+    }
+
+    fn target(&self, client: &mut Reader, req: &Request, parts: &[&str]) -> Result<Option<Response>> {
+        let [kind, key, tail @ ..] = parts else { return deny("unsupported Docker endpoint") };
+        let method = req.method.as_str();
+        let mut r = self.receipts.lock().unwrap();
+        let mut body = Vec::new();
+        let mut stream = false;
+        let id = match (*kind, method, tail) {
+            ("containers", "GET", ["json" | "logs" | "stats" | "top" | "changes"])
+            | (
+                "containers",
+                "POST",
+                ["start" | "stop" | "restart" | "kill" | "pause" | "unpause" | "wait" | "attach" | "resize" | "rename"],
+            )
+            | ("containers", "DELETE", []) => {
+                let keys: &[&str] = match tail {
+                    ["json"] => &["size"],
+                    ["logs"] => &["stdout", "stderr", "follow", "since", "until", "timestamps", "tail", "details"],
+                    ["stats"] => &["stream", "one-shot"],
+                    ["stop" | "restart" | "kill"] => {
+                        if req.param("t").is_some_and(|s| !matches!(s.parse::<u32>(), Ok(0..=wire::MAX_STOP))) {
+                            return deny("unsupported stop timeout");
+                        }
+                        &["t", "signal"]
+                    }
+                    ["wait"] => &["condition"],
+                    ["attach"] => &["stdin", "stdout", "stderr", "stream", "logs", "detachKeys"],
+                    ["resize"] => &["w", "h"],
+                    ["rename"] => {
+                        name(req.param("name").unwrap_or_default())?;
+                        &["name"]
+                    }
+                    [] => &["v", "force"],
+                    _ => &[],
+                };
+                stream = matches!(tail, ["attach" | "logs" | "stats" | "wait"]);
+                req.check(keys, false, tail == ["attach"])?;
+                self.container(key, &r)?
+            }
+            ("containers", "GET" | "HEAD", ["archive"]) => {
+                req.check(&["path"], false, false)?;
+                stream = true;
+                self.container(key, &r)?
+            }
+            ("volumes", "GET" | "DELETE", []) => {
+                req.check(&["force"], false, false)?;
+                self.volume(key, &r)?;
+                key.to_string()
+            }
+            ("networks", "GET" | "DELETE", []) => {
+                req.check(&["verbose", "scope"], false, false)?;
+                self.network(key, &r)?
+            }
+            ("networks", "POST", ["connect" | "disconnect"]) => {
+                req.check(&[], true, false)?;
+                let mut connect: model::Connect = parse(&req.body)?;
+                if let Some(endpoint) = &connect.EndpointConfig {
+                    endpoint.check()?
+                }
+                connect.Container = Some(self.container(connect.Container.as_deref().unwrap_or_default(), &r)?);
+                body = serde_json::to_vec(&connect)?;
+                self.network(key, &r)?
+            }
+            ("exec", "GET", ["json"]) | ("exec", "POST", ["start" | "resize"]) => {
+                let owner = r.execs.get(*key).ok_or(Error::Missing)?;
+                if self.container(owner, &r)? != *owner {
+                    return not_found();
+                }
+                if tail == ["start"] {
+                    req.check(&[], true, true)?;
+                    body = serde_json::to_vec(&parse::<model::Start>(&req.body)?)?;
+                    r.started.insert(key.to_string());
+                    self.save(&r)?;
+                    stream = true;
+                } else {
+                    req.check(&["w", "h"], false, false)?
+                }
+                key.to_string()
+            }
+            _ => return deny("unsupported Docker endpoint"),
+        };
+        let mut path = format!("/{kind}/{id}");
+        if let [suffix] = tail {
+            path.push('/');
+            path.push_str(suffix)
+        }
+        let target = req.target(&path);
+        // A Docker volume has only a mutable name. Keep that resolution
+        // serialized. All other targets have immutable IDs.
+        let volume_guard = if *kind == "volumes" {
+            Some(r)
+        } else {
+            drop(r);
+            None
+        };
+        if stream {
+            return Ok(Some(Response::open(&self.engine, method, &target, &body, req.upgrade)?));
+        }
+        let data = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body)? };
+        let mut result = Response::json(&self.engine, method, &target, &data)?;
+        if method == "DELETE" && (200..300).contains(&result.0) {
+            let mut r = volume_guard.unwrap_or_else(|| self.receipts.lock().unwrap());
+            match *kind {
+                "containers" => {
+                    r.retire(&id);
+                }
+                "volumes" => {
+                    r.volumes.remove(&id);
+                }
+                _ => {
+                    r.networks.remove(&id);
+                }
+            }
+            self.save(&r)?;
+        } else {
+            drop(volume_guard);
+        }
+        if let Some(map) = result.1.get_mut("Containers").and_then(Value::as_object_mut).filter(|_| *kind == "networks" && method == "GET")
+        {
+            let r = self.receipts.lock().unwrap();
+            map.retain(|key, _| r.containers.contains(key));
+        }
+        output(client, result)
+    }
+}
+
+impl Receipts {
+    // Only run after a complete, successful list and stamp recovery.
+    fn expire(&mut self, time: u64) -> bool {
+        let mut changed = false;
+        let before = self.pending.len() + self.execs.len();
+        self.pending.retain(|key| {
+            let at = self.pending_at.entry(key.clone()).or_insert_with(|| {
+                changed = true;
+                time
+            });
+            time.saturating_sub(*at) < GRACE
+        });
+        self.pending_at.retain(|key, _| self.pending.contains(key));
+        self.pending_images.retain(|key, _| self.pending.contains(key));
+        self.execs.retain(|key, _| {
+            let at = self.exec_at.entry(key.clone()).or_insert_with(|| {
+                changed = true;
+                time
+            });
+            self.started.contains(key) || time.saturating_sub(*at) < GRACE
+        });
+        self.exec_at.retain(|key, _| self.execs.contains_key(key));
+        changed || before != self.pending.len() + self.execs.len()
+    }
+    fn retire(&mut self, key: &str) {
+        if self.containers.remove(key) {
+            self.removed.push_back(key.into());
+            if self.removed.len() > 1024 {
+                self.removed.pop_front();
+            }
+            self.execs.retain(|_, owner| owner != key);
+            self.started.retain(|id| self.execs.contains_key(id));
+            self.exec_at.retain(|id, _| self.execs.contains_key(id));
+        }
+    }
+
+    fn recover(&mut self, key: &str, labels: &Value, image: Option<&str>) -> bool {
+        if hex_id(key)
+            && labels[OWNER] == self.environment
+            && let Some(stamp) = labels[STAMP].as_str()
+            && self.pending_images.get(stamp).is_none_or(|expected| Some(expected.as_str()) == image)
+            && self.pending.remove(stamp)
+        {
+            self.pending_at.remove(stamp);
+            self.pending_images.remove(stamp);
+            self.containers.insert(key.to_owned());
+            return true;
+        }
+        false
+    }
+
+    fn recover_list(&mut self, rows: &[Value]) -> bool {
+        let mut changed = false;
+        for row in rows {
+            if let Some(key) = row["Id"].as_str() {
+                changed |= self.recover(key, &row["Labels"], row["ImageID"].as_str())
+            }
+        }
+        changed
+    }
+
+    fn shows(&self, event: &Value) -> bool {
+        let actor = &event["Actor"];
+        let Some(id) = actor["ID"].as_str() else { return false };
+        if actor["Attributes"].get(OWNER).is_some_and(|v| *v != self.environment) {
+            return false;
+        }
+        match event["Type"].as_str() {
+            Some("container") if actor["Attributes"][OWNER] == self.environment => {
+                self.containers.contains(id)
+                    || matches!(event["Action"].as_str(), Some("die" | "destroy")) && self.removed.iter().any(|old| old == id)
+            }
+            Some("network") => self.networks.contains(id),
+            Some("volume") => self.volumes.get(id).is_some_and(|stamp| actor["Attributes"].get(STAMP).is_none_or(|v| *v == *stamp)),
+            _ => false,
+        }
+    }
+}
+
+impl Proxy {
+    pub(crate) fn event_visible(&self, event: &Value) -> bool {
+        let mut r = self.receipts.lock().unwrap();
+        let actor = &event["Actor"];
+        if event["Type"] == "container"
+            && let Some(key) = actor["ID"].as_str().filter(|s| hex_id(s))
+            && let Some(stamp) = actor["Attributes"][STAMP].as_str()
+            && r.pending.contains(stamp)
+        {
+            // Events have no trustworthy image ID. For lost replies the
+            // pending stamp must also match the originally inspected image.
+            let mut image = None;
+            if r.pending_images.contains_key(stamp) {
+                drop(r);
+                let Ok(v) = self.get(&format!("/containers/{key}/json")) else { return false };
+                if v["Id"] != key || v["Config"]["Labels"][STAMP] != stamp {
+                    return false;
+                }
+                image = v["Image"].as_str().map(str::to_owned);
+                r = self.receipts.lock().unwrap();
+            }
+            if r.recover(key, &actor["Attributes"], image.as_deref()) && self.save(&r).is_err() {
+                return false;
+            }
+        }
+        r.shows(event)
+    }
+
+    pub fn reconcile(&self) -> Result<()> {
+        let execs = {
+            let mut r = self.receipts.lock().unwrap();
+            let filters = json!({"label":[format!("{OWNER}={}",r.environment)]}).to_string();
+            let query = form_urlencoded::Serializer::new(String::new()).append_pair("filters", &filters).finish();
+            let body = self.get(&format!("/containers/json?all=1&{query}"))?;
+            let rows = body.as_array().ok_or(Error::Engine)?;
+            let live = rows.iter().filter(|v| owned(v, &r.environment)).map(id).collect::<Result<BTreeSet<_>>>()?;
+            let changed = r.recover_list(rows);
+            let gone = r.containers.difference(&live).cloned().collect::<Vec<_>>();
+            for key in &gone {
+                r.retire(key)
+            }
+            if r.expire(now()) || changed || !gone.is_empty() {
+                self.save(&r)?
+            }
+            r.execs.keys().map(|key| (key.clone(), r.started.contains(key))).collect::<Vec<_>>()
+        };
+        // Release the lock across potentially many independent inspections.
+        // Never retire an exec that started after this pass took its snapshot.
+        let mut expired = Vec::new();
+        for (key, started) in execs {
+            match self.get(&format!("/exec/{key}/json")) {
+                Err(Error::Missing) => expired.push(key),
+                Ok(v) if v["Running"] == false && (started || v["Pid"].as_u64().unwrap_or(0) > 0) => expired.push(key),
+                _ => (),
+            }
+        }
+        if !expired.is_empty() {
+            let mut r = self.receipts.lock().unwrap();
+            for key in expired {
+                r.execs.remove(&key);
+                r.exec_at.remove(&key);
+                r.started.remove(&key);
+            }
+            self.save(&r)?;
+        }
+        Ok(())
+    }
+
+    // An engine-wide prune cannot check receipts. Enumerate under the
+    // environment lock and let the engine refuse resources still in use.
+    fn prune(&self, req: &Request, kind: &str) -> Result<Value> {
+        req.check(&["filters"], false, false)?;
+        let mut filters = BTreeMap::new();
+        if let Some(raw) = req.param("filters") {
+            let parsed: BTreeMap<String, Value> = strict(raw.as_bytes())?;
+            if kind == "volumes" && !parsed.contains_key("all") {
+                return deny("volume prune requires all=true");
+            }
+            for (key, value) in parsed {
+                match key.as_str() {
+                    "label" => {
+                        filters.insert(key, value);
+                    }
+                    "all" if kind == "volumes" && (value == json!(["true"]) || value == json!({"true":true})) => (),
+                    _ => return deny("unsupported prune filters"),
+                }
+            }
+        } else if kind == "volumes" {
+            return deny("volume prune requires all=true");
+        }
+        let (path, deleted) = match kind {
+            "containers" => ("/containers/json", "ContainersDeleted"),
+            "volumes" => ("/volumes", "VolumesDeleted"),
+            _ => ("/networks", "NetworksDeleted"),
+        };
+        let mut query = vec![("filters".into(), serde_json::to_string(&filters)?)];
+        if kind == "containers" {
+            query.push(("all".into(), "1".into()))
+        }
+        let list = Request {
+            short_wait: false,
+            method: "GET".into(),
+            path: path.into(),
+            query,
+            body: vec![],
+            upgrade: false,
+            session: vec![],
+            _upload: None,
+        };
+        let mut r = self.receipts.lock().unwrap();
+        let data = self.list(&list, &mut r)?;
+        let values = if kind == "volumes" { &data["Volumes"] } else { &data };
+        let mut removed = Vec::new();
+        for row in values.as_array().ok_or(Error::Engine)? {
+            let key = if kind == "volumes" { row["Name"].as_str().ok_or(Error::Engine)?.into() } else { id(row)? };
+            if kind == "containers" && !matches!(row["State"].as_str(), Some("created" | "exited" | "dead")) {
+                continue;
+            }
+            let status = Response::json(&self.engine, "DELETE", &format!("/{kind}/{key}"), &Value::Null)?.0;
+            if (200..300).contains(&status) {
+                match kind {
+                    "containers" => {
+                        r.retire(&key);
+                    }
+                    "volumes" => {
+                        r.volumes.remove(&key);
+                    }
+                    _ => {
+                        r.networks.remove(&key);
+                    }
+                }
+                removed.push(key);
+            }
+        }
+        self.save(&r)?;
+        Ok(json!({deleted:removed,"SpaceReclaimed":0}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_buffer_permits_are_released() {
+        let count = AtomicUsize::new(0);
+        let permits = (0..4).map(|_| Permit::take(&count).unwrap()).collect::<Vec<_>>();
+        assert!(Permit::take(&count).is_err());
+        drop(permits);
+        assert!(Permit::take(&count).is_ok());
+    }
+    #[test]
+    fn targeted_stop_releases_the_environment_lock() {
+        use std::{
+            io::BufRead,
+            os::unix::net::{UnixListener, UnixStream},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let config=strict(br#"{"environment":"guest","default_network":"guest-net","gid":1000,"control_uid":1001,"guest_work":"/work","work_volume":"work","socket_volume":"ipc","private_volumes":["state"]}"#).unwrap();
+        let socket = root.path().join("engine");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let proxy = Proxy::new(config, socket, root.path().into(), root.path().into()).unwrap();
+        let id = "c".repeat(64);
+        proxy.receipts.lock().unwrap().containers.insert(id.clone());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for (i, reply) in [json!({"Id":id,"Config":{"Labels":{OWNER:"guest"}}}), json!({})].into_iter().enumerate() {
+                    let mut reader = Reader::new(listener.accept().unwrap().0);
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut head).unwrap(), 0)
+                    }
+                    if i == 1 {
+                        assert!(head.contains(&format!("/{id}/stop?t=600 ")));
+                        assert!(proxy.receipts.try_lock().is_ok());
+                    }
+                    wire::reply(reader.get_mut(), 200, reply.to_string().as_bytes()).unwrap();
+                }
+            });
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.write_all(b"POST /v1.45/containers/test/stop?t=600 HTTP/1.1\r\nHost: docker\r\n\r\n").unwrap();
+            super::super::server::exchange(server, &proxy);
+        });
+    }
+    #[test]
+    fn image_checks_release_the_lock_and_withhold_ownership_until_verified() {
+        use std::{
+            io::{BufRead, Read},
+            os::unix::net::{UnixListener, UnixStream},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let config=strict(br#"{"environment":"guest","default_network":"guest-net","gid":1000,"control_uid":1001,"guest_work":"/work","work_volume":"work","socket_volume":"ipc","private_volumes":["state"]}"#).unwrap();
+        let socket = root.path().join("engine");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let proxy = Proxy::new(config, socket, root.path().into(), root.path().into()).unwrap();
+        let key = "d".repeat(64);
+        let image = format!("sha256:{}", "a".repeat(64));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for (status, reply) in
+                    [(200, json!({"Id":image,"Config":null})), (201, json!({"Id":key})), (200, json!({"Id":key,"Image":image}))]
+                {
+                    let mut reader = Reader::new(listener.accept().unwrap().0);
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut head).unwrap(), 0)
+                    }
+                    if status == 200 {
+                        assert!(head.starts_with("GET "));
+                        let state = proxy.receipts.try_lock().unwrap();
+                        assert!(state.pending.is_empty() && state.containers.is_empty());
+                    } else {
+                        let size = head.lines().find_map(|s| s.strip_prefix("Content-Length: ")).unwrap().parse::<usize>().unwrap();
+                        reader.read_exact(&mut vec![0; size]).unwrap();
+                    }
+                    wire::reply(reader.get_mut(), status, reply.to_string().as_bytes()).unwrap();
+                }
+            });
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client
+                .write_all(b"POST /v1.45/containers/create HTTP/1.1\r\nHost: test\r\nContent-Length: 13\r\n\r\n{\"Image\":\"i\"}")
+                .unwrap();
+            super::super::server::exchange(server, &proxy);
+        });
+        assert!(proxy.receipts.lock().unwrap().containers.contains(&key));
+    }
+
+    #[test]
+    fn pending_and_never_started_receipts_expire() {
+        let mut r = Receipts::default();
+        r.pending.insert("lost".into());
+        r.execs.insert("unstarted".into(), "c".into());
+        r.execs.insert("running".into(), "c".into());
+        r.started.insert("running".into());
+        assert!(r.expire(100));
+        assert!(!r.expire(100 + GRACE - 1));
+        assert!(r.expire(100 + GRACE));
+        assert!(r.pending.is_empty() && r.pending_at.is_empty());
+        assert_eq!(r.execs.len(), 1);
+        assert!(r.exec_at.contains_key("running"));
+    }
+    #[test]
+    fn visibility_requires_receipts_and_checks_available_labels() {
+        let mut r = Receipts { environment: "guest".into(), ..Default::default() };
+        let mut event = json!({"Type":"container","Actor":{"ID":"c","Attributes":{OWNER:"guest"}}});
+        assert!(!r.shows(&event));
+        r.containers.insert("c".into());
+        assert!(r.shows(&event));
+        event["Actor"]["Attributes"][OWNER] = json!("other");
+        assert!(!r.shows(&event));
+        let mut event = json!({"Type":"volume","Actor":{"ID":"data","Attributes":{OWNER:"guest",STAMP:"old"}}});
+        r.volumes.insert("data".into(), "new".into());
+        assert!(!r.shows(&event));
+        let network = json!({"Type":"network","Actor":{"ID":"net"}});
+        assert!(!r.shows(&network));
+        r.networks.insert("net".into());
+        assert!(r.shows(&network));
+        assert!(r.shows(&json!({"Type":"volume","Actor":{"ID":"data"}})));
+        assert!(!r.shows(&json!({"Type":"volume","Actor":{"ID":"foreign"}})));
+        assert!(!r.shows(&json!({"Type":"container","Actor":{"ID":"c"}})));
+        event["Actor"]["Attributes"][STAMP] = json!("new");
+        assert!(r.shows(&event));
+    }
+}

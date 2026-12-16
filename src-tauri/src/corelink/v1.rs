@@ -73,6 +73,7 @@ pub(super) mod tests {
                         "hello" if req.args["token"] == expected && req.args["proto"] == 1 => {
                             *said.lock().unwrap() = Some(req.args.clone());
                             let core = Welcome {
+                                incarnation: None,
                                 pid: 1,
                                 version: "0.11.0".into(),
                                 build: "f6d9636".into(),
@@ -84,6 +85,7 @@ pub(super) mod tests {
                                 refused: None,
                                 guest: None,
                                 maintenance: 0,
+                                environment_work: false,
                             };
                             Res { id: req.id, ok: serde_json::to_value(core).ok(), err: None }
                         }

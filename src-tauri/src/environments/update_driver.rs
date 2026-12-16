@@ -3,9 +3,18 @@ use crate::environments::update::{self as logic, Journal, Phase, Progress, Provi
 use crate::ipc::GuestIdentity;
 
 fn settings_row(e: Entry, image_usable: bool) -> Row {
+    layout_row(e, image_usable, image::layout_enabled())
+}
+
+fn layout_row(e: Entry, image_usable: bool, split: bool) -> Row {
+    let archived = e.archive();
     let fingerprint = lifecycle::fingerprint(&e);
-    let supported = e.maintenance == logic::MAINTENANCE_VERSION;
-    let provisioning = if e.recovery {
+    let supported = e.maintenance == logic::MAINTENANCE_VERSION && (e.update.is_some() || e.require_layout(split).is_ok());
+    let provisioning = if !e.ready && e.source().is_some() && !e.recovery {
+        Some(Provisioning::IncompleteCopy)
+    } else if !e.ready && !e.recovery && e.require_layout(split).is_err() {
+        Some(Provisioning::IncompleteLegacy)
+    } else if e.recovery {
         Some(match e.recovery_reason {
             _ if e.missing_receipt() => Provisioning::MissingReceipt,
             Some(RecoveryReason::NameConflict) => Provisioning::NameConflict,
@@ -18,10 +27,15 @@ fn settings_row(e: Entry, image_usable: bool) -> Row {
     } else {
         None
     };
-    let recovery = e.update.map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
+    let recovery = if e.missing_receipt() && !e.lost_candidate() { None } else { e.update }
+        .map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
     Row {
+        archived,
+        archive_ready: false,
+        blockers: None,
         record: e.record,
         supported,
+        needs_seed_refresh: e.seed_version != crate::environments::seed::VERSION,
         recovery,
         provisioning,
         fingerprint,
@@ -36,7 +50,10 @@ fn settings_row(e: Entry, image_usable: bool) -> Row {
 fn settings_rows_distinguish_incomplete_creation_from_a_missing_receipt() {
     let mut entry = super::tests::entry("work");
     entry.ready = false;
-    assert_eq!(settings_row(entry.clone(), true).provisioning, Some(Provisioning::RetryCreation));
+    assert_eq!(layout_row(entry.clone(), true, true).provisioning, Some(Provisioning::IncompleteLegacy));
+    let message = entry.require_layout(true).unwrap_err();
+    assert!(message.contains("Remove") && !message.contains("Recreate") && !message.contains("Retry"));
+    assert_eq!(layout_row(entry.clone(), true, false).provisioning, Some(Provisioning::RetryCreation));
     assert_eq!(settings_row(entry.clone(), false).provisioning, Some(Provisioning::ImageUnavailable));
     entry.recovery = true;
     assert_eq!(settings_row(entry.clone(), true).provisioning, Some(Provisioning::UnknownRecovery));
@@ -57,32 +74,50 @@ impl Driver {
             .then(|| image::ResumeImages::compiled(&root).ok())
             .flatten();
         let mut engine = probe.map(|(driver, id)| Engine { docker: &driver.docker, id: id.clone() });
+        let active = entries.iter().filter(|e| !e.archive()).map(|e| e.record.name.clone()).collect::<Vec<_>>();
+        let pinned = entries.iter().filter_map(|e| e.source().map(|(id, _)| id.clone())).collect::<Vec<_>>();
         Ok(entries
             .into_iter()
             .map(|e| {
                 let image_usable = cfg!(luna_test) || resume.as_ref().is_some_and(|images| images.recorded(&e.record).is_ok());
                 let (status, removable) = lifecycle::status(&mut engine, &e, checking);
-                Row { status, removable, ..settings_row(e, image_usable) }
+                let archive_ready = status == "Archived"
+                    && image::layout_enabled()
+                    && !active.contains(&e.record.name)
+                    && engine.as_ref().is_some_and(|p| p.owned_volume(&e).is_ok());
+                let removable = removable && !pinned.contains(&e.record.id);
+                let blockers = if archive_ready || matches!(status, "Recreate to continue" | "Resume Recreate") {
+                    engine.as_ref().and_then(|p| lifecycle::exclusive(p, &e.record.volume, e.record.container_id.as_deref()).err())
+                } else {
+                    None
+                };
+                Row { status, removable, archive_ready, blockers, ..settings_row(e, image_usable) }
             })
             .collect())
     }
 
-    pub(crate) fn update(&self, request: &Request, progress: impl Fn(Progress)) -> Result<EnvironmentRecord, String> {
-        let snapshot = Store::snapshot(&self.root)?;
-        let old = snapshot.iter().find(|e| e.record.id == request.id).ok_or("Unknown Docker environment")?;
-        request.check(&old.record)?;
-        check_new_update(old)?;
+    pub(in crate::environments) fn update(
+        &self,
+        target: Target,
+        request: &Request,
+        progress: impl Fn(Progress),
+    ) -> Result<EnvironmentRecord, String> {
+        target.entry.require_current()?;
+        request.check(&target.entry.record)?;
+        check_new_update(&target.entry)?;
         progress(Progress::Downloading);
         let offer = image::update_offer()?;
         let bytes = || artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy();
-        self.update_with(request, &offer, bytes, progress)
+        self.update_with(target, request, &offer, bytes, progress)
     }
 
-    pub(crate) fn recover_update(&self, request: &Recover, progress: impl Fn(Progress)) -> Result<EnvironmentRecord, String> {
-        let _maintenance = Store::maintenance(&self.root, &request.id)?;
-        let mut store = Store::open(&self.root)?;
-        let i = store.entries.iter().position(|e| e.record.id == request.id).ok_or("Unknown Docker environment")?;
-        let old = &store.entries[i];
+    pub(in crate::environments) fn recover_update(
+        &self,
+        mut store: Target,
+        request: &Recover,
+        progress: impl Fn(Progress),
+    ) -> Result<EnvironmentRecord, String> {
+        let old = &store.entry;
         if old.update.as_ref().is_none_or(|j| j.nonce != request.nonce || j.digest != request.candidate_digest) {
             return Err("The recovery changed. Check Settings again.".into());
         }
@@ -92,20 +127,18 @@ impl Driver {
         let engine = Engine::new(&self.docker)?;
         engine.check_entry(old)?;
         progress(Progress::Restoring);
-        reconcile(&engine, &mut store, i)
+        reconcile(&engine, &mut store, image::layout_enabled())
     }
 
     fn update_with(
         &self,
+        mut store: Target,
         request: &Request,
         image: &ImageDescriptor,
         verified_bytes: impl FnOnce() -> Result<Vec<u8>, String>,
         progress: impl Fn(Progress),
     ) -> Result<EnvironmentRecord, String> {
-        let _maintenance = Store::maintenance(&self.root, &request.id)?;
-        let mut store = Store::open(&self.root)?;
-        let i = store.entries.iter().position(|e| e.record.id == request.id).ok_or("Unknown Docker environment")?;
-        let old = store.entries[i].clone();
+        let old = store.entry.clone();
         request.check(&old.record)?;
         check_new_update(&old)?;
         if image.digest != request.offered_digest {
@@ -116,8 +149,9 @@ impl Driver {
         }
         let engine = Engine::new(&self.docker)?;
         engine.check_entry(&old)?;
-        ready(&store, &request.id)?;
-        image::check_for_create(&store, image)?;
+        ready(&store.entry)?;
+        image::check_for_create(&Store::open(&self.root)?, image)?;
+        sidecar::preflight(old.sidecar.is_some())?;
         let bytes = verified_bytes()?;
         let core_hash = format!("{:x}", Sha256::digest(&bytes));
         let core_refresh =
@@ -127,11 +161,16 @@ impl Driver {
         }
         progress(Progress::Downloading);
         let image_id = engine.select_image(image)?;
+        if old.layout2() {
+            engine.layout_image(&image_id)?;
+        }
         if !engine.installer_supported(&image_id)? {
             return Err("The offered environment image does not declare installer contract 1.".into());
         }
         let state = engine.existing(&old)?;
-        store.entries[i].update = Some(Journal {
+        let _floor = image::pin(&self.root, image)?;
+        store.entry.update = Some(Journal {
+            extra: Default::default(),
             phase: Phase::Planned,
             was_running: state == State::Running,
             nonce: crate::secret::random_hex(16),
@@ -140,18 +179,20 @@ impl Driver {
             version: image.image_version,
             core_hash,
             candidate: None,
+            control: true,
+            seed_version: crate::environments::seed::VERSION,
         });
         fault("before-journal")?;
         store.save()?;
         fault("after-journal")?;
-        match replace(&engine, &mut store, i, image, bytes, &progress) {
+        match replace(&engine, &mut store, image, bytes, &progress) {
             Ok(record) => Ok(record),
-            Err(error) if store.entries[i].update.as_ref().is_some_and(|j| j.phase.verified()) => {
+            Err(error) if store.entry.update.as_ref().is_some_and(|j| j.phase.verified()) => {
                 Err(format!("{error}. Use Recover in Settings to finish the verified update."))
             }
             Err(error) => {
                 progress(Progress::Restoring);
-                match reconcile(&engine, &mut store, i) {
+                match reconcile(&engine, &mut store, image::layout_enabled()) {
                     Ok(_) => Err(error),
                     Err(restore) => Err(format!("{error}. Recovery is required: {restore}")),
                 }
@@ -173,7 +214,7 @@ fn check_new_update(old: &Entry) -> Result<(), String> {
     Ok(())
 }
 
-fn candidate(old: &Entry, journal: &Journal) -> Entry {
+pub(super) fn candidate(old: &Entry, journal: &Journal) -> Entry {
     let mut next = old.clone();
     next.record.container_id = journal.candidate.clone();
     next.record.image_digest.clone_from(&journal.digest);
@@ -182,28 +223,44 @@ fn candidate(old: &Entry, journal: &Journal) -> Entry {
     next.named_core |= next.core_hash != journal.core_hash;
     next.core_hash.clone_from(&journal.core_hash);
     next.slot = Some(journal.nonce.clone());
+    next.control = journal.control;
+    next.seed_version = journal.seed_version;
     next.update = None;
     next
 }
 
 fn replace(
     engine: &Engine<'_>,
-    store: &mut Store,
-    i: usize,
+    store: &mut Target,
     image: &ImageDescriptor,
     bytes: Vec<u8>,
     progress: &impl Fn(Progress),
 ) -> Result<EnvironmentRecord, String> {
-    let old = store.entries[i].clone();
+    let old = store.entry.clone();
     let journal = old.update.as_ref().unwrap();
+    // An inspector staged for recovery already lives in the candidate's
+    // shared volume. Verify it there instead of copying the binary twice.
+    let mut install = Some(bytes);
     progress(Progress::CheckingActivity);
     if engine.existing(&old)? == State::Running {
         verify_core_file(engine, &old)?;
-        store.entries[i].update.as_mut().unwrap().phase = Phase::Stopping;
-        store.save()?;
-        if let Err(why) = stop_old(engine, &old) {
+        if let Err(why) = stop_after(
+            engine,
+            &old,
+            || Ok(install.take().expect("single inspector request")),
+            || {
+                // Discovery, control admission and sealing can all fail before
+                // any stop was sent. Keep those failures safe to retry.
+                store.entry.update.as_mut().unwrap().phase = Phase::Stopping;
+                if let Err(e) = store.save() {
+                    store.entry.update.as_mut().unwrap().phase = Phase::Planned;
+                    return Err(e);
+                }
+                Ok(())
+            },
+        ) {
             if why.contains("luna relay: maintenance refused: ") {
-                store.entries[i].update.as_mut().unwrap().phase = Phase::Planned;
+                store.entry.update.as_mut().unwrap().phase = Phase::Planned;
                 store.save()?;
             }
             return Err(why);
@@ -212,19 +269,20 @@ fn replace(
     fault("after-stop")?;
     progress(Progress::Replacing);
     let mut next = candidate(&old, journal);
-    store.entries[i].update.as_mut().unwrap().phase = Phase::Creating;
+    store.entry.update.as_mut().unwrap().phase = Phase::Creating;
     store.save()?;
     stopped(engine, &old)?;
     let Claim::Created(receipt) = engine.create_unclaimed(&next, image, false)? else { return Err(RECOVERY.into()) };
+    fault("before-candidate-receipt")?;
     next.record.container_id = Some(receipt.clone());
-    let journal = store.entries[i].update.as_mut().unwrap();
+    let journal = store.entry.update.as_mut().unwrap();
     journal.candidate = Some(receipt);
     journal.phase = Phase::Probing;
     store.save()?;
     fault("after-create")?;
     stopped(engine, &old)?;
-    engine.start(&next)?;
-    if next.named_core && old.core_hash != next.core_hash {
+    sidecar::start(engine, store, &next)?;
+    if let Some(bytes) = install.filter(|_| next.named_core && old.core_hash != next.core_hash) {
         let (id, _) = relay_target(&next)?;
         engine.existing(&next)?;
         engine.call(
@@ -243,9 +301,9 @@ fn replace(
     // Read back the fixed account root and work directory, without importing
     // guest pathnames or filenames into the window.
     readback(engine, &next)?;
-    store.entries[i].update.as_mut().unwrap().phase = Phase::Verified;
+    store.entry.update.as_mut().unwrap().phase = Phase::Verified;
     store.save()?;
-    finish(engine, store, i)
+    finish(engine, store, false)
 }
 
 fn readback(engine: &Engine<'_>, next: &Entry) -> Result<(), String> {
@@ -261,22 +319,21 @@ fn valid_candidate(next: &Entry, welcome: &Welcome) -> bool {
     welcome.maintenance == logic::MAINTENANCE_VERSION && GuestIdentity::expected(next.record.id.clone().into()).accepts(welcome)
 }
 
-fn reconcile(engine: &Engine<'_>, store: &mut Store, i: usize) -> Result<EnvironmentRecord, String> {
-    let old = store.entries[i].clone();
-    let journal = old.update.as_ref().ok_or("There is no environment update to recover")?;
-    if journal.phase.verified() {
-        return finish(engine, store, i);
-    }
-    let next = candidate(&old, journal);
-    if journal.phase == Phase::Stopping && engine.existing(&old)? != State::Stopped {
-        return Err(
-            "The previous stop was not confirmed. Wait for the container to stop, or check its work before stopping it in Docker Desktop."
-                .into(),
-        );
-    }
+// Return the ID of an unverified candidate that has lost its rollback
+// target. Neither recovery nor Forget may destroy the only container.
+pub(super) fn discard_candidate(engine: &Engine<'_>, old: &Entry, journal: &Journal) -> Result<Option<String>, String> {
+    let mut next = candidate(old, journal);
     if let Some(id) = &journal.candidate {
         if engine.has_container(id)? {
-            stopped(engine, &old)?;
+            // Forget can follow a verified update past removal and even
+            // rename. Only an exact full-ID lookup can prove absence.
+            if engine.has_container(old.record.container_id.as_deref().ok_or(RECOVERY)?)? {
+                stopped(engine, old)?;
+            } else if !journal.phase.verified() {
+                return Ok(Some(id.clone()));
+            } else if journal.phase == Phase::Renaming && engine.container_named(&old.record.volume)?.as_ref() == Some(id) {
+                next.slot = None;
+            }
             if engine.existing(&next)? == State::Running {
                 // This receipt has never been published to a regular relay.
                 // Only the probe core (which does not accept commands or
@@ -288,29 +345,82 @@ fn reconcile(engine: &Engine<'_>, store: &mut Store, i: usize) -> Result<Environ
             stopped(engine, &next)?;
             engine.run(&["container", "rm", id])?;
         }
-    } else if journal.phase == Phase::Creating && engine.container_named(&container_name(&next, false))?.is_some() {
-        // Never reconstruct a lost receipt from an exact name or labels.
-        return Err(RECOVERY.into());
     }
-    let original = engine.existing(&old)?;
-    if journal.was_running && original == State::Stopped {
-        // Distinguish an interrupted restart from an unconfirmed stop,
-        // even when we had not received a candidate receipt yet.
-        store.entries[i].update.as_mut().unwrap().phase = Phase::RollingBack;
-        store.save()?;
-        engine.start(&old)?;
-    }
-    fault("after-rollback-start")?;
-    store.entries[i].update = None;
-    if let Err(why) = store.save() {
-        store.entries[i] = old;
-        return Err(why);
-    }
-    Ok(store.entries[i].record.clone())
+    Ok(None)
 }
 
-fn finish(engine: &Engine<'_>, store: &mut Store, i: usize) -> Result<EnvironmentRecord, String> {
-    let old = store.entries[i].clone();
+fn reconcile(engine: &Engine<'_>, store: &mut Target, require_split: bool) -> Result<EnvironmentRecord, String> {
+    let old = store.entry.clone();
+    let journal = old.update.as_ref().ok_or("There is no environment update to recover")?;
+    // A pre-release Update can be pending when the release switch
+    // changes. Roll it back without restarting if we still have the
+    // original. Once removed, only the verified replacement can survive.
+    let legacy = old.require_layout(require_split).is_err();
+    if journal.phase.verified() && (!legacy || !engine.has_container(old.record.container_id.as_deref().ok_or(RECOVERY)?)?) {
+        return finish(engine, store, legacy);
+    }
+    let next = candidate(&old, journal);
+    if journal.phase == Phase::Stopping && engine.existing(&old)? != State::Stopped {
+        return Err(
+            "The previous stop was not confirmed. Wait for the container to stop, or check its work before stopping it in Docker Desktop."
+                .into(),
+        );
+    }
+    if let Some(id) = discard_candidate(engine, &old, journal)? {
+        store.entry.recovery = true;
+        store.entry.recovery_reason = Some(RecoveryReason::MissingUpdateOriginal);
+        store.save()?;
+        return Err(format!(
+            "The original container is missing. Luna kept the unverified replacement {id}. Check Docker Desktop before choosing Forget."
+        ));
+    }
+    if journal.candidate.is_none() && journal.phase == Phase::Creating {
+        let mut retained = Vec::new();
+        lifecycle::cleanup_unrecorded(engine, &next, false, &mut retained)?;
+        if !retained.is_empty() {
+            store.entry.recovery = true;
+            store.entry.recovery_reason = Some(RecoveryReason::NameConflict);
+            store.save()?;
+            return Err(format!(
+                "Update candidate name conflict. {} remains. Resolve it in Docker Desktop and choose Recover, or forget the environment.",
+                retained.join(", ")
+            ));
+        }
+        if old.lost_candidate() {
+            store.entry.recovery = false;
+            store.entry.recovery_reason = None;
+            store.save()?;
+        }
+    }
+    let original = engine.existing(&old)?;
+    if !legacy && journal.was_running && original == State::Stopped {
+        // Distinguish an interrupted restart from an unconfirmed stop,
+        // even when we had not received a candidate receipt yet.
+        store.entry.update.as_mut().unwrap().phase = Phase::RollingBack;
+        store.save()?;
+        sidecar::start(engine, store, &old)?;
+    } else if original == State::Stopped {
+        sidecar::stop(engine, store)?;
+    }
+    // An earlier attempt may have restored the guest before it persisted
+    // the proxy receipt. Never detach the journal from a candidate image.
+    if store.entry.sidecar.as_ref().and_then(|s| s.process.as_ref()).is_some_and(|p| p.image != old.image_id) {
+        sidecar::stop(engine, store)?;
+        if !legacy && original == State::Running {
+            sidecar::start(engine, store, &old)?;
+        }
+    }
+    fault("after-rollback-start")?;
+    store.entry.update = None;
+    if let Err(why) = store.save() {
+        store.entry = old;
+        return Err(why);
+    }
+    Ok(store.entry.record.clone())
+}
+
+fn finish(engine: &Engine<'_>, store: &mut Target, legacy: bool) -> Result<EnvironmentRecord, String> {
+    let old = store.entry.clone();
     let journal = old.update.as_ref().ok_or("There is no verified update")?;
     let mut next = candidate(&old, journal);
     let next_id = next.record.container_id.clone().ok_or("Missing replacement container receipt")?;
@@ -327,24 +437,38 @@ fn finish(engine: &Engine<'_>, store: &mut Store, i: usize) -> Result<Environmen
     if retained {
         stopped(engine, &old)?;
     }
-    if engine.existing(&next)? == State::Stopped {
-        engine.start(&next)?;
-        verify_core_file(engine, &next)?;
-        let welcome = engine.welcome_mode(&next, true)?;
-        if !valid_candidate(&next, &welcome) {
-            return Err("The restarted replacement did not match this environment and Luna build.".into());
+    let state = engine.existing(&next)?;
+    if legacy {
+        // Never start the obsolete guest for readback. Its committed
+        // receipt enables only removal or an idle Recreate.
+        if retained {
+            return Err(RECOVERY.into());
         }
+        if state == State::Running {
+            probe_processes_only(engine, &next)?;
+            engine.run(&["container", "stop", "--time", "2", &next_id])?;
+            stopped(engine, &next)?;
+        }
+        sidecar::stop(engine, store)?;
+    } else {
+        if state == State::Stopped {
+            sidecar::start(engine, store, &next)?;
+            verify_core_file(engine, &next)?;
+            let welcome = engine.welcome_mode(&next, true)?;
+            if !valid_candidate(&next, &welcome) {
+                return Err("The restarted replacement did not match this environment and Luna build.".into());
+            }
+        }
+        verify_core_file(engine, &next)?;
         readback(engine, &next)?;
     }
-    verify_core_file(engine, &next)?;
-    readback(engine, &next)?;
     if retained {
         stopped(engine, &old)?;
         engine.run(&["container", "rm", old_id])?;
     }
     fault("after-remove")?;
     if !renamed {
-        store.entries[i].update.as_mut().unwrap().phase = Phase::Renaming;
+        store.entry.update.as_mut().unwrap().phase = Phase::Renaming;
         store.save()?;
         if engine.container_named(&old.record.volume)?.is_some() {
             return Err("The canonical environment container name is occupied. No replacement was renamed.".into());
@@ -355,10 +479,11 @@ fn finish(engine: &Engine<'_>, store: &mut Store, i: usize) -> Result<Environmen
         next.slot = None;
     }
     engine.existing(&next)?;
+    next.sidecar.clone_from(&store.entry.sidecar);
     let record = next.record.clone();
-    let previous = std::mem::replace(&mut store.entries[i], next);
+    let previous = std::mem::replace(&mut store.entry, next);
     if let Err(why) = store.save() {
-        store.entries[i] = previous;
+        store.entry = previous;
         return Err(why);
     }
     Ok(record)
@@ -366,6 +491,10 @@ fn finish(engine: &Engine<'_>, store: &mut Store, i: usize) -> Result<Environmen
 
 pub(super) fn verify_core_file(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
     engine.existing(entry)?;
+    verify_hash(engine, entry)
+}
+
+pub(super) fn verify_hash(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
     let (id, exe) = relay_target(entry)?;
     let out = engine.run(&["exec", "-u", "agent", id, "/usr/bin/sha256sum", "--", &exe])?;
     if out != format!("{}  {exe}\n", entry.core_hash).as_bytes() {
@@ -375,9 +504,64 @@ pub(super) fn verify_core_file(engine: &Engine<'_>, entry: &Entry) -> Result<(),
 }
 
 pub(super) fn stop_old(engine: &Engine<'_>, entry: &Entry) -> Result<(), String> {
+    stop_after(engine, entry, || artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy(), || Ok(()))
+}
+
+// A pre-seed inspector treats stale discovery as a live-work veto even
+// under both locks. Stage the verified current inspector side by side.
+// Keep the registered executable intact until replacement commits.
+fn recovery_inspector(engine: &Engine<'_>, entry: &Entry, bytes: Vec<u8>) -> Result<String, String> {
+    if !engine.installer_supported(&entry.image_id)? {
+        return Err(logic::RECREATE.into());
+    }
+    let mut inspector = entry.clone();
+    inspector.named_core = true;
+    inspector.core_hash = format!("{:x}", Sha256::digest(&bytes));
+    let (id, exe) = relay_target(&inspector)?;
+    engine.existing(entry)?;
+    engine.call(
+        &["exec", "-i", "-u", "agent", id, "/usr/local/bin/install-core.sh", &inspector.core_hash, "--named"],
+        Input::Copy(bytes),
+        TRANSFER,
+    )?;
+    verify_core_file(engine, &inspector)?;
+    Ok(exe)
+}
+
+fn stop_after(
+    engine: &Engine<'_>,
+    entry: &Entry,
+    inspector: impl FnOnce() -> Result<Vec<u8>, String>,
+    checkpoint: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let (id, exe) = relay_target(entry)?;
     engine.existing(entry)?;
-    let admitted = engine.call(&["exec", "-u", "agent", id, &exe, "relay-maintenance"], Input::None, Duration::from_secs(30));
+    let state = entry.control.then(|| engine.core_state(entry)).transpose()?;
+    let admitted = if !entry.control {
+        // Only receipts predating guest control can use the old guest's
+        // fixed stop verb. Never downgrade a failed control exchange.
+        checkpoint()?;
+        engine.call(&["exec", "-u", "agent", id, &exe, "relay-maintenance"], Input::None, Duration::from_secs(30)).map(drop)
+    } else if state == Some(GuestState::Live) {
+        let command = engine.control_command(entry)?;
+        let sealed = crate::environments::control::Link::connect(entry.record.id.clone(), command, None)?.seal()?;
+        checkpoint()?;
+        sealed.stop()
+    } else {
+        // The first inspection cannot authorize a stop. The second holds
+        // both locks through namespace exit and checks processes again.
+        let (inspector, mode) = if state == Some(GuestState::Lost) && seed_supported(entry).is_err() {
+            let staged = recovery_inspector(engine, entry, inspector()?)?;
+            // Refresh reuses the staged executable in the replacement.
+            // Stop and Remove need it only until the namespace exits.
+            let temporary = entry.update.is_none() && staged != exe;
+            (staged, if temporary { "--stop-temporary" } else { "--stop" })
+        } else {
+            (exe, "--stop")
+        };
+        checkpoint()?;
+        engine.call(&["exec", "-u", "agent", id, &inspector, "inspect", mode], Input::None, Duration::from_secs(12)).map(drop)
+    };
     // The verified guest init can close docker exec's connection before it
     // writes an answer. Its observed exit is authoritative, not CLI EOF.
     let until = std::time::Instant::now() + Duration::from_secs(8);
@@ -449,4 +633,4 @@ pub(super) fn fault(_point: &str) -> Result<(), String> {
 
 #[cfg(test)]
 #[path = "update_tests.rs"]
-mod tests;
+pub(super) mod tests;

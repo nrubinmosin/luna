@@ -58,7 +58,7 @@ function Assert-EnvImageAttestation(
 }
 
 function Assert-EnvImageProvenance([string]$Tag, [string]$Commit, [string]$Digest, [switch]$RequireInstallerContract) {
-    $null = Get-EnvImageVersion $Tag
+    $version = Get-EnvImageVersion $Tag
     Assert-EnvImageDigest $Digest
     if ($Commit -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Expected the release source commit SHA' }
     $reference = "$EnvImageRepository@$Digest"
@@ -78,6 +78,9 @@ function Assert-EnvImageProvenance([string]$Tag, [string]$Commit, [string]$Diges
         $labels = if ($settings -is [Collections.IDictionary]) { $settings['Labels'] }
         if ($labels -isnot [Collections.IDictionary] -or $labels['io.github.nrubinmosin.luna.installer-contract'] -cne '1') {
             throw 'Registry image does not declare installer contract 1'
+        }
+        if ($version -ge 3 -and $labels['io.github.nrubinmosin.luna.layout'] -cne '2') {
+            throw 'Registry image does not declare layout 2'
         }
     }
     Assert-EnvImageAttestation $EnvImageRepository $EnvImageSource "$EnvImageSource/.github/workflows/env-image.yml" "refs/tags/$Tag" $Commit $Digest
@@ -99,6 +102,6 @@ function Get-EnvImageReleaseArgs([string]$Tag, [string]$Asset) {
 function Test-EnvImageRecipe([string]$Reference, [string]$Container) {
     docker run --rm --name $Container --pull never --platform $EnvImagePlatform --network none `
         --read-only --cap-drop ALL --entrypoint /bin/sh $Reference -ec `
-        'test "$(id -u)" = 1000; for tool in git curl rg ps tini; do command -v "$tool"; done; test -x /usr/local/bin/entrypoint.sh; test -x /usr/local/bin/init-volume.sh; test -x /usr/local/bin/install-core.sh; docker --version; docker compose version'
+        'test "$(id -u)" = 1000; for tool in git curl rg ps tini; do command -v "$tool"; done; test -x /usr/local/bin/entrypoint.sh; test -x /usr/local/bin/init-volume.sh; test -x /usr/local/bin/install-core.sh; test "$(readlink -f /var/run)" = /run; docker --version; docker buildx version; docker compose version'
     if ($LASTEXITCODE) { throw 'The environment recipe smoke test failed' }
 }

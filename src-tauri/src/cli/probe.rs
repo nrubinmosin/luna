@@ -96,7 +96,7 @@ const CODEX: &[Command] = &[
         ],
     },
     Command { path: &["app-server"], flags: &["-c", "--listen"] },
-    Command { path: &["login"], flags: &[] },
+    Command { path: &["login"], flags: &["--device-auth"] },
     Command { path: &["debug", "models"], flags: &["--bundled"] },
 ];
 

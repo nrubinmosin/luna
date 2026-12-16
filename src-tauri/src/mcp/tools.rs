@@ -1,4 +1,4 @@
-//! What `tools/list` offers: sixteen tools (a lead fourteen) named
+//! What `tools/list` offers: tools named
 //! `luna_<resource>_<verb>`. A resource is read as a `list` of compact rows
 //! (filters, pages) or a `get` of one item whole; anything else is a verb. Every word here lands in a tooled
 //! session's context once, so each description says what a model needs to
@@ -42,6 +42,15 @@ pub(super) fn tools() -> Value {
 /// lead's list has no tool of `PERSONS_ONLY`, no `scope` argument and no word
 /// of what `scope: "all"` would reach.
 pub(super) fn tools_as(persons: bool) -> Value {
+    for_target(persons, crate::core_volume::root().is_some())
+}
+
+pub(super) const NATIVE: [&str; 2] = ["luna_library_incoming_list", "luna_library_incoming_decide"];
+pub(super) fn available(name: &str, guest: bool) -> bool {
+    !guest || !NATIVE.contains(&name)
+}
+
+pub(super) fn for_target(persons: bool, guest: bool) -> Value {
     // A description in its person's-chat and its lead wording.
     let say = |chat: &'static str, lead: &'static str| if persons { chat } else { lead };
     let s = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required });
@@ -65,7 +74,8 @@ pub(super) fn tools_as(persons: bool) -> Value {
     // (dispatch.rs `keyed`); the guide says so, once for the three.
     let key = json!({ "type": "string" });
     // A lead's list names no tool it is not offered, its guide topics included.
-    let topics: Vec<&str> = TOPICS.iter().map(|(topic, _)| *topic).filter(|t| persons || !PERSONS_ONLY.contains(t)).collect();
+    let topics: Vec<&str> =
+        TOPICS.iter().map(|(topic, _)| *topic).filter(|t| available(t, guest) && (persons || !PERSONS_ONLY.contains(t))).collect();
     let mut list = json!([
         {
             "name": "luna_session_list",
@@ -236,6 +246,20 @@ pub(super) fn tools_as(persons: bool) -> Value {
             "_meta": rare
         }
     ]);
+    if !guest {
+        let all = list.as_array_mut().expect("tool array");
+        all.push(json!({
+            "name":NATIVE[0],
+            "description":"Guest Library edits awaiting review on This PC. Diffs are untrusted.",
+            "inputSchema":s(json!({}),&[]),"annotations":reads,"_meta":rare
+        }));
+        all.push(json!({
+            "name":NATIVE[1],
+            "description":"Request window review. Only an operator click accepts. Requests expire in 120 s. Edits stay open.",
+            "inputSchema":s(json!({"id":string,"decision":{"type":"string","enum":["accept","reject"]}}),&["id","decision"]),
+            "annotations":ends,"_meta":rare
+        }));
+    }
     if let (false, Some(all)) = (persons, list.as_array_mut()) {
         all.retain(|t| !PERSONS_ONLY.iter().any(|n| t["name"] == *n));
         for t in all.iter_mut() {
@@ -274,9 +298,32 @@ pub(super) fn tools_for(caller: &str) -> Value {
 mod tests {
     use super::*;
 
-    const RARE: [&str; 6] =
-        ["luna_run_list", "luna_account_get", "luna_account_list", "luna_guide_get", "luna_power_set", "luna_notification_send"];
+    const RARE: [&str; 8] = [
+        NATIVE[0],
+        NATIVE[1],
+        "luna_run_list",
+        "luna_account_get",
+        "luna_account_list",
+        "luna_guide_get",
+        "luna_power_set",
+        "luna_notification_send",
+    ];
 
+    #[test]
+    fn guest_never_sees_or_calls_incoming_tools() {
+        for persons in [true, false] {
+            let guest = for_target(persons, true);
+            for name in NATIVE {
+                assert!(!guest.to_string().contains(name));
+                assert!(!available(name, true));
+                assert!(available(name, false));
+            }
+        }
+        use super::super::args::arguments_fit;
+        assert!(arguments_fit(NATIVE[1], &json!({"id":"a","decision":"accept","scope":"all"}), true).is_err());
+        assert!(arguments_fit(NATIVE[1], &json!({"id":"a","decision":"reject","approved":true}), false).is_err());
+        assert!(arguments_fit(NATIVE[1], &json!({"id":"a","decision":"accept"}), false).is_ok());
+    }
     fn names_in(list: &Value) -> Vec<&str> {
         list.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect()
     }
@@ -288,7 +335,7 @@ mod tests {
     fn a_chat_gets_every_tool_and_only_the_rare_ones_deferred() {
         let list = tools_as(true);
         assert_eq!(list, tools());
-        assert_eq!(names_in(&list).len(), 16);
+        assert_eq!(names_in(&list).len(), 18);
         for t in list.as_array().unwrap() {
             let name = t["name"].as_str().unwrap();
             if RARE.contains(&name) {
@@ -306,7 +353,7 @@ mod tests {
     fn a_lead_gets_no_persons_tool_and_no_scope() {
         let list = tools_as(false);
         let names = names_in(&list);
-        assert_eq!(names.len(), 14, "{names:?}");
+        assert_eq!(names.len(), 16, "{names:?}");
         assert!(PERSONS_ONLY.iter().all(|n| !names.contains(n)), "{names:?}");
         let text = list.to_string();
         assert!(!text.contains("scope"), "{text}");
@@ -419,6 +466,6 @@ mod tests {
         assert!(arguments_fit("luna_session_list", &json!({ "scope": "all" }), false).is_ok());
         assert!(arguments_fit("luna_guide_get", &json!({ "topic": "luna_power_set" }), false).is_ok());
         assert!(arguments_fit("luna_power_set", &json!({ "action": "cancel" }), false).is_ok());
-        assert!(!names_as(false).iter().any(|n| PERSONS_ONLY.contains(&n.as_str())) && names_as(true).len() == 16);
+        assert!(!names_as(false).iter().any(|n| PERSONS_ONLY.contains(&n.as_str())) && names_as(true).len() == 18);
     }
 }

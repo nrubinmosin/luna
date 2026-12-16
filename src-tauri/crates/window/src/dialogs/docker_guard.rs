@@ -59,9 +59,24 @@ pub(crate) struct View {
 }
 
 impl View {
-    pub(super) fn new(models: Models, layer: WeakEntity<DialogLayer>, ask: Ask) -> Self {
-        let scope = Attachment::capture(&models.host);
+    pub(super) fn new(models: Models, layer: WeakEntity<DialogLayer>, ask: Ask, scope: Attachment) -> Self {
         Self { models, scope, layer, ask, answered: false, outcome: None }
+    }
+
+    pub(super) fn target(&self, cx: &gpui::App) -> String {
+        crate::target_name(self.scope.target(), cx).unwrap_or("Disconnected environment").to_owned()
+    }
+
+    #[cfg(any(test, luna_test))]
+    pub(super) fn deny_probe(&mut self, session: &str, cx: &mut Context<Self>) {
+        if self.ask.session == session {
+            self.decide(false, cx);
+        }
+    }
+
+    #[cfg(luna_test)]
+    pub(super) fn settled(&self) -> bool {
+        matches!(self.outcome, Some((Tone::Done, _)))
     }
 
     fn decide(&mut self, allow: bool, cx: &mut Context<Self>) {
@@ -123,6 +138,7 @@ impl Render for View {
             .flex_col()
             .gap(u(8.))
             .p(u(12.))
+            .child(div().font_weight(gpui::FontWeight::BOLD).child(format!("Target   {}", self.target(cx))))
             .child(show(&self.ask.reason))
             .child(format!("Environment {}", show(&self.ask.environment)))
             .child(format!("Session {}", show(&self.ask.session)))

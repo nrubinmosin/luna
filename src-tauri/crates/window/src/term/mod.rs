@@ -45,6 +45,8 @@ pub(crate) mod links;
 mod mouse;
 mod parser;
 pub mod paste;
+#[cfg(luna_test)]
+mod probe;
 
 #[cfg(any(test, feature = "shots"))]
 pub mod bench;
@@ -66,7 +68,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use element::{Geom, Metrics, TermElement};
 use futures::StreamExt;
-use futures::channel::mpsc::UnboundedReceiver;
+use futures::channel::{mpsc::UnboundedReceiver, oneshot};
 use futures::future::Either;
 use gpui::prelude::*;
 use gpui::{
@@ -204,6 +206,8 @@ pub enum Phase {
     /// Its start was refused while Luna had no copy of its CLI: it waits for
     /// Luna's first download of it, and starts once that is in.
     ForCli,
+    /// Sign-in was closed. No more starts, even on a new coordinator.
+    Closing,
 }
 
 /// A pane's session ended: told to whoever shows the pane for more than a
@@ -253,6 +257,8 @@ pub struct TermPane {
     models: Models,
     spec: SessionSpec,
     login_scope: Option<Attachment>,
+    // Even a superseded ensure may still create a session in the guest.
+    login_starts: Vec<oneshot::Receiver<()>>,
     scope: Attachment,
     focus: FocusHandle,
     parser: Parser,
@@ -358,6 +364,10 @@ impl TermPane {
         cx: &mut Context<Self>,
     ) -> TermPane {
         let (parser, rx) = Parser::start(80, 24);
+        #[cfg(luna_test)]
+        if let Some(scope) = &login_scope {
+            parser.signin.enable_for(scope, &spec, cx);
+        }
         let focus = cx.focus_handle();
         let subscriptions = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
@@ -379,6 +389,7 @@ impl TermPane {
             models,
             spec,
             login_scope,
+            login_starts: Vec::new(),
             scope,
             focus,
             parser,
@@ -435,7 +446,50 @@ impl TermPane {
         self.phase == Phase::Ended
     }
 
+    /// Close the start gate before handing off all outstanding ensures.
+    /// Their replies may be stale, so cleanup cannot rely on the phase
+    /// reaching Live to know whether the guest needs a kill.
+    pub(crate) fn close_login(&mut self) -> Option<Vec<oneshot::Receiver<()>>> {
+        self.login_starts.retain_mut(|wait| matches!(wait.try_recv(), Ok(None)));
+        let kill = !self.login_starts.is_empty() || matches!(self.phase(), Phase::Starting | Phase::Live(_));
+        self.phase = Phase::Closing;
+        self.shown = false;
+        self.attaching = None;
+        self.queue.clear();
+        self.io.set_live(false);
+        kill.then(|| std::mem::take(&mut self.login_starts))
+    }
+
+    /// A new coordinator can vouch for the same guest reader. Rebind
+    /// subsequent input only. Never transfer queued paste or a pending ask.
+    pub(crate) fn reconcile(&mut self, cx: &mut Context<Self>) {
+        if self.phase == Phase::Closing {
+            return;
+        }
+        let now = Attachment::capture(&self.models.host);
+        if self.scope.same_reader(&now) && !self.scope.same(&now) {
+            self.queue.clear();
+            self.io.bind(now.clone());
+            if self.login_scope.is_some() {
+                self.login_scope = Some(now.clone());
+            }
+            self.scope = now;
+            if self.phase == Phase::Starting || self.attaching.is_some() || (self.shown && self.phase == Phase::Waiting) {
+                // A reply (including the mode read during replay) was
+                // fenced out. Reattach only the unfinished start.
+                let heard = std::mem::take(&mut self.heard);
+                self.start(cx);
+                self.heard = heard;
+            }
+        }
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        // A drop can type immediately, before the next focus event.
+        // Sign-in windows have no board place.
+        if self.login_scope.is_none() {
+            self.models.workspace.update(cx, |ws, cx| ws.focus_terminal(&self.spec.id, cx));
+        }
         window.focus(&self.focus, cx);
     }
 
@@ -447,7 +501,7 @@ impl TermPane {
     /// (host.rs `event::LATEST`), and the epoch still tells.
     /// One not shown starts nothing: the board lets it go.
     fn on_core(&mut self, cx: &mut Context<Self>) {
-        if self.adopt_gone {
+        if self.adopt_gone || self.phase == Phase::Closing {
             return cx.notify();
         }
         let core = self.models.core.read(cx);
@@ -477,7 +531,7 @@ impl TermPane {
     /// the PC that was then taken back, power/machine.rs), and each pane
     /// starts its own over, at once, or once the core is up.
     pub(crate) fn start_over(&mut self, cx: &mut Context<Self>) {
-        if self.adopt_gone {
+        if self.adopt_gone || self.phase == Phase::Closing {
             return;
         }
         if self.models.core.read(cx).link().state == LinkState::Up {
@@ -512,10 +566,13 @@ impl TermPane {
     /// may have come or changed since the pane was made, and a start with
     /// the old ones could begin a new conversation in place of resuming.
     fn start(&mut self, cx: &mut Context<Self>) {
-        self.scope = self.login_scope.clone().unwrap_or_else(|| Attachment::capture(&self.models.host));
+        if self.phase == Phase::Closing {
+            return;
+        }
+        self.scope = self.login_scope.as_ref().map(Attachment::refreshed_reader).unwrap_or_else(|| Attachment::capture(&self.models.host));
         if self.scope.ensure_current().is_err() {
             self.io.set_live(false);
-            self.phase = Phase::Ended;
+            self.phase = if self.scope.same_reader(&Attachment::capture(&self.models.host)) { Phase::Waiting } else { Phase::Ended };
             self.queue.clear();
             cx.notify();
             return;
@@ -542,10 +599,19 @@ impl TermPane {
         self.io.bind(self.scope.clone());
         self.round = self.parser.hold_at(relay);
         self.models.host.route_output(&self.spec.id, Some(self.parser.sink()));
+        let finished = self.login_scope.as_ref().map(|_| {
+            self.login_starts.retain_mut(|wait| matches!(wait.try_recv(), Ok(None)));
+            let (done, wait) = oneshot::channel();
+            self.login_starts.push(wait);
+            done
+        });
         let answer = self.scope.call(self.spec.start, self.spec.args.clone());
         let asked = self.asked;
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
+            if let Some(done) = finished {
+                let _ = done.send(());
+            }
             let _ = this.update(cx, |this, cx| this.started(asked, answer, cx));
         })
         .detach();
@@ -712,12 +778,15 @@ impl TermPane {
         }
     }
 
-    /// A pane of the board shown or put out of sight (board.rs): one that
-    /// waited out of sight for its CLI starts now.
+    /// A pane waiting for its CLI or a connection resumes when visible.
     pub(crate) fn set_shown(&mut self, on: bool, cx: &mut Context<Self>) {
         self.shown = on;
         if on {
-            self.on_cli(cx);
+            if self.phase == Phase::Waiting {
+                self.on_core(cx);
+            } else {
+                self.on_cli(cx);
+            }
         }
     }
 
@@ -897,6 +966,17 @@ impl TermPane {
         self.attaching = None;
         self.queue.clear();
         self.phase = Phase::Ended;
+        if self.exit_code.is_some_and(|code| code != 0)
+            && self.spec.provider == Provider::Codex
+            && self.spec.args["login"] == true
+            && self.scope.session_paths().is_guest()
+        {
+            self.parser.notice_if_visible(
+                "device code login is not enabled for this Codex server",
+                "\r\nEnable device code login in your ChatGPT security settings,\r\n\
+                 or ask your workspace admin. Then choose Sign in again.",
+            );
+        }
         self.parser.notice("\r\n\x1b[2m[session exited]\x1b[0m\r\n");
         let id = self.spec.id.clone();
         self.models.workspace.update(cx, |w, cx| w.on_exit(&id, cx));
@@ -907,8 +987,23 @@ impl TermPane {
     /// `pty://input-refused` for this session: keys it did not take were not
     /// typed, and a keystroke's error comes back to nobody, so the pane says
     /// it, as the page does.
-    pub(crate) fn on_refused(&mut self, waiting_kb: u64, cx: &mut Context<Self>) {
-        let said = format!("[keys not delivered: the session is not taking input, {waiting_kb} KB waiting]");
+    pub(crate) fn on_refused(
+        &mut self,
+        waiting_kb: u64,
+        closing: bool,
+        power_canceled: bool,
+        power_committed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let said = if power_committed {
+            "[The PC is shutting down. Keys were not delivered.]".to_owned()
+        } else if power_canceled {
+            "[Power-off cancellation requested by input. Type again.]".to_owned()
+        } else if closing {
+            "[Session closing. Keys were not delivered.]".to_owned()
+        } else {
+            format!("[keys not delivered: the session is not taking input, {waiting_kb} KB waiting]")
+        };
         self.parser.notice(&format!("\r\n\x1b[31m{said}\x1b[0m\r\n"));
         cx.notify();
     }
@@ -972,15 +1067,11 @@ impl TermPane {
     /// Input for the session, from the IME or a drop: typed now, or, while a
     /// paste waits for the clipboard, after it; dropped while the session
     /// takes none.
-    fn send_input(&mut self, text: &str, cx: &mut Context<Self>) {
-        if !self.io.takes_input() {
-            return;
+    fn send_input(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if !self.accepts_input(cx) {
+            return false;
         }
-        if self.queue.is_empty() {
-            self.type_in(text, cx);
-        } else {
-            self.enqueue(Queued::Input(text.to_owned()), cx);
-        }
+        if self.queue.is_empty() { self.type_in(text, cx) } else { self.enqueue(Queued::Input(text.to_owned()), cx) }
     }
 
     /// `q` behind the pastes still reading the clipboard, up to `QUEUE_MAX`:
@@ -1014,7 +1105,7 @@ impl TermPane {
 
     /// Input typed into the session: the view goes back to the bottom and a
     /// selection is dropped.
-    fn type_in(&mut self, text: &str, cx: &mut Context<Self>) {
+    fn type_in(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         {
             let mut term = self.parser.term.lock();
             if term.grid().display_offset() != 0 {
@@ -1022,8 +1113,9 @@ impl TermPane {
             }
             term.selection = None;
         }
-        self.io.write(text);
+        let sent = self.io.write(text);
         cx.notify();
+        sent
     }
 
     /// Focus in and out, to a program that asked for them (mode 1004), each
@@ -1036,6 +1128,19 @@ impl TermPane {
         cx.notify();
     }
 
+    // A deferred focus restoration or a stale input handler must never
+    // send a key, IME commit or paste into another visible pane.
+    fn accepts_input(&self, cx: &App) -> bool {
+        if !self.io.takes_input() {
+            return false;
+        }
+        if self.login_scope.is_some() {
+            return true;
+        }
+        let ws = self.models.workspace.read(cx);
+        ws.boards(cx).home_chat() == Some(&ws.place(&self.spec.id, cx))
+    }
+
     fn key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.take_key(ev, cx) {
             cx.stop_propagation();
@@ -1046,7 +1151,7 @@ impl TermPane {
     /// keyboard comes here, and the key is taken as if typed here, text and
     /// all.
     pub(crate) fn forward_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus, cx);
+        self.focus(window, cx);
         if !self.take_key(ev, cx)
             && let Some(text) = ev.keystroke.key_char.as_deref().filter(|_| !ev.keystroke.modifiers.control)
         {
@@ -1077,7 +1182,7 @@ impl TermPane {
         // Encoded only by modes known: while the session takes no input (a
         // reattach before its modes are parsed) the key goes nowhere, and
         // behind a paste it waits as a key, encoded as it goes.
-        if !self.io.takes_input() {
+        if !self.accepts_input(cx) {
             return true;
         }
         if !self.queue.is_empty() {
@@ -1127,7 +1232,7 @@ impl TermPane {
     /// not back within `CLIPBOARD_WAIT` is given up on: its answer, if it
     /// ever comes, is dropped with it.
     fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.io.takes_input() {
+        if !self.accepts_input(cx) {
             return;
         }
         self.pastes += 1;
@@ -1174,7 +1279,9 @@ impl TermPane {
                         self.type_in(&text, cx);
                     }
                 }
-                Some(Queued::Input(text)) => self.type_in(&text, cx),
+                Some(Queued::Input(text)) => {
+                    self.type_in(&text, cx);
+                }
                 Some(Queued::Key(key)) => {
                     if let Some(bytes) = keys::encode(&key.key(), self.key_modes()) {
                         self.type_in(&String::from_utf8_lossy(&bytes), cx);
@@ -1234,8 +1341,8 @@ impl TermPane {
     /// dragged over the pane and let go `inside` it are typed in.
     pub(crate) fn drag_released(&mut self, inside: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(paths) = self.dragging.take() else { return };
-        if inside {
-            window.focus(&self.focus, cx);
+        if inside && !self.models.host.session_paths().is_guest() && self.io.takes_input() {
+            self.focus(window, cx);
             self.paste_paths(&paths, cx);
         }
         cx.notify();
@@ -1306,7 +1413,7 @@ impl TermPane {
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus, cx);
+        self.focus(window, cx);
         if ev.button == MouseButton::Left
             && let Some(link) = self.file_at(ev.position, ev.modifiers)
         {
@@ -1452,6 +1559,9 @@ impl TermPane {
     pub(crate) fn waiting(&self, cx: &App) -> Option<&'static str> {
         let core = self.models.core.read(cx);
         match (self.phase, core.link().state) {
+            (Phase::Waiting, _) if self.models.host.session_paths().is_guest() => {
+                Some("No connection. Input is blocked until Luna reconnects to this environment.")
+            }
             (Phase::Waiting, LinkState::Starting) if core.was_up() => {
                 Some("Waiting for Luna's core: it is being replaced. The session resumes in the new one.")
             }

@@ -272,7 +272,7 @@ pub(crate) fn digit_row(
             Some(DigitKey::Pane(n)) if models.workspace.update(cx, |w, cx| w.digit(n, cx)) => cx.stop_propagation(),
             Some(DigitKey::Peek(n)) if models.workspace.update(cx, |w, cx| w.peek_pane(n, cx)) => cx.stop_propagation(),
             Some(DigitKey::ResetScale) => {
-                models.workspace.update(cx, |w, cx| w.set_ui_scale(crate::scale::DEFAULT, cx));
+                crate::workspace::preferences(&models.workspace, cx).update(cx, |w, cx| w.set_ui_scale(crate::scale::DEFAULT, cx));
                 cx.stop_propagation();
             }
             Some(DigitKey::Pane(_) | DigitKey::Peek(_)) | None => {}

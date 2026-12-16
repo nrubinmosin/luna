@@ -326,6 +326,7 @@ fn count_stop(t: &mut Track) {
     }
     if !std::mem::take(&mut t.read_counted) {
         t.turns_ended += 1;
+        crate::library::exchange::save_point();
     }
 }
 

@@ -31,6 +31,7 @@ fn blockers(summary: &Summary) -> String {
         .iter()
         .filter(|s| s.busy)
         .map(|s| format!("{} {}", crate::agents::label(&s.id), s.why()))
+        .chain(summary.remote.iter().map(Holder::line))
         .collect::<Vec<_>>()
         .join(" | ")
 }
@@ -64,19 +65,11 @@ pub(super) enum Effect {
     Fire(Action),
 }
 
-/// Whether an armed rule holds the machine awake now: from the arming until
-/// it fires or is disarmed, whatever the sessions do and whether keep-awake is
-/// on. Left to Windows' idle timer, a PC quiet for the window fell asleep
-/// before the countdown came, and the rule never fired. A shutdown or restart
-/// keeps it while it fires, through the OS's grace and the CLIs' closing, as
-/// an idle PC past its sleep timeout sleeps the moment the hold goes. A sleep
-/// or hibernate lets go as it fires; kept armed, it holds again after the wake.
+/// An expired Windows idle timer can suspend the machine as soon as the
+/// request goes away. Keep it through verification and the explicit OS
+/// call, including an explicit suspend (the request blocks idle sleep).
 pub(super) fn arm_holds(st: &State) -> bool {
-    match st.fired.filter(|_| st.firing) {
-        Some(Action::Sleep | Action::Hibernate) => false,
-        Some(_) => true,
-        None => st.armed.is_some() && !st.firing,
-    }
+    st.firing || st.armed.is_some()
 }
 
 /// Whether anything wants the hold now: an active session with keep-awake on,
@@ -112,12 +105,15 @@ pub(super) fn advance(st: &mut State, keep_awake: bool, summary: &Summary, now: 
     }
 
     // -- when done --------------------------------------------------------
+    if st.firing {
+        return out;
+    }
     let Some(armed) = st.armed.clone() else { return out };
     if let Some(c) = st.countdown {
         if held_up(st, summary) || last > c.started {
             st.countdown = None;
             out.push(Effect::Canceled);
-        } else if now >= c.ends && !st.firing {
+        } else if now >= c.ends {
             out.push(Effect::Due);
         }
     } else if !held_up(st, summary) {
@@ -138,29 +134,13 @@ pub(super) fn advance(st: &mut State, keep_awake: bool, summary: &Summary, now: 
     out
 }
 
-/// The hold let go at once as an armed rule ends, disarmed or firing a sleep
-/// or hibernate, unless keep-awake still holds it for an active session: the
-/// arm's hold does not linger, and a sleep it fires is not to find the request
-/// still set.
+/// Let go on disarm unless there is still a reason to hold.
 fn arm_over(st: &mut State, keep_awake: bool, summary: &Summary) -> Option<Effect> {
     if !st.holding || hold_wanted(st, keep_awake, summary) {
         return None;
     }
     st.release_at = None;
     Some(Effect::Hold(false))
-}
-
-/// What a read that fires does to the hold, before the firing's thread
-/// starts: what nothing wants any more is let go (`arm_over`), and a hold this
-/// same read asked for (one that did not take before) is not set after all.
-pub(super) fn before_firing(st: &mut State, keep_awake: bool, summary: &Summary, effects: &mut Vec<Effect>) {
-    if hold_wanted(st, keep_awake, summary) {
-        return;
-    }
-    effects.retain(|e| *e != Effect::Hold(true));
-    if !effects.contains(&Effect::Hold(false)) {
-        effects.extend(arm_over(st, keep_awake, summary));
-    }
 }
 
 /// A disarm: the rule and any countdown dropped, and the hold let go at once
@@ -193,16 +173,21 @@ pub(super) fn confirm(st: &mut State, fresh: &Summary, last: Instant, now: Insta
     }
     st.firing = true;
     st.fired = Some(armed.action);
-    // Its end is reached: what a wake brings is free to work.
-    if let Some(a) = st.armed.as_mut() {
-        a.drain = false;
-    }
-    // Sleep and hibernate keep the arm: the rule applies again after the
-    // wake, over a fresh quiet window.
-    if matches!(armed.action, Action::Shutdown | Action::Restart | Action::Log) {
-        st.armed = None;
-    }
     Effect::Fire(armed.action)
+}
+
+/// Confirmation still leaves the last guest check to the firing thread.
+/// On a veto leave the rule and its drain epoch exactly as they were.
+pub(super) fn finish_action(st: &mut State, action: Action, decided: bool) -> bool {
+    if !decided || st.armed.is_none() {
+        return false;
+    }
+    if matches!(action, Action::Shutdown | Action::Restart | Action::Log) {
+        st.armed = None;
+    } else if let Some(armed) = st.armed.as_mut() {
+        armed.drain = false;
+    }
+    true
 }
 
 /// A countdown that has run out, decided behind a barrier: admission is closed
@@ -277,16 +262,29 @@ pub fn tick(summary: &Summary, fresh: impl FnOnce() -> Summary) {
     let settings = crate::settings::get();
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let action = st.armed.as_ref().map(|a| a.action);
-    let mut effects = advance(&mut st, settings.keep_awake, summary, Instant::now());
-    let mut board = summary.clone();
+    let mut board = combined(summary.clone());
+    let mut effects = advance(&mut st, settings.keep_awake, &board, Instant::now());
+    let mut leases = None;
     if effects.contains(&Effect::Due) {
         let decided;
-        (st, board, decided) =
-            barrier(st, state(), &crate::starts::POWER, fresh, crate::activity::last_activity, || (Instant::now(), now_ms()));
+        let rule = epoch();
+        (st, board, decided) = barrier(
+            st,
+            state(),
+            &crate::starts::POWER,
+            || {
+                leases = crate::environments::monitor::Barrier::take(rule);
+                let mut board = fresh();
+                if leases.is_none() || epoch() != rule || crate::starts::pending() != 0 {
+                    hold(&mut board, "This PC", "Power closure could not be confirmed");
+                    crate::activity::touch();
+                }
+                board
+            },
+            crate::activity::last_activity,
+            || (Instant::now(), now_ms()),
+        );
         effects.retain(|e| *e != Effect::Due);
-        if matches!(decided, Effect::Fire(_)) {
-            before_firing(&mut st, settings.keep_awake, &board, &mut effects);
-        }
         effects.push(decided);
     }
     let summary = &board;
@@ -335,7 +333,21 @@ pub fn tick(summary: &Summary, fresh: impl FnOnce() -> Summary) {
             }
             Effect::Due => {}
             Effect::Fire(a) => {
-                std::thread::spawn(move || fired_and_over(state(), &crate::starts::POWER, || fire(a)));
+                let mut barrier = leases.take();
+                std::thread::spawn(move || {
+                    fired_and_over(state(), &crate::starts::POWER, || {
+                        let outcome = fire(a, barrier.as_mut());
+                        if let Err(why) = outcome {
+                            crate::activity::reset_idle();
+                            crate::log::warn("power", &format!("Countdown canceled. {why}"));
+                            notify("Luna canceled the power countdown", why);
+                        }
+                        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                        if finish_action(&mut st, a, outcome.is_ok()) {
+                            changed(false);
+                        }
+                    })
+                });
             }
         }
     }
@@ -404,7 +416,7 @@ pub fn woke() {
     if let Some(line) = wake(&mut st) {
         crate::log::warn("power", &line);
     }
-    publish(&mut st, &crate::activity::summary());
+    publish(&mut st, &combined(crate::activity::summary()));
 }
 
 /// What `woke` does to the rule, and the line it says: a countdown under way
@@ -432,7 +444,12 @@ pub(super) fn active_names(summary: &Summary, caller: Option<&str>) -> (Vec<Stri
         .filter(|s| s.busy && (Some(s.id.as_str()) != caller || s.life.phase != crate::activity::Phase::Running || s.life.background.any()))
         .collect();
     let waiting = active.iter().filter(|s| s.life.phase == crate::activity::Phase::Asking).map(|s| name(&s.id)).collect();
-    (active.iter().map(|s| name(&s.id)).collect(), waiting)
+    let mut busy: Vec<_> = active.iter().map(|s| name(&s.id)).collect();
+    let label = |h: &Holder| if caller.is_some() { format!("{} · guest-authored data {:?}", h.target, h.line()) } else { h.line() };
+    busy.extend(summary.remote.iter().map(label));
+    let mut waiting: Vec<String> = waiting;
+    waiting.extend(summary.remote.iter().filter(|h| h.waiting).map(label));
+    (busy, waiting)
 }
 
 pub(super) fn plural(n: usize) -> String {
@@ -524,6 +541,7 @@ mod tests {
         assert_eq!(Action::parse("restart"), Some(Action::Restart));
         let mut st = armed(Action::Restart, 60);
         assert_eq!(fired(&mut st), vec![Effect::Fire(Action::Restart)]);
+        assert!(finish_action(&mut st, Action::Restart, true));
         assert!(st.armed.is_none());
     }
 
@@ -623,55 +641,28 @@ mod tests {
         assert_eq!(advance(&mut st, true, &board(0, Some(0)), at(HOLD_LINGER_MS)), vec![Effect::Hold(false)], "a minute on, as before");
     }
 
-    /// Fired, a sleep or hibernate lets the hold go before the firing's
-    /// thread starts, takes none while it fires and, kept armed, holds again
-    /// once it is over (the wake). A shutdown or restart keeps it while it
-    /// fires, through the OS's grace and the CLIs' closing, and lets go a
-    /// minute after one refused or taken back is over.
     #[test]
-    fn a_firing_lets_the_hold_go_as_its_action_needs() {
-        for action in [Action::Shutdown, Action::Restart, Action::Hibernate, Action::Sleep] {
-            let suspends = matches!(action, Action::Sleep | Action::Hibernate);
-            let mut st = armed(action, 60);
-            assert_eq!(fired(&mut st), vec![Effect::Fire(action)]);
-            let mut effects = vec![];
-            before_firing(&mut st, true, &board(0, Some(0)), &mut effects);
-            assert_eq!(effects, if suspends { vec![Effect::Hold(false)] } else { vec![] }, "{action:?}");
-            st.holding = !suspends;
-            for ms in [130_000, 130_000 + HOLD_LINGER_MS, 220_000] {
-                assert_eq!(advance(&mut st, true, &board(0, Some(ms)), at(ms)), vec![], "{action:?} at {ms}: nothing while it fires");
+    fn through_final_verification_even_sleep_holds_and_a_veto_keeps_the_rule_and_drain() {
+        for action in [Action::Shutdown, Action::Restart, Action::Sleep, Action::Hibernate, Action::Log] {
+            for drain in [true, false] {
+                let mut st = armed(action, 60);
+                st.armed.as_mut().unwrap().drain = drain;
+                assert_eq!(fired(&mut st), vec![Effect::Fire(action)]);
+                assert!(arm_holds(&st));
+                let idle = board(0, Some(0));
+                assert!(advance(&mut st, false, &idle, at(240_000)).is_empty());
+                st.holding = false;
+                assert_eq!(advance(&mut st, false, &idle, at(241_000)), [Effect::Hold(true)]);
+                assert!(!finish_action(&mut st, action, false));
+                assert!(st.countdown.is_none());
+                assert_eq!(st.armed.as_ref().unwrap().drain, drain);
+                assert!(finish_action(&mut st, action, true));
+                assert!(arm_holds(&st));
+                st.firing = false;
+                st.fired = None;
+                assert_eq!(arm_holds(&st), matches!(action, Action::Sleep | Action::Hibernate));
+                assert!(!st.armed.as_ref().is_some_and(|a| a.drain));
             }
-            st.firing = false;
-            st.fired = None;
-            let over = board(0, Some(230_000));
-            if suspends {
-                assert_eq!(advance(&mut st, true, &over, at(230_000)), vec![Effect::Hold(true)], "{action:?}");
-            } else {
-                assert_eq!(advance(&mut st, true, &over, at(230_000)), vec![], "{action:?}");
-                assert_eq!(advance(&mut st, true, &over, at(230_000 + HOLD_LINGER_MS)), vec![Effect::Hold(false)], "{action:?}");
-            }
-        }
-    }
-
-    /// A hold that did not take is asked for again at every read; on the read
-    /// that fires a sleep or hibernate it is dropped, not set under the
-    /// suspend. A shutdown or restart keeps asking.
-    #[test]
-    fn a_hold_asked_for_on_the_firing_read_is_not_set_under_a_sleep() {
-        for action in [Action::Shutdown, Action::Restart, Action::Hibernate, Action::Sleep] {
-            let mut st = armed(action, 60);
-            st.holding = false;
-            let quiet = board(0, Some(0));
-            assert_eq!(advance(&mut st, true, &quiet, at(60_000)), vec![Effect::Hold(true), Effect::Countdown { quiet_for_s: 60 }]);
-            let end = at(60_000 + COUNTDOWN_MS);
-            let mut effects = advance(&mut st, true, &quiet, end);
-            assert_eq!(effects, vec![Effect::Hold(true), Effect::Due]);
-            effects.retain(|e| *e != Effect::Due);
-            let (now, wall) = on_time(&st, end);
-            assert_eq!(confirm(&mut st, &quiet, at(0), now, wall), Effect::Fire(action));
-            before_firing(&mut st, true, &quiet, &mut effects);
-            let suspends = matches!(action, Action::Sleep | Action::Hibernate);
-            assert_eq!(effects, if suspends { vec![] } else { vec![Effect::Hold(true)] }, "{action:?}");
         }
     }
 
@@ -725,6 +716,7 @@ mod tests {
         assert_eq!(advance(&mut st, false, &board(0, Some(1_000)), end), vec![Effect::Due]);
         let (now, wall) = on_time(&st, end);
         assert_eq!(confirm(&mut st, &board(0, Some(1_000)), at(1_000), now, wall), Effect::Fire(Action::Shutdown));
+        assert!(finish_action(&mut st, Action::Shutdown, true));
         assert!(st.armed.is_none());
         assert!(st.firing);
     }

@@ -18,6 +18,24 @@ const WAIT: Duration = Duration::from_secs(20);
 // even with close-on-exec. Let the fixture copies and their execs run apart.
 static PROCESS_TESTS: Mutex<()> = Mutex::new(());
 
+const START: &str = "cccccccccccccccccccccccccccccccc";
+
+fn seed() -> Value {
+    use sha2::{Digest, Sha256};
+    let payload = json!({
+        "templates":{"claude":null,"codex":null},"maxHelpers":7,"agentBlockedAccounts":[],"delegateAutoCompactTokens":0,"copyOnSelect":"off",
+        "library":{"instructions":{"notes":["all"]},"audience":{"instructions":{"notes":"chats"}}}
+    })
+    .to_string();
+    let hash = format!("{:x}", Sha256::digest(payload.as_bytes()));
+    let library = json!({"source":"b".repeat(64),"items":{},"hashes":{}});
+    let revision = format!("{:x}", Sha256::digest(serde_json::to_vec(&json!(["b".repeat(64), {}, []])).unwrap()));
+    json!({"startId":START,"environment":"0123456789abcdef0123456789abcdef","library":library,"snapshot":{
+        "version":3,"coordinator":"a".repeat(32),"payload":payload,"drainEpoch":null,
+        "desired":{"settings":{"hash":hash,"sequence":1},"templates":1,"library":revision}
+    }})
+}
+
 struct Guest {
     dir: PathBuf,
     scratch: PathBuf,
@@ -53,6 +71,7 @@ impl Guest {
         let guest = Self { dir, scratch, volume, uid, gid };
         guest.own(&guest.dir, 0o700);
         if let Some(volume) = &guest.volume {
+            guest.own(volume, 0o700);
             let work = volume.join("work");
             fs::create_dir(&work).unwrap();
             guest.own(&work, 0o700);
@@ -87,15 +106,26 @@ impl Guest {
     }
 
     fn connection(&self, gated: bool) -> Relay {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let id = format!("{:032x}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let mut cmd = self.command(&self.dir.join("luna"));
-        cmd.arg("relay");
         if let Some(volume) = &self.volume {
+            cmd.args(["relay-seeded", &id]);
             cmd.env("LUNA_ENVIRONMENT_VOLUME", volume).env("LUNA_DOCKER_ENVIRONMENT", "0123456789abcdef0123456789abcdef");
+        }
+        if self.volume.is_none() {
+            cmd.arg("relay");
         }
         if gated {
             cmd.env("LUNA_TEST_RELAY_START_GATE", "1");
         }
-        Relay::new(cmd)
+        let mut relay = Relay::new(cmd);
+        if self.volume.is_some() {
+            let mut envelope = seed();
+            envelope["startId"] = json!(id);
+            relay.frame(9, envelope);
+        }
+        relay
     }
 
     fn release_start_gate(&self, gate: &Path, a: &Relay, b: &Relay) {
@@ -182,10 +212,14 @@ impl Relay {
     }
 
     fn send(&mut self, id: u64, cmd: &str, args: Value) {
-        let bytes = serde_json::to_vec(&json!({"id":id,"cmd":cmd,"args":args})).unwrap();
+        self.frame(1, json!({"id":id,"cmd":cmd,"args":args}));
+    }
+
+    fn frame(&mut self, kind: u8, value: Value) {
+        let bytes = serde_json::to_vec(&value).unwrap();
         let input = self.input.as_mut().unwrap();
         input.write_all(&(bytes.len() as u32).to_le_bytes()).unwrap();
-        input.write_all(&[1]).unwrap();
+        input.write_all(&[kind]).unwrap();
         input.write_all(&bytes).unwrap();
     }
 
@@ -261,20 +295,7 @@ fn read_frame(reader: &mut impl Read) -> io::Result<(u8, Value)> {
     Ok((head[4], serde_json::from_slice(&body)?))
 }
 
-#[test]
-fn relay_concurrent_starts_share_one_core_and_reattach_to_its_live_session() {
-    let _test = PROCESS_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let guest = Guest::new();
-    let (account, project) = guest.stand_in();
-    let child = account.with_file_name("child");
-    fs::create_dir(&child).unwrap();
-    guest.own(&child, 0o700);
-    let parent_settings = account.join("settings.json");
-    fs::write(&parent_settings, "{}\n").unwrap();
-    guest.own(&parent_settings, 0o600);
-    let settings = guest.dir.join("settings.json");
-    fs::write(&settings, json!({"settingsParents":{"claude":"relay"},"settingsSyncOnStart":true}).to_string()).unwrap();
-    guest.own(&settings, 0o600);
+fn concurrent_starts(guest: &Guest) -> (Relay, Relay, Value, Value) {
     let gate = guest.dir.join("relay-start-gate");
     fs::create_dir(&gate).unwrap();
     guest.own(&gate, 0o700);
@@ -292,6 +313,51 @@ fn relay_concurrent_starts_share_one_core_and_reattach_to_its_live_session() {
     assert_eq!(discovery["pid"], first["pid"]);
     assert!(discovery["startTicks"].is_u64(), "{discovery}");
     assert!(discovery["bootId"].is_string(), "{discovery}");
+    (a, b, first, discovery)
+}
+
+#[test]
+fn relay_seeded_contenders_attach_to_the_singleton_winner() {
+    if !Path::new("/.dockerenv").is_file() || unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let _test = PROCESS_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let base = Path::new("/var/lib/docker/volumes");
+    fs::create_dir_all(base).unwrap();
+    let guest = Guest::at(base, true);
+    // A torn helpers file holds automatic work on every account. It
+    // must not prevent either relay from reaching the singleton.
+    let helpers = guest.dir.join("helpers.json");
+    fs::write(&helpers, b"[{").unwrap();
+    guest.own(&helpers, 0o600);
+    let (mut a, mut b, first, _) = concurrent_starts(&guest);
+    let recovery: Value = serde_json::from_slice(&fs::read(guest.dir.join("guest-retirement.json")).unwrap()).unwrap();
+    assert!(recovery["pending"].as_array().is_some_and(|jobs| jobs.len() == 1));
+    assert!(recovery["pending"][0]["account"].is_null());
+    assert!(first["pid"].is_u64());
+    a.send(2, "shutdown", json!({}));
+    a.wait();
+    b.wait();
+    assert!(guest.discovery().is_none());
+    let log = fs::read_to_string(guest.dir.join("luna.log")).unwrap();
+    assert_eq!(log.matches("verified guest settings before restore, max helpers 7").count(), 1);
+}
+
+#[test]
+fn relay_concurrent_starts_share_one_core_and_reattach_to_its_live_session() {
+    let _test = PROCESS_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let guest = Guest::new();
+    let (account, project) = guest.stand_in();
+    let child = account.with_file_name("child");
+    fs::create_dir(&child).unwrap();
+    guest.own(&child, 0o700);
+    let parent_settings = account.join("settings.json");
+    fs::write(&parent_settings, "{}\n").unwrap();
+    guest.own(&parent_settings, 0o600);
+    let settings = guest.dir.join("settings.json");
+    fs::write(&settings, json!({"settingsParents":{"claude":"relay"},"settingsSyncOnStart":true}).to_string()).unwrap();
+    guest.own(&settings, 0o600);
+    let (mut a, mut b, first, discovery) = concurrent_starts(&guest);
     let child_settings = child.join("settings.json");
     let deadline = Instant::now() + WAIT;
     while fs::read_to_string(&child_settings).as_deref().ok() != Some("{}\n") {
@@ -412,9 +478,34 @@ fn guest_library_ignores_a_persisted_outside_source_at_every_entry_point() {
     fs::write(&settings, persisted.to_string()).unwrap();
     guest.own(&settings, 0o600);
 
+    // Refuse the launch through this very exec, before a helper, account
+    // synchronization or even a discoverable endpoint could run.
+    for (field, reason) in [("version", "needs Refresh"), ("payload", "incomplete or invalid")] {
+        let mut invalid = seed();
+        invalid["snapshot"][field] = if field == "version" { json!(99) } else { json!("sensitive") };
+        let mut cmd = guest.command(&guest.dir.join("luna"));
+        cmd.args(["relay-seeded", START])
+            .env("LUNA_ENVIRONMENT_VOLUME", guest.volume.as_ref().unwrap())
+            .env("LUNA_DOCKER_ENVIRONMENT", "0123456789abcdef0123456789abcdef")
+            .stderr(Stdio::piped());
+        let mut relay = Relay::new(cmd);
+        relay.frame(9, invalid);
+        drop(relay.input.take());
+        let mut error = String::new();
+        relay.process.stderr.take().unwrap().read_to_string(&mut error).unwrap();
+        assert!(!relay.process.wait().unwrap().success());
+        assert!(error.contains(reason) && !error.contains("sensitive"), "{error}");
+        assert!(guest.discovery().is_none());
+        let log = fs::read_to_string(guest.dir.join("luna.log")).unwrap_or_default();
+        assert!(!log.contains("starting luna core") && !log.contains("verified guest settings"));
+        assert_eq!(fs::read_to_string(&settings).unwrap(), persisted.to_string());
+    }
     let mut relay = guest.connection(false);
     relay.hello();
     assert!(relay.response(1)["refused"].is_null());
+    let log = fs::read_to_string(guest.dir.join("luna.log")).unwrap();
+    assert!(log.find("verified guest settings before restore, max helpers 7").unwrap() < log.find("starting luna core").unwrap());
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(&settings).unwrap()).unwrap()["maxHelpers"], 7);
     let inaccessible = codex.with_file_name("inaccessible");
     fs::create_dir(&inaccessible).unwrap();
     guest.own(&inaccessible, 0o000);
@@ -435,6 +526,8 @@ fn guest_library_ignores_a_persisted_outside_source_at_every_entry_point() {
         let why = relay.error(id + 10);
         assert!(why.starts_with("bad arguments") && why.contains("not absolute"), "{command}: {why}");
     }
+    let library = guest.volume.as_ref().unwrap().join("library");
+    let instructions = library.join("instructions");
     let check = |overview: Value| {
         assert_eq!(overview["root"].as_str(), library.to_str(), "{overview}");
         assert_eq!(overview["isDefault"], true, "{overview}");

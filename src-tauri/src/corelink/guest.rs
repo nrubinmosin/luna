@@ -5,8 +5,13 @@
 use super::transport::{AttachError, Relay, RelayStop};
 use super::{answer_to, passes, submit, Conn, LinkState, LINK_WAIT};
 use crate::corecmd::Lane;
-use crate::environments::{driver::Driver, EnvironmentId};
+use crate::environments::{
+    coordinator::Operation,
+    driver::{Driver, RelayError},
+    EnvironmentId,
+};
 use crate::ipc::{self, Event, GuestIdentity, Req};
+use luna_window::identity::{Binding, Target};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::io::Read;
@@ -16,28 +21,74 @@ use std::time::{Duration, Instant};
 const HELLO_WAIT: Duration = Duration::from_secs(22);
 const MAX_EVENT: usize = 512 * 1024;
 const MAX_OUTPUT: usize = luna_window::guest_wire::PTY_PIECE_MAX;
-pub(crate) static GUEST_PREPARE: Mutex<()> = Mutex::new(());
+const RETRY_MIN: Duration = Duration::from_secs(2);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+fn backoff(previous: Duration) -> Duration {
+    (previous * 2).clamp(RETRY_MIN, RETRY_MAX)
+}
 
 struct Slot {
     active: bool,
+    preparing: bool,
+    coordinator: (String, u64),
     state: LinkState,
     conn: Option<Arc<Conn>>,
     relay: Option<RelayStop>,
 }
 
+impl Slot {
+    /// Hold the slot through enqueue. A sender cannot follow a reconnect
+    /// between the host's check and handing over the frame.
+    fn connection(&self, origin: &Binding) -> Result<&Arc<Conn>, String> {
+        let conn = self.conn.as_ref().filter(|c| !c.ended()).ok_or("the environment core is not connected")?;
+        if !self.active
+            || origin.coordinator.as_ref() != Some(&self.coordinator)
+            || Some(self.state.revision) != origin.revision
+            || conn.target != origin.target
+            || conn.incarnation.is_none()
+            || conn.incarnation != origin.incarnation
+        {
+            return Err("the core attachment changed".into());
+        }
+        Ok(conn)
+    }
+}
+
 type Deliver = dyn Fn(u64, &str, Value, usize) -> bool + Send + Sync;
 
+#[derive(Deserialize)]
+pub(crate) struct Attachment {
+    pub generation: u64,
+    pub incarnation: String,
+    pub container: String,
+}
+
 pub(crate) struct GuestLink {
+    attachment: Attachment,
     id: EnvironmentId,
     slot: Mutex<Slot>,
     changed: Condvar,
 }
 
 impl GuestLink {
+    #[cfg(test)]
     pub(crate) fn new(id: EnvironmentId) -> Arc<Self> {
+        Self::for_attachment(id, Attachment { generation: 0, incarnation: ipc::incarnation(), container: String::new() }, 0, false)
+    }
+
+    pub(crate) fn for_attachment(id: EnvironmentId, attachment: Attachment, revision: u64, prepare: bool) -> Arc<Self> {
         Arc::new(Self {
             id,
-            slot: Mutex::new(Slot { active: true, state: LinkState { state: "starting", ..Default::default() }, conn: None, relay: None }),
+            slot: Mutex::new(Slot {
+                active: true,
+                preparing: prepare,
+                coordinator: (attachment.incarnation.clone(), attachment.generation),
+                state: LinkState { state: "starting", revision, ..Default::default() },
+                conn: None,
+                relay: None,
+            }),
+            attachment,
             changed: Condvar::new(),
         })
     }
@@ -50,25 +101,43 @@ impl GuestLink {
         self.lock().state.clone()
     }
 
-    pub(crate) fn is_current(&self, revision: u64) -> bool {
+    pub(crate) fn binding(&self, generation: u64) -> Binding {
         let slot = self.lock();
-        slot.active && slot.state.revision == revision
+        let conn = slot.conn.as_ref().filter(|c| !c.ended());
+        Binding {
+            target: Target::Docker(self.id.clone()),
+            generation,
+            coordinator: Some(slot.coordinator.clone()),
+            revision: slot.active.then_some(slot.state.revision),
+            incarnation: conn.and_then(|c| c.incarnation.clone()),
+        }
     }
 
-    /// One attempt, including calls made while that attempt's hello is pending.
-    pub(crate) fn revision_for_call(&self) -> u64 {
+    pub(crate) fn container(&self) -> &str {
+        &self.attachment.container
+    }
+
+    /// Keep the reader and PTY offsets. Requests already queued carry
+    /// the old stamp and cannot cross this handoff.
+    pub(crate) fn reconcile(&self, coordinator: (String, u64)) {
+        self.lock().coordinator = coordinator;
+    }
+
+    pub(crate) fn is_current(&self, revision: u64) -> bool {
         let slot = self.lock();
-        slot.state.revision + u64::from(slot.state.state == "starting")
+        slot.active && slot.state.revision == revision && slot.conn.as_ref().is_none_or(|c| !c.ended())
     }
 
     pub(crate) fn close(&self) {
-        let (conn, relay) = {
+        let (conn, relay, preparing) = {
             let mut slot = self.lock();
             slot.active = false;
-            let ends = (slot.conn.take(), slot.relay.take());
             self.changed.notify_all();
-            ends
+            (slot.conn.take(), slot.relay.take(), std::mem::take(&mut slot.preparing))
         };
+        if preparing {
+            self.cancel();
+        }
         if let Some(conn) = conn {
             conn.close();
         }
@@ -77,22 +146,39 @@ impl GuestLink {
         }
     }
 
-    pub(crate) fn start(self: Arc<Self>, deliver: Arc<Deliver>) {
+    pub(crate) fn start(self: Arc<Self>, generation: u64, inbox: luna_window::Mailbox, deliver: Arc<Deliver>) {
         std::thread::spawn(move || {
-            // Retry a lost connection once. If it cannot be made again,
-            // Settings offers Attach. A failed hello is never retried here.
-            for attempt in 0..2 {
-                if attempt > 0 && !self.publish(LinkState { state: "starting", ..Default::default() }, None, &*deliver) {
-                    return;
+            let mut delay = Duration::ZERO;
+            let mut prepared = !self.lock().preparing;
+            loop {
+                if !delay.is_zero() {
+                    let (slot, _) = self.changed.wait_timeout_while(self.lock(), delay, |s| s.active).unwrap_or_else(|e| e.into_inner());
+                    if !slot.active {
+                        return;
+                    }
+                    drop(slot);
+                    if !self.publish(LinkState { state: "starting", ..Default::default() }, None, &*deliver) {
+                        return;
+                    }
                 }
-                if !self.lock().active {
-                    return;
-                }
-                let attached = self.attach();
+                let attached = if prepared {
+                    self.attach()
+                } else {
+                    self.prepare().and_then(|()| {
+                        prepared = true;
+                        self.attach()
+                    })
+                };
                 let (relay, mut reader, writer, welcome) = match attached {
                     Ok(attached) => attached,
                     Err(error) => {
+                        let retry = prepared && matches!(error, AttachError::Unavailable(_));
                         let state = match error {
+                            AttachError::Changed => LinkState {
+                                state: "down",
+                                error: Some("The environment was replaced. Choose Attach in Settings again.".into()),
+                                ..Default::default()
+                            },
                             AttachError::Mismatch(core) => LinkState {
                                 state: "mismatch",
                                 core: Some(*core),
@@ -101,20 +187,23 @@ impl GuestLink {
                             },
                             AttachError::Unavailable(why) => LinkState { state: "down", error: Some(why), ..Default::default() },
                         };
-                        self.publish(state, None, &*deliver);
-                        return;
+                        if !self.publish(state, None, &*deliver) || !retry {
+                            return;
+                        }
+                        delay = backoff(delay);
+                        continue;
                     }
                 };
                 // There is no host CoreId on a guest connection.
-                let conn = Conn::over(writer, None);
+                let conn =
+                    Conn::on_target(writer, super::OUT_MAX, None, Target::Docker(self.id.clone()), welcome.incarnation.clone(), false);
                 let stop = relay.stop();
                 *conn.close.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || stop.close()));
                 if !self.publish(LinkState { state: "up", core: Some(welcome), ..Default::default() }, Some(&conn), &*deliver) {
                     return;
                 }
-                let revision = self.state().revision;
                 #[cfg(all(luna_test, windows))]
-                if attempt == 0 && std::env::var_os("LUNA_TEST_ENVIRONMENT_FAULT").is_some() {
+                if delay.is_zero() && std::env::var_os("LUNA_TEST_ENVIRONMENT_FAULT").is_some() {
                     let stop = relay.stop();
                     std::thread::spawn(move || {
                         let deadline = Instant::now() + Duration::from_secs(600);
@@ -128,41 +217,79 @@ impl GuestLink {
                         }
                     });
                 }
-                read(&mut reader, &conn, &self.id, revision, &*deliver);
+                let connected = Instant::now();
+                self.read_events(&mut reader, &conn, generation, &inbox, &*deliver);
                 conn.close();
                 drop(relay);
+                if !self.publish(
+                    LinkState { state: "down", error: Some("The Docker relay ended. Reconnecting…".into()), ..Default::default() },
+                    None,
+                    &*deliver,
+                ) {
+                    return;
+                }
+                delay = if connected.elapsed() >= RETRY_MAX { RETRY_MIN } else { backoff(delay) };
             }
-            self.publish(
-                LinkState {
-                    state: "down",
-                    error: Some("The Docker relay ended. Select Attach to reconnect.".into()),
-                    ..Default::default()
-                },
-                None,
-                &*deliver,
-            );
         });
+    }
+
+    fn read_events(&self, reader: &mut impl Read, conn: &Conn, generation: u64, inbox: &luna_window::Mailbox, deliver: &Deliver) {
+        // Detach and writer failure can clear the live binding before EOF.
+        let origin = self.binding(generation);
+        let Some(revision) = origin.revision else { return };
+        read(reader, conn, &self.id, revision, deliver);
+        inbox.retire(&origin);
+    }
+
+    fn cancel(&self) {
+        let _ = super::coordinate(Operation::Cancel {
+            id: self.id.clone(),
+            generation: self.attachment.generation,
+            incarnation: self.attachment.incarnation.clone(),
+        });
+    }
+
+    fn prepare(&self) -> Result<(), AttachError> {
+        if !self.lock().active {
+            return Err(AttachError::Unavailable("the environment was detached".into()));
+        }
+        let answer = super::coordinate(Operation::Prepare {
+            id: self.id.clone(),
+            generation: self.attachment.generation,
+            incarnation: self.attachment.incarnation.clone(),
+        });
+        let preparing = std::mem::take(&mut self.lock().preparing);
+        if preparing && answer.is_err() {
+            // Includes transport failure before Prepare reached the core.
+            self.cancel();
+        }
+        let answer = answer.map_err(AttachError::Unavailable)?;
+        let welcome: ipc::Welcome =
+            serde_json::from_value(answer).map_err(|_| AttachError::Unavailable("Invalid guest identity".into()))?;
+        if !welcome.has_incarnation() || !GuestIdentity::expected(self.id.clone().into()).accepts(&welcome) {
+            return Err(AttachError::Mismatch(Box::new(welcome)));
+        }
+        Ok(())
     }
 
     fn attach(&self) -> Result<(Relay, std::process::ChildStdout, std::process::ChildStdin, ipc::Welcome), AttachError> {
         #[cfg(all(luna_test, windows))]
         let fault = test_fault();
         #[cfg(all(luna_test, windows))]
-        if fault == "absent" {
+        if matches!(fault.as_str(), "absent" | "drop") {
+            crate::log::info("environment-test", "refused selected relay fixture");
             return Err(AttachError::Unavailable("Docker Desktop is unavailable (test fixture)".into()));
         }
-        let prepare = GUEST_PREPARE.lock().unwrap_or_else(|e| e.into_inner());
         if !self.lock().active {
             return Err(AttachError::Unavailable("the environment was detached".into()));
         }
         let driver = Driver::new().map_err(AttachError::Unavailable)?;
-        driver.ensure_running(&self.id, || self.admit_start()).map_err(AttachError::Unavailable)?;
         #[cfg(all(luna_test, windows))]
         let wait = if matches!(fault.as_str(), "slow" | "eof") { Duration::from_secs(2) } else { HELLO_WAIT };
         #[cfg(not(all(luna_test, windows)))]
         let wait = HELLO_WAIT;
         let launch = |command| {
-            // Docker inspection is outside this lock. Selecting This PC
+            // Docker inspection is outside this lock. Maintenance
             // can cancel it without waiting, and no late child can start.
             let mut slot = self.lock();
             if !slot.active {
@@ -174,24 +301,17 @@ impl GuestLink {
         };
         #[cfg(all(luna_test, windows))]
         let started = match fault.as_str() {
-            "slow" | "cancel" | "eof" => driver.fixture_relay(&self.id, fault != "eof").and_then(launch),
-            _ => driver.relay_command(&self.id).start(launch),
+            "slow" | "cancel" | "eof" => driver.fixture_relay(&self.id, fault != "eof").and_then(launch).map_err(RelayError::from),
+            _ => driver.relay_command(&self.id, &self.attachment.container).start(launch),
         };
         #[cfg(not(all(luna_test, windows)))]
-        let started = driver.relay_command(&self.id).start(launch);
-        let (mut owner, reader, writer) = started.map_err(AttachError::Unavailable)?;
-        drop(prepare);
+        let started = driver.relay_command(&self.id, &self.attachment.container).start(launch);
+        let (mut owner, reader, writer) = started.map_err(|error| match error {
+            RelayError::Changed => AttachError::Changed,
+            RelayError::Unavailable(why) => AttachError::Unavailable(why),
+        })?;
         let (reader, writer, welcome) = owner.hello(reader, writer, GuestIdentity::expected(self.id.clone().into()), wait)?;
         Ok((owner, reader, writer, welcome))
-    }
-
-    pub(crate) fn admit_start(&self) -> Result<impl Sized + '_, String> {
-        let slot = self.lock();
-        if slot.active {
-            Ok(slot)
-        } else {
-            Err("the environment was detached".into())
-        }
     }
 
     fn publish(&self, mut state: LinkState, conn: Option<&Arc<Conn>>, deliver: &Deliver) -> bool {
@@ -203,35 +323,25 @@ impl GuestLink {
             state.revision = slot.state.revision + 1;
             slot.state = state.clone();
             slot.conn = conn.cloned();
-            self.changed.notify_all();
         }
         let revision = state.revision;
         deliver(revision, luna_window::event::CORE_STATE, serde_json::to_value(state).unwrap_or_default(), 4096)
     }
 
-    pub(crate) fn request(&self, revision: u64, cmd: String, mut args: Value, within: Option<Duration>) -> Result<Value, String> {
+    pub(crate) fn request(&self, origin: &Binding, cmd: String, mut args: Value, within: Option<Duration>) -> Result<Value, String> {
         passes(&cmd, Lane::Call)?;
         let within = within.unwrap_or(LINK_WAIT);
         let started = Instant::now();
         let (conn, requested) = {
             let slot = self.lock();
-            let slot = if cmd == "docker_guard_answer" {
+            if cmd == "docker_guard_answer" {
                 let expected = args.as_object_mut().and_then(|obj| obj.remove("expectedRelayRevision"));
                 if expected.and_then(|v| v.as_u64()) != Some(slot.state.revision) || args["environment"].as_str() != Some(self.id.as_str())
                 {
                     return Err("The Docker approval belongs to a different core attachment.".into());
                 }
-                slot
-            } else {
-                self.changed
-                    .wait_timeout_while(slot, within, |s| s.active && s.state.state == "starting" && s.state.revision + 1 == revision)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0
-            };
-            if slot.state.revision != revision {
-                return Err("the core attachment changed".into());
             }
-            let conn = slot.conn.clone().ok_or("the environment core is not connected")?;
+            let conn = slot.connection(origin)?.clone();
             let asked = submit(&conn, cmd.clone(), args)?;
             (conn, asked)
         };
@@ -245,13 +355,10 @@ impl GuestLink {
         Ok(value)
     }
 
-    pub(crate) fn send(&self, revision: u64, cmd: String, args: Value) -> Result<(), String> {
+    pub(crate) fn send(&self, origin: &Binding, cmd: String, args: Value) -> Result<(), String> {
         passes(&cmd, Lane::Send)?;
         let slot = self.lock();
-        if slot.state.revision != revision {
-            return Err("the core attachment changed".into());
-        }
-        let conn = slot.conn.as_ref().filter(|conn| !conn.ended()).ok_or("the environment core is not connected")?;
+        let conn = slot.connection(origin)?;
         let frame = ipc::encode(ipc::SEND, &Req { id: 0, cmd, args }).map_err(|e| e.to_string())?;
         conn.send(frame)
     }
@@ -271,6 +378,13 @@ fn read(reader: &mut impl Read, conn: &Conn, environment: &EnvironmentId, revisi
         match kind {
             ipc::EVENT if bytes.len() <= MAX_EVENT => {
                 let Ok(mut event) = serde_json::from_slice::<Event>(&bytes) else { break };
+                // Only the inspected relay can name an origin. Never pass
+                // through a second routing label from the payload.
+                if ["target", "targetId", "environmentId"].iter().any(|key| event.payload.get(key).is_some())
+                    || event.payload.get("environment").is_some_and(|id| id.as_str() != Some(environment.as_str()))
+                {
+                    continue;
+                }
                 if !luna_window::guest_wire::valid_event(&event.event, &event.payload, MAX_OUTPUT) {
                     // Power events and a few other local events are also
                     // emitted by an ordinary guest core. Ignore them all.
@@ -300,7 +414,7 @@ fn read(reader: &mut impl Read, conn: &Conn, environment: &EnvironmentId, revisi
                 let mut pending = conn.pending.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(pending) = pending.as_mut() else { break };
                 // Expired answers have no recipient. IDs are never reused.
-                let Some(tx) = pending.remove(&res.id) else { continue };
+                let Some(tx) = pending.remove(&conn.key(res.id)) else { continue };
                 let _ = tx.send(result);
             }
             _ => break,
@@ -325,8 +439,102 @@ fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn repeated_relay_failures_back_off_to_a_bounded_delay() {
+        let mut delay = Duration::ZERO;
+        for seconds in [2, 4, 8, 16, 30, 30] {
+            delay = backoff(delay);
+            assert_eq!(delay, Duration::from_secs(seconds));
+        }
+    }
+
     fn link() -> Arc<GuestLink> {
         GuestLink::new(EnvironmentId::try_from("0".repeat(32)).unwrap())
+    }
+
+    #[test]
+    fn a_reused_revision_cannot_hide_a_different_incarnation_or_target() {
+        let link = link();
+        let conn = guest_connection(&link);
+        assert!(link.publish(LinkState { state: "up", ..Default::default() }, Some(&conn), &|_, _, _, _| true));
+        let origin = link.binding(1);
+        assert!(link.lock().connection(&origin).is_ok());
+        assert!(link.lock().connection(&Binding { incarnation: Some("f".repeat(32)), ..origin.clone() }).is_err());
+        assert!(link.lock().connection(&Binding { target: Target::ThisPc, ..origin }).is_err());
+        link.close();
+    }
+
+    #[test]
+    fn new_coordinator_keeps_the_reader_but_rejects_old_work() {
+        let link = link();
+        let conn = guest_connection(&link);
+        assert!(link.publish(LinkState { state: "up", ..Default::default() }, Some(&conn), &|_, _, _, _| true));
+        let old = link.binding(1);
+        link.reconcile(("b".repeat(32), 0));
+        let now = link.binding(1);
+        assert_eq!(old.revision, now.revision);
+        assert_eq!(old.incarnation, now.incarnation);
+        assert_ne!(old.coordinator, now.coordinator);
+        assert!(link.lock().connection(&old).is_err());
+        assert!(Arc::ptr_eq(link.lock().connection(&now).unwrap(), &conn));
+        link.close();
+    }
+
+    fn guest_connection(link: &GuestLink) -> Arc<Conn> {
+        Conn::on_target(std::io::sink(), super::super::OUT_MAX, None, Target::Docker(link.id.clone()), Some("a".repeat(32)), false)
+    }
+
+    #[test]
+    fn guest_eof_releases_a_full_inbox_before_retry() {
+        let guest = link();
+        let (mailbox, _inbox) = luna_window::mailbox();
+        let frame =
+            ipc::encode(ipc::EVENT, &Event { event: luna_window::event::PTY_EXIT.into(), payload: serde_json::json!({"id":"same"}) })
+                .unwrap();
+        for count in [256, 1] {
+            let conn = guest_connection(&guest);
+            assert!(guest.publish(LinkState { state: "up", ..Default::default() }, Some(&conn), &|_, _, _, _| true));
+            let origin = guest.binding(1);
+            let inbox = mailbox.clone();
+            let frames = frame.repeat(count);
+            let mut stream = frames.as_slice();
+            guest.read_events(&mut stream, &conn, 1, &mailbox, &move |_, name, payload, bytes| {
+                assert!(inbox.scoped_event(origin.clone(), name, payload, bytes, || true));
+                true
+            });
+            assert!(stream.is_empty());
+            conn.close();
+        }
+        guest.close();
+    }
+
+    #[test]
+    fn a_guest_flood_ends_only_its_reader_and_cannot_relabel_an_exit() {
+        let (mailbox, _inbox) = luna_window::mailbox();
+        let process = |digit: char, count| {
+            let guest = GuestLink::new(EnvironmentId::try_from(digit.to_string().repeat(32)).unwrap());
+            let conn = guest_connection(&guest);
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = accepted.clone();
+            let origin =
+                Binding { target: conn.target.clone(), incarnation: conn.incarnation.clone(), revision: Some(1), ..Default::default() };
+            let inbox = mailbox.clone();
+            let exit = |payload| ipc::encode(ipc::EVENT, &Event { event: luna_window::event::PTY_EXIT.into(), payload }).unwrap();
+            let mut frames = exit(serde_json::json!({"id":"same","target":"ThisPc"}));
+            frames.extend(exit(serde_json::json!({"id":"same"})).repeat(count));
+            read(&mut frames.as_slice(), &conn, &guest.id, 1, &move |_, name, payload, bytes| {
+                assert!(payload.get("target").is_none());
+                let ok = inbox.scoped_event(origin.clone(), name, payload, bytes, || true);
+                if ok {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                ok
+            });
+            conn.close();
+            accepted.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(process('a', 300), 256);
+        assert_eq!(process('b', 2), 2);
     }
 
     #[test]
@@ -352,7 +560,7 @@ mod tests {
         let old = link();
         let queued = old.clone();
         let requester = std::thread::spawn(move || {
-            queued.request(1, "session_modes".into(), serde_json::json!({"id":"same"}), Some(Duration::from_secs(2)))
+            queued.request(&queued.binding(1), "session_modes".into(), serde_json::json!({"id":"same"}), Some(Duration::from_secs(2)))
         });
         old.close();
         let next = link();
@@ -377,21 +585,21 @@ mod tests {
         }
         let link = link();
         let deliver = |_, _: &str, _, _| true;
-        let old = Conn::over(std::io::sink(), None);
+        let old = guest_connection(&link);
         assert!(link.publish(LinkState { state: "up", ..Default::default() }, Some(&old), &deliver));
-        let revision = link.revision_for_call();
+        let origin = link.binding(1);
         let (release, queued) = std::sync::mpsc::channel();
         let guest = link.clone();
         let worker = std::thread::spawn(move || {
             queued.recv_timeout(Duration::from_secs(2)).unwrap();
-            let call = guest.request(revision, "session_modes".into(), serde_json::json!({"id":"same"}), Some(Duration::from_millis(100)));
-            let send = guest.send(revision, "write_session".into(), serde_json::json!({"id":"same","reply":true,"data":"old"}));
+            let call = guest.request(&origin, "session_modes".into(), serde_json::json!({"id":"same"}), Some(Duration::from_millis(100)));
+            let send = guest.send(&origin, "write_session".into(), serde_json::json!({"id":"same","reply":true,"data":"old"}));
             assert!(call.is_err() && send.is_err());
         });
         old.close();
         assert!(link.publish(LinkState { state: "starting", ..Default::default() }, None, &deliver));
         let (bytes, wire) = std::sync::mpsc::channel();
-        let next = Conn::over(Wire(bytes), None);
+        let next = Conn::on_target(Wire(bytes), super::super::OUT_MAX, None, Target::Docker(link.id.clone()), Some("a".repeat(32)), false);
         assert!(link.publish(LinkState { state: "up", ..Default::default() }, Some(&next), &deliver));
         release.send(()).unwrap();
         worker.join().unwrap();
@@ -431,11 +639,11 @@ mod tests {
         let deliver = |_, _: &str, _, _| true;
         let next = Conn::over(std::io::sink(), None);
         assert!(link.publish(LinkState { state: "up", ..Default::default() }, Some(&next), &deliver));
-        let old = link.state().revision;
+        let old = link.binding(1);
         assert!(link.publish(LinkState { state: "up", ..Default::default() }, Some(&next), &deliver));
-        let answer = serde_json::json!({"environment":link.id.as_str(),"expectedRelayRevision":old});
+        let answer = serde_json::json!({"environment":link.id.as_str(),"expectedRelayRevision":old.revision});
         assert!(link
-            .request(old, "docker_guard_answer".into(), answer, Some(Duration::ZERO))
+            .request(&old, "docker_guard_answer".into(), answer, Some(Duration::ZERO))
             .unwrap_err()
             .contains("different core attachment"));
         assert!(next.pending.lock().unwrap().as_ref().unwrap().is_empty());

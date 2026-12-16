@@ -2,6 +2,9 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Provision', 'Image', 'Switch', 'Update', 'EndToEnd', 'ProviderProbe')][string]$Case,
     [switch]$Build,
+    [switch]$BackgroundProbe,
+    [switch]$Legacy,
+    [switch]$Recreate,
     [string]$WindowsExe = 'test-build/rm-luna-test.exe',
     [string]$LinuxCore = 'test-build/provision-artifacts/rm-luna-test-linux-x86_64',
     [string]$OpenSsl = 'openssl'
@@ -14,6 +17,11 @@ if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitec
 }
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Use an ordinary Windows terminal' }
+if ($BackgroundProbe -and $Case -cne 'ProviderProbe') { throw '-BackgroundProbe requires ProviderProbe' }
+if ($Legacy -and $Case -cne 'EndToEnd') { throw '-Legacy exercises the previous EndToEnd layout' }
+$Sidecar = $Case -ceq 'EndToEnd' -and !$Legacy
+if ($Recreate -and !$Sidecar) { throw '-Recreate requires EndToEnd with the proxy' }
+$version = if ($Sidecar) { 3 } else { 1 }
 if ($Build) {
     if ($Case -notin 'EndToEnd', 'ProviderProbe') { throw '-Build is for EndToEnd or ProviderProbe' }
     & "$PSScriptRoot/test-build.ps1"
@@ -40,10 +48,13 @@ $parent = '/var/lib/docker/volumes/'
 $tail = '/_data/luna/core/core-0000000000000000.sock'
 $maxName = 107 - $parent.Length - $tail.Length - $suffix.Length
 $name = ('p' + $nonce + ('x' * $maxName)).Substring(0, $maxName)
-$volume = "$name$suffix"
+$legacyVolume = "$name$suffix"
+$volume = if ($Sidecar) { "$name-luna-v2-test" } else { $legacyVolume }
+$workVolume = "$name-work-v2-test"
+$mountpoint = "$parent$volume/_data"
 $collision = "foreign-$($nonce.Substring(0, 12))"
 $foreign = "$collision$suffix"
-$root = "$parent$volume/_data"
+$root = "$parent$legacyVolume/_data"
 $image = "env-luna:provision-$nonce$suffix"
 $testLabel = 'io.github.nrubinmosin.luna.provision-test'
 $workloadOwner = 'io.github.nrubinmosin.luna.workload'
@@ -104,6 +115,7 @@ function Invoke-ProvisionProcess([string]$Mode, [string[]]$Arguments, [int]$Seco
     $start.Environment['USERPROFILE'] = $stage
     $start.Environment['TEMP'] = $stage
     $start.Environment['TMP'] = $stage
+    if (!$Sidecar) { $start.Environment['LUNA_TEST_LEGACY_LAYOUT'] = '1' }
     $start.Environment['LUNA_TEST_LINUX_CORE'] = $core
     $start.Environment['LUNA_TEST_WINDOW'] = 'background'
     if ($Case -cne 'ProviderProbe') { $start.Environment['LUNA_FAKE_CLI'] = '1' }
@@ -144,9 +156,17 @@ function Driver([string[]]$Arguments, [string]$Refused, [string]$Interrupt) {
     $json
 }
 
+function Test-VolumeStamp($Metadata, [string]$Receipt) {
+    $stamp = $Metadata.Labels.'io.github.nrubinmosin.luna.creation'
+    if ($stamp -cnotmatch '^[0-9a-f]{32}$') { throw 'No random creation stamp on the volume' }
+    # ConvertFrom-Json may have parsed the timestamp as a DateTime.
+    $created, $recorded = $Receipt -split '/', 2
+    $stamp -ceq $recorded -and [DateTimeOffset]$Metadata.CreatedAt -eq [DateTimeOffset]$created
+}
+
 function Checkpoint {
     $entry = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json -AsHashtable).entries |
-        Where-Object { $_.record.name -ceq $name }
+        Where-Object { $_.record.name -ceq $name -and $_.record.volume -ceq $volume }
     if (-not $entry -or $entry.record.id -cnotmatch '^[0-9a-f]{32}$' -or
         $entry.record.engineId -cne $engine -or $entry.record.volume -cne $volume) { throw 'Unexpected environment checkpoint' }
     $entry
@@ -168,6 +188,71 @@ function Assert-RemovalReceipt([string]$Receipt, [string]$Observed) {
     }
 }
 
+function New-LegacyFixture {
+    # This child process alone predates the release switch.
+    $Sidecar = $false
+    $record = Driver @('create-signed', $name, "$version", $port)
+    $fill = @'
+cd "$1"
+umask 077
+mkdir -p luna/accounts/anthropic/recreate-fake work/nested
+chmod 0755 work/nested
+mkfifo home/recreate-fifo
+python3 -I -c 'import socket; socket.socket(socket.AF_UNIX).bind("home/S.gpg-agent")'
+touch luna/library/archived
+touch luna/accounts/anthropic/recreate-fake/template-receipt
+for f in home/recreate-home work/recreate-work luna/accounts/anthropic/recreate-fake/transcript; do
+    head -c 8192 /dev/urandom > "$f"
+    sha256sum "$f"
+done
+ln work/recreate-work home/hard-link
+ln -s ../work/recreate-work home/original-link
+ln -P home/original-link home/linked-link
+mkdir -p work/dates/child
+touch work/dates/child/item
+touch -d @1700000000.123456789 work/dates work/dates/child
+touch luna/not-carried
+'@
+    $hashes = Docker-Checked @('exec', '-u', 'agent', $record.containerId, '/bin/sh', '-ec', (ConvertTo-BashScript $fill), 'sh', $root)
+    Driver @('stop-idle', $record.id) | Out-Null
+    $workspace = Join-Path $stage "window/environment-$($record.id)"
+    New-Item -ItemType Directory -Path $workspace | Out-Null
+    $marker = Join-Path $workspace 'retained'
+    [IO.File]::WriteAllText($marker, $nonce)
+    @{ record = $record; hashes = $hashes; marker = $marker }
+}
+
+function Assert-Recreated {
+    $old = $previous.record
+    $archived = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries | Where-Object { $_.record.id -ceq $old.id }
+    $v = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $legacyVolume) | ConvertFrom-Json
+    if ($entry.record.id -ceq $old.id -or $archived.migration -cne 'Archive' -or
+        $v.Labels.$owner -cne $old.id -or !(Test-VolumeStamp $v $archived.volume_created) -or
+        [IO.File]::ReadAllText($previous.marker) -cne $nonce -or
+        (Docker-Checked @('container', 'ls', '-aq', '--filter', "id=$($old.containerId)"))) { throw 'Incorrect archive after Recreate' }
+    Guest @('/bin/sh', '-ec',
+        'cd "$1"; test ! -e luna/not-carried; test ! -e luna/library/archived; test ! -e home/recreate-fifo; test ! -e home/S.gpg-agent; test -f luna/accounts/anthropic/recreate-fake/template-receipt; rm luna/accounts/anthropic/recreate-fake/template-receipt; printf "%s\n" "$2" | sha256sum --strict -c -; rm -f luna/accounts/anthropic/recreate-fake/transcript; rmdir luna/accounts/anthropic/recreate-fake',
+        'sh', $root, $previous.hashes) | Out-Null
+    Guest @('/bin/sh', '-ec',
+        'cd "$1"; for link in home/original-link home/linked-link; do test "$(readlink "$link")" = ../work/recreate-work; done',
+        'sh', $root) | Out-Null
+    Guest @('python3', '-I', '-c',
+        'import os,sys; assert all(os.stat(sys.argv[1]+p).st_mtime_ns == 1700000000123456789 for p in ("/work/dates","/work/dates/child"))',
+        $root) | Out-Null
+    Record-Acceptance 'recreatedWorkHomeAccountsAndKeptArchive' $old.id
+    # The first snapshot has the archive name while Docker verification
+    # is still pending. Remove is enabled only on the checked row.
+    Expect-Drive 'environment state' '[(]archive[)].*?status: "Archived".*?removable: true' 90
+    Drive @("environment remove $name (archive)")
+    Expect-Drive 'dialogs' 'environment-remove up'
+    Drive @('environment-confirm yes')
+    Until 'archive removal' { (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -eq 1 } 60
+    if ((Test-Path -LiteralPath $previous.marker) -or (Docker-Checked @('volume', 'ls', '-q', '--filter', "name=^$legacyVolume$"))) {
+        throw 'Removing the archive left its volume or workspace'
+    }
+    Record-Acceptance 'archiveRemoved'
+}
+
 function Invoke-Switch {
     $drive = Join-Path $stage 'drive.txt'
     $log = Join-Path $stage 'luna.log'
@@ -182,15 +267,35 @@ function Invoke-Switch {
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     foreach ($key in @($start.Environment.Keys | Where-Object { $_ -like 'LUNA_*' })) { $null = $start.Environment.Remove($key) }
-    if ($Case -cne 'ProviderProbe') { $start.Environment['LUNA_TEST_WINDOW'] = 'background' }
+    if ($BackgroundProbe) { $start.Environment['LUNA_TEST_PROVIDER_PROBE'] = $name }
+    if ($BackgroundProbe -or $Case -cne 'ProviderProbe') { $start.Environment['LUNA_TEST_WINDOW'] = 'background' }
     $start.Environment['LUNA_TEST_DRIVE'] = $drive
     $null = $start.Environment.Remove('LUNA_FAKE_CLI')
     if ($Case -cne 'ProviderProbe') { $start.Environment['LUNA_FAKE_CLI'] = '1' }
+    if (!$Sidecar) { $start.Environment['LUNA_TEST_LEGACY_LAYOUT'] = '1' }
     $start.Environment['LUNA_TEST_LINUX_CORE'] = $core
     $start.Environment['LUNA_TEST_ENVIRONMENT_IMAGE'] = $imageId
     $start.Environment['LUNA_TEST_ENVIRONMENT_FAULT'] = $fault
     if ($Case -in 'Update', 'EndToEnd') { $start.Environment['LUNA_TEST_UPDATE_REGISTRY'] = $port }
     if ($Case -ceq 'EndToEnd') { $start.Environment['LUNA_TEST_SIGNED_CREATION'] = $port }
+    if ($Case -ceq 'EndToEnd') {
+        # Only the disposable fake-provider stage owns these two parents.
+        $claudeParent = Join-Path $stage 'accounts/anthropic/template'
+        $codexParent = Join-Path $stage 'accounts/openai/template'
+        $null = New-Item -ItemType Directory -Path $claudeParent, $codexParent
+        $claudeTemplate = Join-Path $claudeParent 'settings.json'
+        $codexTemplate = Join-Path $codexParent 'config.toml'
+        [IO.File]::WriteAllText($claudeTemplate, '{"effortLevel":"medium"}')
+        [IO.File]::WriteAllText($codexTemplate, 'model_reasoning_effort = "medium"')
+        $devToken = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+        $start.Environment['LUNA_DEV_TOKEN'] = $devToken
+        $start.Environment['LUNA_DEV_FOLDER'] = $nativeWork
+        $start.Environment['LUNA_DEV_ACCOUNT'] = Join-Path $stage 'accounts/anthropic/native-fake'
+        $fixtureSkill = Join-Path $stage 'library/skills/acceptance-review'
+        $null = New-Item -ItemType Directory -Path $fixtureSkill
+        [IO.File]::WriteAllLines((Join-Path $fixtureSkill 'SKILL.md'), [string[]]@('---', 'name: acceptance-review', 'description: Test fixture', '---', 'Original skill'))
+        $null = Driver @('seed-settings', '7')
+    }
     $window = [Diagnostics.Process]::Start($start)
     function Drive([string[]]$Lines) {
         foreach ($line in $Lines) {
@@ -249,10 +354,63 @@ function Invoke-Switch {
             $nativePid = @(Native-Fakes)[0]
         }
         Drive @('panel settings')
-        Expect-Drive 'environment state' 'environment Some.*\) Up error'
-        if ($Case -cne 'Update') { Drive @("environment create $name") }
+        Expect-Drive 'environment state' 'environment Some.*available: true, can_create: true.*\) Up error None'
+        if ($Recreate) {
+            Expect-Drive 'environment state' 'Recreate to continue'
+            $cut = Join-Path $assetDir 'update-fault.txt'
+            # A stopped client can still restart with these credentials.
+            $pin = Docker-Checked @('container', 'create', '--pull', 'never', '--network', 'none',
+                '--label', 'luna.test=w13b2', '--label', "luna.test.run=$nonce", '--name', "pin-$nonce",
+                '--mount', "type=volume,source=$legacyVolume,target=/old,readonly,volume-nocopy", $imageId)
+            try {
+                Drive @('panel close', 'panel settings')
+                Expect-Drive 'environment state' "pin-$nonce" 90
+                Drive @("environment recreate $name")
+                Expect-Drive 'dialogs' 'environment-remove up'
+                Drive @('environment-confirm yes')
+                Expect-Drive 'dialogs' 'environment-remove up'
+                Drive @('dialog none')
+                Expect-Drive 'dialogs' 'no dialog up'
+                Record-Acceptance 'blockedWhileOldWorkloadExists'
+            } finally {
+                $c = Docker-Checked @('container', 'inspect', '--format', '{{json .}}', $pin) | ConvertFrom-Json
+                Assert-RemovalReceipt $pin $c.Id
+                if ($c.Config.Labels.'luna.test.run' -cne $nonce -or $c.State.Running) { throw 'Volume user fixture changed' }
+                Docker-Checked @('container', 'rm', $pin) | Out-Null
+            }
+            Drive @('panel close', 'panel settings')
+            Expect-Drive 'environment state' 'blockers: None, status: "Recreate to continue"' 90
+            [IO.File]::WriteAllText($cut, 'before-work-receipt')
+            foreach ($round in 1, 2) {
+                Drive @("environment recreate $name")
+                Expect-Drive 'dialogs' 'environment-remove up'
+                Drive @('environment-confirm yes')
+                if ($round -eq 1) {
+                    Expect-Drive 'environment state' 'Review before Recreate.*S.gpg-agent' 90
+                    Expect-Drive 'environment state' 'status: "Recreate to continue".*Review before Recreate.*hard link' 90
+                }
+            }
+            Expect-Drive 'environment state' 'Interrupted at the before-work-receipt checkpoint' 120
+            [IO.File]::WriteAllText($cut, '')
+            # The work volume exists without its receipt. A different
+            # release can discard this copy and resume from the archive.
+            Expect-Drive 'environment state' 'IncompleteCopy.*?removable: true' 90
+            Drive @("environment remove $name")
+            Expect-Drive 'dialogs' 'environment-remove up'
+            Drive @('environment-confirm yes')
+            Until 'discarded replacement' { (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -eq 1 } 60
+            Expect-Drive 'environment state' 'archive_ready: true' 90
+            foreach ($round in 1, 2) {
+                Drive @("environment recreate $name (archive)")
+                Expect-Drive 'dialogs' 'environment-remove up'
+                Drive @('environment-confirm yes')
+                if ($round -eq 1) { Expect-Drive 'environment state' 'archive_ready: true.*Review before Recreate.*recreate-fifo' 90 }
+            }
+            Record-Acceptance 'resumedRecreateFromArchive'
+        } elseif ($Case -cne 'Update') { Drive @("environment create $name") }
         Until 'Settings-created environment' {
             if (-not (Test-Path -LiteralPath $registry)) { return $false }
+            if ($Recreate -and !((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries | Where-Object { $_.record.volume -ceq $volume })) { return $false }
             (Checkpoint).ready
         } 180
         $entry = Checkpoint
@@ -262,10 +420,18 @@ function Invoke-Switch {
         if ($Case -in 'EndToEnd', 'ProviderProbe') {
             . "$PSScriptRoot/environment-acceptance.ps1"
             Assert-AcceptanceMount $entry
+            if ($Recreate) { Assert-Recreated }
             Guest @('/usr/bin/touch', "$root/luna/acceptance-fixture") | Out-Null
         }
         if ($Case -ceq 'ProviderProbe') {
-            Invoke-ProviderProbe
+            try { Invoke-ProviderProbe } catch {
+                if ($BackgroundProbe) {
+                    try { Stop-InterruptedProbe } catch {
+                        Write-Warning 'Probe cleanup could not be verified. Treat the guest volume as holding live credentials.'
+                    }
+                }
+                throw
+            }
             return
         }
         $null = Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec',
@@ -282,19 +448,19 @@ function Invoke-Switch {
                 'umask 077; printf %s "$1" > "$2"; git init -q; printf %s "$1" > update-sentinel; git add update-sentinel; git -c user.email=fixture@example.invalid -c user.name=Fixture commit -qm fixture; git rev-parse HEAD',
                 'sh', $nonce, $accountSentinel)
         }
-        Drive @("environment attach $name")
+        # No Attach click. The window discovers the new running guest
+        # while the native reader continues to serve This PC.
+        Expect-Drive 'links' "This PC Up, $name Up" 60
         if ($Case -ceq 'EndToEnd') {
-            try { Expect-Drive 'environment state' 'active_id: Some.*\) Up error' 30 } catch {
-                # Retry only the named idle fixture, and retain the driver's
-                # concrete error if the guest cannot complete admission.
-                if ((Driver @('status', $entry.record.id)).welcome.sessions -ne 0) { throw }
-                Drive @("environment attach $name")
-                Expect-Drive 'environment state' 'active_id: Some.*\) Up error' 30
-            }
-        } else { Expect-Drive 'environment state' 'active_id: Some.*\) Up error' }
-        Drive @('panel close')
-        Start-Chat "$root/work" 1
-        Until 'first guest fake' { @(Guest-Fakes $id).Count -eq 1 }
+            Assert-GuestTemplates 'medium'
+            Assert-AcceptanceAccounts
+            Start-ChatOnStoppedEnvironment
+        } else {
+            Drive @('panel close', "board-target $name")
+            Expect-Drive 'links' "This PC Up, $name Up board Docker"
+            Start-Chat "$root/work" 1
+            Until 'first guest fake' { @(Guest-Fakes $id).Count -eq 1 }
+        }
         Start-Chat "$root/work" 2
         Until 'both guest fakes' {
             $p = @(Guest-Fakes $id)
@@ -314,17 +480,24 @@ function Invoke-Switch {
                 throw 'Busy update changed the container or its running sessions'
             }
             if ($Case -ceq 'EndToEnd') { Record-Acceptance 'busyUpdateRefused' }
+            Expect-Drive 'links' "This PC Up, $name Up" 60
             Drive @('panel close', 'put 1 1', 'focus 1', 'text exit', 'keys enter')
             Until 'first guest fake to exit' { @(Guest-Fakes $id).Count -eq 1 }
             Drive @('put 1 2', 'focus 1', 'text exit', 'keys enter')
             Until 'second guest fake to exit' { @(Guest-Fakes $id).Count -eq 0 }
-            if ($Case -ceq 'EndToEnd') { Assert-AcceptanceExit }
-            Drive @('panel settings', 'environment attach this-pc')
-            Expect-Drive 'environment state' 'active_id: None.*\) Up error'
+            if ($Case -ceq 'EndToEnd') {
+                Assert-AcceptanceExit
+                # Keep discovery idle for the coreless maintenance check.
+                Drive @('unseat 1')
+            }
+            Drive @('board-target this-pc')
+            Expect-Drive 'links' 'This PC Up.*board ThisPc'
             Drive @('panel close', 'panel settings')
             Expect-Drive 'environment state' 'offered_digest: Some.*\) Up error'
             $interrupt = Join-Path $assetDir 'update-fault.txt'
-            $failurePoints = if ($Case -ceq 'Update') { 'after-create', 'failed-handshake' } else { @() }
+            $failurePoints = if ($Sidecar) {
+                'after-proxy-installer', 'after-proxy-create'
+            } elseif ($Case -ceq 'Update') { 'after-create', 'failed-handshake' } else { @() }
             foreach ($point in $failurePoints) {
                 [IO.File]::WriteAllText($interrupt, $point)
                 $null = Driver @('status', $entry.record.id)
@@ -333,6 +506,10 @@ function Invoke-Switch {
                 $rolledBack = Checkpoint
                 if ($rolledBack.record.containerId -cne $id -or $rolledBack.volume_created -cne $entry.volume_created -or $rolledBack.Contains('update')) {
                     throw "Rollback after $point did not restore the original receipt and volume"
+                }
+                if ($Sidecar) {
+                    Assert-Sidecar $rolledBack $id $imageId
+                    Record-Acceptance "rollback-$point"
                 }
                 $null = Driver @('status', $entry.record.id)
             }
@@ -357,8 +534,8 @@ function Invoke-Switch {
             $replacement = Assert-Container $after $entry.record.id 'container' $updateImageId
             if ($replacement.Name -cne "/$volume") { throw 'Replacement did not restore the canonical container name' }
             $vol = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $volume) | ConvertFrom-Json
-            if ($after -ceq $id -or $updated.record.id -cne $entry.record.id -or $vol.CreatedAt -cne $entry.volume_created -or
-                $vol.Labels.$owner -cne $entry.record.id -or $vol.Mountpoint -cne $root -or
+            if ($after -ceq $id -or $updated.record.id -cne $entry.record.id -or !(Test-VolumeStamp $vol $entry.volume_created) -or
+                $vol.Labels.$owner -cne $entry.record.id -or $vol.Mountpoint -cne $mountpoint -or
                 (Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$id"))) {
                 throw 'Replacement did not preserve the environment and volume identity or retire the original container'
             }
@@ -373,16 +550,29 @@ function Invoke-Switch {
                         throw 'An account sentinel did not survive update'
                     }
                 }
-                if ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/work/acceptance-bind/result")) -cne $nonce) {
+                if ($Sidecar) {
+                    Assert-Sidecar $updated $after $updateImageId
+                    if ($updated.sidecar.process.id -ceq $entry.sidecar.process.id) { throw 'Update reused the previous sidecar' }
+                } elseif ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/work/acceptance-bind/result")) -cne $nonce) {
                     throw 'Compose bind result did not survive update'
                 }
                 Record-Acceptance 'recreatedWithSameVolume' @{ container = $after; image = $updateImageId }
+                # Discovery must start a seeded core after the probe.
+                # An orderly exit then leaves it down for coreless Stop.
+                Assert-CorelessReplacement $updated
+                Invoke-AcceptanceLifecycle @('stop', 'start')
+                Record-Acceptance 'corelessStop'
             }
-            Drive @("environment attach $name")
-            Expect-Drive 'environment state' 'active_id: Some.*\) Up error'
+            # The coordinator starts the replacement and the window finds
+            # its new receipt without an explicit Attach.
+            Expect-Drive 'links' "This PC Up, $name Up" 60
             # Restoring the saved board can resume its visible fake. End
             # it through the pane before asking cleanup to remove anything.
-            Drive @('panel close')
+            Drive @('panel close', "board-target $name")
+            if ($Case -ceq 'EndToEnd') {
+                Drive @('row 2')
+                Until 'Codex pane on the replacement' { (@(Guest-Fakes $after) -join ',') -match '^codex:[0-9]+$' }
+            }
             foreach ($fake in @(Guest-Fakes $after)) {
                 $chat = if ($fake -like 'claude:*') { 1 } else { 2 }
                 Drive @("put 1 $chat", 'focus 1', 'text exit', 'keys enter')
@@ -390,23 +580,67 @@ function Invoke-Switch {
             Until 'reattached guest to become idle' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
             if ($Case -ceq 'EndToEnd') {
                 Record-Acceptance 'cleanReplacementAttachment'
-                Drive @('panel settings', 'environment attach this-pc')
-                Expect-Drive 'environment state' 'active_id: None.*\) Up error'
+                Drive @('board-target this-pc')
+                Expect-Drive 'links' 'This PC Up.*board ThisPc'
                 Drive @('panel close', 'panel settings')
                 Expect-Drive 'environment state' 'status: "Running".*\) Up error'
-                foreach ($action in 'stop', 'start', 'stop') {
-                    $success = "drive: environment_$action succeeded"
-                    $before = @(Select-String -LiteralPath $log -SimpleMatch $success).Count
-                    Drive @("environment $action $name")
-                    Until "$action to complete successfully" {
-                        @(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before
-                    } 120
-                    $expected = if ($action -ceq 'start') { 'Running' } else { 'Stopped' }
-                    Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error None') 120
-                    $observed = Assert-Container $after $entry.record.id 'container' $updateImageId
-                    if ($observed.State.Running -ne ($action -ceq 'start')) { throw "Container state after $action did not match Settings" }
-                }
+                Invoke-AcceptanceLifecycle @('stop', 'start')
+                # A fresh guest core resumes the visible pane even with This PC focused.
+                Until 'visible Codex chat after Start' { (@(Guest-Fakes $after) -join ',') -match '^codex:[0-9]+$' }
+                Drive @('panel close', "board-target $name")
+                Expect-Drive 'dump' ('seats \[Some\("' + $acceptanceChats[1].id + '"\)')
+                Drive @('focus 1', 'text exit', 'keys enter')
+                Until 'resumed chat to exit' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
+                Record-Acceptance 'visiblePaneResumedAfterStart'
+                Drive @('board-target this-pc', 'panel settings')
+                Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
+                # A last edit need not have reached a guest save point.
+                Assert-Engine
+                $null = Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/touch',
+                    "$root/library/skills/acceptance-review/on-remove.txt")
+                Invoke-AcceptanceLifecycle @('stop')
                 Record-Acceptance 'stopStartStop'
+                Invoke-AcceptanceLifecycle @('start')
+                Drive @('panel close', "board-target $name")
+                Expect-Drive 'links' "This PC Up, $name Up board Docker"
+                if (!@(Guest-Fakes $after).Count) { Start-Chat "$root/work" 1 }
+                Until 'guest fake for Quit' { @(Guest-Fakes $after).Count -gt 0 }
+                Drive @('board-target this-pc')
+                Expect-Drive 'links' 'This PC Up.*board ThisPc'
+                Start-Chat $nativeWork 1
+                Until 'native fake for Quit' { @(Native-Fakes).Count -eq 1 }
+                $updated = Checkpoint
+                $replacementExe = if ($updated.Contains('named_core') -and $updated.named_core) { "$guestExe-$($updated.core_hash)" } else { $guestExe }
+                $inspectArgs = @('exec', '-u', 'agent', $after, $replacementExe, 'inspect')
+                Until 'guest in contact before Quit' { (Driver @('SettingsDelivery', $entry.record.id)).result.state.status -ceq 'applied' }
+                Drive @('tray-quit')
+                if (!$window.WaitForExit(60000)) { throw 'Quit did not finish' }
+                $running = Assert-Container $after $entry.record.id 'container' $updateImageId
+                if (!$running.State.Running -or @(Guest-Fakes $after).Count -or @(Native-Fakes).Count) { throw 'Quit lost the container or left a session running' }
+                if ((Docker-Checked $inspectArgs) -cne 'quit') { throw 'Missing orderly guest exit after Quit' }
+                if (!(Select-String -LiteralPath $log -SimpleMatch "$($name): sessions ended")) { throw 'Missing guest Quit report' }
+                Record-Acceptance 'quitEndedBothTargets'
+                $window.Dispose()
+                [IO.File]::WriteAllText($drive, '')
+                $window = [Diagnostics.Process]::Start($start)
+                Expect-Drive 'links' 'This PC Up' 60
+                Drive @('board-target this-pc')
+                Start-Sleep -Seconds 10
+                if ((Docker-Checked $inspectArgs) -cne 'quit' -or @(Guest-Fakes $after).Count) { throw 'Startup restarted the guest after Quit' }
+                Record-Acceptance 'freshStartHonorsQuit'
+                if (@(Native-Fakes).Count) {
+                    # The mixed-board check already created and exited chat 1.
+                    # Put the Quit fixture's own chat in the pane before typing.
+                    $nativeChats = (Get-Content -LiteralPath (Join-Path $stage 'window/chats.json') -Raw | ConvertFrom-Json).folders[0].chats
+                    if ($nativeChats.Count -ne 2) { throw 'Unexpected native chats after Quit' }
+                    Drive @('put 1 2')
+                    Expect-Drive 'dump' ('seats \[Some\("' + [regex]::Escape($nativeChats[1].id) + '"\)')
+                    Drive @('focus 1', 'text exit', 'keys enter')
+                    Until 'restored native fake to exit' { @(Native-Fakes).Count -eq 0 }
+                }
+                Drive @('panel settings')
+                Expect-Drive 'environment state' 'status: "Running".*\) Up error'
+                Invoke-AcceptanceLifecycle @('stop')
                 $workspace = Join-Path $stage "window/environment-$($entry.record.id)"
                 if (!(Test-Path -LiteralPath $workspace)) { throw 'No saved guest workspace to remove' }
                 Drive @("environment remove $name")
@@ -420,7 +654,22 @@ function Invoke-Switch {
                     (Docker-Checked @('volume', 'ls', '-q', '--filter', "name=^$volume$"))) {
                     throw 'Confirmed removal left the registry entry, workspace, management container or volume'
                 }
+                Expect-Drive 'links' 'This PC Up board ThisPc'
+                if ($Sidecar) {
+                    foreach ($kind in 'volume', 'network', 'container') {
+                        $opts = if ($kind -eq 'container') { @('-a') } else { @() }
+                        if (Docker-Checked (@($kind, 'ls', '-q', '--filter', "label=$owner=$($entry.record.id)") + $opts)) {
+                            throw "Confirmed removal left sidecar resources ($kind)"
+                        }
+                    }
+                }
                 Record-Acceptance 'confirmedRemoval'
+                Drive @('panel close', 'panel library', 'library-incoming')
+                Expect-Drive 'panels' 'library up, incoming skills/acceptance-review' 60
+                if (Test-Path -LiteralPath (Join-Path $fixtureSkill 'on-remove.txt')) {
+                    throw 'Remove installed an unapproved guest edit'
+                }
+                Record-Acceptance 'libraryPendingAfterRemove'
             }
             Drive @('quit')
             if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
@@ -429,30 +678,33 @@ function Invoke-Switch {
             return
         }
 
-        Drive @('panel settings', 'environment attach this-pc')
-        Expect-Drive 'environment state' 'active_id: None.*\) Up error'
+        Drive @('board-target this-pc')
+        Expect-Drive 'links' 'This PC Up.*board ThisPc'
         Expect-Drive 'dump' 'chats 1 folders 1'
         if ((@(Native-Fakes) -join ',') -cne "$nativePid") { throw 'Native session was replaced during the switch' }
         if ((@(Guest-Fakes $id) -join ',') -cne $guestPids) { throw 'Guest fakes were replaced when detached' }
+        Drive @('panel settings')
+        Expect-Drive 'environment state' 'status: "Running"'
         [IO.File]::WriteAllText($fault, 'cancel')
         Drive @("environment attach $name")
         Until 'guest relay with hello still pending' {
             (Docker-Checked @('top', $id, '-eo', 'pid,args')) -match '/usr/bin/sleep 12'
         }
         $canceled = [Diagnostics.Stopwatch]::StartNew()
-        Drive @('environment attach this-pc')
-        Expect-Drive 'environment state' 'active_id: None.*\) Up error'
+        Drive @('board-target this-pc')
+        Expect-Drive 'links' 'This PC Up.*board ThisPc'
         if ($canceled.Elapsed.TotalSeconds -ge 8) { throw 'This PC waited for the pending guest hello' }
         foreach ($faultKind in 'absent', 'slow', 'eof') {
             [IO.File]::WriteAllText($fault, $faultKind)
             Drive @("environment attach $name")
-            Expect-Drive 'environment state' 'active_id: Some.* Down'
-            Drive @('environment attach this-pc')
-            Expect-Drive 'environment state' 'active_id: None.*\) Up error'
+            Expect-Drive 'links' "This PC Up, $name Down"
+            Drive @('board-target this-pc')
+            Expect-Drive 'links' 'This PC Up.*board ThisPc'
         }
         [IO.File]::WriteAllText($fault, '')
         Drive @("environment attach $name")
-        Expect-Drive 'environment state' 'active_id: Some.*\) Up error'
+        Expect-Drive 'links' "This PC Up, $name Up"
+        Drive @('panel close', "board-target $name")
         Expect-Drive 'dump' 'chats 2 folders 1'
         $again = (Driver @('status', $entry.record.id)).welcome
         if ($again.pid -ne $guestBefore.pid -or $again.started -ne $guestBefore.started -or $again.sessions -ne 2 -or
@@ -464,21 +716,21 @@ function Invoke-Switch {
         try {
             [IO.File]::WriteAllText($registry, 'unreadable registry fixture')
             Drive @('panel close', 'panel settings')
-            Expect-Drive 'environment state' 'active_id: Some.*registry_error: Some.*\) Up error'
-            Drive @('environment attach this-pc')
-            Expect-Drive 'environment state' 'active_id: None.*registry_error: Some.*\) Up error'
+            Expect-Drive 'environment state' 'registry_error: Some.*\) Up error'
+            Drive @('panel close','board-target this-pc','panel settings')
+            Expect-Drive 'environment state' 'registry_error: Some.*\) Up error'
         } finally {
             [IO.File]::WriteAllBytes($registry, $registryBytes)
         }
-        Drive @('panel close', 'panel settings', "environment attach $name")
-        Expect-Drive 'environment state' 'active_id: Some.*\) Up error'
+        Drive @('panel close', "board-target $name")
+        Expect-Drive 'links' "This PC Up, $name Up"
 
         Drive @('panel close', 'put 1 1', 'focus 1', 'text exit', 'keys enter')
         Until 'first guest fake to exit' { @(Guest-Fakes $id).Count -eq 1 }
         Drive @('put 1 2', 'focus 1', 'text exit', 'keys enter')
         Until 'second guest fake to exit' { @(Guest-Fakes $id).Count -eq 0 }
-        Drive @('panel settings', 'environment attach this-pc')
-        Expect-Drive 'environment state' 'active_id: None.*\) Up error'
+        Drive @('board-target this-pc')
+        Expect-Drive 'links' 'This PC Up.*board ThisPc'
         Drive @('panel close', 'put 1 1', 'focus 1', 'text exit', 'keys enter')
         Until 'native fake to exit' { @(Native-Fakes).Count -eq 0 }
         Drive @('quit')
@@ -493,7 +745,23 @@ function Invoke-Switch {
         if ($Case -ceq 'EndToEnd' -and (Get-Command Observe -ErrorAction SilentlyContinue) -and $id -and $entry.ready) {
             try {
                 Assert-Engine
-                $null = Assert-Container $id $entry.record.id 'container'
+                $fixtureImage = $imageId
+                if ($evidence.assertions.Contains('recreatedWithSameVolume')) {
+                    $receipt = $evidence.assertions['recreatedWithSameVolume']
+                    $id = $receipt.container
+                    $fixtureImage = $receipt.image
+                }
+                # Update can have replaced the first container. Only the
+                # published receipt with this fixture's image and label can
+                # receive the fake-only graceful exit.
+                $current = Checkpoint
+                if (!$current.ready -or $current.record.id -cne $entry.record.id -or
+                    $current.image_id -cne $fixtureImage) { throw 'Fixture receipt changed' }
+                Assert-RemovalReceipt $id $current.record.containerId
+                $owned = Assert-Container $id $entry.record.id 'container' $current.image_id
+                if ($owned.Config.Labels.$testLabel -cne $nonce) { throw 'Fixture label changed' }
+                $guestExe = "$root/luna/luna"
+                if ($current.Contains('named_core') -and $current.named_core) { $guestExe = "$guestExe-$($current.core_hash)" }
                 Observe @{ op = 'end-fakes' } | Out-Null
                 Until 'remaining disposable fakes to exit' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 } 15
             } catch { Write-Warning 'Normal cleanup exit could not be verified; idle maintenance will recheck before stopping the guest' }
@@ -578,7 +846,7 @@ function Save-AcceptanceWorkloadReceipt([switch]$Required) {
 }
 function Remove-AcceptanceWorkload {
     Save-AcceptanceWorkloadReceipt
-    $receipt = $evidence.assertions.composeCreationReceipt
+    $receipt = $evidence.assertions['composeCreationReceipt']
     if (!$receipt) { return }
     $project = $evidence.composeProject
     $seen = Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$receipt")
@@ -592,6 +860,7 @@ function Remove-AcceptanceWorkload {
     Assert-Engine
     Docker-Checked @('container', 'rm', $receipt) | Out-Null
 }
+$probeFailed = $false
 try {
     if ($Case -in 'Image', 'Update', 'EndToEnd') {
         $registryContext = Join-Path $stage 'registry'
@@ -674,13 +943,18 @@ http:
                 if ($builtImage.Id -cne $builtId -or $builtImage.Config.Labels.$testLabel -cne $nonce) { throw 'Signed fixture image identity changed' }
                 Docker-Checked @('image', 'rm', '--no-prune', $builtId) | Out-Null
             }
-            $original = Driver @('signed-update-fixture', $digest, 'env-v1')
-            $next = Driver @('signed-update-fixture', $updateDigest, 'env-v2')
+            $original = Driver @('signed-update-fixture', $digest, "env-v$version")
+            $next = Driver @('signed-update-fixture', $updateDigest, "env-v$($version+1)")
             if ($original.key -cne $next.key) { throw 'The signed test fixtures do not use the same test key' }
             $original.envelope | ConvertTo-Json -Compress | Set-Content -LiteralPath $fixture -Encoding utf8NoBOM
             $next.envelope | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $assetDir 'update-fixture.json') -Encoding utf8NoBOM
             [IO.File]::WriteAllText($key, $original.key)
-            [IO.File]::WriteAllText((Join-Path $assetDir 'update-version.txt'), 'env-v2')
+            [IO.File]::WriteAllText((Join-Path $assetDir 'update-version.txt'), "env-v$($version+1)")
+            if ($Recreate) {
+                $previous = New-LegacyFixture
+                Driver @('start', $previous.record.id) -Refused 'Recreate to continue' | Out-Null
+                Record-Acceptance 'legacyStartRefused'
+            }
             if ($Case -ceq 'Update') { $null = Driver @('create-signed', $name, '1', $port) }
             Invoke-Switch
             return
@@ -717,7 +991,10 @@ http:
     $imageId = $built
 
     if ($Case -in 'Switch', 'ProviderProbe') {
-        Invoke-Switch
+        if ($BackgroundProbe) {
+            . "$PSScriptRoot/environment-probe.ps1"
+            Invoke-BackgroundProbe
+        } else { Invoke-Switch }
         return
     }
 
@@ -740,7 +1017,7 @@ http:
     if ($partialId -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid partial fixture holder ID' }
     Assert-Engine
     $v = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $volume) | ConvertFrom-Json
-    if ($v.CreatedAt -cne $pending.volume_created -or $v.Labels.$owner -cne $pending.record.id) {
+    if (!(Test-VolumeStamp $v $pending.volume_created) -or $v.Labels.$owner -cne $pending.record.id) {
         throw 'Fixture volume changed before the partial seed'
     }
     Docker-Checked @('container', 'start', '-a', $partialId) | Out-Null
@@ -838,6 +1115,12 @@ http:
     }
     Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec', $checkGuest) | Out-Host
     Write-Host "Provision passed for $name using $id (evidence in $stage)"
+} catch {
+    $probeFailed = $BackgroundProbe
+    throw
 } finally {
-    Invoke-FixtureCleanup
+    try { Invoke-FixtureCleanup } catch {
+        if (!$probeFailed) { throw }
+        Write-Warning "Fixture cleanup also failed: $_"
+    }
 }

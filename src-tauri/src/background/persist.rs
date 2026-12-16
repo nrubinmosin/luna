@@ -13,6 +13,9 @@ const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Saved {
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) container_start: Option<String>,
     pub(super) id: String,
     pub(super) spec: Spec,
     pub(super) started_ms: u64,
@@ -277,6 +280,8 @@ pub(super) fn snapshot() -> Vec<Saved> {
 
 fn snapshot_entry(id: &str, e: &Entry, #[cfg(windows)] job_session: crate::procs::JobSession) -> Saved {
     Saved {
+        #[cfg(target_os = "linux")]
+        container_start: crate::core_volume::root().and_then(|_| crate::keeper::container_start()),
         id: id.to_owned(),
         spec: e.spec.clone(),
         started_ms: e.started_ms,
@@ -323,6 +328,11 @@ fn saved_left_seen_out(e: &Entry) -> bool {
     e.left_seen_out
 }
 
+#[cfg(target_os = "linux")]
+mod recovery;
+#[cfg(target_os = "linux")]
+pub(crate) use recovery::{retire_guest, Retired, Waiting as GuestJobs};
+
 /// Takes up the helpers the last core left, and keeps them saved from here
 /// on. A turn that core was in the middle of is over, stopped with it; the
 /// caller owed its answer is told so, and given back what was queued behind
@@ -330,19 +340,28 @@ fn saved_left_seen_out(e: &Entry) -> bool {
 /// One stopped before any turn named its conversation is taken up all the
 /// same: its next turn starts one, and what it was started on goes back to the
 /// caller with the rest, or to that next turn if it resumes by itself.
-pub fn restore() {
-    let saved: Vec<Saved> = match std::fs::read(saved_file()) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            crate::log::warn("background", &format!("could not read helpers.json: {e}"));
-            Vec::new()
-        }),
-        Err(_) => Vec::new(),
+pub fn restore(#[cfg(target_os = "linux")] mut retired: Option<Retired>) {
+    let read = || -> Vec<Saved> {
+        match std::fs::read(saved_file()) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                crate::log::warn("background", &format!("could not read helpers.json: {e}"));
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
+        }
     };
+    #[cfg(target_os = "linux")]
+    let saved = retired.as_mut().map(|r| std::mem::take(&mut r.saved)).unwrap_or_else(read);
+    #[cfg(not(target_os = "linux"))]
+    let saved = read();
     let mut back = Vec::new();
     #[cfg(windows)]
     let mut picked_up = Vec::new();
     #[cfg(windows)]
     let job_session = crate::procs::JobSession::current();
+    #[cfg(target_os = "linux")]
+    let last_ties = retired.map(|r| r.ties).unwrap_or_else(crate::procs::end_last_ties);
+    #[cfg(not(target_os = "linux"))]
     let last_ties = crate::procs::end_last_ties();
     for mut s in saved {
         #[cfg(windows)]
@@ -474,10 +493,20 @@ pub(super) fn finish_job_handoff(id: &str, e: &mut Entry) -> Vec<crate::procs::K
 /// `resumeOnRestart`: each starts its next turn by itself. Off this thread,
 /// and only once the hub listens: a turn's MCP config names its port.
 pub fn resume_stopped() {
+    #[cfg(target_os = "linux")]
+    let blocked = crate::environments::seed::blocked_resumes();
     let (ids, unsure): (Vec<(String, bool)>, Vec<(String, bool)>) = lock()
         .entries
         .iter()
         .filter(|(_, e)| e.cut_short && e.run.is_none())
+        .filter(|(_id, _entry)| {
+            #[cfg(target_os = "linux")]
+            if blocked.contains(_entry.spec.provider, &_entry.spec.account_path) {
+                crate::log::warn("background", &format!("{}: not resumed because account settings failed", crate::agents::label(_id)));
+                return false;
+            }
+            true
+        })
         .map(|(id, e)| (id.clone(), e.resumable))
         .partition(|(_, sure)| *sure);
     for (id, _) in unsure.iter().filter(|(id, _)| crate::agents::resumes_on_restart(id)) {
@@ -1205,6 +1234,8 @@ mod tests {
         let json = serde_json::to_value(&spec).unwrap();
         assert!(json.get("token").is_none(), "a token is never saved");
         let saved = |running, queued| Saved {
+            #[cfg(target_os = "linux")]
+            container_start: None,
             id: "c1".into(),
             spec: serde_json::from_value(json.clone()).unwrap(),
             started_ms: 5,
@@ -1544,6 +1575,8 @@ mod tests {
             e.session = session.map(str::to_owned);
             let spec: Spec = serde_json::from_slice(&serde_json::to_vec(&e.spec).unwrap()).unwrap();
             taken_up(Saved {
+                #[cfg(target_os = "linux")]
+                container_start: None,
                 id: "x".into(),
                 spec,
                 started_ms: 0,

@@ -125,6 +125,7 @@ fn main() {
     leave_core_fingerprint(&fp);
     println!("cargo:rustc-env=LUNA_CORE_FP={fp}");
     println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=crates/docker-proxy/src");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=Cargo.lock");
     for input in fingerprint::INPUTS {

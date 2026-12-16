@@ -6,7 +6,10 @@
 //! Long work (a CLI's check, an update's download) says where it is in
 //! words; nothing spins.
 
+mod start;
 mod view;
+
+pub(crate) use start::start_environment;
 
 pub use view::SettingsPanel;
 #[cfg(test)]
@@ -19,22 +22,23 @@ use serde::Deserialize;
 #[serde(rename_all = "camelCase")]
 pub(super) struct Environments {
     pub revision: u64,
-    pub active_id: Option<String>,
     pub available: bool,
     pub can_create: bool,
     pub registry_error: Option<String>,
+    pub cleanup_notice: Option<String>,
     pub update_error: Option<String>,
     pub environments: Vec<Environment>,
 }
 
 impl Environments {
     fn merge_offers(&mut self, offers: Self) {
-        if self.revision != offers.revision || self.active_id != offers.active_id {
+        if self.revision != offers.revision {
             return;
         }
         self.update_error = offers.update_error.or(offers.registry_error);
         for row in &mut self.environments {
             if let Some(offer) = offers.environments.iter().find(|o| o.id == row.id && o.fingerprint == row.fingerprint) {
+                row.refresh_error = offer.refresh_error.clone();
                 row.offered_digest = offer.offered_digest.clone();
                 row.provisioning = offer.provisioning;
             }
@@ -49,13 +53,21 @@ pub(super) struct Environment {
     pub name: String,
     pub container_id: Option<String>,
     pub digest: Option<String>,
+    pub refresh_error: Option<String>,
     pub offered_digest: Option<String>,
     pub recovery: Option<RecoveryOffer>,
     pub provisioning: Option<Provisioning>,
     #[serde(default)]
     pub recreate: bool,
     #[serde(default)]
+    pub archive_ready: bool,
+    pub blockers: Option<String>,
+    #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub control_error: Option<String>,
+    #[serde(default)]
+    pub settings_delivery: Option<String>,
     #[serde(default)]
     pub volume: String,
     #[serde(default)]
@@ -69,6 +81,8 @@ pub(super) struct Environment {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Provisioning {
+    IncompleteLegacy,
+    IncompleteCopy,
     RetryCreation,
     MissingReceipt,
     WrongVolume,
@@ -81,12 +95,14 @@ pub(super) enum Provisioning {
 impl Provisioning {
     fn label(self) -> &'static str {
         match self {
+            Self::IncompleteLegacy => "Creation stopped before the layout change. Remove this entry and create it again.",
+            Self::IncompleteCopy => "Retry with the same name or remove this replacement and choose Recreate on the archive.",
             Self::RetryCreation => "Creation incomplete. Retry with the same name.",
             Self::WrongVolume => "The Docker volume does not match Luna's configuration.",
             Self::ReplacedVolume => "The Docker volume was replaced.",
             Self::NameConflict => "A Docker container already uses this name.",
             Self::UnknownRecovery => "Luna cannot verify why creation stopped.",
-            Self::MissingReceipt => "Ownership receipt missing. Luna cannot resume creation.",
+            Self::MissingReceipt => "Ownership receipt missing. Luna cannot safely continue.",
             Self::ImageUnavailable => "The original signed image can no longer be used. Create a new environment with a different name.",
         }
     }
@@ -105,27 +121,39 @@ impl Environment {
     }
 
     fn can_forget(&self) -> bool {
-        !self.volume.is_empty()
-            && (self.other_engine() || (self.container_id.is_none() && matches!(self.provisioning, Some(Provisioning::MissingReceipt))))
+        !self.volume.is_empty() && (self.other_engine() || (matches!(self.provisioning, Some(Provisioning::MissingReceipt))))
+    }
+
+    fn legacy(&self) -> bool {
+        !matches!(self.provisioning, Some(Provisioning::IncompleteLegacy))
+            && ((self.status == "Archived" && self.archive_ready)
+                || matches!(self.status.as_str(), "Recreate to continue" | "Resume Recreate"))
     }
 
     fn can_attach(&self) -> bool {
-        !self.removing
+        !self.legacy()
+            && self.status != "Archived"
+            && !self.removing
             && !self.other_engine()
             && self.recovery.is_none()
             && self.provisioning.is_none()
             && !matches!(self.status.as_str(), "Needs recovery" | "Engine unavailable")
     }
 
-    fn lifecycle(&self, revision: u64, command: &str) -> Option<serde_json::Value> {
+    pub(crate) fn lifecycle(&self, revision: u64, command: &str) -> Option<serde_json::Value> {
         use crate::panels::cmd;
-        if self.fingerprint.is_empty() || (self.recovery.is_some() && !self.other_engine()) {
+        if self.fingerprint.is_empty()
+            || (self.recovery.is_some() && !self.other_engine() && !(command == cmd::ENVIRONMENT_FORGET && self.can_forget()))
+        {
             return None;
         }
         let mut args = serde_json::json!({"id":self.id,"expectedRevision":revision,"fingerprint":self.fingerprint});
         match command {
             cmd::ENVIRONMENT_START if self.can_attach() && !self.recreate && self.status == "Stopped" => {}
             cmd::ENVIRONMENT_STOP if self.can_attach() && !self.recreate && self.status == "Running" => {}
+            cmd::ENVIRONMENT_RECREATE if self.legacy() && !self.removing && !self.volume.is_empty() => {
+                args["confirmedVolume"] = self.volume.clone().into()
+            }
             cmd::ENVIRONMENT_REMOVE if self.removable && !self.other_engine() && !self.volume.is_empty() => {
                 args["confirmedVolume"] = self.volume.clone().into()
             }
@@ -141,7 +169,7 @@ impl Environment {
         if self.other_engine()
             || self.removing
             || self.recreate
-            || self.provisioning.is_some()
+            || (self.provisioning.is_some() && self.recovery.is_none())
             || (self.recovery.is_none() && !self.can_attach())
         {
             return None;
@@ -188,6 +216,23 @@ fn lifecycle_actions_keep_local_status_when_the_offer_arrives() {
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_START).is_some());
     row.recreate = true;
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_START).is_none());
+    row.status = "Recreate to continue".into();
+    assert!(!row.can_attach());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_RECREATE).is_some());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_some());
+    row.provisioning = Some(Provisioning::IncompleteLegacy);
+    assert!(row.intent(1).is_none());
+    assert!(!row.can_attach());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_RECREATE).is_none());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_some());
+    row.provisioning = None;
+    row.status = "Archived".into();
+    assert!(!row.can_attach());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_RECREATE).is_none());
+    row.archive_ready = true;
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_RECREATE).is_some());
+    row.archive_ready = false;
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_some());
     row.recreate = false;
     row.status = "Needs recovery".into();
     assert!(!row.can_attach());
@@ -209,13 +254,24 @@ fn lifecycle_actions_keep_local_status_when_the_offer_arrives() {
     row.recovery = None;
     row.status = "Needs recovery".into();
     row.provisioning = Some(Provisioning::MissingReceipt);
-    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_none());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_some());
     row.container_id = None;
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_some());
     for reason in [Provisioning::WrongVolume, Provisioning::ReplacedVolume, Provisioning::NameConflict, Provisioning::UnknownRecovery] {
         row.provisioning = Some(reason);
         assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_environment_row_keeps_control_guidance() {
+    let row: Environment = serde_json::from_value(serde_json::json!({
+        "id":"a","name":"work","controlError":"Attach to recover.", "settingsDelivery":"Settings pending"
+    }))
+    .unwrap();
+    assert_eq!(row.settings_delivery.as_deref(), Some("Settings pending"));
+    assert_eq!(row.control_error.as_deref(), Some("Attach to recover."));
 }
 
 #[cfg(test)]
@@ -227,11 +283,16 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
         name: "work".into(),
         container_id: Some("original".into()),
         digest: Some("A".into()),
+        refresh_error: None,
         offered_digest: Some("B".into()),
         recovery: None,
         provisioning: None,
         recreate: false,
+        archive_ready: false,
+        blockers: None,
         status: "Stopped".into(),
+        control_error: None,
+        settings_delivery: None,
         volume: "work-luna".into(),
         fingerprint: "old".into(),
         removable: true,
@@ -276,7 +337,7 @@ fn a_channel_error_does_not_disable_attachment_but_provisioning_does() {
     assert!(rows.environments[0].can_attach());
     assert!(rows.environments[1..].iter().all(|row| !row.can_attach()));
     assert_eq!(rows.environments[1].provisioning.unwrap().label(), "Creation incomplete. Retry with the same name.");
-    assert_eq!(rows.environments[2].provisioning.unwrap().label(), "Ownership receipt missing. Luna cannot resume creation.");
+    assert_eq!(rows.environments[2].provisioning.unwrap().label(), "Ownership receipt missing. Luna cannot safely continue.");
     assert!(rows.environments[3].provisioning.unwrap().label().contains("with a different name"));
 }
 

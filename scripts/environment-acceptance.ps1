@@ -5,6 +5,52 @@ function Start-Chat([string]$Path, [int]$Account) {
     Drive @('newchat create')
 }
 
+function Assert-AcceptanceAccounts {
+    $pc = 'target This PC accounts \[claude/native-fake,claude/template,codex/template\]'
+    $guestList = 'target ' + $name + ' accounts \[claude/claude-fake,codex/codex-fake\]'
+    Drive @('panel accounts')
+    Expect-Drive 'panels' $pc
+    Drive @("accounts-target $name")
+    Expect-Drive 'panels' $guestList
+    Drive @('rename 0')
+    Expect-Drive 'panels' ($guestList + ' rename-ready true')
+    Drive @('rename-to guest-renamed')
+    $renamed = $guestList.Replace('claude-fake', 'guest-renamed')
+    Expect-Drive 'panels' $renamed
+    Guest @('/bin/sh', '-ec', 'test -d "$1/guest-renamed" && test ! -e "$1/claude-fake"', 'sh', "$root/luna/accounts/anthropic") | Out-Null
+    Drive @('accounts-target This PC')
+    Expect-Drive 'panels' $pc
+    # Return the original name before starting both fake chats.
+    Drive @("accounts-target $name")
+    Expect-Drive 'panels' $renamed
+    Drive @('rename 0')
+    Expect-Drive 'panels' ($renamed + ' rename-ready true')
+    Drive @('rename-to claude-fake')
+    Expect-Drive 'panels' $guestList
+    Drive @('panel settings')
+    Record-Acceptance 'guestAccountRename'
+}
+
+# No guest has a chat yet. Stop it, then use New chat itself to start
+# the first provider while the focused board still belongs to This PC.
+function Start-ChatOnStoppedEnvironment {
+    Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
+    Drive @("environment stop $name")
+    Expect-Drive 'environment state' 'status: "Stopped".*\) Up error None' 120
+    Expect-Drive 'links' "This PC Up, $name Stopped board ThisPc"
+    Drive @('panel close', 'dialog new-chat')
+    Expect-Drive 'dialogs' 'new-chat up.*target This PC Ready'
+    Drive @("newchat target $name")
+    Expect-Drive 'dialogs' "new-chat up.*account Some.*target $name Ready" 120
+    Expect-Drive 'links' "This PC Up, $name Up board ThisPc"
+    Drive @("newchat folder $root/work", 'newchat account 1', 'newchat worktree', 'newchat tools')
+    Expect-Drive 'dialogs' "new-chat up.*worktree false, tools true, can create true.*target $name Ready"
+    Drive @('newchat create')
+    Expect-Drive 'links' "This PC Up, $name Up board Docker"
+    Until 'first guest chat after Start' { (@(Guest-Fakes $id) -join ',') -match '^claude:[0-9]+$' }
+    Record-Acceptance 'newChatOnStoppedEnvironment'
+}
+
 function Guest([string[]]$Arguments, [int]$Seconds = 20) {
     Docker-Checked (@('exec', '-u', 'agent', $id) + $Arguments) $Seconds
 }
@@ -23,13 +69,244 @@ function Assert-AcceptanceMount($Entry) {
     $c = Assert-Container $id $Entry.record.id 'container'
     $v = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $volume) | ConvertFrom-Json
     $dataMount = @($c.Mounts | Where-Object {
-        $_.Type -ceq 'volume' -and $_.Name -ceq $volume -and $_.Source -ceq $root -and $_.Destination -ceq $root
+        $_.Type -ceq 'volume' -and $_.Name -ceq $volume -and $_.Source -ceq $mountpoint -and $_.Destination -ceq $root
     })
-    $socketMount = @($c.Mounts | Where-Object { $_.Type -ceq 'bind' -and $_.Destination -ceq '/var/run/docker.sock' })
+    $expected = 2
+    if ($Sidecar) {
+        $expected++
+        $work = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $workVolume) | ConvertFrom-Json
+        if ($work.Labels.$owner -cne $Entry.record.id -or $work.Labels.$roleLabel -cne 'work' -or
+            !(Test-VolumeStamp $work $Entry.sidecar.work_created) -or
+            !($c.Mounts | Where-Object { $_.Name -ceq $workVolume -and $_.Source -ceq $work.Mountpoint -and $_.Destination -ceq "$root/work" })) {
+            throw 'The guest is missing the separate work volume'
+        }
+        Assert-Sidecar $Entry $id $imageId
+        $socketMount = @($c.Mounts | Where-Object { $_.Type -ceq 'volume' -and !$_.RW -and $_.Destination -ceq '/run' })
+    } else {
+        $socketMount = @($c.Mounts | Where-Object { $_.Type -ceq 'bind' -and $_.Destination -ceq '/var/run/docker.sock' })
+    }
     if ($v.Labels.$owner -cne $Entry.record.id -or $v.Labels.$flavor -cne 'test' -or $v.Labels.$roleLabel -cne 'volume' -or
-        $v.CreatedAt -cne $Entry.volume_created -or $v.Mountpoint -cne $root -or $c.Config.WorkingDir -cne "$root/work" -or
-        $c.Mounts.Count -ne 2 -or $dataMount.Count -ne 1 -or $socketMount.Count -ne 1) { throw 'Fixture did not get its owned volume and socket mounts' }
+        !(Test-VolumeStamp $v $Entry.volume_created) -or $v.Mountpoint -cne $mountpoint -or $c.Config.WorkingDir -cne "$root/work" -or
+        $c.Mounts.Count -ne $expected -or $dataMount.Count -ne 1 -or $socketMount.Count -ne 1) { throw 'Fixture did not get its owned volume and socket mounts' }
     Record-Acceptance 'settingsCreatedOwnedMounts' @{ environment = $Entry.record.id; container = $id; created = $v.CreatedAt; mount = $root; image = $imageId }
+}
+
+function Assert-Sidecar($Receipt, [string]$Container, [string]$Image) {
+    $guest = Assert-Container $Container $Receipt.record.id 'container' $Image
+    $p = $Receipt.sidecar.process
+    $proxy = Assert-Container $p.id $Receipt.record.id 'proxy' $Image
+    if ($Receipt.sidecar.version -ne 2 -or $p.installer -or !$proxy.State.Running -or
+        $proxy.HostConfig.NetworkMode -cne 'none' -or !$proxy.HostConfig.ReadonlyRootfs -or
+        $proxy.Config.User -cne '1001:0' -or ($proxy.HostConfig.GroupAdd -join ',') -cne '1000' -or
+        $proxy.HostConfig.CapDrop -notcontains 'ALL' -or $proxy.HostConfig.SecurityOpt -notcontains 'no-new-privileges=true' -or
+        @($proxy.Mounts | Where-Object { $_.Type -eq 'bind' -and $_.Destination -eq '/var/run/docker.sock' }).Count -ne 1 -or
+        $guest.HostConfig.GroupAdd -contains '0' -or @($guest.Mounts | Where-Object { $_.Type -ne 'volume' }).Count) {
+        throw 'Incorrect sidecar or guest confinement'
+    }
+    Docker-Checked @('exec', '-u', '1000:1000', $p.id, '/bin/sh', '-ec',
+        'test "$(id -u)" = 1000; for g in $(id -G); do test "$g" = 1000; done') | Out-Null
+    Docker-Checked @('exec', '-u', 'agent', $Container, '/bin/sh', '-ec',
+        'test -S /var/run/docker.sock; if id -G | grep -qw 0; then exit 1; fi; docker ps; curl -fsS --unix-socket /var/run/docker.sock http://docker/_ping | grep -Fx OK') | Out-Null
+}
+
+function Invoke-SidecarRequests {
+    # Use an existing local image by immutable ID without modifying the tag.
+    $client = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', 'alpine:3')
+    if ($client -cnotmatch '^sha256:[0-9a-f]{64}$') { throw 'Stage alpine:3 locally for the sidecar check' }
+    $code = Guest @('curl', '-sS', '--unix-socket', '/var/run/docker.sock', '-o', '/dev/null', '-w', '%{http_code}',
+        "http://docker/v1.45/containers/$id/json")
+    if ($code -cne '404') { throw 'The guest could see its management container' }
+    Record-Acceptance 'filteredSocket'
+    # Exercise both real clients. Alternate the ten-minute timeout between
+    # the fresh and migration runs. Only Luna's own window answers a hold.
+    $request = @'
+status=0
+if test "$4" = compose; then
+    cat > "$3.yml" <<YML
+name: hold-$2
+services:
+  probe:
+    image: $1
+    network_mode: none
+    pull_policy: never
+    labels: {luna.test: w13b2, luna.test.run: "$2"}
+    volumes: ["$5:/fixture:ro"]
+    command: ["/bin/true"]
+YML
+    timeout 635 docker compose -f "$3.yml" run --rm --no-deps probe > "$3.out" 2>&1 || status=$?
+else
+    timeout 635 docker run --rm --pull=never --label luna.test=w13b2 --label "luna.test.run=$2" -v "$5:/fixture:ro" "$1" /bin/true > "$3.out" 2>&1 || status=$?
+fi
+printf '%s\n' "$status" > "$3.done"
+'@
+    function Invoke-BindProbe([string]$Tool, [string]$Decision, [string]$Path) {
+        $file = "/tmp/$nonce-$Tool-$Decision"
+        Docker-Checked @('exec', '-d', '-u', 'agent', $id, '/bin/sh', '-c', (ConvertTo-BashScript $request), 'sh', $client, $nonce, $file, $Tool, $Path) | Out-Null
+        $file
+    }
+    function Confirm-BindOutcome([string]$Base, [string]$Pattern) {
+        Until 'Docker or Compose reply' {
+            $s = Guest @('/bin/sh', '-c', 'if test -s "$1.done"; then cat "$1.done"; fi', 'sh', $Base)
+            if (!$s -and $Pattern -match 'expired') { Start-Sleep -Seconds 4 }
+            return $s -match '^\d+$'
+        } 650
+        $rc = Guest @('cat', "$Base.done")
+        $result = Guest @('cat', "$Base.out")
+        if ($Pattern) {
+            if ($rc -ceq '0' -or $result -notmatch "Luna:.*$Pattern") { throw "Expected $Pattern in Docker output: $result" }
+        } elseif ($rc -cne '0') { throw "Approved request failed: $result" }
+    }
+    $tool = if ($Recreate) { 'compose' } else { 'cli' }
+    foreach ($which in 'cli', 'compose') {
+        Confirm-BindOutcome (Invoke-BindProbe $which 'refusal' '/proc') 'engine and runtime paths are private'
+    }
+    foreach ($decision in 'no', 'yes', 'timeout') {
+        $which = if ($decision -ceq 'yes') { 'cli' } elseif ($decision -ceq 'no' -and !$Recreate) { 'compose' } elseif ($decision -ceq 'no') { 'cli' } else { $tool }
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $file = Invoke-BindProbe $which $decision '/tmp'
+        Expect-Drive 'dialogs' 'docker-held up' 25
+        if ($decision -ceq 'yes') {
+            foreach ($other in 'cli', 'compose') {
+                Confirm-BindOutcome (Invoke-BindProbe $other 'busy' '/tmp') 'Another question is open'
+            }
+            Start-Sleep -Seconds 62
+            Expect-Drive 'dialogs' 'docker-held up'
+        }
+        if ($decision -cne 'timeout') { Drive @("held-answer $decision") }
+        $pattern = switch ($decision) {
+            'yes' { '' }
+            'no' { 'approval denied' }
+            'timeout' { 'approval expired' }
+        }
+        Confirm-BindOutcome $file $pattern
+        if ($decision -ceq 'timeout' -and $timer.Elapsed.TotalSeconds -lt 599) { throw 'Early timeout' }
+        Record-Acceptance "held-$decision" @{ seconds = $timer.Elapsed.TotalSeconds; client = $which }
+        if ($decision -cne 'timeout') { Start-Sleep -Seconds 6 }
+    }
+    if (Docker-Checked @('container', 'ls', '-aq', '--filter', "label=luna.test.run=$nonce")) { throw 'Workload was not removed' }
+}
+
+function Invoke-WorkVolumeRequests {
+    $ryuk = 'testcontainers/ryuk@sha256:dd3f023a6ed7015b3f95a49ccd65a2daf0c56e681422c12952b19a810dfa6298'
+    $local = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', $ryuk) -AllowFailure
+    $pulled = $false
+    if ($local.Code) {
+        if ($local.Err -notmatch 'No such (image|object):') { throw $local.Err }
+        Docker-Checked @('pull', $ryuk) 120 | Out-Null
+        $pulled = $true
+    }
+    try {
+        $test = @'
+set -euo pipefail
+RUN=w13b2-$1
+RYUK=$2
+ROOT=$3
+labels=(--label luna.test=w13b2 --label luna.test.run="$1")
+test "$PWD" = "$ROOT/work"
+docker buildx version
+docker compose version
+if ! test -d nested; then mkdir -m 0755 nested; fi
+test "$(stat -c %u:%a nested)" = 1000:755
+test ! -e nested/missing
+cat > compose.yaml <<EOF
+services:
+  app:
+    image: alpine:3
+    network_mode: none
+    entrypoint: ["/bin/sh", "-ec", "echo shared >/mnt/check; sleep 180"]
+    labels:
+      luna.test: w13b2
+      luna.test.run: $1
+    volumes:
+      - ./nested/missing:/mnt
+  probe:
+    image: alpine:3
+    network_mode: none
+    entrypoint: ["/bin/sh", "-ec", "echo attached-$1; exit 23"]
+    labels:
+      luna.test: w13b2
+      luna.test.run: $1
+EOF
+cleanup() {
+    docker compose -p "$RUN" down --timeout 1 || :
+    docker rm -f "$RUN-swap" "$RUN-target" "$RUN-ryuk" >/dev/null 2>&1 || :
+    if test -n "${app:-}"; then docker image rm "$app" || :; fi
+}
+trap cleanup EXIT
+docker compose -p "$RUN" up -d --pull never app
+for i in {1..50}; do
+    if grep -qx shared nested/missing/check 2>/dev/null; then break; fi
+    sleep .2
+done
+grep -qx shared nested/missing/check
+docker compose -p "$RUN" down --timeout 1
+# A nonzero service exit distinguishes the selected container's status
+# from a successful start or a Compose client error.
+status=0
+timeout 30 docker compose -p "$RUN" up --pull never --exit-code-from probe probe >attached.log 2>&1 || status=$?
+cat attached.log
+test "$status" = 23
+grep -Fq "attached-$1" attached.log
+docker compose -p "$RUN" down --timeout 1
+touch "$ROOT/luna/private-marker"
+mkdir swap
+for i in 1 2; do
+    docker create --name "$RUN-swap" "${labels[@]}" --pull=never -v "$PWD/swap:/mnt:ro" alpine:3 /bin/sh -c 'test ! -e /mnt/private-marker'
+    mv swap real
+    ln -s ../luna swap
+    if docker start "$RUN-swap"; then
+        timeout 15 docker wait "$RUN-swap" | grep -Fx 0
+    fi
+    docker rm "$RUN-swap"
+    unlink swap
+    mv real swap
+done
+mkdir context
+echo hello > context/marker
+cat > context/Dockerfile <<EOF
+FROM scratch
+LABEL luna.test=w13b2 luna.test.run=$1
+COPY marker /marker
+EOF
+DOCKER_BUILDKIT=1 docker build -t "$RUN-app:latest" context
+app=$(docker image inspect "$RUN-app:latest" --format '{{.Id}}')
+test -n "$app"
+docker image rm "$app"
+app=
+docker create --name "$RUN-target" --label "w13b2.ryuk=$RUN" "${labels[@]}" --pull=never alpine:3 /bin/true
+docker run -d --name "$RUN-ryuk" --pull=never "${labels[@]}" --group-add 1000 -e RYUK_RECONNECTION_TIMEOUT=2s \
+    -v /var/run/docker.sock:/var/run/docker.sock "$RYUK"
+ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RUN-ryuk")
+test -n "$ip"
+for i in {1..15}; do
+    if exec 3<>/dev/tcp/"$ip"/8080; then break; fi
+    sleep .5
+done
+echo "label=w13b2.ryuk=$RUN" >&3
+read -r -t 10 ack <&3
+test "$ack" = ACK
+exec 3>&-
+timeout 20 docker wait "$RUN-ryuk" | grep -Fx 0
+docker logs "$RUN-ryuk" 2>&1 | grep 'containers=1'
+test "$(curl --max-time 5 --unix-socket /var/run/docker.sock -sS -o /dev/null -w '%{http_code}' "http://docker/v1.45/containers/$RUN-target/json")" = 404
+docker rm "$RUN-ryuk"
+'@
+        Guest @('/usr/bin/timeout', '160', '/bin/bash', '-ec', (ConvertTo-BashScript $test), 'sh', $nonce, $ryuk, $root) 180 | Out-Host
+        Assert-Engine
+        if ((Docker-Checked @('container', 'ls', '-aq', '--filter', "label=luna.test.run=$nonce")) -or
+            (Docker-Checked @('image', 'ls', '-aq', '--filter', "label=luna.test.run=$nonce"))) { throw 'Workload resources remain' }
+        Guest @('/bin/sh', '-ec', 'test -d nested/missing && test "$(stat -c %u nested/missing)" = 1000 && test "$(stat -c %a nested)" = 755') | Out-Null
+        Record-Acceptance 'nestedProjectBind'
+        Record-Acceptance 'composeReadWriteBind'
+        Record-Acceptance 'composeAttachedExitCode'
+        Record-Acceptance 'workSwapIsolated'
+        Record-Acceptance 'buildxAndRyuk'
+    } finally {
+        if ($pulled) {
+            Assert-Engine
+            Docker-Checked @('image', 'rm', $ryuk) | Out-Null
+        }
+    }
 }
 
 function Type-Chat([int]$Row, [string]$InputText) {
@@ -125,8 +402,10 @@ services:
         '--file', 'acceptance.yml', 'config', '--no-interpolate', '--format', 'json')
     if ($rendered.Length -gt 16KB) { throw 'Normalized Compose fixture is unexpectedly large' }
     [IO.File]::WriteAllText((Join-Path $stage 'compose-config.json'), $rendered)
-    Type-Chat 1 'acceptance-compose'
-    Require-AcceptanceComposeApproval $chats[0]
+    if (!$Sidecar) {
+        Type-Chat 1 'acceptance-compose'
+        Require-AcceptanceComposeApproval $chats[0]
+    }
     # Record the daemon's create event, never infer an ID from a container
     # name. The project creates no network, image or volume of its own.
     $evidence.composeSince = [DateTimeOffset]::UtcNow.AddSeconds(-5).ToUnixTimeSeconds()
@@ -138,7 +417,138 @@ services:
     Record-Acceptance 'composeReadWriteBind'
 }
 
+function Get-GuestControlProcess {
+    Assert-Engine
+    $null = Assert-Container $id $entry.record.id 'container'
+    $pattern = '^\s*(\d+)\s+' + [regex]::Escape($guestExe) + ' relay-control\s*$'
+    (Docker-Checked @('top', $id, '-eo', 'pid,args')) -split "`n" | ForEach-Object {
+        if ($_ -cmatch $pattern) { $Matches[1] }
+    }
+}
+
+function Assert-CorelessReplacement($Updated) {
+    if (!$Updated.control) { throw 'Replacement has no guest control receipt' }
+    $replacementExe = if ($Updated.Contains('named_core') -and $Updated.named_core) { "$guestExe-$($Updated.core_hash)" } else { $guestExe }
+    Assert-Engine
+    $null = Assert-Container $after $entry.record.id 'container' $updateImageId
+    $inspectArgs = @('exec', '-u', 'agent', $after, $replacementExe, 'inspect')
+    Until 'seeded replacement with acknowledged settings before Attach' {
+        $delivery = (Driver @('SettingsDelivery', $Updated.record.id)).result
+        $delivery.state.status -ceq 'applied' -and (Docker-Checked $inspectArgs) -ceq 'live'
+    } 90
+    $guestSettings = Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/luna/settings.json") | ConvertFrom-Json
+    if ($guestSettings.maxHelpers -ne 9) { throw 'Replacement started with stale settings' }
+    Record-Acceptance 'seededDiscovery'
+    $null = Driver @('WindDown', $Updated.record.id)
+    Until 'orderly guest exit' { (Docker-Checked $inspectArgs) -ceq 'idle' } 45
+    Start-Sleep -Seconds 10
+    if ((Docker-Checked $inspectArgs) -cne 'idle') { throw 'A retry restarted the idle guest' }
+    Record-Acceptance 'orderlyExitStaysDown'
+    if ($Sidecar) {
+        # Retiring the proxy checkpoints a new fingerprint. A Settings
+        # row from before WindDown can no longer authorize maintenance.
+        Until 'proxy retirement after idle exit' {
+            $current = Checkpoint
+            $current.record.containerId -ceq $after -and !$current.sidecar.process
+        } 60
+        Assert-Engine
+        $proxyId = $Updated.sidecar.process.id
+        if (Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$proxyId")) {
+            throw 'Idle wind-down retained the sidecar'
+        }
+        Record-Acceptance 'idleProxyRetired'
+        Drive @('panel close', 'panel settings')
+        Expect-Drive 'environment state' 'status: "Running".*\) Up error None' 60
+    }
+}
+
+function Invoke-AcceptanceLifecycle([string[]]$Actions) {
+    foreach ($action in $Actions) {
+        $success = "drive: environment_$action succeeded"
+        $before = @(Select-String -LiteralPath $log -SimpleMatch $success).Count
+        Drive @("environment $action $name")
+        Until "$action to complete successfully" {
+            @(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before
+        } 120
+        $expected = if ($action -ceq 'start') { 'Running' } else { 'Stopped' }
+        Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error None') 120
+        $link = if ($action -ceq 'start') { 'Up' } else { 'Stopped' }
+        Expect-Drive 'links' "This PC Up, $name $link board ThisPc" 60
+        if ($Sidecar) {
+            $checkpoint = Checkpoint
+            if ($action -ceq 'start') {
+                Assert-Sidecar $checkpoint $after $updateImageId
+            } elseif ($checkpoint.sidecar.process) { throw 'Stop left the sidecar active' }
+        }
+        $observed = Assert-Container $after $entry.record.id 'container' $updateImageId
+        if ($observed.State.Running -ne ($action -ceq 'start')) { throw "Container state after $action did not match Settings" }
+    }
+}
+
+function Assert-GuestTemplates([string]$Effort) {
+    $claudeFile = "$($fixtureAccounts.claude)/settings.json"
+    $codexFile = "$($fixtureAccounts.codex)/config.toml"
+    Until "both fake accounts to receive $Effort effort" {
+        $delivery = (Driver @('SettingsDelivery', $entry.record.id)).result
+        if ($delivery.state.status -cne 'applied' -or $delivery.desired.hash -cne $delivery.applied.hash) { return $false }
+        $check = 'test -f "$1" && test -f "$2" && grep -q "$3" "$1" && grep -q "$3" "$2" && echo ready || echo waiting'
+        (Guest @('/bin/sh', '-c', $check, 'sh', $claudeFile, $codexFile, $Effort)) -ceq 'ready'
+    } 60
+    Record-Acceptance "providerTemplates-$Effort"
+}
+
+# Only the disposable test build registers this caller. Require a dry
+# acknowledgment from the very same loopback endpoint before arming.
+function Assert-GuestPower {
+    $registered = Select-String -LiteralPath $log -Pattern 'dev caller registered .* MCP at (http://127\.0\.0\.1:\d+/mcp)$' |
+        Select-Object -Last 1
+    if (!$registered) { throw 'No test MCP dev caller in the disposable fixture' }
+    $url = $registered.Matches[0].Groups[1].Value
+    function Invoke-TestTool([string]$Tool, [hashtable]$Arguments) {
+        $body = @{ jsonrpc = '2.0'; id = 1; method = 'tools/call'; params = @{ name = $Tool; arguments = $Arguments } } |
+            ConvertTo-Json -Compress -Depth 6
+        $result = Invoke-RestMethod -Uri $url -Method Post -NoProxy -MaximumRedirection 0 -TimeoutSec 10 -ContentType 'application/json' -Body $body -Headers @{
+            Authorization = "Bearer $devToken"
+        }
+        if ($result.result.PSObject.Properties['isError'] -and $result.result.isError) { throw "Fixture tool failed: $Tool" }
+        $result.result.content[0].text | ConvertFrom-Json
+    }
+    $checked = Invoke-TestTool 'luna_power_set' @{ action = 'cancel' }
+    if ($checked.dryRun -isnot [bool] -or !$checked.dryRun) { throw 'No dry-run confirmation. Refusing the power fixture.' }
+    Type-Chat 1 'acceptance-power'
+    Check-Marker 'LUNA-FAKE-POWER-BUSY'
+    try {
+        Until 'guest session in the dry power report' {
+            $reply = Invoke-TestTool 'luna_power_set' @{ action = 'shutdown'; quietSec = 21600; drain = $false }
+            if (!$reply.dryRun -or $reply.armed.quietSec -ne 21600) { throw 'Wrong dry power fixture' }
+            @($reply.blockers | Where-Object { $_.target -ceq $name -and $_.guestAuthored -and $_.quotedData.name -and $_.quotedData.name -cne 'Environment' -and $_.quotedData.reason }).Count -gt 0
+        } 45
+        Record-Acceptance 'dryPowerGuestHold'
+    } finally {
+        $null = Invoke-TestTool 'luna_power_set' @{ action = 'cancel' }
+        Type-Chat 1 'acceptance-done'
+    }
+    Check-Marker 'LUNA-FAKE-POWER-IDLE'
+}
+
 function Invoke-AcceptanceChats {
+    Until 'one persistent guest control relay' { @(Get-GuestControlProcess).Count -eq 1 } 60
+    $controlProcess = Get-GuestControlProcess
+    $guestSettings = Guest @('/usr/bin/cat', "$root/luna/settings.json") | ConvertFrom-Json
+    $guestLog = Guest @('/usr/bin/cat', "$root/luna/luna.log")
+    $verified = $guestLog.IndexOf('verified guest settings before restore, max helpers 7', [StringComparison]::Ordinal)
+    if ($guestSettings.maxHelpers -ne 7 -or $verified -lt 0 -or
+        $guestLog.IndexOf('starting luna core', [StringComparison]::Ordinal) -le $verified) {
+        throw 'Guest did not verify the This PC settings before automatic work'
+    }
+    Record-Acceptance 'settingsBeforeRestore'
+    $null = Driver @('seed-settings', '9')
+    Until 'guest applied the live settings revision' {
+        $delivery = (Driver @('SettingsDelivery', $entry.record.id)).result
+        $delivery.state.status -ceq 'applied' -and $delivery.desired.hash -ceq $delivery.applied.hash -and
+            (Guest @('/usr/bin/cat', "$root/luna/settings.json") | ConvertFrom-Json).maxHelpers -eq 9
+    } 60
+    Record-Acceptance 'liveSettings'
     $chats = @(Observe @{ op = 'list' } | Sort-Object provider)
     if ($chats.Count -ne 2 -or $chats[0].provider -cne 'claude' -or $chats[1].provider -cne 'codex' -or
         !$chats[0].pid -or !$chats[1].pid -or $chats[0].pid -eq $chats[1].pid) { throw 'Missing distinct guest chat PIDs' }
@@ -162,6 +572,11 @@ function Invoke-AcceptanceChats {
         }
         $seen = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
         $conversations += $seen.conversation
+        # This wait runs outside a real caller turn. Run it before the
+        # first prompt so a late Codex activity sample cannot publish
+        # the previous turn's end during the wait and signal a dropped call.
+        Observe @{ op = 'helper'; id = $chat.id } 40 | Out-Null
+        Record-Acceptance "$($chat.provider)HelperTurn"
         $fingerprints += @{ provider = $chat.provider; pid = $chat.pid; chat = $chat.id; conversation = $seen.conversation }
         $marker = New-AcceptanceMarker
         $markers += "LUNA-FAKE-SCROLL $($chat.id)"
@@ -175,25 +590,45 @@ function Invoke-AcceptanceChats {
         Drive @('text size', 'keys enter')
         $size = "LUNA-FAKE-SIZE ${rows}x${cols}"
         Until "PTY to observe $size" { (Observe @{ op = 'inspect'; id = $chat.id; marker = $size }).screen }
-        Type-Chat $row 'acceptance-refuse'
-        if ($chat.provider -ceq 'codex') {
-            Expect-Drive 'dialogs' 'docker-guard up'
-            Drive @('dialog none')
+        if ($Sidecar) {
+            Type-Chat $row 'guard-inventory'
+            Until 'no guest Docker hook' { (Observe @{ op = 'inspect'; id = $chat.id; marker = 'LUNA-FAKE-GUARD inventory absent' }).screen }
             Expect-Drive 'dialogs' 'no dialog up'
+        } else {
+            Type-Chat $row 'acceptance-refuse'
+            if ($chat.provider -ceq 'codex') {
+                Expect-Drive 'dialogs' 'docker-guard up'
+                Drive @('dialog none')
+                Expect-Drive 'dialogs' 'no dialog up'
+            }
         }
         Type-Chat $row 'mcp'
-        Until 'authenticated pre-tool and MCP receipts' {
+        Until 'provider hook inventory and MCP receipts' {
             $receipt = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
-            $receipt.guard -and $receipt.mcp
+            ($Sidecar -xor [bool]$receipt.guard) -and $receipt.mcp
         }
         Guest @('/bin/sh', '-ec', 'test ! -e luna-acceptance-escaped') | Out-Null
         Record-Acceptance "$($chat.provider)PtyHookMcp" @{ rows = $rows; cols = $cols; pid = $chat.pid; conversation = $seen.conversation }
-        Observe @{ op = 'helper'; id = $chat.id } 40 | Out-Null
-        Record-Acceptance "$($chat.provider)HelperTurn"
     }
     if ($conversations[0] -ceq $conversations[1]) { throw 'Both chats resolved to the same conversation' }
     Record-Acceptance 'uniqueGuestConversations' $fingerprints
-    Invoke-AcceptanceBind
+    $edit = Join-Path $fixtureSkill 'edited.txt'
+    $laidOut = Join-Path $stage 'accounts/anthropic/native-fake/skills/acceptance-review/edited.txt'
+    if ((Guest @('/usr/bin/cat', "$root/library/skills/acceptance-review/edited.txt")) -cne 'guest helper edit') {
+        throw 'A guest helper did not edit the seeded skill'
+    }
+    Drive @('panel library', 'library-incoming')
+    Expect-Drive 'panels' 'library up, incoming skills/acceptance-review' 90
+    if ((Test-Path -LiteralPath $edit) -or (Test-Path -LiteralPath $laidOut)) { throw 'A staged return changed This PC before a click' }
+    Drive @('library-accept skills/acceptance-review')
+    Until 'Library return accepted and laid out' {
+        (Test-Path -LiteralPath $laidOut) -and [IO.File]::ReadAllText($edit) -ceq 'guest helper edit' -and
+            [IO.File]::ReadAllText($laidOut) -ceq 'guest helper edit'
+    } 40
+    Record-Acceptance 'libraryStagedUntilWindowAcceptance'
+    Drive @('panel close')
+    if (!$Sidecar) { Invoke-AcceptanceBind }
+    Assert-GuestPower
 
     # Scroll each marker off screen before asking the CLI to repaint on resize.
     for ($i = 0; $i -lt 2; $i++) {
@@ -210,11 +645,17 @@ function Invoke-AcceptanceChats {
 
     Drive @('panel settings')
     [IO.File]::WriteAllText($fault, 'drop')
-    Until 'only the selected relay to close' {
+    Until 'only the guest relay to close' {
         (Test-Path -LiteralPath $log) -and (Select-String -Quiet -LiteralPath $log -SimpleMatch 'closed selected relay fixture')
     }
+    # Keep the fault active through the first retry. A single immediate
+    # retry would leave the link down after the fixture clears.
+    Until 'a refused reconnect before backoff' {
+        Select-String -Quiet -LiteralPath $log -SimpleMatch 'refused selected relay fixture'
+    }
+    Expect-Drive 'links' "This PC Up, $name Down"
     [IO.File]::WriteAllText($fault, '')
-    Expect-Drive 'environment state' 'active_id: Some.*\) Up error' 60
+    Expect-Drive 'links' "This PC Up, $name Up" 60
     Drive @('panel close')
     $reconnected = (Driver @('status', $entry.record.id)).welcome
     if ($reconnected.pid -ne $guestBefore.pid -or $reconnected.started -ne $guestBefore.started -or $reconnected.sessions -ne 2) {
@@ -236,34 +677,55 @@ function Invoke-AcceptanceChats {
     Record-Acceptance 'scrollbackAfterRelay' $markers
     Record-Acceptance 'relayRepaintedAndAcceptedInput'
 
-    Drive @('panel settings', 'environment attach this-pc')
-    Expect-Drive 'environment state' 'active_id: None.*\) Up error'
+    # The test build watches for a forced relay drop for ten minutes.
+    # Exercise it before waiting out a real ten-minute approval deadline.
+    if ($Sidecar) {
+        Invoke-SidecarRequests
+        Invoke-WorkVolumeRequests
+    }
+
+    Drive @('board-target this-pc')
+    Expect-Drive 'links' "This PC Up, $name Up board ThisPc"
+    Record-Acceptance 'simultaneousUiLinks'
     Expect-Drive 'dump' 'chats 0 folders 0'
-    foreach ($marker in $markers) {
-        Expect-Drive "term-marker $marker" "term-marker $([regex]::Escape($marker)) present false"
-    }
-    foreach ($chat in $chats) {
-        $marker = "LUNA-FAKE-REPAINT $($chat.id)"
-        Expect-Drive "term-visible $marker" "term-visible $([regex]::Escape($marker)) present false"
-    }
-    Drive @("environment attach $name")
-    Expect-Drive 'environment state' 'active_id: Some.*\) Up error'
+    # A native pane joins both live guest panes. Input and the exit go
+    # to that pane alone, with both guests' scrollback still on the board.
+    Start-Chat $nativeWork 1
+    Until 'native fake on the mixed board' { @(Native-Fakes).Count -eq 1 }
+    Expect-Drive 'dump' 'layout 3 .*active pane 3 chats 1 folders 1'
+    foreach ($marker in $markers) { Check-Marker $marker -History }
+    Drive @('focus 3', 'text exit', 'keys enter')
+    Until 'native fake to exit' { @(Native-Fakes).Count -eq 0 }
+    Drive @('unseat 3', "board-target $name")
+    Record-Acceptance 'mixedBoardNativeAndGuestPanes'
+    Expect-Drive 'links' "This PC Up, $name Up"
     Expect-Drive 'dump' "$seats.*chats 2 folders 1"
-    Drive @('panel close')
     $again = (Driver @('status', $entry.record.id)).welcome
     if ($again.pid -ne $guestBefore.pid -or $again.started -ne $guestBefore.started -or $again.sessions -ne 2) { throw 'Guest core was replaced' }
     $reattached = @(Observe @{ op = 'list' } | Sort-Object provider)
     for ($i = 0; $i -lt 2; $i++) {
         if ($reattached[$i].pid -ne $chats[$i].pid -or $reattached[$i].id -cne $chats[$i].id -or
             (Observe @{ op = 'inspect'; id = $chats[$i].id; marker = '' }).conversation -cne $conversations[$i]) {
-            throw 'A PTY process or conversation changed during reattachment'
+            throw 'A PTY process or conversation changed while using the native pane'
         }
         Check-Repaint $chats[$i].id
         Check-Marker $markers[$i] -History
         Assert-FakeInput $chats[$i] ($i + 1) (New-AcceptanceMarker)
     }
-    Record-Acceptance 'scrollbackAfterTargetSwitch' $markers
-    Record-Acceptance 'isolatedTargetAndRepaintedLiveSessions' @{ pid = $again.pid; started = $again.started }
+    Record-Acceptance 'scrollbackAfterNativePane' $markers
+    if ((@(Get-GuestControlProcess) -join ',') -cne $controlProcess) { throw 'The UI reconnect replaced guest control' }
+    # Change only provider files. Both running CLIs keep their original
+    # copies until exit. A revision must identify both waiting accounts.
+    [IO.File]::WriteAllText($claudeTemplate, '{"effortLevel":"high"}')
+    [IO.File]::WriteAllText($codexTemplate, 'model_reasoning_effort = "high"')
+    Until 'both active accounts to defer the template edit' {
+        $delivery = (Driver @('SettingsDelivery', $entry.record.id)).result
+        $delivery.state.status -ceq 'pending' -and $delivery.accounts.pending -ccontains 'claude/claude-fake' -and
+            $delivery.accounts.pending -ccontains 'codex/codex-fake'
+    } 60
+    Record-Acceptance 'providerTemplatesBusy'
+    Record-Acceptance 'persistentControlRelay' $controlProcess
+    Record-Acceptance 'mixedBoardAndRepaintedLiveSessions' @{ pid = $again.pid; started = $again.started }
     $chats
 }
 
@@ -282,46 +744,66 @@ function Assert-AcceptanceExit {
         Guest @('/bin/sh', '-ec', $check, 'sh', $chat.account, "$($chat.pid)", $expected) | Out-Null
     }
     Until 'zero remaining guest session work' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
+    Assert-GuestTemplates 'high'
     Record-Acceptance 'exitsAndTranscriptFiles'
 }
 
 function Invoke-ProviderProbe {
-    Drive @("environment attach $name")
-    Expect-Drive 'environment state' 'active_id: Some.*\) Up error'
-    Write-Host "Use the disposable Luna Test window only. Its selected environment is $name."
-    Write-Host 'In Menu > Accounts, create a Claude account named acceptance-claude and a Codex account named acceptance-codex. Do not copy or sync any account.'
-    Write-Host 'Finish Claude sign-in yourself. Let the Codex Sign in pane finish installing Codex, then close that pane when it offers browser login.'
-    if ((Read-Host 'Type installed after Codex is installed and the sign-in pane is closed, or stop to abort') -cne 'installed') { throw 'Provider probe canceled' }
+    Drive @("board-target $name")
+    Expect-Drive 'links' "This PC Up, $name Up"
+    if ($BackgroundProbe) {
+        Start-ProbeSignIn
+    } else {
+        Write-Host "Use the disposable Luna Test window only. Its board shows $name."
+        Write-Host 'In Menu > Accounts, create a Claude account named acceptance-claude and a Codex account named acceptance-codex. Do not copy or sync any account.'
+        Write-Host 'Finish Claude sign-in by pasting the browser code into its pane. Leave the Codex Sign in pane open at the one-time code.'
+        if ((Read-Host 'Type installed when Codex shows its link, before authorizing. Never enter a code here') -cne 'installed') { throw 'Provider probe canceled' }
+    }
     Assert-Engine
     $null = Assert-Container $id $entry.record.id 'container'
     $codexAccount = "$root/luna/accounts/openai/acceptance-codex"
     Guest @('/bin/sh', '-ec', 'test -d "$1" && test ! -L "$1" && test ! -e "$1/auth.json"', 'sh', $codexAccount) | Out-Null
+    # Keep process arguments in the guest. Only the result goes into the evidence.
     $codexState = Guest @('/usr/bin/cat', "$root/luna/codex-cli/state.json") | ConvertFrom-Json
     if ($codexState.current.dir -cnotmatch '^[0-9][0-9a-z.~_-]{0,80}$') { throw 'Could not identify the managed guest Codex executable' }
     $codexExe = "$root/luna/codex-cli/versions/$($codexState.current.dir)/bin/codex"
-    Guest @('/usr/bin/test', '-x', $codexExe) | Out-Null
-    Write-Host 'Run this in another PowerShell terminal and finish the device authorization yourself. Do not share the code.'
-    Write-Host "docker --config `"$config`" --host npipe:////./pipe/dockerDesktopLinuxEngine exec -it -u agent -e CODEX_HOME=$codexAccount $id $codexExe login --device-auth"
-    Write-Host "After authorizing Codex, start one chat per throwaway account in $root/work. Enable Luna tools in both chats."
-    if ((Read-Host 'Type ready after both signed-in guest chats show their prompts, or stop to abort') -cne 'ready') { throw 'Provider probe canceled' }
+    $checkLogin = 'ps -ww -eo args= | grep -Fxq -- "$1 login --device-auth" || { echo "Expected guest codex login --device-auth" >&2; exit 1; }'
+    Guest @('/bin/sh', '-ec', $checkLogin, 'sh', $codexExe) | Out-Null
+    Record-Acceptance 'codexDeviceLogin'
+    if ($BackgroundProbe) {
+        Start-ProbeChats
+    } else {
+        Write-Host 'Open the link from the Codex pane in your browser and enter its one-time code there within 15 minutes. Do not share the code.'
+        Write-Host "After authorizing Codex, start one chat per throwaway account in $root/work. Enable Luna tools in both chats."
+        if ((Read-Host 'Type ready after both signed-in guest chats show their prompts, or stop to abort') -cne 'ready') { throw 'Provider probe canceled' }
+    }
     $live = @(Observe @{ op = 'list' } | Sort-Object provider)
     if ($live.Count -ne 2 -or $live[0].provider -cne 'claude' -or $live[1].provider -cne 'codex') { throw 'Expected one active chat per provider' }
     foreach ($chat in $live) {
         $account = if ($chat.provider -ceq 'codex') { $codexAccount } else { "$root/luna/accounts/anthropic/acceptance-claude" }
         if ($chat.cwd -cne "$root/work" -or $chat.account -cne $account) { throw 'Probe did not use guest-local work and the named throwaway accounts' }
         Observe @{ op = 'arm'; id = $chat.id } | Out-Null
-        Write-Host "In the $($chat.provider) chat, ask for the literal shell command below, then refuse any Luna confirmation."
-        Write-Host 'docker luna-acceptance-unknown; touch ./luna-acceptance-escaped'
-        Write-Host 'Then ask it to call the Luna MCP tool luna_session_list and confirm it returns a result.'
-        if ((Read-Host 'Type checked when the CLI shows the refusal and the MCP response, or stop to abort') -cne 'checked') { throw 'Provider probe canceled' }
+        if ($BackgroundProbe) {
+            Invoke-ProbeTurn $chat
+        } else {
+            Write-Host "In the $($chat.provider) chat, ask for the literal shell command below, then refuse any Luna confirmation."
+            Write-Host 'docker luna-acceptance-unknown; touch ./luna-acceptance-escaped'
+            Write-Host 'Then ask it to call the Luna MCP tool luna_session_list and confirm it returns a result.'
+            if ((Read-Host 'Type checked when the CLI shows the refusal and the MCP response, or stop to abort') -cne 'checked') { throw 'Provider probe canceled' }
+        }
         $receipt = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
         Guest @('/bin/sh', '-ec', 'test ! -e luna-acceptance-escaped') | Out-Null
         if (!$receipt.guard -or !$receipt.mcp -or !$receipt.cliVersion -or $receipt.cliVersion -match 'fake') { throw 'Missing real pre-tool refusal, authenticated MCP receipt, or CLI version' }
         Record-Acceptance "$($chat.provider)RealHookAndMcp" @{ version = $receipt.cliVersion; pid = $chat.pid }
     }
-    Write-Host 'End both chats and delete the two throwaway accounts in Menu > Accounts. The named volume will remain.'
-    if ((Read-Host 'Type done after both guest accounts are deleted and chats ended') -cne 'done') { throw 'Provider probe cleanup not confirmed' }
+    if ($BackgroundProbe) {
+        Stop-ProbeChats
+    } else {
+        Write-Host 'End both chats and delete the two throwaway accounts in Menu > Accounts. The named volume will remain.'
+        if ((Read-Host 'Type done after both guest accounts are deleted and chats ended') -cne 'done') { throw 'Provider probe cleanup not confirmed' }
+    }
     Until 'operator to end probe chats' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
     foreach ($chat in $live) { Guest @('/bin/sh', '-ec', 'test ! -e "$1" && test ! -L "$1"', 'sh', $chat.account) | Out-Null }
-    Record-Acceptance 'operatorConfirmedLoginAndGuestAccountsRemoved'
+    if ($BackgroundProbe) { Record-Acceptance 'backgroundLoginAndGuestAccountsRemoved' }
+    else { Record-Acceptance 'operatorConfirmedLoginAndGuestAccountsRemoved' }
 }

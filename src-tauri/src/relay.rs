@@ -3,7 +3,9 @@
 
 pub(crate) fn from_args() -> bool {
     let arg = std::env::args_os().nth(1);
-    let Some(mode @ ("relay" | "relay-maintenance" | "relay-check" | "relay-readback")) = arg.as_deref().and_then(std::ffi::OsStr::to_str)
+    let Some(
+        mode @ ("relay" | "relay-seeded" | "relay-ui" | "relay-control" | "inspect" | "library-export" | "relay-check" | "relay-readback"),
+    ) = arg.as_deref().and_then(std::ffi::OsStr::to_str)
     else {
         return false;
     };
@@ -22,6 +24,12 @@ fn run_from_exe(_mode: &str) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 fn run_from_exe(mode: &str) -> std::io::Result<()> {
     let data = crate::paths::exe_dir().ok_or_else(|| std::io::Error::other("cannot locate the guest executable's folder"))?;
+    if mode == "library-export" {
+        use std::io::Write;
+        let data = std::env::args_os().nth(2).map(std::path::PathBuf::from).unwrap_or(data);
+        let bytes = crate::library::exchange::export(&data).map_err(|_| std::io::Error::other("Cannot verify the Library"))?;
+        return std::io::stdout().write_all(&bytes);
+    }
     if mode == "relay-readback" {
         return linux::readback(&data);
     }
@@ -75,42 +83,40 @@ mod linux {
         }
         crate::paths::set_data_dir(data.to_owned());
         ipc::prepare_core_dir()?;
-        if mode == "relay-maintenance" {
-            let mut stream = attach(&ipc::discovery_file(), || Err(io::Error::other("no running guest core could attest that it is idle")))
-                .map_err(|why| io::Error::other(format!("maintenance refused: {why}")))?;
-            stream.set_read_timeout(Some(Duration::from_secs(12)))?;
-            stream.set_write_timeout(Some(HELLO_WAIT))?;
-            let hello =
-                ipc::Hello { proto: ipc::PROTO, role: "environment-maintenance".into(), fingerprint: None, version: None, guest: None };
-            ipc::send(&mut stream, ipc::REQ, &ipc::Req { id: 1, cmd: "hello".into(), args: serde_json::to_value(hello)? })?;
-            let (kind, body) = ipc::read_frame_within(&mut stream, 4096)?;
-            let res: ipc::Res = serde_json::from_slice(&body)?;
-            return if kind == ipc::RES && res.id == 1 && res.ok == Some(serde_json::Value::Bool(true)) {
-                Ok(())
-            } else {
-                Err(io::Error::other(format!(
-                    "maintenance refused: {}",
-                    res.err.unwrap_or_else(|| "the core did not admit maintenance".into())
-                )))
-            };
+        if matches!(mode, "relay-ui" | "relay-control")
+            || (mode == "relay" && std::env::var_os(crate::environments::GUEST_VOLUME).is_some())
+        {
+            let stream = attach_ui(&ipc::discovery_file())?;
+            return forward(&stream, mode == "relay-control");
         }
+        if mode == "inspect" {
+            return crate::environments::inspect::run(data).map_err(|why| io::Error::other(format!("maintenance refused: {why}")));
+        }
+        let starting = crate::environments::inspect::start_gate(&ipc::core_dir(), true)?;
         if mode == "relay-check" {
-            let mut child = spawn_core(data, log, true)?;
+            let mut child = spawn_core(data, log, true, None)?;
             let result = attach(&ipc::discovery_file(), || Ok(())).and_then(|stream| {
                 if stream.server_pid()? != child.id() {
                     return Err(io::Error::other("the validation relay did not find its own probe core"));
                 }
-                forward(&stream)
+                forward(&stream, false)
             });
             let _ = child.kill();
             child.wait()?;
+            crate::environments::inspect::clear_probe(child.id())?;
             return result;
         }
-        let stream = attach(&ipc::discovery_file(), || start(data, log))?;
-        forward(&stream)
+        let seed = (mode == "relay-seeded").then(crate::environments::seed::incoming).transpose()?;
+        let stream = attach(&ipc::discovery_file(), || start(data, log, seed))?;
+        drop(starting);
+        forward(&stream, false)
     }
 
-    fn forward(stream: &Stream) -> io::Result<()> {
+    fn attach_ui(file: &Path) -> io::Result<Stream> {
+        attach(file, || Err(io::Error::other("No running guest core. Select Attach in Settings.")))
+    }
+
+    fn forward(stream: &Stream, control: bool) -> io::Result<()> {
         // SAFETY: the entry point owns its standard streams for its lifetime.
         // The socket stays owned by `stream` until the pump returns.
         unsafe {
@@ -120,11 +126,12 @@ mod linux {
                 BorrowedFd::borrow_raw(stream.raw()),
                 HELLO_WAIT,
                 DRAIN_WAIT,
+                control,
             )
         }
     }
 
-    fn start(data: &Path, log: &Path) -> io::Result<()> {
+    fn start(data: &Path, log: &Path, seed: Option<crate::environments::seed::Envelope>) -> io::Result<()> {
         #[cfg(luna_test)]
         if std::env::var_os("LUNA_TEST_RELAY_START_GATE").as_deref() == Some(std::ffi::OsStr::new("1")) {
             // The Linux process test holds contenders here, after the absent
@@ -139,23 +146,29 @@ mod linux {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        let mut child = spawn_core(data, log, false)?;
-        // Reap a contender that loses core.lock without waiting for the
-        // winner here. If we leave first, the guest's init reaps our child.
+        let mut child = spawn_core(data, log, false, seed)?;
+        // A seeded child has acknowledged application or contention.
+        // In both cases attach waits for the singleton owner's discovery.
+        // If we leave first, the guest's init reaps our child.
         std::thread::spawn(move || {
             let _ = child.wait();
         });
         Ok(())
     }
 
-    fn spawn_core(data: &Path, log: &Path, probe: bool) -> io::Result<std::process::Child> {
+    fn spawn_core(
+        data: &Path,
+        log: &Path,
+        probe: bool,
+        seed: Option<crate::environments::seed::Envelope>,
+    ) -> io::Result<std::process::Child> {
         // Never consult PATH or ask for another identity. The core inherits
         // the relay's confinement, but none of the docker exec stdio.
         let mut cmd = Command::new(std::env::current_exe()?);
         crate::pty::clean_env(&mut cmd);
-        // The core needs the two driver settings for the environment's
+        // The core needs the driver settings for the environment's
         // identity and paths. Provider launches strip them.
-        for key in [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME] {
+        for key in [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME, crate::environments::PROXY_MARKER] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
             }
@@ -173,12 +186,15 @@ mod linux {
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        match seed {
+            Some(seed) => crate::environments::seed::spawn(&mut cmd, seed),
+            None => cmd.spawn(),
+        }
     }
 
     fn attach(file: &Path, start: impl FnOnce() -> io::Result<()>) -> io::Result<Stream> {
-        let deadline = Instant::now() + START_WAIT;
+        let mut deadline = Instant::now() + START_WAIT;
         let mut start = Some(start);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -210,6 +226,9 @@ mod linux {
             if let Some(start) = start.take() {
                 // Concurrent starters leave arbitration to the core's lock.
                 start()?;
+                // Seeding has its own bounded receipt exchange. Leave
+                // discovery time even after a slow retirement or fsync.
+                deadline = Instant::now() + START_WAIT;
             }
             std::thread::sleep(left.min(Duration::from_millis(25)));
         }
@@ -421,8 +440,9 @@ mod linux {
         core: BorrowedFd<'_>,
         hello_wait: Duration,
         drain_wait: Duration,
+        control: bool,
     ) -> io::Result<()> {
-        pump_with_hello_hook(input, output, core, hello_wait, drain_wait, || {})
+        pump_with_hello_hook(input, output, core, hello_wait, drain_wait, control, || {})
     }
 
     fn pump_with_hello_hook(
@@ -431,6 +451,7 @@ mod linux {
         core: BorrowedFd<'_>,
         hello_wait: Duration,
         drain_wait: Duration,
+        control: bool,
         after_hello: impl FnOnce(),
     ) -> io::Result<()> {
         let (_input, _output, _core) = (Nonblocking::new(input)?, Nonblocking::new(output)?, Nonblocking::new(core)?);
@@ -566,7 +587,7 @@ mod linux {
                 write_failed(e, &mut failure, &mut host_source, &mut to_core, &mut drain, drain_wait);
             }
             if read_input && !host_source.done && from & (libc::POLLIN | libc::POLLERR | CLOSED) != 0 {
-                match to_core.read(input, to_core.bytes.len(), &mut host_frames, None) {
+                match to_core.read(input, to_core.bytes.len(), &mut host_frames, control.then_some(crate::environments::control::OPEN)) {
                     Ok(true) => {}
                     Ok(false) => host_source.finish(&mut drain, drain_wait),
                     Err(e) => {
@@ -693,7 +714,7 @@ mod linux {
         ) -> Receiver<io::Result<()>> {
             let (tx, ended) = channel();
             std::thread::spawn(move || {
-                let result = pump(input.as_fd(), output.as_fd(), socket.as_fd(), hello_wait, drain_wait);
+                let result = pump(input.as_fd(), output.as_fd(), socket.as_fd(), hello_wait, drain_wait, false);
                 drop((input, output, socket));
                 let _ = tx.send(result);
             });
@@ -855,7 +876,7 @@ mod linux {
             let (release, wait) = channel();
             let (tx, ended) = channel();
             std::thread::spawn(move || {
-                let result = pump_with_hello_hook(input.as_fd(), output.as_fd(), socket.as_fd(), WAIT, drain_wait, || {
+                let result = pump_with_hello_hook(input.as_fd(), output.as_fd(), socket.as_fd(), WAIT, drain_wait, false, || {
                     hello_sent.send(()).unwrap();
                     wait.recv_timeout(WAIT).unwrap();
                 });
@@ -1033,8 +1054,17 @@ mod linux {
             }
         }
 
+        #[test]
+        fn the_ui_relay_refuses_missing_discovery_without_starting_a_core() {
+            let scratch = Scratch::new();
+            let discovery = scratch.0.join("core.json");
+            assert!(attach_ui(&discovery).err().unwrap().to_string().contains("No running guest core"));
+            assert!(!discovery.exists());
+        }
+
         fn discovery(pid: u32) -> Discovery {
             Discovery {
+                incarnation: None,
                 pid,
                 created_ms: 0,
                 start_ticks: crate::procs::started_of(pid),

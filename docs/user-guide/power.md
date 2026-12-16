@@ -3,6 +3,30 @@
 The power field in the status bar opens the two rules the machine follows.
 Both go by one test of each session, chat or helper: is it **active**?
 
+The status bar on **This PC** counts work here and in every Docker
+environment, including ones you are not viewing. Open Power to see which
+environment, chat or helper is holding it and what is running. A chat on
+This PC can also read those details in the `luna_power_set` reply.
+Guests cannot arm or disarm a PC power rule.
+
+If Luna loses contact, cannot check Docker or detects a different guest
+build, it shows the reason and waits. If a newer Luna manages your
+environments, reopen Luna with that version or later. Restore the connection or use
+**Refresh** when the environment is idle. A stopped container or an
+orderly guest exit clears the hold once Luna verifies it. Linux guests
+have no Windows GUI exception. A process left running there still counts
+after the turn ends.
+
+At the end of the countdown Luna checks all targets again and briefly
+blocks new work, including answers. Typing in a guest pane during this
+check requests cancellation and drops the input. Type again when the pane
+asks you to. A failed check restarts the quiet window with the same rule
+and drain setting. Luna keeps the awake request through the final check
+and the Windows call, including Sleep or Hibernate.
+For shutdown or restart Luna waits for Windows to agree, then tells each
+guest to commit. Once committed, a guest refuses input and tells you the
+PC is shutting down. Luna ends guest sessions before the ones on This PC.
+
 ## What "active" means
 
 A session is active while any of these holds, as its CLI itself says:
@@ -86,8 +110,9 @@ Armed for the run, not saved. From the moment you arm it until it fires or you
 cancel it, Luna holds the PC awake with the same Windows power request, so
 Windows' own sleep timer cannot put the PC to sleep inside the quiet window
 (`luna.log` says "armed: holding the PC awake until it fires or is canceled").
-Sleep and hibernate let go of that request as they fire; a shutdown or restart
-keeps it until Windows takes the PC down, or until it is refused or canceled
+Sleep and hibernate keep the hold until the Windows call returns on wake
+or refusal. Shutdown and restart keep it until Windows takes the PC down,
+or until the action is refused or canceled
 and a minute has passed. The chip shows what
 the rule waits on. Once no
 session has been active for the whole chosen window, counted from the arming at

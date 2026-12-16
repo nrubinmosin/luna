@@ -25,6 +25,7 @@ type Script = dyn Fn(&[&str]) -> Result<Vec<u8>, String> + Send + Sync;
 
 pub(super) enum Input {
     None,
+    Library(Vec<u8>),
     Copy(Vec<u8>),
     Hello(Vec<u8>),
 }
@@ -235,13 +236,14 @@ fn capture_admitted<G>(
     });
     let stdout_tx = tx.clone();
     let (consumed, first_output) = mpsc::channel();
+    let max = if matches!(input, Input::Library(_)) { crate::library::exchange::MAX_WIRE * 2 } else { PIPE_MAX };
     let handshake = matches!(input, Input::Hello(_));
     std::thread::spawn(move || {
-        let result = if handshake { first_response(out, consumed) } else { bounded(out, PIPE_MAX) };
+        let result = if handshake { first_response(out, consumed) } else { bounded(out, max) };
         let _ = stdout_tx.send((0, result));
     });
     let mut left = 2;
-    if let Input::Copy(bytes) | Input::Hello(bytes) = input {
+    if let Input::Copy(bytes) | Input::Library(bytes) | Input::Hello(bytes) = input {
         let mut stdin = child.stdin.take().unwrap();
         left += 1;
         std::thread::spawn(move || {

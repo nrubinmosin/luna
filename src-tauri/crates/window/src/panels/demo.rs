@@ -251,6 +251,8 @@ pub fn answer_all(host: &FakeHost) {
         cmd::CREATE_ACCOUNT,
         json!({ "provider": "claude", "name": "new", "path": "C:\\Users\\me\\luna-accounts\\anthropic\\new", "id": "f00d:02" }),
     );
+    host.answer(cmd::ACCOUNT_SELECTORS, Value::Null);
+    host.answer(cmd::MOVE_ACCOUNT_SELECTORS, Value::Null);
     host.answer(
         cmd::RENAME_ACCOUNT,
         json!({ "provider": "claude", "name": "office", "path": "C:\\Users\\me\\luna-accounts\\anthropic\\office" }),
@@ -296,6 +298,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("library-split", vec!["panel library", "select skill review", "library-split"]),
         ("library-folder", vec!["panel library", "select folder E:\\Projects\\luna"]),
         ("library-system", vec!["panel library", "select system role-lead", "compare role-lead"]),
+        ("library-incoming", vec!["panel library", "library-incoming"]),
         ("library-overview", vec!["panel library", "library-overview"]),
         ("library-problems", vec!["panel library", "library-problems"]),
         ("library-paused", vec!["panel library"]),
@@ -303,6 +306,8 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("library-source-missing", vec!["panel library"]),
         ("settings", vec!["panel settings"]),
         ("settings-environments", vec!["panel settings"]),
+        ("settings-environments-legacy", vec!["panel settings"]),
+        ("settings-environments-recreate", vec!["panel settings", "environment recreate work"]),
         ("settings-environments-remove", vec!["panel settings", "environment remove work"]),
         ("settings-environments-forget", vec!["panel settings", "environment forget archive"]),
         ("settings-environments-other-engine", vec!["panel settings", "environment forget previous"]),
@@ -313,6 +318,10 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("settings-updates", vec!["panel settings", "page updates", "update-check"]),
         ("settings-update-confirm", vec!["panel settings", "page updates", "update-check", "update-confirm"]),
         ("accounts", vec!["panel accounts"]),
+        ("accounts-targets", vec!["panel accounts", "accounts-target This PC"]),
+        ("accounts-guest", vec!["panel accounts", "accounts-target work"]),
+        ("accounts-device", vec!["panel accounts", "accounts-target work", "signin 1"]),
+        ("accounts-rules", vec!["panel accounts", "accounts-target This PC", "rename 0", "rename-to office"]),
         ("accounts-add", vec!["panel accounts", "adding"]),
         ("accounts-parent", vec!["panel accounts", "menu accounts-parent-claude"]),
         ("accounts-shared-single", vec!["panel accounts", "menu accounts-parent-codex"]),

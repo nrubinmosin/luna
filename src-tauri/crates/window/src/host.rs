@@ -10,10 +10,12 @@
 //! inbox: the host hands it to the session's `OutputSink`, off the window's
 //! thread.
 
+use crate::identity::{Binding, Target};
 use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -26,7 +28,7 @@ pub type Answer<T = Value> = Pin<Box<dyn Future<Output = Result<T, String>> + Se
 #[derive(Clone)]
 pub(crate) struct Attachment {
     host: Arc<dyn Host>,
-    revision: Option<u64>,
+    binding: Binding,
     paths: SessionPaths,
     target_only: bool,
 }
@@ -35,18 +37,17 @@ impl Attachment {
     pub(crate) const CHANGED: &str = "the core attachment changed; try again";
 
     pub(crate) fn capture(host: &Arc<dyn Host>) -> Self {
-        Self { revision: host.attachment_revision(), paths: host.session_paths(), host: host.clone(), target_only: false }
+        Self { binding: host.binding(), paths: host.session_paths(), host: host.clone(), target_only: false }
     }
 
-    /// Host-owned maintenance survives the relay loss it causes, but never
-    /// follows the window to another selected target.
+    /// Target-local work can survive the relay loss it causes.
     pub(crate) fn for_target(host: &Arc<dyn Host>) -> Self {
         Self { target_only: true, ..Self::capture(host) }
     }
 
     pub(crate) fn ensure_current(&self) -> Result<(), String> {
         if self.host.attachment_current()
-            && (self.target_only || self.host.attachment_revision() == self.revision)
+            && (if self.target_only { self.host.binding().same_target(&self.binding) } else { self.host.binding() == self.binding })
             && self.host.session_paths() == self.paths
         {
             Ok(())
@@ -56,7 +57,7 @@ impl Attachment {
     }
 
     pub(crate) fn call(&self, cmd: &str, args: Value) -> Answer {
-        let answer = self.ensure_current().map(|()| self.host.call_bound(self.revision, cmd, args));
+        let answer = self.ensure_current().map(|()| self.host.call_bound(&self.binding, cmd, args));
         let scope = self.clone();
         Box::pin(async move {
             let result = answer?.await;
@@ -67,7 +68,7 @@ impl Attachment {
 
     pub(crate) fn send(&self, cmd: &str, args: Value) -> Result<(), String> {
         self.ensure_current()?;
-        self.host.send_bound(self.revision, cmd, args)
+        self.host.send_bound(&self.binding, cmd, args)
     }
 
     pub(crate) fn read_text_file(&self, path: String) -> Answer<FileRead> {
@@ -87,12 +88,37 @@ impl Attachment {
         }
     }
 
+    /// Stamp each event at delivery, including batches already taken by
+    /// the pump. Only a guest coordinator can change on a live reader.
+    /// Once shown, a question keeps this exact scope through its answer.
+    pub(crate) fn for_event(host: &Arc<dyn Host>, origin: Option<&Binding>) -> Option<Self> {
+        let scope = Self::capture(host);
+        let matches = origin.is_none_or(|b| match b.target {
+            Target::ThisPc => *b == scope.binding,
+            Target::Docker(_) => b.same_reader(&scope.binding),
+        });
+        (matches && host.attachment_current()).then_some(scope)
+    }
+
+    pub(crate) fn same_reader(&self, other: &Self) -> bool {
+        self.binding.same_reader(&other.binding) && self.paths == other.paths
+    }
+
+    pub(crate) fn target(&self) -> &Target {
+        &self.binding.target
+    }
+
+    pub(crate) fn refreshed_reader(&self) -> Self {
+        let now = Self::capture(&self.host);
+        if self.same_reader(&now) { now } else { self.clone() }
+    }
+
     pub(crate) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.host, &other.host) && self.revision == other.revision && self.paths == other.paths
+        Arc::ptr_eq(&self.host, &other.host) && self.binding == other.binding && self.paths == other.paths
     }
 
     pub(crate) fn revision(&self) -> Option<u64> {
-        self.revision
+        self.binding.revision
     }
 
     pub(crate) fn session_paths(&self) -> SessionPaths {
@@ -106,7 +132,7 @@ pub struct FileRead {
     pub modified: Option<Box<dyn Fn() -> Answer + Send + Sync>>,
 }
 
-/// Path rules come from the selected attachment, not from the machine
+/// Path rules come from the originating attachment, not from the machine
 /// running GPUI. An asynchronous picker captures this before it asks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SessionPaths {
@@ -156,8 +182,22 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
         true
     }
 
+    /// A lost Remove reply keeps its workspace sealed. The host signals
+    /// only if a fresh registry snapshot confirms it is still registered.
+    fn pending_removal(&self) -> Option<futures::channel::oneshot::Receiver<()>> {
+        None
+    }
+
     fn offers_environments(&self) -> bool {
         false
+    }
+
+    #[cfg(luna_test)]
+    fn test_tray_quit(&self) {}
+
+    #[cfg(luna_test)]
+    fn probe_signin(&self, _challenge: &str, _submit: bool) -> std::io::Result<Option<String>> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 
     /// A command answered off the window's thread: the future resolves when
@@ -165,11 +205,11 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
     /// its thread.
     fn call(&self, cmd: &str, args: Value) -> Answer;
 
-    fn attachment_revision(&self) -> Option<u64> {
-        None
+    fn binding(&self) -> Binding {
+        Binding::default()
     }
 
-    fn call_bound(&self, _: Option<u64>, cmd: &str, args: Value) -> Answer {
+    fn call_bound(&self, _: &Binding, cmd: &str, args: Value) -> Answer {
         self.call(cmd, args)
     }
 
@@ -183,7 +223,7 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
     /// the command could not be handed over at all.
     fn send(&self, cmd: &str, args: Value) -> Result<(), String>;
 
-    fn send_bound(&self, _: Option<u64>, cmd: &str, args: Value) -> Result<(), String> {
+    fn send_bound(&self, _: &Binding, cmd: &str, args: Value) -> Result<(), String> {
         self.send(cmd, args)
     }
 
@@ -222,6 +262,53 @@ pub trait OutputSink: Send + Sync + 'static {
 
     fn bytes_at(&self, data: &[u8], offset: Option<u64>, _: Option<u64>) -> bool {
         self.bytes(data, offset)
+    }
+
+    /// The target budget refused a piece. Keep the reader connected
+    /// and account for the loss in this pane's usual drop notice.
+    fn dropped(&self, _bytes: usize, _offset: Option<u64>, _relay: Option<u64>) {}
+
+    fn metered(&self, data: &[u8], offset: Option<u64>, relay: Option<u64>, _charge: Option<OutputCharge>) -> bool {
+        self.bytes_at(data, offset, relay)
+    }
+}
+
+/// Shared across all panes of a target, even across reconnects. Keep the charge with
+/// the data even when a parser holds it while waiting for a backlog.
+#[derive(Default)]
+pub struct OutputBudget(Arc<Mutex<Usage>>, Option<Arc<Mutex<Usage>>>);
+
+pub struct OutputCharge(Arc<Mutex<Usage>>, usize, Option<Arc<Mutex<Usage>>>);
+
+impl OutputBudget {
+    // Sixteen full pane allowances. Ordinary bursts should hit the
+    // individual parser's limits first, even on a busy board.
+    pub const BYTES: usize = 256 << 20;
+    const PIECES: usize = 65_536;
+
+    pub fn reserve(&self, bytes: usize) -> Option<OutputCharge> {
+        let mut used = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if used.count >= Self::PIECES || bytes > Self::BYTES - used.bytes {
+            return None;
+        }
+        if let Some(guests) = &self.1 {
+            let mut guests = guests.lock().unwrap_or_else(|e| e.into_inner());
+            if guests.count >= Self::PIECES * 4 || bytes > Self::BYTES * 4 - guests.bytes {
+                return None;
+            }
+            guests.charge(bytes);
+        }
+        used.charge(bytes);
+        Some(OutputCharge(self.0.clone(), bytes, self.1.clone()))
+    }
+}
+
+impl Drop for OutputCharge {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).release(self.1);
+        if let Some(guests) = &self.2 {
+            guests.lock().unwrap_or_else(|e| e.into_inner()).release(self.1);
+        }
     }
 }
 
@@ -339,6 +426,8 @@ pub mod cmd {
 pub mod event {
     /// The line to the core changed: a `CoreStateDto` with its `revision`.
     pub const CORE_STATE: &str = "core://state";
+    pub const LIBRARY_INCOMING: &str = "library://incoming";
+    pub const ENVIRONMENT_DELIVERY: &str = "environment://delivery";
     /// A session's output: `{ id, data }`. Never in the inbox: the host hands
     /// it to the session's `OutputSink`, when one is routed (`Host::route_output`).
     pub const PTY_OUTPUT: &str = "pty://output";
@@ -364,13 +453,26 @@ pub mod event {
     /// finish by the core: `[{ id, name }]`, every time it changes (pty/mod.rs
     /// `publish_removals`), stamped with the core that sent it.
     pub const PTY_REMOVING: &str = "pty://removing";
+    pub const DOCKER_HELD: &str = "docker-proxy://held";
     pub const DOCKER_GUARD_ASK: &str = "docker-guard://ask";
 
     /// Every event the inbox takes beside the desktop's and the status bar's
     /// (`desktop::event`, `status::event`); any other is dropped before it is
     /// queued (`wants`). A view that listens to a new event adds it here.
-    pub const ALL: &[&str] =
-        &[CORE_STATE, PTY_EXIT, PTY_INPUT_REFUSED, START_OVER, NOTIFY, STATE_SAVED, HELPERS, PTY_REMOVING, DOCKER_GUARD_ASK];
+    pub const ALL: &[&str] = &[
+        CORE_STATE,
+        ENVIRONMENT_DELIVERY,
+        LIBRARY_INCOMING,
+        PTY_EXIT,
+        PTY_INPUT_REFUSED,
+        START_OVER,
+        NOTIFY,
+        STATE_SAVED,
+        HELPERS,
+        PTY_REMOVING,
+        DOCKER_GUARD_ASK,
+        DOCKER_HELD,
+    ];
     /// Of those, the ones where only the latest counts: one waits in the
     /// inbox at most, a newer replacing it, and where the payload carries a
     /// `revision`, an older one never replacing a newer (`Mailbox::event`).
@@ -395,13 +497,22 @@ pub(crate) enum Message {
     /// The latest payload of an `event::LATEST` event waits in `Latest`.
     Latest(&'static str),
     TrustedLatest(TrustedKey),
+    Ready(Binding, mpsc::UnboundedSender<Message>),
+    /// A retired reader's turn still counts against the pump's batch.
+    Skipped,
     Scoped {
+        origin: Option<Binding>,
         name: String,
         payload: Value,
         current: Box<dyn FnOnce() -> bool + Send>,
         _reservation: Option<Reservation>,
     },
-    Attachment(Arc<dyn Host>),
+    /// An OS click carries its display-time target outside the wire protocol.
+    Toast(crate::state::Place, Box<dyn FnOnce() -> bool + Send>),
+    Attachment(usize, String, Arc<dyn Host>),
+    Removed(Target),
+    Registry(Vec<crate::identity::EnvironmentId>),
+    Local(Target, String, Value),
     Run(Box<dyn FnOnce() + Send>),
     Request(crate::desktop::Request),
 }
@@ -418,57 +529,190 @@ pub struct Mailbox {
     tx: mpsc::UnboundedSender<Message>,
     latest: Latest,
     trusted_latest: TrustedLatest,
-    scoped: Arc<Mutex<(usize, usize)>>,
+    queues: Queues,
+    budget: Arc<Mutex<Budget>>,
+    outputs: OutputBudgets,
+    guest_outputs: Arc<Mutex<Usage>>,
 }
 
-pub(crate) struct Reservation(Arc<Mutex<(usize, usize)>>, usize);
+type OutputBudgets = Arc<Mutex<HashMap<Target, std::sync::Weak<Mutex<Usage>>>>>;
+
+// An entry, even an empty one, owns exactly one Ready token. Keep it
+// until the pump consumes that token, including across reader changes.
+type Queues = Arc<Mutex<HashMap<Target, VecDeque<Message>>>>;
+
+fn retire(queues: &mut HashMap<Target, VecDeque<Message>>, origin: &Binding) {
+    if let Some(queue) = queues.get_mut(&origin.target) {
+        queue.retain(|msg| !matches!(msg, Message::Scoped { origin: Some(b), .. } if b.same_reader(origin)));
+    }
+}
+
+#[derive(Default)]
+struct Usage {
+    count: usize,
+    bytes: usize,
+}
+
+impl Usage {
+    fn full(&self, bytes: usize, links: usize) -> bool {
+        self.count >= 256 * links || bytes > (4 << 20) * links - self.bytes
+    }
+
+    fn charge(&mut self, bytes: usize) {
+        self.count += 1;
+        self.bytes += bytes;
+    }
+
+    fn release(&mut self, bytes: usize) {
+        self.count -= 1;
+        self.bytes -= bytes;
+    }
+}
+
+#[derive(Default)]
+struct Budget {
+    guests: Usage,
+    targets: HashMap<Target, Usage>,
+}
+
+pub(crate) struct Reservation(Arc<Mutex<Budget>>, Target, usize);
 
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut budget = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        budget.0 -= 1;
-        budget.1 -= self.1;
+        if matches!(self.1, Target::Docker(_)) {
+            budget.guests.release(self.2);
+        }
+        let used = budget.targets.get_mut(&self.1).unwrap();
+        used.release(self.2);
+        if used.count == 0 {
+            budget.targets.remove(&self.1);
+        }
     }
 }
 
 impl Mailbox {
-    /// Bounds what a relay can leave with the UI, including the batch it is
-    /// about to deliver. Recheck the attachment on delivery, not on dequeue.
-    pub fn scoped_event(&self, name: &str, payload: Value, bytes: usize, current: impl FnOnce() -> bool + Send + 'static) -> bool {
-        let mut budget = self.scoped.lock().unwrap_or_else(|e| e.into_inner());
-        if budget.0 >= 256 || bytes > (4 << 20) - budget.1 {
-            return false;
-        }
-        budget.0 += 1;
-        budget.1 += bytes;
-        drop(budget);
-        self.tx
-            .unbounded_send(Message::Scoped {
-                name: name.into(),
-                payload,
-                current: Box::new(current),
-                _reservation: Some(Reservation(self.scoped.clone(), bytes)),
-            })
-            .is_ok()
+    /// A detached route may still have parser jobs holding charges.
+    pub fn output_budget(&self, target: &Target) -> OutputBudget {
+        let mut outputs = self.outputs.lock().unwrap_or_else(|e| e.into_inner());
+        outputs.retain(|_, usage| usage.strong_count() != 0);
+        let usage = outputs.entry(target.clone()).or_default();
+        let budget = usage.upgrade().unwrap_or_default();
+        *usage = Arc::downgrade(&budget);
+        OutputBudget(budget, matches!(target, Target::Docker(_)).then(|| self.guest_outputs.clone()))
     }
 
-    pub fn attachment(&self, host: Arc<dyn Host>) -> bool {
-        self.tx.unbounded_send(Message::Attachment(host)).is_ok()
+    /// Release only this reader's queued events. A replacement reader
+    /// on the same target may have already started sending.
+    pub fn retire(&self, origin: &Binding) {
+        retire(&mut self.queues.lock().unwrap_or_else(|e| e.into_inner()), origin);
+    }
+
+    /// A target cannot gain a second allowance by reconnecting. Charge
+    /// through delivery, including the batch on the window thread.
+    pub fn scoped_event(
+        &self,
+        origin: Binding,
+        name: &str,
+        payload: Value,
+        bytes: usize,
+        current: impl FnOnce() -> bool + Send + 'static,
+    ) -> bool {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let guest = matches!(origin.target, Target::Docker(_));
+        // Preserve the position of a waiting status update. A replacement
+        // changes its byte charge but never takes another event slot.
+        if crate::status::event::LATEST.contains(&name)
+            && let Some(queue) = queues.get_mut(&origin.target)
+            && let Some(Message::Scoped { payload: old, current: check, _reservation: Some(charge), .. }) = queue.iter_mut().find(
+                |msg| matches!(msg, Message::Scoped { origin: Some(b), name: queued, .. } if b.same_reader(&origin) && queued == name),
+            )
+        {
+            if revision(old) <= revision(&payload) {
+                let mut budget = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+                let full = guest && bytes > (16 << 20) - (budget.guests.bytes - charge.2);
+                let used = budget.targets.get_mut(&origin.target).unwrap();
+                if full || bytes > (4 << 20) - (used.bytes - charge.2) {
+                    drop(budget);
+                    retire(&mut queues, &origin);
+                    return false;
+                }
+                used.bytes = used.bytes - charge.2 + bytes;
+                if guest {
+                    budget.guests.bytes = budget.guests.bytes - charge.2 + bytes;
+                }
+                charge.2 = bytes;
+                *old = payload;
+                *check = Box::new(current);
+            }
+            return !self.tx.is_closed();
+        }
+        let mut budget = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+        if (guest && budget.guests.full(bytes, 4))
+            || budget.targets.get(&origin.target).is_some_and(|used| used.full(bytes, 1))
+            || bytes > 4 << 20
+        {
+            // The reader will close. Release its queued charges before
+            // the replacement can arrive, even with the UI stalled.
+            drop(budget);
+            retire(&mut queues, &origin);
+            return false;
+        }
+        budget.targets.entry(origin.target.clone()).or_default().charge(bytes);
+        if guest {
+            budget.guests.charge(bytes);
+        }
+        drop(budget);
+        let reservation = Reservation(self.budget.clone(), origin.target.clone(), bytes);
+        let ready = queues.contains_key(&origin.target);
+        let queue = queues.entry(origin.target.clone()).or_default();
+        queue.push_back(Message::Scoped {
+            origin: Some(origin.clone()),
+            name: name.into(),
+            payload,
+            current: Box::new(current),
+            _reservation: Some(reservation),
+        });
+        // Only one turn per ready link in the inbox. The next goes to
+        // the back, behind other ready links and host work.
+        if (!ready && self.tx.unbounded_send(Message::Ready(origin.clone(), self.tx.clone())).is_err()) || self.tx.is_closed() {
+            queues.remove(&origin.target);
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn toast(&self, place: crate::state::Place, current: impl FnOnce() -> bool + Send + 'static) -> bool {
+        self.tx.unbounded_send(Message::Toast(place, Box::new(current))).is_ok()
+    }
+
+    pub fn attachment(&self, position: usize, name: String, host: Arc<dyn Host>) -> bool {
+        self.tx.unbounded_send(Message::Attachment(position, name, host)).is_ok()
     }
 
     /// Connection state is generated by the host. A full guest event
     /// queue must not suppress the host's report that it closed the link.
-    pub fn attachment_state(&self, payload: Value, current: impl FnOnce() -> bool + Send + 'static) -> bool {
-        self.trusted_scoped_event(event::CORE_STATE, payload, current)
+    pub fn local(&self, target: Target, name: &str, payload: Value) -> bool {
+        self.tx.unbounded_send(Message::Local(target, name.to_owned(), payload)).is_ok()
     }
 
-    /// Host and native-core events retain their original reliable delivery.
-    /// Untrusted guest input must use the separately budgeted queue.
+    /// A successful native inspection, including stopped registrations.
+    pub fn registry(&self, ids: Vec<crate::identity::EnvironmentId>) {
+        let _ = self.tx.unbounded_send(Message::Registry(ids));
+    }
+
+    pub fn removed(&self, target: Target) {
+        let _ = self.tx.unbounded_send(Message::Removed(target));
+    }
+
+    /// Only host-generated events bypass the budgets for core readers.
     pub fn trusted_scoped_event(&self, name: &str, payload: Value, current: impl FnOnce() -> bool + Send + 'static) -> bool {
-        self.tx.unbounded_send(Message::Scoped { name: name.into(), payload, current: Box::new(current), _reservation: None }).is_ok()
+        self.tx
+            .unbounded_send(Message::Scoped { origin: None, name: name.into(), payload, current: Box::new(current), _reservation: None })
+            .is_ok()
     }
 
-    /// Coalesce native state without charging exits or questions to the guest budget.
+    /// Coalesce native link state independently of the event budget.
     pub fn native_event(&self, scope: (u64, u64), name: &str, payload: Value, current: impl FnOnce() -> bool + Send + 'static) -> bool {
         let Some(&key) = event::LATEST.iter().chain(crate::status::event::LATEST).find(|&&e| e == name) else {
             return self.trusted_scoped_event(name, payload, current);
@@ -477,8 +721,11 @@ impl Mailbox {
         // its own Attachment in the inbox.
         let key = (key, scope.0);
         let mut waiting = self.trusted_latest.lock().unwrap_or_else(|e| e.into_inner());
+        if self.tx.is_closed() {
+            return false;
+        }
         let new_order = (scope.1, revision(&payload));
-        let message = || Message::Scoped { name: name.into(), payload, current: Box::new(current), _reservation: None };
+        let message = || Message::Scoped { origin: None, name: name.into(), payload, current: Box::new(current), _reservation: None };
         if let Some((older_scope, Message::Scoped { payload: older, .. })) = waiting.get(&key) {
             if (*older_scope, revision(older)) <= new_order {
                 waiting.insert(key, (scope.1, message()));
@@ -500,6 +747,9 @@ impl Mailbox {
             return self.tx.unbounded_send(Message::Event { name: name.to_owned(), payload }).is_ok();
         };
         let mut waiting = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if self.tx.is_closed() {
+            return false;
+        }
         match waiting.get_mut(latest) {
             Some(older) => {
                 if revision(older) <= revision(&payload) {
@@ -538,9 +788,19 @@ fn revision(payload: &Value) -> (Option<u64>, Option<u64>) {
 
 /// The window's end, drained by one task on its thread (lib.rs `pump`).
 pub struct Inbox {
+    queues: Queues,
     rx: mpsc::UnboundedReceiver<Message>,
     latest: Latest,
     trusted_latest: TrustedLatest,
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        self.rx.close();
+        self.queues.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.trusted_latest.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 impl Inbox {
@@ -549,30 +809,45 @@ impl Inbox {
     /// of work. None once every mailbox is gone and everything was taken.
     pub(crate) async fn next_batch(&mut self, max: usize) -> Option<Vec<Message>> {
         let first = self.rx.next().await?;
-        let mut batch = Vec::new();
-        self.take(first, &mut batch);
+        let mut batch = vec![self.take(first)];
         while batch.len() < max {
             match self.rx.next().now_or_never() {
-                Some(Some(message)) => self.take(message, &mut batch),
+                Some(Some(message)) => batch.push(self.take(message)),
                 _ => break,
             }
         }
         Some(batch)
     }
 
-    fn take(&self, message: Message, batch: &mut Vec<Message>) {
+    fn take(&self, message: Message) -> Message {
         match message {
-            Message::Latest(name) => {
-                if let Some(payload) = self.latest.lock().unwrap_or_else(|e| e.into_inner()).remove(name) {
-                    batch.push(Message::Event { name: name.to_owned(), payload });
+            Message::Ready(origin, tx) => {
+                let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+                let queue = queues.get_mut(&origin.target).expect("one token per queued target");
+                // A replacement must take a fresh turn behind its own
+                // attachment and state messages, even after a stalled UI.
+                let turn = if matches!(queue.front(), Some(Message::Scoped { origin: Some(b), .. }) if b.same_reader(&origin)) {
+                    queue.pop_front().unwrap()
+                } else {
+                    Message::Skipped
+                };
+                if let Some(Message::Scoped { origin: Some(next), .. }) = queue.front() {
+                    let _ = tx.unbounded_send(Message::Ready(next.clone(), tx.clone()));
+                } else {
+                    queues.remove(&origin.target);
                 }
+                turn
             }
+            Message::Latest(name) => self
+                .latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(name)
+                .map_or(Message::Skipped, |payload| Message::Event { name: name.to_owned(), payload }),
             Message::TrustedLatest(name) => {
-                if let Some((_, event)) = self.trusted_latest.lock().unwrap_or_else(|e| e.into_inner()).remove(&name) {
-                    batch.push(event);
-                }
+                self.trusted_latest.lock().unwrap_or_else(|e| e.into_inner()).remove(&name).map_or(Message::Skipped, |(_, event)| event)
             }
-            message => batch.push(message),
+            message => message,
         }
     }
 }
@@ -584,11 +859,20 @@ impl Inbox {
 /// session's output never does (`OutputSink`).
 pub fn mailbox() -> (Mailbox, Inbox) {
     let (tx, rx) = mpsc::unbounded();
+    let queues = Queues::default();
     let latest = Latest::default();
     let trusted_latest = TrustedLatest::default();
     (
-        Mailbox { tx, latest: latest.clone(), trusted_latest: trusted_latest.clone(), scoped: Arc::default() },
-        Inbox { rx, latest, trusted_latest },
+        Mailbox {
+            tx,
+            latest: latest.clone(),
+            trusted_latest: trusted_latest.clone(),
+            queues: queues.clone(),
+            budget: Arc::default(),
+            outputs: Arc::default(),
+            guest_outputs: Arc::default(),
+        },
+        Inbox { rx, latest, trusted_latest, queues },
     )
 }
 
@@ -597,15 +881,187 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn link(digit: char) -> Binding {
+        let id = crate::identity::EnvironmentId::try_from(digit.to_string().repeat(32)).unwrap();
+        Binding { target: Target::Docker(id), generation: 1, coordinator: None, revision: Some(1), incarnation: Some("a".repeat(32)) }
+    }
+
+    #[test]
+    fn overflow_releases_only_that_origin_before_an_undrained_reconnect() {
+        for origin in [Binding::default(), link('a')] {
+            let (mailbox, mut inbox) = mailbox();
+            let send = |b, n, bytes| mailbox.scoped_event(b, event::HELPERS, json!(n), bytes, || true);
+            assert!(send(origin.clone(), 1, 4 << 20));
+            assert!(send(link('b'), 2, 1));
+            assert!(!send(origin.clone(), 3, 1));
+            assert!(send(Binding { revision: Some(2), ..origin }, 4, 4 << 20));
+            let batch = futures::executor::block_on(inbox.next_batch(4)).unwrap();
+            assert!(
+                matches!(batch.as_slice(), [Message::Skipped, Message::Scoped { payload: a, .. }, Message::Scoped { payload: b, .. }] if a == 2 && b == 4)
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_overflows_share_one_turn_and_retirement_is_exact() {
+        let (mailbox, mut inbox) = mailbox();
+        let send = |revision, bytes| {
+            mailbox.scoped_event(Binding { revision: Some(revision), ..link('a') }, event::HELPERS, json!(revision), bytes, || true)
+        };
+        for revision in 1..=100 {
+            assert!(send(revision, 4 << 20));
+            assert!(!send(revision, 1));
+        }
+        assert!(mailbox.run_on_ui(|| {}));
+        assert!(send(101, 1));
+        assert!(send(102, 1));
+        mailbox.retire(&Binding { revision: Some(101), ..link('a') });
+        let batch = futures::executor::block_on(inbox.next_batch(4)).unwrap();
+        assert!(matches!(batch.as_slice(), [Message::Skipped, Message::Run(_), Message::Scoped { payload, .. }] if payload == 102));
+    }
+
+    #[test]
+    fn retired_turns_count_toward_the_batch_limit() {
+        let (mailbox, mut inbox) = mailbox();
+        for digit in ['a', 'b', 'c'] {
+            let origin = link(digit);
+            assert!(mailbox.scoped_event(origin.clone(), event::HELPERS, Value::Null, 1, || true));
+            mailbox.retire(&origin);
+        }
+        assert!(mailbox.run_on_ui(|| {}));
+        let batch = futures::executor::block_on(inbox.next_batch(2)).unwrap();
+        assert!(matches!(batch.as_slice(), [Message::Skipped, Message::Skipped]));
+        let batch = futures::executor::block_on(inbox.next_batch(2)).unwrap();
+        assert!(matches!(batch.as_slice(), [Message::Skipped, Message::Run(_)]));
+    }
+
+    #[test]
+    fn closing_the_inbox_releases_captured_work_and_reservations() {
+        let (mailbox, inbox) = mailbox();
+        let held = Arc::new(());
+        let captured = held.clone();
+        assert!(mailbox.scoped_event(link('a'), event::HELPERS, json!([1]), 20, move || {
+            drop(captured);
+            true
+        }));
+        let captured = held.clone();
+        assert!(mailbox.native_event((1, 1), event::CORE_STATE, Value::Null, move || {
+            drop(captured);
+            true
+        }));
+        drop(inbox);
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert!(!mailbox.scoped_event(link('b'), event::HELPERS, Value::Null, 20, || true));
+        assert!(mailbox.queues.lock().unwrap().is_empty());
+        assert!(mailbox.budget.lock().unwrap().targets.is_empty());
+    }
+
+    #[test]
+    fn a_full_link_yields_to_another_and_the_batch_stays_charged() {
+        let (mailbox, mut inbox) = mailbox();
+        let send = |origin, n| mailbox.scoped_event(origin, event::HELPERS, json!(n), 10, || true);
+        for n in 0..256 {
+            assert!(send(link('a'), n));
+        }
+        assert!(send(link('b'), 999));
+        let batch = futures::executor::block_on(inbox.next_batch(2)).unwrap();
+        assert!(matches!(&batch[0], Message::Scoped { payload, .. } if payload == 0));
+        assert!(matches!(&batch[1], Message::Scoped { payload, .. } if payload == 999));
+        assert!(!send(link('a'), 256));
+        drop(batch);
+        assert!(send(link('a'), 256));
+        assert!(send(link('b'), 1000));
+    }
+
+    #[test]
+    fn replacing_a_status_keeps_one_turn_and_charges_the_new_size() {
+        let (mailbox, mut inbox) = mailbox();
+        let send = |revision, bytes| {
+            mailbox.scoped_event(link('a'), crate::status::event::POWER_STATE, json!({"revision":revision}), bytes, || true)
+        };
+        assert!(send(2, 1));
+        assert!(send(3, 4 << 20));
+        assert!(send(1, 1));
+        let batch = futures::executor::block_on(inbox.next_batch(2)).unwrap();
+        assert!(!mailbox.scoped_event(link('a'), event::HELPERS, Value::Null, 1, || true));
+        assert!(matches!(batch.as_slice(), [Message::Scoped { payload, .. }] if payload["revision"] == 3));
+        drop(batch);
+        assert!(send(4, 4 << 20));
+    }
+
+    #[test]
+    fn aggregate_and_per_target_bytes_are_bounded_through_delivery() {
+        let (mailbox, mut inbox) = mailbox();
+        let send = |id, bytes| mailbox.scoped_event(link(id), event::HELPERS, Value::Null, bytes, || true);
+        for id in ['a', 'b', 'c', 'd'] {
+            assert!(send(id, 4 << 20));
+        }
+        assert!(!send('e', 1));
+        assert!(mailbox.scoped_event(Binding::default(), event::HELPERS, Value::Null, 4 << 20, || true));
+        let batch = futures::executor::block_on(inbox.next_batch(1)).unwrap();
+        assert!(!send('e', 1));
+        drop(batch);
+        assert!(send('e', 1));
+    }
+
+    #[test]
+    fn guest_output_has_a_shared_limit_and_never_uses_this_pc_allowance() {
+        let (mailbox, _inbox) = mailbox();
+        let held = ['a', 'b', 'c', 'd'].map(|id| mailbox.output_budget(&link(id).target).reserve(OutputBudget::BYTES).unwrap());
+        let next = mailbox.output_budget(&link('e').target);
+        assert!(next.reserve(1).is_none());
+        let native = mailbox.output_budget(&Target::ThisPc).reserve(OutputBudget::BYTES).unwrap();
+        drop(held);
+        assert!(next.reserve(OutputBudget::BYTES).is_some());
+        drop(native);
+    }
+
+    #[test]
+    fn output_is_charged_until_parsed_independently_per_link() {
+        let (mailbox, _inbox) = mailbox();
+        let held = mailbox.output_budget(&link('a').target).reserve(OutputBudget::BYTES).unwrap();
+        let a = mailbox.output_budget(&link('a').target);
+        let b = mailbox.output_budget(&link('b').target);
+        assert!(a.reserve(1).is_none());
+        assert!(b.reserve(1).is_some());
+        drop(held);
+        assert!(a.reserve(1).is_some());
+    }
+
+    #[test]
+    fn only_the_receiving_attachment_can_take_an_event() {
+        let host: Arc<dyn Host> = crate::demo::FakeHost::new();
+        let origin = host.binding();
+        assert!(Attachment::for_event(&host, Some(&origin)).is_some());
+        for stale in [
+            Binding { target: link('a').target, ..origin.clone() },
+            Binding { generation: 1, ..origin.clone() },
+            Binding { coordinator: Some(("c".repeat(32), 1)), ..origin.clone() },
+            Binding { incarnation: Some("b".repeat(32)), ..origin.clone() },
+            Binding { revision: Some(2), ..origin.clone() },
+        ] {
+            assert!(Attachment::for_event(&host, Some(&stale)).is_none());
+        }
+    }
+
     fn events(batch: Vec<Message>) -> Vec<(String, Value)> {
         batch
             .into_iter()
             .map(|m| match m {
                 Message::Event { name, payload } => (name, payload),
-                Message::Latest(_) | Message::TrustedLatest(_) => panic!("a note is never handed out"),
+                Message::Skipped | Message::Ready(..) | Message::Latest(_) | Message::TrustedLatest(_) => {
+                    panic!("a note is never handed out")
+                }
                 Message::Run(_) => ("run".into(), Value::Null),
                 Message::Request(_) => ("request".into(), Value::Null),
-                Message::Scoped { .. } | Message::Attachment(_) => panic!("not an ordinary event"),
+                Message::Toast(..)
+                | Message::Scoped { .. }
+                | Message::Attachment(..)
+                | Message::Removed(_)
+                | Message::Registry(_)
+                | Message::Local(..) => {
+                    panic!("not an ordinary event")
+                }
             })
             .collect()
     }

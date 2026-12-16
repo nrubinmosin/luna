@@ -187,6 +187,16 @@ fn fixture_reply(provider: Provider, args: &[String], cwd: &Path, prompt: &str) 
         }
         return interactive::Config::load(provider, args)?.guard_fixture(provider, true, cwd, fixture);
     }
+    #[cfg(target_os = "linux")]
+    if prompt.lines().any(|line| line.trim() == "acceptance-library-edit") {
+        use std::io::Write as _;
+        if !cwd.ends_with("library/skills/acceptance-review") {
+            return Err("unexpected fake fixture directory".into());
+        }
+        let dir = crate::held::Dir::open_itself(cwd)?;
+        let mut file = dir.create_new("edited.txt", true)?;
+        file.write_all(b"guest helper edit")?;
+    }
     let _ = (provider, args, cwd, prompt);
     Ok(ANSWER.into())
 }

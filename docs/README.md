@@ -20,7 +20,7 @@
 - [Updates](user-guide/updates.md): Luna and the CLIs
 - [Settings](user-guide/settings.md): what each page holds and where it went
 - [Docker environments](user-guide/settings.md#environments): choosing a
-  target, updates, and [the Docker guard](user-guide/settings.md#docker-commands-in-an-environment)
+  target, updates, and [Docker approvals](user-guide/settings.md#docker-commands-in-an-environment)
 
 ## Architecture
 
@@ -40,6 +40,8 @@
 - [Desktop services](architecture/desktop-services.md): the tray,
   notifications, single instance, pickers, clipboard, window state, updater,
   installer and macOS bundle
+- [Docker environments](architecture/docker-environments.md) and the
+  [Docker API proxy](architecture/docker-proxy.md)
 - [The native window](architecture/native-window.md): the GPUI window crate, its
   host, models, theme and font, and the screenshot harness
 - [CLI compatibility notes](cli-compatibility.md): observed Claude Code and Codex
@@ -86,7 +88,8 @@
 | [0035](adr/0035-slices-squashed-waves-merged.md) | Squash a slice into one commit; merge waves and releases | Accepted |
 | [0036](adr/0036-gruvbox-aqua-look.md) | Paint the window in Gruvbox with glossy, rounded chrome and event-driven motion | Accepted |
 | [0038](adr/0038-edit-cli-account-settings-in-luna.md) | Edit CLI account settings in Luna | Accepted |
-| [0039](adr/0039-docker-environments.md) | Run sessions in Docker environments, each with a Luna core inside | Proposed |
+| [0039](adr/0039-docker-environments.md) | Run sessions in Docker environments, each with a Luna core inside | Proposed, amended by 0040 |
+| [0040](adr/0040-one-window-for-all-targets.md) | Connect one window to This PC and all running environments | Proposed |
 
 New decisions start from the [template](adr/0000-template.md).
 

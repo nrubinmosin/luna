@@ -2,6 +2,8 @@
 //! the host what the page's does, by the same command and arguments, and
 //! shows what the host answers.
 
+mod accounts_targets;
+
 use super::{Open, Panel, cmd, demo};
 use crate::accounts::AccountsPanel;
 use crate::demo::FakeHost;
@@ -822,6 +824,19 @@ fn the_library_editor_is_still_while_left_alone(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn settings_delivery_changes_while_open_without_polling_docker(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |_| {});
+    let settings = f.settings();
+    let calls = f.calls(cmd::ENVIRONMENT_LIST);
+    for status in ["Settings pending", "Settings applied"] {
+        assert!(f.mailbox.event(crate::event::ENVIRONMENT_DELIVERY, serde_json::json!({"id":"work","summary":status})));
+        f.cx.run_until_parked();
+        settings.read_with(f.cx, |v, _| assert_eq!(v.delivered("work"), Some(status)));
+    }
+    assert_eq!(f.calls(cmd::ENVIRONMENT_LIST), calls);
+}
+
+#[gpui::test]
 fn frosted_title_bar_writes_the_preference_and_requests_only_changed_heights(cx: &mut TestAppContext) {
     let mut f = open_as(cx, |host| host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst));
     let settings = f.settings();
@@ -1463,6 +1478,7 @@ fn accounts_root_change_waits_for_mutations_and_clears_stale_state(cx: &mut Test
     let field = panel.read_with(f.cx, |p, _| p.rename_field()).unwrap();
     field.update_in(f.cx, |s, w, cx| s.set_value("office", w, cx));
     panel.update(f.cx, |v, cx| v.commit_rename(cx));
+    f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::RENAME_ACCOUNT)[0]["id"], identity.id);
     change(&mut f);
     assert!(f.calls(cmd::SET_ACCOUNTS_ROOT).is_empty());
@@ -2036,6 +2052,85 @@ fn an_answer_from_before_the_account_was_made_again_is_not_shown(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn closing_a_guest_login_after_rebinding_during_start_kills_the_session(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut f = open_as(cx, |host| {
+        *host.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+        *host.coordinator.lock().unwrap() = Some(("a".repeat(32), 1));
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        host.defer(crate::cmd::ENSURE_CLAUDE_SESSION);
+    });
+    let a = f.accounts();
+    let work = account_of(&mut f, &a, 0);
+    a.update_in(f.cx, |v, window, cx| v.sign_in(work, window, cx));
+    f.cx.run_until_parked();
+    *f.host.coordinator.lock().unwrap() = Some(("b".repeat(32), 1));
+    let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 1 };
+    f.mailbox.local(f.host.binding().target, crate::event::CORE_STATE, serde_json::to_value(up).unwrap());
+    f.cx.run_until_parked();
+    assert!(f.host.resolve_newest(crate::cmd::ENSURE_CLAUDE_SESSION, Ok(crate::demo::attached("", 1))));
+    f.cx.run_until_parked();
+    a.update_in(f.cx, |v, window, cx| assert!(!v.may_close(window, cx)));
+    f.cx.run_until_parked();
+    assert!(f.calls(crate::cmd::KILL_SESSION).is_empty());
+    assert!(f.host.resolve(crate::cmd::ENSURE_CLAUDE_SESSION, Err(crate::host::Attachment::CHANGED.into())));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(crate::cmd::KILL_SESSION), vec![json!({"id":"login:claude:work"})]);
+}
+
+fn close_before_reconcile(cx: &mut TestAppContext, replaying: bool) {
+    use crate::Host;
+    let mut f = open_as(cx, |host| {
+        *host.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+        *host.coordinator.lock().unwrap() = Some(("a".repeat(32), 1));
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        host.defer(crate::cmd::KILL_SESSION);
+        if replaying {
+            host.answer(crate::cmd::ENSURE_CLAUDE_SESSION, crate::demo::attached("backlog", 1));
+            host.defer(crate::cmd::SESSION_MODES);
+        } else {
+            host.defer(crate::cmd::ENSURE_CLAUDE_SESSION);
+        }
+    });
+    let a = f.accounts();
+    let work = account_of(&mut f, &a, 0);
+    a.update_in(f.cx, |v, window, cx| v.sign_in(work, window, cx));
+    f.cx.run_until_parked();
+    // A view may still hold both entities until after the next frame.
+    let _window = a.read_with(f.cx, |v, _| v.login().unwrap());
+    let pane = f.view.read_with(f.cx, |v, cx| v.models().panes_of("login:claude:work", cx).pop().unwrap());
+    assert_eq!(f.calls(crate::cmd::SESSION_MODES).len(), usize::from(replaying));
+    *f.host.coordinator.lock().unwrap() = Some(("b".repeat(32), 1));
+    a.update_in(f.cx, |v, window, cx| assert!(!v.may_close(window, cx)));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(crate::cmd::KILL_SESSION).len(), usize::from(replaying));
+    let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 1 };
+    f.mailbox.local(f.host.binding().target, crate::event::CORE_STATE, serde_json::to_value(up).unwrap());
+    f.cx.run_until_parked();
+    if replaying {
+        assert!(f.host.resolve(crate::cmd::SESSION_MODES, Err(crate::host::Attachment::CHANGED.into())));
+    } else {
+        assert!(f.host.resolve(crate::cmd::ENSURE_CLAUDE_SESSION, Ok(crate::demo::attached("", 1))));
+    }
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(crate::cmd::KILL_SESSION), vec![json!({"id":"login:claude:work"})]);
+    assert!(f.host.resolve(crate::cmd::KILL_SESSION, Ok(Value::Null)));
+    f.cx.run_until_parked();
+    assert_eq!(pane.read_with(f.cx, |p, _| p.phase()), crate::term::Phase::Closing);
+    assert_eq!(f.calls(crate::cmd::ENSURE_CLAUDE_SESSION).len(), 1);
+}
+
+#[gpui::test]
+fn closing_a_guest_login_during_ensure_seals_the_pane_before_reconcile(cx: &mut TestAppContext) {
+    close_before_reconcile(cx, false);
+}
+
+#[gpui::test]
+fn closing_a_guest_login_during_replay_cannot_restart_it_after_kill(cx: &mut TestAppContext) {
+    close_before_reconcile(cx, true);
+}
+
+#[gpui::test]
 fn a_login_that_failed_stays_for_its_words_and_closing_a_live_one_ends_it(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let a = f.accounts();
@@ -2176,4 +2271,33 @@ fn another_panel_taking_the_place_ends_a_login_still_running(cx: &mut TestAppCon
     f.show(Panel::Library);
     f.cx.run_until_parked();
     assert_eq!(f.calls(crate::cmd::KILL_SESSION), vec![json!({ "id": "login:claude:work" })]);
+}
+
+#[gpui::test]
+fn library_review_decides_only_the_shown_edit_after_a_window_action(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        host.answer(cmd::ENVIRONMENT_LIST, json!({}));
+        host.answer(cmd::LIBRARY_INBOX, json!([]));
+        host.answer(cmd::LIBRARY_REVIEW, json!([]));
+    });
+    let lib = f.library();
+    f.host.answer(
+        cmd::LIBRARY_INBOX,
+        json!([{
+            "id":"a","target":"work","item":"skills/one","view":"the-shown-version","diff":"+ changed",
+            "request":"session-1 requested Accept","conflict":true
+        }]),
+    );
+    assert!(f.mailbox.event(crate::event::LIBRARY_INCOMING, json!({"request":"session-1"})));
+    f.cx.run_until_parked();
+    assert!(f.calls(cmd::LIBRARY_REVIEW).is_empty());
+    lib.update(f.cx, |v, cx| {
+        assert!(!v.drive_accept("skills/one", cx));
+        v.show_incoming(cx);
+        assert!(!v.drive_accept("skills/two", cx));
+        assert!(v.drive_accept("skills/one", cx));
+        assert!(!v.drive_accept("skills/one", cx));
+    });
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::LIBRARY_REVIEW), vec![json!({"id":"a","view":"the-shown-version","accept":true})]);
 }

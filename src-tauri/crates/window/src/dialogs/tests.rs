@@ -167,9 +167,8 @@ fn lifecycle_ignores_a_status_read_from_before_start(cx: &mut TestAppContext) {
     assert_eq!(d.calls(cmd::ENVIRONMENT_STOP).len(), 1);
 }
 
-#[gpui::test]
 #[cfg(debug_assertions)]
-fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut TestAppContext) {
+fn removable_environment(cx: &mut TestAppContext) -> D<'_> {
     use crate::panels::{self, cmd};
     let mut d = open_as(cx, |host| {
         panels::demo::answer_all(host);
@@ -183,6 +182,14 @@ fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut Te
     });
     d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
     d.settle();
+    d
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let mut d = removable_environment(cx);
     for cancel in ["escape", "cancel", "confirm"] {
         d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
         d.settle();
@@ -190,6 +197,10 @@ fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut Te
         d.cx.dispatch_action(super::Confirm);
         d.settle();
         assert!(d.calls(cmd::ENVIRONMENT_REMOVE).is_empty());
+        if cancel == "cancel" {
+            d.click("environment-discard");
+            assert!(d.calls(cmd::ENVIRONMENT_REMOVE).is_empty());
+        }
         match cancel {
             "escape" => d.cx.dispatch_action(super::Close),
             "cancel" => d.click("environment-cancel"),
@@ -202,6 +213,38 @@ fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut Te
         d.calls(cmd::ENVIRONMENT_REMOVE),
         vec![json!({"id":"env","expectedRevision":3,"confirmedVolume":"work-luna","fingerprint":"shown"})]
     );
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn lifecycle_discard_requires_an_explicit_choice_in_remove(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let mut d = removable_environment(cx);
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
+    d.settle();
+    d.click("environment-discard");
+    assert!(d.calls(cmd::ENVIRONMENT_REMOVE).is_empty());
+    d.click("environment-confirm");
+    assert_eq!(
+        d.calls(cmd::ENVIRONMENT_REMOVE),
+        vec![json!({"id":"env","expectedRevision":3,"confirmedVolume":"work-luna","fingerprint":"shown","discardLibrary":true})]
+    );
+}
+
+#[gpui::test]
+fn probe_denies_the_displayed_session_once(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));
+    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
+    d.settle();
+    d.drive("guard-deny", "another-session");
+    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
+    d.drive("guard-deny", "c-parser");
+    d.drive("guard-deny", "c-parser");
+    let calls = d.calls(cmd::DOCKER_GUARD_ANSWER);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["session"], "c-parser");
+    assert_eq!(calls[0]["command"], "docker stop shared-db");
+    assert_eq!(calls[0]["allow"], false);
 }
 
 #[gpui::test]
@@ -220,6 +263,91 @@ fn docker_approval_needs_an_explicit_click_for_the_displayed_command(cx: &mut Te
     assert_eq!(called[0]["command"], "docker stop shared-db");
     assert_eq!(called[0]["session"], "c-parser");
     assert_eq!(called[0]["allow"], true);
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn guard_answers_with_colliding_ids_use_the_named_origin_even_after_focus_changes(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+    guest.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null);
+    d.mailbox.attachment(1, "work".into(), guest.clone());
+    d.settle();
+    let ask = serde_json::to_value(super::docker_guard::sample()).unwrap();
+    d.mailbox.scoped_event(guest.binding(), crate::event::DOCKER_GUARD_ASK, ask.clone(), 64, || true);
+    d.settle();
+    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, ask);
+    d.settle();
+    let Some(Dialog::DockerGuard(question)) = d.dialog() else { panic!("missing guest question") };
+    assert_eq!(question.read_with(d.cx, |q, cx| q.target(cx)), "work");
+    d.click("docker-guard-allow");
+    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
+    d.click("docker-guard-dismiss");
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
+    d.settle();
+    let Some(Dialog::DockerGuard(question)) = d.dialog() else { panic!("missing native question") };
+    assert_eq!(question.read_with(d.cx, |q, cx| q.target(cx)), "This PC");
+    d.click("docker-guard-deny");
+    let calls = guest.calls_of(cmd::DOCKER_GUARD_ANSWER);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["allow"], true);
+    assert_eq!(d.calls(cmd::DOCKER_GUARD_ANSWER).len(), 1);
+    assert_eq!(d.calls(cmd::DOCKER_GUARD_ANSWER)[0]["allow"], false);
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_queued_guard_question_does_not_take_the_link_at_display_time(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.reconnect(1));
+    d.new_chat();
+    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
+    d.settle();
+    d.host.reconnect(2);
+    d.escape();
+    assert_eq!(d.name(), None);
+    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn changing_boards_keeps_open_dialogs_and_reserves_questions_per_target(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open(cx);
+    d.new_chat();
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+    d.mailbox.attachment(1, "guest".into(), guest.clone());
+    d.settle();
+    let ask = serde_json::to_value(super::docker_guard::sample()).unwrap();
+    for _ in 0..33 {
+        d.mailbox.scoped_event(guest.binding(), crate::event::DOCKER_GUARD_ASK, ask.clone(), 64, || true);
+    }
+    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, ask);
+    d.settle();
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
+    d.settle();
+    assert_eq!(d.name(), Some("new-chat"));
+    assert_eq!(d.view.read_with(d.cx, |v, cx| v.dialogs.read(cx).docker_asks.len()), 33);
+    d.escape();
+    assert_eq!(d.name(), Some("docker-guard"));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_guard_answer_cannot_follow_a_reconnect(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.reconnect(1));
+    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
+    d.settle();
+    assert_eq!(d.name(), Some("docker-guard"));
+    d.host.reconnect(2);
+    d.click("docker-guard-allow");
+    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
 }
 
 #[gpui::test]
@@ -276,7 +404,7 @@ fn create_makes_the_chat_through_the_one_path_and_remembers_where(cx: &mut TestA
     // The check at creation names the flag the CLI is given.
     assert_eq!(d.calls(cmd::CHAT_FOLDER_CHECK).last(), Some(&json!({ "folder": "C:\\work\\parser", "worktree": true })));
     // Seated where it will be seen, and the folder and account kept.
-    assert!(state.shown().contains(&chat.id));
+    assert!(state.shown().contains(&chat.id.clone().into()));
     assert_eq!(state.new_chat.last_folder.as_deref(), Some("C:\\work\\parser"));
     // No trust was written: it was never asked for.
     assert!(d.calls(cmd::CLAUDE_TRUST_FOLDER).is_empty());
@@ -1053,6 +1181,119 @@ fn a_quick_chat_in_git_takes_the_saved_worktree_start(cx: &mut TestAppContext) {
     assert_eq!(last_check["worktree"], json!(true));
 }
 
+#[gpui::test]
+fn quick_fallback_keeps_the_catalog_that_checked_trust(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |host| host.defer(cmd::CLAUDE_FOLDER_TRUSTED));
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+    guest.answer(crate::cmd::LIST_ACCOUNTS, json!([]));
+    d.mailbox.attachment(1, "guest".into(), guest.clone());
+    d.settle();
+    d.cx.dispatch_action(crate::keys::QuickChat);
+    d.settle();
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
+    d.settle();
+    assert_eq!(d.state().focus_target(), Some(guest.binding().target));
+    assert!(d.host.resolve(cmd::CLAUDE_FOLDER_TRUSTED, Ok(json!(false))));
+    d.settle();
+    let Some(Dialog::NewChat(dialog)) = d.dialog() else { panic!("no fallback") };
+    assert!(dialog.read_with(d.cx, |v, cx| !v.accounts(cx).is_empty()));
+    assert!(guest.calls_of(cmd::CLAUDE_FOLDER_TRUSTED).is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_guest_creation_waits_for_a_readable_board_and_selects_only_one_row(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |h| h.defer(crate::cmd::WINDOW_STATE));
+    d.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(960.)));
+    let guest = FakeHost::new();
+    demo::answer_all(&guest);
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+    let mut saved = crate::demo::chats_state(1, true);
+    saved.folders[0].id = "test".into();
+    saved.folders[0].path = "/work/site".into();
+    guest.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&saved));
+    guest.answer(crate::cmd::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":1}));
+    guest.answer(crate::cmd::LIST_ACCOUNTS, crate::demo::accounts());
+    d.mailbox.attachment(1, "work".into(), guest.clone());
+    d.settle();
+    d.click("env-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-folder-test-new");
+    let Some(Dialog::NewChat(dialog)) = d.dialog() else { panic!("missing guest dialog") };
+    assert!(dialog.read_with(d.cx, |v, _| !v.can_create() && v.list_wait.as_deref().unwrap().contains("shared board")));
+    assert!(d.host.resolve(crate::cmd::WINDOW_STATE, Ok(json!({"readError":"in use"}))));
+    d.settle();
+    d.cx.dispatch_action(super::Confirm);
+    d.settle();
+    assert!(dialog.read_with(d.cx, |v, _| !v.can_create() && v.list_wait.as_deref().unwrap().contains("Retry")));
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    assert_eq!(models.workspace.read_with(d.cx, |ws, _| chat_ids(&ws.state)), chat_ids(&saved));
+    d.models.workspace.update(d.cx, |w, cx| w.retry("read", cx));
+    d.settle();
+    assert!(d.host.resolve(crate::cmd::WINDOW_STATE, Ok(crate::demo::kept(&crate::demo::chats_state(1, true)))));
+    d.settle();
+    d.click("newchat-create");
+    assert_eq!(d.name(), None);
+    let state = d.state();
+    let place = state.home_chat().expect("new guest pane");
+    assert_eq!(place.target(), guest.binding().target);
+    assert!(saved.find(place.id()).is_none());
+    assert!(models.workspace.read_with(d.cx, |ws, _| ws.state.find(place.id()).is_some()));
+    assert!(!d.drawn("row-delete-c-parser"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_folder_actions_stay_with_their_group_and_wait_for_its_link(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open(cx);
+    d.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(960.)));
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+    let mut saved = crate::demo::chats_state(1, true);
+    saved.folders[0].id = "test".into();
+    saved.folders[0].path = "/work/site".into();
+    guest.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&saved));
+    guest.answer(crate::cmd::CORE_STATE, json!({"state":"down","revision":1,"error":"relay ended"}));
+    guest.answer(crate::cmd::LIST_ACCOUNTS, json!([]));
+    d.mailbox.attachment(1, "work".into(), guest.clone());
+    d.settle();
+    let plus = "env-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-folder-test-new";
+    d.click(plus);
+    assert_eq!(d.name(), None);
+    d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":2}));
+    d.settle();
+    d.click(plus);
+    let Some(Dialog::NewChat(dialog)) = d.dialog() else { panic!("missing folder dialog") };
+    assert_eq!(d.state().focus_target(), Some(crate::identity::Target::ThisPc));
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
+    assert!(dialog.read_with(d.cx, |v, cx| v.accounts(cx).is_empty()));
+}
+
+#[gpui::test]
+fn saved_guest_focus_without_models_blocks_both_new_chat_commands(cx: &mut TestAppContext) {
+    let mut saved = crate::demo::chats_state(1, true);
+    let target = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+    saved.boards[0].slots[0][0] = Some(crate::state::Place::new(&target, "c-parser"));
+    let mut d = open_as(cx, |host| host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&saved)));
+    assert_eq!(d.state().focus_target(), Some(target));
+    #[cfg(debug_assertions)]
+    assert!(d.drawn("target-unavailable"));
+    d.cx.dispatch_action(crate::keys::NewChat);
+    d.settle();
+    assert_eq!(d.name(), None);
+    d.cx.dispatch_action(crate::keys::QuickChat);
+    d.settle();
+    assert_eq!(d.name(), None);
+    assert!(d.calls(cmd::CLAUDE_FOLDER_TRUSTED).is_empty());
+    assert_eq!(chat_ids(&d.state()), chat_ids(&saved));
+}
+
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn the_quick_chat_leaves_trust_to_the_dialog(cx: &mut TestAppContext) {
@@ -1302,6 +1543,280 @@ fn a_peeks_delete_asks_and_cancel_gives_the_peek_back_its_keyboard(cx: &mut Test
     assert!(d.state().find("c-notes").is_none());
 }
 
+#[gpui::test]
+fn closing_before_a_fresh_receipt_cancels_the_start(cx: &mut TestAppContext) {
+    use crate::panels::cmd::{ENVIRONMENT_LIST, ENVIRONMENT_START};
+    let mut d = open(cx);
+    let (_, guest, rows) = stopped_target(&mut d);
+    d.host.defer(ENVIRONMENT_LIST);
+    d.new_chat();
+    d.drive("newchat", "target work");
+    assert!(guest.workspace.read_with(d.cx, |w, _| w.frozen()));
+    d.escape();
+    assert!(d.host.resolve(ENVIRONMENT_LIST, Ok(rows)));
+    d.settle();
+    assert!(d.calls(ENVIRONMENT_START).is_empty());
+    assert!(guest.workspace.read_with(d.cx, |w, _| !w.frozen()));
+}
+
+fn chat_target(d: &mut D<'_>, stopped: bool) -> (Arc<FakeHost>, Models) {
+    use crate::Host;
+    let guest = FakeHost::new();
+    demo::answer_all(&guest);
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+    let mut saved = crate::demo::chats_state(1, true);
+    saved.folders[0].path = "/work/site".into();
+    saved.new_chat.last_folder = Some("/work/site".into());
+    guest.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&saved));
+    let state =
+        if stopped { json!({"state":"stopped","revision":1}) } else { json!({"state":"up","core":crate::demo::core(),"revision":1}) };
+    guest.answer(crate::cmd::CORE_STATE, state);
+    guest.answer(
+        crate::cmd::LIST_ACCOUNTS,
+        json!([
+            {"provider":"claude","name":"work","path":"/accounts/work"},
+            {"provider":"codex","name":"personal","path":"/accounts/personal"}
+        ]),
+    );
+    guest.answer(crate::cmd::ENSURE_CLAUDE_SESSION, crate::demo::attached("", 1));
+    d.mailbox.attachment(1, "work".into(), guest.clone());
+    d.settle();
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    (guest, models)
+}
+
+#[gpui::test]
+fn quick_chat_uses_the_focused_copy_of_a_colliding_id_and_remembers_its_target(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open(cx);
+    let (guest, models) = chat_target(&mut d, false);
+    let native_ids = chat_ids(&d.state());
+    let original = models.workspace.read_with(d.cx, |w, _| chat_ids(&w.state));
+    assert!(native_ids.contains(&"c-parser".into()) && original.contains(&"c-parser".into()));
+    d.cx.update(|window, cx| crate::focus_target(models.clone(), Some("c-parser"), window, cx));
+    d.settle();
+    let dialog = d.new_chat();
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
+    d.escape();
+    d.cx.dispatch_action(crate::keys::QuickChat);
+    d.settle();
+    assert_eq!(d.name(), None);
+    let state = d.state();
+    assert_eq!(chat_ids(&state), native_ids);
+    assert_eq!(state.home_chat().unwrap().target(), guest.binding().target);
+    assert!(models.workspace.read_with(d.cx, |w, _| w.state.chats().count() == original.len() + 1));
+    assert!(d.calls(cmd::CLAUDE_FOLDER_TRUSTED).is_empty());
+    assert!(guest.calls_of(cmd::CLAUDE_FOLDER_TRUSTED).iter().any(|a| a["accountPath"] == "/accounts/work" && a["folder"] == "/work/site"));
+    d.models.workspace.update(d.cx, |w, cx| w.set_board(1, cx));
+    d.settle();
+    assert!(d.state().home_chat().is_none());
+    let next = d.new_chat();
+    assert_eq!(next.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
+    d.escape();
+    d.cx.update(|window, cx| crate::focus_target(d.models.clone(), Some("c-parser"), window, cx));
+    d.settle();
+    let next = d.new_chat();
+    assert_eq!(next.read_with(d.cx, |v, _| v.folder.clone()), "C:\\work\\parser");
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn changing_target_discards_consent_models_and_late_answers_even_on_a_round_trip(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |h| h.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false)));
+    let (guest, models) = chat_target(&mut d, false);
+    guest.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false));
+    let first = d.new_chat();
+    d.drive("newchat", "trust");
+    d.drive("newchat", "model Haiku");
+    assert!(first.read_with(d.cx, |v, _| !v.claude.touched.is_empty()));
+    d.click("newchat-target-1");
+    let Some(Dialog::NewChat(second)) = d.dialog() else { panic!() };
+    assert_ne!(first, second);
+    assert!(!first.read_with(d.cx, |v, _| v.can_create()));
+    assert!(second.read_with(d.cx, |v, _| v.folder == "/work/site"
+        && v.claude.touched.is_empty()
+        && v.account.as_ref().unwrap().path == "/accounts/work"));
+    guest.defer(cmd::CODEX_FOLDER_TRUSTED);
+    d.drive("newchat", "account 2");
+    d.drive("newchat", "target This PC");
+    let Some(Dialog::NewChat(back)) = d.dialog() else { panic!() };
+    assert_ne!(back, first);
+    assert!(guest.resolve(cmd::CODEX_FOLDER_TRUSTED, Ok(json!({"trusted":true,"project":null}))));
+    d.settle();
+    assert!(
+        back.read_with(d.cx, |v, _| v.claude.touched.is_empty() && v.account.as_ref().unwrap().path == "C:\\accounts\\anthropic\\work")
+    );
+    d.drive("newchat", "create");
+    assert_eq!(d.name(), None);
+    assert!(d.calls(cmd::CLAUDE_TRUST_FOLDER).is_empty());
+    assert!(guest.calls_of(cmd::CLAUDE_TRUST_FOLDER).is_empty());
+    assert!(models.workspace.read_with(d.cx, |w, _| w.state.chats().count() == crate::demo::chats_state(1, true).chats().count()));
+}
+
+fn stopped_target(d: &mut D<'_>) -> (Arc<FakeHost>, Models, Value) {
+    use crate::panels::cmd;
+    let (guest, models) = chat_target(d, true);
+    let rows = json!({"revision":7,"available":true,"canCreate":true,"environments":[{"id":"b".repeat(32),"name":"work","fingerprint":"fp","status":"Stopped","containerId":"container"}]});
+    d.host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
+    d.host.defer(cmd::ENVIRONMENT_START);
+    (guest, models, rows)
+}
+
+#[gpui::test]
+fn rebuilding_for_the_same_target_preserves_only_its_opening_folder(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open(cx);
+    let (guest, models) = chat_target(&mut d, false);
+    d.cx.update(|window, cx| super::new_chat_for(models, Some("/work/explicit".into()), window, cx));
+    d.settle();
+    d.drive("newchat", "model Haiku");
+    let Some(Dialog::NewChat(first)) = d.dialog() else { panic!() };
+    assert!(first.read_with(d.cx, |v, _| !v.claude.touched.is_empty()));
+    guest.reconnect(2);
+    d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":2}));
+    d.settle();
+    let Some(Dialog::NewChat(rebuilt)) = d.dialog() else { panic!() };
+    assert_ne!(rebuilt, first);
+    assert!(rebuilt.read_with(d.cx, |v, _| v.folder == "/work/explicit" && v.claude.touched.is_empty()));
+    d.drive("newchat", "target This PC");
+    let Some(Dialog::NewChat(native)) = d.dialog() else { panic!() };
+    assert_eq!(native.read_with(d.cx, |v, _| v.folder.clone()), "C:\\work\\parser");
+}
+
+#[gpui::test]
+fn offline_quick_chat_opens_the_focused_target_without_starting_it(cx: &mut TestAppContext) {
+    use crate::{Host, panels::cmd::ENVIRONMENT_START};
+    let mut d = open(cx);
+    let (guest, models, _) = stopped_target(&mut d);
+    d.cx.update(|window, cx| crate::focus_target(models, Some("c-parser"), window, cx));
+    d.settle();
+    for state in ["stopped", "down"] {
+        d.mailbox.local(
+            guest.binding().target,
+            crate::event::CORE_STATE,
+            json!({"state":state,"revision":if state=="stopped" {2} else {3}}),
+        );
+        d.settle();
+        d.cx.dispatch_action(crate::keys::QuickChat);
+        d.settle();
+        let Some(Dialog::NewChat(v)) = d.dialog() else { panic!("missing fallback for {state}") };
+        assert!(v.read_with(d.cx, |v, cx| v.target_description(cx) == "work Offline" && !v.can_create()));
+        d.escape();
+    }
+    assert!(d.calls(ENVIRONMENT_START).is_empty());
+    assert!(d.calls(cmd::CLAUDE_FOLDER_TRUSTED).is_empty());
+    assert!(guest.calls_of(cmd::CLAUDE_FOLDER_TRUSTED).is_empty());
+}
+
+#[gpui::test]
+fn a_lone_connecting_desktop_does_not_offer_another_target(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    d.mailbox.local(crate::identity::Target::ThisPc, crate::event::CORE_STATE, json!({"state":"starting","revision":2}));
+    d.settle();
+    let v = d.new_chat();
+    assert_eq!(v.read_with(d.cx, |v, cx| v.connection_hint("This PC", cx)), "Waiting for This PC to connect…");
+}
+
+#[gpui::test]
+fn new_chat_shares_the_sidebar_start_and_recovers_after_a_failed_reply(cx: &mut TestAppContext) {
+    use crate::{Host, panels::cmd::ENVIRONMENT_START};
+    let mut d = open(cx);
+    let (guest, models, _) = stopped_target(&mut d);
+    let start = crate::sidebar::Sidebar::start_click(models);
+    d.cx.update(|window, cx| start(window, cx));
+    d.settle();
+    d.new_chat();
+    d.drive("newchat", "target work");
+    let Some(Dialog::NewChat(v)) = d.dialog() else { panic!() };
+    assert_eq!(v.read_with(d.cx, |v, cx| v.target_description(cx)), "work Starting");
+    assert_eq!(d.calls(ENVIRONMENT_START).len(), 1);
+    assert!(d.host.resolve(ENVIRONMENT_START, Err("no reply".into())));
+    d.settle();
+    assert!(v.read_with(d.cx, |v, cx| v.target_description(cx).contains("no reply")));
+    d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":2}));
+    d.settle();
+    let Some(Dialog::NewChat(ready)) = d.dialog() else { panic!() };
+    assert!(ready.read_with(d.cx, |v, cx| v.can_create() && v.target_description(cx) == "work Ready"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_shows_start_from_settings_even_when_the_panel_closes(cx: &mut TestAppContext) {
+    use crate::{
+        Host,
+        panels::{cmd::ENVIRONMENT_START, drive},
+    };
+    let mut d = open(cx);
+    d.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(960.)));
+    let (guest, models, rows) = stopped_target(&mut d);
+    d.cx.update(|window, cx| crate::focus_target(models, Some("c-parser"), window, cx));
+    d.settle();
+    let pending = "env-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-group-starting";
+    for (verb, rest) in [("panel", "settings"), ("environment", "start work"), ("panel", "close")] {
+        d.cx.update(|window, cx| assert!(drive(verb, rest, window, cx)));
+        d.settle();
+    }
+    assert_eq!(d.calls(ENVIRONMENT_START).len(), 1);
+    assert!(guest.calls_of(ENVIRONMENT_START).is_empty());
+    assert!(d.drawn(pending));
+    assert!(d.host.resolve(ENVIRONMENT_START, Ok(rows)));
+    d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":2}));
+    d.settle();
+    assert!(!d.drawn(pending));
+}
+
+#[gpui::test]
+fn start_from_new_chat_waits_for_both_coordinator_and_attachment(cx: &mut TestAppContext) {
+    use crate::{Host, panels::cmd::ENVIRONMENT_START};
+    let mut d = open(cx);
+    let (guest, models, rows) = stopped_target(&mut d);
+    let original = models.workspace.read_with(d.cx, |w, _| chat_ids(&w.state));
+    d.cx.update(|window, cx| crate::focus_target(models.clone(), Some("c-parser"), window, cx));
+    d.settle();
+    let dialog = d.new_chat();
+    assert!(!dialog.read_with(d.cx, |v, _| v.can_create()));
+    assert!(d.calls(ENVIRONMENT_START).is_empty());
+    d.drive("newchat", "target work");
+    #[cfg(debug_assertions)]
+    assert!(d.drawn("env-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-group-starting"));
+    assert_eq!(d.calls(ENVIRONMENT_START), [json!({"id":"b".repeat(32),"expectedRevision":7,"fingerprint":"fp"})]);
+    assert!(guest.calls_of(ENVIRONMENT_START).is_empty());
+    assert!(d.host.resolve(ENVIRONMENT_START, Ok(rows)));
+    d.settle();
+    d.drive("newchat", "create");
+    assert!(guest.calls_of(cmd::CLAUDE_FOLDER_TRUSTED).is_empty());
+    guest.reconnect(2);
+    d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":2}));
+    d.settle();
+    d.drive("newchat", "create");
+    assert_eq!(d.name(), None);
+    assert_eq!(d.state().home_chat().unwrap().target(), guest.binding().target);
+    assert!(models.workspace.read_with(d.cx, |w, _| w.state.chats().count() == original.len() + 1));
+}
+
+#[gpui::test]
+fn failed_and_canceled_start_never_create_or_reopen_a_chat(cx: &mut TestAppContext) {
+    use crate::{Host, panels::cmd::ENVIRONMENT_START};
+    let mut d = open(cx);
+    let (guest, models, rows) = stopped_target(&mut d);
+    let original = models.workspace.read_with(d.cx, |w, _| chat_ids(&w.state));
+    d.new_chat();
+    d.drive("newchat", "target work");
+    assert!(d.host.resolve(ENVIRONMENT_START, Err("no engine".into())));
+    d.settle();
+    let Some(Dialog::NewChat(v)) = d.dialog() else { panic!() };
+    assert!(v.read_with(d.cx, |v, cx| !v.can_create() && v.target_description(cx).contains("no engine")));
+    d.drive("newchat", "target work");
+    d.escape();
+    assert!(d.host.resolve(ENVIRONMENT_START, Ok(rows)));
+    d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":2}));
+    d.settle();
+    assert_eq!(d.name(), None);
+    assert!(models.workspace.read_with(d.cx, |w, _| !w.frozen() && chat_ids(&w.state) == original));
+    assert!(d.state().new_chat.last_environment.is_none());
+}
+
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn a_chats_helpers_are_kept_unless_the_person_says_otherwise(cx: &mut TestAppContext) {
@@ -1448,7 +1963,7 @@ fn a_popover_whose_badge_went_stands_in_the_corner(cx: &mut TestAppContext) {
     let badge = d.cx.debug_bounds("pane-1-helpers").expect("the badge");
     let frame = d.cx.debug_bounds("helpers").expect("the popover");
     assert!(frame.top() > badge.bottom() && frame.top() <= badge.bottom() + px(8.), "under the badge: {frame:?} {badge:?}");
-    let noted = super::pane_opener("pane-1", "c-parser");
+    let noted = super::pane_opener("pane-1", &"c-parser".into());
     assert!(super::opener_noted(&noted));
     let corner = |d: &mut D<'_>| {
         let window = d.cx.update(|window, _| window.viewport_size());
@@ -1592,7 +2107,7 @@ fn a_helper_opened_as_a_chat_is_the_persons_for_good(cx: &mut TestAppContext) {
     );
     // The core is told the row is made, and then it is seated.
     assert_eq!(d.calls(cmd::BACKGROUND_PROMOTED), vec![json!({ "id": "h-done", "error": null })]);
-    assert!(state.shown().contains(&"h-done".to_owned()));
+    assert!(state.shown().contains(&"h-done".into()));
     // A helper that is not a person's own is never remembered as their last choice.
     assert_ne!(state.new_chat.last_account.as_ref().map(|a| a.name.as_str()), Some("personal"));
 }
@@ -1699,7 +2214,7 @@ fn openings_left_unsettled_are_settled_as_the_window_starts(cx: &mut TestAppCont
     assert!(told.contains(&json!({ "id": "h-done", "error": null })));
     assert!(told.contains(&json!({ "id": "h-half", "error": "the window that was opening it as a chat went away" })));
     let state = d.state();
-    assert!(state.find("h-done").is_some() && state.shown().contains(&"h-done".to_owned()), "seated once the core let go");
+    assert!(state.find("h-done").is_some() && state.shown().contains(&"h-done".into()), "seated once the core let go");
 }
 
 /// A row made for an opening the core has given up since (the helper back
@@ -1744,7 +2259,7 @@ fn an_opening_the_core_never_answered_is_settled_by_the_next_core(cx: &mut TestA
     let tries = d.calls(cmd::BACKGROUND_PROMOTED).len();
     assert_eq!(tries, 9, "every try of SETTLE_RETRY");
     let state = d.state();
-    assert!(state.find("h-done").is_some() && !state.shown().contains(&"h-done".to_owned()), "kept, listed and not seated");
+    assert!(state.find("h-done").is_some() && !state.shown().contains(&"h-done".into()), "kept, listed and not seated");
     assert!(!d.models.workspace.read_with(d.cx, |w, _| w.is_opening("h-done")));
     // The core back, still holding it: told now, and seated.
     d.host.fail(cmd::BACKGROUND_PROMOTED, None);
@@ -1752,7 +2267,7 @@ fn an_opening_the_core_never_answered_is_settled_by_the_next_core(cx: &mut TestA
     d.host.answer(cmd::BACKGROUND_HELPERS, helpers_opening());
     new_core(&mut d, 2);
     assert_eq!(d.calls(cmd::BACKGROUND_PROMOTED)[tries], json!({ "id": "h-done", "error": null }));
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 /// While this window is opening a helper, a core coming up settles nothing
@@ -1778,7 +2293,7 @@ fn a_core_coming_up_leaves_an_opening_under_way_to_it(cx: &mut TestAppContext) {
     assert_eq!(told.iter().filter(|t| t["id"] == "h-done").count(), 1, "{told:?}");
     assert!(d.host.resolve(cmd::BACKGROUND_PROMOTED, Ok(json!(true))));
     d.settle();
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 fn promote_h_done(host: &FakeHost) {
@@ -1829,7 +2344,7 @@ fn promotion_does_not_settle_on_the_replacement_relay_after_its_write(cx: &mut T
     assert!(d.host.resolve(crate::cmd::FLUSH_WINDOW_STATE, Ok(json!({ "seq": seq }))));
     d.settle();
     assert!(d.calls(cmd::BACKGROUND_PROMOTED).is_empty());
-    assert!(!d.state().shown().contains(&"h-done".to_owned()));
+    assert!(!d.state().shown().contains(&"h-done".into()));
 }
 
 #[gpui::test]
@@ -1848,7 +2363,7 @@ fn promotion_does_not_retry_settlement_on_the_replacement_relay(cx: &mut TestApp
     d.cx.executor().advance_clock(std::time::Duration::from_secs(30));
     d.settle();
     assert_eq!(d.calls(cmd::BACKGROUND_PROMOTED).len(), 1);
-    assert!(!d.state().shown().contains(&"h-done".to_owned()));
+    assert!(!d.state().shown().contains(&"h-done".into()));
 }
 
 /// The core hears the row is made only once the host says the list holding
@@ -1869,7 +2384,7 @@ fn an_opening_is_said_made_only_once_its_row_is_written(cx: &mut TestAppContext)
     assert!(d.host.resolve(crate::cmd::FLUSH_WINDOW_STATE, Ok(json!({ "seq": seq }))));
     d.settle();
     assert_eq!(d.calls(cmd::BACKGROUND_PROMOTED), vec![json!({ "id": "h-done", "error": null })]);
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 #[gpui::test]
@@ -2007,7 +2522,7 @@ fn delete_closes_the_dialog_and_unlists_the_chat_before_the_core_answers(cx: &mu
     assert!(!d.drawn("row-c-parser"));
     let state = d.state();
     assert!(state.find("c-parser").is_none());
-    assert!(state.boards.iter().flat_map(|b| b.slots.iter().flatten().flatten()).all(|id| id != "c-parser"));
+    assert!(state.boards.iter().flat_map(|b| b.slots.iter().flatten().flatten()).all(|id| id.local() != Some("c-parser")));
     assert_eq!(d.calls(cmd::DELETE_SESSION), vec![json!({ "id": "c-parser" })]);
     assert_eq!(d.models.workspace.read_with(d.cx, |w, _| w.admitted_for_tests()), 1);
     let names = || d.calls(crate::host::cmd::CHAT_NAMES);
@@ -2253,7 +2768,7 @@ fn openings_held_off_by_an_update_are_settled_when_it_is_called_off(cx: &mut Tes
     d.models.workspace.update(d.cx, |w, cx| w.thaw(cx));
     d.settle();
     assert!(d.calls(cmd::BACKGROUND_PROMOTED).contains(&json!({ "id": "h-done", "error": null })));
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 /// A row every word of whose opening went unanswered, the core up all the
@@ -2268,12 +2783,12 @@ fn an_unsettled_row_is_settled_by_a_later_list(cx: &mut TestAppContext) {
     d.escape();
     d.cx.executor().advance_clock(std::time::Duration::from_secs(130));
     d.settle();
-    assert!(!d.state().shown().contains(&"h-done".to_owned()), "not yet");
+    assert!(!d.state().shown().contains(&"h-done".into()), "not yet");
     d.host.fail(cmd::BACKGROUND_PROMOTED, None);
     d.host.answer(cmd::BACKGROUND_PROMOTED, json!(true));
     assert!(d.mailbox.event(crate::host::event::HELPERS, helpers_opening()));
     d.settle();
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 /// Past VIEW_KEEP the oldest messages go; a reader away from the end keeps
@@ -2391,7 +2906,7 @@ fn a_settling_under_way_holds_the_updates_last_write(cx: &mut TestAppContext) {
     assert!(d.host.resolve(cmd::BACKGROUND_PROMOTED, Ok(json!(false))));
     d.settle();
     assert_eq!(admitted(&mut d), 0);
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 /// With the core quiet, the helpers popover's own looks settle what is
@@ -2405,12 +2920,12 @@ fn the_popovers_looks_settle_what_is_left_of_an_opening(cx: &mut TestAppContext)
     });
     d.cx.executor().advance_clock(std::time::Duration::from_secs(30));
     d.settle();
-    assert!(!d.state().shown().contains(&"h-done".to_owned()), "the start's tries went unanswered");
+    assert!(!d.state().shown().contains(&"h-done".into()), "the start's tries went unanswered");
     d.host.fail(cmd::BACKGROUND_PROMOTED, None);
     d.host.answer(cmd::BACKGROUND_PROMOTED, json!(true));
     d.cx.update(|window, cx| super::open_helpers(Some("c-parser"), window, cx));
     d.settle();
-    assert!(d.state().shown().contains(&"h-done".to_owned()));
+    assert!(d.state().shown().contains(&"h-done".into()));
 }
 
 /// Until the core has listed its helpers, no chat is deleted: a row a window
@@ -2528,4 +3043,54 @@ fn while_an_update_installs_no_chat_is_made_deleted_or_promoted(cx: &mut TestApp
     d.click("delete-yes");
     assert_eq!(d.calls(cmd::DELETE_SESSION), vec![json!({ "id": "c-notes" })]);
     assert!(d.state().find("c-notes").is_none());
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn held_requests_use_only_the_originating_native_link(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELD_ANSWER, Value::Null));
+    let event = crate::event::DOCKER_HELD;
+    let sample = super::held::sample();
+    assert!(!crate::guest_wire::valid_event(event, &sample, 16384));
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+    d.mailbox.attachment(1, "guest".into(), guest.clone());
+    d.settle();
+    d.mailbox.scoped_event(guest.binding(), event, sample.clone(), 256, || true);
+    d.settle();
+    assert_eq!(d.name(), None);
+    for _ in 0..2 {
+        d.mailbox.event(event, sample.clone());
+    }
+    d.settle();
+    assert_eq!(d.name(), Some("docker-held"));
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
+    d.cx.dispatch_action(super::Confirm);
+    d.settle();
+    assert!(d.calls(cmd::HELD_ANSWER).is_empty());
+    d.click("held-allow");
+    assert_eq!(d.name(), None);
+    let answers = d.calls(cmd::HELD_ANSWER);
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0], serde_json::json!({"environment":"a".repeat(32),"id":"c".repeat(32),"allow":true}));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn held_requests_expire_and_cannot_follow_a_reconnect(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.reconnect(1));
+    let event = crate::event::DOCKER_HELD;
+    d.mailbox.event(event, super::held::sample());
+    d.settle();
+    d.mailbox.event(event, serde_json::json!({"id":"c".repeat(32)}));
+    d.settle();
+    assert_eq!(d.name(), None);
+    d.mailbox.event(event, super::held::sample());
+    d.settle();
+    d.host.reconnect(2);
+    d.click("held-allow");
+    assert!(d.calls(cmd::HELD_ANSWER).is_empty());
 }

@@ -2,7 +2,7 @@ use super::{
     artifact::{self, VerifiedCore},
     digest, hex, image,
     process::{Docker, Input, SHORT, WELCOME_MAX},
-    store::{Entry, RecoveryReason, Store, DIRECTORY},
+    store::{Entry, RecoveryReason, Store, Target, DIRECTORY},
     EnvironmentId, EnvironmentName, EnvironmentRecord, ImageDescriptor, FLAVOR, GUEST_ENV, GUEST_VOLUME, SUFFIX, VOLUME_PARENT,
 };
 use crate::ipc::{self, Hello, Req, Res, Welcome};
@@ -15,6 +15,8 @@ use std::time::Duration;
 
 #[path = "lifecycle_driver.rs"]
 pub(crate) mod lifecycle;
+#[path = "sidecar.rs"]
+pub(super) mod sidecar;
 #[path = "update_driver.rs"]
 mod update;
 
@@ -52,13 +54,54 @@ pub(crate) struct Inspection {
 pub(crate) struct RelayCommand<'a> {
     driver: &'a Driver,
     id: EnvironmentId,
+    container: String,
+}
+
+#[derive(Debug)]
+pub(crate) enum RelayError {
+    Changed,
+    Unavailable(String),
+}
+
+impl From<String> for RelayError {
+    fn from(why: String) -> Self {
+        Self::Unavailable(why)
+    }
+}
+
+/// A failed discovery launch can involve a complete inspect and a new
+/// process even when no typed seed refusal reaches the host.
+#[derive(Debug)]
+pub(super) enum ObserveError {
+    Launch(String),
+    Control(String),
+}
+
+impl From<String> for ObserveError {
+    fn from(why: String) -> Self {
+        Self::Control(why)
+    }
 }
 
 impl RelayCommand<'_> {
-    /// Do not expose a raw, deferred Command whose admission cannot be checked
-    /// again. The transport owns the returned child's pipes and lifetime.
-    pub(crate) fn start<T>(self, launch: impl FnOnce(Command) -> Result<T, String>) -> Result<T, String> {
-        launch(self.driver.relay_at_launch(&self.id)?)
+    fn current(&self) -> Result<Entry, RelayError> {
+        let entry = Store::snapshot(&self.driver.root)?
+            .into_iter()
+            .find(|e| e.record.id == self.id && e.record.container_id.as_ref() == Some(&self.container))
+            .ok_or(RelayError::Changed)?;
+        ready(&entry)?;
+        Ok(entry)
+    }
+
+    /// The attach-only relay cannot start a core. Inspect the pinned ID
+    /// without competing with maintenance for the target lock. Recheck
+    /// the committed receipt and journals after slow Docker calls.
+    pub(crate) fn start<T>(self, launch: impl FnOnce(Command) -> Result<T, String>) -> Result<T, RelayError> {
+        let entry = self.current()?;
+        let command = self.driver.relay_at_launch(&entry)?;
+        let _launch = Store::relay_gate(&self.driver.root, &self.id, true)?;
+        self.current()?;
+        Ok(launch(command)?)
     }
 }
 
@@ -101,6 +144,12 @@ impl Driver {
         Ok(Store::open(&self.root)?.entries.into_iter().map(|e| e.record).collect())
     }
 
+    pub(super) fn attachable(id: &EnvironmentId) -> Result<EnvironmentRecord, String> {
+        let entry = Store::snapshot(&crate::paths::data_dir())?.into_iter().find(|e| e.record.id == *id).ok_or("Unknown environment")?;
+        entry.require_current()?;
+        Ok(entry.record)
+    }
+
     pub(crate) fn registered() -> Result<Vec<EnvironmentRecord>, String> {
         Ok(Store::snapshot(&crate::paths::data_dir())?
             .into_iter()
@@ -119,12 +168,19 @@ impl Driver {
         image: &ImageDescriptor,
         bytes_for_copy: impl FnOnce() -> Result<Vec<u8>, String>,
     ) -> Result<EnvironmentRecord, String> {
-        let mut store = Store::open(&self.root)?;
-        image::check_for_create(&store, image)?;
+        let _floor = image::pin(&self.root, image)?;
         let engine = Engine::new(&self.docker)?;
-        let found = store.entries.iter().position(|e| e.record.name == name);
-        if let Some(i) = found {
-            let e = &store.entries[i];
+        let mut found = Store::snapshot(&self.root)?
+            .into_iter()
+            .find(|e| !e.archive() && e.record.name == name)
+            .map(|e| Target::open(&self.root, &e.record.id))
+            .transpose()?;
+        let layout = super::store::Sidecar::new();
+        sidecar::preflight(found.as_ref().map_or_else(|| layout.is_some(), |t| t.entry.sidecar.is_some()))?;
+        if let Some(target) = &mut found {
+            resume_copy(&engine, target)?;
+            let e = &target.entry;
+            e.require_current()?;
             engine.check_entry(e)?;
             if e.recovery || e.update.is_some() || e.removal.is_some() {
                 return Err(RECOVERY.into());
@@ -139,62 +195,89 @@ impl Driver {
         }
         let bytes = bytes_for_copy()?;
         let core_hash = format!("{:x}", Sha256::digest(&bytes));
-        let i = match found {
-            Some(i) => {
-                if store.entries[i].core_hash != core_hash {
+        let store = match found {
+            Some(target) => {
+                if target.entry.core_hash != core_hash {
+                    if target.entry.source().is_some() {
+                        return Err("The build changed. Remove this incomplete replacement and choose Recreate on the archive.".into());
+                    }
+                    if target.entry.layout2() && target.entry.seed_removed {
+                        return Err(
+                            "The build changed. Remove this unfinished environment. If you have an archive, choose Recreate there.".into(),
+                        );
+                    }
                     return Err(
                         "The Linux executable differs from the interrupted creation. Create a new environment with a different name."
                             .into(),
                     );
                 }
-                i
+                target
             }
-            None => {
-                let volume = name.volume();
-                if engine.volume(&volume)?.is_some() || engine.container_named(&volume)?.is_some() {
-                    return Err(format!("Docker name {volume} is already in use"));
-                }
-                let image_id = engine.select_image(image)?;
-                let record = EnvironmentRecord {
-                    id: EnvironmentId::fresh(),
-                    name,
-                    engine_id: engine.id.clone(),
-                    volume,
-                    container_id: None,
-                    image_digest: image.digest.clone(),
-                    image_version: image.image_version,
-                };
-                store.entries.push(Entry {
-                    record,
-                    image_id,
-                    core_hash,
-                    volume_created: None,
-                    seed_id: None,
-                    seeded: false,
-                    seed_removed: false,
-                    ready: false,
-                    recovery: false,
-                    recovery_reason: None,
-                    slot: None,
-                    named_core: false,
-                    maintenance: 0,
-                    update: None,
-                    removal: None,
-                });
-                store.save()?;
-                store.entries.len() - 1
-            }
+            None => Target::insert(&self.root, Self::new_entry(&engine, name, image, core_hash)?)?,
         };
-        let mut e = store.entries[i].clone();
+        Self::complete(&engine, store, image, bytes)
+    }
+
+    fn new_entry(engine: &Engine<'_>, name: EnvironmentName, image: &ImageDescriptor, core_hash: String) -> Result<Entry, String> {
+        let sidecar = super::store::Sidecar::new();
+        let split = sidecar.as_ref().is_some_and(|s| s.version == 2);
+        let volume = if split { name.versioned("luna") } else { name.volume() };
+        if split && engine.volume(&name.versioned("work"))?.is_some() {
+            return Err("Docker work volume already exists".into());
+        }
+        if engine.volume(&volume)?.is_some() || engine.container_named(&volume)?.is_some() {
+            return Err(format!("Docker name {volume} is already in use"));
+        }
+        let image_id = engine.select_image(image)?;
+        if split {
+            engine.layout_image(&image_id)?;
+        }
+        let record = EnvironmentRecord {
+            extra: Default::default(),
+            id: crate::environments::fresh_id(),
+            name,
+            engine_id: engine.id.clone(),
+            volume,
+            container_id: None,
+            image_digest: image.digest.clone(),
+            image_version: image.image_version,
+        };
+        Ok(Entry {
+            migration: None,
+            sidecar,
+            extra: Default::default(),
+            record,
+            image_id,
+            core_hash,
+            volume_created: None,
+            seed_id: None,
+            seeded: false,
+            seed_removed: false,
+            ready: false,
+            recovery: false,
+            recovery_reason: None,
+            slot: None,
+            named_core: false,
+            maintenance: 0,
+            control: false,
+            seed_version: super::seed::VERSION,
+            update: None,
+            removal: None,
+        })
+    }
+
+    fn complete(engine: &Engine<'_>, mut store: Target, image: &ImageDescriptor, bytes: Vec<u8>) -> Result<EnvironmentRecord, String> {
+        let mut e = store.entry.clone();
         if e.volume_created.is_none() {
             // Docker's create can return an existing volume's name. If the
             // previous attempt left us without a receipt, labels prove nothing.
             if let Some(volume) = engine.volume(&e.record.volume)? {
                 let reason =
                     if verify_volume(&e, &volume).is_ok() { RecoveryReason::MissingVolumeReceipt } else { RecoveryReason::WrongVolume };
-                return needs_recovery(&mut store, i, reason);
+                return needs_recovery(&mut store, reason);
             }
             let labels = labels(&e, "volume");
+            let nonce = volume_nonce();
             engine.run(&[
                 "volume",
                 "create",
@@ -206,51 +289,76 @@ impl Driver {
                 &labels[1],
                 "--label",
                 &labels[2],
+                "--label",
+                &nonce,
                 &e.record.volume,
             ])?;
-            e.volume_created = Some(engine.owned_volume(&e)?);
-            checkpoint(&mut store, i, &e)?;
+            let stamp = engine.owned_volume(&e)?;
+            if !matches_nonce(&stamp, &nonce) {
+                return needs_recovery(&mut store, RecoveryReason::WrongVolume);
+            }
+            e.volume_created = Some(stamp);
+            checkpoint(&mut store, &e)?;
             interrupt("after-volume")?;
         }
+        sidecar::provision_work(engine, &mut store)?;
+        e.sidecar.clone_from(&store.entry.sidecar);
         if e.seed_id.is_none() {
+            engine.check_source(&e)?;
+            if e.source().is_some() {
+                // An interrupted create already pins the source. Remove
+                // only the matching stopped initializer before checking it.
+                let mut retained = Vec::new();
+                lifecycle::cleanup_unrecorded(engine, &e, true, &mut retained)?;
+                if !retained.is_empty() {
+                    return needs_recovery(&mut store, RecoveryReason::NameConflict);
+                }
+                lifecycle::exclusive(engine, &e.record.name.volume(), None)?;
+            }
             engine.owned_volume(&e)?;
             let holder = match engine.create_unclaimed(&e, image, true)? {
                 Claim::Created(id) => id,
-                Claim::Blocked(reason) => return needs_recovery(&mut store, i, reason),
+                Claim::Blocked(reason) => return needs_recovery(&mut store, reason),
             };
+            interrupt("before-seed-receipt")?;
             e.seed_id = Some(holder);
-            checkpoint(&mut store, i, &e)?;
+            checkpoint(&mut store, &e)?;
+            interrupt("after-seed-create")?;
         }
         let holder = e.seed_id.clone().expect("a seed holder creation receipt was recorded");
         if !e.seeded {
             match engine.initialize(&e, &holder) {
-                Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::WrongVolume),
-                Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::ReplacedVolume),
+                Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, RecoveryReason::WrongVolume),
+                Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, RecoveryReason::ReplacedVolume),
                 result => result?,
             }
+            interrupt("after-layout-copy")?;
             e.seeded = true;
-            checkpoint(&mut store, i, &e)?;
+            checkpoint(&mut store, &e)?;
         }
+        sidecar::provision(engine, &mut store)?;
+        e.sidecar.clone_from(&store.entry.sidecar);
         if e.record.container_id.is_none() {
             match engine.pinned_volume(&e, &holder, true) {
-                Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::WrongVolume),
-                Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::ReplacedVolume),
+                Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, RecoveryReason::WrongVolume),
+                Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, RecoveryReason::ReplacedVolume),
                 result => result?,
             };
             let id = match engine.create_unclaimed(&e, image, false)? {
                 Claim::Created(id) => id,
-                Claim::Blocked(reason) => return needs_recovery(&mut store, i, reason),
+                Claim::Blocked(reason) => return needs_recovery(&mut store, reason),
             };
+            interrupt("before-guest-receipt")?;
             e.record.container_id = Some(id);
-            checkpoint(&mut store, i, &e)?;
+            checkpoint(&mut store, &e)?;
             interrupt("after-create")?;
         }
         let id = e.record.container_id.as_deref().expect("a management container creation receipt was recorded");
         // The management container now holds the mount. Never rediscover a
         // cleanup target by name, even if a crash happened after removal.
         match engine.pinned_volume(&e, id, false) {
-            Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::WrongVolume),
-            Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, i, RecoveryReason::ReplacedVolume),
+            Err(error) if error == WRONG_VOLUME => return needs_recovery(&mut store, RecoveryReason::WrongVolume),
+            Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, RecoveryReason::ReplacedVolume),
             result => result?,
         };
         if !e.seed_removed {
@@ -260,27 +368,35 @@ impl Driver {
             }
             interrupt("after-seed-removal")?;
             e.seed_removed = true;
-            checkpoint(&mut store, i, &e)?;
+            e.migration = None;
+            checkpoint(&mut store, &e)?;
+            interrupt("after-copy-commit")?;
         }
-        engine.start(&e)?;
+        sidecar::start(engine, &mut store, &e)?;
+        e.sidecar.clone_from(&store.entry.sidecar);
         let id = e.record.container_id.as_deref().unwrap();
         engine.existing(&e)?;
         engine.call(&["exec", "-i", "-u", "agent", id, "/usr/local/bin/install-core.sh", &e.core_hash], Input::Copy(bytes), TRANSFER)?;
+        // A crash before readiness can still leave an inspectable core.
+        e.control = true;
+        e.seed_version = super::seed::VERSION;
+        checkpoint(&mut store, &e)?;
         interrupt("after-exe-install")?;
+        update::verify_hash(engine, &e)?;
         let welcome = engine.welcome(&e)?;
         artifact::check_guest(&welcome)?;
         if super::update::guest_supports(&e.record.id, &welcome) && engine.installer_supported(&e.image_id)? {
             e.maintenance = welcome.maintenance;
         }
         e.ready = true;
-        store.entries[i] = e.clone();
+        store.entry = e.clone();
         store.save()?;
         Ok(e.record)
     }
 
     pub(crate) fn inspect(&self, id: &EnvironmentId) -> Result<Inspection, String> {
-        let store = Store::open(&self.root)?;
-        let e = by_id(&store, id)?;
+        let store = Target::open(&self.root, id)?;
+        let e = &store.entry;
         if e.recovery || e.update.is_some() || e.removal.is_some() {
             return Ok(Inspection { record: e.record.clone(), state: State::Recovery });
         }
@@ -300,15 +416,41 @@ impl Driver {
         Ok(Inspection { record: e.record.clone(), state })
     }
 
-    pub(crate) fn ensure_running<G>(&self, id: &EnvironmentId, admit: impl FnOnce() -> Result<G, String>) -> Result<(), String> {
-        let store = Store::open(&self.root)?;
-        ensure_running_locked(&Engine::new(&self.docker)?, &store, id, admit)
+    #[cfg(all(windows, luna_test))]
+    pub(super) fn start_fixture(&self, id: &EnvironmentId) -> Result<(), String> {
+        let mut store = Target::open(&self.root, id)?;
+        let e = ready(&store.entry)?.clone();
+        sidecar::start(&Engine::new(&self.docker)?, &mut store, &e)
     }
 
     /// The caller owns the long-lived relay child's streams, deadline and
     /// reaping. Creating a command does not start, install or replace a core.
-    pub(crate) fn relay_command(&self, id: &EnvironmentId) -> RelayCommand<'_> {
-        RelayCommand { driver: self, id: id.clone() }
+    pub(crate) fn relay_command(&self, id: &EnvironmentId, container: &str) -> RelayCommand<'_> {
+        RelayCommand { driver: self, id: id.clone(), container: container.into() }
+    }
+
+    /// One explicit attachment on a running container may bring up its
+    /// guest core. Retries of the UI transport never take this path.
+    pub(in crate::environments) fn prepare<G>(
+        &self,
+        id: &EnvironmentId,
+        container: &str,
+        admit: impl FnOnce() -> Result<G, String>,
+    ) -> Result<Welcome, String> {
+        let mut target = Target::open(&self.root, id)?;
+        let entry = ready(&target.entry)?;
+        entry.require_current()?;
+        if entry.record.container_id.as_deref() != Some(container) {
+            return Err("The environment attachment changed.".into());
+        }
+        let engine = Engine::new(&self.docker)?;
+        if engine.existing(entry)? != State::Running {
+            return Err("The Docker environment is stopped. Choose Start in Settings first.".into());
+        }
+        sidecar::preflight(entry.sidecar.is_some())?;
+        update::verify_core_file(&engine, entry)?;
+        sidecar::resume(&engine, &mut target)?;
+        engine.welcome_admitted(&target.entry, false, admit)
     }
 
     #[cfg(all(luna_test, windows))]
@@ -325,43 +467,161 @@ impl Driver {
         self.docker.command(&args)
     }
 
-    fn relay_at_launch(&self, id: &EnvironmentId) -> Result<Command, String> {
-        let store = Store::open(&self.root)?;
-        let e = ready(&store, id)?;
+    /// Every receipt is observed, including a half-finished swap. A
+    /// candidate may be the only running container in the journal.
+    pub(super) fn observe(entry: &Entry, discover: bool, running: &mut bool) -> Result<Option<super::control::Link>, ObserveError> {
+        *running = false;
+        if entry.record.container_id.is_none() && entry.update.as_ref().and_then(|j| j.candidate.as_ref()).is_none() {
+            return Ok(None);
+        }
+        Self::without_registry()?.inspect_control(entry, discover, running)
+    }
+
+    #[cfg(test)]
+    fn observe_entry(&self, entry: &Entry, discover: bool) -> Result<Option<super::control::Link>, ObserveError> {
+        self.inspect_control(entry, discover, &mut false)
+    }
+
+    fn inspect_control(&self, entry: &Entry, discover: bool, active: &mut bool) -> Result<Option<super::control::Link>, ObserveError> {
+        let engine = Engine::new(&self.docker).map_err(|_| "Docker Desktop is unavailable.".to_owned())?;
+        let Some(running) = engine.running_receipt(entry)? else {
+            if discover {
+                self.retire_inactive(&engine, entry, false)?;
+            }
+            return Ok(None);
+        };
+        *active = true;
+        if !running.control {
+            return Err(ObserveError::Control("Guest control needs Refresh.".into()));
+        }
+        if engine.existing(&running)? != State::Running {
+            return Ok(None);
+        }
+        let id = &entry.record.id;
+        let current = || -> Result<(), String> {
+            let before = serde_json::to_vec(entry).map_err(|e| e.to_string())?;
+            if !Store::snapshot(&self.root)?.iter().any(|e| e.record.id == *id && serde_json::to_vec(e).ok().as_ref() == Some(&before)) {
+                return Err("The environment changed.".into());
+            }
+            Ok(())
+        };
+        // Foreground owners wait on inspection after taking maintenance.
+        // Never block a UI retry or hold the relay gate across Docker calls.
+        let inspection = Store::observing(&self.root, id)?;
+        current()?;
+        update::verify_hash(&engine, &running)?;
+        let state = engine.core_state(&running)?;
+        drop(inspection);
+        // Keep the discovery ticket until the observer owns its new
+        // control link. Quit queues behind that worker's current poll.
+        let _work;
+        if state == GuestState::QuitPending {
+            return Err(ObserveError::Control(QUIT_PENDING.into()));
+        }
+        if state != GuestState::Live {
+            // An older but cleanly idle guest needs no work ticket. Its
+            // inspector still participates in shutdown and maintenance.
+            if seed_supported(&running).is_err() {
+                return if state == GuestState::Lost {
+                    Err(ObserveError::Control("Guest control needs Refresh.".into()))
+                } else {
+                    Ok(None)
+                };
+            }
+            if !(discover && ready(entry).is_ok() && super::monitor::should_start(entry, state)?) {
+                if discover && state == GuestState::Idle {
+                    self.retire_inactive(&engine, entry, true)?;
+                }
+                return if state == GuestState::Lost { Err(ObserveError::Control(LOST.into())) } else { Ok(None) };
+            }
+            // Foreground work may win between inspection and admission.
+            // Revalidate the exact receipt and never start the container.
+            sidecar::preflight(entry.sidecar.is_some())?;
+            _work = super::coordinator::starting()?.named(entry.record.name.as_str());
+            let mut target = Target::open(&self.root, id)?;
+            current()?;
+            if engine.existing(entry)? != State::Running {
+                return Ok(None);
+            }
+            update::verify_hash(&engine, entry)?;
+            let state = engine.core_state(entry)?;
+            if super::monitor::should_start(entry, state)? {
+                if sidecar::resume(&engine, &mut target)? {
+                    // A new receipt gets its own worker. Do not start a
+                    // guest from this worker's stale snapshot.
+                    return Ok(None);
+                }
+                if let Err(why) = engine.welcome_admitted(entry, false, || super::monitor::claim_start(entry, state)) {
+                    if super::seed::Failure::reported(&why).is_some() {
+                        super::monitor::refused(entry, state);
+                    }
+                    return Err(ObserveError::Launch(why));
+                }
+            }
+        }
+        let command = engine.control_command(&running)?;
+        let launch = Store::relay_gate(&self.root, id, true)?;
+        current()?;
+        let link = super::control::Link::connect(id.clone(), command, Some(launch))?;
+        super::monitor::live(&running);
+        Ok(Some(link))
+    }
+
+    fn retire_inactive(&self, engine: &Engine<'_>, entry: &Entry, running: bool) -> Result<(), String> {
+        if ready(entry).is_err() || !sidecar::recorded(entry) {
+            return Ok(());
+        }
+        let _work = super::coordinator::starting()?.named(entry.record.name.as_str());
+        let mut target = Target::open(&self.root, &entry.record.id)?;
+        if lifecycle::fingerprint(&target.entry) != lifecycle::fingerprint(entry) {
+            return Err(RECOVERY.into());
+        }
+        // A foreground attachment may have won the target lock after the
+        // first probe. Do not retire a proxy under a newly live guest.
+        if running {
+            if engine.existing(entry)? != State::Running || engine.core_state(entry)? != GuestState::Idle {
+                return Err(RECOVERY.into());
+            }
+        } else if engine.running_receipt(entry)?.is_some() {
+            return Err(RECOVERY.into());
+        }
+        sidecar::stop(engine, &mut target)
+    }
+
+    fn relay_at_launch(&self, e: &Entry) -> Result<Command, String> {
+        let e = ready(e)?;
+        e.require_current()?;
         let engine = Engine::new(&self.docker)?;
         if engine.existing(e)? != State::Running {
             return Err("the Docker environment is stopped".into());
         }
         let (id, exe) = relay_target(e)?;
         engine.check_current()?;
-        self.docker.command(&relay_args(id, &exe))
+        self.docker.command(&["exec", "-i", "-u", "agent", id, &exe, "relay-ui"])
     }
 
     #[cfg(all(luna_test, windows))]
     pub(super) fn test_welcome(&self, id: &EnvironmentId) -> Result<Welcome, String> {
         // Exercise the same admission path as a deferred relay launch.
-        self.relay_at_launch(id)?;
-        let store = Store::open(&self.root)?;
-        Engine::new(&self.docker)?.welcome(ready(&store, id)?)
+        let store = Target::open(&self.root, id)?;
+        self.relay_at_launch(&store.entry)?;
+        let engine = Engine::new(&self.docker)?;
+        update::verify_core_file(&engine, ready(&store.entry)?)?;
+        engine.welcome(&store.entry)
     }
 
     #[cfg(all(luna_test, windows))]
     pub(super) fn test_stop_idle(&self, id: &EnvironmentId) -> Result<(), String> {
-        let store = Store::open(&self.root)?;
-        update::stop_old(&Engine::new(&self.docker)?, ready(&store, id)?)
+        let mut store = Target::open(&self.root, id)?;
+        let engine = Engine::new(&self.docker)?;
+        update::stop_old(&engine, ready(&store.entry)?)?;
+        sidecar::stop(&engine, &mut store)
     }
 }
 
-fn ensure_running_locked<G>(
-    engine: &Engine<'_>,
-    store: &Store,
-    id: &EnvironmentId,
-    admit: impl FnOnce() -> Result<G, String>,
-) -> Result<(), String> {
-    engine.start_admitted(ready(store, id)?, admit)
-}
-
 fn interrupt(_point: &str) -> Result<(), String> {
+    #[cfg(test)]
+    update::fault(_point)?;
     #[cfg(luna_test)]
     if std::env::var("LUNA_TEST_PROVISION_INTERRUPT").as_deref() == Ok(_point) {
         return Err(format!("interrupted at {_point} checkpoint"));
@@ -369,8 +629,30 @@ fn interrupt(_point: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn checkpoint(store: &mut Store, i: usize, entry: &Entry) -> Result<(), String> {
-    store.entries[i] = entry.clone();
+fn checkpoint(store: &mut Target, entry: &Entry) -> Result<(), String> {
+    store.entry = entry.clone();
+    store.save()
+}
+
+// Retry may remove a stopped orphan, but the next create still has to
+// supply a new receipt. A foreign occupant can also disappear by hand.
+fn resume_copy(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
+    let e = &store.entry;
+    if !e.retry_copy_create() {
+        return Ok(());
+    }
+    engine.check_entry(e)?;
+    let seed = e.seed_id.is_none();
+    let mut retained = Vec::new();
+    lifecycle::cleanup_unrecorded(engine, e, seed, &mut retained)?;
+    if !retained.is_empty() {
+        return Err(format!(
+            "{} is in use. Remove the conflicting container in Docker Desktop or forget the replacement.",
+            container_name(e, seed)
+        ));
+    }
+    store.entry.recovery = false;
+    store.entry.recovery_reason = None;
     store.save()
 }
 
@@ -379,23 +661,19 @@ enum Claim {
     Blocked(RecoveryReason),
 }
 
-fn needs_recovery<T>(store: &mut Store, i: usize, reason: RecoveryReason) -> Result<T, String> {
-    store.entries[i].recovery_reason = Some(reason);
-    store.entries[i].recovery = true;
+fn needs_recovery<T>(store: &mut Target, reason: RecoveryReason) -> Result<T, String> {
+    store.entry.recovery_reason = Some(reason);
+    store.entry.recovery = true;
     store.save()?;
     Err(RECOVERY.into())
 }
 
-fn by_id<'a>(store: &'a Store, id: &EnvironmentId) -> Result<&'a Entry, String> {
-    store.entries.iter().find(|e| e.record.id == *id).ok_or_else(|| "unknown Docker environment".into())
-}
-
-fn ready<'a>(store: &'a Store, id: &EnvironmentId) -> Result<&'a Entry, String> {
-    let entry = by_id(store, id)?;
+fn ready(entry: &Entry) -> Result<&Entry, String> {
     if entry.recovery || entry.update.is_some() || entry.removal.is_some() {
         return Err(RECOVERY.into());
     }
     if !entry.ready {
+        entry.require_current()?;
         return Err("Docker environment creation is incomplete".into());
     }
     Ok(entry)
@@ -518,6 +796,21 @@ impl<'a> Engine<'a> {
         verify_container(e, id, seed, &c)
     }
 
+    fn running_receipt(&self, entry: &Entry) -> Result<Option<Entry>, String> {
+        self.check_entry(entry)?;
+        let candidate = entry.update.as_ref().map(|j| update::candidate(entry, j));
+        let mut running = None;
+        for receipt in std::iter::once(entry).chain(candidate.as_ref()) {
+            let Some(id) = receipt.record.container_id.as_deref() else { continue };
+            let out =
+                self.run(&["container", "ls", "--all", "--no-trunc", "--filter", &format!("id={id}"), "--format", "{{.ID}} {{.State}}"])?;
+            if recorded_running(id, &out)? && running.replace(receipt.clone()).is_some() {
+                return Err("Multiple containers are running. Recover the environment.".into());
+            }
+        }
+        Ok(running)
+    }
+
     fn has_container(&self, id: &str) -> Result<bool, String> {
         let out = self.run(&["container", "ls", "--all", "--no-trunc", "--filter", &format!("id={id}"), "--format", "{{.ID}}"])?;
         match std::str::from_utf8(&out).map_err(|e| e.to_string())?.trim() {
@@ -532,7 +825,13 @@ impl<'a> Engine<'a> {
     fn create_unclaimed(&self, e: &Entry, image: &ImageDescriptor, seed: bool) -> Result<Claim, String> {
         let name = container_name(e, seed);
         if self.container_named(&name)?.is_some() {
-            return Ok(Claim::Blocked(RecoveryReason::NameConflict));
+            let mut retained = Vec::new();
+            if e.source().is_some() {
+                lifecycle::cleanup_unrecorded(self, e, seed, &mut retained)?;
+            }
+            if e.source().is_none() || !retained.is_empty() {
+                return Ok(Claim::Blocked(RecoveryReason::NameConflict));
+            }
         }
         match self.create_container(e, image, seed) {
             Ok(id) => Ok(Claim::Created(id)),
@@ -547,10 +846,42 @@ impl<'a> Engine<'a> {
         }
     }
 
+    fn layout_image(&self, id: &str) -> Result<(), String> {
+        let v = self.inspect("image", id)?;
+        if v["Id"] != id || v["Config"]["Labels"]["io.github.nrubinmosin.luna.layout"] != "2" {
+            return Err("Layout 2 requires the env-v3 image or later.".into());
+        }
+        Ok(())
+    }
+
+    fn check_source(&self, e: &Entry) -> Result<(), String> {
+        let Some((id, stamp)) = e.source() else { return Ok(()) };
+        let n = e.record.name.volume();
+        let v = self.volume(&n)?.ok_or(WRONG_VOLUME)?;
+        let l = &v["Labels"];
+        if v["Name"] != n
+            || v["Mountpoint"] != e.record.root()
+            || v["Driver"] != "local"
+            || v["Scope"] != "local"
+            || !empty(&v["Options"])
+            || volume_stamp(&v)? != stamp
+            || l[OWNER] != id.as_str()
+            || l[ROLE] != "volume"
+            || l[FLAVOR_LABEL] != FLAVOR
+        {
+            return Err(REPLACED_VOLUME.into());
+        }
+        Ok(())
+    }
+
     fn pinned_volume(&self, e: &Entry, id: &str, seed: bool) -> Result<State, String> {
         self.check_entry(e)?;
         self.container(e, id, seed)?;
         self.owned_volume(e)?;
+        sidecar::verify_work(self, e, false)?;
+        if seed {
+            self.check_source(e)?;
+        }
         // A stopped container keeps a volume reference too. If it was removed
         // during inspection, do not act on what a new name now points to.
         self.container(e, id, seed)
@@ -562,13 +893,8 @@ impl<'a> Engine<'a> {
     }
 
     fn start(&self, e: &Entry) -> Result<(), String> {
-        self.start_admitted(e, || Ok(()))
-    }
-
-    fn start_admitted<G>(&self, e: &Entry, admit: impl FnOnce() -> Result<G, String>) -> Result<(), String> {
         if self.existing(e)? == State::Stopped {
-            self.check_current()?;
-            self.docker.run_admitted(&["container", "start", e.record.container_id.as_deref().unwrap()], Input::None, SHORT, admit)?;
+            self.run(&["container", "start", e.record.container_id.as_deref().unwrap()])?;
             if self.existing(e)? != State::Running {
                 return Err("the Docker environment did not stay running".into());
             }
@@ -613,7 +939,19 @@ impl<'a> Engine<'a> {
         let work = format!("{root}/work");
         let guest = format!("{GUEST_ENV}={}", e.record.id.as_str());
         let guest_volume = format!("{GUEST_VOLUME}={root}");
-        let socket = format!("type=bind,source={SOCKET},target={SOCKET}");
+        let socket = if e.sidecar.is_some() { sidecar::guest_mount(e) } else { format!("type=bind,source={SOCKET},target={SOCKET}") };
+        let bridge = sidecar::name(e, "bridge");
+        let project = sidecar::work_mount(e, if seed { "/luna-work" } else { &work });
+        let old = format!("type=volume,source={},target=/luna-old,readonly,volume-nocopy", e.record.name.volume());
+        if e.layout2() {
+            args.extend(["--mount", &project]);
+            if seed && e.source().is_some() {
+                args.extend(["--mount", &old, "--env", "LUNA_RECREATE_SOURCE=1"]);
+            }
+            if !seed {
+                args.extend(["--env", "LUNA_DOCKER_PROXY=2"]);
+            }
+        }
         if seed {
             args.extend([
                 "--network",
@@ -629,13 +967,14 @@ impl<'a> Engine<'a> {
                 "DAC_OVERRIDE",
             ]);
         } else {
+            if e.sidecar.is_none() {
+                args.extend(["--group-add", "0"]);
+            }
             args.extend([
                 "--network",
-                "bridge",
+                if e.sidecar.is_some() { &bridge } else { "bridge" },
                 "--user",
                 "agent",
-                "--group-add",
-                "0",
                 "--env",
                 &home,
                 "--env",
@@ -665,12 +1004,18 @@ impl<'a> Engine<'a> {
 
     fn initialize(&self, e: &Entry, id: &str) -> Result<(), String> {
         let state = self.pinned_volume(e, id, true)?;
+        if e.source().is_some() {
+            self.check_source(e)?;
+            lifecycle::exclusive(self, &e.record.name.volume(), Some(id))?;
+        }
         let before = self.inspect("container", id)?;
         if before["State"]["Status"] == "exited" && before["State"]["ExitCode"] == 0 {
             return Ok(());
         }
         let args: &[&str] = if state == State::Running { &["container", "wait", id] } else { &["container", "start", "-a", id] };
-        self.call(args, Input::None, TRANSFER)?;
+        // A large project can outlive the host command. The journal keeps
+        // the initializer pinned and a retry waits for this same container.
+        self.call(args, Input::None, if e.source().is_some() { Duration::from_secs(30 * 60) } else { TRANSFER })?;
         self.pinned_volume(e, id, true)?;
         let after = self.inspect("container", id)?;
         if after["State"]["Status"] != "exited" || after["State"]["ExitCode"] != 0 {
@@ -679,16 +1024,55 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    fn core_state(&self, entry: &Entry) -> Result<GuestState, String> {
+        let (id, exe) = relay_target(entry)?;
+        match self.run(&["exec", "-u", "agent", id, &exe, "inspect"])?.as_slice() {
+            b"live\n" => Ok(GuestState::Live),
+            b"idle\n" => Ok(GuestState::Idle),
+            b"quit\n" => Ok(GuestState::Quit),
+            b"quit-pending\n" => Ok(GuestState::QuitPending),
+            b"lost\n" => Ok(GuestState::Lost),
+            _ => Err("Invalid response from guest inspection.".into()),
+        }
+    }
+
+    fn control_command(&self, entry: &Entry) -> Result<Command, String> {
+        let (id, exe) = relay_target(entry)?;
+        self.check_current()?;
+        self.docker.command(&["exec", "-i", "-u", "agent", id, &exe, "relay-control"])
+    }
+
     fn welcome(&self, e: &Entry) -> Result<Welcome, String> {
         self.welcome_mode(e, false)
     }
 
     fn welcome_mode(&self, e: &Entry, probe: bool) -> Result<Welcome, String> {
+        self.welcome_admitted(e, probe, || Ok(()))
+    }
+
+    fn welcome_admitted<G>(&self, e: &Entry, probe: bool, admit: impl FnOnce() -> Result<G, String>) -> Result<Welcome, String> {
         if self.existing(e)? != State::Running {
             return Err("the Docker environment is not running".into());
         }
         let (id, exe) = relay_target(e)?;
-        let mut bytes = vec![];
+        // Discovery and an explicit Attach can bring a guest up under
+        // drain. Count the whole seed transaction and pass the drain in
+        // the envelope. A final closure refuses even these starts.
+        let _launch = if probe {
+            None
+        } else {
+            let entered = crate::power::enter();
+            if let Some(why) = entered.shut() {
+                return Err(why);
+            }
+            Some(entered)
+        };
+        let (start_id, mut bytes) = if probe {
+            (String::new(), Vec::new())
+        } else {
+            seed_supported(e)?;
+            super::seed::Envelope::frame(&e.record.id).map_err(|why| why.message())?
+        };
         let hello = Hello {
             proto: ipc::PROTO,
             role: if probe { "environment-probe" } else { "ctl" }.into(),
@@ -698,11 +1082,19 @@ impl<'a> Engine<'a> {
         };
         let req = Req { id: 1, cmd: "hello".into(), args: serde_json::to_value(hello).map_err(|e| e.to_string())? };
         ipc::send(&mut bytes, ipc::REQ, &req).map_err(|e| e.to_string())?;
-        let mut args = relay_args(id, &exe);
+        let mut args = relay_args(id, &exe).to_vec();
         if probe {
             args[6] = "relay-check";
+        } else {
+            args.push(&start_id);
         }
-        let response = self.call(&args, Input::Hello(bytes), Duration::from_secs(25))?;
+        self.check_current()?;
+        let response = self.docker.run_admitted(&args, Input::Hello(bytes), Duration::from_secs(25), || {
+            if !probe && !crate::starts::open_to_all() {
+                return Err("Guest starts are paused.".into());
+            }
+            admit()
+        })?;
         let mut input = response.as_slice();
         let (kind, body) = ipc::read_frame_within(&mut input, WELCOME_MAX).map_err(|e| e.to_string())?;
         let res: Res = parse(&body)?;
@@ -714,8 +1106,19 @@ impl<'a> Engine<'a> {
         if welcome.refused.is_some() {
             return Err("the guest core refused to run as the environment user".into());
         }
+        if !probe {
+            super::monitor::live(e);
+        }
         Ok(welcome)
     }
+}
+
+fn seed_supported(e: &Entry) -> Result<(), String> {
+    e.require_current()?;
+    if e.seed_version != super::seed::VERSION {
+        return Err(super::seed::Failure::Refresh.message().into());
+    }
+    Ok(())
 }
 
 fn same_engine(actual: &str, expected: &str) -> Result<(), String> {
@@ -725,13 +1128,48 @@ fn same_engine(actual: &str, expected: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GuestState {
+    Live,
+    Quit,
+    QuitPending,
+    Idle,
+    Lost,
+}
+
+pub(super) const QUIT_PENDING: &str = "Quit left unconfirmed guest work. Attach to inspect it.";
+pub(super) const LOST: &str = "Unexplained loss of the guest core. Choose Attach to reconnect, let any work finish, then try again.";
+
+fn recorded_running(id: &str, out: &[u8]) -> Result<bool, String> {
+    let text = std::str::from_utf8(out).map_err(|_| "Invalid container state.")?.trim();
+    if text.is_empty() {
+        return Ok(false);
+    }
+    match text.split_once(' ') {
+        Some((found, "created" | "exited" | "dead")) if found == id => Ok(false),
+        Some((found, "running")) if found == id => Ok(true),
+        _ => Err("Cannot confirm the recorded container state.".into()),
+    }
+}
+
+#[test]
+fn only_missing_or_confirmed_stopped_containers_clear_the_hold() {
+    for output in ["", "id exited", "id created", "id dead"] {
+        assert!(!recorded_running("id", output.as_bytes()).unwrap());
+    }
+    assert!(recorded_running("id", b"id running").unwrap());
+    for output in ["other exited", "id paused", "id restarting", "id running\nid exited"] {
+        assert!(recorded_running("id", output.as_bytes()).is_err());
+    }
+}
+
 fn relay_target(e: &Entry) -> Result<(&str, String), String> {
     let exe = if e.named_core { format!("luna-{}", e.core_hash) } else { "luna".into() };
     Ok((e.record.container_id.as_deref().ok_or("missing Docker container ID")?, format!("{}/luna/{exe}", e.record.root())))
 }
 
 fn relay_args<'a>(id: &'a str, exe: &'a str) -> [&'a str; 7] {
-    ["exec", "-i", "-u", "agent", id, exe, "relay"]
+    ["exec", "-i", "-u", "agent", id, exe, "relay-seeded"]
 }
 
 fn parse<T: DeserializeOwned>(data: &[u8]) -> Result<T, String> {
@@ -758,21 +1196,45 @@ fn owned(e: &Entry, labels: &Value, role: &str) -> bool {
     labels[OWNER] == e.record.id.as_str() && labels[FLAVOR_LABEL] == FLAVOR && labels[ROLE] == role
 }
 
+const STAMP: &str = "io.github.nrubinmosin.luna.creation";
+fn volume_nonce() -> String {
+    format!("{STAMP}={}", crate::secret::random_hex(16))
+}
+
+fn matches_nonce(stamp: &str, label: &str) -> bool {
+    stamp.rsplit_once('/').is_some_and(|(_, nonce)| label == format!("{STAMP}={nonce}"))
+}
+
+// Older receipts only have Docker's second-resolution timestamp.
+fn volume_stamp(v: &Value) -> Result<String, String> {
+    let created = string(&v["CreatedAt"])?;
+    match v["Labels"].get(STAMP) {
+        None => Ok(created.into()),
+        Some(n) => {
+            let nonce = string(n)?;
+            if !hex(nonce, 32) {
+                return Err(WRONG_VOLUME.into());
+            }
+            Ok(format!("{created}/{nonce}"))
+        }
+    }
+}
+
 fn verify_volume(e: &Entry, v: &Value) -> Result<String, String> {
     if v["Name"] != e.record.volume
         || !owned(e, &v["Labels"], "volume")
         || v["Driver"] != "local"
         || v["Scope"] != "local"
         || !empty(&v["Options"])
-        || v["Mountpoint"] != e.record.root()
+        || v["Mountpoint"] != e.record.mountpoint()
     {
         return Err(WRONG_VOLUME.into());
     }
-    let created = string(&v["CreatedAt"])?;
+    let created = volume_stamp(v)?;
     if e.volume_created.as_deref().is_some_and(|expected| created != expected) {
         return Err(REPLACED_VOLUME.into());
     }
-    Ok(created.into())
+    Ok(created)
 }
 
 fn container_name(e: &Entry, seed: bool) -> String {
@@ -792,18 +1254,49 @@ fn initializer_caps(value: &Value) -> bool {
         .all(|need| caps.iter().any(|cap| cap.as_str().is_some_and(|cap| cap.strip_prefix("CAP_").unwrap_or(cap) == need)))
 }
 
+fn confined(host: &Value) -> bool {
+    host["Privileged"] == false
+        && host["CapDrop"] == serde_json::json!(["ALL"])
+        && host["SecurityOpt"] == serde_json::json!([GUARD])
+        && host["IpcMode"] == "private"
+        && host["CgroupnsMode"] == "private"
+        && host["Runtime"] == "runc"
+        && ["PidMode", "UTSMode", "UsernsMode"].into_iter().all(|k| host[k] == "")
+        && ["Binds", "VolumesFrom", "Devices", "DeviceRequests", "DeviceCgroupRules", "PortBindings", "Sysctls"]
+            .into_iter()
+            .all(|k| empty(&host[k]))
+        && host["PublishAllPorts"] == false
+        && host["AutoRemove"] == false
+        && host["RestartPolicy"]["Name"] == "no"
+}
+
+fn engine_mount(m: &Value) -> bool {
+    m["Type"] == "bind"
+        && matches!(m["Source"].as_str(), Some(SOCKET | "/run/host-services/docker.proxy.sock"))
+        && m["Destination"] == SOCKET
+        && m["RW"] == true
+        && m["Propagation"] == "rprivate"
+}
+
 fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State, String> {
     let cfg = &c["Config"];
     let host = &c["HostConfig"];
     let root = e.record.root();
     let role = if seed { "seed" } else { "container" };
-    let network = if seed { "none" } else { "bridge" };
+    let bridge = sidecar::name(e, "bridge");
+    let network = if seed {
+        "none"
+    } else if e.sidecar.is_some() {
+        &bridge
+    } else {
+        "bridge"
+    };
     let user = if seed { "0:0" } else { "agent" };
     let entry = if seed { serde_json::json!([INITIALIZER]) } else { serde_json::json!(ENTRYPOINT) };
     let caps_and_groups = if seed {
         initializer_caps(&host["CapAdd"]) && empty(&host["GroupAdd"])
     } else {
-        empty(&host["CapAdd"]) && host["GroupAdd"] == serde_json::json!(["0"])
+        empty(&host["CapAdd"]) && if e.sidecar.is_some() { empty(&host["GroupAdd"]) } else { host["GroupAdd"] == serde_json::json!(["0"]) }
     };
     if c["Id"] != id
         || c["Name"] != format!("/{}", container_name(e, seed))
@@ -816,22 +1309,11 @@ fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State,
         || !empty(&cfg["Volumes"])
         || cfg["Tty"] != false
         || cfg["OpenStdin"] != false
-        || host["Privileged"] != false
-        || host["CapDrop"] != serde_json::json!(["ALL"])
-        || host["SecurityOpt"] != serde_json::json!([GUARD])
+        || !confined(host)
+        || !empty(&host["Tmpfs"])
         || !caps_and_groups
         || host["ReadonlyRootfs"] != seed
         || host["NetworkMode"] != network
-        || host["IpcMode"] != "private"
-        || host["CgroupnsMode"] != "private"
-        || host["Runtime"] != "runc"
-        || !["PidMode", "UTSMode", "UsernsMode"].into_iter().all(|k| host[k] == "")
-        || !["Binds", "VolumesFrom", "Devices", "DeviceRequests", "DeviceCgroupRules", "PortBindings", "Tmpfs", "Sysctls"]
-            .into_iter()
-            .all(|k| empty(&host[k]))
-        || host["PublishAllPorts"] != false
-        || host["AutoRemove"] != false
-        || host["RestartPolicy"]["Name"] != "no"
     {
         return Err("Docker container identity, image or confinement differs from Luna's configuration".into());
     }
@@ -847,27 +1329,38 @@ fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State,
     let destination = if seed { SEED } else { &root };
     let no_copy = host["Mounts"].as_array().is_some_and(|mounts| {
         mounts.iter().any(|m| {
-            m["Type"] == "volume" && m["Source"] == e.record.volume && m["Target"] == destination && m["VolumeOptions"]["NoCopy"] == true
+            m["Type"] == "volume"
+                && m["Source"] == e.record.volume
+                && m["Target"] == destination
+                && m["VolumeOptions"]["NoCopy"] == true
+                && m["VolumeOptions"]["Subpath"].as_str().unwrap_or("").is_empty()
         })
     });
     let volume = |m: &Value| {
         m["Type"] == "volume"
             && m["Name"] == e.record.volume
             && m["Driver"] == "local"
-            && m["Source"] == root
+            && m["Source"] == e.record.mountpoint()
             && m["Destination"] == destination
             && m["RW"] == true
     };
-    let socket = |m: &Value| {
-        m["Type"] == "bind"
-            && matches!(m["Source"].as_str(), Some(SOCKET | "/run/host-services/docker.proxy.sock"))
-            && m["Destination"] == SOCKET
-            && m["RW"] == true
-            && m["Propagation"] == "rprivate"
-    };
-    if !no_copy || mounts.len() != if seed { 1 } else { 2 } || !mounts.iter().any(volume) || (!seed && !mounts.iter().any(socket)) {
+    let socket = if e.sidecar.is_some() { sidecar::mounted(e, c, "socket", "/run", false) } else { mounts.iter().any(engine_mount) };
+    let copy = seed && e.source().is_some();
+    let work = format!("{root}/work");
+    let extra = usize::from(e.layout2()) + usize::from(copy);
+    if e.layout2()
+        && (!sidecar::mounted(e, c, "work", if seed { "/luna-work" } else { &work }, true)
+            || (!seed && !environment(&cfg["Env"], "LUNA_DOCKER_PROXY", "2")))
+        || (copy && (!sidecar::mounted(e, c, "source", "/luna-old", false) || !environment(&cfg["Env"], "LUNA_RECREATE_SOURCE", "1")))
+    {
+        return Err("The isolated work or migration mount changed.".into());
+    }
+    if !no_copy || mounts.len() != extra + if seed { 1 } else { 2 } || !mounts.iter().any(volume) || (!seed && !socket) {
         return Err("Docker container mounts differ from Luna's configuration".into());
     }
+    container_state(c)
+}
+fn container_state(c: &Value) -> Result<State, String> {
     match (c["State"]["Status"].as_str(), c["State"]["Running"].as_bool()) {
         (Some("created" | "exited"), Some(false)) => Ok(State::Stopped),
         (Some("running"), Some(true)) => Ok(State::Running),
@@ -909,8 +1402,12 @@ mod tests {
     pub(super) fn entry(name: &str) -> Entry {
         let name = EnvironmentName::try_from(name.to_owned()).unwrap();
         Entry {
+            migration: None,
+            sidecar: None,
+            extra: Default::default(),
             record: EnvironmentRecord {
-                id: EnvironmentId::fresh(),
+                extra: Default::default(),
+                id: crate::environments::fresh_id(),
                 volume: name.volume(),
                 name,
                 engine_id: "desktop-1".into(),
@@ -928,6 +1425,8 @@ mod tests {
             slot: None,
             named_core: false,
             maintenance: 0,
+            control: false,
+            seed_version: crate::environments::seed::VERSION,
             update: None,
             removal: None,
             image_id: format!("sha256:{}", "b".repeat(64)),
@@ -1048,7 +1547,103 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_during_inspection_never_starts_the_container() {
+    fn failed_target_lock_and_readiness_checks_consume_the_prepare_claim() {
+        let _alone = crate::agents::stops_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let e = entry("work");
+        let id = e.record.id.clone();
+        let held = Target::insert(tmp.path(), e).unwrap();
+        let owner = crate::environments::coordinator::Connection::default();
+        let check = |reason: &str| {
+            let generation = owner.reserve(&id, "fixture".into()).unwrap();
+            let driver = Driver { root: tmp.path().into(), docker: Docker::scripted(|_| panic!("not ready")) };
+            assert!(owner.prepare(&id, generation, || Ok(driver)).unwrap_err().contains(reason));
+            assert!(owner.prepare(&id, generation, || panic!("consumed claim")).is_err());
+        };
+        check("in progress");
+        drop(held);
+        check("incomplete");
+    }
+
+    #[test]
+    fn discovery_retries_first_contact_but_attempts_only_one_unconfirmed_recovery() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let _turn = crate::agents::stops_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = entry("work");
+        let id = "e".repeat(64);
+        e.record.container_id = Some(id.clone());
+        e.seed_id = Some("d".repeat(64));
+        e.seeded = true;
+        e.seed_removed = true;
+        e.ready = true;
+        e.control = true;
+        resume_volume(&mut e, tmp.path());
+        let fixture = e.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let launches = Arc::clone(&calls);
+        let mode = Arc::new(AtomicUsize::new(0));
+        let state = Arc::clone(&mode);
+        let docker = Docker::scripted(move |args| match args {
+            ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
+            ["container", "ls", ..] => {
+                Ok(format!("{id} {}", if state.load(Ordering::SeqCst) == 0 { "exited" } else { "running" }).into_bytes())
+            }
+            ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
+            ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
+            ["container", "inspect", ..] => Ok(container_fixture(&fixture, &id, false, true).to_string().into_bytes()),
+            ["exec", "-u", "agent", _, "/usr/bin/sha256sum", "--", exe] => Ok(format!("{}  {exe}\n", fixture.core_hash).into_bytes()),
+            ["exec", "-u", "agent", _, _, "inspect"] => {
+                Ok(if state.load(Ordering::SeqCst) == 2 { b"lost\n".to_vec() } else { b"idle\n".to_vec() })
+            }
+            ["exec", "-i", "-u", "agent", _, _, "relay-seeded", start] => {
+                assert_eq!(start.len(), 32);
+                match launches.fetch_add(1, Ordering::SeqCst) {
+                    0 => Err(crate::environments::seed::Failure::Apply.message().into()),
+                    2 => Err(crate::environments::seed::Failure::Busy.message().into()),
+                    _ => Err("launch attempted".into()),
+                }
+            }
+            _ => panic!("unexpected Docker call {args:?}"),
+        });
+        let driver = Driver { root: tmp.path().into(), docker };
+        assert!(driver.observe_entry(&e, true).unwrap().is_none());
+        mode.store(1, Ordering::SeqCst);
+        let mut legacy = e.clone();
+        legacy.seed_version = 0;
+        let save = |receipt: &Entry| {
+            let mut store = Store::open(tmp.path()).unwrap();
+            store.entries[0] = receipt.clone();
+            store.save().unwrap();
+        };
+        save(&legacy);
+        assert!(driver.observe_entry(&legacy, true).unwrap().is_none());
+        assert!(driver.observe_entry(&legacy, false).unwrap().is_none());
+        save(&e);
+        assert!(driver.observe_entry(&e, false).unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        for _ in 0..2 {
+            assert!(matches!(driver.observe_entry(&e, true), Err(ObserveError::Launch(_))));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        crate::environments::monitor::live(&e);
+        assert!(driver.observe_entry(&e, true).unwrap().is_none());
+        mode.store(2, Ordering::SeqCst);
+        assert!(matches!(driver.observe_entry(&e, true), Err(ObserveError::Launch(e)) if e.contains("busy")));
+        assert!(driver.observe_entry(&e, true).is_err());
+        assert!(driver.observe_entry(&e, true).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        save(&legacy);
+        assert!(matches!(driver.observe_entry(&legacy, true), Err(ObserveError::Control(e)) if e.contains("needs Refresh")));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn coordinator_detach_during_prepare_inspection_revokes_the_starting_relay() {
+        let _alone = crate::agents::stops_for_test();
         let tmp = tempfile::tempdir().unwrap();
         let mut e = entry("work");
         let id = "e".repeat(64);
@@ -1058,21 +1653,24 @@ mod tests {
         e.seed_removed = true;
         e.ready = true;
         resume_volume(&mut e, tmp.path());
-        let guest = crate::corelink::GuestLink::new(e.record.id.clone());
-        let inspecting = guest.clone();
+        let owner = crate::environments::coordinator::Connection::default();
+        let generation = owner.reserve(&e.record.id, id.clone()).unwrap();
+        let inspecting = owner.clone();
         let fixture = e.clone();
         let docker = Docker::scripted(move |args| match args {
             ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
             ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
             ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
             ["container", "inspect", ..] => {
-                inspecting.close();
-                Ok(container_fixture(&fixture, &id, false, false).to_string().into_bytes())
+                inspecting.cancel(&fixture.record.id, generation);
+                Ok(container_fixture(&fixture, &id, false, true).to_string().into_bytes())
             }
+            ["exec", "-u", "agent", _, "/usr/bin/sha256sum", "--", exe] => Ok(format!("{}  {exe}\n", fixture.core_hash).into_bytes()),
             _ => panic!("a canceled inspection must not send {args:?}"),
         });
         let driver = Driver { root: tmp.path().to_owned(), docker };
-        assert_eq!(driver.ensure_running(&e.record.id, || guest.admit_start()).unwrap_err(), "the environment was detached");
+        assert!(owner.prepare(&e.record.id, generation, || Ok(driver)).unwrap_err().contains("attachment changed"));
+        assert!(owner.prepare(&e.record.id, generation, || panic!("canceled claim")).is_err());
     }
 
     #[test]
@@ -1229,8 +1827,10 @@ mod tests {
             _ => panic!("a different engine must not receive relay commands"),
         });
         let d = Driver { root: tmp.path().to_owned(), docker };
-        let pending = d.relay_command(&e.record.id);
-        assert!(pending.start::<()>(|_| panic!("foreign engine reached spawn")).unwrap_err().contains("engine changed"));
+        let pending = d.relay_command(&e.record.id, e.record.container_id.as_ref().unwrap());
+        assert!(
+            matches!(pending.start::<()>(|_| panic!("foreign engine reached spawn")), Err(RelayError::Unavailable(why)) if why.contains("engine changed"))
+        );
     }
 
     #[test]
@@ -1331,15 +1931,15 @@ mod tests {
         a.save().unwrap();
         drop(a);
         let mut b = Store::open(tmp.path()).unwrap();
-        let resumed = by_id(&b, &e.record.id).unwrap();
+        let resumed = &b.entries[0];
         assert_eq!(resumed.record, e.record);
-        assert!(ready(&b, &e.record.id).is_err());
+        assert!(ready(resumed).is_err());
         b.entries[0].volume_created = Some(verify_volume(resumed, &v).unwrap());
         b.save().unwrap();
         drop(b);
         e.volume_created = verify_volume(&e, &v).ok();
         let c = Store::open(tmp.path()).unwrap();
-        assert_eq!(by_id(&c, &e.record.id).unwrap().volume_created, e.volume_created);
+        assert_eq!(c.entries[0].volume_created, e.volume_created);
     }
 
     #[cfg(target_os = "linux")]
@@ -1378,7 +1978,7 @@ mod tests {
         e.record.container_id = Some(container.clone());
         let (id, exe) = relay_target(&e).unwrap();
         assert_eq!(id, container);
-        assert_eq!(relay_args(id, &exe), ["exec", "-i", "-u", "agent", id, &exe, "relay"]);
+        assert_eq!(relay_args(id, &exe), ["exec", "-i", "-u", "agent", id, &exe, "relay-seeded"]);
         assert_eq!(exe, format!("{}/luna/luna", e.record.root()));
     }
 

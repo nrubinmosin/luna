@@ -189,6 +189,23 @@ B1 is not reused.
 
 ### B2. Window process to core process (the core's endpoint, `endpoint/`, `ipc.rs`), and the window's own commands (`native.rs`)
 
+The Windows test build's opt-in background ProviderProbe exposes one
+operator sign-in prompt at a time in a private local directory. Only the
+test driver can request it, for the focused, identity-bound login of a
+named disposable account on the expected guest. The test parser bounds
+OSC payloads at 64 KiB, retains the latest challenge across redraws and
+stops before submitting a reply. It reports overflow after 128 KiB of PTY
+output without a challenge. The app
+checks Claude's exact HTTPS origin and authorize path on the OSC 8
+destination or Codex's device page and code. It keeps prompt text out
+of the driver and log, creates
+`out.txt` exclusively and accepts one bounded, private, single-line
+`in.txt` for the same Claude challenge (`native/probe.rs`,
+`term/probe.rs`). No endpoint or MCP command exposes these operations.
+The operator must verify the provider and intended guest. Same-user
+processes can read the handoff and a killed harness can leave files
+behind. See [the probe procedure](../testing.md#background-probe-on-windows).
+
 Account, Library and CLI management, including settings reads and writes, are
 available to admitted same-user peers. They use the Call lane only. Requests
 are bounded by the endpoint frame limit and deserialized in `corecmd.rs`.
@@ -200,13 +217,29 @@ the private window drafts are not endpoint commands. There is no MCP access
 to these commands. The lane, malformed argument and path refusal tests cover
 both the old and new names.
 
-A window attached to a guest refuses local file reads, local openers,
+[ADR-0040](../adr/0040-one-window-for-all-targets.md) describes simultaneous
+links. Throughout this model **planned** rows describe controls still to
+come. The Library panel uses This PC. A guest launch receipt cannot
+select an entry there. Guest processes still use their own local socket.
+
+The window keeps its native link and a separate UI link to each running
+environment. The receiving link chooses the destination model.
+The Call-only `coordinate_environment` protocol operation requires an
+admitted `ui` peer with matching version and fingerprint on a supported
+native core. The window checks both fields too. As with other B2 commands,
+an admitted local peer can claim that role and build. The endpoint
+refuses stop-only and guest UI connections. The core parses a closed
+operation enum, checks the build gate and looks up target IDs in its
+registry. Neither generic window dispatch nor MCP exposes the operation.
+B8 covers the receipt and confirmation checks.
+
+Each guest host adapter refuses local file reads, local openers,
 native pickers, app updates and power actions before calling a desktop
 handler. Guest output does not share the native output sinks. Explicit text
 paste is allowed, but file and image paste and file drops are unavailable.
 The host chooses this policy from the inspected attachment, not from an
 event or a path sent by the guest. An old NVIDIA sync offer cannot turn
-off the host's setting while a guest is selected.
+off the host's setting through a guest adapter.
 
 The host checks ownership against the registry and local engine before
 starting the relay. The guest hello's environment ID, revision, platform,
@@ -217,7 +250,7 @@ lookup, termination, or native installer hold.
 
 The window accepts only typed terminal, helper, removal, CLI, account
 health and Docker approval question events from a guest. It accepts a
-question only for the selected environment and stamps the relay revision
+question only for the receiving environment and stamps the relay revision
 itself. An answer cannot go to a different or reconnected relay and never
 runs the command on the host. Notifications, file opens, update events,
 power events and lifecycle events are not accepted. The reader bounds the
@@ -225,20 +258,27 @@ frame, the event and terminal output sizes. The mailbox bounds queued
 events by bytes and count, and checks their attachment again at delivery.
 PTY sinks belong to their attachment. Replies must correspond to pending
 requests, whose count is bounded and whose original transport is closed
-on switch. Native and guest dispatch do not fall back to each other's
+on replacement. Native and guest dispatch do not fall back to each other's
 connection. A window workflow keeps the attachment that supplied its
 inputs through checks, writes, confirmations and delayed retries. An
 explicit recovery can act on durable rows read from a new attachment,
 but a delayed action cannot inherit that attachment. Account permission
 and shared-settings controls use the attachment that supplied their rows.
 An app update can stop or release only the core named by its confirmation,
-even when that core reconnects. Native desktop
-toasts carry the target generation they were shown for, checked on
-activation and again on delivery. Checks cover wrong-version hello, a
+even when that core reconnects. Only This PC may request or issue desktop
+toasts. For a guest chat the window derives a waiting notice from its own
+catalog and an admitted session poll. A guest `ui://notify` is refused.
+The label comes from the registered target and grants no routing authority.
+The Windows worker checks both desktop and source bindings before display.
+Activation and delivery check that the target remains registered.
+A click conveys only navigation to a chat still in that catalog, so
+replacing the reader cannot redirect it to a different target. Sidebar Start uses the native coordinator's status,
+revision and fingerprint after a workspace flush. Guard questions name
+the incoming target and keep that binding through a focus change. Checks cover wrong-version hello, a
 stalled or dead relay, a queued request on an old attachment, forged
 desktop events and reuse of a session ID in another workspace.
 
-The Linux guest's `luna relay` is a stdio transport for an already authorized
+The Linux guest relay is a stdio transport for an already authorized
 guest exec. It opens no listener and uses no discovery credential. Its
 guest-local socket is held to the same server PID check as the native window
 (`corelink::connect_verified`). Before connecting, the relay validates the
@@ -247,8 +287,10 @@ against private, bounded discovery. Readable evidence of a reused PID
 counts as stale even if signaling that process would be refused. A missing
 or unreadable live identity or a wrong server PID sends no bytes and does
 not trigger a replacement. A stale record or no record allows
-a core start under the existing singleton lock. The server still checks the
-connecting process's OS facts before reading the hello. That process is the
+a seeded start under the singleton lock through the coordinator's
+`relay-seeded` (B10). In a guest volume, `relay`, `relay-ui` and
+`relay-control` are attach-only. The server checks the connecting
+process's OS facts before reading the hello. That process is the
 relay, not the host client. A process confined inside the guest does not
 become less confined by invoking the relay directly. An actor already able
 to launch an admitted guest exec with its own stdio can speak the core
@@ -293,6 +335,9 @@ the check, so a process able to replace a component can race that open
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |
+| S, E | A guest claims This PC authority while the native link is also live | **Mitigated.** The inspected UI link supplies the origin. Guest routing labels are refused and the guard environment is cross-checked. Desktop commands and notifications remain restricted to This PC. The focused board never determines a frame's authority. |
+| S, T, I | Identical account or session IDs, delayed events or consent cross targets or survive reconnect | **Mitigated.** Pending requests stay on their original connection. Mixed-board places, focus requests, terminal caches, PTY routes, helper openings and usage generations include the target. Guest layouts can supply only IDs in their own catalog. A malformed guest place never falls back to a local chat. Missing guest models block New chat and Accounts. The Accounts selector replaces the panel entity. Rename questions retain the selected and native bindings, delete and editor requests retain the selected binding. `account_selectors` and `move_account_selectors` use the Call lane only on This PC. The guest route and guest dispatch reject these commands. Tests include `a_selector_answer_cannot_follow_either_link_to_a_replacement` and `guest_account_editor_and_delete_do_not_follow_a_switch`. A pending quick chat keeps the target that checked trust. Switching New chat targets replaces the dialog entity and all consent. Only This PC receives Start after checking a fresh receipt. Tests include `changing_target_discards_consent_models_and_late_answers_even_on_a_round_trip` and `closing_before_a_fresh_receipt_cancels_the_start`. Keyboard input requires the active place, including after a late import moves a peek. An unreadable guest list cannot authorize pruning or complete migration. Regression tests include `cold_guest_pane_cannot_type_into_the_visible_native_terminal`, `late_guest_merge_keeps_the_peek_and_its_keyboard_on_the_same_chat`, `quick_fallback_keeps_the_catalog_that_checked_trust`, `mixed_board_keeps_colliding_terminals_separate_through_loss_and_removal` and `damaged_slots_do_not_discard_neighbors_or_route_a_guest_as_local`. Calls and events check the attachment generation, process incarnation and connection revision. Each target has separate workspace models and polling. Guest bindings include the coordinator incarnation and target generation. A new coordinator can reconcile a healthy UI reader without transferring old consent. At delivery, queued events take the current coordinator stamp only on the same guest reader. Replaced readers lose their events. PTY generations and offsets remain in force. Guard questions already in the dialog layer, picker results and consent keep their original binding. A lost removal reply keeps writes frozen until a fresh registry snapshot confirms the outcome. |
+| D | One guest exhausts the window queue | **Mitigated.** The mailbox serves ready links in turn. This PC has an independent 256 events and 4 MiB. Guests share 1,024 events and 16 MiB, capped at 256 events and 4 MiB each. Each target can queue up to 32 guard questions. Event overflow clears only the requesting reader’s queue before resync. Output is limited to 256 MiB and 65,536 pieces per target through parsing, including across reconnects. Together guests can hold at most 1 GiB and 262,144 pieces. Neither guest aggregate includes This PC. Excess output is dropped and counted by the pane. Host link state bypasses the budget. Each guest catalog can produce at most one waiting toast per 30 seconds across reconnects. Chat names in these notices are stripped of control characters and limited to 80 characters. The three-link workspace test checks isolation during overflow and recovery. |
 | S, E | Any local process opens the core's endpoint and drives it | mitigated ([ADR-0021](../adr/0021-core-endpoint-by-os-identity.md)): no secret; the endpoint lets in only this user's unconfined processes. Windows: a named pipe whose protected DACL names the user and SYSTEM (and Administrators, below), with a medium no-read-up, no-write-up label, remote clients rejected (`endpoint/win.rs` `pipe_sddl`, `Listener::instance`). Unix: a socket in `core/` (`0700`), itself `0600` (`endpoint/unix.rs`). Before anything is read the core reads who connected (`peer/`, `coreproc.rs` `serve`) and refuses, fail closed, another user, and on Windows a token below the core's integrity; the refusal says nothing back and is logged with the pid, image and reason. Dispatch is an explicit allowlist (`corecmd::COMMANDS`). Tests: `peer/mod.rs` `another_user_is_refused_and_an_administrator_may_only_stop_it`, `peer/win.rs` `a_low_integrity_client_cannot_open_the_pipe`, `an_anonymous_client_is_refused` |
 | S | A process takes the endpoint's name first, or serves it as well, and a window talks to it | mitigated: a fresh random name per core; on Windows the first instance is made with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a name already held is refused, and every later instance must read back the first one's DACL and label, so the core never joins a pipe of someone else's (`endpoint/win.rs` `Listener`); on Unix `bind` refuses a name with anything at it. The window checks that the endpoint's server is the pid `core.json` names before it sends a byte (`corelink.rs` `hello`), and opens the pipe at identification level, so a server that is not the core can act as nobody. Codex's Windows sandbox could not make an instance of the name (0.167.0, measured). Tests: `a_squatted_name_is_refused` (both), `an_endpoint_served_by_another_process_hears_nothing`, `names_are_fresh_and_nothing_else_is_opened` (a remote pipe or a path out of `core/` is never opened) |
 | E, T | The window passes on a command the core does not take from it (the protocol's `shutdown`, a keystroke command as an answered call), or a path of a caller's making reaches a command | mitigated: the window's commands are calls inside the window process, made by its own code alone (`native.rs` `dispatch`): there is no page, IPC or script to make one. Of them, only the commands of `corecmd::COMMANDS` go to the core, each on its lane (`corelink.rs` `passes`); the core holds each frame to the same table: its endpoint takes a command only on its lane of `COMMANDS` (the protocol's `info` and `shutdown` as calls), so a call sent as a SEND frame is dropped with a log line, never run on the connection's reader thread, and a send-lane command or a name `COMMANDS` does not list sent as a request is answered with an error (`coreproc.rs` `off_lane`, in `requests` before anything but a stop-only peer's refusal, which comes first so such a peer learns nothing of the commands); a frame of a kind no client sends (`RES`, `EVENT`, any other) ends the connection unanswered (`frame_lane`); the log line names a command the core has, never a peer's other text; and `dispatch` refuses a name `COMMANDS` does not list. A peer gains no command by the lanes; the window's own run by name from `OWN` and `OWN_SENT` (`native.rs`, `native/panels.rs`, `native/dialogs.rs`), none of them a name of the core's. Every account path argument is an `AccountPath` and every folder path an `AbsPath` (`boundary.rs`: absolute, no `.` or `..` part, no device or verbatim prefix, no stream suffix), checked as the arguments are read, in the window's own commands as in the core's. An `AccountPath` (the commands that write account config, use credentials, set trust or may run a CLI on the account, such as `codex_models`, `codex_defaults`, `claude_models`, `claude_defaults`; and `saved_title`, read-only but read under the folder named, as `OrEmpty<AccountPath>`: an empty path answers no title, reading nothing) is a folder directly in a provider's folder under the accounts root, a valid account name, no trailing separator, neither it nor the provider's folder a link, junction or mount point, and resolving (`canonicalize`, handle-based on Windows) to that folder under the resolved root by the very name given, so `name.`, `name `, 8.3 and case spellings are refused. `sessions_meta` takes a list of chats and holds each entry's account path to the same check inside the function (`pty/probe.rs`, `AccountPath::try_from`, once a path a call), before anything under it is read: an entry refused answers no meta, nothing under its path read, and does not fail the others. **Residual**, what any same-user process the endpoint admits can do (section 6, R3): every command of `COMMANDS`, each on its lane, among them start a chat in any folder in any mode (`ensure_claude_session`, `ensure_codex_session`), type into any running session (`write_session`), stop, kill (`kill_session`; `kill_orphan`, held to the session's start: its generation and the core's random mark) or delete sessions and helpers, arm or disarm the PC's power-off (`arm_power_off`) and keep it awake, mark a folder trusted for a Claude Code account, or start a Codex chat with a `trustFolder`; say `role: "ui"` in its hello and be sent every event the core sends a window, every session's terminal output (`pty://output`) among them (`coreproc.rs` `serve`, `broadcast`); and ask the protocol's `shutdown`, refused only while an update's stop holds the core for another window (`agents::admit_shutdown`), which stops every session the core runs (`leave`, `wind_down`). The window's own commands (`OWN`, `OWN_SENT`) run in the window process and are not reachable through the endpoint. Tests: `corelink.rs` `the_window_passes_on_nothing_the_core_does_not_list`, `coreproc.rs` `each_command_is_taken_on_its_own_lane_alone`, `a_frame_on_the_wrong_lane_is_dropped_or_answered_with_why`, `a_frame_of_a_kind_no_client_sends_ends_the_connection`, `native.rs` `every_command_the_window_names_is_dispatched`, `corecmd.rs` `bad_paths_are_refused_before_anything_runs`, `every_listed_command_is_answered_and_nothing_else_is`, `boundary.rs`, `pty/probe.rs` `a_saved_title_is_not_looked_for_outside_lunas_accounts`, `a_chat_on_a_refused_account_is_not_looked_at_and_each_account_is_checked_once`. Moved in part from B1 with 0.20 (F9) |
@@ -348,8 +393,8 @@ Discard is bound to the reviewed draft contents. Save still checks file
 identity, revision, and syntax.
 The draft may hold the config's secrets and is private like the file it copies.
 
-Image maintenance adds a host-only Settings request tied to the selected
-target generation, original container ID and the authenticated digest.
+Image maintenance adds a host-only Settings request tied to the native
+connection revision, original container ID and the authenticated digest.
 It is not a guest command, event, or MCP operation. The existing guest
 peer check runs before the dedicated maintenance hello is read. An idle
 maintenance request closes guest command admission, drains starts, and
@@ -360,7 +405,9 @@ container replacement.
 
 ### B3. Agent sessions to the hub (`hub.rs`, `mcp/`)
 
-The Docker guard has a separate loopback route and eight inspection slots.
+The legacy Docker guard has a separate loopback route and eight inspection
+slots. Layout 2 registers no guard policy or launch credential. The proxy
+handles approvals through the native link (B11).
 Before the hub reads its bounded hook body, it checks the chat's current
 launch token. The guard checks it again after reading and only acts on the
 same launch after inspection. Its separate command hook returns a blocking
@@ -378,6 +425,8 @@ Failed inspection does not consume a grant or let the command run.
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |
+| I, E | Aggregating the window extends an agent's authority across targets | **Planned invariant for simultaneous links.** Each core keeps its own hub, token registry, session lookup and dispatch. Even `scope: "all"` ends at that core. Neither the UI nor guest control forwards MCP requests to other targets. |
+| I, E | A guest reads the native Library queue or an agent claims authority to decide returns | **Implemented.** Only tooled This PC sessions discover the two tools. The dispatcher checks the core volume independently of arguments and scope. No tool gets a review token. See section 5. |
 | S | A local process or web page posts forged hook events or MCP calls | mitigated: loopback only (`hub.rs:79`); every hook carries its chat's secret, in its URL's path or as a bearer token, none or a wrong one answered 403 (`hub.rs` `route`, F7); MCP needs a per-session bearer token, looked up by its SHA-256 (`agents/registry.rs`, H1); a browser cannot set `Authorization` cross-origin without a preflight the hub never answers |
 | S | One session posts hook events as another chat | fixed (F7) |
 | T, D | A hook a session posts with its own secret (a prompt-injected session reads it off its environment, `LUNA_HOOK_URL`, which its shell tools inherit) says its turn is over (`Stop`) while it works, so its lifecycle record reads ended and an armed power-off fires under it | **residual**, bounded: only that session's own record moves (F7); its registry saying busy keeps it active for 60 s against the hook (a Codex chat's hooks end no turn at all: its rollout does), what its turns started stays seen in its job, and every hook moves the activity stamp, so the quiet window and the countdown must then pass whole with no session active; what a session fakes about itself cuts off only its own work. Every other way a record can be wrong errs active: a state not read is `unknown`, which holds the PC and the rule ([ADR-0031](../adr/0031-one-lifecycle-record-per-session.md)) |
@@ -407,8 +456,9 @@ continues to use the existing token, caller, and subtree checks.
 A provisioned Linux guest sets the Docker environment identity on core
 startup. The core validates the engine-visible work tree and strips the
 startup marker and inherited guard credentials before launching a CLI.
-Each environment chat and helper gets its own guard hook credential in
-the process environment. Native sessions get no guard. Claude's shell
+Only legacy environment chats and helpers get a guard hook credential
+in the process environment. Layout 2 adds no Docker hook for either
+provider. Native sessions get no guard. The legacy Claude shell
 matcher is separate from its status hooks. Codex receives the exact hook
 hash in the same `hooks.state` table as its other trusted hooks.
 
@@ -425,8 +475,10 @@ account settings sync. Relaying or reattaching cannot start another pass.
 
 Guest core startup from `relay.rs` uses the running executable and fixed
 arguments, with no shell or privilege change. It strips inherited session
-variables, separates the core process group, and sends core stdin, stdout,
-and stderr to the null device. The relay does not hold a session job, transfer
+variables and separates the core process group. A seeded launch uses
+a private socket on stdin to exchange the envelope and acknowledgment
+(B10). Probe stdin and all core stdout and stderr go to the null device.
+The relay does not hold a session job, transfer
 CLI credentials, or change either provider's launch rules. Losing the relay
 does not stop the core or its sessions.
 
@@ -438,7 +490,11 @@ The test flavor alone accepts `luna-test-fake-cli.json` under the executable's
 own accounts tree, provisioned explicitly by `luna-test-fake-root`. A
 different core data directory, any custom accounts root, or a linked
 ancestor cannot be used for fake selection. Parent and child derive the
-same root from the executable's location. The harness must create the
+same root from the executable's location. A Windows core copy must be
+under the launcher's exact `core/<copy key>` directory. With environments
+enabled the key includes the release version. A different build directory
+is refused (`mismatched_core_data_dir_cannot_nominate_a_fake_root`).
+The harness must create the
 account directory and record its filesystem identity outside the account
 tree. It refuses to adopt existing folders and refuses both providers'
 credential filenames without reading their content. The marker names a
@@ -481,6 +537,7 @@ account-folder trust boundary (B5).
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |
+| S, I | A sign-in pane uses another target's account or sends the user to a callback on the wrong host | **Mitigated.** The selected link owns the login PTY and account directory. Cleanup keys include the target and session ID. Switching or losing the target closes the login view. The guest core tags login PTYs with the admitting UI socket. Disconnect stops its logins, including starts racing registration. A stale connection cannot kill a login on a replacement reader. Tested by `guest_ui_disconnect_ends_only_its_logins_and_refuses_a_late_start`, `guest_ui_disconnect_stops_a_device_login_pty` and `switching_or_losing_accounts_cancels_the_login_on_its_own_link`. Guest Codex uses `login --device-auth` and guest Claude Code keeps code paste. Native login stays local. Neither requires relaying credentials between cores. |
 | D | The power-off barrier fires after the notifier claims an eligible place refusal but before its write enters power admission | mitigated: the outstanding refusal remains pending through the typing claim (`agents/notifier/mod.rs` `places_pending`), and admission counts the write itself (`power/admission.rs`). Test: `an_unread_answer_allows_countdown_but_a_place_refusal_holds_it` |
 | T, E | Shell or argument injection through spawn parameters | mitigated: children start from an argv vector, never a shell (`pty/spawn.rs:196`); modes and sandboxes are checked against fixed lists, spelled exactly, models and efforts against the account's catalog, and with no catalog an effort is a plain lowercase word, a model passed as its own argument (`agents/spawn/background.rs` `background_spec`); text Luna types is refused if it holds control characters (`agents/admission.rs` `plain_text`) |
 | E | Luna pre-approves a tooled session's spawn of a helper in a wider mode | mitigated: Claude Code omits spawn from the allow list and follows permission mode changes live. Codex requests spawn approval unless Luna passes `never` and can rule out managed policy changes (`codex/config.rs`). Account config alone cannot qualify. Luna's Auto-review default also keeps the prompt. Helpers replay the policy reported by their thread once its first turn starts. A replacement thread drops the saved policy and its spawn exception, then reports its own policy. An implicit or managed `never` can reject a spawn requiring approval without full disk write. **Residual:** Codex fixes its spawn exception at launch. A chat whose launch pre-approved spawn keeps that approval after the person switches to Ask for approval in `/permissions`. The person answers CLI prompts in the pane, and a helper's ancestor answers using the current ask ID. F1's mode cap was removed by the 2026-11-20 amendment of [ADR-0030](../adr/0030-scope-of-0-20.md) |
@@ -534,11 +591,11 @@ the usage hold and edit lock. Guest sync checks device, inode and Linux
 removal, move-out, or move-in, regardless of the event's spelling, even if a
 replacement reused the inode within the same birth-time tick. Luna's create,
 rename and delete invalidate outstanding snapshots under the edit lock.
-Copies without verifiable continuity through admission are skipped and
-logged, including if the edit lock cannot be taken, birth time is
+Copies without verifiable continuity through admission fail with a
+redacted status, including if the edit lock cannot be taken, birth time is
 unavailable, the filesystem's notifications are not known to be local, or
-the watch loses events. Only the source and one destination are held for the
-bounded, no-follow file reads and replacement. An external rename after
+the watch loses events. Each template pass holds one destination at a time for bounded,
+no-follow file reads and replacement. An external rename after
 admission can leave the admitted directory at a new name when the write
 commits. Sync rejects multiply linked settings files. The native sync still
 uses its existing path and link policy. Direct
@@ -666,6 +723,10 @@ also exercises 8.3 names on volumes that assign them.
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |
+| T, I | Configuration delivery transfers login or trust state or overwrites the wrong account | **Implemented for delivery.** See B10. The guest writer checks held account identity and continuity, takes a nonblocking usage hold under the edit lock, verifies replacement and reuses the Codex child-state merge. Only a confirmed move on This PC changes shared rules on rename. The question covers both names and rules already on the destination. The window checks the revision again before a guest rename. The native writer checks a revision covering the approved names, blocked accounts and Library settings. A guest receives no selector decision. The window uses only the approved names after the bound guest rename succeeds. The two writes are separate. Failure of the native move leaves the guest rename in place and raises a notice. Tests include `selector_choice_is_bound_to_both_names_and_the_current_rules` and `failed_shared_move_still_follows_the_guest_folder_and_warns_after_panel_close`. |
+| T, E | Guest content reaches host prompts or writes outside the Library | **Partial.** The list tool brings labeled untrusted guest data into This PC agents’ context without a click. A model may follow instructions there. This PC owns the source. Helpers edit a guest copy outside Luna data. Hold directories on both ends and reject links, invalid types, excessive sizes, Windows name hazards and case collisions. Guest edits take effect locally at once. Stage returns outside the host source and show the target and diff in Library for acceptance or rejection. Only acceptance permits host layout and distribution. |
+| S, T | An agent substitutes items or claims the operator already approved an edit | **Implemented.** Only the matching native window can submit a decision. Bind the click to the target, operation, current source and item, diff and requester. After 120 seconds an unanswered request expires. The item stays pending. |
+| T, D | A stale acknowledgment, duplicate return, seed or removal loses edits | **Implemented.** Journal whole items by source incarnation, operation ID, base manifest and submitted hash. Compare under lock and retain pending versions through the decision. Match the acknowledged hash to the current copy before replacing it. Reconcile before seeding, preserve pending returns before Remove and bind last-item removal to guest inventory. |
 | T | Library sync follows a planted symlink or junction out of the account folder | mitigated: links are refused on read and write at a copy and below it (`library/files.rs` `read_at`, `read_dir_files`; `library/folders.rs:251`), and above it: every folder between the account's folder (for a Claude Code folder copy an earlier Luna left in its own `library-folders/`, Luna's data folder, so `library-folders/` too; for a copy an earlier Luna laid into a listed folder outside every account's and the data folder, that folder, never one inside them, and none, so no removal, for one in a folder no longer listed) and the copy is looked at before the pass backs it up, writes it or takes it out (a copy no longer wanted, as Luna wrote it or changed there: the note stays for a later pass), and the folders those leftovers leave empty are pruned through no link (`library/folders.rs` `prune_folder_dirs`, the copies' own layout alone), a link or junction there refused before anything is read through it, a link to nothing included, and a path with a `..` below its top refused too, a note in `library-folders/` of any other shape than a copy's place kept and never followed (`library/pass.rs` `folder_copy_place`) and named in the place's problem or the log (`library/files.rs` `no_link_between`, `top_of`; tests `library::pass::tests::a_linked_folder_above_a_copy_is_neither_written_nor_emptied`, `library::pass::tests::nothing_is_taken_out_through_a_link_on_the_way`, `library::pass::tests::a_leftover_behind_a_linked_library_folders_is_not_taken_out`, `library::folders::tests::a_linked_library_folders_is_not_pruned_through`, `library::pass::tests::a_link_to_nothing_above_a_copy_keeps_its_note`, `library::pass::tests::a_note_in_library_folders_that_leads_elsewhere_is_refused`, each a symlink on Unix and a junction on Windows). The account folder itself may be the person's link. Account names reject `.` and `..` (`accounts.rs:49`). Check-then-use remains (R6) |
 | T, S | A new account's first sign-in runs on another folder: the accounts root (a link) retargeted, or another folder put at the account's name, between the create and the login, or a live login of the same name on another folder attached to | mitigated: `create_account` makes the folder through the provider's held handle and answers its identity on the drive (`CreatedAccount`); the login carries it (`accountId`), the core starts the CLI only while the folder at that path is still that one (`still_the_account`), and attaches only to a live session whose own folder had that identity as it started (`pty::spawn` `same_account`, `accounts::folder_identity`). Residual, accepted (R10): the CLI opens the folder by path after the check, and a same-user process can retarget the root in that window; it already reaches every account folder (R3). |
 | T, D | An account's deletion is led elsewhere: its provider's folder or its own planted as a link or junction, a mount inside it, or the folder swapped between the question and the yes | mitigated: the folder is held to `boundary::account_in` first (neither the provider's folder nor the account's a link or junction, and the account inside the accounts root once both are resolved). Then, under the library's lock, the accounts root in Settings is checked to be the one the deletion started from, and the folder is removed through handles (`held::Dir::remove_tree`, `accounts.rs` `remove_account_dir`): the root opened as it leads (a link of the person's choosing), the provider's folder and the account's opened relative to it as themselves (on Windows any reparse point, not only a link, is refused; on Unix `O_NOFOLLOW`, and both on the root's device), the account's emptied relative to its own handle (a link or junction inside removed as itself, never followed; on Unix the whole tree is looked over first and a folder on another device, a mount, refuses the removal before anything goes) and then removed. The native window's Delete... names the folder by path and identity on its drive (`account_identity`: volume serial and file id, or device and inode, reached through the same handles), and its yes removes only the folder whose handle has that identity (`delete_account_checked`): one made again at the name is refused with nothing deleted. On Windows the account's folder is held without delete sharing, so it is neither renamed nor deleted by anyone else while it is emptied. Tests: `a_deletion_goes_through_no_link`, `a_deletion_takes_only_the_folder_asked_about` (a folder made again between question and yes; a junction or symlink and a read-only file inside), `held::tests::a_tree_goes_as_held_and_no_further`, `held::tests::another_device_is_not_removed_into` (the device decision; no mount is made in a test), `a_root_changed_under_the_lock_deletes_nothing` (the root looked up again under the lock). Residuals: on Unix a mount is found by its device (`st_dev`) alone, so a bind mount of another tree on the same device (Linux, which Luna does not ship, or a rare one on macOS) is not seen and the deletion descends into it, removing what is under that mount (no mount table is read; a link there is still removed as itself); on Unix, between the last look at the emptied folder's name and its `rmdir`, another empty folder put at the name goes instead and the emptied one stays (R6); a change of the accounts root in Settings is not itself under the library's lock, so one made after the recheck changes the settings but not which folder goes |
@@ -901,37 +962,56 @@ as it did previously. The warning does not block downloads.
 ### B8. Host provisioner and guest to the Docker Desktop engine
 
 The [Docker driver](../architecture/docker-environments.md) owns the
-management container and volume. Settings lists owned environments and can
-create, select, update, recover, start, stop, remove or forget one in an
+management container and data volume. On layout 2 it also owns the work
+volume, bridge, sidecar and its three volumes. Settings lists owned environments and can
+create, attach to, update, recover, start, stop, recreate, remove or forget one in an
 enabled Windows x64 build. These are B2 host-only commands. No MCP tool exposes
 these operations. The B2 relay is long-lived, keeps the guest's OS peer
 checks, and validates identity before session calls. Its bounded event
-and reply paths are scoped to one attachment. The host can return to
-This PC even if the registry is unreadable.
+and reply paths are scoped to one attachment. The native UI link stays
+available even if the registry is unreadable.
 The host neither opens a guest Unix socket nor uses a guest PID in a local
 process operation.
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |
-| S, T | A foreign or opposite-flavor resource shares a Luna name or the daemon changes | mitigated for accidental collisions and stale state: fixed local Linux named pipe, verified Docker Desktop Linux x64 and root layout, rechecked engine ID, private registry and full container IDs recorded from Luna's own create responses. A named candidate without an ID receipt, or a volume without a creation stamp, results in Recovery. Accepted residual: the checks and operations run on separate CLI connections. Moby looks up a full container ID first, then falls back to an exact name when no container has that ID. A full ID is a valid name, so if the verified container disappears after the check, a later operation can act on a different container named with that ID. This includes Update's maintenance `exec` on the original, rollback `stop` and `rm` on the candidate, `rm` on the original, and the final candidate `rename`, as well as ordinary start and exec. The ownership checks do not protect against a concurrent engine client, which already has full control of the engine and can act on Luna's containers and volumes directly. |
-| T, E | A replacement container grants additional mounts, user privileges or host namespaces | mitigated: exact selected image ID, named volume path and socket source, two mounts only, expected user and groups, all capabilities dropped, no-new-privileges and private namespaces, checked against daemon inspection before use |
+| S, T | A foreign or opposite-flavor resource shares a Luna name or the daemon changes | mitigated for accidental collisions and stale state: fixed local Linux named pipe, verified Docker Desktop Linux x64 and root layout, rechecked engine ID, private registry and full container IDs recorded from Luna's own create responses. Never use an unrecorded resource. For sidecar cleanup, a lost stopped guest or initializer receipt, or an unpublished Update candidate, require the exact reserved name plus environment, role and flavor before removing an orphan. New volume stamps include a random creation label. Older timestamp-only receipts cannot distinguish same-second replacements with copied labels. Accepted residual: the checks and operations run on separate CLI connections. Moby looks up a full container ID first, then falls back to an exact name when no container has that ID. A full ID is a valid name, so if the verified container disappears after the check, a later operation can act on a different container named with that ID. This includes Update's maintenance `exec` on the original, rollback `stop` and `rm` on the candidate, `rm` on the original, and the final candidate `rename`, as well as ordinary start and exec. The ownership checks do not protect against a concurrent engine client, which already has full control of the engine and can act on Luna's containers and volumes directly. |
+| T, E | A replacement container grants additional mounts, user privileges or host namespaces | mitigated: exact selected image ID, layout-specific mount set, socket source and access mode, expected user and groups, all capabilities dropped, no-new-privileges and private namespaces, checked against daemon inspection before use |
 | T, D | A volume is swapped between lookup and allocation, or a crash leaves a partial tree or executable | mitigated: create a stopped holder with copy-up disabled, verify the volume through the holder, and start the socketless initializer by ID. Its verified mount stays pinned through management-container creation. The initializer adds only missing directories, and the executable installer hash-checks before a no-replace rename. Tests cover a replacement after lookup, a partial tree, and retries after recording the container ID, after seed removal, and after installing the executable. Residual: before pinning there is no Docker volume ID, so a replacement indistinguishable by name, labels, creation stamp and mount metadata is not detectable. |
 | I, E | Host account or Docker configuration leaks into the guest, or a CLI launch chooses someone else's Docker | mitigated: B4's guest identity is unprivileged, and the host CLI uses absolute argv, protected Program Files, a known working directory and no inherited environment or user Docker configuration. B5's accounts for both providers stay under the guest volume's own `luna/accounts`, without a configurable override or a host account mount |
 | D | A Docker CLI operation hangs or floods host pipes | mitigated: short operations bound both pipes and share a deadline. A canceled attach cannot start the container after inspection. The long-lived relay bounds its hello and stderr and is canceled on detach. The Windows job contains the local relay and its descendants before any can run, including descendants retaining pipes after the leader exits. |
 | T, D | Updating races a session start, misidentifies a rollback target, or discards the data volume | mitigated within Luna: guest admission and PID namespace verification precede the old container's exit. With starts sealed, the core refuses active keeper ties and reaps only its own empty keeper by closing its pipe. The process scan still refuses unexpected processes, including unverified keepers. The host journals full IDs and phases before operating on the replacement and requires a verified stopped container at the check before removal. A rollback first verifies the unpublished candidate has only its expected probe processes before stopping it. Recovery is bound to the displayed journal, and a canonical name lookup can veto a rename but cannot confer a receipt. A missing receipt never authorizes adoption or cleanup. No volume is created or removed by update. The concurrent Docker-client residual above applies to every check followed by a destructive call. |
-| T, D | A stale row, active guest or substituted resource leads to permanent deletion | The host checks target generation, selection, the locked registry fingerprint and explicit volume confirmation. Running guests must admit idle maintenance. The removal journal keeps original receipts and requires fresh confirmation to resume. Forget requires a recorded missing receipt or a fresh, successful Docker Desktop probe with a different engine ID. A failed probe cannot establish a mismatch. Forget clears only the local registration and host workspace. Both actions retire the writer and remove only the validated ID's host workspace through a held directory. Accepted residuals with a concurrent engine client: container removal adds another use of Moby's full-ID/name fallback above. After the last holder goes, Docker has no atomic conditional volume removal. A replacement after final verification can be deleted. Luna verifies again immediately before each removal, never forces it and never retries automatically. The engine and its clients already control these resources. |
-| T, I, E | A guest with the socket behaves as an independent Docker client | accepted design limit: the socket authorizes more than the management container can do by itself, including access to other resources and Docker-shared host files. The engine is trusted. The driver cannot serialize external Docker clients or treat guest volume files as host authority. B2 filters guest-to-window events and binds guard approval answers to their originating relay. |
+| T, D | A stale row, active guest or substituted resource leads to permanent deletion | The host checks the native connection revision, the target ID, the locked registry fingerprint and explicit volume confirmation. Running guests must admit idle maintenance. The removal journal keeps original receipts and requires fresh confirmation to resume. Forget requires a recorded missing receipt or a fresh, successful Docker Desktop probe with a different engine ID. A failed probe cannot establish a mismatch. On the original engine Forget removes verified resources first, including the data volume, and leaves unclaimed resources alone. On another engine Forget clears only the local registration and host workspace. The window freezes and flushes the target writer before the request and retires it only on success or confirmed absence. The core removes only the validated ID's host workspace through a held directory before clearing the row. Accepted residuals with a concurrent engine client: container removal adds another use of Moby's full-ID/name fallback above. After the last holder goes, Docker has no atomic conditional volume removal. A replacement after final verification can be deleted. Luna verifies again immediately before each removal, never forces it and never retries automatically. The engine and its clients already control these resources. |
+| T, I, E | A guest with the raw socket acts as an independent engine client | **Legacy ADR-0039 exposure.** Existing raw sockets give access to other resources and Docker-shared host files. The env-v3 release switch blocks legacy start and attachment. Layout 2 removes the guest's engine mount and group 0. Only a networkless sidecar with its own UID, group 0, read-only root, dropped capabilities and no new privileges gets the raw socket. Group 0 is primary on the proxy so the 1000:1000 work helper loses it on exec. For filtered environments the host checks both loopback families and refuses start if TCP 2375 answers. The probe misses a daemon.json listener inside the VM, a different port or interface, and listeners enabled later. |
+| T, D | A UI reconnect starts work during maintenance or revives an obsolete layout | The native core owns lifecycle and explicit preparation. UI relays only attach and recheck the original container ID from committed receipts. A changed ID ends retries. Detach and connection loss revoke pending preparations. Maintenance invalidates start claims after acquiring the target lock. A per-target gate excludes relay launches during maintenance. The guest acknowledges a seal over commands and pending starts or attests coreless idle under both locks (B10). Refuse legacy start and attach when the proxy ships. Recreate requires idle. Journal retirement before removing the old container. Archive its ID and claim the replacement atomically. Schema 5 prevents an older reader from starting either layout. |
+| T, I | A migration follows guest links, starts two signed-in copies or deletes its source | Pin the old volume read-only by its owner and creation stamp. Refuse another container using the old volume, including stopped workloads. This check cannot detect containers that a legacy guest started through the raw socket without mounting the old volume. Scan read-only before retirement. Reject linked source roots and devices. Warn about skipped FIFOs and sockets and split hard links. Copy work, home and complete account trees without following links, verify paths, sizes, counts and directory modification times, and hash account contents. Recreate can restart from the verified archive after removal of a failed replacement. Cleanup requires the exact reserved name and Luna labels for an unrecorded work volume. Only an unpublished guest can be stopped by verified identity without a ready core. An independent Docker client can still mount a volume after enumeration. Retain the old chat list under its original ID and block archive removal until the initializer is retired or the replacement is removed. The archive remains sensitive to independent engine clients. |
+| T, E | A session replaces the proxy or reaches the engine while it is down | **Implemented on filtered layouts.** A socketless installer writes the verified Linux core into a private volume. Check SHA-256 on install and launch and mount the executable read-only. Journal installer, runtime, volume and network receipts. The guest sees the socket directory read-only and has no access to the private binary or state volumes. Require readiness before start and two failed health probes before replacement. Retire on confirmed idle exit and native shutdown. Ask the proxy to deny pending holds before retirement. A draining listener fails readiness even across a native restart. Proxy loss interrupts access until recovery. The guest has no raw fallback. |
+| T, E | The proxy and daemon interpret a request differently | Mitigated in the [proxy](../architecture/docker-proxy.md) for modeled v1.45 requests. Reject ambiguous framing, unknown, repeated or mis-cased fields. Serialize typed requests on fresh upstream connections. Relay upgraded attach and exec. Reframe tar uploads with explicit lengths. Model classic builds. Terminate h2c on `/grpc` and allow only checked Solve, scoped Status, ListWorkers, Info and required LLBBridge operations. Relay the reverse FileSync, auth and secrets channel on `/session`. Reject engine-wide ListenBuildHistory, Prune and DiskUsage calls and all entitlements, including network.host and security.insecure. |
+| S, I, E | A client reads, modifies or impersonates another workload | The proxy checks private receipts and ownership labels under a lock, resolves full IDs and refuses 64-hex names. It filters lists and events and deletes individual owned resources on prune. A network or volume event without labels uses the receipt ID alone. An external client reusing a volume name can cause a misattributed event. Image reads are shared. Check every Solve exporter, classic tag, pull, named import and tag destination against free names or private name and digest receipts. Inspect results before recording ownership. Require owned sources for tag and deletion. Use image events only for notices because they lack caller identity. Allow load and import without asking. Reserve all Docker and OCI names and inspect results. No load grants ownership. An independent retag or unexpected engine resolution can change a tag before detection. Never try to roll it back. Restrict platform queries on classic builds and pulls to native values. Dockerfile FROM can independently request another platform. Accepted risk on both stores. Classic builds are allowed without approval. A platform pull can silently replace another client's base tag, including a locally built containerd tag superseded by a registry index. Record the inspected ID after a clean pull. Reject reserved image labels on create, preserve the requested name and verify the resulting image ID before granting ownership, including on recovery. Request removal on a create mismatch. |
+| T, E | A workload gains host privileges or mounts private data | The proxy restricts options, namespaces, devices and capabilities. A verified full sidecar ID on private tmpfs lets the proxy execute only its fixed directory helper as the work owner. Relative paths are data. Descriptor-relative traversal rejects symlinks. No change to existing project modes is needed. Scope session shared keys by environment. Prefix the ResolveImageConfig session ID and preserve the client's store ID within that session. Refuse oci.session and oci.store on ResolveSourceMeta and raw LLB sources. Other embedded session references rely on unguessable IDs. Reject cgroup parents, ulimits and shm-size frontend options. Check raw Solve definitions and frontend inputs for cgroup parents, ulimits and sized tmpfs at /dev/shm. This imposes no memory limit. Unsized tmpfs at /dev/shm and sized tmpfs at other unambiguous absolute paths remain allowed. Require bridge networks and plain local volumes. Rewrite socket binds and check receipts for other volume sources in both mount forms. Refuse runtime roots, the WSL subtree and binds below approved writable host paths. B11 questions show the supplied host path and warn that the engine follows symlinks. Only modeled exceptions can go to B11. The default bridge and socket volume are per environment. Layout 2 rewrites work binds to a separate volume with VolumeOptions.Subpath. Open components relative to held directories without following links. Even a change during engine resolution cannot select a sibling Luna directory outside that volume. Workloads sharing work can affect one another. |
+
+**BuildKit access to the default bridge is an accepted risk pending
+operator confirmation.** A default `RUN` on Docker VMM reached an HTTP
+listener on `docker0`. Refusing host networking and isolating workload
+bridges cannot redirect the engine's build network. Forcing offline
+builds would prevent ordinary package downloads.
+
+**Frontend-generated LLB remains a risk pending operator confirmation.**
+A frontend image chosen with `# syntax=` can set cgroup parents, ulimits
+or shared memory overrides in operations sent directly to BuildKit.
+Only client-supplied definitions cross the proxy.
 
 On Windows with WSL 2, Docker Desktop has no File sharing list. A client
 holding the socket can bind-mount from any Windows drive and from WSL
 distribution files available to the engine. On Docker VMM only configured
-Windows shares are reachable. The guest's pre-tool guard asks for
-confirmation before an outside-work bind on either backend.
-That protection depends on the provider's CLI hook
-coverage. It does not cover direct socket use or Docker commands hidden
-inside scripts the guard does not see. Host services reachable through
-`host.docker.internal` are also outside this guard. A filtering Docker API
-proxy is planned in [#171](https://github.com/nrubinmosin/luna/issues/171).
+Windows shares are reachable. In ADR-0039, the guard checks visible
+commands. Direct clients, scripts, obfuscation and shell context changes
+can escape that check. A same-UID guest process can answer a matching
+pending guard question and inspected resources can change before retry.
+In layout 2 the [proxy](../architecture/docker-proxy.md) enforces policy
+at the engine boundary. No guest Docker hook runs. B11 limits a late
+approval to one identical retry from the same Unix identity for ten
+minutes. External engine clients retain the management races above.
 
 The [acceptance case](../testing.md#docker-environment-acceptance) uses one
 throwaway test window, signed test fixtures on a loopback registry, and a
@@ -967,7 +1047,7 @@ independent of B6's app-latest endpoint and precedes B8's engine checks.
 | S, T, E | A registry, locator, or app signature substitutes image code | mitigated: bounded envelope, separate compiled Ed25519 key and signing domain, signature checked before claims, one exact repository/platform, schema and Luna floor. Pull and create by the signed platform manifest digest. Check the registry-qualified digest and OS/architecture on image inspect, and the engine's immutable image ID and requested reference before starting the container. Release builds with no authenticated baseline fail closed. The separate Linux core asset also binds purpose, exact app version, filename and target under B6. |
 | T, R | Build output or an unrelated attestation reaches the signing key | mitigated: package-write build and OIDC provenance jobs have no signing key. The protected tag-only sign job runs no build code. It checks out the reviewed source SHA, reads the registry manifest/config, and checks verified SLSA provenance against the exact subject, repository, workflow, tag and commit before it signs. Publish has contents write alone. |
 | T | The package mirror replays an older signed Debian index during the image build | mitigated: HTTPS, APT's Debian signature checks, and exact snapshot `InRelease` hashes verified for all suites before package installation. |
-| T, D | A stale publish, replay, interrupted update, or concurrent Luna process rolls back the image | mitigated: the publisher retains numbered releases independently of order. The pointer advances only to larger tags and compares the previous blob SHA. The whole baseline descriptor uses the same target-version claim checks as downloaded descriptors. Selecting it offline and accepting remote candidates both advance the private version and digest floor atomically under the same lock used at create time. Equal version with a different digest and invalid state fail closed. |
+| T, D | A stale publish, replay, interrupted update, or concurrent Luna process rolls back the image | mitigated: the publisher retains numbered releases independently of order. The pointer advances only to larger tags and compares the previous blob SHA. The whole baseline descriptor uses the same target-version claim checks as downloaded descriptors. Selecting it offline and accepting remote candidates both advance the private version and digest floor atomically under the registry lock and an exclusive private image floor lock. Concurrent creates and replacements pin the floor with shared locks. Equal version with a different digest and invalid state fail closed. |
 | I | Image discovery discloses a token or account path | mitigated: fixed public endpoints, no request credentials, no account/project paths. The Docker guest makes no discovery request on the host's behalf. |
 | D | The service withholds new descriptors or registry content | accepted: no hard expiry for offline use. The locator can be frozen or unavailable, and a new installation cannot infer the latest release number. The bundled floor/baseline bounds replay, and existing installations retain the last verified compatible descriptor. This does not make registry content available offline. |
 
@@ -977,6 +1057,36 @@ receipt is not a defense against tampering by the same OS user who owns
 Luna's files or an independent client that controls the entire Docker engine.
 See the bootstrap and rotation procedure in
 [Releasing](../releasing.md#releasing-the-docker-environment-image).
+
+### B10. Native core to guest core
+
+The native core initiates a control link per environment independently
+of B2. A guest shares its UID with sessions. Its reports describe its
+own work and carry no authority to operate the host or other targets.
+
+| STRIDE | Threat | Status |
+| --- | --- | --- |
+| S, E | A guest acts as the window or sends arbitrary host commands | **Implemented.** OS admission precedes a dedicated `guest-control` opening frame. Control v1 and v2 bind one inspected guest and both process incarnations to a host-initiated pipe. Opening messages tolerate extra fields. Bounded directional frames, strict requests, numbered replies and deadlines follow admission. Status, seal, unseal, stop and idle-only wind-down are available in both versions. V2 also accepts bounded settings transfers and a revision-bound account status query for this guest and negotiates activity, closure and explicit wind-down. Peers that advertise Library support exchange bounded offers and receipts. No response selects an OS action or a host command. Any same-UID guest process can also use those verbs against its own core, including stopping its own container, and occupy all four slots. A newly admitted peer displaces the oldest connection. A hostile UID can still disrupt its own availability and force repeated Docker CLI launches on the host. A short-lived connection does not reset exponential retry delays (up to 60 seconds). This protocol does not authenticate the host to the guest. Reserved operations have no payload or authority. No desktop, MCP or ordinary command fallback. B10 cannot submit a Docker decision or originate a B11 question. Negative socket and parser tests in `environments/control.rs`. |
+| T, D | Stale settings or pending starts race restoration, power or maintenance | **Implemented in part.** Creation, guest preparation and lifecycle operations exclude native idle exit and replacement. Per-target locks serialize starts and maintenance. Prepare and Cancel check the native process incarnation. Prepare consumes its connection's generation before fallible setup and checks for revocation again at spawn. **Implemented.** An acknowledged seal excludes ordinary calls and waits for pending launches. Connection loss or expiry releases it. Coreless `inspect` checks start and singleton locks, discovery and keeper ties without restoration. Both stop paths verify the process namespace under seal. Only a locked coreless stop can disregard a stale regular discovery file after checking for keeper ties. Older inspectors are supplemented with a verified hash-named executable. A temporary inspector checks the file identity against its own executable before unlinking it under seal. **Implemented for settings, templates and Library content.** Start and maintenance share target exclusion. Launch uses power admission. An envelope binds environment, coordinator, random start ID, settings revision and the required Library manifest hash. The singleton checks previous jobs before template writes. Each guest helper, tie and pending record carries its own kernel boot, PID namespace and init start time. A stale retirement file cannot clear later jobs. A new container start retires stale records without acting on reused PIDs. Unconfirmed jobs block template writes and automatic helper resume on affected accounts or all accounts if unidentified. The relay commits a verified receipt before automatic work. The core verifies the settings file and private snapshot, and attempts each selected account before automatic work. Failure of an individual account excludes its helpers from automatic resume. Failure returns through the same exec. The host excludes account credentials, local trust and machine-local roots. Bounded live updates reject superseded connections, stale revisions and incomplete transfers. A busy writer vetoes automatic shutdown. A previous-job warning alone does not. Hard refusals back off per revision. Failed discovery launches back off to five minutes even on writer contention. A settings transfer near the 512 KiB limit can exhaust its 12-second deadline. Tests in `environments/seed.rs`, `control.rs`, `monitor.rs` and `tests/relay.rs`. **Implemented for drain.** An odd rule epoch installs provisional drain before restoration. |
+| T, I, D | A guest return escapes its source, injects a prompt or authorizes itself | **Implemented.** Typed directional control chunks, bounded sizes and time, held single-component walks, regular single-link files, checked portable names and source identity. No extraction of guest archives. The native core stores content outside the Library and returns plain, paged, escaped diffs. The window requires binary checks and all pages. The list tool exposes labeled untrusted previews without a click. Only a native UI click can install the reviewed item. Remove reads a stopped volume in a separate read-only container without network or engine socket and stages outstanding edits. A guest UID can misreport or destroy its own data. A guest can fill its share of storage or occupy the review queue. Trust environments with Library contents, including any embedded secrets. See `library/exchange/tests.rs` and `environments/control.rs`. |
+| T, I, D | A parent leaks credentials or trust, or a stale copy replaces newer preferences | **Implemented.** Envelope v3 binds both provider templates and settings to one sequence and hash. Only held regular single-link parent settings files are eligible. Host and guest check the portable field list. Local login, trust, environment, MCP, Codex project and hook review data stay local. Only the four folder settings listed in [accounts](../architecture/accounts.md) translate accounts and library roots. Relative folders travel. Unmapped absolute folders and recognized host path arguments, including Unix and drive forms, are skipped. Rules and command handlers are filtered individually. Deny rules bypass keyword checks but skip host paths. Commands are never rewritten. Path and secret recognition in free text is heuristic. Treat guests as trusted with portable text and any secrets embedded in it. Source identifiers use HMAC-SHA256 with a private random key on This PC. Guests see equality but cannot test guesses for skipped host values offline. The guest receipt stores hashes of installed values. A pending replacement owns new entries only if the config matches its installation hash. A missing or changed scalar cannot authorize deleting another value. Damaged or oversized receipts fall back to local ownership and a warning. Guest-only entries survive deletion of parent rules. Transfer limits and admission also cover templates. A new desired snapshot supersedes busy retries. The guest stores a private snapshot and reports only bounded account keys, counts and fixed outcomes on the same connection and revision. The host counts invalid or directional labels as overflow and generates skipped categories locally. Only native events update delivery in a window. Negative tests in `account_settings/templates.rs`, `templates/guest.rs` and `environments/seed.rs`. |
+| T, D | A lost report or a new start permits premature shutdown | **Implemented for core lifetime.** The native core counts pending, sealed, active and unknown environments from startup, including stale heartbeats and unavailable engines. A higher registry schema of the same flavor disables operations and observation so a compatible core can replace this build. Idle exit and automatic replacement require fresh inspection or an acknowledged seal under shutdown admission. The coordinator probes inactive containers before requesting live seals and discards queued wind-down requests after their deadline. Explicit native Quit, Restart core and `--stop-core` can proceed with unknown guests. **Implemented for power.** A newer registry vetoes PC power decisions even while permitting core replacement. `power/targets.rs` and `environments/monitor/power.rs` count uncertainty as active. The host names targets and checks incarnation, rule epoch, increasing sequence, stamp, counts and bounded text. Admission freezes receipts. A fresh closing lease blocks starts, input and answers even without drain. Guest keystrokes before commitment invalidate the lease, disconnect its owner and require retyping. After OS consent each guest commits the exact epoch on that pipe under its input lock. Further input cannot revoke that lease or claim cancellation. The same links must answer again before the OS call. The host checks every pipe after the slowest reply, retains the Windows awake request through suspension and checks again immediately after asking for shutdown or restart. A lost closure resets quiet time and preserves drain. A loss inside the OS call requests cancellation before session cleanup. A changed receipt, activity, expired lease or timeout cancels the decision. Dropping the pipes releases leases. Only OS consent starts session wind-down. Tests include `a_fresh_quiet_lease_is_required_even_without_drain` and `only_the_owner_can_upgrade_drain_to_closure_and_release_it`. A compromised guest can lie about its own work or keep the PC awake. Its report grants no right to arm a rule. A transport failure takes time to reach the host. An accepted suspend cannot be withdrawn and the OS can refuse cancellation of a pending shutdown. |
+| T | Guest text in a power report looks like an instruction to the calling agent | **Implemented.** In `luna_power_set` the host labels the target itself, places guest names, reasons and processes under `quotedData` with `guestAuthored` set, and quotes guest entries in summary lists. These values grant no authority. Tests in `power/commands.rs`. |
+| D, R | Build skew or a missing control link hides work or an incomplete Quit | **Implemented for control.** Independent protocol negotiation works across app builds and UI mismatch still requires Refresh. Incompatible links prevent automatic exit and replacement. Only old receipts use the old guest's fixed maintenance verb. **Implemented.** A same-user peer on a `ui-quit` connection can request `quit_all` with a matching claimed version and fingerprint. These claims do not authenticate the window executable. A dedicated Quit connection accepts only shutdown calls and never receives held frames. Refusal or timeout falls back to local shutdown and reports unconfirmed targets. Discovery retains admission through connection and Quit runs behind current polls. Guests persist the marker before cleanup and report delayed cleanup as unconfirmed. The coordinator freezes starts and retries, requests a bounded writer flush and waits for guest wind-down in parallel before stopping locally. The log names UI-only, missing and unsupported replies as unconfirmed. A guest UID can stop its own sessions and suppress automatic restart by writing its own Quit marker. Tests cover endpoint refusal, partial replies and deadlines. Docker EndToEnd checks both cores, container survival and startup. |
+
+### B11. Native core to Docker proxy sidecar
+
+| STRIDE | Threat | Status |
+| --- | --- | --- |
+| S, E | Guest code supplies an approval or misrepresents an exception | The proxy checks the control peer UID on a private tmpfs socket outside the shared directory and supplies its own field descriptions, image, target, command and environment ID. Classic builds, uploads and imports need no approval. Foreign destinations block admission. Loads require manifest.json and forbid repositories. The native core opens a separate exec pipe to the verified sidecar by ID. It checks the environment on every listing and supplies the registered name to the window. Guest links cannot send these events or answers. |
+| T, R | An answer authorizes different bytes or a later retry | The proxy binds the answer to the listing link, random ID and deadline, revalidates the prepared request and consumes approval once. The native core rechecks the receipt, request ID, deadline and originating native window before sending one answer over the same pipe. A same-user client with native window authority remains trusted. After a client leaves, a late approval permits one matching request in the next ten minutes. Bind SHA-256 of the canonical input, path, query and prepared request including resolved IDs to the environment and peer UID and GID. Sort object keys and query pairs for the hash. At 128 approvals the oldest is evicted. Processes sharing that Unix identity could race to consume the identical retry. No layout 2 provider receives a Docker hook. Provider permissions remain separate. |
+| D | Questions accumulate or survive a disconnect | The proxy admits one hold per environment with a five-second interval, a ten-minute deadline and per-peer-UID denial backoff up to five minutes. Client disconnect releases the request bytes and leaves the question open with its age and waiting state. Known short-timeout SDKs receive retry instructions after 45 seconds. User-Agent changes wait duration only. Denial, expiry, proxy exit or loss of the claiming link grants nothing. The native core caps claims at 16 overall and one per environment. Losing the window, changing a receipt or stalling the control pipe closes the claim. A new worker cannot reuse an old answer. |
+
+B11 does not prompt for the default build network. Access from
+BuildKit to services on `docker0` is an accepted risk pending operator
+confirmation, in the same class as `host.docker.internal` (B8).
+Build operations generated by a frontend inside the engine are also
+outside the approval path, pending operator confirmation (B8).
 
 ## 5. MCP authorization matrix
 
@@ -1011,13 +1121,15 @@ registry confirms a resume.
 
 | Tool | May target | Check | Tested |
 | --- | --- | --- | --- |
+| `luna_library_incoming_list` | Native incoming Library queue, returning target, item and diff | Only This PC sessions with Luna tools. Hidden and unavailable in guests. | `mcp/tools.rs`, `mcp/dispatch.rs`, `library/exchange/tests.rs` |
+| `luna_library_incoming_decide` | Request acceptance or rejection of one queued item | Same native-only scope. Requires the operator's click in Luna's window (B5). No direct apply or rejection by MCP. Timeout leaves the edit pending. | `mcp/tools.rs`, `mcp/dispatch.rs`, `library/exchange/tests.rs` |
 | `luna_session_stop`, `luna_session_delete` | own descendants, every one a background helper; never one the person is opening as a chat (`promoting`); a helper the person took over refuses its former parent (`taken_over`); a delete holds the helper from its first check to its removal and asks whose it is again under that hold (`background::claim_delete`) | `authorize` (`agents/registry.rs`) | yes |
 | `luna_session_send` | own descendants (from any ancestor: parent, a lead between, the top chat); from a person's chat with `scope: "all"` the user's other chats too, whether or not they have Luna's tools (the gate looks at the caller, not the target: `agents/registry.rs` `write_reach`), the text opened `[From session <id> via Luna]` (`agents/delivery.rs:350-356`); never another's helper, a sibling or a helper with no chat above it, `scope: "all"` or not, the dev caller aside ([ADR-0028](../adr/0028-writes-into-a-helper-come-from-above.md)); `interrupt` only own descendants, both providers, and never a chat's terminal (`agents/delivery.rs`); `/`- or `!`-led text only into its own helpers, checked again where queued or kept text is typed (`agents/admission.rs` `command_reach`, `command_reach_now`, `background/queue.rs:84`); a helper never past its subtree | `in_scope` (`agents/registry.rs`), `authorize_send` (`agents/registry.rs`), `write_reach` (`agents/registry.rs`), `is_mine`, `command_reach` | yes (`writes_into_a_helper_go_only_from_above_it`, `another_chats_helper_is_written_into_only_from_above_it`) |
 | `luna_session_answer` to a question a model asked | own descendants (from any ancestor); from a person's chat with `scope: "all"` the user's other chats too, with or without Luna's tools; an answer typed in as a message (a question with no dialog) opened `[From session <id> via Luna]` (`agents/answer.rs`, `answer_message`); never another's helper, a sibling or a helper with no chat above it, its model's question or a permission alike, the dev caller aside (ADR-0028); a helper never past its subtree | `in_scope` (`agents/registry.rs`), `authorize_send`, `write_reach` | yes (`another_chats_helper_is_written_into_only_from_above_it`) |
 | `luna_session_answer` with `allow`, or on a CLI's own list | own descendants, whatever mode either runs in (`agents/answer.rs` `answer_reach`, call sites in `answer`). A spawn permission requires the current `askId`, which includes a per-core epoch. A permission in a chat's terminal is never pressed for (`presses_for`) | `answer_reach` | yes (`an_on_request_leads_spawn_waits_for_its_parents_decision`) |
 | `luna_message_list`, `luna_report_get`, `luna_session_wait` | own descendants; from a person's chat with `scope: "all"` any session but itself, a helper never past its subtree; a `wait` holds to its `scope` on every look and before it hands anything over, so one any ancestor has out on a helper the person takes over ends with nothing of it (`wait.rs`, `in_scope`) | `in_scope` (`agents/registry.rs`), `authorize_view` (`agents/registry.rs`), `beneath` | yes |
 | `luna_session_spawn` | a new background helper in any account not on the denylist `agent_blocked_accounts` (empty by default, `agents/spawn/account.rs:10-16`), in a folder named that is an absolute plain path (`AbsPath`, checked at the MCP edge: `mcp/dispatch.rs` `folder_arg`; a blank one is none named) whose text names no network share (Windows; `boundary.rs` `agent_folder`: Luna would connect to the SMB host the caller named and could leak the user's NTLM credentials to it, B5), or with none named in the caller's own folder or the worktree its shell is in, that shell folder taken only as a plain absolute path on no share the caller's folder is not on and outside Luna's folder, before anything there is looked at (`agents/spawn/folder.rs` `caller_worktree`, `derived_ok`); either way except Luna's data dir, what is in it and what holds it, links resolved, a worktree's project folder checked as well as the worktree, checked before the folder's `.git` is read and again on the project it leads to (`agents/admission.rs` `reaches_luna`, `refuse_luna`, `agents/spawn/mod.rs`); a spawn started afresh after a restart holds a kept folder other than the caller's own to `agent_folder` again (`agents/spawn/settle.rs` `named_folder_holds`), in the mode it names, spelled exactly, or with none named the effective default: the mode its CLI's settings set, else Luna's Auto (Claude Code) or Auto-review in `workspace-write` (Codex), closed where Luna cannot read a Codex layer (B4) (`agents/spawn/background.rs` `background_spec`); a Codex one with the approval named, `never`, `on-request` or `auto-review`, what it asks reaching the sessions above it unless a reviewer answers. The calling CLI applies its spawn approval policy before the call reaches the hub (B4). The test-build-only dev caller reaches the hub directly. Its `constraints` add to the caller's chain only, plain text within 4 KB a spawn and 16 KB a chain (`agents/spawn/mod.rs` `constraints_for`), and are told to the helper as instructions: no right comes or goes with them (§6) | `agent_folder` (`folder_arg`, `named_folder_holds`), `derived_ok`, `reaches_luna`, `background_spec`, spawn cap, `constraints_for` | yes, including protocol tests for both providers' approval replies |
-| `luna_power_set` | the whole PC (shutdown, restart on Windows, hibernate, sleep; or cancel the user's), from a person's chat only; `quietSec` the saved quiet window unless given, held to 30 s to 6 h; `drain: true` refuses agents' spawns and sends and lets an answer only address a pending ask, stop and delete staying open | `persons_chat_only` (`mcp/dispatch.rs`), then `power/commands.rs` | the gate (`a_helper_reaches_only_its_own_subtree_in_every_tool`), drain admission and the action check (`power/admission.rs`, `power/commands.rs`); what a person's chat may arm, R4 |
+| `luna_power_set` | the whole PC (shutdown, restart on Windows, hibernate, sleep; or cancel the user's), from a person's chat on This PC only; `quietSec` the saved quiet window unless given, held to 30 s to 6 h; `drain: true` refuses agents' spawns and sends and lets an answer only address a pending ask, stop and delete staying open | `persons_chat_only` (`mcp/dispatch.rs`), then `power/commands.rs` | the gate (`a_helper_reaches_only_its_own_subtree_in_every_tool`), drain admission and the action check (`power/admission.rs`, `power/commands.rs`); what a person's chat may arm, R4 |
 | `luna_session_list`, `luna_session_get`, `luna_run_list`, `luna_account_list`, `luna_account_get` | from a person's chat, every session's metadata (state, turn count and parent where different in list; get adds folders, settings and transcript paths when requested with `include`); from a helper, its own subtree's only (`ids_in_reach`); another's `ask` and `task`, and others' past spawns with their prompts and last replies (`luna_run_list`), only with `scope: "all"` (`agents/list.rs`, `mcp/dispatch.rs` `runs_in_scope`: a run's lineage goes by each link's owner now while it is known, and stops at a run the log records as taken over by the person); `luna_account_get`'s `folder`, where one is named, an absolute plain path whose text, on Windows, names no network share (Luna would connect to the SMB host the caller named and could leak the user's NTLM credentials to it; B5), and the folder it reads, named or the caller's own, outside Luna's data folder | `scope_all`, `own_or_self`, `ids_in_reach`, `agent_folder` (`mcp/dispatch.rs` `folder_arg`) and `refuse_luna` | yes |
 | `luna_notification_send`, `luna_guide_get` | notify the user under the chat's own name (from a person's chat only, once in 10 s a chat, a body of at most 300 characters), or read the guide | `persons_chat_only` for the notification; tools only for the guide | yes |
 
@@ -1063,6 +1175,18 @@ inside Luna, not an OS boundary, and the CLIs' modes are theirs. What it does no
 | One explicit relaxation | the dev caller (`LUNA_DEV_TOKEN`, `agents/registry.rs`, test builds) stands in for the user and is exempt from the subtree rules |
 
 ## 7. Findings and phase 1 status
+
+The Library inbox keeps decisions until their target returns a matching
+receipt, then retains 512 recent identities for replay. A much older
+replay after confirmation may require fresh review. Each target can
+hold 1,024 pending submissions and 2,048 pending and unconfirmed entries
+combined. A full inbox defers new submissions. Cleanup after a durable
+update prunes only unused staging files and skips an unfinished move.
+Archives of replaced, rejected and superseded versions on either side
+never expire automatically. Repeated edits, even from a single guest,
+can consume disk space over time. A failed final export keeps the
+volume unless the operator chooses Discard.
+
 
 Each finding was verified in code. "Fixed" names the mechanism and the commits
 on `refactor/phase-1`; "residual" names what is left and why.
@@ -1249,31 +1373,39 @@ removes a predefined profile or touches another setting.
 
 ## 8. Accepted risks
 
-**Docker socket in a Linux environment (ADR-0039).** The hook prevents
-accidental visible shell operations, not hostile code running beside the
-socket. A script or other indirect command can call Docker without the
-hook seeing the operation. When the shell classifier cannot read a command,
-Luna asks only if the text contains `docker`, `podman`, `nerdctl`,
-`docker.sock`, `DOCKER_HOST`, or `DOCKER_CONTEXT`, ignoring case after
-removing quotes, escape markers, and line continuations. Recognized Docker
-commands are still checked, and an inspection failure still denies. A
-deliberately obfuscated call built from fragments at runtime belongs to
-the same accepted class as a call made inside a script.
+A guest rename and a requested move of shared account rules use separate
+cores and stores. Until This PC applies the move, agent blocks and Library
+rules still match the old name. A lost guest reply can leave that state in
+place. The window requires a confirmed rename before it changes shared
+policy, since guessing the outcome could change access on unrelated
+targets. Check the actual folder name and shared rules after a connection
+loss. A lost reply or failed second write raises a workspace notice
+that survives closing Accounts (B2, B5).
 
-An environment-owned shell profile or rc file
-can change the working directory, `DOCKER_HOST`, or the Docker context
-before a classified command runs. Examples include `pwsh -Command`
-without `-NoProfile` and Claude's shell snapshot. Luna classifies the
-command as seen from the hook's working directory and environment.
-A same-UID guest process can also connect to the
-guest core endpoint, self-declare the window role (`Hello.role = "ui"`), and
-send a forged or replayed `docker_guard_answer` against a matching pending
-ask. The core admits that role after its same-UID peer check, not by a
-separate window identity. These are accepted residuals of
-the same design. A stale, already consumed, or different-command
-approval still does not match. Checks use current engine data and paths,
-not leases on Docker names or files. A separate actor can replace a
-resource or change a Compose file after inspection and before execution.
+A settings parent edited in place has no transaction shared with Luna.
+A valid partial save lasting through two reads 100 ms apart may be
+published. Preserving file identity, size and modification time can also
+hide an edit from later polls. Prefer atomic saves. A lost or corrupt
+ownership receipt leaves existing rules local to avoid deleting guest
+policy. Review local grants after the recovery warning.
+
+**Environments.** B8 describes the current raw socket exposure. Under
+the planned ADR-0040 controls, residual risks include operator-approved
+exceptions, engine or kernel bugs, services at `host.docker.internal`,
+engine denial of service, shared image-cache poisoning, BuildKit
+`type=cache` mounts shared across workloads, ports published on all
+interfaces and workloads
+returning under restart policies. The driver checks for a listener on
+TCP 2375 at startup. Independent engine clients
+still control the resources and can race management operations (B8).
+BuildKit access to the default bridge is an accepted risk pending
+operator confirmation (B8, B11). Frontend-generated operations can also
+set resource overrides inside the engine, pending operator confirmation.
+The engine has no atomic check-and-set for image tags. Another client
+can move a checked name while a build or image operation is in progress,
+including between pull completion and receipt inspection.
+The Library lock cannot exclude an external writer between the final
+comparison and replacement (B5).
 
 - **R1. Broad agent read/send access (by design), from a person's chat.** A
   person's chat with Luna's tools may read and wait on every session, and send
@@ -1302,7 +1434,9 @@ resource or change a Compose file after inspection and before execution.
 - **R4. Agents may arm a PC shutdown** (`luna_power_set`), bounded by the quiet
   window and drain logic in `power/`: it fires only once no session has been
   active for the whole window and a minute's countdown, a session not known
-  counting as active (ADR-0031). The firing turns on the user's own
+  counting as active (ADR-0031). Only a person's chat on This PC can arm
+  it. A guest can hold the rule, and the final check covers every target
+  (B10). The firing turns on the user's own
   `SeShutdownPrivilege` in the core's token and asks for a forced shutdown
   (`SHUTDOWN_FORCE_SELF`, `power/machine.rs`), so a program that will not close
   cannot hold the PC up overnight: unsaved work in the user's other programs goes

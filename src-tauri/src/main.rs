@@ -4,5 +4,12 @@
 #![cfg_attr(all(not(debug_assertions), not(luna_test)), windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = luna_docker_proxy::mode() {
+        if result.is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     luna_lib::run()
 }

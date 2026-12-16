@@ -1,15 +1,32 @@
 # Accounts
 
-The accounts list belongs to the selected target. A Docker environment
-keeps its accounts in its own volume. Create or sign into guest accounts
-while attached to that environment. Accounts on **This PC** are not shared
-with it.
+Open **Menu → Accounts**. Luna starts on the focused chat's target, or
+**This PC** if no chat has focus. Choose a connected target at the top
+to manage another set of accounts. The choice lasts until you close
+Accounts. It leaves your board, Settings and Library alone.
+
+Dimmed targets show their connection state. Start a stopped environment
+in the sidebar or New chat. Each environment keeps its own sign-ins,
+usage limits and account files, even for an identical account name.
+Switching targets or losing the connection closes a pending sign-in.
+The environment also ends the sign-in process when the link drops.
+Start sign-in again after reconnecting.
+
+In a Docker environment, **Sign in** starts `codex login --device-auth` for
+Codex. Enable [device code login](https://developers.openai.com/codex/auth/#login-on-headless-devices)
+in your personal ChatGPT security settings or ask your workspace admin to
+enable it. This setting applies to your whole ChatGPT account.
+Keep the pane open, open its link in your computer's browser,
+sign in and enter the one-time code from the pane there. The code expires
+in 15 minutes. If it expires, close the pane and choose **Sign in** again.
+Never share the code. On **This PC**, Codex uses its usual browser sign-in.
+Claude Code works the same on both targets. Paste the code from the browser
+into the Claude Code pane when prompted.
 
 ## Account folders
 
 An account is a folder under one root, by default `Documents/luna-accounts`,
 split by vendor: `anthropic/<name>` for Claude Code, `openai/<name>` for Codex.
-Open **Menu → Accounts** in the title bar to manage them.
 Accounts are grouped by CLI. Each card shows the account's plan or sign-in
 state and a bar for each usage window, with the percentage and local reset
 time. The bar turns yellow at 70% and red at 90%. Choose a CLI, enter a
@@ -18,7 +35,7 @@ name, and select **Add account** to make its folder and open sign-in.
 set to that account. The confirmation applies to the folder Luna identified
 when it asked.
 
-**Accounts folder** shows where Luna looks for accounts. **Change...**
+On **This PC**, **Accounts folder** shows where Luna looks for accounts. **Change...**
 chooses another location and **Default** returns to the default location.
 Move your account folders yourself. Running sessions keep their paths.
 
@@ -41,13 +58,27 @@ Luna is passed at every start ([What Luna passes at every start](#what-luna-pass
   no longer go to it. Luna never renews a Codex login, and
   Codex leaves `auth.json` as it is when its own renewal is refused, so a
   Codex account shows signed out only once its tokens are gone or blank.
-- **Rename** on the account's row: the folder is renamed and every
-  chat on it, the agents' list, the settings parent and what Library
-  knows of its copies follow. Not while a chat
-  or background helper on it is running. An account's name cannot end in a dot
+- **Rename** moves the account folder on the selected target. Its chats
+  and Library copies follow. On This PC a settings parent also follows.
+  Stop chats and helpers on that account first. Names cannot end in a dot
   or a space.
-- **Agents' use:** every account is available to agents unless switched off:
-  untick "Agents may spawn sessions on this account" on its card.
+- When agent access or Library rules mention either name, review the
+  matching targets and rules before renaming. Rules already on the new
+  name apply to the renamed account. **Move rules** also transfers the
+  old name's rules to every account with the new name, even on targets
+  Luna couldn't check. **Keep old name** leaves those rules behind.
+  The renamed account loses any agent block and Library choices tied
+  to the old name. If only the new name has rules, choose **Rename**
+  to accept them. No other folder moves.
+- If the connection drops during a rename, check the account name on
+  that target, its chats and the shared rules on This PC. A rename can
+  finish before Luna receives confirmation.
+- To block agents, choose **This PC** and clear **Agents may spawn sessions
+  on this account**. This applies to every target with that provider and
+  account name. Your own chats are unaffected. For a blocked name with
+  no account on This PC, choose **Clear block** under **Agent blocks
+  without a local account**. This allows agents to use the name on every
+  target.
   The switch is read as the window opens and
   on Refresh, and is refused while an update is being installed, like any other
   change to an account.
@@ -196,14 +227,13 @@ with a parent set. Sync replaces each child's settings with the parent's.
 It preserves logins, Codex trusted projects, and each Codex account's hook
 grants. An invalid Codex child config is left in place.
 
-Automatic copies run once when the session core starts, not when you
-reopen its window. Accounts, sign-in and settings files belong to that
-core. In a Docker environment they stay in the environment's own accounts
-folder. Luna keeps unsaved editor drafts separate for each target.
+**Copy on every start** controls local copies on **This PC**. A selected
+parent also supplies a [template to environments](settings.md) on startup
+and after edits, even with that checkbox off. The guest has no separate
+parent. New and renamed accounts receive the latest template. Account
+files, sign-in and unsaved editor drafts stay separate for each target.
 
 Docker settings sync needs a guest volume on ext4, XFS, Btrfs, overlayfs,
 or tmpfs that reports file birth times. On an unsupported filesystem,
 including network filesystems, FUSE, 9p, and virtiofs, guest sync never
-writes settings. Look in the guest log for
-`the filesystem does not have known local directory notifications` or
-`the filesystem does not report account birth time`.
+writes settings. Failed accounts skip automatic helper resumes. Check the delivery status in **Settings → Environments**.

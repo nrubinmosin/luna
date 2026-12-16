@@ -1,0 +1,560 @@
+//! Both sides use the same schema and path walk. No submitted path is
+//! passed to the OS as anything but one checked name on a held parent.
+use super::*;
+
+pub(super) fn folder(dir: &Dir, name: &str, make: bool) -> Result<Option<Dir>> {
+    let Some(child) = dir.child_dir(name, make)? else { return Ok(None) };
+    if !dir.same_device(&child)? {
+        return Err(INVALID.into());
+    }
+    Ok(Some(child))
+}
+
+fn read(dir: &Dir, name: &str, cap: usize) -> Result<Option<Vec<u8>>> {
+    let Some(file) = dir.open_file(name)? else { return Ok(None) };
+    if !Dir::single_link(&file)? || file.metadata()?.len() > cap as u64 {
+        return Err(INVALID.into());
+    }
+    let modified = file.metadata()?.modified()?;
+    let mut bytes = Vec::new();
+    (&file).take(cap as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > cap
+        || file.metadata()?.modified()? != modified
+        || file.metadata()?.len() != bytes.len() as u64
+        || Dir::file_id(&dir.open_file(name)?.ok_or(CHANGED)?)? != Dir::file_id(&file)?
+    {
+        return Err(CHANGED.into());
+    }
+    Ok(Some(bytes))
+}
+fn sync(dir: &Dir) -> Result<()> {
+    #[cfg(unix)]
+    dir.sync()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+fn create(dir: &Dir, name: &str, bytes: &[u8]) -> Result<std::fs::File> {
+    let mut file = dir.create_new(name, true)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(file)
+}
+
+pub(super) struct Vault(Dir);
+impl Vault {
+    #[cfg(target_os = "linux")]
+    pub fn for_export(data: &Dir) -> Result<Option<Self>> {
+        let Some(dir) = folder(data, "library-conflicts", false)? else { return Ok(None) };
+        let vault = Self(dir);
+        if vault.get::<Option<WriteIntent>>(INTENT)?.is_some() {
+            return Err(CHANGED.into());
+        }
+        Ok(Some(vault))
+    }
+    pub fn existing(dirs: &Dirs) -> Result<Option<Self>> {
+        let parent = Dir::open_itself(&dirs.data)?;
+        Ok(folder(&parent, "library-conflicts", false)?.map(Self))
+    }
+    pub fn prune(&self, live: &BTreeSet<&str>) -> Result<()> {
+        // Never sweep the two copies needed to finish an interrupted move.
+        if self.get::<Option<WriteIntent>>(INTENT)?.is_some() {
+            return Ok(());
+        }
+        for (name, kind) in self.0.entries()? {
+            if kind == EntryKind::File
+                && name.strip_suffix(".json").is_some_and(|stem| {
+                    ["pending-", "return-"]
+                        .iter()
+                        .any(|prefix| stem.strip_prefix(prefix).is_some_and(|id| hex(id, 64) && !live.contains(id)))
+                })
+            {
+                self.0.remove_single_file(&name)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn open(dirs: &Dirs) -> Result<Self> {
+        let parent = Dir::open_itself(&dirs.data)?;
+        let d = folder(&parent, "library-conflicts", true)?.ok_or(INVALID)?;
+        let a = dirs.root.canonicalize()?;
+        let b = dirs.data.join("library-conflicts").canonicalize()?;
+        if super::super::within(&a, &b) || super::super::within(&b, &a) || d.same_directory(&dirs.open_root()?) {
+            return Err(INVALID.into());
+        }
+        Ok(Self(d))
+    }
+    pub fn get<T: serde::de::DeserializeOwned + Default>(&self, key: &str) -> Result<T> {
+        match read(&self.0, key, MAX_WIRE)? {
+            None => Ok(T::default()),
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        }
+    }
+    pub fn put(&self, key: &str, state: &impl Serialize) -> Result<()> {
+        let bytes = serde_json::to_vec(state)?;
+        if bytes.len() > MAX_WIRE {
+            return Err(INVALID.into());
+        }
+        let tmp = format!(".luna-{}.tmp", crate::secret::random_hex(16));
+        let file = create(&self.0, &tmp, &bytes)?;
+        self.0.rename(&self.0, &file, &tmp, key, true)?;
+        sync(&self.0)?;
+        if read(&self.0, key, MAX_WIRE)?.as_ref() != Some(&bytes) {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+    // Only uncommitted inbox copies are sweepable. The hash alone
+    // names a permanent archive on either side of the exchange.
+    pub fn stage(&self, content: Option<&Content>) -> Result<()> {
+        self.store("pending-", content)
+    }
+    pub fn archive(&self, content: Option<&Content>) -> Result<()> {
+        self.store("", content)
+    }
+    fn store(&self, prefix: &str, content: Option<&Content>) -> Result<()> {
+        if let Some(value) = content {
+            let key = format!("{prefix}{}.json", hash(value));
+            if let Some(bytes) = read(&self.0, &key, MAX_WIRE)? {
+                if bytes != serde_json::to_vec(value)? {
+                    return Err(INVALID.into());
+                }
+            } else {
+                self.put(&key, value)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn blob(&self, digest: &str) -> Result<Option<Content>> {
+        if digest.is_empty() {
+            return Ok(None);
+        }
+        if !hex(digest, 64) {
+            return Err(INVALID.into());
+        }
+        let bytes = match read(&self.0, &format!("{digest}.json"), MAX_WIRE)? {
+            Some(bytes) => bytes,
+            None => read(&self.0, &format!("pending-{digest}.json"), MAX_WIRE)?.ok_or(INVALID)?,
+        };
+        let value: Content = serde_json::from_slice(&bytes)?;
+        if hash(&value) != digest {
+            return Err(INVALID.into());
+        }
+        Ok(Some(value))
+    }
+}
+
+#[derive(Default)]
+struct Budget {
+    bytes: usize,
+    files: usize,
+    ignored: bool,
+}
+impl Budget {
+    fn file(&mut self, dir: &Dir, name: &str) -> Result<Option<String>> {
+        let Some(bytes) = read(dir, name, MAX_FILE)? else { return Ok(None) };
+        self.bytes += bytes.len();
+        self.files += 1;
+        if self.bytes > MAX_SOURCE || self.files > MAX_FILES {
+            return Err(INVALID.into());
+        }
+        Ok(Some(STANDARD.encode(bytes)))
+    }
+    fn walk(&mut self, dir: &Dir, prefix: &str, files: &mut Content) -> Result<()> {
+        if prefix.len() > MAX_PATH || prefix.split('/').count() > 32 {
+            return Err(INVALID.into());
+        }
+        let mut names = BTreeSet::new();
+        for (name, kind) in dir.entries()? {
+            if name.eq_ignore_ascii_case(".git") || name.ends_with(super::super::TMP_SUFFIX) {
+                self.ignored = true;
+                continue;
+            }
+            portable(&name)?;
+            if !names.insert(name.to_uppercase()) {
+                return Err(INVALID.into());
+            }
+            let rel = format!("{prefix}{name}");
+            match kind {
+                EntryKind::Directory => self.walk(&folder(dir, &name, false)?.ok_or(CHANGED)?, &format!("{rel}/"), files)?,
+                EntryKind::File => {
+                    files.0.insert(rel, self.file(dir, &name)?.ok_or(CHANGED)?);
+                }
+                EntryKind::Link => return Err(INVALID.into()),
+            }
+        }
+        Ok(())
+    }
+    fn one(&mut self, group: &Dir, key: &str) -> Result<Option<Content>> {
+        let (kind, name) = item(key)?;
+        let mut content = Content::default();
+        match kind {
+            Kind::Skill => {
+                let Some(dir) = folder(group, name, false)? else { return Ok(None) };
+                self.walk(&dir, "", &mut content)?;
+            }
+            Kind::Instructions | Kind::System => {
+                let text = if kind == Kind::System {
+                    let Some(dir) = folder(group, name, false)? else { return Ok(None) };
+                    self.file(&dir, "TEXT.md")?
+                } else {
+                    self.file(group, name)?
+                };
+                let Some(bytes) = text else { return Ok(None) };
+                content.0.insert(String::new(), bytes);
+            }
+        }
+        content.checked(key)?;
+        Ok(Some(content))
+    }
+}
+
+fn category(key: &str) -> Result<&str> {
+    item(key)?;
+    Ok(key.split_once('/').ok_or(INVALID)?.0)
+}
+fn read_one(root: &Dir, key: &str) -> Result<Option<Content>> {
+    let Some(group) = folder(root, category(key)?, false)? else { return Ok(None) };
+    Budget::default().one(&group, key)
+}
+
+// On a case-insensitive disk looking up either spelling opens the
+// same file. Bind a review to the spelling the inventory actually has.
+pub(super) fn selected(root: &Dir, source: String, keys: BTreeSet<&str>) -> Result<Manifest> {
+    let mut skipped = BTreeSet::new();
+    let mut groups = BTreeMap::new();
+    let mut items = BTreeMap::new();
+    for key in keys {
+        let group = category(key)?;
+        let name = item(key)?.1;
+        if let std::collections::btree_map::Entry::Vacant(slot) = groups.entry(group) {
+            let Some(dir) = folder(root, group, false)? else { continue };
+            let names = dir.entries()?.into_iter().map(|(name, _)| name).collect::<BTreeSet<_>>();
+            slot.insert(names);
+        }
+        let main = format!("{}.md", crate::settings::FIRST_INSTRUCTIONS);
+        if groups[group].contains(name)
+            || group == INSTRUCTIONS_DIR && name == main && groups[group].iter().any(|f| f.eq_ignore_ascii_case(&main))
+        {
+            match read_one(root, key) {
+                Ok(Some(value)) => {
+                    items.insert(key.to_owned(), value);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    skipped.insert(key.to_owned());
+                }
+            }
+        }
+    }
+    let mut manifest = Manifest::from_items(source, items);
+    manifest.skipped = skipped;
+    Ok(manifest)
+}
+
+pub(super) fn incarnation(dirs: &Dirs, root: &Dir) -> Result<String> {
+    Ok(hash(&(super::super::ident(&dirs.root), root.id()?)))
+}
+
+pub(super) fn source(dirs: &Dirs) -> Result<(Dir, Manifest)> {
+    if dirs.is_default && super::super::open_source(dirs, true)?.is_none() {
+        let (_, ledger) = super::super::Ledger::read(dirs)?;
+        if ledger.source.is_some() {
+            return Err(CHANGED.into());
+        }
+        std::fs::create_dir(&dirs.root)?;
+    }
+    let root = dirs.open_root()?;
+    if crate::core_volume::root().is_none() {
+        let (_, ledger) = super::super::Ledger::read(dirs)?;
+        let id = root.id()?;
+        check_inventory(dirs, &root, &ledger)?;
+        if ledger.source.as_ref().is_some_and(|s| !super::super::source_matches(dirs, &id, s)) {
+            return Err(CHANGED.into());
+        }
+    }
+    let vault = Vault::open(dirs)?;
+    recover(dirs, &root, &vault)?;
+    let manifest = scan(&root, incarnation(dirs, &root)?)?;
+    if !root.same_directory(&dirs.open_root()?) {
+        return Err(CHANGED.into());
+    }
+    Ok((root, manifest))
+}
+
+fn check_inventory(dirs: &Dirs, root: &Dir, ledger: &super::super::Ledger) -> Result<()> {
+    for (group, path, required) in
+        [("skills", dirs.skills(), ledger.has_skills()), (INSTRUCTIONS_DIR, dirs.instructions(), ledger.has_instructions())]
+    {
+        super::super::inventory_dir(root, group, &path, required)?;
+    }
+    if root.open_file(super::super::OLD_INSTRUCTIONS)?.is_some()
+        && folder(root, INSTRUCTIONS_DIR, false)?
+            .map(|dir| dir.open_file(&format!("{}.md", crate::settings::FIRST_INSTRUCTIONS)))
+            .transpose()?
+            .flatten()
+            .is_none()
+    {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
+
+pub(super) fn scan(root: &Dir, source: String) -> Result<Manifest> {
+    let mut items = BTreeMap::new();
+    let mut skipped = BTreeSet::new();
+    let mut total = 0;
+    let mut count = 0;
+    let mut wire = 0;
+    for group in ["skills", INSTRUCTIONS_DIR, "system"] {
+        let Some(dir) = folder(root, group, false)? else { continue };
+        let mut entries = dir.entries()?;
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let main = format!("{}.md", crate::settings::FIRST_INSTRUCTIONS);
+        let alias = group == INSTRUCTIONS_DIR
+            && !entries.iter().any(|(f, _)| f == &main)
+            && entries.iter().any(|(f, _)| f.eq_ignore_ascii_case(&main))
+            && dir.open_file(&main).is_ok_and(|f| f.is_some());
+        for (mut name, kind) in entries {
+            if name.starts_with('.') || name.ends_with(super::super::TMP_SUFFIX) {
+                continue;
+            }
+            if group == "system" && system::text_of(&name).is_err() {
+                continue;
+            }
+            if alias && name.eq_ignore_ascii_case(&main) {
+                name.clone_from(&main);
+            }
+            if group == INSTRUCTIONS_DIR && (!name.ends_with(".md") || kind == EntryKind::Directory)
+                || group == "skills" && kind == EntryKind::File
+            {
+                continue;
+            }
+            let key = format!("{group}/{name}");
+            let mut budget = Budget::default();
+            let content = if kind == EntryKind::Link { None } else { budget.one(&dir, &key).ok().flatten() };
+            if let Some(content) = content {
+                let size = serde_json::to_vec(&content)?.len() + key.len() * 2 + 100;
+                if items.len() < MAX_ITEMS
+                    && total + budget.bytes <= MAX_SOURCE
+                    && count + budget.files <= MAX_FILES
+                    && wire + size <= MAX_WIRE - 512 * 1024
+                {
+                    total += budget.bytes;
+                    count += budget.files;
+                    wire += size;
+                    items.insert(key, content);
+                    continue;
+                }
+            }
+            skipped.insert(key);
+        }
+    }
+    let mut manifest = Manifest::from_items(source, items);
+    manifest.skipped = skipped;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn publish(parent: &Dir, name: &str, skill: bool, value: &Content) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_PUBLISH.replace(false) {
+        return Err("Injected publish failure".into());
+    }
+    if !skill {
+        let tmp = format!(".luna-{}.tmp", crate::secret::random_hex(16));
+        let file = create(parent, &tmp, &STANDARD.decode(value.0.get("").ok_or(INVALID)?)?)?;
+        parent.rename(parent, &file, &tmp, name, false)?;
+    } else {
+        let tmp = format!(".luna-{}.new", crate::secret::random_hex(16));
+        let dir = folder(parent, &tmp, true)?.ok_or(INVALID)?;
+        for (rel, b64) in &value.0 {
+            let mut pieces = rel.split('/');
+            let leaf = pieces.next_back().ok_or(INVALID)?;
+            let mut nested = None;
+            for part in pieces {
+                nested = folder(nested.as_ref().unwrap_or(&dir), part, true)?;
+            }
+            let target = nested.as_ref().unwrap_or(&dir);
+            create(target, leaf, &STANDARD.decode(b64)?)?;
+            sync(target)?;
+        }
+        sync(&dir)?;
+        let id = dir.id()?;
+        drop(dir);
+        parent.rename_child_dir(&tmp, name, &id)?;
+    }
+    sync(parent)
+}
+
+// Persist both versions and the exact operation before moving the old
+// entry. If the process dies between renames the next scan can finish
+// only this replacement, and only while nothing newer is in its place.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteIntent {
+    source: String,
+    key: String,
+    #[serde(default)]
+    from: Option<String>,
+    old: String,
+    new: String,
+    backup: String,
+}
+const INTENT: &str = "install.json";
+
+pub(super) fn replace(
+    dirs: &Dirs,
+    root: &Dir,
+    vault: &Vault,
+    key: &str,
+    from: Option<&str>,
+    expected: &str,
+    value: Option<&Content>,
+) -> Result<()> {
+    let old = read_one(root, from.unwrap_or(key))?;
+    if digest(old.as_ref()) != expected || !root.same_directory(&dirs.open_root()?) {
+        return Err(CHANGED.into());
+    }
+    if from.is_none() && old.as_ref() == value {
+        return Ok(());
+    }
+    if let Some(v) = value {
+        v.checked(key)?;
+    }
+    vault.archive(old.as_ref())?;
+    vault.archive(value)?;
+    let op = WriteIntent {
+        source: incarnation(dirs, root)?,
+        key: key.into(),
+        from: from.map(String::from),
+        old: expected.into(),
+        new: digest(value),
+        backup: crate::secret::random_hex(16),
+    };
+    vault.put(INTENT, &op)?;
+    finish(root, vault, op)
+}
+
+pub(super) fn recover(dirs: &Dirs, root: &Dir, vault: &Vault) -> Result<()> {
+    if let Some(op) = vault.get::<Option<WriteIntent>>(INTENT)? {
+        if op.source != incarnation(dirs, root)? {
+            return Err(CHANGED.into());
+        }
+        finish(root, vault, op)?;
+    }
+    Ok(())
+}
+
+fn finish(root: &Dir, vault: &Vault, op: WriteIntent) -> Result<()> {
+    let (kind, name) = item(&op.key)?;
+    if !hex(&op.backup, 32) {
+        return Err(INVALID.into());
+    }
+    let next = vault.blob(&op.new)?;
+    if let Some(n) = &next {
+        n.checked(&op.key)?;
+    }
+    let group = folder(root, category(&op.key)?, true)?.ok_or(INVALID)?;
+    let sub = if kind == Kind::System { folder(&group, name, true)? } else { None };
+    let (parent, leaf) = sub.as_ref().map_or((&group, name), |d| (d, "TEXT.md"));
+    let backup = format!(".luna-{}.old", op.backup);
+    let skill = kind == Kind::Skill;
+    let backup_id = |p: &Dir| -> Result<Option<String>> {
+        Ok(if skill {
+            folder(p, &backup, false)?.map(|d| d.id()).transpose()?
+        } else {
+            p.open_file(&backup)?.map(|f| Dir::file_id(&f)).transpose()?
+        })
+    };
+    let original = match &op.from {
+        Some(from) => {
+            let (old_kind, old_name) = item(from)?;
+            if old_kind != kind || kind == Kind::System || op.old.is_empty() || next.is_none() {
+                return Err(INVALID.into());
+            }
+            old_name
+        }
+        None => leaf,
+    };
+    let cancel = |backup_id: Option<&str>| -> Result<()> {
+        if let Some(id) = backup_id {
+            if skill {
+                parent.rename_child_dir(&backup, original, id)?;
+            } else {
+                parent.move_file(&backup, parent, original)?;
+            }
+            sync(parent)?;
+        }
+        vault.put(INTENT, &None::<WriteIntent>)
+    };
+    // A rename has one intent for both names. Before the backup exists
+    // even identical bytes (including a case-only move) are still at
+    // the old name. After that point recovery checks the destination.
+    let saved = backup_id(parent)?;
+    let moving = op.from.as_deref().filter(|_| saved.is_none());
+    let current = digest(read_one(root, moving.unwrap_or(&op.key))?.as_ref());
+    let published = moving.is_none() && current == op.new;
+    if !published && current == op.old && !current.is_empty() && saved.is_none() {
+        if skill {
+            let id = folder(parent, original, false)?.ok_or(CHANGED)?.id()?;
+            parent.rename_child_dir(original, &backup, &id)?;
+        } else {
+            parent.move_file(original, parent, &backup)?;
+        }
+        sync(parent)?;
+    } else if !published && !(current.is_empty() && (op.old.is_empty() || saved.is_some())) {
+        cancel(saved.as_deref().filter(|_| op.from.is_some()))?;
+        return Err(CHANGED.into());
+    }
+    // A writer outside Luna could have changed the old name between
+    // comparison and rename. Recheck what was actually moved before
+    // publishing, and never delete a raced version.
+    let mut keep_backup = false;
+    if let Some(id) = backup_id(parent)? {
+        let mut moved = Content::default();
+        let mut budget = Budget::default();
+        if skill {
+            budget.walk(&folder(parent, &backup, false)?.ok_or(CHANGED)?, "", &mut moved)?;
+        } else {
+            moved.0.insert(String::new(), budget.file(parent, &backup)?.ok_or(CHANGED)?);
+        }
+        keep_backup = budget.ignored;
+        if hash(&moved) != op.old {
+            vault.archive(Some(&moved))?;
+            cancel((!published || current.is_empty()).then_some(&id))?;
+            return Err(CHANGED.into());
+        }
+    }
+    if !published {
+        if let Some(n) = next {
+            if let Err(error) = publish(parent, leaf, skill, &n) {
+                if op.from.is_some() {
+                    cancel(backup_id(parent)?.as_deref())?;
+                }
+                return Err(error);
+            }
+        }
+    }
+    if digest(read_one(root, &op.key)?.as_ref()) != op.new {
+        return Err(CHANGED.into());
+    }
+    vault.put(INTENT, &None::<WriteIntent>)?;
+    // A hidden repository or temporary file is not part of the transfer.
+    if keep_backup {
+        return sync(parent);
+    }
+    if let Some(id) = backup_id(parent)? {
+        if skill {
+            parent.remove_tree(&backup, Some(&id))?;
+        } else {
+            parent.remove_single_file(&backup)?;
+        }
+    }
+    sync(parent)
+}

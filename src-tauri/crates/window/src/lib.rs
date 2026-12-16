@@ -23,6 +23,7 @@ mod glow;
 mod guest_folders;
 pub mod guest_wire;
 mod host;
+pub mod identity;
 mod import;
 mod keys;
 mod kit;
@@ -57,7 +58,7 @@ mod tests;
 
 pub use desktop::{Desktop, Request};
 pub use dto::ThemePref;
-pub use host::{Answer, FileRead, Host, Inbox, Mailbox, OutputSink, SessionPaths, cmd, event, mailbox};
+pub use host::{Answer, FileRead, Host, Inbox, Mailbox, OutputBudget, OutputCharge, OutputSink, SessionPaths, cmd, event, mailbox};
 pub use import::{chat_list_size, import_lost, reads_old_prefs_again};
 #[cfg(feature = "shots")]
 pub use shots::{bench, run as shots};
@@ -155,7 +156,6 @@ pub fn run(host: Arc<dyn Host>, inbox: Inbox, options: Options) -> Result<(), St
         };
         match open(&models, &title, bounds, display, background, cx) {
             Ok((_window, _view)) => {
-                cx.set_global(AttachmentWindow { window: _window, view: _view.downgrade() });
                 #[cfg(windows)]
                 watch_digits(&models, cx);
                 #[cfg(luna_test)]
@@ -230,18 +230,75 @@ const BATCH: usize = 64;
 /// host's mailboxes are all gone: what is there in batches of `BATCH` at most,
 /// each in one update, and after a full one it lets the rest of the thread's
 /// work (input, frames) run before it takes the next.
-fn pump(mut models: Models, mut inbox: Inbox, cx: &mut App) {
+fn pump(models: Models, mut inbox: Inbox, cx: &mut App) {
+    cx.set_global(Targets(vec![("This PC".into(), models.clone())]));
+    watch_target(&models, cx);
     cx.spawn(async move |cx| {
         while let Some(batch) = inbox.next_batch(BATCH).await {
             let full = batch.len() >= BATCH;
             cx.update(|cx| {
                 for message in batch {
-                    if let host::Message::Attachment(host) = message {
-                        if host.attachment_current() {
-                            retarget(&mut models, host, cx);
+                    match message {
+                        host::Message::Attachment(position, name, host) => {
+                            if !host.attachment_current() || target_models(&host.binding().target, cx).is_some() {
+                                continue;
+                            }
+                            if let identity::Target::Docker(id) = host.binding().target
+                                && cx.try_global::<Registry>().is_some()
+                            {
+                                let ids = &mut cx.global_mut::<Registry>().0;
+                                if !ids.contains(&id) {
+                                    ids.push(id);
+                                }
+                            }
+                            let guest = Models::with_shell(host, models.shell.clone(), models.home.clone(), cx);
+                            let targets = &mut cx.global_mut::<Targets>().0;
+                            targets.insert(position.clamp(1, targets.len()), (name, guest.clone()));
+                            watch_target(&guest, cx);
+                            dialogs::bind_guest(&guest, cx);
+                            models.shell.update(cx, |_, cx| cx.notify());
+                            begin(&guest, cx);
                         }
-                    } else {
-                        models::deliver(&models, message, cx);
+                        host::Message::Registry(ids) => {
+                            cx.set_global(Registry(ids));
+                            sync_boards(cx);
+                        }
+                        host::Message::Removed(target) => {
+                            if let identity::Target::Docker(id) = &target
+                                && cx.try_global::<Registry>().is_some()
+                            {
+                                cx.global_mut::<Registry>().0.retain(|env| env != id);
+                            }
+                            cx.global_mut::<Targets>().0.retain(|(_, m)| m.host.binding().target != target);
+                            models.shell.update(cx, |_, cx| cx.notify());
+                            models.workspace.update(cx, |w, cx| {
+                                if w.pending_open.as_ref().is_some_and(|place| place.target() == target) {
+                                    w.pending_open = None;
+                                }
+                                if w.state.forget_target(&target) {
+                                    w.changed(cx);
+                                }
+                                cx.notify();
+                            });
+                        }
+                        host::Message::Local(target, name, payload) => {
+                            if let Some(m) = target_models(&target, cx) {
+                                models::on_event(&m, &name, payload, cx);
+                                if name == event::CORE_STATE {
+                                    panels::reconcile_accounts(&m, cx);
+                                    m.status.update(cx, |status, cx| status.reconcile(cx));
+                                    for pane in m.all_panes() {
+                                        pane.update(cx, |p, cx| p.reconcile(cx));
+                                    }
+                                }
+                            }
+                        }
+                        host::Message::Scoped { origin: Some(ref origin), .. } => {
+                            if let Some(m) = target_models(&origin.target, cx) {
+                                models::deliver(&m, message, cx);
+                            }
+                        }
+                        _ => models::deliver(&models, message, cx),
                     }
                 }
             });
@@ -253,27 +310,130 @@ fn pump(mut models: Models, mut inbox: Inbox, cx: &mut App) {
     .detach();
 }
 
-struct AttachmentWindow {
-    window: WindowHandle<Root>,
-    view: gpui::WeakEntity<root::LunaWindow>,
+/// Every board needs the other links' status and chat names, including
+/// changes to This PC while an environment is in view.
+pub(crate) struct TargetsChanged;
+impl gpui::EventEmitter<TargetsChanged> for models::Shell {}
+
+fn watch_target(models: &Models, cx: &mut App) {
+    let shell = models.shell.clone();
+    let mut warning = None;
+    cx.observe(&models.status, move |status, cx| {
+        let next = status.read(cx).limit_warning();
+        if warning != next {
+            warning = next;
+            shell.update(cx, |_, cx| cx.emit(TargetsChanged));
+        }
+    })
+    .detach();
+    let shell = models.shell.clone();
+    cx.observe(&models.core, move |_, cx| shell.update(cx, |_, cx| cx.emit(TargetsChanged))).detach();
+    let shell = models.shell.clone();
+    let mut loaded = false;
+    cx.observe(&models.workspace, move |ws, cx| {
+        if !loaded && ws.read(cx).loaded_yet() {
+            loaded = true;
+            sync_boards(cx);
+        }
+        shell.update(cx, |_, cx| cx.emit(TargetsChanged));
+    })
+    .detach();
 }
 
-impl gpui::Global for AttachmentWindow {}
+/// Only a complete, authoritative registry can invalidate saved places
+/// before the corresponding catalog has even had a chance to load.
+struct Registry(Vec<identity::EnvironmentId>);
+impl gpui::Global for Registry {}
 
-fn retarget(models: &mut Models, host: Arc<dyn Host>, cx: &mut App) {
-    let Some(place) = cx.try_global::<AttachmentWindow>() else { return };
-    let (window, view) = (place.window, place.view.clone());
-    let Ok(next) = window.update(cx, |_, window, cx| {
-        let next = Models::with_shell(host, models.shell.clone(), cx);
-        view.update(cx, |view, cx| view.retarget(next.clone(), window, cx)).map(|()| next)
-    }) else {
+fn sync_boards(cx: &mut App) {
+    let targets = cx.global::<Targets>().0.clone();
+    let Some(((_, native), guests)) = targets.split_first() else { return };
+    let pending = native.workspace.update(cx, |w, cx| {
+        if !w.loaded_yet() || w.frozen() {
+            return None;
+        }
+        let mut changed = false;
+        if let Some(registry) = cx.try_global::<Registry>() {
+            changed |= w.state.retain_registered(&registry.0);
+        }
+        for (_, models) in guests {
+            let identity::Target::Docker(id) = models.host.binding().target else { continue };
+            if !models.host.attachment_current() || cx.try_global::<Registry>().is_some_and(|r| !r.0.contains(&id)) {
+                continue;
+            }
+            let guest = models.workspace.read(cx);
+            if guest.loaded_yet() {
+                changed |= w.state.merge(&id, &guest.state);
+            }
+        }
+        if changed {
+            w.changed(cx);
+        }
+        w.pending_open.take()
+    });
+    // The catalog may still be loading. Its next read replays the same
+    // place unless a newer click on any target has superseded it.
+    if let Some(place) = pending
+        && let Some(owner) = target_models(&place.target(), cx)
+        && owner.host.attachment_current()
+    {
+        owner.workspace.update(cx, |ws, cx| ws.open_chat(place.id(), cx));
+    }
+}
+
+/// One inbox and a common shell. Model entities, polls, output sinks and
+/// outstanding calls stay with their own host on a mixed board.
+pub(crate) struct Targets(pub Vec<(String, Models)>);
+impl gpui::Global for Targets {}
+
+/// Missing models for a saved place are a pending attachment, never
+/// permission to launch a chat on the desktop.
+pub(crate) fn focused_models(cx: &App) -> Option<Models> {
+    let (_, native) = cx.try_global::<Targets>()?.0.first()?;
+    match native.workspace.read(cx).state.focus_target() {
+        None | Some(identity::Target::ThisPc) => Some(native.clone()),
+        Some(target) => target_models(&target, cx),
+    }
+}
+
+pub(crate) fn target_models(target: &identity::Target, cx: &App) -> Option<Models> {
+    cx.try_global::<Targets>()?.0.iter().find(|(_, m)| m.host.binding().target == *target).map(|(_, m)| m.clone())
+}
+
+pub(crate) fn target_name<'a>(target: &identity::Target, cx: &'a App) -> Option<&'a str> {
+    cx.try_global::<Targets>()?.0.iter().find(|(_, m)| m.host.binding().target == *target).map(|(name, _)| name.as_str())
+}
+
+pub(crate) fn target_text(target: &identity::Target, text: String, cx: &App) -> String {
+    if cx.global::<Targets>().0.len() > 1 { format!("{} · {text}", target_name(target, cx).unwrap_or("Unavailable")) } else { text }
+}
+
+pub(crate) fn link_label(models: &Models, cx: &App) -> &'static str {
+    match models.core.read(cx).link().state {
+        dto::LinkState::Starting => "Connecting…",
+        dto::LinkState::Up => "Connected",
+        dto::LinkState::Stopped => "Stopped",
+        dto::LinkState::Mismatch => "Mismatch · Refresh required",
+        _ => "Unavailable",
+    }
+}
+
+/// A target header focuses a pane already on this board or an empty
+/// pane for its first chat. Selecting a row opens the actual chat.
+pub(crate) fn focus_target(models: Models, chat: Option<&str>, window: &mut Window, cx: &mut App) {
+    if !models.host.attachment_current() {
         return;
-    };
-    let Ok(next) = next else { return };
-    *models = next;
-    #[cfg(windows)]
-    watch_digits(models, cx);
-    begin(models, cx);
+    }
+    if let Some(id) = chat {
+        models.workspace.update(cx, |w, cx| w.open_chat(id, cx));
+        return;
+    }
+    let target = models.host.binding().target;
+    let owner = workspace::preferences(&models.workspace, cx);
+    owner.update(cx, |w, cx| w.focus_target(target, cx));
+    if !dialogs::showing(cx) {
+        window.focus(&models.home, cx);
+    }
 }
 
 #[cfg(windows)]

@@ -46,23 +46,22 @@ with its sessions. On macOS gpui ends the process as it quits.
 
 ### Linux guest relay
 
-`docker exec -i -u agent <container> <absolute exe> relay` runs the Linux
-executable without opening a window. The directory containing that executable
-is the guest data directory, with `luna.log` beside it. The relay reads private
-`core/core.json` there. It validates the endpoint name and matches a live
-process's boot ID and start ticks, then checks the socket's OS-reported
-server PID before forwarding any bytes. Missing or demonstrably stale
-discovery allows a start. Missing or unreadable identity for a live PID,
-or an invalid, unreachable, or mismatched endpoint, is an error, not a
-reason to replace the core. Concurrent starts use the
-same core singleton lock. The relay neither speaks protocol 1 nor retires
-a core.
+The window runs `docker exec -i -u agent <container> <absolute exe> relay-ui`
+to reach a running Linux core. The executable's directory holds the guest
+data, including `luna.log` and private `core/core.json`. The relay validates
+the endpoint name, matches the live process's boot ID and start ticks,
+and checks the socket's OS-reported server PID before forwarding any bytes.
+Neither the UI relay nor the native core's separate `relay-control` can
+start a missing core. An invalid or unreachable live endpoint fails closed.
 
-The new core inherits the guest identity and confinement. Its process group
-is separate, and all three standard streams go to the null device, so the
-core cannot hold the Docker exec pipes open. Relay stdout carries only the
-existing framed protocol, and errors go to stderr. The core applies its
-normal OS peer admission to the relay before reading the host's hello.
+The coordinator uses [a seeded launch](docker-environments.md#discovery-and-seeded-starts)
+for a missing or demonstrably stale core. Concurrent starters share the
+singleton lock. The new core inherits the guest identity and confinement.
+Its process group is separate. Its stdin is a private socket for the seed
+and acknowledgment, and stdout and stderr go to the null device. The
+core holds no Docker exec pipes. Relay stdout carries only framed messages,
+and errors go to stderr. The core applies its normal OS peer admission to
+the relay before reading the host's hello.
 Startup and the first response have finite deadlines, and the relay
 validates the first response header before writing it to stdout. The relay
 uses bounded buffers in both directions. On EOF it drains readable bytes
@@ -74,31 +73,81 @@ If a destination closes before taking its pending bytes, the relay records
 that failure but still drains the other direction within the same deadline.
 Closing the relay does not ask the core to stop. Active sessions remain on
 the guest core and can be reattached using the usual session backlog.
-Quit while attached to a guest closes the relay and leaves both cores alone.
 
-### Selecting the core
+### Simultaneous UI links
 
-The window owns the selection and only attaches to one core at a time.
-Before switching, it flushes the old target's chat list and editor drafts.
-This PC keeps the existing native files and legacy import. Guest workspace
-files and drafts use the registry's stable environment ID. On a target
-change the window rebuilds the session models in place, retaining its
-theme and placement. Old callbacks retain their original host binding.
-Settings reads the last committed registry even while the driver holds
-its writer lock, so the route back to This PC does not disappear during
-an inspection.
+The native reader stays live. On connection and after environment changes,
+a worker reads the coordinator's registry and checks container status. It
+also repeats the check every ten seconds. An empty registry skips Docker.
+Only running registrations get a guest reader. Each uses the attach-only
+`relay-ui` command. Explicit Attach can ask the native coordinator to
+prepare a missing guest core. No automatic UI retry can start one.
+
+The inbox routes each frame by the receiving link's target. `Targets`
+keeps one `Models` per target with its own workspace, link, status,
+account and session polls, helper and worktree snapshots, pane routes
+and writer acknowledgments. They share the shell, inbox and board. The
+window keeps one terminal cache keyed by target and chat ID. Each pane
+uses its own model for session control, PTY output and chat actions.
+A disconnected pane waits for a live reader before restoring its backlog.
+Settings and Library use This PC. Accounts and quick chat start on the
+focused pane, defaulting to This PC when there is no target in focus.
+New chat preselects the focused target, then the last creation target,
+then This PC. A saved guest place awaiting its models blocks these
+commands. A quick chat
+that needs the dialog keeps the folder and models that checked trust,
+even after a focus change. A target header focuses a pane
+on that target or opens a temporary empty one for the first chat.
+The window keeps its dialog layer across boards, including open dialogs
+and up to 32 queued guard questions per target. Guard questions retain
+the incoming link and display the registered name for that link, even
+if the command names another environment. With several targets, notices carry the target name,
+and each Retry belongs to the workspace that failed. Scale and New Chat defaults follow This PC's workspace.
+This PC keeps the native files and legacy import. Each guest reads its
+existing `window/environment-<id>` list. No saved selection is required
+or used. Removing a registration retires that workspace.
 
 For a guest the driver checks the local Docker engine and the owned
 container, then supplies a piped Docker exec child without a terminal.
 The host drains bounded stderr concurrently and closes and reaps this
-child on a failed hello, lost link, or switch. Guest PIDs do not take part
+child on a failed hello, lost link, or maintenance. Guest PIDs do not take part
 in the host's discovery, elevation or replacement decisions. The guest
 hello checks its revision, exact app version, core fingerprint, flavor,
 platform and environment ID before either side sends session work.
 Reconnection repeats the same checks, then uses the existing pane
 attachment and backlog. It does not install or replace the guest core.
-Docker guard questions belong to the selected environment and their
-answers go back only on the relay that delivered them.
+The shared `identity::Target` is `ThisPc` or `Docker(EnvironmentId)`.
+The registry generates that ID independently of the environment name.
+An attachment binds its target, workspace lifetime, core process
+incarnation and connection revision. This PC uses the connection serial
+as its revision. A guest also carries the coordinator's incarnation and
+target generation. A fresh coordinator can rebind a healthy reader for the
+same container. Live panes keep their connection revision and parser, and
+new input uses the new binding. Usage polls restart and the window asks
+for Claude Code and Codex installation status again. Incomplete starts
+reattach unless the pane is closing. At delivery, every queued event
+takes the current stamp of its original reader. Events from a replaced
+reader are discarded. Actions already pending keep their old binding.
+Output routes, helper openings and account
+usage generations qualify their local keys by target. Each connection
+owns its pending requests. Ordinary This PC reads issued during startup
+wait for a connection. The worker returns the binding of the connection
+that took the request with its reply. The UI rejects the reply if the
+connection changed before delivery, even on a same-process rejoin.
+The window applies the same build and elevation checks to a core
+discovered after launch as to one already running.
+
+The reader stamps events from the receiving link. The window checks that
+binding before delivery and checks calls at dispatch and completion.
+Picker results, New chat trust and legacy Docker guard questions retain their
+original attachment through delays, including time queued behind a dialog.
+A guard answer goes back only on the relay that delivered the question.
+Layout 2 routes [held Docker requests](docker-proxy.md#approval-protocol)
+over the This PC link. The window shows the age and whether a late answer
+will apply to a retry. The native core keeps the binding to the original
+environment and sidecar control connection.
+Registry operations and workspace persistence bind to the target even
+when its link is down. The installer keeps its own confirmed core hold.
 
 ## The crate and its host
 
@@ -129,18 +178,38 @@ there in batches of 64 at most, each in one update, and after a full batch
 lets the thread's other work (input, frames) run before the next: a burst
 cannot hold up the window or the heartbeat's ping.
 
+This PC has its own 256 events and 4 MiB of wire data. Guests share
+1,024 events and 16 MiB, with up to 256 events and 4 MiB per guest,
+including any batch already taken for delivery. Each target has at most
+one turn pending, even across repeated reconnects. A retired reader's
+turn counts against the batch limit and sends any replacement to the
+back of the inbox behind its attachment and state messages. Every reader
+exit, including EOF and event overflow, releases that binding's queued
+events before retry. Other readers keep their events. A replacement can
+enqueue events while the window is stalled.
+The workspace refreshes helpers and worktree removals on every new
+connection, even if the core process stayed up. Host-generated link
+state can still announce the loss. Closing the inbox clears its queues.
+
 A session's output does not come through the inbox at all. The terminal
 routes each session to an `OutputSink` (`Host::route_output`): the host hands
 every `pty://output` chunk to it on the thread that read it from the core
-(native.rs `Outputs`), the sink feeds the pane's parser on a thread of the
-pane's own, and the pane has the window draw once it has parsed. While no
-sink is routed, `pty://output` is not even serialized.
+(native.rs `Outputs`). Each target has a separate allowance of 256 MiB
+and 65,536 live pieces across its panes, the capacity of sixteen full
+parsers. Guests together have a limit of 1 GiB and 262,144 pieces.
+This PC's allowance is independent. A piece keeps its reservation through backlog alignment and
+parsing or until discarded, including across reconnects. On This PC
+and in guests, a full output budget drops the chunk and records it in
+the pane's usual drop notice. The reader and other panes stay connected.
+The sink feeds the pane's parser on its own thread and the pane requests
+a redraw after parsing. While no sink is routed, `pty://output` is not
+even serialized.
 
 luna_lib is the host (`src/native.rs`):
 
 | Operation | Owner and lane | Guest behavior |
 | --- | --- | --- |
-| PTYs, login, helper operations, saved titles and folder checks | Core Call, with PTY input and resize on Send | Uses the selected core, including Linux path rules |
+| PTYs, login, helper operations, saved titles and folder checks | Core Call, with PTY input and resize on Send | Uses the originating core, including Linux path rules |
 | Account listing, mutations, defaults, models, limits, trust, helper settings, CLI install, refresh and rollback | Core Call | Reads and writes only on the receiving core |
 | Account settings editor and sync, Library data and layout | Core Call | Core-local files. Settings editor text has a bounded wire encoding |
 | `folder_children` | Core Call | Starts in guest `work` if no path is given. Returns a bounded page, parent and continuation cursor. Typed absolute paths go through normal core validation |
@@ -148,8 +217,8 @@ luna_lib is the host (`src/native.rs`):
 | Theme, preferences, tray, chrome and window recovery | Window Call and Send, or desktop service | Regular chrome stays local. Guest power and updater events cannot invoke it |
 | File viewer, editor, Open folder, Library Open folder, and system file and folder pickers | Window Call or desktop service | Unavailable. No guest path reaches a native opener |
 | Clipboard and drops | Desktop service | Explicit text paste only. Attachment paths, file drops and image paste are unavailable |
-| App update and machine power | Window and This PC core, no guest lane | Unavailable until the window returns to This PC |
-| Turn off NVIDIA sync from a recovery offer | Window Call, This PC only | A stale native offer is refused while attached to a guest |
+| App update and machine power | Window and This PC core, no guest lane | Only available through This PC |
+| Turn off NVIDIA sync from a recovery offer | Window Call, This PC only | A guest cannot invoke this action |
 | Session output and UI events | `Outputs` and the window inbox | Attachment-specific output sinks. The transport must screen guest events |
 
 The Docker driver supplies `LUNA_ENVIRONMENT_VOLUME` to the guest relay
@@ -157,7 +226,7 @@ when it starts the core. The value is the engine-visible named volume path,
 not a client argument. The core expects its data at `<volume>/luna` and
 does not pass the marker to the CLIs. The transport binds the window's
 guest request and send functions and output sinks to one attachment.
-The target selector and per-target workspace persistence are separate.
+Workspace writers survive a reader reconnect.
 
 Each call runs on a thread of its own. Tests in native.rs hold the dispatch to
 `cmd::ALL` and `cmd::SENT` and to no name of the core's, the events to what
@@ -230,7 +299,7 @@ and the fake host over `FakeDesktop`:
 | `Desktop` | Shape |
 | --- | --- |
 | `has_tray()` | whether closing hides the window |
-| `notify(Notice { title, body, chat_id, sound })` | a toast; on Windows shown by one worker thread, in order (it waits on COM, which dispatches the window's messages while it waits, into an App update that holds the App); a click sends `Request::Show` and `ui://open-chat` `{ chatId }` |
+| `notify(Notice { origin, title, body, chat_id, sound })` | a toast; on Windows shown by one worker thread, in order (it waits on COM, which dispatches the window's messages while it waits, into an App update that holds the App); a click sends `Request::Show` and, for a current chat notice, `Message::Toast` with its target and chat ID |
 | `read_clipboard()` | `Pending<Clip>`: `Empty`, `Text`, `Files(paths)`, `Image` (an image is only noticed; the CLI reads it at its own paste key) |
 | `write_clipboard_text(text)` | `Pending<()>` |
 | `pick(Pick { kind: Folder or File, title, start, filters }, parent)` | `LocalPending<Option<PathBuf>>`, modal to `parent` (a gpui `Window`) |
@@ -358,15 +427,15 @@ on from it. Views observe the models they show:
 | `root.rs` `LunaWindow` | the frame, the font, the import's notice; the window's keys | `Shell`, `Workspace`, the window's appearance |
 | `title_bar.rs` | Luna's name, boards I-V, layouts 1-4, Clear board, Auto-tile, the Menu (Library, Accounts: panels below), the theme button, minimize, maximize, close | `Shell`; `Workspace`'s board, layout and auto-tile only |
 | `banner.rs` | the core banner | `CoreLink`, `Shell` |
-| `sidebar.rs` | the board's chats by folder (a folder's + opens the new-chat dialog on its path), the pin, and its status strip and hover overlay | `Workspace`, `Shell` |
+| `sidebar.rs`, `sidebar/groups.rs` | the board's chats by target and folder, link state, Start, the pin, status strip and hover overlay | `Targets`, each `Workspace`, `Vitals` and core, shared `Shell` |
 | `board.rs`, `board/header.rs` | the panes in their layout, their title bars and menus, the peek | `Workspace`, `Shell` |
 | `status/bar.rs` `StatusBar` | chat and helper counts, account pills, the update, CLI and power chips, and their popovers | `Vitals`, `Shell` |
 | `status/orphan.rs` `OrphanLine` | the orphan line and its rows | `Vitals` (its count and asking, the rows while listed), `Shell` |
 | `term/` `TermPane` | one session's terminal (below) | `CoreLink`, `Shell`; its parser |
 | `panels/` `PanelLayer` | the library, settings or accounts window up, over a scrim | `Shell`; each panel what it shows |
 
-Ctrl+Tab uses `WindowState::folders_of_board`, the sidebar's source in both
-modes, to find the next board with chats. `Workspace` selects that board
+Ctrl+Tab checks `WindowState::folders_of_board` in every catalog to find
+the next board with chats. `Workspace` selects that board
 through the same method as the title bar buttons. With no other board to
 select, the current peek and focus stay in place.
 
@@ -414,6 +483,24 @@ Windows the hover check also reads the window's pointer state, so leaving
 across the window edge collapses the list without a final mouse move.
 Older saves still supply the pin. The sidebar width follows the current
 layout.
+
+The sidebar walks `Targets` in registration order, with This PC first.
+Each workspace saves its own group fold and folder folds. Pinning still
+belongs to the window. A lone This PC has no group header. With a single
+pane, Ctrl+digit skips folded groups and folders. Offline targets contribute
+no helpers to the total. Reconnected targets contribute only after a
+fresh helper list arrives. An unreadable guest list offers Retry in its
+group. Adoption reports the catalog or shared board's refusal in the
+orphan notice.
+Rows, menus, focus handles and editors keep the
+target alongside the chat ID. A folder's **+** carries both its path
+and its models through New chat. Creation waits for both the catalog
+and the native board to load, with a second check before insertion.
+Loss of a reader disables operations
+that require that link and leaves its saved list available. A click on
+Start flushes the stopped guest's workspace, checks current status and
+fingerprint through This PC and submits the same revision-checked Start
+as Settings. Opening or focusing the group never starts it.
 
 The full list reserves the Aqua scrollbar gutter when it overflows. The
 title gives space to the account, and the tooltip shows both in full.
@@ -505,7 +592,10 @@ is never told as a failure. `up` has no banner.
 
 `Workspace` (`workspace.rs`) holds the window's state (`state.rs`
 `WindowState`) and what is only this run's beside it. The state is plain
-data with the rules that change it.
+data with the rules that change it. This PC's workspace owns the five
+boards, the selected board, the sidebar pin and the active pane. The
+other workspaces supply their own chat lists, including stopped targets
+whose lists are available locally without opening a guest reader.
 
 - **Chats and folders.** A folder is a path chats were started from, kept
   when it empties (the new-chat dialog offers its `picked` ones). A chat has
@@ -549,6 +639,42 @@ data with the rules that change it.
   worked in). Switching board or layout drops the peek and the active pane.
 - `put`, `swap` and `unseat` are the pane menu's moves; `evict` takes a
   deleted chat off every layout of every board, auto-tile closing each gap.
+
+**Mixed layouts and migration.** `state/places.rs` represents each
+place as the chat ID string for This PC or an object with `environment`
+(the stable ID) and `chat` for Docker. The saved `activePane` indexes
+the active layout. Older lists use the saved active chat when seated.
+The v0.27.1 host accepts the same list envelope and its `read_board`
+reads only strings, so it leaves guest slots empty even on an ID
+collision. A downgrade that writes the list can lose the mixed layout.
+
+As both lists become readable, the window imports each environment's
+original layouts once. It qualifies only local chat IDs from that list.
+For each board and layout it first fills exact positions, then free
+positions. It takes the source splits for unused layouts and can grow
+the live layout to fit both sets without displacing remembered places.
+An empty window can take the guest's board, focus and auto-tile setting.
+Conflicting layouts and their sizes stay in the original guest files.
+Every chat stays listed. The native list records the imported environment
+IDs in `merged` alongside the places, so a later clear stays cleared.
+Every successful catalog load also checks the shared board for missing
+chats on that target, including layouts already imported. The board
+owner queues guest deletions until its own state has loaded. A read
+failure leaves that catalog pending until a successful retry. A guest
+list with lost chat, folder or board records also stays pending. The
+window neither writes over it nor uses it to prune or mark a migration
+complete.
+
+When a late import changes the layout, the window tracks both the active
+pane and the peek by place. The keyboard can stay in the same terminal
+when it moves. Focusing a place with no terminal returns the keyboard to
+the window. A board terminal checks the active place again before taking
+keys, text or a paste, including after a dialog restores an old focus.
+Focusing a terminal synchronously activates its place so that a file
+dropped onto another native pane goes to that pane on the same event.
+
+Removal clears only the matching places and marker. A complete registry
+snapshot also covers removals that happened while the window was closed.
 
 **Persistence.** The chat list is the only copy of the person's chats, so
 every way it could be lost is answered (native/state_file.rs). The window
@@ -626,9 +752,11 @@ oldError }`):
   changed since it was asked; one that comes after a change is let go of,
   logged, and Retry is there to ask again. The host serializes reads too
   (`window_state`), so an import's copy never runs beside another.
-- A file that is no JSON, or no list by its shape, is renamed
-  `chats.unreadable-<secs>-<hex>.json` beside it (`aside`), never deleted;
-  the list starts empty, written at once, and a line names the file.
+- For invalid JSON or a file with no list, This PC renames its file
+  `chats.unreadable-<secs>-<hex>.json` beside it (`aside`), starts an empty
+  list and names the file. For a guest, `state_file::load_guest` returns
+  `readError` and leaves the file in place. Treating a failed read as an
+  empty catalog could erase guest places or mark migration complete.
 - A list is read piece by piece (`WindowState::read`): a chat or a folder
   that does not read (a CLI this build does not know, no path) is left out
   and counted, a status or a name's source it does not know reads as none,
@@ -795,9 +923,18 @@ as has a live one its CLI has left nothing on disk for yet, which the core
 answers with its lifecycle record's status alone.
 A chat turning to waiting triggers a desktop notification (`Host::notify`), once per wait (`announced`: a chat leaves
 it when a look says it is not waiting or its session exits; one kept as
-waiting is announced already at start); so is the core's `ui://notify`. A
-click on one sends `ui://open-chat`, which `open_chat` takes (on the chat's
-board). An answer is fenced (`Fence`): it is dropped whole if the core's
+waiting is announced already at start). Only This PC can send
+`ui://notify`. For a guest wait the window builds the notice from its own
+chat and a checked session poll. It takes the target name from `Targets`
+and sends the notice through This PC's desktop host. The Windows worker
+checks the desktop and source bindings before display. Each guest catalog
+can issue one waiting toast per 30 seconds. Its chat name is limited to
+80 characters with controls removed. A click rechecks registration on
+activation and inbox delivery. Navigation uses the target and chat ID,
+so a reconnect leaves the click usable. If the catalog or shared board
+is loading, the shared board remembers one pending place across all
+targets. Only the latest click replays after both reads succeed.
+An answer is fenced (`Fence`): it is dropped whole if the core's
 epoch changed since it was asked (the core replaced), and for a chat whose
 session exited since; a call that fails, or does not answer in 20 s
 (`POLL_TIMEOUT`), changes nothing and the next tick asks again. The host
@@ -918,7 +1055,8 @@ black text; a count with nothing in it is a plain sunken reading.
 
 | Surface | From the host | Does |
 | --- | --- | --- |
-| Chat counts | `Workspace::shown_status`, using the core's session lifecycle where available | Dots count working, waiting, idle, and background chats. Waiting calls `Workspace::next_waiting` when the count is positive, as Ctrl+Shift+W does. |
+| Target and limits | Focused models and each target's `Vitals` | The bar names the focused target when several are present. Account tooltips include the target, and each connected sidebar group shows its highest usage reading at or above 90%, even when folded. |
+| Chat counts | `Workspace::shown_status`, using the core's session lifecycle where available | Dots count working, waiting, idle, and background chats. Waiting and Ctrl+Shift+W use the same list of waiting chats across connected targets in sidebar order, including when the focused target is offline. |
 | Helper pills | `Workspace::helper_counts` over the core's helper list | The working pill opens the helpers popover for every chat. The waiting pill appears for pending questions and permissions and opens the Waiting tab. `kit::helper_pills` draws the two faces for the status bar and pane headers. |
 | Accounts | `list_accounts`, `account_limits` and `codex_limits`, and the Accounts window's refreshes (`Vitals::took_limits`). `agent_blocked_accounts` is read each round. The Accounts switch supplies its answer immediately and supersedes a pending poll. | Each provider gel holds the name, status dot and fullest reported limit. The bounded name uses an ellipsis. GPUI tooltips show every reported window as text lines. A width budget keeps whole pills in the bar and puts the remainder in a scrollable **+N** popover. |
 | Luna update | `update_check` once at start, `update://progress`, `update_download`, `update_install { generation, reason, anyway, core }`, `stop_all_sessions { core, confirmed }`, `update_called_off` | the chip and its confirmation, the bar's own panel, which the Settings' Update... opens too |
@@ -930,7 +1068,7 @@ The commands are in `status::cmd` and the events in `status::event`
 (`power://state`, taken as a `LATEST` event, and `cli://status`), beside the
 desktop's: `Mailbox` takes them (`event::wants`), and luna_lib's dispatch test
 holds `status::cmd::CALLED` to what native.rs answers. `account_limits`,
-`codex_limits`, `cli_status` and `cli_update_now` go to the selected core.
+`codex_limits`, `cli_status` and `cli_update_now` go to the board's core.
 The limits calls check the receiving core's account path and run the
 provider's `fetch_limits` off the connection thread.
 
@@ -1566,7 +1704,7 @@ checks its commands (`panels::cmd`) alongside `cmd::ALL`.
 | --- | --- | --- |
 | `library/` | scope-based Placement, a session preview, Files and System texts with gpui-component's Markdown editor | `library_*`, `set_library_draft` (sent) |
 | `settings/` | General (scale, frost, sound, G-SYNC prompts), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
-| `accounts/` | account cards grouped by provider with plan, usage, sign-in and account actions, followed by shared settings and the accounts folder, with an editor for each account's settings file | `list_accounts`, `create_account`, `rename_account`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, and the ADR-0038 editor commands |
+| `accounts/` | target selector, account cards grouped by provider, usage, sign-in and per-account settings editor. This PC also shows shared settings and the accounts folder | `list_accounts`, `create_account`, `account_selectors`, `rename_account`, `move_account_selectors`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, and the ADR-0038 editor commands |
 | `panels/properties.rs` | a session's Identity, Launch, State, MCP, and Library | `session_properties` (core), `open_session_folder` (window host) |
 
 Session Properties opens for the exact ID picked in the pane or chat row
@@ -1588,9 +1726,10 @@ separately until there is evidence that the new model answered.
 
 The panel refreshes on reopen. At launch Luna captures the entry verified
 by the pre-launch account layout pass, followed by role instructions,
-additions, and skills. The panel links each recorded Library entry to its
-editor using its validated kind and exact name, including spaces in
-skill names. Constraints open in Identity. Hand-edited account files have no
+additions, and skills. For a This PC session the panel links each
+recorded Library entry to its editor using its validated kind and exact
+name, including spaces in skill names. Guest receipts are read-only and
+cannot address entries in the native Library. Constraints open in Identity. Hand-edited account files have no
 Library entry. Codex reports a local instructions override when present.
 The transcript path can be copied or opened in the read-only viewer when it
 is available. The viewer applies its usual local path checks and display
@@ -1750,16 +1889,16 @@ only when there is no such line.
 writes (`window_prefs`) are the workspace's too (`Workspace::prefs`,
 `new_chat_start`): asked for at start, replaced as Settings changes them, so
 the new-chat dialog starts its boxes from them in a folder with no start of
-its own. A rename of an account renames it in every chat set to it
+its own. A rename updates every chat set to that account on the same target
 (`WindowState::rename_account`, as the page's store does), and a rename,
 a new or a deleted account, or a new accounts folder, has the workspace list
 the accounts again (the chats' sessions start on what it lists). The
 workspace takes the answer to a rename, a new or a deleted account on a task
-of its own (`rename_account_on_host`, `accounts_changed_by`), so the chats
+of its own (`rename_account_on_attachment`, `accounts_changed_by`), so the chats
 follow and the list is asked again even when the accounts window was closed
 before the answer came.
 
-**The agents' switch** (`accounts/view.rs`): each account card has a box
+**The agents' switch** on This PC (`accounts/view.rs`). Each account card has a box
 below its usage windows:
 "Agents may spawn sessions on this account", over the core's own list of
 accounts kept from agents (`agent_blocked_accounts`, as `provider/name`, in the
@@ -1768,11 +1907,18 @@ is asked as the window opens and on every load and Refresh, and the box stays
 disabled until it has come. Flipping it sends `set_agent_account` (`{ provider,
 name, allowed }`, the page's command) and takes the list the core answers. It
 is refused with the update freeze's reason before the core is asked
-(`Workspace::unfrozen`), as a rename is. Both commands go to the selected
-core, and the account is named by provider and name, so no path is read.
+(`Workspace::unfrozen`), as a rename is. Only This PC edits this rule. The
+provider and name apply across targets. Blocks without a matching
+local account appear above the cards with a Clear block action.
 
-**Accounts layout.** The panel scrolls through the add form, each
-provider's account cards and Shared settings, then the accounts folder.
+**Accounts layout.** The selector lists This PC first, then environments in
+registration order. Offline targets are disabled. The choice belongs only
+to the panel. Switching creates a fresh entity bound to the target, closes
+a login on its original link and retires pending questions. A lost
+connection also closes the login. A healthy reader can keep a login
+through a coordinator change. The scroll area contains the add form and
+the provider cards. Shared settings and root controls appear on This PC
+only. See [Accounts](accounts.md) for the shared rename decision.
 Folder changes use the host picker and refresh the panel and workspace
 account lists. The panel clears open rename, delete confirmation, and
 editor state when changing the root. Rename takes the selected folder's
@@ -1819,10 +1965,20 @@ id `login:<cli>:<name>`. The pane tells when its session exits (`Exited`,
 with the CLI's exit code, which `pty://exit` carries): the window closes on
 a code of 0 (or none readable) and the account list and the account's
 limits are asked again; any other code leaves the window up with what the
-CLI said until it is closed. Closing it ends the session (`kill_session`),
-once its start has been answered (a kill sent sooner finds no session), and
-not at all for one that exited. The id is the account's, so a window opened
-on it while the last one's kill is unanswered waits (`Ending`, a global) and
+CLI said until it is closed. Closing puts the pane in `Closing` before
+cleanup waits for every outstanding start, including superseded attempts.
+Only a window still waiting for a previous sign-in can start when that
+cleanup finishes. Reconciliation and backlog replay cannot restart a
+closed pane. Cleanup sends
+`kill_session` on the same reader's current binding once those starts
+settle. A session that already exited needs no kill. A guest UI connection
+owns only the sign-ins it launches. On EOF the core marks the connection
+closed, ends those logins under their spawn gates and rejects late starts.
+Registration checks for disconnect again to cover a launch already in
+progress. Neither a stale kill nor a fresh attachment can take another
+reader's login. Chats survive the disconnect. The id is the
+account's, so a window opened
+on it while the last one's kill is unanswered waits (`Ending`, keyed by target and login ID) and
 starts its own once it is gone: it would attach to the very process being
 killed. Esc goes to the CLI while the terminal has the keyboard (the layer's
 `Close` propagates), and closes the window otherwise.
@@ -1867,7 +2023,26 @@ window through `Workspace::seams` (workspace.rs): the New chat button and
 Ctrl+N, Ctrl+Shift+N and a chat's Delete, set when the layer is made. When
 it closes, the keyboard goes back to the terminal it belongs in.
 
-- **New chat** (`new_chat.rs`). Folder (the ones a person launched in, a
+- **New chat** (`new_chat.rs`, `new_chat/targets.rs`). With multiple targets,
+  the first row offers them in sidebar order. An explicit folder carries
+  its target. This PC's `newChat.lastEnvironment` records only the last
+  successful human creation, including quick chat. Native creation and
+  confirmed removal clear that ID. Folder and account history stay in
+  each target's catalog.
+  Switching targets replaces the entire dialog entity. Old subscriptions,
+  pickers, drafts, trust answers and consent cannot populate the new one,
+  even on a round trip to the same target. A rebuild on the same target
+  keeps the folder supplied by its **+** button.
+  Settings, the sidebar and New chat observe one `EnvironmentStart` in
+  the target workspace. A stale click rechecks registration, link state
+  and write access without calling back into the initiating view.
+  Choosing a target already starting follows that operation. Once Start
+  settles, a connected UI link opens a fresh draft even if the command
+  lost its reply. A failed or timed-out start shows its reason until
+  a retry or connection. Closing or switching before submission cancels
+  the dialog's request. A submitted Start finishes independently and
+  cannot create a chat. Create still requires the current attachment.
+  The remaining controls cover the folder (the ones a person launched in, a
   picker for others, remembered once browsed to, Forget for one holding no
   chats), account (which says the CLI), Luna's tools, a worktree box, trust,
   then the CLI's own settings: model, effort and permission mode for Claude
@@ -1916,7 +2091,9 @@ it closes, the keyboard goes back to the terminal it belongs in.
   a person launched in; the files' settings; the folder's start, its
   worktree box only where the folder check says it is in git (the dialog's
   box is shown only there too, and a hidden one carries no value into a chat).
-  It opens the new-chat dialog instead where it has nothing to go on, where the folder is
+  With the focused target offline, it opens New chat on that target
+  without sending a command. It also opens the dialog where it has
+  nothing to go on, where the folder is
   not trusted in the account (whether to trust is the person's to say) or
   where creating fails, so the reason has a place to be said.
 - **Delete chat** (`delete.rs`): the question
@@ -2030,11 +2207,11 @@ it closes, the keyboard goes back to the terminal it belongs in.
   `crash_report`. A person killing Luna in Task Manager shows the same screen,
   with the watcher's words for it.
 
-The defaults, models, trust read and folder check go to the selected core
+The defaults, models, trust read and folder check go to the board's core
 alongside the sessions' and helpers' commands. The recovery dialog's
 `crash_report` and `restart_window` stay in `native/dialogs.rs`. The test
 build's driver takes lines for them
-(`dialog new-chat`, `newchat folder <path>`, `newchat account <n>`, `newchat
+(`dialog new-chat`, `newchat target <name>`, `newchat folder <path>`, `newchat account <n>`, `newchat
 create`, `dialog quick`, `dialog delete <n or id>`, `deletechat yes`, `dialog
 helpers <n or id>`, `helpers watch|stop|delete|open <id>`, `dialog crash`,
 `dialogs`; `dialogs::drive`), so a smoke run drives the background window
@@ -2199,7 +2376,8 @@ carries it. A new surface adds its scenes to `demo.rs` (or its own module's, as
 the events told once the window is up, an `act` on the status bar's
 model, and a `window_act` on the window's own views: `title-menu` opens the
 title bar's Menu, `sidebar-rename` puts a row's name in edit). The dialogs'
-scenes include the new chat with its worktree box ticked
+scenes include New chat with three targets and a stopped environment
+(`dialog-new-chat-targets`), with its worktree box ticked
 (`dialog-new-chat-worktree`), without it for a folder not in git
 (`dialog-new-chat-no-git`), with its account or model list open
 (`dialog-new-chat-accounts`, `dialog-new-chat-models`, driver line `newchat

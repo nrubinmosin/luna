@@ -267,7 +267,7 @@ pub struct Vitals {
     /// Each account path's generation, moved on when an account goes from
     /// it or is made at it (`set_accounts`, `forget_usage`): an answer asked
     /// under another is not that account's (`take_usage`).
-    usage_gen: HashMap<String, u64>,
+    usage_gen: HashMap<crate::identity::Qualified<String>, u64>,
     /// The accounts have been listed once: one that comes into the list
     /// after is one made while the window runs (`Usage::made`).
     listed_once: bool,
@@ -396,14 +396,8 @@ impl Vitals {
     /// update, the tray's plain icon, and what the core is asked once it is
     /// up (`on_core`).
     pub fn start(&mut self, cx: &mut Context<Self>) {
-        for p in PROVIDERS {
-            let answer = self.host.call(cmd::CLI_STATUS, json!({ "provider": provider_key(p) }));
-            cx.spawn(async move |this, cx| {
-                if let Some(status) = answer.await.ok().and_then(|v| serde_json::from_value::<CliStatus>(v).ok()) {
-                    let _ = this.update(cx, |this, cx| this.take_cli(status, cx));
-                }
-            })
-            .detach();
+        if !self.host.session_paths().is_guest() {
+            self.refresh_clis(cx);
         }
         // A release found at start lights a chip and waits there; a failed
         // check is quiet.
@@ -452,6 +446,17 @@ impl Vitals {
 
     pub fn power(&self) -> &PowerState {
         &self.power
+    }
+
+    /// Surface the fullest warning meter even when another target owns
+    /// the bar. Keep equal account names in their own vitals.
+    pub(crate) fn limit_warning(&self) -> Option<String> {
+        self.accounts
+            .iter()
+            .filter_map(|a| Some((a, a.meter_window()?)))
+            .max_by_key(|(_, window)| usage::percent(window))
+            .filter(|(_, window)| usage::percent(window) >= 90)
+            .map(|(a, window)| format!("{} · {} · {} {}%", provider_key(a.provider), a.name, window.short, usage::percent(window)))
     }
 
     pub fn accounts(&self) -> &[Usage] {
@@ -657,6 +662,14 @@ impl Vitals {
         ids
     }
 
+    /// A replacement coordinator does not advance the guest's core
+    /// epoch. Refresh polling scopes and discard old confirmations.
+    pub(crate) fn reconcile(&mut self, cx: &mut Context<Self>) {
+        if self.core_up(cx) && self.ready_scope.as_ref().is_some_and(|s| s.ensure_current().is_err()) {
+            self.on_core(cx);
+        }
+    }
+
     /// The core came up, went, or was replaced.
     fn on_core(&mut self, cx: &mut Context<Self>) {
         if !self.core_up(cx) {
@@ -692,9 +705,12 @@ impl Vitals {
             return;
         }
         let epoch = self.core.read(cx).epoch();
-        if epoch != self.epoch {
+        if epoch != self.epoch || self.ready_scope.as_ref().is_none_or(|s| s.ensure_current().is_err()) {
             self.epoch = epoch;
             self.ready_scope = Some(Attachment::capture(&self.host));
+            if self.host.session_paths().is_guest() {
+                self.refresh_clis(cx);
+            }
             self.start_polling(cx);
             // A core that is new knows nothing the window told the old one,
             // and the power rule is its own, its states counted from 1.
@@ -748,7 +764,7 @@ impl Vitals {
         let now: Vec<String> = listed.iter().map(|(_, _, path)| path.clone()).collect();
         let moved: Vec<&String> = was.iter().filter(|p| !now.contains(*p)).chain(now.iter().filter(|p| !was.contains(*p))).collect();
         for path in moved {
-            *self.usage_gen.entry(path.clone()).or_default() += 1;
+            *self.usage_gen.entry(self.host.binding().qualify(path.clone())).or_default() += 1;
         }
         let mut accounts: Vec<Usage> = Vec::new();
         for (provider, name, path) in &listed {
@@ -842,14 +858,14 @@ impl Vitals {
     /// The generation of `path` now, which an answer asked now is taken
     /// under (`take_usage`).
     pub fn usage_gen(&self, path: &str) -> u64 {
-        self.usage_gen.get(path).copied().unwrap_or(0)
+        self.usage_gen.get(&self.host.binding().qualify(path.to_owned())).copied().unwrap_or(0)
     }
 
     /// An account just made at `path`: what was kept of one that had the path
     /// before (deleted, and the list not read again between) is not its own,
     /// nor is an answer asked for that one still on its way.
     pub fn forget_usage(&mut self, path: &str, cx: &mut Context<Self>) {
-        *self.usage_gen.entry(path.to_owned()).or_default() += 1;
+        *self.usage_gen.entry(self.host.binding().qualify(path.to_owned())).or_default() += 1;
         let Some(a) = self.accounts.iter_mut().find(|a| a.path == path) else { return };
         *a = Usage { made: true, ..Usage::new(a.provider, a.name.clone(), a.path.clone()) };
         self.notify(cx);
@@ -860,7 +876,7 @@ impl Vitals {
     /// endpoint's own wait after a 429, in seconds. One asked before the
     /// account went from the path or was made at it again is dropped.
     fn take_usage(&mut self, scope: &Attachment, path: &str, generation: u64, round: Option<Round>, cx: &mut Context<Self>) -> u64 {
-        if generation != self.usage_gen(path) || scope.ensure_current().is_err() {
+        if generation != self.usage_gen(path) || !scope.same(&Attachment::capture(&self.host)) || scope.ensure_current().is_err() {
             return 0;
         }
         let wait = round.as_ref().and_then(|r| r.rate_limited).unwrap_or(0);
@@ -940,6 +956,24 @@ impl Vitals {
     }
 
     // ------------------------------------------------------------------ CLIs
+
+    fn refresh_clis(&self, cx: &mut Context<Self>) {
+        for p in PROVIDERS {
+            let before = self.clis.iter().find(|c| c.provider == Some(p)).cloned();
+            let answer = self.host.call(cmd::CLI_STATUS, json!({ "provider": provider_key(p) }));
+            cx.spawn(async move |this, cx| {
+                if let Some(status) = answer.await.ok().and_then(|v| serde_json::from_value::<CliStatus>(v).ok()) {
+                    let _ = this.update(cx, |this, cx| {
+                        // A newer event may already have completed the install.
+                        if status.provider == Some(p) && this.clis.iter().find(|c| c.provider == Some(p)) == before.as_ref() {
+                            this.take_cli(status, cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+    }
 
     /// A CLI's status, kept whole; a redraw only when its chip would change:
     /// a download tells its bytes five times a second, and its chip moves a
@@ -1852,17 +1886,15 @@ impl Vitals {
                 this.let_go(&held);
                 let why = match live {
                     Ok(v) if v == Value::Bool(true) && epoch == this.epoch && this.core_up(cx) && scope.ensure_current().is_ok() => {
-                        match this.workspace.update(cx, |w, cx| w.adopt_orphan(&o, cx)) {
-                            Some(_) => None,
-                            None => Some("the chat list takes no changes while an update installs".to_owned()),
-                        }
+                        this.workspace.update(cx, |w, cx| w.adopt_orphan(&o, cx)).err()
                     }
                     Ok(_) => Some("it ended before it could be adopted".to_owned()),
                     Err(e) => Some(format!("the core could not say whether it still runs ({e})")),
                 };
                 if let Some(why) = why {
                     let name = super::orphan_title(&o);
-                    this.workspace.update(cx, |w, cx| w.say_orphan(format!("\u{201c}{name}\u{201d} was not adopted: {why}."), cx));
+                    let end = if why.ends_with('.') { "" } else { "." };
+                    this.workspace.update(cx, |w, cx| w.say_orphan(format!("\u{201c}{name}\u{201d} was not adopted: {why}{end}"), cx));
                 }
                 this.scan(cx);
             });

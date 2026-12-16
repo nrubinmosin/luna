@@ -1,15 +1,23 @@
 #[cfg(all(luna_test, target_os = "linux"))]
 pub(crate) mod acceptance_test;
+pub(crate) mod approvals;
 pub(crate) mod artifact;
+pub(crate) mod control;
+pub(crate) mod coordinator;
 pub(crate) mod driver;
 pub(crate) mod guard;
 pub(crate) mod image;
 mod image_claims;
+#[cfg(target_os = "linux")]
+pub(crate) mod inspect;
+pub(crate) mod monitor;
 mod process;
 #[cfg(luna_test)]
 pub(crate) mod provision_test;
+pub(crate) mod seed;
 mod store;
 pub(crate) mod update;
+pub(crate) const PROXY_MARKER: &str = "LUNA_DOCKER_PROXY";
 pub(crate) use crate::core_volume::DRIVER_VOLUME as GUEST_VOLUME;
 pub(crate) use store::DIRECTORY;
 
@@ -30,35 +38,10 @@ fn digest(s: &str) -> bool {
     s.strip_prefix("sha256:").is_some_and(|hash| hex(hash, 64))
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub(crate) struct EnvironmentId(String);
+pub(crate) use luna_window::identity::EnvironmentId;
 
-impl EnvironmentId {
-    fn fresh() -> Self {
-        Self(crate::secret::random_hex(16))
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for EnvironmentId {
-    type Error = String;
-
-    fn try_from(s: String) -> Result<Self, String> {
-        if !hex(&s, 32) {
-            return Err("invalid Docker environment ID".into());
-        }
-        Ok(Self(s))
-    }
-}
-
-impl From<EnvironmentId> for String {
-    fn from(id: EnvironmentId) -> Self {
-        id.0
-    }
+fn fresh_id() -> EnvironmentId {
+    EnvironmentId::try_from(crate::secret::random_hex(16)).expect("32 lowercase hex digits")
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -71,6 +54,11 @@ impl EnvironmentName {
 
     pub(crate) fn as_str(&self) -> &str {
         &self.0
+    }
+
+    fn versioned(&self, role: &str) -> String {
+        let test = if cfg!(luna_test) { "-test" } else { "" };
+        format!("{}-{role}-v2{test}", self.0)
     }
 
     fn volume(&self) -> String {
@@ -99,7 +87,7 @@ impl From<EnvironmentName> for String {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct EnvironmentRecord {
     pub id: EnvironmentId,
     pub name: EnvironmentName,
@@ -108,9 +96,17 @@ pub(crate) struct EnvironmentRecord {
     pub container_id: Option<String>,
     pub image_digest: String,
     pub image_version: u32,
+    #[serde(flatten)]
+    pub(super) extra: store::Extra,
 }
 
 impl EnvironmentRecord {
+    fn mountpoint(&self) -> String {
+        format!("{VOLUME_PARENT}{}/_data", self.volume)
+    }
+
+    // The guest paths stay stable across Recreate. This keeps old absolute
+    // account paths valid and the longest core socket within sun_path.
     fn root(&self) -> String {
         format!("{VOLUME_PARENT}{}/_data", self.name.volume())
     }

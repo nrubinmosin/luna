@@ -89,6 +89,9 @@ pub(super) const SHUTDOWN_OVERRUN: Duration = Duration::from_secs(60);
 /// `power_off` does it, so a test can watch that order and script a refusal
 /// without the PC going anywhere: the OS behind `Real`, a recorder in tests.
 pub(super) trait PowerSteps {
+    fn verify(&mut self) -> Result<(), &'static str>;
+    fn commit_power(&mut self) -> Result<(), &'static str>;
+    fn abort(&mut self) -> Result<(), String>;
     /// Where the OS's record of shutdown requests stands, taken before the
     /// request so that only what comes after it is read as its fate: the latest
     /// record's id, or None where the record cannot be read.
@@ -173,6 +176,8 @@ pub(super) enum Fate {
 /// How a shutdown or restart ended, for the log and the tests.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
+    /// A veto at the last check, with no pending OS action.
+    ClosureLost(&'static str),
     /// The OS said no; nothing was closed.
     Refused(String),
     /// The OS said yes and the sessions are closed; it ends this process.
@@ -212,7 +217,7 @@ fn past_dry() -> bool {
 }
 
 /// Off the reader thread: quitting the CLIs takes seconds.
-pub(super) fn fire(action: Action) {
+pub(super) fn fire(action: Action, mut barrier: Option<&mut crate::environments::monitor::Barrier>) -> Result<(), &'static str> {
     if dry() && action != Action::Log {
         let relaunch = if action == Action::Restart { format!("; RunOnce would be: {:?}", relaunch_command()) } else { Default::default() };
         crate::log::warn("power", &format!("dry run: would {}; the sessions and the PC are left alone{relaunch}", action.as_str()));
@@ -224,21 +229,28 @@ pub(super) fn fire(action: Action) {
         if !cfg!(test) {
             std::thread::sleep(crate::pty::GRACE);
         }
-        return;
+        return Ok(());
     }
     crate::log::warn("power", &format!("firing: {}", action.as_str()));
     match action {
-        Action::Log => notify("Luna: log-only action fired", "All sessions were done; nothing was shut down."),
+        Action::Log => {
+            barrier.as_mut().ok_or("Missing power confirmation.")?.verify()?;
+            notify("Luna: log-only action fired", "All sessions were done. Nothing was shut down.");
+        }
         Action::Sleep | Action::Hibernate => {
-            crate::activity::reset_idle();
+            barrier.as_mut().ok_or("Missing power confirmation.")?.verify()?;
             if !to_machine(false, || os::suspend(action == Action::Hibernate)) {
                 crate::log::error("power", "SetSuspendState refused");
             }
+            crate::activity::reset_idle();
         }
         Action::Shutdown | Action::Restart => {
-            power_off(action, &mut Real::default());
+            if let Outcome::ClosureLost(why) = power_off(action, &mut Real { barrier, ..Default::default() }) {
+                return Err(why);
+            }
         }
     }
+    Ok(())
 }
 
 /// A shutdown or restart, the OS asked first. The other way round — every CLI
@@ -261,6 +273,10 @@ pub(super) fn power_off(action: Action, steps: &mut dyn PowerSteps) -> Outcome {
     // Before the ask, so that the record's answer is about this request and no
     // earlier one's cancellation, however recent.
     let mark = steps.log_mark();
+    if let Err(why) = steps.verify() {
+        take_back_relaunch(&relaunch, steps);
+        return Outcome::ClosureLost(why);
+    }
     let asked_at = Instant::now();
     let grace = match steps.ask(restart, SHUTDOWN_GRACE) {
         Ok(grace) => grace,
@@ -274,6 +290,20 @@ pub(super) fn power_off(action: Action, steps: &mut dyn PowerSteps) -> Outcome {
             return Outcome::Refused(e);
         }
     };
+    // A pipe can close inside the OS call. Cancel our pending request
+    // inside its grace, before any session has been asked to leave.
+    if let Err(why) = steps.commit_power() {
+        match steps.abort() {
+            Ok(()) => {
+                take_back_relaunch(&relaunch, steps);
+                return Outcome::ClosureLost(why);
+            }
+            Err(e) => {
+                crate::log::error("power", &format!("{why} Could not abort the pending {noun}. {e}"));
+                notify("Luna could not cancel the OS request", &format!("{why} The PC may still {verb}."));
+            }
+        }
+    }
     crate::log::warn("power", &format!("the OS will {verb} the PC in {}s; closing the sessions meanwhile", grace.as_secs()));
     let quit = steps.close_sessions();
     crate::log::warn("power", &format!("{quit} sessions closed; the {noun} is the OS's now"));
@@ -367,13 +397,26 @@ fn take_back_relaunch(relaunch: &Option<Result<String, String>>, steps: &mut dyn
 /// The machine itself, every call to it behind `to_machine`, and the reason
 /// for the exit it noted, for it alone to take back.
 #[derive(Default)]
-struct Real {
+struct Real<'a> {
+    barrier: Option<&'a mut crate::environments::monitor::Barrier>,
     noted: Option<crate::lifecycle::Noted>,
 }
 
-impl PowerSteps for Real {
+impl PowerSteps for Real<'_> {
     fn log_mark(&mut self) -> Option<u64> {
         to_machine(None, os::log_mark)
+    }
+
+    fn verify(&mut self) -> Result<(), &'static str> {
+        self.barrier.as_mut().ok_or("Missing power confirmation.")?.verify()
+    }
+
+    fn commit_power(&mut self) -> Result<(), &'static str> {
+        self.barrier.as_mut().ok_or("Missing power confirmation.")?.commit_power()
+    }
+
+    fn abort(&mut self) -> Result<(), String> {
+        to_machine(Err("a dry run aborts nothing".into()), os::abort_shutdown)
     }
 
     fn ask(&mut self, restart: bool, grace: Duration) -> Result<Duration, String> {
@@ -389,6 +432,9 @@ impl PowerSteps for Real {
     }
 
     fn close_sessions(&mut self) -> usize {
+        if let Some(b) = self.barrier.as_mut() {
+            b.consented();
+        }
         crate::coreproc::wind_down(crate::agents::Stop::PowerOff)
     }
 
@@ -740,9 +786,7 @@ pub(super) mod os {
         Some(&body[..body.find('<')?])
     }
 
-    /// Takes a shutdown asked for back while its grace runs: the live check's
-    /// way of not turning the PC off (`windows_takes_the_shutdown_request_and_its_abort`).
-    #[cfg(test)]
+    /// Take back our own pending request during the OS grace.
     pub fn abort_shutdown() -> Result<(), String> {
         // SAFETY: a null machine name is this machine.
         with_shutdown_privilege(|| unsafe { windows::Win32::System::Shutdown::AbortSystemShutdownW(PCWSTR::null()) })?
@@ -794,6 +838,17 @@ pub(super) mod os {
         let minutes = grace.as_secs().div_ceil(60).max(1);
         run("shutdown", &[if restart { "-r" } else { "-h" }, &format!("+{minutes}")])?;
         Ok(Duration::from_secs(minutes * 60))
+    }
+
+    pub fn abort_shutdown() -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            run("shutdown", &["-c"])
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("Cannot withdraw a pending shutdown on this platform.".into())
+        }
     }
 
     /// Runs a command to its end, its stderr into a private file of a fresh name
@@ -867,7 +922,7 @@ mod tests {
         assert!(dry());
         let past = || PAST_DRY.load(std::sync::atomic::Ordering::SeqCst);
         for action in [Action::Sleep, Action::Hibernate, Action::Shutdown, Action::Restart] {
-            fire(action);
+            fire(action, None).unwrap();
         }
         assert_eq!(past(), 0, "fire stops short of the machine");
         // Every way out, should `fire` ever not stop first.
@@ -913,6 +968,7 @@ mod tests {
     /// a reading of it that may break off (`cut`) before the record's end.
     struct Recorder {
         steps: Vec<String>,
+        veto: Option<bool>,
         refuse: Option<&'static str>,
         down: bool,
         mark: Option<u64>,
@@ -922,11 +978,29 @@ mod tests {
 
     impl Default for Recorder {
         fn default() -> Self {
-            Recorder { steps: Vec::new(), refuse: None, down: false, mark: Some(10), log: Vec::new(), cut: None }
+            Recorder { steps: Vec::new(), veto: None, refuse: None, down: false, mark: Some(10), log: Vec::new(), cut: None }
         }
     }
 
     impl PowerSteps for Recorder {
+        fn verify(&mut self) -> Result<(), &'static str> {
+            if self.veto == Some(false) {
+                Err("Guest changed.")
+            } else {
+                Ok(())
+            }
+        }
+        fn commit_power(&mut self) -> Result<(), &'static str> {
+            if self.veto == Some(true) {
+                Err("Guest pipe broke.")
+            } else {
+                Ok(())
+            }
+        }
+        fn abort(&mut self) -> Result<(), String> {
+            self.steps.push("abort".into());
+            Ok(())
+        }
         fn log_mark(&mut self) -> Option<u64> {
             self.steps.push("mark".into());
             self.mark
@@ -992,6 +1066,20 @@ mod tests {
     /// The record of a request taken back: Luna's own 1074, then the 1075.
     fn canceled() -> Vec<(u64, ShutdownEvent)> {
         vec![(11, asked()), (12, taken_back())]
+    }
+
+    #[test]
+    fn a_late_veto_is_no_os_refusal_and_never_ends_sessions() {
+        let run_once = with_window_exe();
+        for during in [false, true] {
+            let mut rec = Recorder { veto: Some(during), ..Default::default() };
+            assert_eq!(run(Action::Restart, &mut rec), Outcome::ClosureLost(if during { "Guest pipe broke." } else { "Guest changed." }));
+            assert_eq!(rec.steps.iter().any(|s| s.starts_with("ask ")), during);
+            assert_eq!(rec.steps.iter().any(|s| s == "abort"), during);
+            assert_eq!(rec.steps.first().unwrap(), &run_once);
+            assert_eq!(rec.steps.last().unwrap(), "clear_run_once");
+            assert!(!rec.steps.iter().any(|s| s == "close_sessions"));
+        }
     }
 
     #[test]

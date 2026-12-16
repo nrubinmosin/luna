@@ -12,6 +12,10 @@ thread_local! {
     static CRASH_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
+pub(in crate::environments::driver) fn interrupt_at(point: &'static str) {
+    CRASH_AT.with(|p| p.set(Some(point)));
+}
+
 pub(super) fn crash_at_checkpoint(point: &str) {
     CRASH_AT.with(|p| {
         if p.get() == Some(point) {
@@ -28,6 +32,7 @@ enum Fault {
     WrongLabels,
     WrongMount,
     LostVolume,
+    LostCore,
     InUse,
     BadHash,
     None,
@@ -35,6 +40,7 @@ enum Fault {
     Unreachable,
     Foreign,
     ForeignCandidate,
+    ExportFailed,
     ChangedVolume,
     Create,
     Start,
@@ -87,15 +93,24 @@ impl Fixture {
         if logic::guest_supports(&old.record.id, &welcome) {
             old.maintenance = welcome.maintenance;
         }
+        if fault == Fault::LostCore {
+            old.control = true;
+            old.seed_version = 0;
+        }
         old.core_hash = format!("{:x}", Sha256::digest(b"core"));
         let mut store = Store::open(root.path()).unwrap();
         store.entries.push(old.clone());
         store.save().unwrap();
         drop(store);
 
-        let offered = format!("sha256:{}", "9".repeat(64));
+        let (offered, version) = if fault == Fault::LostCore {
+            (old.record.image_digest.clone(), old.record.image_version)
+        } else {
+            (format!("sha256:{}", "9".repeat(64)), 2)
+        };
         let mut image =
-            ImageDescriptor::from_verified_manifest(crate::environments::REPOSITORY, &offered, 2, crate::environments::PLATFORM).unwrap();
+            ImageDescriptor::from_verified_manifest(crate::environments::REPOSITORY, &offered, version, crate::environments::PLATFORM)
+                .unwrap();
         image.installer_contract = logic::MAINTENANCE_VERSION;
         let request = Request {
             id: old.record.id.clone(),
@@ -110,6 +125,8 @@ impl Fixture {
             Arc::new(Mutex::new(Runtime { volume: true, seed: None, old: Some(true), new: None, renamed: false, fault, actions: vec![] }));
         let engine = runtime.clone();
         let path = root.path().to_owned();
+        let next_hash = format!("{:x}", Sha256::digest(b"next core"));
+        let named = format!("{}/luna/luna-{next_hash}", old.record.root());
         let docker = Docker::scripted(move |args| {
             let mut r = engine.lock().unwrap();
             let output = |v: Value| Ok(v.to_string().into_bytes());
@@ -120,10 +137,28 @@ impl Fixture {
                 ["image", "inspect", .., find] if *find == reference => output(json!({
                     "Id": image_id, "Os": "linux", "Architecture": "amd64", "RepoDigests": [reference],
                 })),
+                ["image", "inspect", .., find] if *find == old.image_id => output(json!({
+                    "Id": old.image_id, "Config": {"Labels": { (logic::INSTALLER_LABEL): "1" }},
+                })),
                 ["image", "inspect", .., find] if *find == image_id => output(json!({
                     "Id": image_id, "Config": {"Labels": { (logic::INSTALLER_LABEL): if r.fault == Fault::OldInstaller { "" } else { "1" } }},
                 })),
+                ["run", "--rm", "--pull", "never", "--network", "none", "--read-only", .., "library", _, _] => {
+                    if args.contains(&"--tmpfs") {
+                        assert!(args.contains(&"-i") && args.iter().any(|a| a.contains("/export/luna library-export")));
+                    }
+                    assert!(args.contains(&"--cap-drop") && args.contains(&"ALL"));
+                    assert!(args.iter().any(|a| a.ends_with("volume-nocopy,readonly")));
+                    assert!(r.old != Some(true));
+                    if r.fault == Fault::ExportFailed {
+                        return Err("unreadable Library".into());
+                    }
+                    output(json!([]))
+                }
                 ["volume", "rm", name] if *name == old.record.volume => {
+                    if r.old.is_some() && r.fault == Fault::WrongLabels {
+                        return Err("volume is in use".into());
+                    }
                     assert!(r.old.is_none() && r.seed.is_none() && r.volume);
                     if r.fault == Fault::InUse {
                         return Err("volume in use".into());
@@ -135,7 +170,8 @@ impl Fixture {
                     }
                     Ok(vec![])
                 }
-                ["volume", "ls", ..] if !r.volume => Ok(vec![]),
+                ["network", "ls", ..] => Ok(vec![]),
+                ["volume", "ls", ..] if !r.volume || !args.contains(&format!("name=^{}$", old.record.volume).as_str()) => Ok(vec![]),
                 ["volume", "ls", ..] => Ok(old.record.volume.as_bytes().to_vec()),
                 ["volume", "inspect", ..] => {
                     let mut found = volume(&old);
@@ -159,11 +195,25 @@ impl Fixture {
                 }
                 ["container", "inspect", .., NEW] => {
                     let snapshot = Store::snapshot(&path)?;
-                    let mut next = candidate(&old, snapshot[0].update.as_ref().unwrap());
+                    let mut next = snapshot[0].update.as_ref().map_or_else(|| snapshot[0].clone(), |journal| candidate(&old, journal));
                     if r.renamed {
                         next.slot = None;
                     }
-                    output(container_fixture(&next, NEW, false, r.new.ok_or("candidate is absent")?))
+                    let mut c = container_fixture(&next, NEW, false, r.new.ok_or("candidate is absent")?);
+                    if r.fault == Fault::ForeignCandidate {
+                        c["Config"]["Labels"] = json!({});
+                    }
+                    if snapshot[0].sidecar.is_some() {
+                        let socket = sidecar::name(&next, "socket");
+                        c["HostConfig"]["NetworkMode"] = json!(sidecar::name(&next, "bridge"));
+                        c["HostConfig"]["GroupAdd"] = Value::Null;
+                        c["HostConfig"]["Mounts"].as_array_mut().unwrap().push(json!({
+                            "Type":"volume","Source":socket,"Target":"/run","VolumeOptions":{"NoCopy":true}
+                        }));
+                        c["Mounts"][1] = json!({"Type":"volume","Name":socket,"Driver":"local",
+                            "Destination":"/run","Source":format!("{VOLUME_PARENT}{socket}/_data"),"RW":false});
+                    }
+                    output(c)
                 }
                 ["container", "inspect", .., FOREIGN] => output(container_fixture(&old, FOREIGN, true, r.seed.unwrap())),
                 ["container", "rm", FOREIGN] => {
@@ -171,6 +221,11 @@ impl Fixture {
                     r.actions.push("rm seed".into());
                     Ok(vec![])
                 }
+                ["container", "ls", .., "{{.ID}} {{.Names}}"] => {
+                    assert_eq!(args[5], format!("volume={}", old.record.volume));
+                    Ok(if r.old.is_some() { format!("{OLD} {},alias/child", old.record.volume).into_bytes() } else { vec![] })
+                }
+                ["container", "ls", .., "{{.ID}} {{.State}}"] if r.fault == Fault::LostCore => Ok(format!("{OLD} running").into_bytes()),
                 ["container", "ls", ..] => {
                     let filter = args[5];
                     let id = match filter {
@@ -185,12 +240,43 @@ impl Fixture {
                         f if f == format!("name=^/{}$", old.record.volume) && r.renamed => NEW,
                         f if f == format!("name=^/{}$", old.record.volume) && r.fault == Fault::Occupied => FOREIGN,
                         f if f.starts_with("name=") && r.fault == Fault::ForeignCandidate => NEW,
+                        f if f.starts_with("name=")
+                            && r.new.is_some()
+                            && Store::snapshot(&path)?[0]
+                                .update
+                                .as_ref()
+                                .is_some_and(|j| f == format!("name=^/{}$", container_name(&candidate(&old, j), false))) =>
+                        {
+                            NEW
+                        }
                         _ => "",
                     };
                     Ok(id.as_bytes().to_vec())
                 }
                 ["exec", "-u", "agent", _, "/usr/bin/sha256sum", ..] if r.fault == Fault::BadHash => Ok(vec![]),
+                ["exec", "-i", "-u", "agent", _, "/usr/local/bin/install-core.sh", hash, "--named"] => {
+                    assert_eq!(*hash, next_hash);
+                    r.actions.push("install named".into());
+                    Ok(vec![])
+                }
+                ["exec", "-u", "agent", _, "/usr/bin/sha256sum", "--", exe] if *exe == named => {
+                    Ok(format!("{next_hash}  {exe}\n").into_bytes())
+                }
                 ["exec", "-u", "agent", _, "/usr/bin/sha256sum", "--", exe] => Ok(format!("{}  {exe}\n", old.core_hash).into_bytes()),
+                ["exec", "-u", "agent", OLD, _, "inspect"] if r.fault == Fault::LostCore => Ok(b"lost\n".to_vec()),
+                ["exec", "-u", "agent", OLD, exe, "inspect", "--stop-temporary"] => {
+                    assert_eq!(*exe, named);
+                    r.old = Some(false);
+                    r.actions.push("discard inspector".into());
+                    Ok(vec![])
+                }
+                ["exec", "-u", "agent", OLD, exe, "inspect", "--stop"] => {
+                    assert_eq!(*exe, named);
+                    r.old = Some(false);
+                    r.actions.push("inspect stop".into());
+                    Ok(vec![])
+                }
+                ["exec", "-u", "agent", OLD, _, "inspect"] => Err("inspection interrupted".into()),
                 ["exec", "-u", "agent", OLD, _, "relay-maintenance"] => match r.fault {
                     Fault::Busy => Err("luna relay: maintenance refused: work is still running".into()),
                     Fault::Unreachable => Err("luna relay: maintenance refused: no trusted guest core".into()),
@@ -219,7 +305,7 @@ impl Fixture {
                     r.actions.push("start new".into());
                     Ok(vec![])
                 }
-                ["exec", "-i", "-u", "agent", NEW, _, "relay-check"] | ["exec", "-i", "-u", "agent", OLD, _, "relay"] => {
+                ["exec", "-i", "-u", "agent", NEW, _, "relay-check"] | ["exec", "-i", "-u", "agent", OLD | NEW, _, "relay-seeded", _] => {
                     let mut welcome = Welcome::of_this_process(0);
                     welcome.refused = None;
                     welcome.guest = Some(GuestIdentity::expected(old.record.id.clone().into()));
@@ -262,7 +348,8 @@ impl Fixture {
                 }
                 ["container", "rm", OLD] => {
                     assert_eq!(r.old, Some(false));
-                    if Store::snapshot(&path)?[0].removal.is_none() {
+                    let current = &Store::snapshot(&path)?[0];
+                    if current.removal.is_none() && !current.retiring() && !current.missing_receipt() {
                         assert_eq!(r.new, Some(true));
                     }
                     if r.fault == Fault::BeforeRemove {
@@ -288,7 +375,13 @@ impl Fixture {
     }
 
     fn run(&self) -> Result<EnvironmentRecord, String> {
-        self.driver.update_with(&self.request, &self.image, || Ok(b"core".to_vec()), |_| {})
+        self.driver.update_with(
+            Target::open(&self.driver.root, &self.request.id)?,
+            &self.request,
+            &self.image,
+            || Ok(b"core".to_vec()),
+            |_| {},
+        )
     }
 
     fn recovery(&self) -> Recover {
@@ -297,7 +390,7 @@ impl Fixture {
     }
 
     fn recover(&self) -> Result<EnvironmentRecord, String> {
-        self.driver.recover_update(&self.recovery(), |_| {})
+        self.driver.recover_update(Target::open(&self.driver.root, &self.request.id)?, &self.recovery(), |_| {})
     }
 
     fn interrupted(&self, point: &'static str) {
@@ -323,23 +416,83 @@ fn active_session_refuses_without_stop() {
 }
 
 #[test]
+fn neither_preparation_nor_relay_starts_a_stopped_container() {
+    let f = Fixture::new(Fault::None);
+    f.runtime.lock().unwrap().old = Some(false);
+    assert!(f.driver.prepare(&f.request.id, OLD, || Ok(())).unwrap_err().contains("stopped"));
+    let relay = f.driver.relay_command(&f.request.id, OLD);
+    // A retry can check the receipt while maintenance owns the target.
+    let _locked = Target::open(&f.driver.root, &f.request.id).unwrap();
+    assert!(matches!(relay.start::<()>(|_| panic!("stopped container")), Err(RelayError::Unavailable(why)) if why.contains("stopped")));
+    assert!(f.actions().is_empty());
+}
+
+#[test]
+fn attachment_cannot_follow_a_replacement_container() {
+    let f = Fixture::new(Fault::None);
+    assert!(f.driver.prepare(&f.request.id, NEW, || Ok(())).unwrap_err().contains("changed"));
+    assert!(matches!(f.driver.relay_command(&f.request.id, NEW).start::<()>(|_| panic!("wrong container")), Err(RelayError::Changed)));
+    assert!(f.actions().is_empty());
+}
+
+#[test]
 fn new_start_cannot_race_recreate() {
     let f = Fixture::new(Fault::None);
     f.driver
         .update_with(
+            Target::open(&f.driver.root, &f.request.id).unwrap(),
             &f.request,
             &f.image,
-            || Ok(b"core".to_vec()),
+            || {
+                assert!(Store::open(&f.driver.root).is_ok());
+                assert!(Target::open(&f.driver.root, &f.request.id).is_err());
+                Ok(b"core".to_vec())
+            },
             |step| {
                 if matches!(step, Progress::Replacing) {
+                    assert!(Store::open(&f.driver.root).is_ok());
                     assert!(Store::maintenance(&f.driver.root, &f.request.id).is_err());
-                    // The registry lock also excludes a second process trying to start/relay.
-                    assert!(f.driver.ensure_running::<()>(&f.request.id, || panic!("must not admit a start")).is_err());
+                    // The per-target lock still excludes a competing start.
+                    assert!(f.driver.prepare::<()>(&f.request.id, OLD, || panic!("must not admit a start")).is_err());
                 }
             },
         )
         .unwrap();
     assert_eq!(f.actions(), ["stop old", "create new", "start new", "rm old", "rename new"]);
+}
+
+#[test]
+fn old_crashed_stop_and_remove_use_a_disposable_inspector() {
+    let f = Fixture::new(Fault::LostCore);
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    stop_after(&engine, &f.saved(), || Ok(b"next core".to_vec()), || Ok(())).unwrap();
+    assert_eq!(f.actions(), ["install named", "discard inspector"]);
+}
+
+#[test]
+fn old_crashed_core_refuses_attach_but_allows_verified_coreless_refresh() {
+    let f = Fixture::new(Fault::LostCore);
+    assert!(matches!(f.driver.prepare(&f.request.id, OLD, || Ok(())), Err(e) if e.contains("needs Refresh")));
+    assert!(matches!(f.driver.observe_entry(&f.saved(), true), Err(ObserveError::Control(e)) if e.contains("needs Refresh")));
+    assert!(f.actions().is_empty());
+    f.driver
+        .update_with(Target::open(&f.driver.root, &f.request.id).unwrap(), &f.request, &f.image, || Ok(b"next core".to_vec()), |_| {})
+        .unwrap();
+    assert!(f.actions().iter().any(|a| a == "inspect stop"));
+    assert_eq!(f.saved().seed_version, crate::environments::seed::VERSION);
+    f.driver.prepare(&f.request.id, NEW, || Ok(())).unwrap();
+}
+
+#[test]
+fn failed_control_inspection_neither_downgrades_nor_journals_an_unconfirmed_stop() {
+    let f = Fixture::new(Fault::None);
+    let mut store = Store::open(&f.driver.root).unwrap();
+    store.entries[0].control = true;
+    store.save().unwrap();
+    drop(store);
+    assert!(f.run().unwrap_err().contains("inspection interrupted"));
+    assert!(f.actions().is_empty());
+    assert!(f.saved().update.is_none());
 }
 
 #[test]
@@ -477,12 +630,24 @@ fn stale_update_and_stale_recover_cannot_finish_another_offer() {
     drop(store);
 
     let actions = f.actions();
-    assert!(f.driver.update(&f.request, |_| {}).unwrap_err().contains("already pending"));
+    assert!(f
+        .driver
+        .update(Target::open(&f.driver.root, &f.request.id).unwrap(), &f.request, |_| {})
+        .unwrap_err()
+        .contains("already pending"));
     assert!(f.run().unwrap_err().contains("already pending"));
-    assert!(f.driver.recover_update(&stale, |_| {}).unwrap_err().contains("recovery changed"));
+    assert!(f
+        .driver
+        .recover_update(Target::open(&f.driver.root, &f.request.id).unwrap(), &stale, |_| {})
+        .unwrap_err()
+        .contains("recovery changed"));
     let mut wrong_digest = f.recovery();
     wrong_digest.candidate_digest = stale.candidate_digest;
-    assert!(f.driver.recover_update(&wrong_digest, |_| {}).unwrap_err().contains("recovery changed"));
+    assert!(f
+        .driver
+        .recover_update(Target::open(&f.driver.root, &f.request.id).unwrap(), &wrong_digest, |_| {})
+        .unwrap_err()
+        .contains("recovery changed"));
     assert_eq!(f.actions(), actions);
     assert!(!actions.contains(&"rm old".into()));
 }
@@ -530,7 +695,11 @@ fn older_guest_refuses_same_digest_core_refresh() {
     f.image.digest.clone_from(&f.request.expected_digest);
     f.image.image_version = f.saved().record.image_version;
     f.request.offered_digest.clone_from(&f.image.digest);
-    assert!(f.driver.update_with(&f.request, &f.image, || Ok(b"next core".to_vec()), |_| {}).unwrap_err().contains("must be recreated"));
+    assert!(f
+        .driver
+        .update_with(Target::open(&f.driver.root, &f.request.id).unwrap(), &f.request, &f.image, || Ok(b"next core".to_vec()), |_| {})
+        .unwrap_err()
+        .contains("must be recreated"));
     assert!(f.actions().is_empty() && f.saved().update.is_none());
 }
 
@@ -550,12 +719,14 @@ impl Fixture {
             id: e.record.id.clone(),
             expected_revision: 0,
             fingerprint: lifecycle::fingerprint(&e),
+            reviewed: None,
+            discard_library: false,
             confirmed_volume: matches!(action, Action::Remove | Action::Forget).then_some(e.record.volume),
         }
     }
 
     fn lifecycle(&self, action: Action, request: &lifecycle::Request) -> Result<(), String> {
-        lifecycle::apply(&self.driver.root, || Ok(&self.driver.docker), action, request, || Ok(()), &|_| {})
+        lifecycle::apply(Target::open(&self.driver.root, &request.id)?, || Ok(&self.driver.docker), action, request, &|_| {}).map(drop)
     }
 
     fn act(&self, action: Action) -> Result<(), String> {
@@ -673,6 +844,99 @@ fn lifecycle_confirmation_locks_and_journals_are_exclusive() {
 }
 
 #[test]
+fn missing_original_during_probe_preserves_the_candidate_and_records_recovery() {
+    let f = Fixture::new(Fault::None);
+    f.interrupted("failed-handshake");
+    let before = f.actions();
+    assert_eq!(f.saved().update.unwrap().phase, Phase::Probing);
+    f.runtime.lock().unwrap().old = None;
+    assert!(f.recover().unwrap_err().contains(NEW));
+    let saved = f.saved();
+    assert_eq!(saved.recovery_reason, Some(RecoveryReason::MissingUpdateOriginal));
+    assert!(saved.missing_receipt());
+    assert_eq!(saved.update.unwrap().candidate.as_deref(), Some(NEW));
+    let request = f.intent(Action::Forget);
+    let notice =
+        lifecycle::apply(Target::open(&f.driver.root, &request.id).unwrap(), || Ok(&f.driver.docker), Action::Forget, &request, &|_| {})
+            .unwrap()
+            .unwrap();
+    assert!(notice.contains(NEW) && notice.contains(&request.confirmed_volume.unwrap()));
+    assert_eq!(f.actions(), before);
+    let r = f.runtime.lock().unwrap();
+    assert_eq!(r.new, Some(true));
+    assert!(r.volume);
+}
+
+#[test]
+fn forget_after_verified_cutover_accepts_an_absent_original() {
+    for point in ["after-remove", "after-rename"] {
+        let f = Fixture::new(Fault::None);
+        f.interrupted(point);
+        f.runtime.lock().unwrap().new = Some(false);
+        f.edit(|e| {
+            e.recovery = true;
+            e.recovery_reason = Some(RecoveryReason::MissingSidecarReceipt);
+            let mut s = crate::environments::store::Sidecar::new().unwrap();
+            s.volumes = vec!["stamp".into(); 3];
+            s.network = Some("d".repeat(64));
+            e.sidecar = Some(s);
+        });
+        f.act(Action::Forget).unwrap();
+        assert!(f.actions().ends_with(&["rm new".into(), "rm volume".into()]));
+        assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn forget_unrecorded_creates_checks_name_and_labels_and_reports_pins() {
+    for (seed, fault) in [(true, Fault::None), (false, Fault::None), (false, Fault::WrongLabels), (false, Fault::InUse)] {
+        let f = Fixture::new(fault);
+        f.edit(|e| {
+            e.ready = false;
+            e.seed_removed = false;
+            e.seeded = !seed;
+            e.seed_id = (!seed).then(|| FOREIGN.into());
+            e.record.container_id = None;
+            e.recovery = true;
+            e.recovery_reason = Some(if seed { RecoveryReason::MissingSeedReceipt } else { RecoveryReason::MissingContainerReceipt });
+        });
+        {
+            let mut r = f.runtime.lock().unwrap();
+            r.seed = seed.then_some(false);
+            r.old = (!seed).then_some(false);
+        }
+        let request = f.intent(Action::Forget);
+        let outcome = lifecycle::apply(
+            Target::open(&f.driver.root, &request.id).unwrap(),
+            || Ok(&f.driver.docker),
+            Action::Forget,
+            &request,
+            &|_| {},
+        );
+        if fault == Fault::InUse {
+            // An error alone does not establish a remaining volume user.
+            assert!(outcome.is_err());
+            assert!(f.saved().missing_receipt());
+            continue;
+        }
+        let notice = outcome.unwrap();
+        if fault == Fault::WrongLabels {
+            assert!(f.actions().is_empty());
+            let notice = notice.unwrap();
+            assert!(notice.contains("alias/child"), "{notice}");
+            let name = request.confirmed_volume.unwrap();
+            for expected in [format!("container {name} ({OLD})"), format!("volume {name} in use"), "sign-ins".into()] {
+                assert!(notice.contains(&expected), "{notice}");
+            }
+        } else {
+            assert!(notice.is_none());
+            assert_eq!(f.actions(), [if seed { "rm seed" } else { "rm old" }, "rm volume"]);
+        }
+        assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn lifecycle_partial_creation_and_forget() {
     let f = Fixture::new(Fault::None);
     f.edit(|e| {
@@ -708,8 +972,15 @@ fn lifecycle_partial_creation_and_forget() {
     }
     f.edit(|e| e.recovery_reason = Some(RecoveryReason::MissingContainerReceipt));
     f.runtime.lock().unwrap().fault = Fault::Offline;
+    assert!(f.act(Action::Forget).is_err());
+    assert!(f.saved().missing_receipt());
+    {
+        let mut r = f.runtime.lock().unwrap();
+        r.fault = Fault::None;
+        r.old = None;
+    }
     f.act(Action::Forget).unwrap();
-    assert!(f.actions().is_empty());
+    assert_eq!(f.actions(), ["rm volume"]);
     assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
 }
 
@@ -736,6 +1007,19 @@ fn lifecycle_forget_wrong_volume_requires_an_absent_stamp_on_the_same_engine() {
     f.driver.docker = Docker::scripted(|args| panic!("unexpected Docker call: {args:?}"));
     f.act(Action::Forget).unwrap();
     assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+}
+
+#[test]
+fn lifecycle_removes_the_local_list_before_retiring_the_row_without_a_window() {
+    for (action, fault) in [(Action::Remove, Fault::None), (Action::Forget, Fault::OtherEngine)] {
+        let f = Fixture::new(fault);
+        let dir = f.driver.root.join(crate::native::state_file::DIR).join(format!("environment-{}", f.request.id.as_str()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chats.json"), "guest").unwrap();
+        f.act(action).unwrap();
+        assert!(!dir.exists());
+        assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -822,7 +1106,7 @@ fn lifecycle_status_checks_the_same_resources_as_removal() {
                         r.old = Some(false);
                         RemovalPhase::RemovingContainers
                     };
-                    e.removal = Some(Removal { nonce: "1".repeat(32), phase });
+                    e.removal = Some(Removal { extra: Default::default(), nonce: "1".repeat(32), phase });
                 }
                 "replaced" => {
                     e.recovery = true;
@@ -897,8 +1181,125 @@ fn lifecycle_registry_refuses_conflicting_or_malformed_journals() {
                 e.volume_created = Some(String::new());
             }
             let nonce = if case == "nonce" { "bad".into() } else { "1".repeat(32) };
-            e.removal = Some(Removal { nonce, phase: RemovalPhase::RemovingContainers });
+            e.removal = Some(Removal { extra: Default::default(), nonce, phase: RemovalPhase::RemovingContainers });
         });
         assert!(Store::snapshot(&f.driver.root).is_err());
     }
+}
+
+#[test]
+fn recreate_requires_idle_and_resumes_retirement_without_removing_project_data() {
+    let busy = Fixture::new(Fault::Busy);
+    let engine = Engine::new(&busy.driver.docker).unwrap();
+    let mut store = Target::open(&busy.driver.root, &busy.request.id).unwrap();
+    assert!(lifecycle::retire(&engine, &mut store).is_err());
+    assert!(!busy.saved().retiring());
+    assert!(busy.actions().is_empty());
+
+    let f = Fixture::new(Fault::None);
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    for point in ["after-retiring", "after-retire-container"] {
+        let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+        interrupt_at(point);
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lifecycle::retire(&engine, &mut store))).unwrap_err();
+        assert!(crash.downcast_ref::<String>().unwrap().contains(point));
+        let e = f.saved();
+        assert!(e.retiring());
+        assert!(e.require_layout(false).is_err());
+        assert!(e.require_layout(true).is_err());
+        assert!(f.runtime.lock().unwrap().volume);
+    }
+    let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+    lifecycle::retire(&engine, &mut store).unwrap();
+    assert_eq!(f.actions(), ["stop old", "rm old"]);
+}
+
+#[test]
+fn legacy_update_recovers_without_restarting_either_guest() {
+    for (point, expected) in
+        [("before-candidate-receipt", OLD), ("after-stop", OLD), ("after-create", OLD), ("after-remove", NEW), ("after-rename", NEW)]
+    {
+        let f = Fixture::new(Fault::None);
+        f.interrupted(point);
+        let before = f.actions().len();
+        let engine = Engine::new(&f.driver.docker).unwrap();
+        let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+        let result = reconcile(&engine, &mut store, true).unwrap();
+        assert_eq!(result.container_id.as_deref(), Some(expected));
+        assert!(f.saved().update.is_none());
+        assert!(!f.actions()[before..].iter().any(|a| a.starts_with("start ")));
+        assert_eq!(engine.existing(&f.saved()), Ok(State::Stopped));
+    }
+}
+
+#[test]
+fn legacy_candidate_conflict_allows_forget_or_recovery_after_manual_removal() {
+    for forget in [false, true] {
+        let f = Fixture::new(Fault::None);
+        f.interrupted("before-candidate-receipt");
+        f.runtime.lock().unwrap().fault = Fault::ForeignCandidate;
+        let engine = Engine::new(&f.driver.docker).unwrap();
+        let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+        assert!(reconcile(&engine, &mut store, true).unwrap_err().contains("conflict"));
+        assert!(store.entry.lost_candidate());
+        assert_eq!(f.actions(), ["stop old", "create new"]);
+        if forget {
+            drop(store);
+            f.act(Action::Forget).unwrap();
+            assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
+            assert!(f.runtime.lock().unwrap().new.is_some());
+        } else {
+            {
+                let mut r = f.runtime.lock().unwrap();
+                r.fault = Fault::None;
+                r.new = None;
+            }
+            reconcile(&engine, &mut store, true).unwrap();
+            assert!(store.entry.update.is_none() && !store.entry.recovery);
+        }
+    }
+}
+
+#[test]
+fn recreate_accepts_a_missing_guest_but_refuses_a_second_volume_user() {
+    let f = Fixture::new(Fault::None);
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+    let n = &store.entry.record.volume;
+    let why = lifecycle::exclusive(&engine, n, None).unwrap_err();
+    assert!(why.contains(n) && why.contains(OLD));
+    f.runtime.lock().unwrap().old = None;
+    lifecycle::retire(&engine, &mut store).unwrap();
+    assert!(store.entry.retiring());
+    assert!(f.actions().is_empty());
+}
+
+#[test]
+fn remove_keeps_the_original_library_when_a_replacement_receipt_was_lost() {
+    let f = Fixture::new(Fault::None);
+    f.interrupted("before-candidate-receipt");
+    f.runtime.lock().unwrap().fault = Fault::ForeignCandidate;
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    let mut store = Target::open(&f.driver.root, &f.request.id).unwrap();
+    assert!(reconcile(&engine, &mut store, true).is_err());
+    assert!(store.entry.lost_candidate() && store.entry.ready);
+    drop(store);
+    f.runtime.lock().unwrap().fault = Fault::ExportFailed;
+    assert!(f.act(Action::Remove).unwrap_err().contains("Discard"));
+    assert!(f.runtime.lock().unwrap().volume);
+    assert_eq!(f.actions(), ["stop old", "create new"]);
+}
+
+#[test]
+fn older_volumes_require_a_successful_export_or_explicit_discard() {
+    let f = Fixture::new(Fault::None);
+    let mut e = f.saved();
+    e.seed_version = 2;
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    assert!(lifecycle::preserve_library(&engine, &e, || Err("no reader".into())).is_err());
+    f.runtime.lock().unwrap().old = Some(false);
+    lifecycle::preserve_library(&engine, &e, || Ok(b"verified".to_vec())).unwrap();
+    let mut request = f.intent(Action::Stop);
+    request.discard_library = true;
+    assert!(f.lifecycle(Action::Stop, &request).is_err());
 }

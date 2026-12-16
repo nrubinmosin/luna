@@ -59,6 +59,10 @@ Expect-Error { Assert-EnvImageProvenance 'env-v1' ('f' * 40) $digest -RequireIns
 $registryConfig.config.Labels['io.github.nrubinmosin.luna.installer-contract'] = '1'
 Assert-EnvImageProvenance 'env-v1' ('f' * 40) $digest -RequireInstallerContract
 
+Expect-Error { Assert-EnvImageProvenance 'env-v3' ('f' * 40) $digest -RequireInstallerContract } 'layout 2'
+$registryConfig.config.Labels['io.github.nrubinmosin.luna.layout'] = '2'
+Assert-EnvImageProvenance 'env-v3' ('f' * 40) $digest -RequireInstallerContract
+
 # Exercise publication itself with three out-of-order completions and the
 # same compare-and-replace contract as the Contents API.
 $channel = @{ Tag = 'env-v9'; Sha = 'a' * 40; Releases = @{}; History = [Collections.Generic.List[string]]::new() }

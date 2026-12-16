@@ -47,6 +47,35 @@ pub struct Identity {
     pub id: String,
 }
 
+/// Both links are captured before consent. Only This PC receives the
+/// selector revision, never an environment.
+#[derive(Clone)]
+pub(crate) struct AccountRename {
+    pub scope: crate::host::Attachment,
+    pub native: crate::host::Attachment,
+    pub provider: crate::term::paste::Provider,
+    pub from: String,
+    pub to: String,
+    pub identity: Identity,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SelectorReview {
+    pub revision: String,
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+}
+
+impl AccountRename {
+    pub fn review(&self) -> crate::host::Answer<Option<SelectorReview>> {
+        crate::panels::ask(&self.native, crate::panels::cmd::ACCOUNT_SELECTORS, self.names())
+    }
+
+    pub fn names(&self) -> serde_json::Value {
+        serde_json::json!({"provider": self.provider, "name": self.from, "to": self.to})
+    }
+}
+
 /// Where the accounts live (`AccountsRootInfo`).
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

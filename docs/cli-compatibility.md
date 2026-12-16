@@ -8,6 +8,46 @@ means seen across the versions Luna has shipped with and not tied to one.
 When a CLI update breaks something, add the observation here with the version,
 and check the other CLI for the same behavior (AGENTS.md, "Both providers").
 
+## Background provider probe
+
+In the guest, Claude Code 2.1.348 offers sign-in through an OSC 8 link
+to `https://claude.ai/oauth/authorize` with an opaque query. The PTY
+stream contains no separate OAuth fields such as `client_id` or
+`code_challenge`. The test window passes that exact destination to
+the operator without interpreting the query or copying the label.
+
+In the Linux guest, Codex 0.178.0 displayed `https://auth.openai.com/codex/device`
+and a one-time code during device sign-in. The probe checks both.
+
+## Provider templates
+
+The Windows test-build binaries contain the following configuration names.
+This check used the binaries' strings and did not open a signed-in account.
+
+| CLI | Preferences and local state |
+| --- | --- |
+| Claude Code 2.1.346 | `settings.json`, `effortLevel`, `alwaysThinkingEnabled`, `permissions`, `additionalDirectories`, `plansDirectory`, `hooks`, `PreToolUse` and `statusLine`. `apiKeyHelper` and `env` can refer to account-specific material. |
+| Codex 0.177.4 | `config.toml`, `model_reasoning_effort`, `sandbox_workspace_write`, `writable_roots`, `notify`, `log_dir` and `windows_sandbox`. `projects`, `trust_level`, `hooks.state`, `model_providers` and `experimental_bearer_token` are reasons to keep trust and authentication local. |
+
+The projection uses this subset of the hook names in those binaries.
+Both use event arrays of groups with optional `matcher` and a `hooks`
+array. Command handlers use `type`, `command`, `timeout`, `statusMessage`
+and `async`. Claude also has `if` and a separate `statusLine` command
+with `padding`. Its `attribution` object has `commit` and `pr` alongside
+the older `includeCoAuthoredBy` preference. Codex also names
+`commandWindows` and `command_windows`, which the projection skips.
+
+- Both inventories include `PreToolUse`, `PostToolUse`, `PermissionRequest`,
+  `PreCompact`, `PostCompact`, `SessionStart`, `SessionEnd`, `UserPromptSubmit`,
+  `SubagentStart`, `SubagentStop` and `Stop`.
+- Codex 0.177.4 adds `Interrupt`, `PreModelRequest` and `PostModelRequest`.
+- Claude Code 2.1.346 adds `PostToolUseFailure`, `Notification`,
+  `WorktreeCreate`, `WorktreeRemove`, `TeammateIdle`, `TaskCreated`,
+  `TaskCompleted`, `StopFailure`, `PermissionDenied`, `ConfigChange`,
+  `InstructionsLoaded`, `Elicitation`, `ElicitationResult`, `CwdChanged`,
+  `FileChanged`, `PostToolBatch`, `PreModelSwitch`, `PostModelSwitch`,
+  `UserPromptExpansion` and `PreSkillShellCommand`.
+
 ## Chat exit cleanup
 
 | CLI version | Graceful exit |
@@ -414,8 +454,33 @@ Luna needs no extra grant for Claude Code helpers.
 | 0.172.0 | text steered into a turn while a tool runs: `wait_agent`'s description says "The wait also ends early when new user input is steered into the active turn"; code mode's `exec` cells and `exec_command` hand control back to the model at their yield (`yield_time_ms`; `exec`'s default from `default_exec_yield_time_ms`, `write_stdin`'s "Defaults to 10000 ms"), the command running on as a background terminal. A `write_stdin` poll may wait up to `background_terminal_max_timeout` (300000 ms by default); whether a steer cuts that short was not found. Read in the binary's strings, not run live | a send's `behindTool` is for a Claude Code helper alone, whose stream-json input waits for the tool call under way to end (2.1.332: a send behind a long Bash call or subagent waited for it); a Codex helper's steer waits for a yield, not for the command or subagent |
 | 0.172.0 | No idle compaction: the binary has no setting or notice for one. Its compaction runs at `auto_compact_token_limit` (or `floor(0.9·W)`), on `/compact`, and after a turn with a positive `model_post_turn_compact_threshold_percent`. Read in the binary's strings | Nothing changes. The context reading follows the rollout's token counts across a compaction |
 | 0.172.0 | skills a curated plugin brings stay hidden by `[[skills.config]]` `name = "<plugin>:<skill>"`, `enabled = false` in the account's `config.toml`: a helper on an account that turns off `pages:*`, `sites:*`, `work-pets:*` and `openai-templates:*` listed none of them, only the system skills (`imagegen`, `openai-docs`, `skill-creator`, `skill-installer`), the folder's and the library's. Seen live, 2026-12-01, checking whether Claude Code's renamed browser skill (2.1.333) had a Codex counterpart | nothing |
+| 0.177.4 | `codex login --device-auth` is accepted by the managed Windows CLI's login help and listed in the 0.167.0 help fixture. Binary strings show a browser link, a one-time code marked "expires in 15 minutes" and the error "device code login is not enabled for this Codex server. Use the browser login or verify the server URL." This is a server error, not proof of an account policy. No live sign-in was attempted. | Only a core in an environment volume passes the flag. On that error the sign-in pane points to [ChatGPT security settings or workspace permissions](https://developers.openai.com/codex/auth/#login-on-headless-devices). The version canary treats this error as a sign-in issue and excludes it from rollback decisions. Native sign-in keeps `codex login`. |
+
+### Docker clients on the filtered socket (Linux)
+
+Docker 26.1.5+dfsg1 and Compose 5.8.1 printed the proxy's error message,
+including the pending question, with the daemon error. Docker stayed
+connected past one minute for a window approval. Compose `up -d`
+mounted a missing nested directory under a migrated mode-0755 folder.
+Attached `up --exit-code-from probe` stopped after create without the
+engine's `SystemTime` in `/info`. Adding just that field let Compose 5.8.1
+subscribe to events, stream the service's output and return exit code 23.
+
+On Docker Engine 29.10.2, `docker exec --user 1000:1000` inherited group
+0 from `--group-add 0`. Starting the sidecar with `--user 1001:0` and
+`--group-add 1000` kept group 0 on the proxy while the same exec reported
+only group 1000 in `id` and `/proc/self/status`.
 
 ### Docker guard hook probe (Windows)
+
+Layout 2 omits the Docker pre-tool hook from both providers. Ordinary
+provider permissions are unchanged. The earlier guard probes below cover
+legacy sessions. On Windows, Claude Code 2.1.325 and 2.1.346 in print
+mode and Codex 0.169.0 and 0.177.4 in exec mode accepted a PreToolUse
+response with only the event name and additional context. With a local
+scripted provider the marker command ran and the next request contained
+the explanation. Layout 2 sends no such response. Docker itself reports
+the proxy's decision.
 
 Marker commands on disposable Windows accounts established the pre-execution
 contract. This probe did not exercise the Linux guest.

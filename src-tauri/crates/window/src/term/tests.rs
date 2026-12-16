@@ -66,6 +66,12 @@ fn open_with(cx: &mut TestAppContext, provider: Provider, first: LinkState, atta
     let host = FakeHost::new();
     host.answer(cmd::CORE_STATE, link(first, 1));
     host.answer(spec(provider).start, attached);
+    let mut state = demo::term_state();
+    let chat = &mut state.folders[0].chats[0];
+    chat.id = "s1".into();
+    chat.provider = provider;
+    state.put(0, "s1");
+    host.answer(cmd::WINDOW_STATE, demo::kept(&state));
     let (mailbox, inbox) = mailbox();
     let pane_models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
     let (view, cx) = cx.add_window_view(move |window, cx| {
@@ -371,6 +377,19 @@ fn selection_by_drag_word_and_line_and_copy(cx: &mut TestAppContext) {
     p.cx.simulate_click(word, none);
     p.cx.simulate_keystrokes("ctrl-c");
     assert_eq!(p.take(), "\x03");
+}
+
+#[cfg(luna_test)]
+#[gpui::test]
+fn probe_signin_reports_dropped_input(cx: &mut TestAppContext) {
+    let p = open(cx);
+    p.host.refuse(cmd::WRITE_SESSION, 1);
+    p.view.update(p.cx, |pane, cx| {
+        assert_eq!(pane.probe_reply("fixture", cx), "dropped");
+        assert_eq!(pane.probe_reply("fixture", cx), "entered");
+        pane.io.set_typing(false);
+        assert_eq!(pane.probe_reply("fixture", cx), "dropped");
+    });
 }
 
 #[gpui::test]
@@ -1026,6 +1045,12 @@ fn the_sessions_exit_and_refused_input_are_said_in_the_pane(cx: &mut TestAppCont
     p.tell(event::PTY_INPUT_REFUSED, json!({ "id": "s1", "waitingKb": 12 }));
     p.settle();
     assert!(p.shows("[keys not delivered: the session is not taking input, 12 KB waiting]"));
+    p.tell(event::PTY_INPUT_REFUSED, json!({"id":"s1","closing":true,"powerCanceled":true}));
+    p.settle();
+    assert!(p.shows("[Power-off cancellation requested by input. Type again.]"));
+    p.tell(event::PTY_INPUT_REFUSED, json!({"id":"s1","closing":true,"powerCommitted":true}));
+    p.settle();
+    assert!(p.shows("[The PC is shutting down. Keys were not delivered.]"));
     // Another session's exit, or an older spawn's of this one, is not its own.
     p.tell(event::PTY_EXIT, json!({ "id": "other", "code": 0, "generation": 1 }));
     p.tell(event::PTY_EXIT, json!({ "id": "s1", "code": 0, "generation": 0 }));
@@ -1037,6 +1062,43 @@ fn the_sessions_exit_and_refused_input_are_said_in_the_pane(cx: &mut TestAppCont
     // Nothing goes to a session that is gone.
     p.cx.simulate_input("x");
     assert_eq!(p.take(), "");
+}
+
+fn disabled_device_code_pane(cx: &mut TestAppContext, paths: crate::SessionPaths, login: bool, code: u32) -> Pane<'_> {
+    let mut p = open_with(cx, Provider::Codex, LinkState::Up, demo::attached("", 1));
+    p.host.session_paths_as(paths);
+    p.view.update(p.cx, |v, _| {
+        v.scope = crate::host::Attachment::capture(&v.models.host);
+        v.spec.args["login"] = json!(login);
+    });
+    p.host.output("s1", b"Error: failed to request device code: device code login is ");
+    p.host.output("s1", b"not enabled for this Codex server. Use the browser login or verify the server URL.\r\n");
+    p.tell(event::PTY_EXIT, json!({ "id": "s1", "code": code, "generation": 1 }));
+    p.settle();
+    assert!(p.shows("[session exited]"));
+    p
+}
+
+#[gpui::test]
+fn failed_guest_codex_login_explains_disabled_device_codes(cx: &mut TestAppContext) {
+    let mut p = disabled_device_code_pane(cx, crate::SessionPaths::GuestLinux(1), true, 1);
+    assert!(p.shows("ChatGPT security settings"));
+    assert!(p.shows("ask your workspace admin. Then choose Sign in again."));
+}
+
+#[gpui::test]
+fn native_codex_login_omits_device_code_hint(cx: &mut TestAppContext) {
+    assert!(!disabled_device_code_pane(cx, crate::SessionPaths::ThisPc, true, 1).shows("ChatGPT security settings"));
+}
+
+#[gpui::test]
+fn guest_codex_chat_omits_device_code_hint(cx: &mut TestAppContext) {
+    assert!(!disabled_device_code_pane(cx, crate::SessionPaths::GuestLinux(1), false, 1).shows("ChatGPT security settings"));
+}
+
+#[gpui::test]
+fn successful_guest_codex_login_omits_device_code_hint(cx: &mut TestAppContext) {
+    assert!(!disabled_device_code_pane(cx, crate::SessionPaths::GuestLinux(1), true, 0).shows("ChatGPT security settings"));
 }
 
 #[gpui::test]

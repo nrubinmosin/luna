@@ -12,7 +12,7 @@ pub struct Renaming {
     pub input: Entity<InputState>,
     /// The window's own focus (`Models::home`).
     home: FocusHandle,
-    workspace: Entity<Workspace>,
+    pub(crate) workspace: Entity<Workspace>,
     _sub: Subscription,
 }
 
@@ -37,7 +37,7 @@ impl Renaming {
                 return;
             }
             let held = slot(this);
-            if let Some(r) = held.take_if(|r| r.chat == id) {
+            if let Some(r) = held.take_if(|r| r.chat == id && r.workspace == ws) {
                 r.give_back(window, cx);
                 let value = input.read(cx).value().to_string();
                 ws.update(cx, |w, cx| w.rename(&id, &value, cx));
@@ -57,7 +57,7 @@ impl Renaming {
         if self.input.read(cx).focus_handle(cx).contains_focused(window, cx) {
             window.focus(&self.home, cx);
             self.workspace.update(cx, |w, cx| {
-                w.focus_home();
+                w.focus_home(cx);
                 cx.notify();
             });
         }

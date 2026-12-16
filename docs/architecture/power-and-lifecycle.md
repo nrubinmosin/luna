@@ -320,6 +320,59 @@ stopped top down and looked below again so nothing forks out, then killed. So
 tool commands with them. In the core a live pid that is no child of the core is
 another program's and is left alone.
 
+## Power across targets
+
+This PC owns the rule. A Linux guest publishes the same session records
+used locally, including Claude Code hooks and Codex rollouts. Linux has
+no Windows desktop-window classification. Processes in the guest still
+count after a turn until Luna sees them finish. Only Windows excludes a
+detected GUI app and its descendants after the turn.
+
+The native observer requests activity on each live control link every
+four seconds even with no rule armed. A v2 guest advertising power
+returns the core incarnation, rule epoch, increasing sample number,
+activity stamp, active and waiting counts, admitted calls, pending work
+and up to four session names with reasons and two process names each.
+The target name comes from the registry. `power/targets.rs` folds them into
+`Summary` for the hold, countdown, status panel and `luna_power_set`. A
+stamp change resets the quiet window even for work between polls. A stale
+guest reader (15 seconds), missing heartbeat (20 seconds), unavailable
+engine, incompatible build, lost connection or unconfirmed recovery counts
+as active. A stopped container or clean coreless inspection clears that
+hold. Settings delivery and pending operations can also hold the rule.
+
+The low bit of each rule epoch requests drain. A new guest gets it in
+the launch envelope before restoration. Its provisional drain expires
+after 18 seconds without a peer. A live guest acknowledges on the control
+pipe. The rule cannot count quiet until every live guest has acknowledged.
+A lost pipe releases admission on that guest and blocks the host rule.
+
+At countdown expiry `environments/monitor/power.rs` takes exclusive
+coordinator admission and freezes registry receipts. Inactive inspections
+run first, then live observers lend their control pipes to the barrier
+in parallel. Even without drain, every live guest must close admission
+(including answers and pane input), then sample afresh. A changed stamp,
+incarnation, membership or epoch, a stale sequence, admitted work, loss
+of a lease or timeout cancels the decision. A second numbered read on the
+same pipes follows OS preflight just before the machine call. A guest
+keystroke during closure invalidates that owner and shuts its socket.
+The pane reports the dropped input and cancellation request. After the
+last reply the host checks every pipe for EOF, unexpected data or errors.
+On OS consent the host immediately sends `PowerCommit` on every
+closing pipe in parallel. Each guest checks the owner and epoch under
+the input lock. From that acknowledgment through wind-down, input is
+refused without revoking the lease. The host checks all pipes again.
+A veto during the call makes it withdraw the request during the OS grace,
+before session cleanup. Failure to withdraw is logged and reported, and
+Luna continues winding down under the outstanding OS request. A veto
+before commitment resets quiet time, preserving the rule and its drain
+epoch. The native
+deadline is 15 seconds overall and 12 seconds per closure, within the
+guest's 18-second connection timeout. Dropping the pipes releases the
+leases on cancellation, refusal or wake. Shutdown and restart call the OS
+first. Only on consent does Luna ask guests to wind down in parallel
+(up to 15 seconds together), then close local sessions.
+
 ## Keep-awake and "when done"
 
 - **The chip's state** (`power://state`) goes to the window only when it
@@ -339,11 +392,11 @@ another program's and is left alone.
   (`rule::arm_holds`; logged as "armed: holding the PC awake until it fires or
   is canceled"). A shutdown or restart keeps it while it fires, through the
   grace and the CLIs' closing, and lets go a minute after a refused or
-  canceled one is over. Disarmed, or firing a sleep or hibernate, it lets go at
-  once unless keep-awake holds for an active session (`rule::arm_over`,
-  `rule::before_firing`, which also drops a hold asked for on the read that
-  fires), so a sleep it fires does not find the request set; a sleep or
-  hibernate kept armed takes it again once its firing is over. Windows does not restart its idle timer for the request: past
+  canceled one is over. Sleep and hibernate keep the hold through the
+  last verification and the explicit suspend call. The request prevents
+  idle sleep and the rule stays armed after wake. Disarming releases a
+  hold used only by the rule once no action is firing.
+  Windows does not restart its idle timer for the request: past
   the sleep timeout it sleeps the moment the hold goes, which is how an armed
   rule without a hold of its own (0.20.0) let the PC sleep inside its quiet
   window and never fired.
@@ -391,8 +444,9 @@ another program's and is left alone.
   moved across it (a suspend or a clock step during a read: `Effect::Moved`);
   else admission opens again and the window starts over, also when the read
   or the firing panics (`Reopen`). Fired, admission stays closed until the firing
-  is over (a refusal, a shutdown taken back, a wake). A person is never
-  refused: their key moves the stamp, and the CLI's hooks do. The CLIs are
+  is over (a refusal, a shutdown taken back, a wake). On This PC a person's
+  keys move the stamp. On a guest they also veto an outstanding closing
+  lease and require a retry. The CLIs are
   closed and the OS asked only after the barrier. Every span is
   on the monotonic clock: a wall clock set forward shortens nothing. Unknown
   is active: better not to shut down than to shut down wrongly.
@@ -462,6 +516,37 @@ another program's and is left alone.
   (`background::running`, `Life::active`). Leaving, it stops every helper's turn with its
   process tree (`background::stop_all`) and takes `core.json` (and off Windows
   its socket) along.
+- The native core also stays up during environment creation, guest
+  preparation and lifecycle operations. `Welcome.environmentWork` blocks
+  automatic replacement across builds. Idle exit and endpoint shutdown
+  take exclusive admission in `environments/coordinator.rs` so they cannot
+  race a newly admitted operation. Unconsumed start reservations also
+  hold the core open. The coordinator reads the registry before publishing
+  discovery and rechecks it under shutdown admission. A new, changed,
+  recovering or unreadable receipt starts out unknown. A newer registry
+  schema of the same flavor is an exception. The old core refuses registry
+  operations and defers observation to a compatible build without holding
+  exit or replacement. Missing or incompatible control links, live reports
+  older than 20 seconds, active guests, maintenance seals and pending
+  launches prevent idle exit and replacement. A verified stopped or missing
+  container, a clean coreless inspection or a fresh idle reply clears the
+  preliminary hold.
+  Inactive targets get up to five minutes between checks. Under exclusive
+  admission, automatic shutdown rechecks inactive targets in parallel,
+  then requests live guest seals in parallel so slow inspections cannot
+  spend the six-second lease. Any refusal, lost reply, expired
+  lease or timeout vetoes the decision. Admission holds the seals through
+  the decision. A busy settings writer holds automatic shutdown until
+  delivery settles. A revision change during the check vetoes shutdown.
+  **Restart core** and `--stop-core` skip guest confirmation. They still
+  exclude in-flight operations but can end the native core even if Docker
+  is unavailable. An armed or closing power rule prevents automatic exit
+  and replacement. Control pipes never count as guest windows.
+  A window-only update can keep an older native core with the same
+  fingerprint. Docker operations require the exact release too. On
+  Windows the executable copy key for Docker-enabled builds hashes the
+  fingerprint and release version together so the next start loads the
+  updated core. Other builds use the fingerprint as their copy key.
 - **The endpoint** ([ADR-0021](../adr/0021-core-endpoint-by-os-identity.md)).
   The core listens on a name it draws afresh at each start (`endpoint/`): on
   Windows a named pipe, `\\.\pipe\rm-luna-core-<32 hex>`, made with
@@ -575,11 +660,30 @@ frames or 64 MiB behind; with no core answering: banner, Restart), skips a
   write) and quit, from the app's quit hook; a window with nothing loaded yet
   quits at once, and where no window takes the quit request the host starts
   the new one itself (native-window.md, "Persistence").
-- **Quit** asks every session to quit as a delete would, stops helper turns, then
-  the core and the window go; a core still there 30 s later is killed with its
-  tree. The window goes first, once its chat list is written, and the core
-  after it, from the app's quit hook: a window that could not write its list
-  comes back with Retry and Quit anyway, its core up while it waits.
+- **Quit** takes a separate path from both restarts. The window finishes
+  saving its workspace (Retry or Quit anyway on failure), freezes UI
+  reconnects and records the connected guest IDs. Only a matching native
+  client can send `quit_all`. The window opens a dedicated `ui-quit`
+  connection, which cannot consume buffered window events. A connection
+  admitted only for local shutdown uses the existing local stop, leaving
+  guest stops unconfirmed. The core closes environment admission
+  and waits up to eight seconds per attempt for work already accepted.
+  The window retries until the 16-second admission deadline. The flush
+  request confirms admission. A final refusal or missing answer invokes
+  local shutdown, with a fresh connection after a timeout. The window
+  names unconfirmed guests and warns if This PC could still be running.
+  Discovery retains its ticket through control
+  connection. Every observer queues Quit behind any poll and uses its
+  current connection or a fresh attach-only inspection.
+  On commitment the core closes starts and requests a final writer flush
+  (six seconds). It sends the explicit v2 wind-down to live guests in
+  parallel, waits at most 16 seconds and logs a result per target before
+  closing local sessions. A missing reply, including a target reachable
+  only by UI, is unconfirmed. A guest committed to leaving first records
+  a private Quit marker. It confirms clean wind-down only after starts
+  settle, removals and keeper ties clear and discovery is removed. The
+  container stays up. The next coordinator honors the marker until a
+  seeded launch clears it. An ordinary idle exit leaves no marker.
 - **The session's end** (sign-out, shutdown, Restart Manager): the window's
   hook writes what the host holds before anything else, and marks
   the run as ended on purpose only once it has, with how that went
@@ -634,7 +738,7 @@ frames or 64 MiB behind; with no core answering: banner, Restart), skips a
   (`deliver_held` waits), Luna's writes are refused (`pty::write`, the
   typing in `delivery.rs`), and a helper's text is queued rather than put on
   the stdin of its turn or of a lead that listens (`send_as`,
-  `feed_queued`). A person's keys are never refused. A pane's launch, of
+  `feed_queued`). An update alone never refuses a person's keys. A pane's launch, of
   either CLI, asks the gate before anything of the launch is built and is
   counted until it is registered (`starts::launching`): the stop waits for
   the launches under way, up to 10 s (`starts::seal`, `LAUNCH_WAIT`), before

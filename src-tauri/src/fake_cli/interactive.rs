@@ -65,6 +65,17 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
             #[cfg(target_os = "linux")]
             "acceptance-compose" | "acceptance-refuse" => config.guard_fixture(provider, false, cwd, line)?,
             #[cfg(target_os = "linux")]
+            "acceptance-power" => {
+                // Leave the registry busy until the fixture has sampled
+                // the native power report. A second line ends the turn.
+                write!(out, "\r\nLUNA-FAKE-POWER-BUSY\r\n")?;
+                out.flush()?;
+                if next()?.as_deref().map(str::trim) != Some("acceptance-done") {
+                    break;
+                }
+                "LUNA-FAKE-POWER-IDLE".into()
+            }
+            #[cfg(target_os = "linux")]
             "acceptance-repaint" => {
                 repaint_size = Some(dimensions()?);
                 "LUNA-FAKE-REPAINT-ARMED".into()
@@ -242,7 +253,7 @@ impl Config {
     #[cfg(target_os = "linux")]
     pub(super) fn guard_fixture(&self, provider: Provider, helper: bool, cwd: &Path, fixture: &str) -> Result<String> {
         use crate::environments::guard::{self, Mode, URL_ENV};
-        for marker in [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME] {
+        for marker in [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME, crate::environments::PROXY_MARKER] {
             if std::env::var_os(marker).is_some() {
                 return Err("a provider inherited a core-only startup marker".into());
             }

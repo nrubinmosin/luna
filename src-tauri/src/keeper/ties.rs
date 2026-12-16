@@ -217,6 +217,10 @@ impl JobState {
             id: id.to_string(),
             mark: mark_of(id),
             boot: os::boot_id(),
+            #[cfg(target_os = "linux")]
+            container_start: crate::core_volume::root().and_then(|_| container_start()),
+            #[cfg(not(target_os = "linux"))]
+            container_start: None,
             also: self.also.clone(),
             since: self.since,
             leaders: self.leaders.clone(),
@@ -499,6 +503,7 @@ pub fn let_go(job: &Job) {
 }
 
 /// What became of the jobs the last core left written down.
+#[derive(Default)]
 pub struct LastTies {
     over: HashSet<String>,
 }
@@ -521,6 +526,92 @@ pub fn end_last_ties() -> LastTies {
     end_records(&records_dir(), ENDING_TAKES, os::boot_id().as_deref())
 }
 
+/// Retain only the evidence needed to retry observation. Running the
+/// keeper's kill pass after new turns start could hit a new job.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Unfinished(Record);
+
+#[cfg(target_os = "linux")]
+impl Unfinished {
+    pub fn id(&self) -> &str {
+        &self.0.id
+    }
+
+    pub fn gone(&self) -> bool {
+        let Some(pids) = os::pids() else { return false };
+        let all: Vec<_> = pids.into_iter().filter_map(os::read).collect();
+        let mark = format!("{MARK}={}", self.0.mark);
+        let thread = thread_marked(&self.0);
+        members(&all, &self.0.leaders, std::process::id() as i32, |p| {
+            thread.contains(&(p.pid, p.started)) || os::environment(p.pid).is_some_and(|env| holds(&env, &mark))
+        })
+        .is_empty()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn retire_guest(start: Option<&str>) -> (LastTies, Vec<Unfinished>, Vec<Option<String>>) {
+    retire_in(&records_dir(), ENDING_TAKES, start)
+}
+
+#[cfg(target_os = "linux")]
+fn retire_in(dir: &Path, within: Duration, start: Option<&str>) -> (LastTies, Vec<Unfinished>, Vec<Option<String>>) {
+    let mut broken = Vec::new();
+    let mut left = Vec::new();
+    let mut over = HashSet::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                broken.push(None);
+            }
+            return (LastTies { over }, left, broken);
+        }
+    };
+    let deadline = Instant::now() + within;
+    let boot = os::boot_id();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            broken.push(None);
+            continue;
+        };
+        let path = entry.path();
+        if !path.extension().is_some_and(|ext| ext == "json") {
+            let _ = std::fs::remove_file(path);
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let value = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
+        if stale_start(value["container_start"].as_str(), start) {
+            // Never act on a recycled PID, or confirm a different turn
+            // of this helper in the current container.
+            let _ = std::fs::remove_file(path);
+            continue;
+        }
+        let id = value["id"].as_str().map(String::from);
+        let Ok(job) = serde_json::from_value::<Record>(value) else {
+            broken.push(id);
+            continue;
+        };
+        let another_boot = matches!((job.boot.as_ref(),boot.as_ref()),(Some(a),Some(b)) if a!=b);
+        if another_boot || finish_previous(&job, deadline.saturating_duration_since(Instant::now())) {
+            let _ = std::fs::remove_file(path);
+            over.insert(job.id);
+        } else {
+            left.push(Unfinished(job));
+        }
+    }
+    over.retain(|id| !left.iter().any(|job| job.id() == id) && !broken.iter().any(|bad| bad.as_ref() == Some(id)));
+    (LastTies { over }, left, broken)
+}
+
+fn finish_previous(job: &Record, within: Duration) -> bool {
+    let (gone, ended) = end_job(job, &thread_marked(job), within);
+    report(job, gone, &ended, "the last core's keeper did not see to it");
+    gone
+}
+
 /// A job's file goes once nothing of it is left, and only then: one not seen out
 /// is tried again by the core after, and until then says nothing of its helper.
 /// One of another boot needs no look: that boot took it all, and its pids and
@@ -538,11 +629,7 @@ fn end_records(dir: &Path, within: Duration, this_boot: Option<&str>) -> LastTie
             continue;
         };
         let of_another_boot = matches!((job.boot.as_deref(), this_boot), (Some(then), Some(now)) if then != now);
-        let gone = of_another_boot || {
-            let (gone, ended) = end_job(&job, &thread_marked(&job), within);
-            report(&job, gone, &ended, "the last core's keeper did not see to it");
-            gone
-        };
+        let gone = of_another_boot || finish_previous(&job, within);
         if gone {
             let _ = std::fs::remove_file(&path);
             over.insert(job.id);
@@ -667,6 +754,28 @@ mod tests {
         assert!(end_records(&dir, ENDING_TAKES, None).held(&job.id));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_retirement_keeps_failures_for_retry_until_container_restart() {
+        let (mut turn, pids) = a_turn("guest-retirement");
+        let mut job = record_of(&turn, "guest-retirement");
+        job.container_start = Some("B".into());
+        let dir = scratch("guest-retirement");
+        write_record(&dir, &job);
+        let (_, left, _) = retire_in(&dir, Duration::ZERO, Some("B"));
+        assert_eq!(left[0].id(), job.id);
+        assert!(all_gone_within(&mut turn, &pids, 3000));
+        assert!(left[0].gone());
+        assert!(retire_in(&dir, ENDING_TAKES, Some("B")).0.confirmed(&job.id));
+        std::fs::write(dir.join("bad.json"), b"{").unwrap();
+        assert_eq!(retire_in(&dir, ENDING_TAKES, Some("B")).2, [None]);
+        assert!(dir.join("bad.json").exists());
+        assert_eq!(retire_in(&dir, ENDING_TAKES, Some("C")).2, [None], "no stamp proves this file stale");
+        std::fs::write(dir.join("bad.json"), br#"{"container_start":"B"}"#).unwrap();
+        assert!(retire_in(&dir, ENDING_TAKES, Some("C")).2.is_empty());
+        assert!(!dir.join("bad.json").exists());
+    }
+
     #[test]
     fn a_job_not_seen_out_stays_written_down_for_the_core_after() {
         let (mut turn, left) = a_turn("not-seen-out");
@@ -687,7 +796,8 @@ mod tests {
     fn a_helper_with_two_records_is_over_only_when_both_are() {
         let mut stuck = Command::new("sleep").arg("60").process_group(0).spawn().unwrap();
         let dir = scratch("two-records");
-        let old = Record { id: "two".into(), mark: "two-old".into(), boot: None, also: None, since: 0, leaders: vec![] };
+        let old =
+            Record { id: "two".into(), mark: "two-old".into(), boot: None, container_start: None, also: None, since: 0, leaders: vec![] };
         let new = Record { mark: "two-new".into(), leaders: leader(stuck.id()).into_iter().collect(), ..old.clone() };
         write_record(&dir, &old);
         write_record(&dir, &new);
@@ -703,6 +813,7 @@ mod tests {
             id: "rebooted".into(),
             mark: "rebooted".into(),
             boot: Some("then".into()),
+            container_start: None,
             also: None,
             since: 0,
             leaders: vec![leader(other.id()).unwrap()],
@@ -723,7 +834,8 @@ mod tests {
     #[test]
     fn a_job_let_go_of_is_gone_from_disk_whatever_became_of_the_others() {
         let dir = scratch("released");
-        let keep = Record { id: "keep".into(), mark: "keep".into(), boot: None, also: None, since: 0, leaders: vec![] };
+        let keep =
+            Record { id: "keep".into(), mark: "keep".into(), boot: None, container_start: None, also: None, since: 0, leaders: vec![] };
         let release = Record { id: "release".into(), mark: "release".into(), ..keep.clone() };
         write_record(&dir, &keep);
         write_record(&dir, &release);
@@ -736,7 +848,7 @@ mod tests {
     #[test]
     fn a_record_that_cannot_be_written_is_not_left_saying_less_than_is_so() {
         let dir = scratch("unwritable");
-        let job = Record { id: "w".into(), mark: "w".into(), boot: None, also: None, since: 0, leaders: vec![] };
+        let job = Record { id: "w".into(), mark: "w".into(), boot: None, container_start: None, also: None, since: 0, leaders: vec![] };
         write_record(&dir, &job);
         assert!(record_file(&dir, "w").exists());
         // A directory where its temporary file goes: the write fails, for root too.
@@ -783,6 +895,7 @@ mod tests {
             id: "second".into(),
             mark: "second-mark".into(),
             boot: None,
+            container_start: None,
             also: Some("CODEX_THREAD_ID=thread-a".into()),
             since,
             leaders: vec![],
@@ -876,6 +989,7 @@ mod tests {
             id: "reused".into(),
             mark: "reused-no-such-mark".into(),
             boot: None,
+            container_start: None,
             also: None,
             since: 0,
             leaders: vec![Leader { pid: was.pid, started: was.started + 1 }],

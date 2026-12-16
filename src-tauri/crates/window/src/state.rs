@@ -240,9 +240,12 @@ pub(crate) fn folder_leaf(path: &str) -> &str {
     path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or(path)
 }
 
+mod places;
+pub use places::Place;
+
 /// The panes of each layout of a board, in pane order; a layout uses its
 /// first `n`.
-pub type Slots = [Option<String>; 4];
+pub type Slots = [Option<Place>; 4];
 
 /// The share of its row or column a divider leaves the pane before it, held
 /// to this much either way (0.19's `SPLIT_MIN`, `SPLIT_MAX`).
@@ -355,17 +358,17 @@ impl Board {
     }
 
     /// The pane showing `chat` on the live layout.
-    pub fn pane_of(&self, chat: &str) -> Option<usize> {
-        self.live()[..self.layout()].iter().position(|s| s.as_deref() == Some(chat))
+    pub fn pane_of(&self, chat: &Place) -> Option<usize> {
+        self.live()[..self.layout()].iter().position(|s| s.as_ref() == Some(chat))
     }
 
     /// The chats on the live layout, in the order auto-tile fills its panes.
-    fn seated(&self) -> Vec<String> {
+    fn seated(&self) -> Vec<Place> {
         tile_order(self.layout()).iter().filter_map(|&i| self.live()[i].clone()).collect()
     }
 
     /// Laid out again as exactly as many panes as `chats` (one at least).
-    fn tiled(&mut self, chats: &[String]) {
+    fn tiled(&mut self, chats: &[Place]) {
         let n = chats.len().clamp(1, 4);
         let mut slots: Slots = Default::default();
         for (slot, chat) in tile_order(n).iter().zip(chats) {
@@ -395,11 +398,14 @@ pub fn tile_order(layout: usize) -> &'static [usize] {
 #[serde(rename_all = "camelCase")]
 pub struct Sidebar {
     pub pinned: bool,
+    /// Stored in each target's own chat list.
+    #[serde(default)]
+    pub folded: bool,
 }
 
 impl Default for Sidebar {
     fn default() -> Sidebar {
-        Sidebar { pinned: true }
+        Sidebar { pinned: true, folded: false }
     }
 }
 
@@ -416,6 +422,9 @@ pub struct AccountRef {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct NewChatPrefs {
+    /// This PC remembers where the last human chat was created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_environment: Option<crate::identity::EnvironmentId>,
     pub last_folder: Option<String>,
     pub last_account: Option<AccountRef>,
 }
@@ -444,7 +453,9 @@ pub struct Imported {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Peek {
     Pane(usize),
-    Chat(String),
+    Chat(Place),
+    /// A target header with no seated chat. Never persisted.
+    Vacant(crate::identity::Target),
 }
 
 /// Where `auto_place` put a chat.
@@ -497,9 +508,11 @@ pub struct WindowState {
     /// Up over the board, this run only.
     #[serde(skip)]
     pub peek: Option<Peek>,
-    /// The pane last worked in, this run only.
-    #[serde(skip)]
+    /// Index into the current layout, whose seats include their target.
+    #[serde(default)]
     pub active_pane: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<crate::identity::EnvironmentId>,
 }
 
 fn yes() -> bool {
@@ -627,13 +640,16 @@ fn read_folder(f: &serde_json::Value, lost: &mut Lost) -> Option<Folder> {
 
 /// One kept board, each layout's panes held to four; None where it says no
 /// layout. A divider that is no number sits even.
-fn read_board(b: &serde_json::Value) -> Option<Board> {
+fn read_board(b: &serde_json::Value, lost: &mut Lost) -> Option<Board> {
     use serde_json::Value;
     let layout = b.get("layout")?.as_u64()?.clamp(1, 4) as u8;
     let mut slots: [Slots; 4] = Default::default();
     for (n, stored) in b.get("slots").and_then(Value::as_array).into_iter().flatten().take(4).enumerate() {
         for (i, s) in stored.as_array().into_iter().flatten().take(4).enumerate() {
-            slots[n][i] = s.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+            slots[n][i] = serde_json::from_value::<Place>(s.clone()).ok().filter(|p| !p.id().is_empty());
+            if !s.is_null() && slots[n][i].is_none() {
+                lost.boards = true;
+            }
         }
     }
     let mut splits: [Splits; 3] = Default::default();
@@ -662,6 +678,7 @@ impl Default for WindowState {
             codex_bypass_moved: true,
             peek: None,
             active_pane: 0,
+            merged: Vec::new(),
         }
     }
 }
@@ -705,7 +722,7 @@ impl WindowState {
             Some(Value::Array(boards)) => {
                 lost.boards = boards.len() != BOARDS;
                 for (i, b) in boards.iter().take(BOARDS).enumerate() {
-                    match read_board(b) {
+                    match read_board(b, &mut lost) {
                         Some(b) => state.boards[i] = b,
                         None => lost.boards = true,
                     }
@@ -731,7 +748,12 @@ impl WindowState {
         // `tidy` keeps a chat listed twice once: the others are counted.
         let mut ids = std::collections::HashSet::new();
         lost.twice = state.chats().filter(|c| !ids.insert(c.id.as_str())).count();
+        state.merged = setting(obj, "merged", &mut lost).unwrap_or_default();
         state.tidy();
+        state.active_pane = setting::<usize>(obj, "activePane", &mut lost)
+            .filter(|&i| i < state.layout())
+            .or_else(|| state.active.as_ref().and_then(|id| state.pane_of(id)))
+            .unwrap_or(0);
         Some((state, lost))
     }
 
@@ -792,7 +814,7 @@ impl WindowState {
             for slots in &mut b.slots {
                 let mut here = std::collections::HashSet::new();
                 for s in slots.iter_mut() {
-                    if s.as_ref().is_some_and(|id| !seen.contains(id) || !here.insert(id.clone())) {
+                    if s.as_ref().is_some_and(|id| matches!(id, Place::Local(local) if !seen.contains(local)) || !here.insert(id.clone())) {
                         *s = None;
                     }
                 }
@@ -957,13 +979,13 @@ impl WindowState {
     }
 
     /// The chat in pane `i` of the board on screen.
-    pub fn seat(&self, i: usize) -> Option<&str> {
-        (i < self.layout()).then(|| self.current().live()[i].as_deref()).flatten()
+    pub fn seat(&self, i: usize) -> Option<&Place> {
+        (i < self.layout()).then(|| self.current().live()[i].as_ref()).flatten()
     }
 
     /// The pane of the board on screen showing `chat`.
-    pub fn pane_of(&self, chat: &str) -> Option<usize> {
-        self.current().pane_of(chat)
+    pub fn pane_of(&self, chat: impl Into<Place>) -> Option<usize> {
+        self.current().pane_of(&chat.into())
     }
 
     /// Another board, or another layout, is another set of panes: what was
@@ -981,8 +1003,10 @@ impl WindowState {
     }
 
     /// Ctrl+Tab: the next board whose sidebar has chats, wrapping around.
-    pub fn next_board(&self) -> Option<usize> {
-        (1..BOARDS).map(|offset| (self.board + offset) % BOARDS).find(|&board| !self.folders_of_board(board).is_empty())
+    pub fn next_board(&self, has_guest_chats: impl Fn(usize) -> bool) -> Option<usize> {
+        (1..BOARDS)
+            .map(|offset| (self.board + offset) % BOARDS)
+            .find(|&board| !self.folders_of_board(board).is_empty() || has_guest_chats(board))
     }
 
     pub fn set_layout(&mut self, n: usize) {
@@ -1014,7 +1038,8 @@ impl WindowState {
 
     /// Put `chat` in pane `pane`: it leaves the pane it was in, and whatever
     /// was in that one goes off the board.
-    pub fn put(&mut self, pane: usize, chat: &str) {
+    pub fn put(&mut self, pane: usize, chat: impl Into<Place>) {
+        let chat = &chat.into();
         if pane >= self.layout() {
             return;
         }
@@ -1024,7 +1049,7 @@ impl WindowState {
         let held = self.peeked_chat() == Some(chat) || self.peek == Some(Peek::Pane(pane));
         let slots = self.current_mut().live_mut();
         for s in slots.iter_mut() {
-            if s.as_deref() == Some(chat) {
+            if s.as_ref() == Some(chat) {
                 *s = None;
             }
         }
@@ -1078,13 +1103,14 @@ impl WindowState {
         }
     }
 
-    fn keep_active(&self, was: Option<String>) -> usize {
+    fn keep_active(&self, was: Option<Place>) -> usize {
         was.and_then(|id| self.pane_of(&id)).unwrap_or(0)
     }
 
     /// A chat taken off every layout of every board (it was deleted).
     /// Auto-tile closes the gap on each board whose live layout had it.
-    pub fn evict(&mut self, chat: &str) {
+    pub fn evict(&mut self, chat: impl Into<Place>) {
+        let chat = &chat.into();
         let was = self.current().live()[self.active_pane.min(3)].clone();
         let layout_before = self.layout();
         let auto = self.auto_tile;
@@ -1092,7 +1118,7 @@ impl WindowState {
             let had = b.pane_of(chat).is_some();
             for slots in &mut b.slots {
                 for s in slots.iter_mut() {
-                    if s.as_deref() == Some(chat) {
+                    if s.as_ref() == Some(chat) {
                         *s = None;
                     }
                 }
@@ -1120,7 +1146,11 @@ impl WindowState {
     /// screen; with none, auto-tile grows the board by one pane; with no room
     /// to grow it comes up over the board, and the board stays as arranged.
     /// The board's other layouts take it where they have room.
-    pub fn auto_place(&mut self, chat: &str) -> Placed {
+    pub fn auto_place(&mut self, chat: impl Into<Place>) -> Placed {
+        let chat = &chat.into();
+        if matches!(self.peek, Some(Peek::Vacant(_))) {
+            self.peek = None;
+        }
         let live = self.layout();
         let on_board = self.pane_of(chat).is_some();
         if self.auto_tile && !on_board && live < 4 && self.current().seated().len() >= live {
@@ -1135,7 +1165,7 @@ impl WindowState {
         let board = self.current_mut();
         for n in 1..=4 {
             let slots = &mut board.slots[n - 1];
-            if slots.iter().any(|s| s.as_deref() == Some(chat)) {
+            if slots.iter().any(|s| s.as_ref() == Some(chat)) {
                 continue;
             }
             if let Some(free) = slots[..n].iter().position(Option::is_none) {
@@ -1160,7 +1190,8 @@ impl WindowState {
     /// "To board" on a chat up over the board: seated as a new chat is
     /// (`auto_place`); where that finds no pane, it takes the pane last
     /// worked in.
-    pub fn to_board(&mut self, chat: &str) -> usize {
+    pub fn to_board(&mut self, chat: impl Into<Place>) -> usize {
+        let chat = &chat.into();
         match self.auto_place(chat) {
             Placed::Pane(at) => {
                 self.peek = None;
@@ -1179,8 +1210,9 @@ impl WindowState {
     /// the board is an arrangement the click leaves as it is: a chat on it
     /// is held up from its own pane, one that is not comes up over it; the
     /// row of the chat up already puts it back.
-    pub fn show_chat(&mut self, chat: &str) {
-        self.active = Some(chat.to_owned());
+    pub fn show_chat(&mut self, chat: impl Into<Place>) {
+        let chat = &chat.into();
+        self.active = chat.local().map(str::to_owned);
         if self.layout() == 1 {
             self.current_mut().live_mut()[0] = Some(chat.to_owned());
             self.active_pane = 0;
@@ -1201,8 +1233,9 @@ impl WindowState {
     /// A notification's click: the chat up over whatever is on screen,
     /// never put back, the board untouched. A chat on a pane of the board
     /// on screen is shown there.
-    pub fn open_chat(&mut self, chat: &str) {
-        self.active = Some(chat.to_owned());
+    pub fn open_chat(&mut self, chat: impl Into<Place>) {
+        let chat = &chat.into();
+        self.active = chat.local().map(str::to_owned);
         match self.pane_of(chat) {
             Some(i) => {
                 self.active_pane = i;
@@ -1216,16 +1249,18 @@ impl WindowState {
     /// its board, its pane if it has one, else up over the board. `status`
     /// is the one each chat shows (`Workspace::shown_status`), which the
     /// Waiting count goes by too: the chat's own is a round behind it.
-    pub fn next_waiting(&mut self, status: impl Fn(&Chat) -> Status) -> Option<String> {
-        let waiting: Vec<(String, usize)> =
-            self.chats().filter(|c| status(c) == Status::Waiting).map(|c| (c.id.clone(), c.board)).collect();
+    pub fn waiting(&self, target: &crate::identity::Target, status: impl Fn(&Chat) -> Status) -> Vec<(Place, usize)> {
+        self.chats().filter(|c| status(c) == Status::Waiting).map(|c| (Place::new(target, &c.id), c.board)).collect()
+    }
+
+    pub fn next_waiting(&mut self, waiting: &[(Place, usize)]) -> Option<Place> {
         if waiting.is_empty() {
             return None;
         }
-        let at = self.active.as_ref().and_then(|a| waiting.iter().position(|(id, _)| id == a));
+        let at = self.home_chat().and_then(|a| waiting.iter().position(|(id, _)| id == a));
         let (id, board) = waiting[at.map_or(0, |i| (i + 1) % waiting.len())].clone();
         self.set_board(board);
-        self.active = Some(id.clone());
+        self.active = id.local().map(str::to_owned);
         match self.pane_of(&id) {
             Some(i) => {
                 self.peek = None;
@@ -1236,11 +1271,18 @@ impl WindowState {
         Some(id)
     }
 
+    pub(crate) fn activate_pane(&mut self, pane: usize) {
+        self.active_pane = pane;
+        if let Some(place) = self.seat(pane) {
+            self.active = place.local().map(str::to_owned);
+        }
+    }
+
     /// Ctrl+digit: with panes to choose between, the keyboard into pane
     /// `digit`; with one, the chat of that number in the list, as its row's
     /// click. The chat whose terminal should have the keyboard, or None when
     /// the digit means nothing here.
-    pub fn digit(&mut self, digit: usize) -> Option<String> {
+    pub fn digit(&mut self, digit: usize) -> Option<Place> {
         if digit == 0 {
             return None;
         }
@@ -1249,19 +1291,19 @@ impl WindowState {
                 return None;
             }
             self.peek = None;
-            self.active_pane = digit - 1;
-            return self.seat(digit - 1).map(str::to_owned);
+            self.activate_pane(digit - 1);
+            return self.seat(digit - 1).cloned();
         }
         let chat = self.numbered(self.board).get(digit - 1).cloned()?;
         self.show_chat(&chat);
-        Some(chat)
+        Some(chat.into())
     }
 
     /// Alt+digit: the chat seated in pane `digit` up over the board, or
     /// put back when it is up already. Some(the chat) when it went up,
     /// Some(None) when it was put back, None when the digit means nothing
     /// here: one pane, a pane past the layout, or none seated there.
-    pub fn toggle_peek(&mut self, digit: usize) -> Option<Option<String>> {
+    pub fn toggle_peek(&mut self, digit: usize) -> Option<Option<Place>> {
         if digit == 0 || self.layout() < 2 || digit > self.layout() {
             return None;
         }
@@ -1272,29 +1314,36 @@ impl WindowState {
             return Some(None);
         }
         self.active_pane = pane;
-        self.active = Some(chat.clone());
+        self.active = chat.local().map(str::to_owned);
         self.peek = Some(Peek::Pane(pane));
         Some(Some(chat))
     }
 
     /// The chat up over the board, if any.
-    pub fn peeked_chat(&self) -> Option<&str> {
+    pub fn peeked_chat(&self) -> Option<&Place> {
         match &self.peek {
             Some(Peek::Chat(id)) => Some(id),
             Some(Peek::Pane(i)) => self.seat(*i),
-            None => None,
+            Some(Peek::Vacant(_)) | None => None,
         }
     }
 
     /// The chat whose terminal the keyboard belongs in: the one up over the
     /// board, or the pane last worked in.
-    pub fn home_chat(&self) -> Option<&str> {
-        self.peeked_chat().or_else(|| self.seat(self.active_pane))
+    pub fn home_chat(&self) -> Option<&Place> {
+        if self.peek.is_some() { self.peeked_chat() } else { self.seat(self.active_pane) }
+    }
+
+    pub(crate) fn focus_target(&self) -> Option<crate::identity::Target> {
+        match &self.peek {
+            Some(Peek::Vacant(target)) => Some(target.clone()),
+            _ => self.home_chat().map(Place::target),
+        }
     }
 
     /// Every chat a pane or the peek shows now.
-    pub fn shown(&self) -> Vec<String> {
-        let mut out: Vec<String> = (0..self.layout()).filter_map(|i| self.seat(i).map(str::to_owned)).collect();
+    pub fn shown(&self) -> Vec<Place> {
+        let mut out: Vec<Place> = (0..self.layout()).filter_map(|i| self.seat(i).cloned()).collect();
         if let Some(Peek::Chat(id)) = &self.peek
             && !out.contains(id)
         {
@@ -1382,7 +1431,7 @@ mod tests {
     }
 
     fn live(s: &WindowState) -> Vec<Option<&str>> {
-        s.current().live()[..s.layout()].iter().map(|x| x.as_deref()).collect()
+        s.current().live()[..s.layout()].iter().map(|x| x.as_ref().map(Place::id)).collect()
     }
 
     #[test]
@@ -1533,7 +1582,7 @@ mod tests {
         s.set_board(1);
         assert_eq!(s.layout(), 1);
         assert_eq!(live(&s), [None]);
-        s.set_board(s.next_board().unwrap());
+        s.set_board(s.next_board(|_| false).unwrap());
         assert_eq!(s.board, 0, "wraps to the board with chats");
         assert_eq!(live(&s), [Some("a"), Some("b")]);
         s.clear_board(0);
@@ -1557,13 +1606,13 @@ mod tests {
         // Not on the board: up over it; again: back.
         s.show_chat("c");
         assert_eq!(s.peek, Some(Peek::Chat("c".into())));
-        assert_eq!(s.peeked_chat(), Some("c"));
+        assert_eq!(s.peeked_chat().map(Place::id), Some("c"));
         s.show_chat("c");
         assert_eq!(s.peek, None);
         // On the board: its own pane held up.
         s.show_chat("a");
         assert_eq!(s.peek, Some(Peek::Pane(0)));
-        assert_eq!(s.peeked_chat(), Some("a"));
+        assert_eq!(s.peeked_chat().map(Place::id), Some("a"));
         s.show_chat("a");
         assert_eq!(s.peek, None);
         assert_eq!(live(&s), [Some("a"), None], "the board as it was");
@@ -1610,15 +1659,15 @@ mod tests {
         s.find_mut("c").unwrap().status = Status::Waiting;
         s.find_mut("c").unwrap().board = 2;
         let own = |c: &Chat| c.status;
-        assert_eq!(s.next_waiting(own).as_deref(), Some("b"));
+        assert_eq!(s.next_waiting(&s.waiting(&Default::default(), own)).map(|p| p.id().to_owned()).as_deref(), Some("b"));
         assert_eq!(s.board, 0);
         assert_eq!(s.peek, Some(Peek::Chat("b".into())));
-        assert_eq!(s.next_waiting(own).as_deref(), Some("c"));
+        assert_eq!(s.next_waiting(&s.waiting(&Default::default(), own)).map(|p| p.id().to_owned()).as_deref(), Some("c"));
         assert_eq!(s.board, 2);
-        assert_eq!(s.next_waiting(own).as_deref(), Some("b"));
+        assert_eq!(s.next_waiting(&s.waiting(&Default::default(), own)).map(|p| p.id().to_owned()).as_deref(), Some("b"));
         s.find_mut("b").unwrap().status = Status::Resting;
         s.find_mut("c").unwrap().status = Status::Resting;
-        assert_eq!(s.next_waiting(own), None);
+        assert_eq!(s.next_waiting(&s.waiting(&Default::default(), own)).map(|p| p.id().to_owned()), None);
     }
 
     /// The status shown is the word, not the chat's own a round behind it:
@@ -1633,20 +1682,24 @@ mod tests {
             "b" => Status::Working,
             _ => c.status,
         };
-        assert_eq!(s.next_waiting(shown).as_deref(), Some("a"));
-        assert_eq!(s.next_waiting(shown).as_deref(), Some("a"), "b is not waiting any more");
+        assert_eq!(s.next_waiting(&s.waiting(&Default::default(), shown)).map(|p| p.id().to_owned()).as_deref(), Some("a"));
+        assert_eq!(
+            s.next_waiting(&s.waiting(&Default::default(), shown)).map(|p| p.id().to_owned()).as_deref(),
+            Some("a"),
+            "b is not waiting any more"
+        );
     }
 
     #[test]
     fn digits_pick_a_pane_or_count_through_the_list() {
         let mut s = with(&["a", "b", "c"]);
-        assert_eq!(s.digit(2).as_deref(), Some("b"));
+        assert_eq!(s.digit(2).as_ref().map(Place::id), Some("b"));
         assert_eq!(live(&s), [Some("b")]);
         assert_eq!(s.digit(9), None);
         s.auto_tile = false;
         s.set_layout(3);
         s.put(1, "c");
-        assert_eq!(s.digit(2).as_deref(), Some("c"));
+        assert_eq!(s.digit(2).as_ref().map(Place::id), Some("c"));
         assert_eq!(s.active_pane, 1);
         assert_eq!(s.digit(1), None, "an empty pane, focused all the same");
         assert_eq!(s.active_pane, 0);

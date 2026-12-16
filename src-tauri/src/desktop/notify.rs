@@ -222,7 +222,8 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         on_click(move |chat| log.lock().unwrap().push(chat));
-        let click = ToastClick { generation: 7, chat_id: Some("chat-1".into()) };
+        let click =
+            ToastClick { origin: luna_window::identity::Binding { generation: 7, ..Default::default() }, chat_id: Some("chat-1".into()) };
         let activate = click.clone().activation(clicked);
         activate(Some("snooze"));
         activate(None);

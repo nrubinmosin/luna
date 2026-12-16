@@ -1,6 +1,6 @@
 //! Luna as an MCP server, for the sessions that asked for it: JSON-RPC over
 //! streamable HTTP on the hub listener (`POST /mcp`, bearer token per
-//! session). Sixteen tools, a lead's fourteen (tools.rs), described as briefly
+//! session). The tools (tools.rs), described as briefly
 //! as a model can still use them — every word here lands in the caller's
 //! context once per session — a short `instructions` string in place of any system-prompt
 //! flag, and the rest in `luna_guide_get`, a topic at a time (guide.rs). A
@@ -305,7 +305,9 @@ mod tests {
                 "luna_run_list",
                 "luna_guide_get",
                 "luna_notification_send",
-                "luna_power_set"
+                "luna_power_set",
+                "luna_library_incoming_list",
+                "luna_library_incoming_decide"
             ]
         );
         // One without them is offered none, and may call none.
@@ -825,13 +827,17 @@ mod tests {
         // The whole list is what every tooled session pays for once; keep it
         // under a few thousand characters. The annotations and `_meta` are
         // the client's, not the model's.
-        let mut list = tools();
-        for t in list.as_array_mut().unwrap() {
-            t.as_object_mut().unwrap().remove("annotations");
-            t.as_object_mut().unwrap().remove("_meta");
-        }
-        let text = list.to_string();
-        assert!(text.len() < 9000, "tools/list is {} chars", text.len());
+        let size = |mut list: Value| {
+            for t in list.as_array_mut().unwrap() {
+                t.as_object_mut().unwrap().remove("annotations");
+                t.as_object_mut().unwrap().remove("_meta");
+            }
+            list.to_string().len()
+        };
+        let shared = size(tools::for_target(true, true));
+        let native = size(tools());
+        assert!(shared < 9000, "shared tools/list is {shared} bytes");
+        assert!(native - shared < 650, "This PC adds {} bytes for Library review", native - shared);
         assert!(INSTRUCTIONS.len() < 1000, "instructions are {} bytes", INSTRUCTIONS.len());
         // Read a section at a time: none is to cost more than a couple of
         // thousand tokens, nor the index more than a few hundred.

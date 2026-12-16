@@ -6,7 +6,15 @@ pub fn power_state() -> PowerState {
     current()
 }
 
+fn host_power(guest: bool) -> Result<(), String> {
+    if guest {
+        return Err("Power actions are only available on This PC".into());
+    }
+    Ok(())
+}
+
 pub fn set_keep_awake(on: bool) -> Result<PowerState, String> {
+    host_power(crate::core_volume::root().is_some())?;
     crate::settings::update(|s| s.keep_awake = on)?;
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     // An armed rule's hold stands: it is not keep-awake's to let go.
@@ -14,31 +22,36 @@ pub fn set_keep_awake(on: bool) -> Result<PowerState, String> {
         set_hold(&mut st, false, now_ms());
         st.release_at = None;
     }
-    publish(&mut st, &crate::activity::summary());
-    Ok(snapshot(&st, &crate::activity::summary()))
+    publish(&mut st, &combined(crate::activity::summary()));
+    Ok(snapshot(&st, &combined(crate::activity::summary())))
 }
 
 pub fn arm_power_off(action: String, quiet_s: u64, drain: Option<bool>) -> Result<PowerState, String> {
-    if crate::core_volume::root().is_some() {
-        return Err("Power actions are only available on This PC".into());
-    }
+    host_power(crate::core_volume::root().is_some())?;
     let action = Action::parse(&action).ok_or_else(|| format!("unknown action {action}"))?;
     if let Some(why) = unsupported(action, cfg!(windows)) {
         return Err(why);
     }
+    let admission = crate::environments::coordinator::starting()?;
     let quiet_s = quiet_s.clamp(30, 6 * 3600);
     crate::settings::update(|s| {
         s.power_action = action.as_str().to_string();
         s.quiet_window_s = quiet_s;
     })?;
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if st.closing || st.firing {
+        return Err("A power action or Quit is already in progress.".into());
+    }
     // Left unsaid it stands: a second agent's arm does not lift a drain by the way.
     let drain = drain.unwrap_or_else(|| st.armed.as_ref().is_some_and(|a| a.drain));
+    changed(drain);
+    crate::environments::monitor::wake_links();
     st.armed = Some(Armed { action, quiet_s, armed_at_ms: now_ms(), armed_at: std::time::Instant::now(), drain });
+    drop(admission);
     st.countdown = None;
     st.blocked_why.clear();
     st.blocked_logged_ms = 0;
-    let summary = crate::activity::summary();
+    let summary = combined(crate::activity::summary());
     let (active, waiting) = active_names(&summary, None);
     let mut line = format!("armed: {} after {quiet_s}s with no session active", action.as_str());
     if drain {
@@ -75,14 +88,16 @@ pub fn arm_power_off(action: String, quiet_s: u64, drain: Option<bool>) -> Resul
             crate::log::warn("power", &format!("{left} call(s) let in before the drain still run; the rule waits for them"));
         }
     }
-    Ok(snapshot(&st, &crate::activity::summary()))
+    Ok(snapshot(&st, &combined(crate::activity::summary())))
 }
 
 pub fn disarm_power_off() -> PowerState {
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    let summary = crate::activity::summary();
+    let summary = combined(crate::activity::summary());
     let (was, release) = disarm(&mut st, crate::settings::get().keep_awake, &summary);
-    if was {
+    if was || st.firing {
+        changed(false);
+        crate::environments::monitor::wake_links();
         crate::log::warn("power", "disarmed");
     }
     if release.is_some() {
@@ -92,7 +107,7 @@ pub fn disarm_power_off() -> PowerState {
         }
     }
     publish(&mut st, &summary);
-    snapshot(&st, &crate::activity::summary())
+    snapshot(&st, &combined(crate::activity::summary()))
 }
 
 /// A rule as `luna_power_set` gives it: as it stands now, which is none if somebody
@@ -108,8 +123,15 @@ fn armed_as_told(armed: Option<&Armed>) -> serde_json::Value {
 /// its name through 0.10. Report current blockers after drain settlement,
 /// separating the calling turn from anything running beside it.
 pub fn arm_for_agent(caller: &str, action: &str, quiet_s: Option<u64>, drain: Option<bool>) -> Result<serde_json::Value, String> {
+    if crate::core_volume::root().is_some() {
+        return Err("Only This PC controls power.".into());
+    }
     if action == "cancel" || action == "off" {
         disarm_power_off();
+        #[cfg(all(luna_test, not(test)))]
+        if dry() {
+            return Ok(serde_json::json!({ "armed": null, "dryRun": true }));
+        }
         return Ok(serde_json::json!({ "armed": null }));
     }
     let Some(a) = Action::parse(action).filter(|a| *a != Action::Log) else {
@@ -119,7 +141,7 @@ pub fn arm_for_agent(caller: &str, action: &str, quiet_s: Option<u64>, drain: Op
     arm_power_off(a.as_str().to_string(), quiet_s, drain)?;
     // No power lock during the disk and job reads. Recheck the rule too:
     // somebody may have disarmed it while we waited.
-    let summary = crate::activity::fresh();
+    let summary = combined(crate::activity::fresh());
     let (armed, admitted) = {
         let st = state().lock().unwrap_or_else(|e| e.into_inner());
         (armed_as_told(st.armed.as_ref()), st.admitted)
@@ -133,7 +155,7 @@ fn report(caller: &str, summary: &Summary, armed: serde_json::Value, admitted: u
     let turn =
         summary.sessions.iter().find(|s| own_turn(s)).map(|s| serde_json::json!({"id": s.id, "name": name(&s.id), "phase": s.life.phase}));
     let (busy, waiting) = active_names(summary, Some(caller));
-    let blockers: Vec<_> = summary
+    let mut blockers: Vec<_> = summary
         .sessions
         .iter()
         .filter(|s| s.busy && (!own_turn(s) || s.life.background.any()))
@@ -141,9 +163,16 @@ fn report(caller: &str, summary: &Summary, armed: serde_json::Value, admitted: u
             let reason = if own_turn(s) { s.life.background.line() } else { s.why() };
             let mut processes = s.life.background.names.clone();
             processes.extend(crate::background::running_processes(&s.id));
-            serde_json::json!({"id": s.id, "name": name(&s.id), "phase": s.life.phase, "reason": reason, "processes": processes})
+            serde_json::json!({"target":"This PC","id": s.id, "name": name(&s.id), "phase": s.life.phase, "reason": reason, "processes": processes})
         })
         .collect();
+    blockers.extend(summary.remote.iter().map(|h| {
+        serde_json::json!({
+            "target": h.target, "guestAuthored":true, "quotedData":{
+                "name": h.name, "reason":h.reason,"processes":h.processes,"waiting":h.waiting
+            }
+        })
+    }));
     let mut out = serde_json::json!({
         "armed": armed,
         "callerTurn": turn,
@@ -173,6 +202,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_native_core_may_set_keep_awake_or_arm_an_action() {
+        assert!(host_power(true).is_err());
+        assert!(host_power(false).is_ok());
+    }
+
+    #[test]
     fn arming_reports_the_callers_shell_separately_from_its_turn() {
         use crate::activity::{Background, Life, Phase, SessionLife};
         let running = Life { phase: Phase::Running, ..Default::default() };
@@ -191,6 +226,20 @@ mod tests {
         assert_eq!(with_work["blockers"][0]["processes"][0], shell);
         assert_eq!(with_work["blockers"][1]["phase"], "asking");
         assert_eq!(with_work["admittedCalls"], 2);
+        summary.remote.push(Holder {
+            target: "build".into(),
+            name: "Compile".into(),
+            reason: "Working".into(),
+            processes: vec!["cargo".into()],
+            waiting: false,
+        });
+        let all = answer(&summary);
+        assert_eq!(all["blockers"][0]["target"], "This PC");
+        assert_eq!(all["blockers"][2]["target"], "build");
+        assert_eq!(all["blockers"][2]["guestAuthored"], true);
+        assert_eq!(all["blockers"][2]["quotedData"]["processes"][0], "cargo");
+        assert!(all["blockers"][2].get("reason").is_none());
+        assert!(all["busy"][2].as_str().unwrap().contains("guest-authored"));
     }
 
     #[test]

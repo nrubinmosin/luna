@@ -136,7 +136,15 @@ pub(super) fn overview_confirming(act: bool, confirmation: Option<Confirmation<'
         crate::settings::update(|s| settle_slugs(&mut s.library))?;
         settle_slugs(&mut lib);
     }
-    overview_for(&dirs, lib, crate::accounts::list_accounts()?, act, confirmation)
+    if act {
+        exchange::before_layout(&dirs)?;
+    }
+    let result = overview_for(&dirs, lib, crate::accounts::list_accounts()?, act, confirmation)?;
+    #[cfg(target_os = "linux")]
+    if act {
+        exchange::guest::remember(&result);
+    }
+    Ok(result)
 }
 
 pub(super) fn open_source(dirs: &Dirs, first_run: bool) -> Result<Option<Dir>, String> {
@@ -367,6 +375,9 @@ pub struct RemovalConfirmation {
     pub(super) token: String,
     pub(super) message: String,
     pub(super) replacement: bool,
+    #[serde(skip)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) copies: Vec<String>,
 }
 
 fn confirm_replacement(dirs: &Dirs, id: &str, old: &SourceIdentity) -> Option<RemovalConfirmation> {
@@ -380,7 +391,7 @@ fn confirm_replacement(dirs: &Dirs, id: &str, old: &SourceIdentity) -> Option<Re
         "The library folder {} is a different folder than last time. Layout is paused until you confirm the replacement.",
         dirs.root.display()
     );
-    Some(RemovalConfirmation { token, message, replacement: true })
+    Some(RemovalConfirmation { token, message, replacement: true, copies: vec![] })
 }
 
 pub(super) fn source_matches(dirs: &Dirs, id: &str, source: &SourceIdentity) -> bool {
@@ -433,10 +444,10 @@ fn confirm_removal(
     if kinds.is_empty() {
         return None;
     }
-    let noted = serde_json::to_vec(&(dirs.root.to_string_lossy(), id, &kinds, selection)).expect("string lists serialize");
+    let noted = serde_json::to_vec(&(dirs.root.to_string_lossy(), id, &kinds, &selection)).expect("string lists serialize");
     let token = sha256_hex(&noted);
     let message = format!("No readable entries would be laid out as {}. Confirm removal of copies no longer wanted.", kinds.join(" and "));
-    Some(RemovalConfirmation { token, message, replacement: false })
+    Some(RemovalConfirmation { token, message, replacement: false, copies: selection.into_iter().cloned().collect() })
 }
 
 /// A settings change, then a pass to lay it out: under the lock from the

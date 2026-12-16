@@ -1,19 +1,51 @@
 # Chats
 
-New chats run on the target selected under **Settings → General →
-Environments**. A Docker environment uses its own projects, accounts and
-chat list. Switching back brings back that target's saved workspace and
-reattaches panes to sessions still running there.
+A board can show chats from **This PC** and Docker environments side by
+side. When you have more than one target, each pane shows the target name
+before the chat title. Click a pane to work in that target. Quick chat
+and [Accounts](accounts.md) start on the focused pane's target. With no
+target in focus they use **This PC**. You can switch targets inside Accounts. If the window is still loading a saved
+environment pane, wait for that target or select a connected pane.
+If quick chat opens a dialog after you switch panes, the dialog still
+uses the folder and accounts of the target where you started it.
+If that target is offline, quick chat opens **New chat** there. You can
+start a stopped environment or wait for the connection.
+
+The sidebar lists **This PC** first, then environments in the order you
+added them. Each group shows its connection state and the current board's
+folders and chats. Click the arrow beside a target to fold or expand it.
+Luna remembers each group separately. **Start** beside a stopped
+environment starts it and shows progress. Opening the group or a saved
+chat leaves the environment stopped.
+
+To start your first chat on a target, click its name in the sidebar. If
+there is no pane for it on the board yet, Luna opens an empty pane over
+the board. Choose **New chat** or **Accounts** there. Press **Esc** to go
+back. Each target has its own chats and accounts, even when names match.
+
+If a target becomes unavailable, its listed chats stay visible. Its
+panes block input until the connection returns. Point to a dimmed control
+to see why it needs a connection. Typing in a disconnected
+pane never sends text to a neighboring chat. Other targets keep working.
 
 When a pane reconnects to a running chat, you can scroll back through up
 to 5,000 lines of earlier output still in the core's buffer. The CLI can
 clear or redraw that history when it resizes.
 
+With multiple targets, waiting notifications name the target. Each
+environment can send one per 30 seconds. Click to open the chat on its
+board, even after reconnecting. If Luna is still reading the board or
+chat list, the last click wins across all targets. Removing the environment or the chat
+disables that shortcut. Use **Retry** in a group if its chat list could
+not be read. New chats also need the board on This PC to finish loading.
+Docker approval questions show their target too. Switching panes leaves
+the question and your answer with the connection that asked it.
+
 ## Session Properties
 
 Choose **Properties…** from the pane's **…** menu or the chat row's context
 menu. Open the row menu by right-clicking or using Shift+F10. The panel reads
-the session when you open it. Its Luna ID identifies the chat within Luna.
+the session when you open it. Its Luna ID identifies the chat on its target.
 Its conversation ID is the one Claude Code or Codex uses to resume.
 
 Select any field to copy its text. IDs and paths also have copy buttons.
@@ -23,8 +55,9 @@ Unrecognized launch models and effort levels show their length. A Codex
 reroute appears under **Current turn** while the last answered model stays
 visible.
 
-In **State**, choose **Open in viewer** to read the reported transcript
-in the board's read-only file viewer.
+On **This PC**, choose **Open in viewer** in **State** to read the
+reported transcript in the board's read-only file viewer. A guest's
+Library receipt does not open a same-named entry on This PC.
 
 **MCP** shows when Luna last received an authenticated request for the
 session. Open the panel again to refresh the reading. For a terminal chat,
@@ -38,7 +71,23 @@ Hand-edited account files have no Library entry.
 
 ## Creating a chat
 
-**New chat** (Ctrl+N) asks for a folder and an account, plus the **Git worktree**
+**New chat** (Ctrl+N) shows **Target** first when you have environments.
+Luna selects the focused pane's target. With no target in focus it uses
+the last one where you created a chat, or **This PC** for your first chat.
+A folder's **+** opens on that folder and its target. Luna keeps the
+opening folder if that target reconnects. Choosing a different
+target loads its folders, accounts and models. Check the settings again
+and confirm any trust choices for that target.
+
+Choose **Start** beside a dimmed environment to start it here. Wait for
+the connection, choose a folder and account, then click **Create**.
+Opening the dialog alone leaves a stopped environment stopped. If you
+already chose **Start** in Settings or the sidebar, the dialog follows
+that start. The sidebar shows **Starting…** whichever control you used.
+If Start fails, the dialog explains why and recovers when the connection
+returns. Canceling leaves no chat, even if the environment finishes starting.
+
+The dialog asks for a folder and an account, plus the **Git worktree**
 and **Luna tools** checkboxes. **Luna tools** asks for Luna's MCP tools at the chat's launch
 ([agents](agents.md)), which it gets where Luna can set them up then; a chat without them can still be typed into, and have
 its model's questions answered, by another of your chats that has them

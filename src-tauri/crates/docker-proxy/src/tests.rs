@@ -1,0 +1,998 @@
+use super::{
+    Error,
+    model::{self, OWNER, parse},
+    proxy::Proxy,
+    server::exchange,
+    strict,
+};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::{
+    fs::symlink,
+    net::{UnixListener, UnixStream},
+};
+use std::path::Path;
+use std::thread;
+
+fn proxy(root: &Path) -> Proxy {
+    let config=strict(br#"{"environment":"guest","default_network":"guest-net","gid":1000,"control_uid":1001,"guest_work":"/guest/work","work_volume":"work","socket_volume":"ipc","private_volumes":["management","exe","state"]}"#).unwrap();
+    Proxy::new(config, root.join("engine"), root.into(), root.join("work")).unwrap()
+}
+
+fn run(p: &Proxy, method: &str, path: &str, data: &[u8]) -> String {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    write!(client, "{method} /v1.45{path} HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\n\r\n", data.len()).unwrap();
+    client.write_all(data).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    exchange(server, p);
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).unwrap();
+    reply
+}
+fn clean_image() -> (u16, Value) {
+    (200, json!({"Id":format!("sha256:{}","f".repeat(64)),"Config":{"Labels":null}}))
+}
+fn created(key: &str) -> (u16, Value) {
+    (200, json!({"Id":key,"Image":clean_image().1["Id"]}))
+}
+pub(crate) fn fake(root: &Path, replies: Vec<(u16, Value)>) -> thread::JoinHandle<Vec<String>> {
+    let listener = UnixListener::bind(root.join("engine")).unwrap();
+    thread::spawn(move || {
+        replies
+            .into_iter()
+            .map(|(code, reply)| {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut req = String::new();
+                while !req.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut req).unwrap(), 0)
+                }
+                let size = req.lines().find_map(|s| s.strip_prefix("Content-Length: ")).unwrap().parse::<usize>().unwrap();
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                req.push_str(&String::from_utf8(body).unwrap());
+                // The proxy discards an engine error immediately after the
+                // status line and headers. Its peer can close during the body.
+                if let Err(e) = super::wire::reply(reader.get_mut(), code, format!("{reply}\n").as_bytes()) {
+                    assert!(code >= 400 && e.kind() == std::io::ErrorKind::BrokenPipe, "{e}");
+                }
+                req
+            })
+            .collect()
+    })
+}
+
+#[test]
+fn info_includes_the_compose_event_clock_but_no_host_details() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let expected = json!({
+        "OSType":"linux", "Architecture":"x86_64", "ServerVersion":"29.10.1",
+        "NCPU":4, "MemTotal":8589934592_u64, "SystemTime":"2026-12-15T13:02:09.123456789+03:00",
+    });
+    let mut engine = expected.clone();
+    engine["Name"] = json!("host");
+    engine["DockerRootDir"] = json!("/var/lib/docker");
+    engine["HTTPProxy"] = json!("http://private.example");
+    engine["Containers"] = json!(17);
+    let server = fake(root.path(), vec![(200, engine)]);
+    let reply = run(&p, "GET", "/info", &[]);
+    let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200"));
+    assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected);
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn cli_and_compose_default_fields_are_modeled() {
+    let e: model::Exec = parse(br#"{"Detach":false,"Cmd":["true"]}"#).unwrap();
+    assert_eq!(e.Detach, Some(false));
+    let mut network: model::Network = parse(br#"{"Name":"app","Scope":"","ConfigOnly":false,"ConfigFrom":null}"#).unwrap();
+    network.check("guest").unwrap();
+    network.ConfigOnly = Some(true);
+    assert!(network.check("guest").is_err());
+    network.ConfigOnly = None;
+    network.Scope = Some("swarm".into());
+    assert!(network.check("guest").is_err());
+}
+
+#[test]
+fn refusal_before_engine() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    for path in [
+        "/plugins",
+        "/swarm",
+        "/services",
+        "/secrets",
+        "/configs",
+        "/nodes",
+        "/containers/x/checkpoints",
+        "/containers/x/attach/ws",
+        "/distribution/x/json",
+        "/session",
+        "/grpc",
+        "/build",
+        "/images/create",
+        "/images/load",
+        "/images/x/tag",
+        "/commit",
+        "/containers/x/update",
+        "/build/prune",
+        "/containers/x/stop?t=601",
+        "/containers/x/restart?t=-1",
+        "/containers/x/kill?t=bad",
+    ] {
+        assert!(run(&p, "POST", path, &[]).starts_with("HTTP/1.1 403"), "{path}")
+    }
+    for (method, path) in [("DELETE", "/images/x?force=1"), ("PUT", "/containers/x/archive")] {
+        assert!(run(&p, method, path, &[]).starts_with("HTTP/1.1 403"))
+    }
+    for path in [
+        "/containers/json?before=x",
+        "/containers/json?since=x",
+        "/volumes?limit=1",
+        "/networks?limit=2",
+        "/containers/json?filters=%7B%22before%22%3A%5B%22x%22%5D%7D",
+    ] {
+        assert!(run(&p, "GET", path, &[]).starts_with("HTTP/1.1 403"), "{path}")
+    }
+    for body in [
+        r#"{"Image":"i","Image":"j"}"#,
+        r#"{"image":"i"}"#,
+        r#"{"Image":"i","HostConfig":{"privileged":true}}"#,
+        r#"{"Image":"i","HostConfig":{"Extra":0}}"#,
+        r#"{"Image":"i","Labels":{"a":"1","\u0061":"2"}}"#,
+        r#"{"Image":"i","Labels":{"io.github.nrubinmosin.luna.role":"owner"}}"#,
+        r#"{"Image":"i","HostConfig":{"Mounts":[{"Type":"bind","Source":"/guest/work","Target":"/t","Unknown":1}]}}"#,
+    ] {
+        assert!(run(&p, "POST", "/containers/create", body.as_bytes()).starts_with("HTTP/1.1 403"), "{body}")
+    }
+    for (path, data) in [
+        ("/volumes/create", json!({"Name":"v","Driver":"other"})),
+        ("/volumes/create", json!({"Name":"v","DriverOpts":{"o":"bind"}})),
+        ("/volumes/create", json!({"Name":"management"})),
+        ("/networks/create", json!({"Name":"n","Driver":"host"})),
+        ("/networks/create", json!({"Name":"n","Options":{"opt":"1"}})),
+    ] {
+        assert!(run(&p, "POST", path, data.to_string().as_bytes()).starts_with("HTTP/1.1 403"), "{data}")
+    }
+    for path in ["/containers/create?name=", "/containers/x/rename?name="] {
+        assert!(run(&p, "POST", &format!("{path}{}", "a".repeat(64)), &[]).starts_with("HTTP/1.1 403"))
+    }
+}
+
+fn prepare(p: &Proxy, host: Value) -> super::Result<(Value, Vec<String>)> {
+    let mut c: model::Create = parse(json!({"Image":"i","HostConfig":host}).to_string().as_bytes())?;
+    let risks = c.prepare(p, &Default::default())?;
+    if risks.is_empty() {
+        c.materialize(p, &mut Default::default())?;
+    }
+    Ok((serde_json::to_value(c)?, risks))
+}
+
+#[test]
+fn host_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    for field in [
+        json!({"Privileged":true}),
+        json!({"CapAdd":["SYS_ADMIN"]}),
+        json!({"Devices":[{"PathOnHost":"/dev/x"}]}),
+        json!({"DeviceRequests":[{"Count":1}]}),
+        json!({"DeviceCgroupRules":["rule"]}),
+        json!({"SecurityOpt":["other"]}),
+        json!({"Runtime":"custom"}),
+        json!({"Binds":["/outside:/work"]}),
+    ] {
+        assert_eq!(prepare(&p, field.clone()).unwrap().1.len(), 1, "{field}")
+    }
+    for key in ["NetworkMode", "PidMode", "IpcMode", "UTSMode", "CgroupnsMode", "UsernsMode"] {
+        assert_eq!(prepare(&p, json!({key:"host"})).unwrap().1.len(), 1);
+        assert!(prepare(&p, json!({key:"container:other"})).is_err())
+    }
+    for field in [
+        json!({"MaskedPaths":[]}),
+        json!({"ReadonlyPaths":[]}),
+        json!({"StorageOpt":{"size":"123"}}),
+        json!({"Sysctls":{"key":"value"}}),
+        json!({"CgroupParent":"parent"}),
+        json!({"Links":["other"]}),
+        json!({"VolumesFrom":["other"]}),
+        json!({"VolumeDriver":"other"}),
+        json!({"Binds":["/var/lib/docker/volumes/private:/t"]}),
+        json!({"Binds":["/guest/work/../luna:/t"]}),
+        json!({"Binds":["/run/docker.sock:/t"]}),
+        json!({"Mounts":[{"Type":"volume","Source":"v","Target":"/t","VolumeOptions":{"DriverConfig":{"Name":"other"}}}]}),
+    ] {
+        assert!(prepare(&p, field.clone()).is_err(), "{field}")
+    }
+    for source in ["management", "exe", "state", "work", "ipc", "other", "", &"a".repeat(64)] {
+        for host in [json!({"Binds":[format!("{source}:/t")]}), json!({"Mounts":[{"Type":"volume","Source":source,"Target":"/t"}]})] {
+            assert!(matches!(prepare(&p, host), Err(Error::Missing)));
+        }
+    }
+    assert!(prepare(&p, json!({"SecurityOpt":["no-new-privileges"]})).unwrap().1.is_empty())
+}
+
+#[test]
+fn work_and_socket_rewrites() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    std::fs::create_dir(&p.work).unwrap();
+    std::fs::write(p.work.join("file"), "hello").unwrap();
+    let (c, risks) = prepare(
+        &p,
+        json!({"Binds":["/guest/work/dir/new:/t:ro","/var/run/docker.sock:/var/run/docker.sock"],
+        "Mounts":[{"Type":"bind","Source":"/guest/work/file","Target":"/file"}]}),
+    )
+    .unwrap();
+    assert!(risks.is_empty());
+    assert!(p.work.join("dir/new").is_dir());
+    assert!(c["HostConfig"]["Binds"].is_null());
+    let m = &c["HostConfig"]["Mounts"];
+    assert_eq!(m[0]["VolumeOptions"]["Subpath"], "file");
+    assert_eq!(
+        m[1],
+        json!({"Type":"volume","Source":"work","Target":"/t","ReadOnly":true,"VolumeOptions":{"NoCopy":true,"Subpath":"dir/new"}})
+    );
+    assert_eq!(m[2]["Source"], "ipc");
+    assert_eq!(m[2]["Target"], "/var/run");
+    assert_eq!(m[2]["ReadOnly"], true);
+    symlink(root.path(), p.work.join("link")).unwrap();
+    assert!(prepare(&p, json!({"Binds":["/guest/work/link/missing:/t"]})).is_err());
+    assert!(!root.path().join("missing").exists());
+}
+
+#[test]
+fn receipts_survive_restart_and_names_become_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let key = "a".repeat(64);
+    let owned = json!({"Id":key,"Labels":{OWNER:"guest"}});
+    let forged = json!({"Id":"b".repeat(64),"Labels":{OWNER:"guest"}});
+    let engine = fake(
+        root.path(),
+        vec![
+            clean_image(),
+            (201, json!({"Id":key})),
+            created(&key),
+            (200, json!([forged, owned, owned])),
+            (200, json!({"Id":key,"Config":{"Labels":{OWNER:"guest"}}})),
+            (200, json!({"Id":key})),
+            (200, json!({"Id":forged["Id"],"Config":forged})),
+            (200, json!({"Id":key,"Config":{"Labels":{OWNER:"other"}}})),
+        ],
+    );
+    assert!(run(&proxy(root.path()), "POST", "/containers/create", br#"{"Image":"i"}"#).starts_with("HTTP/1.1 201"));
+    let p = proxy(root.path());
+    let list = run(&p, "GET", "/containers/json?limit=1", &[]);
+    assert_eq!(list.matches(&key).count(), 1);
+    assert!(list.contains(&key) && !list.contains(&"b".repeat(64)));
+    assert!(run(&p, "GET", "/containers/test/json", &[]).starts_with("HTTP/1.1 200"));
+    assert!(run(&p, "GET", "/containers/foreign/logs", &[]).starts_with("HTTP/1.1 404"));
+    assert!(run(&p, "GET", "/containers/other/archive", &[]).starts_with("HTTP/1.1 404"));
+    assert!(run(&p, "POST", "/exec/foreign/start", br#"{}"#).starts_with("HTTP/1.1 404"));
+    let requests = engine.join().unwrap();
+    assert!(requests[1].contains(OWNER));
+    assert!(!requests[3].contains("limit") && requests[3].contains("all=1"));
+    assert!(requests[5].starts_with(&format!("GET /v1.45/containers/{key}/json ")));
+}
+
+#[test]
+fn prune_uses_individual_owned_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let key = "a".repeat(64);
+    let list = json!([
+        {"Id":key,"Labels":{OWNER:"guest"},"State":"exited"},
+        {"Id":"b".repeat(64),"Labels":{OWNER:"guest"},"State":"exited"}]);
+    let engine = fake(root.path(), vec![clean_image(), (201, json!({"Id":key})), created(&key), (200, list), (200, json!({}))]);
+    let p = proxy(root.path());
+    run(&p, "POST", "/containers/create", br#"{"Image":"i"}"#);
+    let result = run(&p, "POST", "/containers/prune", &[]);
+    assert!(result.contains(&key) && !result.contains(&"b".repeat(64)));
+    let requests = engine.join().unwrap();
+    assert!(requests[4].starts_with(&format!("DELETE /v1.45/containers/{key} ")));
+}
+
+#[test]
+fn drain_survives_control_disconnect_and_fails_readiness() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let engine = fake(root.path(), vec![(200, json!({})); 3]);
+    assert!(run(&p, "GET", "/_ping", &[]).ends_with("OK"));
+    let (mut client, peer) = UnixStream::pair().unwrap();
+    client.write_all(b"{\"version\":1,\"command\":{\"op\":\"drain\"}}\n").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    // SAFETY: geteuid has no preconditions.
+    p.control.serve(peer, unsafe { libc::geteuid() }).unwrap();
+    let reply: Value = serde_json::from_reader(client).unwrap();
+    assert_eq!(reply["accepted"], true);
+    for method in ["GET", "HEAD"] {
+        assert!(run(&p, method, "/_ping", &[]).starts_with("HTTP/1.1 503 "));
+    }
+    engine.join().unwrap();
+}
+
+#[test]
+fn version_response_and_ping_advertise_only_145() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let version = json!({"ApiVersion":"1.57","Components":[{"Name":"Engine","Details":{"ApiVersion":"1.57","MinAPIVersion":"1.40"}}]});
+    let engine = fake(root.path(), vec![(200, version); 2]);
+    assert!(run(&p, "HEAD", "/_ping", &[]).contains("API-Version: 1.45\r\n"));
+    let v = run(&p, "GET", "/version", &[]);
+    assert!(v.contains(r#""ApiVersion":"1.45""#) && v.contains(r#""MinAPIVersion":"1.45""#));
+    assert!(!v.contains("1.57") && !v.contains("1.40"));
+    engine.join().unwrap();
+}
+
+#[test]
+fn actual_approval_forwards_one_prepared_request() {
+    for (approved, changed) in [(true, false), (false, false), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let p = proxy(root.path());
+        std::fs::create_dir(&p.work).unwrap();
+        let engine = if changed {
+            let network = |c: &str| json!({"Id":c.repeat(64),"Labels":{OWNER:"guest"},"Driver":"bridge"});
+            let listener =
+                fake(root.path(), vec![(201, network("a")), (201, network("b")), (200, network("a")), clean_image(), (200, network("b"))]);
+            for name in ["net1", "net2"] {
+                assert!(run(&p, "POST", "/networks/create", json!({"Name":name}).to_string().as_bytes()).starts_with("HTTP/1.1 201"));
+            }
+            Some(listener)
+        } else {
+            approved.then(|| fake(root.path(), vec![clean_image(), (201, json!({"Id":"c".repeat(64)})), created(&"c".repeat(64))]))
+        };
+        thread::scope(|s| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let (controller, peer) = UnixStream::pair().unwrap();
+            let mut reader = BufReader::new(controller);
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            let control = &p.control;
+            s.spawn(move || control.serve(peer, uid).unwrap());
+            s.spawn(|| exchange(server, &p));
+            let payload = json!({"Image":"i","Cmd":["true"],"HostConfig":{"Privileged":true,"NetworkMode":if changed{"net1"}else{"bridge"},
+                 "Binds":["/guest/work/x:/mnt:ro","/var/run/docker.sock:/var/run/docker.sock"]}})
+            .to_string();
+            write!(client, "POST /v1.45/containers/create?name=workload HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", payload.len())
+                .unwrap();
+            client.write_all(payload.as_bytes()).unwrap();
+            let mut send = |command: Value| {
+                writeln!(reader.get_mut(), "{}", json!({"version":1,"command":command})).unwrap();
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            };
+            let start = std::time::Instant::now();
+            let held = loop {
+                let answer = send(json!({"op":"list"}));
+                if !answer["held"].is_null() {
+                    break answer["held"].clone();
+                }
+                assert!(start.elapsed().as_secs() < 3);
+                thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert!(!p.work.join("x").exists());
+            assert_eq!(held["image"], "i");
+            assert_eq!(held["command"], json!(["true"]));
+            assert_eq!(held["target"], "workload");
+            assert_eq!(held["environment"], "guest");
+            assert_eq!(held["fields"], json!(["Privileged container"]));
+            if approved {
+                let command = json!({"op":"approve","id":held["id"]});
+                assert_eq!(send(command.clone())["accepted"], true);
+                assert_eq!(send(command)["accepted"], false);
+            }
+            drop(reader);
+            let mut result = String::new();
+            client.read_to_string(&mut result).unwrap();
+            assert_eq!(p.work.join("x").exists(), approved && !changed);
+            if changed {
+                assert!(result.contains("request changed during approval"))
+            } else if approved {
+                assert!(result.starts_with("HTTP/1.1 201"))
+            } else {
+                assert!(result.starts_with("HTTP/1.1 403"))
+            }
+        });
+        if let Some(engine) = engine {
+            let requests = engine.join().unwrap();
+            if changed {
+                assert_eq!(requests.len(), 5);
+                continue;
+            }
+            let actual: Value = serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+            let stamp = actual["Labels"]["io.github.nrubinmosin.luna.receipt"].as_str().unwrap();
+            assert_eq!(stamp.len(), 32);
+            let expected = json!({"Image":"i","Cmd":["true"],"Labels":{OWNER:"guest","io.github.nrubinmosin.luna.receipt":stamp},
+                "HostConfig":{"Privileged":true,"NetworkMode":"guest-net","Mounts":[
+                {"Type":"volume","Source":"work","Target":"/mnt","ReadOnly":true,"VolumeOptions":{"NoCopy":true,"Subpath":"x"}},
+                {"Type":"volume","Source":"ipc","Target":"/var/run","ReadOnly":true,"VolumeOptions":{"NoCopy":true}}]}});
+            let body = serde_json::to_value(parse::<model::Create>(expected.to_string().as_bytes()).unwrap()).unwrap().to_string();
+            assert_eq!(
+                requests[1],
+                format!(
+                    "POST /v1.45/containers/create?name=workload HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn builtins_are_consistent_and_bridge_is_private() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    for (mode, network) in [("", "guest-net"), ("default", "guest-net"), ("bridge", "guest-net"), ("host", "host"), ("none", "none")] {
+        for explicit in [false, true] {
+            let mut c: model::Create = parse(
+                json!({"Image":"i","HostConfig":{"NetworkMode":if explicit{mode}else{""}},
+                "NetworkingConfig":{"EndpointsConfig":{mode:{}}}})
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+            let risks = c.prepare(&p, &Default::default()).unwrap();
+            assert_eq!(!risks.is_empty(), mode == "host");
+            let body = serde_json::to_value(c).unwrap();
+            assert_eq!(body["HostConfig"]["NetworkMode"], network);
+            assert!(body["NetworkingConfig"]["EndpointsConfig"][network].is_object());
+        }
+    }
+}
+
+#[test]
+fn creation_limits_and_private_roots() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    for path in [
+        "/",
+        "/proc",
+        "/proc/42/root/etc",
+        "/sys",
+        "/dev",
+        "/run",
+        "/var",
+        "/var/run",
+        "/var/lib",
+        "/var/lib/docker",
+        "/var/lib/desktop-containerd",
+        "/mnt",
+        "/mnt/wsl",
+        "/mnt/wsl/docker-desktop/sockets",
+        "/mnt/host",
+        "/mnt/host/d",
+        "/host_mnt",
+        "/host_mnt/c",
+        "/path/docker.sock",
+        "/outside/../run",
+        "//var/run",
+    ] {
+        assert!(prepare(&p, json!({"Binds":[format!("{path}:/data:ro")]})).is_err(), "{path}");
+    }
+    let (_, risks) = prepare(&p, json!({"Binds":["/host_mnt/c/Users/test:/data:ro","/outside:/other"]})).unwrap();
+    assert!(risks[0].contains(r"Windows folder C:\Users\test") && risks[0].contains("read-only"));
+    let (_, wsl) = prepare(&p, json!({"Binds":["/mnt/host/c/Users/test:/data:ro"]})).unwrap();
+    assert_eq!(risks[0], wsl[0]);
+    assert!(wsl[0].contains("engine follows symlinks"));
+    assert!(risks[1].contains("Docker VM path /outside") && risks[1].contains("read-write"));
+    for key in ["luna-env-x", "luna-seed-x"] {
+        for family in ["volumes", "networks"] {
+            assert!(run(&p, "POST", &format!("/{family}/create"), json!({"Name":key}).to_string().as_bytes()).starts_with("HTTP/1.1 403"));
+        }
+        for path in ["create", "target/rename"] {
+            assert!(run(&p, "POST", &format!("/containers/{path}?name={key}"), br#"{"Image":"i"}"#).starts_with("HTTP/1.1 403"));
+        }
+    }
+    for field in [
+        json!({"OomScoreAdj":-1}),
+        json!({"Ulimits":[{"Name":"core","Soft":1,"Hard":1}]}),
+        json!({"Ulimits":[{"Name":"nproc","Soft":1,"Hard":4097}]}),
+        json!({"Ulimits":[{"Name":"nofile","Soft":1,"Hard":65537}]}),
+        json!({"Ulimits":[{"Name":"nofile","Soft":-1,"Hard":1}]}),
+        json!({"Ulimits":[{"Name":"nofile","Soft":2,"Hard":1}]}),
+        json!({"Tmpfs":{"/tmp":"rw"}}),
+        json!({"Cgroup":"x"}),
+        json!({"ContainerIDFile":"x"}),
+        json!({"Isolation":"x"}),
+        json!({"BlkioWeightDevice":[{}]}),
+    ] {
+        assert!(prepare(&p, field.clone()).is_err(), "{field}")
+    }
+    assert!(
+        prepare(&p, json!({"OomScoreAdj":0,"Ulimits":[{"Name":"nofile","Soft":1,"Hard":65536},{"Name":"nproc","Soft":1,"Hard":4096}]}))
+            .is_ok()
+    );
+}
+
+#[test]
+fn conflicts_and_stream_errors_are_generic() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let err = json!({"message":"foreign-id"});
+    let server = fake(
+        root.path(),
+        vec![
+            clean_image(),
+            (409, err.clone()),
+            clean_image(),
+            (404, err.clone()),
+            (200, json!({"Name":"v","Labels":{"x":"foreign-id"}})),
+            (400, err.clone()),
+            (500, err.clone()),
+            clean_image(),
+            (400, err.clone()),
+            (503, err),
+        ],
+    );
+    for (status, method, path, body) in [
+        (409, "POST", "/containers/create", r#"{"Image":"i"}"#),
+        (404, "POST", "/containers/create", r#"{"Image":"i"}"#),
+        (409, "POST", "/volumes/create", r#"{"Name":"v"}"#),
+        (400, "GET", "/events", ""),
+        (500, "GET", "/events", ""),
+        (400, "POST", "/containers/create", r#"{"Image":"i"}"#),
+        (503, "GET", "/images/json", ""),
+    ] {
+        let result = run(&p, method, path, body.as_bytes());
+        assert!(result.starts_with(&format!("HTTP/1.1 {status}")) && !result.contains("foreign-id"), "{result}");
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn reconciliation_recovers_pending_only_and_retires_stale_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let c = "c".repeat(64);
+    let e = "e".repeat(64);
+    let pending = json!({"environment":"guest","pending":["single-use","later"],"containers":[a,b],"execs":{e.clone():a},"started":[e],"volumes":{},"networks":[]});
+    std::fs::write(root.path().join("receipts.json"), pending.to_string()).unwrap();
+    let p = proxy(root.path());
+    let rows = json!([{"Id":a,"Labels":{OWNER:"guest"}},{"Id":c,"Labels":{OWNER:"guest","io.github.nrubinmosin.luna.receipt":"single-use"}},
+        {"Id":"d".repeat(64),"Labels":{OWNER:"guest","io.github.nrubinmosin.luna.receipt":"forged"}}]);
+    let server = fake(
+        root.path(),
+        vec![
+            (200, rows.clone()),
+            (200, rows),
+            (200, json!({"Running":false,"ExitCode":0})),
+            (200, json!({"Id":a,"Config":{"Labels":{OWNER:"guest"}}})),
+            (200, json!({})),
+        ],
+    );
+    let list = run(&p, "GET", "/containers/json", &[]);
+    assert!(list.contains(&c) && !list.contains(&"d".repeat(64)));
+    p.reconcile().unwrap();
+    let state = || serde_json::from_slice::<Value>(&std::fs::read(root.path().join("receipts.json")).unwrap()).unwrap();
+    assert_eq!(state()["containers"], json!([a, c]));
+    assert_eq!(state()["execs"], json!({}));
+    assert_eq!(state()["pending"], json!(["later"]));
+    assert!(run(&p, "DELETE", &format!("/containers/{a}"), &[]).starts_with("HTTP/1.1 200"));
+    for action in ["die", "destroy", "start"] {
+        assert_eq!(
+            p.event_visible(&json!({"Type":"container","Action":action,"Actor":{"ID":a,"Attributes":{OWNER:"guest"}}})),
+            action != "start"
+        );
+    }
+    assert!(p.event_visible(&json!({"Type":"container","Action":"create","Actor":{"ID":b,"Attributes":{OWNER:"guest","io.github.nrubinmosin.luna.receipt":"later"}}})));
+    assert_eq!(state()["containers"], json!([b, c]));
+    assert_eq!(state()["pending"], json!([]));
+    server.join().unwrap();
+}
+
+#[test]
+fn lost_create_reply_leaves_durable_one_shot_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("engine");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let engine = thread::spawn(move || {
+        let mut inspect = BufReader::new(listener.accept().unwrap().0);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(inspect.read_line(&mut head).unwrap(), 0)
+        }
+        crate::wire::reply(inspect.get_mut(), 200, clean_image().1.to_string().as_bytes()).unwrap();
+        drop(inspect);
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut head).unwrap(), 0)
+        }
+        let size = head.lines().find_map(|s| s.strip_prefix("Content-Length: ")).unwrap().parse::<usize>().unwrap();
+        let mut data = vec![0; size];
+        reader.read_exact(&mut data).unwrap();
+        serde_json::from_slice::<Value>(&data).unwrap()["Labels"].clone()
+    });
+    let _ = run(&proxy(root.path()), "POST", "/containers/create", br#"{"Image":"i"}"#);
+    let labels = engine.join().unwrap();
+    let p = proxy(root.path());
+    let event = |key: &str| json!({"Type":"container","Action":"create","Actor":{"ID":key.repeat(64),"Attributes":labels}});
+    std::fs::remove_file(socket).unwrap();
+    let row = |k: &str, image: Value| json!({"Id":k.repeat(64),"Image":image,"Config":{"Labels":labels}});
+    let engine = fake(
+        root.path(),
+        vec![
+            (200, json!([{"Id":"b".repeat(64),"Labels":labels,"ImageID":"other"}])),
+            (200, row("b", json!("other"))),
+            (200, row("a", clean_image().1["Id"].clone())),
+        ],
+    );
+    assert!(!run(&p, "GET", "/containers/json", &[]).contains(&"b".repeat(64)));
+    assert!(!p.event_visible(&event("b")));
+    assert!(p.event_visible(&event("a")));
+    assert!(!p.event_visible(&event("b")));
+    engine.join().unwrap();
+}
+
+#[test]
+fn no_nested_binds_under_writable_roots_or_early_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    std::fs::create_dir(&p.work).unwrap();
+    let mut r = super::proxy::Receipts::default();
+    let create = |bind: &str| parse::<model::Create>(json!({"Image":"i","HostConfig":{"Binds":[bind]}}).to_string().as_bytes()).unwrap();
+    for bind in ["/mnt/host/d/Projects:/a", "/vm/project:/b"] {
+        let mut c = create(bind);
+        assert!(!c.prepare(&p, &r).unwrap().is_empty());
+        c.materialize(&p, &mut r).unwrap();
+    }
+    for bind in ["/host_mnt/D/projects/sub:/a:ro", "/vm/project/sub:/b"] {
+        assert!(create(bind).prepare(&p, &r).is_err());
+    }
+    assert!(create("/vm/project2/sub:/b").prepare(&p, &r).is_ok());
+    assert!(prepare(&p, json!({"Binds":["/vm:/x","/vm/sub:/y"]})).is_err());
+    assert!(prepare(&p, json!({"NetworkMode":"unowned","Binds":["/guest/work/x:/mnt"]})).is_err());
+    assert!(!p.work.join("x").exists())
+}
+
+#[test]
+fn classic_tags_checked_before_build_and_proven_afterwards() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    for option in [
+        "networkmode=host",
+        "extrahosts=x",
+        "isolation=hyperv",
+        "securityopt=x",
+        "ulimits=x",
+        "remote=x",
+        "version=2",
+        "outputs=x",
+        "session=x",
+        "pull=1",
+        "t=*",
+        "dockerfile=../x",
+        "buildargs=%7B%22x%22:1%7D",
+    ] {
+        assert!(run(&p, "POST", &format!("/build?{option}"), b"tar").starts_with("HTTP/1.1 403"), "{option}")
+    }
+    let id = format!("sha256:{}", "a".repeat(64));
+    let image = json!({"Id":id});
+    let missing = (404, json!({}));
+    let server = fake(
+        root.path(),
+        vec![
+            missing.clone(),
+            (200, image.clone()), // second tag foreign
+            missing.clone(),
+            missing.clone(),
+            missing.clone(), // recheck both before POST
+            missing.clone(),
+            (200, json!({"aux":{"ID":id}})),
+            (200, image.clone()),
+            (200, image.clone()),
+            (200, image.clone()),
+            missing,
+            (201, json!({})),
+            (200, image.clone()),
+            (200, image.clone()),
+            (200, image.clone()),
+            (200, json!([])),
+            (200, image.clone()),
+            (200, image),
+        ],
+    );
+    assert!(run(&p, "POST", "/build?t=a&t=b", b"tar").starts_with("HTTP/1.1 403"));
+    assert!(run(&p, "POST", "/build?t=a&t=b", b"tar").contains(&id));
+    let p = proxy(root.path());
+    assert!(run(&p, "POST", "/images/a/tag?repo=alias&tag=dev", &[]).starts_with("HTTP/1.1 201"));
+    assert!(run(&p, "DELETE", "/images/alias:dev", &[]).starts_with("HTTP/1.1 200"));
+    assert!(run(&p, "DELETE", "/images/foreign", &[]).starts_with("HTTP/1.1 404"));
+    assert!(run(&p, "POST", "/images/foreign/tag?repo=alias", &[]).starts_with("HTTP/1.1 404"));
+    let requests = server.join().unwrap();
+    assert!(requests[6].contains("networkmode=guest-net") && requests[6].ends_with("\r\n\r\ntar"));
+    assert!(requests[6].contains("Content-Type: application/x-tar"));
+    assert!(requests[11].contains(&format!("/images/{id}/tag?")));
+    assert!(requests[15].contains("/images/docker.io/library/alias:dev?noprune=1"));
+}
+
+#[test]
+fn pull_is_single_tag_and_image_receipts_are_digest_bound() {
+    use crate::images::Tag;
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let id = format!("sha256:{}", "a".repeat(64));
+    let manifest = format!("sha256:{}", "b".repeat(64));
+    let tag = Tag::parse("test").unwrap();
+    assert_eq!(tag, Tag::parse("index.docker.io/library/test:latest").unwrap());
+    let server = fake(
+        root.path(),
+        vec![
+            (404, json!({})),
+            (200, json!({"status":format!("Digest: {manifest}")})),
+            (200, json!({"Id":id})),
+            (200, json!({"Id":id})),
+            (200, json!({"Id":format!("sha256:{}","b".repeat(64))})),
+        ],
+    );
+    assert!(run(&p, "POST", "/images/create?fromImage=test", &[]).contains(&manifest));
+    let lease = p.images.reserve([tag.clone()].into()).unwrap();
+    assert!(p.images.reserve([tag.clone()].into()).is_err());
+    drop(lease);
+    assert!(p.images.reserve([tag].into()).is_err());
+    let requests = server.join().unwrap();
+    assert!(requests[1].contains("fromImage=docker.io%2Flibrary%2Ftest&tag=latest"));
+}
+
+#[test]
+fn build_load_and_import_do_not_ask_and_load_rechecks_the_destination() {
+    for (route, payload) in [
+        ("/build", b"tar".to_vec()),
+        ("/images/load", crate::archive::fixture(&[("manifest.json", "[]")])),
+        ("/images/create?fromSrc=-", b"tar".to_vec()),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let p = proxy(root.path());
+        let server = fake(root.path(), vec![(200, json!({"stream":"done"}))]);
+        assert!(run(&p, "POST", route, &payload).contains("done"));
+        assert!(server.join().unwrap()[0].starts_with("POST "));
+    }
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let payload = crate::archive::fixture(&[("manifest.json", r#"[{"RepoTags":["local:tag"]}]"#)]);
+    let server = fake(root.path(), vec![(404, json!({})), (404, json!({})), (200, json!({"stream":"loaded"})), clean_image()]);
+    assert!(run(&p, "POST", "/images/load", &payload).contains("unexpected image"));
+    assert_eq!(server.join().unwrap().len(), 4);
+    assert!(!root.path().join("images.json").exists());
+}
+
+#[test]
+fn import_rejects_an_unexpected_destination_after_upload() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let imported = (200, json!({"status":format!("sha256:{}","e".repeat(64))}));
+    let server = fake(root.path(), vec![(404, json!({})), (404, json!({})), imported, clean_image()]);
+    assert!(run(&p, "POST", "/images/create?fromSrc=-&repo=example", b"tar").contains("import destination could not be verified"));
+    assert_eq!(server.join().unwrap().len(), 4);
+    assert!(!root.path().join("images.json").exists());
+}
+
+#[test]
+fn no_receipt_from_a_changed_tag_or_an_unrelated_alias() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let id = format!("sha256:{}", "a".repeat(64));
+    let name = crate::images::Tag::parse("test").unwrap();
+    let other = format!("sha256:{}", "b".repeat(64));
+    let server = fake(
+        root.path(),
+        vec![
+            (404, json!({})),
+            (200, json!({"Id":other})),
+            (404, json!({})),
+            (200, json!({"Id":id})),
+            (200, json!({"Id":id,"RepoTags":["test:latest","another:latest"]})),
+            (200, json!({"Id":id})),
+            (200, json!({"Id":id,"RepoTags":["other:latest"]})),
+        ],
+    );
+    {
+        let lease = p.images.reserve([name.clone()].into()).unwrap();
+        assert!(lease.record(&id).is_err());
+    }
+    assert!(!root.path().join("images.json").exists());
+    p.images.reserve([name].into()).unwrap().record(&id).unwrap();
+    assert!(run(&p, "DELETE", &format!("/images/{id}"), &[]).starts_with("HTTP/1.1 403"));
+    assert!(run(&p, "POST", &format!("/images/{id}/tag?repo=dest"), &[]).starts_with("HTTP/1.1 404"));
+    assert!(server.join().unwrap().iter().all(|r| r.starts_with("GET ")));
+}
+
+#[test]
+fn classic_build_rechecks_tags_before_forwarding() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let engine = fake(root.path(), vec![(404, json!({})), clean_image()]);
+    let reply = run(&p, "POST", "/build?t=app:x", b"tar");
+    assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("foreign image name"));
+    let requests = engine.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r.starts_with("GET /v1.45/images/docker.io/library/app:x/json ")));
+}
+
+#[test]
+fn native_platform_only_and_classic_intermediates_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let version = (200, json!({"Arch":"amd64","Os":"linux"}));
+    let server = fake(root.path(), vec![version.clone(), version.clone(), version, (200, json!({"stream":"done"}))]);
+    for (path, body) in
+        [("/build?platform=linux%2Farm64", &b"tar"[..]), ("/images/create?fromImage=test&platform=windows%2Famd64", &[][..])]
+    {
+        assert!(run(&p, "POST", path, body).contains("non-native image platform"));
+    }
+    let route = "/build?platform=linux%2Famd64&q=1&rm=0&forcerm=false";
+    assert!(run(&p, "POST", route, b"tar").contains("done"));
+    let req = &server.join().unwrap()[3];
+    for key in ["q=1", "rm=1", "forcerm=1", "platform=linux%2Famd64"] {
+        assert!(req.contains(key))
+    }
+    assert!(!req.contains("rm=0"));
+}
+
+#[test]
+fn foreign_load_tag_and_inherited_luna_labels_refused_before_post() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let mut image = clean_image();
+    image.1["Config"]["Labels"] = json!({"IO.github.nrubinmosin.luna.receipt":"x"});
+    let server = fake(root.path(), vec![(404, json!({})), image.clone(), image]);
+    let data = crate::archive::fixture(&[("manifest.json", r#"[{"RepoTags":["a","foreign"]}]"#)]);
+    assert!(run(&p, "POST", "/images/load", &data).contains("foreign image name"));
+    assert!(run(&p, "POST", "/containers/create", br#"{"Image":"i"}"#).contains("reserved image label"));
+    assert!(server.join().unwrap().iter().all(|r| r.starts_with("GET ")));
+}
+
+#[test]
+fn short_image_id_requires_all_digest_repositories_to_be_owned() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let id = format!("sha256:{}", "a".repeat(64));
+    let image = |repo: &str| (200, json!({"Id":id,"RepoTags":["test:tag"],"RepoDigests":[format!("{repo}@{id}")]}));
+    let server = fake(root.path(), vec![(404, json!({})), image("test"), image("foreign"), image("test"), image("test"), (200, json!([]))]);
+    p.images.reserve([crate::images::Tag::parse("test:tag").unwrap()].into()).unwrap().record(&id).unwrap();
+    let path = "/images/aaaaaaaaaaaa";
+    assert!(run(&p, "DELETE", path, &[]).contains("unowned image digest"));
+    assert!(run(&p, "DELETE", path, &[]).starts_with("HTTP/1.1 200"));
+    assert!(server.join().unwrap()[5].starts_with(&format!("DELETE /v1.45/images/{id}?noprune=1 ")));
+}
+
+#[test]
+fn incomplete_pull_does_not_inspect_or_record() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let server = fake(root.path(), vec![(404, json!({})), (200, json!({"status":"Pulling layer"}))]);
+    assert!(run(&p, "POST", "/images/create?fromImage=test", &[]).contains("Pulling layer"));
+    assert_eq!(server.join().unwrap().len(), 2);
+    assert!(!root.path().join("images.json").exists());
+}
+
+#[test]
+fn original_name_is_preserved_and_tag_race_discards_only_created_id() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let key = "c".repeat(64);
+    let server = fake(
+        root.path(),
+        vec![
+            (200, json!({"Id":clean_image().1["Id"],"Config":null})),
+            (201, json!({"Id":key})),
+            (200, json!({"Id":key,"Image":format!("sha256:{}","a".repeat(64))})),
+            (204, Value::Null),
+        ],
+    );
+    let result = run(&p, "POST", "/containers/create?name=workload", br#"{"Image":"image:latest"}"#);
+    assert!(result.contains("container image changed during creation"), "{result}");
+    let requests = server.join().unwrap();
+    assert!(requests[1].contains(r#""Image":"image:latest""#));
+    assert!(requests[2].starts_with(&format!("GET /v1.45/containers/{key}/json ")));
+    assert!(requests[3].starts_with(&format!("DELETE /v1.45/containers/{key}?force=1&v=1 ")));
+    let state: Value = serde_json::from_slice(&std::fs::read(root.path().join("receipts.json")).unwrap()).unwrap();
+    assert_eq!(state["pending"], json!([]));
+    assert_eq!(state["pending_images"], json!({}));
+    assert_eq!(state["containers"], json!([]));
+}
+
+#[test]
+fn platform_normalization_keeps_only_native_variants() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let version = |arch: &str| (200, json!({"Os":"linux","Arch":arch}));
+    let missing = (404, json!({}));
+    let pull = (200, json!({"error":"missing"}));
+    let server = fake(
+        root.path(),
+        vec![
+            missing.clone(),
+            pull.clone(),
+            version("arm64"),
+            missing.clone(),
+            pull.clone(),
+            version("arm"),
+            (200, json!({"Architecture":"armv7l"})),
+            missing,
+            pull,
+            version("arm"),
+            version("arm"),
+            (200, json!({"Architecture":"armv6l"})),
+        ],
+    );
+    for platform in ["", "Linux/ARM64/V8", "linux/arm/v7"] {
+        assert!(run(&p, "POST", &format!("/images/create?fromImage=app&platform={platform}"), &[]).contains("missing"));
+    }
+    assert!(run(&p, "POST", "/build?platform=linux/arm/v6", b"tar").contains("non-native"));
+    assert!(run(&p, "POST", "/build?platform=linux/arm/v7", b"tar").contains("non-native"));
+    let requests = server.join().unwrap();
+    assert!(!requests[1].contains("platform="));
+    assert!(requests[4].contains("platform=linux%2Farm64%2Fv8"));
+    assert!(requests[8].contains("platform=linux%2Farm%2Fv7"));
+}
+
+#[test]
+fn no_subpath_into_management_data_while_work_is_shared() {
+    let root = tempfile::tempdir().unwrap();
+    let mut p = proxy(root.path());
+    p.config.work_volume = None;
+    for source in ["/guest/work", "/guest/work/project"] {
+        let value = json!({"Image":"alpine","HostConfig":{"Binds":[format!("{source}:/app")]}});
+        assert!(run(&p, "POST", "/containers/create", &serde_json::to_vec(&value).unwrap()).contains("isolated work volume"));
+    }
+}
+
+#[test]
+fn docker_py_early_reply_and_canonical_retry() {
+    for different in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let p = proxy(root.path());
+        let body = r#"{"Image":"i","HostConfig":{"Privileged":true,"NetworkMode":"none"}}"#;
+        let engine =
+            (!different).then(|| fake(root.path(), vec![clean_image(), (201, json!({"Id":"c".repeat(64)})), created(&"c".repeat(64))]));
+        thread::scope(|s| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let (controller, peer) = UnixStream::pair().unwrap();
+            let mut reader = BufReader::new(controller);
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            let control = &p.control;
+            s.spawn(move || control.serve(peer, uid).unwrap());
+            s.spawn(|| exchange(server, &p));
+            write!(client,"POST /v1.45/containers/create?name=workload&platform=linux%2Famd64 HTTP/1.1\r\nHost: local\r\nUser-Agent: docker-sdk-python/7.1.0\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+            let mut send = |command: Value| {
+                writeln!(reader.get_mut(), "{}", json!({"version":1,"command":command})).unwrap();
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            };
+            let start = std::time::Instant::now();
+            let id = loop {
+                let r = send(json!({"op":"list"}));
+                if r["held"]["waiting"] == true {
+                    break r["held"]["id"].clone();
+                }
+                assert!(start.elapsed().as_secs() < 3);
+                thread::sleep(std::time::Duration::from_millis(5));
+            };
+            p.control.advance(46);
+            client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            assert!(reply.contains("waiting for operator approval in the Luna window; retry the same command after they approve"));
+            assert_eq!(send(json!({"op":"list"}))["held"]["waiting"], false);
+            assert_eq!(send(json!({"op":"approve","id":id}))["accepted"], true);
+            let retry = r#" { "HostConfig":{"NetworkMode":"none","Privileged":true}, "Image":"i" } "#;
+            let retry = if different { retry.replace("\"i\"", "\"j\"") } else { retry.to_owned() };
+            let reply = run(&p, "POST", "/containers/create?platform=linux%2Famd64&name=workload", retry.as_bytes());
+            assert_eq!(reply.starts_with("HTTP/1.1 201"), !different, "{reply}");
+            assert_eq!(!send(json!({"op":"list"}))["held"].is_null(), different);
+            drop(reader);
+        });
+        if let Some(engine) = engine {
+            assert_eq!(engine.join().unwrap().len(), 3);
+        }
+    }
+}

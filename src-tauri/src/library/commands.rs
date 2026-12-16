@@ -12,6 +12,9 @@ pub fn library_overview() -> Result<Overview, String> {
 /// Lays the library out: everything that needs no asking.
 pub fn library_sync(confirmation: Option<String>) -> Result<Overview, String> {
     let _guard = lock()?;
+    if confirmation.is_some() && crate::core_volume::root().is_some() {
+        return Err("Confirm guest inventory on This PC.".into());
+    }
     overview_confirming(true, confirmation.as_deref().map(Confirmation::Token))
 }
 

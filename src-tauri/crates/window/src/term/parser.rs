@@ -30,10 +30,10 @@
 
 use super::colors::TermPalette;
 use crate::dto::{BacklogPart, MAX_REATTACHES};
-use crate::host::OutputSink;
+use crate::host::{OutputCharge, OutputSink};
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::test::TermSize;
@@ -202,13 +202,14 @@ pub fn valid_parts(parts: &[BacklogPart], end: u64, text: &str) -> bool {
 enum Job {
     /// Output, parsed with the program's queries answered; its bytes count
     /// against `OUTPUT_MAX` until parsed.
-    Live(Vec<u8>, Option<u64>),
+    Live(Vec<u8>, Option<u64>, Option<OutputCharge>),
     Replay(Replay),
     Boundary,
     /// Output from before (a backlog) or the pane's own notices: parsed with
     /// no query answered, after any synchronized update the live output left
     /// open is drawn, and with one it leaves open drawn too, still quiet.
     Quiet(Vec<u8>),
+    NoticeIfVisible(&'static str, &'static str),
     /// Runs on the parser thread after everything before it, for the pane, a
     /// test or the bench to know where the parse is.
     Mark(Box<dyn FnOnce() + Send>),
@@ -216,6 +217,8 @@ enum Job {
 
 /// The pane's end of its parser.
 pub struct Parser {
+    #[cfg(luna_test)]
+    pub(super) signin: super::probe::Source,
     pub term: Shared,
     /// Once the history reaches its cap, the oldest surviving row may be a
     /// continuation even when the history is shorter after a resize.
@@ -264,6 +267,7 @@ struct SinkState {
 /// A chunk of output held, and where its text starts in the session's, if
 /// the core said.
 struct Held {
+    charge: Option<OutputCharge>,
     data: Vec<u8>,
     offset: Option<u64>,
 }
@@ -296,6 +300,24 @@ impl OutputSink for Sink {
     }
 
     fn bytes_at(&self, data: &[u8], offset: Option<u64>, relay: Option<u64>) -> bool {
+        self.metered(data, offset, relay, None)
+    }
+
+    fn dropped(&self, bytes: usize, offset: Option<u64>, relay: Option<u64>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.relay == relay && state.jobs.is_some() {
+            state.next = offset.and_then(|at| at.checked_add(bytes as u64));
+            // Other panes may have filled the target's allowance while
+            // this parser sleeps. Wake it once for the drop notice.
+            if self.budget.output_dropped.fetch_add(bytes, Ordering::AcqRel) == 0
+                && let Some(jobs) = &state.jobs
+            {
+                let _ = jobs.send(Job::Mark(Box::new(|| {})));
+            }
+        }
+    }
+
+    fn metered(&self, data: &[u8], offset: Option<u64>, relay: Option<u64>, charge: Option<OutputCharge>) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(jobs) = s.jobs.clone() else { return false };
         if s.relay != relay || data.is_empty() {
@@ -317,7 +339,7 @@ impl OutputSink for Sink {
             return true;
         }
         if let Some(held) = s.held.as_mut() {
-            held.push(Held { data: data.to_vec(), offset });
+            held.push(Held { charge, data: data.to_vec(), offset });
             return true;
         }
         let from = match (s.end, offset) {
@@ -348,7 +370,7 @@ impl OutputSink for Sink {
                 }
             },
         };
-        jobs.send(Job::Live(data[from..].to_vec(), relay)).is_ok()
+        jobs.send(Job::Live(data[from..].to_vec(), relay, charge)).is_ok()
     }
 }
 
@@ -367,7 +389,11 @@ impl Parser {
         let woken = Arc::new(AtomicBool::new(false));
         let state = SinkState { jobs: Some(jobs.clone()), held: None, end: None, round: 0, next: None, relay: None };
         let sink = Arc::new(Sink { state: Mutex::new(state), budget: budget.clone(), tx });
+        #[cfg(luna_test)]
+        let signin = super::probe::Source::default();
         let thread = Thread {
+            #[cfg(luna_test)]
+            signin: signin.clone(),
             term: term.clone(),
             history_truncated: history_truncated.clone(),
             listener,
@@ -379,7 +405,20 @@ impl Parser {
         if let Err(e) = spawned {
             log::error!("the terminal's parser did not start: {e}");
         }
-        (Parser { term, history_truncated, jobs, sink, budget, woken, on_parsed }, rx)
+        (
+            Parser {
+                #[cfg(luna_test)]
+                signin,
+                term,
+                history_truncated,
+                jobs,
+                sink,
+                budget,
+                woken,
+                on_parsed,
+            },
+            rx,
+        )
     }
 
     /// The bench's probe, told of every parse from now on.
@@ -434,12 +473,12 @@ impl Parser {
         let pieces = held.len();
         let total: usize = held.iter().map(|h| h.data.len()).sum();
         let (mut kept, mut dropped, mut boundary) = (Vec::new(), 0, Some(end));
-        for Held { mut data, offset } in held {
+        for Held { mut data, offset, charge } in held {
             match (boundary, offset) {
-                (None, _) => kept.push(data),
+                (None, _) => kept.push((data, charge)),
                 (Some(_), None) => {
                     boundary = None;
-                    kept.push(data);
+                    kept.push((data, charge));
                 }
                 (Some(end), Some(at)) => match cut(end, at, data.len()) {
                     Cut::Before => dropped += data.len(),
@@ -447,7 +486,7 @@ impl Parser {
                         boundary = None;
                         dropped += i;
                         data.drain(..i);
-                        kept.push(data);
+                        kept.push((data, charge));
                     }
                     Cut::Gap => {
                         Budget::release(&self.budget.output, total);
@@ -468,10 +507,10 @@ impl Parser {
         if !live.is_empty() {
             self.budget.output.fetch_add(live.len(), Ordering::AcqRel);
             self.budget.pieces.fetch_add(1, Ordering::AcqRel);
-            let _ = self.jobs.send(Job::Live(live, s.relay));
+            let _ = self.jobs.send(Job::Live(live, s.relay, None));
         }
-        for chunk in kept {
-            let _ = self.jobs.send(Job::Live(chunk, s.relay));
+        for (chunk, charge) in kept {
+            let _ = self.jobs.send(Job::Live(chunk, s.relay, charge));
         }
         true
     }
@@ -499,7 +538,7 @@ impl Parser {
         }
         if keep_held {
             for chunk in held {
-                let _ = self.jobs.send(Job::Live(chunk.data, s.relay));
+                let _ = self.jobs.send(Job::Live(chunk.data, s.relay, chunk.charge));
             }
         } else {
             Budget::release(&self.budget.output, held.iter().map(|h| h.data.len()).sum());
@@ -522,12 +561,17 @@ impl Parser {
         let _ = self.jobs.send(Job::Quiet(text.as_bytes().to_vec()));
     }
 
+    /// Check here in the queue so even the last output before exit has been parsed.
+    pub fn notice_if_visible(&self, message: &'static str, notice: &'static str) {
+        let _ = self.jobs.send(Job::NoticeIfVisible(message, notice));
+    }
+
     /// Output as if the session had written it (tests).
     #[cfg(test)]
     pub fn feed(&self, bytes: &[u8]) {
         self.budget.output.fetch_add(bytes.len(), Ordering::AcqRel);
         self.budget.pieces.fetch_add(1, Ordering::AcqRel);
-        let _ = self.jobs.send(Job::Live(bytes.to_vec(), None));
+        let _ = self.jobs.send(Job::Live(bytes.to_vec(), None, None));
     }
 
     /// Calls `f` on the parser thread once everything sent before is parsed.
@@ -559,6 +603,8 @@ impl Drop for Parser {
 
 /// The parser thread's own.
 struct Thread {
+    #[cfg(luna_test)]
+    signin: super::probe::Source,
     listener: Listener,
     term: Shared,
     history_truncated: Arc<AtomicBool>,
@@ -597,8 +643,15 @@ impl Thread {
                     },
                 },
             };
+            #[cfg(luna_test)]
+            match &job {
+                Job::Boundary => self.signin.replace(&[]),
+                Job::Replay(replay) => self.signin.replace(&replay.backlog),
+                Job::Live(bytes, ..) => self.signin.append(bytes),
+                _ => {}
+            }
             let woke = match job {
-                Job::Live(b, relay) => {
+                Job::Live(b, relay, _charge) => {
                     Budget::release(&self.listener.budget.output, b.len());
                     Budget::release(&self.listener.budget.pieces, 1);
                     self.listener.relay.store(relay.unwrap_or(0), Ordering::Release);
@@ -611,6 +664,15 @@ impl Thread {
                     true
                 }
                 Job::Quiet(b) => self.quiet(&mut parser, &mut osc, &b),
+                Job::NoticeIfVisible(message, notice) => {
+                    self.end_sync(&mut parser);
+                    let visible = {
+                        let term = self.term.lock();
+                        let end = Point::new(term.bottommost_line(), term.last_column());
+                        term.bounds_to_string(Point::new(Line(0), Column(0)), end).contains(message)
+                    };
+                    !visible || self.quiet(&mut parser, &mut osc, notice.as_bytes())
+                }
                 Job::Replay(replay) => {
                     self.end_sync_as(&mut parser, true);
                     parser = Processor::new();
@@ -810,7 +872,7 @@ fn advance(parser: &mut Processor, term: &mut Term<Listener>, bytes: &[u8]) {
 /// could make one as long as it liked. Kept across chunks; the terminator
 /// always goes through, so the sequence still ends where it did.
 #[derive(Default)]
-struct OscCap {
+pub(super) struct OscCap {
     state: OscState,
 }
 
@@ -824,7 +886,7 @@ enum OscState {
 }
 
 impl OscCap {
-    fn cap<'a>(&mut self, input: &'a [u8]) -> Cow<'a, [u8]> {
+    pub(super) fn cap<'a>(&mut self, input: &'a [u8]) -> Cow<'a, [u8]> {
         let mut out: Option<Vec<u8>> = None;
         for (i, &b) in input.iter().enumerate() {
             let keep = self.step(b);
@@ -883,6 +945,32 @@ pub fn answer_color(palette: &TermPalette, term: &Shared, index: usize) -> alacr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_drop_counts_only_on_the_receiving_pane_and_connection() {
+        let (parser, _messages) = Parser::start(80, 24);
+        parser.hold_at(Some(2));
+        parser.sink().dropped(8192, Some(0), Some(1));
+        parser.sink().dropped(1024, Some(0), Some(2));
+        parser.settle();
+        let term = parser.term.lock();
+        let end = Point::new(term.bottommost_line(), term.last_column());
+        let shown = term.bounds_to_string(Point::new(Line(0), Column(0)), end);
+        assert!(shown.contains("dropped 1 KB of output"), "{shown}");
+        assert!(!shown.contains("dropped 8 KB"));
+    }
+
+    #[test]
+    fn held_output_keeps_its_link_charge_until_alignment_and_parsing() {
+        let (parser, _messages) = Parser::start(80, 24);
+        let budget = crate::OutputBudget::default();
+        parser.hold_at(Some(1));
+        assert!(parser.sink().metered(b"ab", Some(0), Some(1), budget.reserve(2)));
+        assert!(budget.reserve(crate::OutputBudget::BYTES).is_none());
+        assert!(parser.attach_at(None, Vec::new(), 1));
+        parser.settle();
+        assert!(budget.reserve(crate::OutputBudget::BYTES).is_some());
+    }
 
     #[test]
     fn replay_cuts_at_the_source_size_before_reflowing_history_into_the_latest_size() {

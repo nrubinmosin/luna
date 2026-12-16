@@ -17,9 +17,9 @@
 //! desktop shell's ordinary token, and where there is none starts no core.
 
 mod guest;
-mod transport;
+pub(crate) mod transport;
 mod v1;
-pub(crate) use guest::{GuestLink, GUEST_PREPARE};
+pub(crate) use guest::{Attachment, GuestLink};
 
 use crate::backlog::Backlog;
 use crate::corecmd;
@@ -91,16 +91,19 @@ type Close = Box<dyn FnOnce() + Send>;
 /// writer has caught up with all of them, so the frames that do go out keep
 /// the order they were handed over in with no gap between them.
 struct Conn {
+    target: luna_window::identity::Target,
+    incarnation: Option<String>,
     serial: u64,
     out: std::sync::mpsc::SyncSender<Vec<u8>>,
     backlog: Arc<Backlog>,
     /// Bytes past which frames are refused (`OUT_MAX`).
     max: usize,
-    pending: Mutex<Option<HashMap<u64, Sender<Result<Value, String>>>>>,
+    pending: Mutex<Option<HashMap<luna_window::identity::Qualified<u64>, Sender<Result<Value, String>>>>>,
     /// The core at its other end, as its hello said: what an update's stop
     /// answers with and its install is held to (`stop_all_sessions`,
     /// `hold_for_install`).
     core: Option<CoreId>,
+    same_release: bool,
     close: Mutex<Option<Close>>,
 }
 
@@ -111,12 +114,29 @@ const OUT_MAX: usize = 8 * 1024 * 1024;
 
 impl Conn {
     /// A connection to `core` writing to `stream` from a thread of its own.
+    #[cfg(test)]
     fn over(stream: impl Write + Send + 'static, core: Option<CoreId>) -> Arc<Conn> {
         Self::over_bounded(stream, OUT_MAX, core)
     }
 
     /// `over`, refusing past `max` bytes waiting.
+    #[cfg(test)]
     fn over_bounded(stream: impl Write + Send + 'static, max: usize, core: Option<CoreId>) -> Arc<Conn> {
+        Self::on_target(stream, max, core, Default::default(), None, false)
+    }
+
+    fn key(&self, id: u64) -> luna_window::identity::Qualified<u64> {
+        luna_window::identity::Qualified(self.target.clone(), id)
+    }
+
+    fn on_target(
+        stream: impl Write + Send + 'static,
+        max: usize,
+        core: Option<CoreId>,
+        target: luna_window::identity::Target,
+        incarnation: Option<String>,
+        same_release: bool,
+    ) -> Arc<Conn> {
         static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
         Arc::new_cyclic(|conn| {
             let (out, frames) = std::sync::mpsc::sync_channel(1024);
@@ -129,12 +149,15 @@ impl Conn {
                 crate::log::error("core", &format!("cannot start the connection's writer: {e}"));
             }
             Conn {
+                target,
+                incarnation,
                 serial: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
                 out,
                 backlog,
                 pending: Mutex::new(Some(HashMap::new())),
                 max,
                 core,
+                same_release,
                 close: Mutex::new(None),
             }
         })
@@ -218,26 +241,32 @@ static RESTARTING: AtomicBool = AtomicBool::new(false);
 /// a core that let the window go (`rejoin`) checks there that no restart has
 /// begun since, and a restart's own link waits for it to be done.
 static TAKING: Mutex<()> = Mutex::new(());
-static NATIVE_ENABLED: AtomicBool = AtomicBool::new(true);
-static NATIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ATTACHING: Mutex<()> = Mutex::new(());
 
 thread_local! {
-    static REQUESTED_NATIVE_EPOCH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static REQUESTED_CONNECTION: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
 }
 
+pub(crate) fn native_binding() -> luna_window::identity::Binding {
+    let current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = current.as_ref().filter(|c| !c.ended());
+    luna_window::identity::Binding {
+        target: Default::default(),
+        generation: 0,
+        coordinator: None,
+        revision: conn.map(|c| c.serial),
+        incarnation: conn.and_then(|c| c.incarnation.clone()),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn native_connection() -> Option<u64> {
     CURRENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| c.serial)
 }
 
-pub(crate) fn for_native_attachment<T>(
-    epoch: u64,
-    connection: Option<Option<u64>>,
-    call: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
+pub(crate) fn for_native_attachment<T>(connection: Option<Option<u64>>, call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let old = REQUESTED_CONNECTION.replace(connection);
-    let result = for_native(epoch, call);
+    let result = call();
     REQUESTED_CONNECTION.set(old);
     result
 }
@@ -250,52 +279,24 @@ fn check_connection(conn: Option<&Conn>) -> Result<(), String> {
     }
 }
 
-pub(crate) fn native_epoch() -> u64 {
-    NATIVE_EPOCH.load(Ordering::Acquire)
+/// The native UI link alone carries coordinator operations.
+pub(crate) fn coordinate(op: crate::environments::coordinator::Operation) -> Result<Value, String> {
+    use crate::environments::coordinator::{Operation, COMMAND};
+    let conn = current_by(std::time::Instant::now() + LINK_WAIT)?;
+    check_connection(Some(&conn))?;
+    if !conn.same_release {
+        return Err("Docker environments need this version of the native core. Finish your sessions, quit Luna and reopen it.".into());
+    }
+    let cancel = matches!(op, Operation::Cancel { .. });
+    let args = serde_json::to_value(op).map_err(|e| e.to_string())?;
+    // Cancel names a single-use target reservation. A late reply is
+    // forgotten without disconnecting the other users of this link.
+    let asked = submit_native(&conn, COMMAND.into(), args)?;
+    answer_to(&conn, asked, cancel.then_some(Duration::from_secs(2)))
 }
 
-pub(crate) fn native_current(epoch: u64) -> bool {
-    NATIVE_ENABLED.load(Ordering::Acquire) && native_epoch() == epoch
-}
-
-pub(crate) fn for_native<T>(epoch: u64, call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    if !native_current(epoch) {
-        return Err("the core target changed".into());
-    }
-    let old = REQUESTED_NATIVE_EPOCH.replace(Some(epoch));
-    let answer = call();
-    REQUESTED_NATIVE_EPOCH.set(old);
-    if native_current(epoch) {
-        answer
-    } else {
-        Err("the core target changed".into())
-    }
-}
-
-/// Called only under ATTACHING, before a guest transport is opened.
-pub(crate) fn detach_native() -> Result<(), String> {
-    let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
-    let held = HELD.try_lock().map_err(|_| "Finish the app installation before switching")?;
-    if held.is_some() || RESTARTING.load(Ordering::SeqCst) {
-        return Err("Finish the core restart or app installation before switching".into());
-    }
-    NATIVE_ENABLED.store(false, Ordering::Release);
-    NATIVE_EPOCH.fetch_add(1, Ordering::AcqRel);
-    GENERATION.fetch_add(1, Ordering::SeqCst);
-    let conn = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(conn) = conn {
-        conn.close();
-    }
-    // On the next selection of This PC, calls may arrive before the new
-    // connector thread acquires ATTACHING. They should wait for it.
-    let mut state = link().lock().unwrap_or_else(|e| e.into_inner());
-    *state = LinkState { state: "starting", revision: state.revision + 1, ..Default::default() };
-    Ok(())
-}
-
-pub(crate) fn resume_native() {
-    NATIVE_ENABLED.store(true, Ordering::Release);
-    start();
+fn same_release(core: &Welcome) -> bool {
+    core.fingerprint == env!("LUNA_CORE_FP") && core.version == env!("CARGO_PKG_VERSION")
 }
 
 fn link() -> &'static Mutex<LinkState> {
@@ -313,21 +314,17 @@ fn set(mut state: LinkState) -> u64 {
         *link = state.clone();
         state.revision
     };
-    crate::native::native_core_event(revision, None, luna_window::event::CORE_STATE, serde_json::to_value(state).unwrap_or_default());
+    crate::native::native_state(revision, serde_json::to_value(state).unwrap_or_default());
     revision
 }
 
 /// From setup, off the main thread: starting a core takes a moment.
 pub fn start() {
-    let epoch = native_epoch();
-    std::thread::spawn(move || connect(epoch));
+    std::thread::spawn(connect);
 }
 
-fn connect(epoch: u64) {
+fn connect() {
     let attaching = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
-    if !native_current(epoch) {
-        return;
-    }
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     set(LinkState { state: "starting", ..Default::default() });
     let attached = attach();
@@ -343,7 +340,14 @@ fn connect(epoch: u64) {
                     set(LinkState { state: "down", core: None, error: Some("cannot use the connection".into()), ..Default::default() });
                     return;
                 };
-                let conn = Conn::over(writer, Some(identity(&core)));
+                let conn = Conn::on_target(
+                    writer,
+                    OUT_MAX,
+                    Some(identity(&core)),
+                    Default::default(),
+                    core.incarnation.clone(),
+                    same_release(&core),
+                );
                 *conn.close.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || closer.shutdown()));
                 // A restart has taken over from here, or is stopping this core
                 // to start the next: no core for this connection to stand for.
@@ -379,7 +383,8 @@ fn connect(epoch: u64) {
                     link = rejoin(generation);
                     continue;
                 };
-                hold(stream, conn, up);
+                let reader = crate::native::native_reader(conn.serial);
+                hold(stream, conn, up, reader);
                 {
                     let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
                     if GENERATION.load(Ordering::SeqCst) != generation || RESTARTING.load(Ordering::SeqCst) {
@@ -439,7 +444,7 @@ fn make_current(conn: &Arc<Conn>, rejoined: bool) -> bool {
 /// and each reattaches from the scrollback (core.store.ts).
 fn rejoin(generation: u64) -> Option<(Stream, Welcome)> {
     let _attaching = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
-    if !NATIVE_ENABLED.load(Ordering::Acquire) || GENERATION.load(Ordering::Acquire) != generation {
+    if GENERATION.load(Ordering::Acquire) != generation {
         return None;
     }
     let Found::Current(found) = discover().filter(Found::running)? else { return None };
@@ -458,19 +463,23 @@ fn rejoin(generation: u64) -> Option<(Stream, Welcome)> {
 /// `up` is the link revision of the `up` that began this connection: the
 /// power rule's states carry it (`status::event::stamp`), so the window can
 /// tell a late state of a core since replaced from the new core's.
-fn hold(mut stream: Stream, conn: Arc<Conn>, up: u64) {
+fn hold(mut stream: impl Read, conn: Arc<Conn>, up: u64, reader: Option<(luna_window::Mailbox, luna_window::identity::Binding)>) {
     while let Ok((kind, payload)) = ipc::read_frame(&mut stream) {
         match kind {
             ipc::EVENT => {
+                let Some(reader) = &reader else { continue };
                 if let Ok(mut ev) = serde_json::from_slice::<Event>(&payload) {
                     luna_window::status::event::stamp(&ev.event, &mut ev.payload, up);
-                    crate::native::native_core_event(up, Some(conn.serial), &ev.event, ev.payload);
+                    if !crate::native::native_event(reader, up, &ev.event, ev.payload, payload.len()) {
+                        conn.close();
+                        break;
+                    }
                 }
             }
             ipc::RES => {
                 let Ok(res) = serde_json::from_slice::<Res>(&payload) else { continue };
                 let mut pending = conn.pending.lock().unwrap_or_else(|e| e.into_inner());
-                let waiting = pending.as_mut().and_then(|p| p.remove(&res.id));
+                let waiting = pending.as_mut().and_then(|p| p.remove(&conn.key(res.id)));
                 drop(pending);
                 if let Some(tx) = waiting {
                     let _ = tx.send(match res.err {
@@ -481,6 +490,9 @@ fn hold(mut stream: Stream, conn: Arc<Conn>, up: u64) {
             }
             _ => {}
         }
+    }
+    if let Some((inbox, origin)) = reader {
+        inbox.retire(&origin);
     }
     // Whoever is still waiting hears it now rather than never.
     let waiting = conn.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -538,6 +550,9 @@ fn verdict(core: &Welcome, elevated: bool, v1: bool) -> Verdict {
     if !v1 && core.fingerprint == env!("LUNA_CORE_FP") {
         return Verdict::Attach;
     }
+    if core.environment_work {
+        return Verdict::Foreign;
+    }
     if core.sessions == 0 {
         return Verdict::Replace;
     }
@@ -589,33 +604,47 @@ fn attach() -> Result<Attached, String> {
         crate::elevation::Launch::Refused(r) => return Ok(Attached::Elevated { core: None, why: r.message() }),
         how => how,
     };
-    let before = discover().map(|d| d.pid());
-    match launch(&how) {
-        // Not a core that stopped: a restart would only fail the same way.
-        Err(e) if how != crate::elevation::Launch::Directly => {
-            let why = format!("{} Starting its core with this desktop's ordinary rights failed: {e}", crate::elevation::ADMIN);
-            return Ok(Attached::Elevated { core: None, why });
-        }
-        started => started?,
-    }
+    let mut before = discover().map(|d| d.pid());
     let deadline = std::time::Instant::now() + START_WAIT;
+    let mut launch_needed = true;
     while std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-        // The one just started speaks this protocol; a protocol-1 core that
-        // some older window started meanwhile is not it.
-        let Some(Found::Current(found)) = discover().filter(|d| Some(d.pid()) != before) else { continue };
-        let (stream, core) = hello(&found, "ui").map_err(|e| format!("the new core does not answer: {e}"))?;
-        // Started elevated after all: it runs nothing, and is not left to idle.
-        if let Some(why) = core.refused.clone() {
-            stop(stream, found.pid);
-            return Ok(Attached::Elevated { core: None, why });
+        if launch_needed {
+            match launch(&how) {
+                Err(e) if how != crate::elevation::Launch::Directly => {
+                    let why = format!("{} Starting its core with this desktop's ordinary rights failed: {e}", crate::elevation::ADMIN);
+                    return Ok(Attached::Elevated { core: None, why });
+                }
+                started => started?,
+            }
+            launch_needed = false;
         }
-        return Ok(Attached::Ours(stream, core));
+        std::thread::sleep(Duration::from_millis(100));
+        // Another window may have won the singleton race with a different
+        // build. Discovery changing does not prove which process started.
+        let Some(found @ Found::Current(_)) = discover().filter(|d| Some(d.pid()) != before) else { continue };
+        let elevated = counts_as_elevated(crate::elevation::process_elevated(found.pid()));
+        if let Some(attached) = after_launch(&found, elevated)? {
+            return Ok(attached);
+        }
+        before = Some(found.pid());
+        launch_needed = true;
     }
     if silent_elevated.is_some_and(|d| d.running()) {
         return Ok(Attached::Elevated { core: None, why: ELEVATED_STUCK.into() });
     }
     Err(format!("no core came up within {}s", START_WAIT.as_secs()))
+}
+
+/// Only an idle, incompatible core that was actually stopped needs
+/// another launch. Keep the original deadline across competing starts.
+fn after_launch(found: &Found, elevated: bool) -> Result<Option<Attached>, String> {
+    match meet(found, elevated) {
+        Met::Ours(stream, core) => Ok(Some(Attached::Ours(stream, core))),
+        Met::Done(attached) => Ok(Some(attached)),
+        Met::Replaced if elevated => Ok(Some(Attached::Elevated { core: None, why: crate::elevation::ADMIN.into() })),
+        Met::Replaced => Ok(None),
+        Met::Silent => Err("the new core does not answer or failed its identity check".into()),
+    }
 }
 
 /// What came of meeting the core a `core.json` names.
@@ -750,6 +779,10 @@ pub(crate) fn hello(found: &Discovery, role: &str) -> io::Result<(Stream, Welcom
         (Some(ok), None) => serde_json::from_value(ok)?,
         (_, err) => return Err(io::Error::other(err.unwrap_or_else(|| "refused".into()))),
     };
+    // Older builds can still be counted and stopped before replacement.
+    if found.incarnation != core.incarnation || (core.fingerprint == env!("LUNA_CORE_FP") && !core.has_incarnation()) {
+        return Err(io::Error::other("the core incarnation did not match discovery"));
+    }
     stream.set_read_timeout(None)?;
     Ok((stream, core))
 }
@@ -763,6 +796,13 @@ pub(crate) fn hello(found: &Discovery, role: &str) -> io::Result<(Stream, Welcom
 /// it went: one held for an update refuses (coreproc.rs `requests`).
 fn stop<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid: u32) -> bool {
     stop_as(stream, pid, Value::Null)
+}
+
+/// Only an explicit user stop may proceed without guest observations.
+/// Automatic replacement, including an older window's plain stop,
+/// must still ask the native core to confirm its guests are idle.
+fn quit<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid: u32) -> bool {
+    stop_as(stream, pid, serde_json::json!({"quit":true}))
 }
 
 /// `stop`, but only if the core still holds nothing but what helpers' turns
@@ -781,9 +821,91 @@ fn stop_if_left_only<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid
 /// to `pty::REMOVAL_WAIT` (coreproc.rs `see_removals_out`), and is waited
 /// for as long: killed at `STOP_WAIT`, it would take the removal with it, half
 /// done. It says so as it answers, and again as it begins to wait.
-fn stop_as<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid: u32, args: Value) -> bool {
-    let _ = ipc::send(&mut stream, ipc::REQ, &Req { id: 2, cmd: "shutdown".into(), args });
-    let mut deadline = std::time::Instant::now() + STOP_WAIT;
+fn stop_as<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid: u32, args: Value) -> bool {
+    let mut stream = stream;
+    if ipc::send(&mut stream, ipc::REQ, &Req { id: 2, cmd: "shutdown".into(), args }).is_err() {
+        return false;
+    }
+    wait_for_stop(stream, pid, STOP_WAIT)
+}
+
+fn quit_notice(body: String) {
+    crate::log::warn("quit", &body);
+    let _ = crate::desktop::notify::show(crate::desktop::notify::Notice {
+        title: "Luna could not confirm Quit".into(),
+        body,
+        ..Default::default()
+    });
+}
+
+fn unconfirmed(names: &[String], local: bool, why: &str) -> String {
+    let pc = if local { "This PC stopped." } else { "This PC sessions may still be running." };
+    let guests =
+        if names.is_empty() { "Guest stops unconfirmed.".into() } else { format!("Guest stops unconfirmed for {}.", names.join(", ")) };
+    format!("{pc} {guests} {why}")
+}
+
+// A flush request, and only that request, means this core accepted Quit.
+// Retry the pre-admission refusal without consuming the shutdown grace.
+fn request_quit<S: Read + Write + crate::endpoint::Timeouts>(
+    stream: &mut S,
+    args: Value,
+    within: Duration,
+) -> io::Result<Result<(), String>> {
+    let req = Req { id: 2, cmd: "quit_all".into(), args };
+    let until = std::time::Instant::now() + within;
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_write_timeout(Some(left))?;
+        ipc::send(stream, ipc::REQ, &req)?;
+        stream.set_read_timeout(Some(until.saturating_duration_since(std::time::Instant::now())))?;
+        let res: Res = ipc::recv(stream, ipc::RES)?;
+        if res.id != req.id {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if let Some(why) = res.err {
+            let pause = Duration::from_millis(100);
+            if why == ipc::LOCAL_QUIT_ONLY || until.saturating_duration_since(std::time::Instant::now()) <= pause {
+                return Ok(Err(why));
+            }
+            std::thread::sleep(pause);
+        } else if res.ok.is_some_and(|v| v["flush"] == true) {
+            return Ok(Ok(()));
+        } else {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+}
+
+fn quit_with_guests<S: Read + Write + crate::endpoint::Timeouts>(
+    mut stream: S,
+    pid: u32,
+    args: Value,
+    within: Duration,
+    reconnect: impl FnOnce() -> bool,
+) -> Result<bool, (bool, String)> {
+    match request_quit(&mut stream, args, within) {
+        Ok(Ok(())) => {
+            let written = crate::native::flush_for_quit();
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = ipc::send(&mut stream, ipc::QUIT_FLUSHED, &written);
+            Ok(wait_for_stop(stream, pid, STOP_WAIT + Duration::from_secs(24)))
+        }
+        Ok(Err(why)) => Err((quit(stream, pid), why)),
+        Err(e) => {
+            // A timed-out read can have consumed part of a frame, or
+            // the next answer could be the late flush. Use a fresh ctl.
+            drop(stream);
+            Err((reconnect(), format!("No all-target acknowledgment. {e}")))
+        }
+    }
+}
+
+fn wait_for_stop<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid: u32, within: Duration) -> bool {
+    let mut deadline = std::time::Instant::now() + within;
     let gone = loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
@@ -795,6 +917,18 @@ fn stop_as<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid: u32,
                 if let Some(why) = res.err {
                     crate::log::info("core", &format!("the core (pid {pid}) would not stop: {why}"));
                     return false;
+                }
+                if let Some(lines) = res.ok.as_ref().and_then(|v| v.get("targets")).and_then(Value::as_array) {
+                    let mut missing = Vec::new();
+                    for line in lines.iter().filter_map(Value::as_str) {
+                        crate::log::info("quit", line);
+                        if line.ends_with("not confirmed") {
+                            missing.push(line);
+                        }
+                    }
+                    if !missing.is_empty() {
+                        quit_notice(missing.join("\n"));
+                    }
                 }
                 let removing = res.ok.as_ref().and_then(|ok| ok.get("removing")).and_then(Value::as_u64).unwrap_or(0);
                 if removing > 0 {
@@ -818,7 +952,7 @@ fn stop_as<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid: u32,
 
 /// Asks the core a command and waits for the answer.
 pub(crate) fn request(cmd: String, args: Value) -> Result<Value, String> {
-    request_within(cmd, args, None)
+    request_within(cmd, args, None, None)
 }
 
 /// `request`, waiting `within` at most where given, a core still starting
@@ -826,22 +960,30 @@ pub(crate) fn request(cmd: String, args: Value) -> Result<Value, String> {
 /// connection's pending ones, so a caller that stopped waiting (the native
 /// window's look at the sessions, every few seconds) leaves no thread
 /// blocked behind it on a connection that has stopped answering.
-pub(crate) fn request_within(cmd: String, args: Value, within: Option<Duration>) -> Result<Value, String> {
+pub(crate) fn request_within(
+    cmd: String,
+    args: Value,
+    within: Option<Duration>,
+    selected: Option<&mut luna_window::identity::Binding>,
+) -> Result<Value, String> {
     let started = std::time::Instant::now();
     let conn = current_by(started + within.map_or(LINK_WAIT, |w| w.min(LINK_WAIT)))?;
-    ask(&conn, cmd, args, within.map(|w| w.saturating_sub(started.elapsed())))
+    // A reply may wait on the UI thread across a reconnect. Record the
+    // connection that receives the request before waiting for its answer.
+    if let Some(binding) = selected {
+        binding.revision = Some(conn.serial);
+        binding.incarnation.clone_from(&conn.incarnation);
+    }
+    let asked = submit_native(&conn, cmd, args)?;
+    answer_to(&conn, asked, within.map(|w| w.saturating_sub(started.elapsed())))
 }
 
 /// The connection in use. The panes ask for their sessions as soon as the
 /// page is up, which can be before the core is: while it is being found,
 /// started or replaced, they wait rather than fail, until `deadline`.
 fn current_by(deadline: std::time::Instant) -> Result<Arc<Conn>, String> {
-    let epoch = REQUESTED_NATIVE_EPOCH.get().unwrap_or_else(native_epoch);
     loop {
         let taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
-        if !native_current(epoch) {
-            return Err("the core target changed".into());
-        }
         let current = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         check_connection(current.as_deref())?;
         if let Some(conn) = current {
@@ -886,7 +1028,8 @@ pub(crate) fn call_off_update(cmd: String, args: Value) -> Result<Value, String>
     if conn.core.as_ref() != Some(&core) {
         return Err(CORE_CHANGED.to_owned());
     }
-    ask(&conn, cmd, json!({}), None)
+    let asked = submit_native(&conn, cmd, json!({}))?;
+    answer_to(&conn, asked, None)
 }
 
 /// The native window's stop of the sessions before an update
@@ -945,7 +1088,7 @@ fn stop_since(cmd: String, args: Value, called_off: u64) -> Result<Value, String
             if *now != called_off {
                 return Err(lost.unwrap_or_else(|| "the update was called off".to_owned()));
             }
-            submit(&conn, cmd.clone(), args.clone())?
+            submit_native(&conn, cmd.clone(), args.clone())?
         };
         if let Some(why) = &lost {
             crate::log::warn("core", &format!("the sessions' stop lost its connection ({why}); asked the same core again"));
@@ -969,12 +1112,8 @@ fn stop_since(cmd: String, args: Value, called_off: u64) -> Result<Value, String
 /// the same core (`rejoin`), by `deadline`; None for another core's, or once
 /// there is none to wait for.
 fn back_to(old: &Arc<Conn>, deadline: std::time::Instant) -> Option<Arc<Conn>> {
-    let epoch = REQUESTED_NATIVE_EPOCH.get().unwrap_or_else(native_epoch);
     while std::time::Instant::now() < deadline {
         let taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
-        if !native_current(epoch) {
-            return None;
-        }
         let now = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|c| !Arc::ptr_eq(c, old));
         drop(taking);
         if let Some(conn) = now {
@@ -990,8 +1129,19 @@ fn back_to(old: &Arc<Conn>, deadline: std::time::Instant) -> Option<Arc<Conn>> {
     None
 }
 
+/// Validate and queue under the same lock as rejoin. Wait outside it.
+fn submit_native(conn: &Arc<Conn>, cmd: String, args: Value) -> Result<Asked, String> {
+    let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if !CURRENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
+        return Err("the core attachment changed".into());
+    }
+    check_connection(Some(conn))?;
+    submit(conn, cmd, args)
+}
+
 /// One request on `conn`, its answer waited for `within` at most where
 /// given: past it, its pending entry goes.
+#[cfg(test)]
 fn ask(conn: &Conn, cmd: String, args: Value, within: Option<Duration>) -> Result<Value, String> {
     let asked = submit(conn, cmd, args)?;
     answer_to(conn, asked, within)
@@ -1007,7 +1157,7 @@ fn submit(conn: &Conn, cmd: String, args: Value) -> Result<Asked, String> {
     let frame = ipc::encode(ipc::REQ, &Req { id, cmd, args }).map_err(|e| e.to_string())?;
     let (tx, rx) = channel();
     match conn.pending.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        Some(pending) if pending.len() < 128 => pending.insert(id, tx),
+        Some(pending) if pending.len() < 128 => pending.insert(conn.key(id), tx),
         Some(_) => return Err("too many requests waiting for the core".into()),
         None => return Err("the core stopped".into()),
     };
@@ -1021,7 +1171,7 @@ fn submit(conn: &Conn, cmd: String, args: Value) -> Result<Asked, String> {
 /// The request `id` on `conn` waited for no more.
 fn forget(conn: &Conn, id: u64) {
     if let Some(pending) = conn.pending.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        pending.remove(&id);
+        pending.remove(&conn.key(id));
     }
 }
 
@@ -1111,7 +1261,7 @@ fn spawn_detached(mut cmd: std::process::Command) -> io::Result<()> {
 }
 
 /// The exe the core runs from. On Windows a copy per build under
-/// `<data>/core/<fingerprint>/`: the installer replaces `luna.exe` while a
+/// `<data>/core/<copy key>/`: the installer replaces `luna.exe` while a
 /// core keeps running, which it could not do to a file in use. Elsewhere the
 /// running file can be replaced under a process, and the exe itself serves.
 fn core_exe() -> Result<std::path::PathBuf, String> {
@@ -1120,7 +1270,7 @@ fn core_exe() -> Result<std::path::PathBuf, String> {
         return Ok(exe);
     }
     let stem = exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "luna".into());
-    let dir = ipc::core_dir().join(env!("LUNA_CORE_FP"));
+    let dir = ipc::core_dir().join(ipc::copy_key());
     let copy = dir.join(format!("{stem}-core.exe"));
     if !copy.exists() {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1136,6 +1286,16 @@ fn core_exe() -> Result<std::path::PathBuf, String> {
 /// coreproc.rs `requests`), saying whether no core runs now: the window
 /// goes on either way, `--stop-core` says so in its exit code.
 pub fn shut_down() -> bool {
+    stop_native(None)
+}
+
+/// Only the window's explicit Quit ends guest work. A core restart,
+/// automatic replacement and --stop-core retain the local stop protocol.
+pub(crate) fn quit_all(guests: Vec<crate::environments::EnvironmentId>) -> bool {
+    stop_native(Some(guests))
+}
+
+fn stop_native(all: Option<Vec<crate::environments::EnvironmentId>>) -> bool {
     // The connection in use is about to end on purpose: not news for the log
     // or the page, and not one for a way back (`rejoin`) to make current again.
     {
@@ -1147,10 +1307,33 @@ pub fn shut_down() -> bool {
     // processes alone (and an administrator, to stop it): `luna --stop-core`
     // is no shutdown for anyone who asks. A protocol-1 core is stopped the
     // way it listens, with its token.
-    let Some(found) = discover().filter(Found::running) else { return true };
-    match greet(&found, "ctl") {
-        Ok((line, _)) => line.stop(found.pid()),
+    let Some(found) = discover().filter(Found::running) else {
+        if all.is_some() && !crate::native::quit_names().is_empty() {
+            quit_notice(unconfirmed(&crate::native::quit_names(), true, "No coordinator was running."));
+        }
+        return true;
+    };
+    let local = || match greet(&found, "ctl") {
+        Ok((Line::Current(stream), _)) => quit(stream, found.pid()),
+        Ok((Line::V1(link), _)) => link.stop(found.pid()),
         Err(_) => !found.running(),
+    };
+    let Some(ids) = all else { return local() };
+    let result = match greet(&found, ipc::QUIT_ROLE) {
+        Ok((Line::Current(stream), core))
+            if core.guest.is_none() && core.fingerprint == env!("LUNA_CORE_FP") && core.version == env!("CARGO_PKG_VERSION") =>
+        {
+            quit_with_guests(stream, found.pid(), json!(ids), Duration::from_secs(16), local)
+        }
+        _ => Err((local(), "No matching coordinator.".into())),
+    };
+    match result {
+        Ok(true) => true,
+        other => {
+            let (stopped, why) = other.err().unwrap_or_else(|| (false, "This PC did not confirm exit.".into()));
+            quit_notice(unconfirmed(&crate::native::quit_names(), stopped, &why));
+            stopped
+        }
     }
 }
 
@@ -1176,7 +1359,7 @@ pub fn core_restart(revision: Option<u64>) {
         // The page's calls wait for the new core rather than fail meanwhile.
         set(LinkState { state: "starting", ..Default::default() });
         shut_down();
-        connect(native_epoch());
+        connect();
     });
 }
 
@@ -1187,9 +1370,6 @@ pub fn core_restart(revision: Option<u64>) {
 /// install's check (`CoreHold::check`), one asked after the hold is refused.
 fn admit_restart(revision: Option<u64>) -> bool {
     let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
-    if !NATIVE_ENABLED.load(Ordering::Acquire) {
-        return false;
-    }
     let link = link().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(asked) = revision.filter(|&r| r != link.revision) {
         crate::log::info("core", &format!("a restart asked for state {asked} is not done: the link is at state {} now", link.revision));
@@ -1299,11 +1479,7 @@ fn passes(cmd: &str, on: corecmd::Lane) -> Result<(), String> {
 /// sends keep their order; the write is the writer's (`Conn`).
 pub fn core_send(cmd: String, args: Value) -> Result<(), String> {
     passes(&cmd, corecmd::Lane::Send)?;
-    let epoch = REQUESTED_NATIVE_EPOCH.get().unwrap_or_else(native_epoch);
     let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
-    if !native_current(epoch) {
-        return Err("the core target changed".into());
-    }
     let conn = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("the core is not running")?;
     check_connection(Some(&conn))?;
     let frame = ipc::encode(ipc::SEND, &Req { id: 0, cmd, args }).map_err(|e| e.to_string())?;
@@ -1340,6 +1516,11 @@ pub(crate) mod test_link {
         /// a new core's; nothing is written anywhere.
         pub(crate) fn connect(&self, core: Option<CoreId>) {
             assert!(make_current(&Conn::over(io::sink(), core), false));
+        }
+
+        pub(crate) fn connect_coordinator(&self) {
+            let conn = Conn::on_target(io::sink(), OUT_MAX, None, Default::default(), Some("a".repeat(32)), true);
+            assert!(make_current(&conn, false));
         }
 
         /// A way back to `core` (`rejoin`), as `connect` makes it current:
@@ -1396,6 +1577,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_native_read_before_startup_waits_for_the_first_connection() {
+        use luna_window::Host;
+        let link = TestLink::new();
+        for reconnect in [false, true] {
+            link.lose();
+            set(LinkState { state: "starting", ..Default::default() });
+            let result = crate::native::NativeHost::default().call(luna_window::cmd::LIST_ACCOUNTS, json!({}));
+            link.connect(Some(core_id(1)));
+            answer(&current(), json!([]));
+            if reconnect {
+                link.connect(Some(core_id(1)));
+            }
+            let expected = if reconnect { Err("the core attachment changed".into()) } else { Ok(json!([])) };
+            assert_eq!(futures::executor::block_on(result), expected);
+        }
+        link.state(None);
+    }
+
+    #[test]
+    fn slow_guest_cancellation_leaves_the_native_reader_usable() {
+        let _link = TestLink::new();
+        let conn = Conn::on_target(io::sink(), OUT_MAX, None, Default::default(), None, true);
+        assert!(make_current(&conn, false));
+        let id = crate::environments::EnvironmentId::try_from("a".repeat(32)).unwrap();
+        let cancel = crate::environments::coordinator::Operation::Cancel { id, generation: 1, incarnation: "b".repeat(32) };
+        assert!(coordinate(cancel).unwrap_err().contains("no answer"));
+        assert!(!conn.ended());
+        assert!(conn.pending.lock().unwrap().as_ref().unwrap().is_empty());
+        assert!(core_send("write_session".into(), json!({"id":"native","data":"x"})).is_ok());
+    }
+
+    #[test]
+    fn native_eof_releases_a_full_inbox_before_rejoin() {
+        let link = TestLink::new();
+        let (mailbox, _inbox) = luna_window::mailbox();
+        link.connect(Some(core_id(1)));
+        let up = set(LinkState { state: "up", ..Default::default() });
+        let reader = (mailbox.clone(), native_binding());
+        let frame = ipc::encode(ipc::EVENT, &Event { event: luna_window::event::PTY_EXIT.into(), payload: json!({"id":"same"}) }).unwrap();
+        let frames = frame.repeat(256);
+        let mut stream = frames.as_slice();
+        hold(&mut stream, current(), up, Some(reader));
+        assert!(stream.is_empty());
+        assert!(link.rejoin(core_id(1)));
+        let replacement = native_binding();
+        assert!(mailbox.scoped_event(replacement, luna_window::event::PTY_EXIT, Value::Null, 1, || true));
+        link.state(None);
+    }
+
+    #[test]
     fn native_attachment_does_not_send_to_a_replacement_connection_of_the_same_core() {
         let link = TestLink::new();
         let core = core_id(897);
@@ -1403,8 +1634,8 @@ mod tests {
         let originating = native_connection();
         link.connect(Some(core));
         let send = || core_send("write_session".into(), serde_json::json!({"id":"same-chat","data":"input"}));
-        assert_eq!(for_native_attachment(native_epoch(), Some(originating), send).unwrap_err(), "the core attachment changed");
-        assert!(for_native_attachment(native_epoch(), Some(native_connection()), send).is_ok());
+        assert_eq!(for_native_attachment(Some(originating), send).unwrap_err(), "the core attachment changed");
+        assert!(for_native_attachment(Some(native_connection()), send).is_ok());
     }
 
     /// Every state set is numbered after the one before it, and a restart
@@ -1516,7 +1747,7 @@ mod tests {
     fn a_failed_write_tells_the_waiting_and_takes_nothing_more() {
         let conn = Conn::over(Pipe { open: Arc::default(), got: Arc::default(), fail: true }, None);
         let (tx, rx) = channel();
-        conn.pending.lock().unwrap().as_mut().unwrap().insert(1, tx);
+        conn.pending.lock().unwrap().as_mut().unwrap().insert(conn.key(1), tx);
         conn.send(b"frame".to_vec()).unwrap();
         let heard = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(heard.unwrap_err().contains("not reachable"));
@@ -1547,7 +1778,7 @@ mod tests {
         asked(conn);
         let mut pending = conn.pending.lock().unwrap();
         let pending = pending.as_mut().unwrap();
-        let id = *pending.keys().next().unwrap();
+        let id = pending.keys().next().unwrap().clone();
         pending.remove(&id).unwrap().send(Ok(answer)).unwrap();
     }
 
@@ -1779,6 +2010,7 @@ mod tests {
 
     fn core(fingerprint: &str, sessions: usize, refused: Option<&str>) -> Welcome {
         Welcome {
+            incarnation: None,
             pid: 1,
             version: "0".into(),
             build: "b".into(),
@@ -1790,7 +2022,70 @@ mod tests {
             refused: refused.map(String::from),
             guest: None,
             maintenance: 0,
+            environment_work: false,
         }
+    }
+
+    #[test]
+    fn a_different_build_winning_startup_without_an_incarnation_is_foreign() {
+        let result = startup_hello(None, core("other-build", 1, None));
+        assert!(matches!(result, Ok(Some(Attached::Foreign(_)))));
+    }
+
+    #[test]
+    fn a_matching_build_requires_the_incarnation_published_in_discovery() {
+        let ours = || core(env!("LUNA_CORE_FP"), 1, None);
+        let welcome = |id: &str| Welcome { incarnation: Some(id.repeat(32)), ..ours() };
+        assert!(startup_hello(None, ours()).is_err());
+        assert!(startup_hello(Some("a".repeat(32)), welcome("b")).is_err());
+        assert!(matches!(startup_hello(Some("a".repeat(32)), welcome("a")), Ok(Some(Attached::Ours(_, _)))));
+    }
+
+    fn startup_hello(incarnation: Option<String>, mut welcome: Welcome) -> Result<Option<Attached>, String> {
+        let endpoint = crate::endpoint::tests::test_name();
+        let listener = crate::endpoint::Listener::bind(&endpoint).unwrap();
+        let pid = std::process::id();
+        welcome.pid = pid;
+        let server = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap();
+            stream.set_read_timeout(Some(HELLO_WAIT)).unwrap();
+            let req: Req = ipc::recv(&mut stream, ipc::REQ).unwrap();
+            assert_eq!(req.cmd, "hello");
+            ipc::send(&mut stream, ipc::RES, &Res { id: req.id, ok: Some(json!(welcome)), err: None }).unwrap();
+            // Keep the server end open until the client has read the reply.
+            stream
+        });
+        let found = Found::Current(Discovery {
+            incarnation,
+            pid,
+            created_ms: 0,
+            #[cfg(target_os = "linux")]
+            start_ticks: None,
+            #[cfg(target_os = "linux")]
+            boot_id: None,
+            proto: ipc::PROTO,
+            endpoint,
+        });
+        let result = after_launch(&found, false);
+        drop(server.join().unwrap());
+        result
+    }
+
+    #[test]
+    fn coordinator_requires_the_windows_release_even_with_an_equal_fingerprint() {
+        let mut old = core(env!("LUNA_CORE_FP"), 2, None);
+        assert_eq!(verdict(&old, false, false), Verdict::Attach);
+        assert!(!same_release(&old));
+        old.version = env!("CARGO_PKG_VERSION").into();
+        assert!(same_release(&old));
+    }
+
+    #[test]
+    fn maintenance_prevents_automatic_replacement_even_without_sessions() {
+        let other = Welcome { environment_work: true, ..core("different", 0, None) };
+        assert_eq!(verdict(&other, false, false), Verdict::Foreign);
+        let leftovers = Welcome { sessions: 1, left_only: 1, stopped_for_update: true, ..other };
+        assert_eq!(verdict(&leftovers, false, false), Verdict::Foreign);
     }
 
     #[test]
@@ -1857,6 +2152,74 @@ mod tests {
         assert_eq!(verdict(&older, false, false), Verdict::Foreign, "an older core's session is asked about, as ever");
     }
 
+    #[test]
+    fn refused_quit_retries_then_uses_local_stop_or_reconnects_on_timeout() {
+        for accept in [false, true] {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut peer, _) = listener.accept().unwrap();
+                let mut tries = 0;
+                loop {
+                    let req: Req = ipc::recv(&mut peer, ipc::REQ).unwrap();
+                    if req.cmd == "shutdown" {
+                        assert!(!accept && tries >= 2);
+                        assert_eq!(req.args, json!({"quit":true}));
+                        break;
+                    }
+                    assert_eq!(req.cmd, "quit_all");
+                    tries += 1;
+                    let admitted = accept && tries == 2;
+                    let reply = Res {
+                        id: req.id,
+                        ok: admitted.then(|| json!({"flush":true})),
+                        err: (!admitted).then(|| "Waiting for work".into()),
+                    };
+                    ipc::send(&mut peer, ipc::RES, &reply).unwrap();
+                    if admitted {
+                        break;
+                    }
+                }
+            });
+            if accept {
+                request_quit(&mut stream, json!([]), Duration::from_secs(3)).unwrap().unwrap();
+            } else {
+                assert!(matches!(
+                    quit_with_guests(stream, u32::MAX - 7, json!([]), Duration::from_millis(550), || panic!()),
+                    Err((true, _))
+                ));
+            }
+            server.join().unwrap();
+        }
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_stall, _) = listener.accept().unwrap();
+        assert!(matches!(quit_with_guests(stream, u32::MAX - 7, json!([]), Duration::from_millis(100), || true), Err((true, _))));
+        let notice = unconfirmed(&["work".into(), "lab".into()], false, "timeout");
+        assert!(notice.contains("This PC sessions may still be running") && notice.contains("work, lab"));
+    }
+
+    #[test]
+    fn a_stop_only_quit_falls_back_to_local_shutdown_on_the_same_connection() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let req: Req = ipc::recv(&mut peer, ipc::REQ).unwrap();
+            assert_eq!(req.cmd, "quit_all");
+            ipc::send(&mut peer, ipc::RES, &Res { id: req.id, ok: None, err: Some(ipc::LOCAL_QUIT_ONLY.into()) }).unwrap();
+            let local: Req = ipc::recv(&mut peer, ipc::REQ).unwrap();
+            assert_eq!(local.cmd, "shutdown");
+            assert_eq!(local.args, serde_json::json!({"quit":true}));
+            ipc::send(&mut peer, ipc::RES, &Res { id: local.id, ok: None, err: Some("local refusal".into()) }).unwrap();
+        });
+        assert!(matches!(
+            quit_with_guests(stream, u32::MAX - 7, json!([]), Duration::from_secs(2), || panic!("reuse the clean connection")),
+            Err((false, _))
+        ));
+        server.join().unwrap();
+    }
+
     /// A core asked to stop only if it holds nothing but what helpers' turns
     /// left looks again: one that refuses (a pane or a turn since its hello)
     /// is left running, not killed, and the window treats it as `Foreign`;
@@ -1893,8 +2256,15 @@ mod tests {
         let (stream, heard) = fake_core(false);
         assert!(stop_if_left_only(stream, u32::MAX - 7), "gone");
         heard.join().unwrap();
-        // A plain stop a core held for an update refuses: not waited on
-        // either, and said, for `--stop-core`'s exit code.
+        // Automatic replacement must never send the explicit Quit flag.
+        let (stream, heard) = fake_core(false);
+        assert!(super::stop(stream, u32::MAX - 7));
+        assert_eq!(heard.join().unwrap().args, Value::Null);
+        let (stream, heard) = fake_core(false);
+        assert!(quit(stream, u32::MAX - 7));
+        let req = heard.join().unwrap();
+        assert_eq!((req.cmd.as_str(), req.args), ("shutdown", serde_json::json!({"quit":true})));
+        // A core held for an update can still refuse a plain stop.
         let (stream, heard) = fake_core(true);
         assert!(!super::stop(stream, u32::MAX - 7), "refused");
         heard.join().unwrap();
@@ -1971,6 +2341,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         // This process serves it; the file names another.
         let found = Discovery {
+            incarnation: None,
             pid: std::process::id() + 1,
             created_ms: 0,
             #[cfg(target_os = "linux")]

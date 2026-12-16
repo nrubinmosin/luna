@@ -1090,6 +1090,7 @@ mod tests {
         lock().entries.get_mut(id).unwrap().spec.project_hook_grants = Some(serde_json::from_value(original.clone()).unwrap());
         background_promote(id.into()).unwrap();
         let early = crate::runtime::block_on(crate::pty::ensure_codex_session(
+            None,
             id.into(),
             folder,
             account.into(),

@@ -14,6 +14,9 @@ fn refusal(st: &State) -> Option<String> {
     if let Some(action) = st.fired {
         return Some(format!("Luna's {} is under way, so nothing new starts. End your turn.", action.as_str()));
     }
+    if st.remote_drain {
+        return Some("This PC is draining. Finish the current work without starting more.".into());
+    }
     let action = st.armed.as_ref().filter(|a| a.drain).map(|a| a.action)?;
     Some(format!(
         "Luna is draining: a {} is armed for when all sessions are quiet, so nothing new starts. What runs may finish, and luna_session_answer (a pending ask only), luna_session_stop and luna_session_delete still work. End your turn.",
@@ -61,6 +64,18 @@ fn enter_on<'a>(state: &'a Mutex<State>, ended: &'a Condvar) -> Entered<'a> {
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     st.admitted += 1;
     Entered { state, ended, refusal: refusal(&st), closed: st.closing }
+}
+
+// Count input admitted before a lease through the enqueue. Input after
+// closure cannot land in a PTY, even if the last activity read is over.
+#[cfg(target_os = "linux")]
+pub(crate) fn guest_input() -> Result<Entered<'static>, (bool, bool)> {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if st.closing {
+        return Err((cancel_for_input(&mut st, &crate::starts::POWER), st.power_committed));
+    }
+    st.admitted += 1;
+    Ok(Entered { state: state(), ended: &ENTERED_ENDED, refusal: None, closed: false })
 }
 
 /// Held across a `luna_session_answer`, which a drain narrows (`agents::answer`). Not to be
@@ -185,7 +200,7 @@ pub(super) mod tests {
             assert!(refusal(&st).unwrap().contains(&format!("a {} is armed", action.as_str())));
             assert_eq!(fired(&mut st), vec![Effect::Fire(action)]);
             assert!(refusal(&st).is_some(), "still, while it fires");
-            // What the firing thread does once it is over.
+            assert!(finish_action(&mut st, action, true));
             st.firing = false;
             st.fired = None;
             assert_eq!(refusal(&st), None, "{action:?}");

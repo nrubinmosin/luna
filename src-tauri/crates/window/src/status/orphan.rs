@@ -219,6 +219,7 @@ impl Render for OrphanLine {
         } else {
             format!("{n} orphan session{plural}: running with no chat to reach {}", if n == 1 { "it" } else { "them" })
         };
+        let text = crate::target_text(&self.models.host.binding().target, text, cx);
         let buttons: Vec<AnyElement> = line_buttons(v).into_iter().map(&act).collect();
         let line = div()
             .flex()

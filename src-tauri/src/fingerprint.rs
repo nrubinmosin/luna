@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// What the core is compiled from beside `src/`, `Cargo.toml` and
-/// `Cargo.lock`, relative to the crate: build.rs itself, and the files an
+/// `Cargo.lock`, relative to the crate: build.rs itself, the sidecar crate
+/// (its sources are walked separately below) and the files an
 /// `include_str!` or `include_bytes!` outside a test reaches outside `src/` —
 /// the system texts Luna serves: its roles' defaults and notes
 /// (library/system.rs), and the updater's endpoint and key
@@ -21,8 +22,14 @@ use std::path::{Path, PathBuf};
 /// The exe's icon and version resource (build.rs) and the tray's icon in
 /// `icons/` (desktop/tray.rs) are the window's: the core never makes a window
 /// or a tray.
-pub const INPUTS: &[&str] =
-    &["build.rs", "resources/system/role-lead.md", "resources/system/role-helper.md", "resources/system/note.md", "updater.json"];
+pub const INPUTS: &[&str] = &[
+    "build.rs",
+    "crates/docker-proxy/Cargo.toml",
+    "resources/system/role-lead.md",
+    "resources/system/role-helper.md",
+    "resources/system/note.md",
+    "updater.json",
+];
 
 /// The fingerprint of the crate at `root`, its `LUNA_FLAVOR` being `flavor`.
 /// Line endings are hashed as LF so a Windows checkout and the Docker mount of
@@ -43,6 +50,7 @@ pub fn core_fingerprint(root: &Path, flavor: &str) -> String {
 
     let mut files = Vec::new();
     walk(&root.join("src"), &mut files);
+    walk(&root.join("crates/docker-proxy/src"), &mut files);
     let mut files: Vec<PathBuf> = files.into_iter().filter_map(|f| f.strip_prefix(root).ok().map(Path::to_path_buf)).collect();
     files.sort();
     let mut h = Sha256::new();

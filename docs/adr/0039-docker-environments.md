@@ -1,6 +1,6 @@
 # ADR-0039: Run sessions in Docker environments, each with a Luna core inside
 
-- **Status:** Proposed
+- **Status:** Proposed, amended by [ADR-0040](0040-one-window-for-all-targets.md)
 - **Date:** 2026-12-10
 
 ## Context

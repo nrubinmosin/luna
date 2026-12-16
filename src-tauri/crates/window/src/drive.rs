@@ -9,6 +9,8 @@
 //!
 //! - `keys ctrl-c enter shift-pageup`: keystrokes, in gpui's notation.
 //! - `text some words`: each character typed.
+//! - `links`: the UI links and current board target in the log.
+//! - `board-target this-pc` or `board-target work`: focus that target on the board.
 //! - `focus 2`: the keyboard into the terminal of the board's second pane.
 //! - `row 3`: a click on the third chat of the list (the numbers Ctrl+digit
 //!   counts by), as on its row.
@@ -113,6 +115,25 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
     let view = view.clone();
     window
         .update(cx, |_, window, cx| match verb {
+            "probe-login" => {
+                let state = probe_login(rest, window, cx).unwrap_or("waiting");
+                log::warn!("drive: probe-login {state}");
+            }
+            "board-target" => {
+                let name = if rest == "this-pc" { "This PC" } else { rest };
+                if let Some((_, models)) = cx.global::<crate::Targets>().0.iter().find(|(n, _)| n == name).cloned() {
+                    crate::focus_target(models, None, window, cx);
+                }
+            }
+            "links" => {
+                let states = cx
+                    .global::<crate::Targets>()
+                    .0
+                    .iter()
+                    .map(|(name, m)| format!("{name} {:?}", m.core.read(cx).link().state))
+                    .collect::<Vec<_>>();
+                log::warn!("drive: links {} board {:?}",states.join(", "), view.read(cx).target());
+            }
             "focus" => {
                 let n = rest.trim().parse::<usize>().unwrap_or(1).saturating_sub(1);
                 let board = view.read(cx).board.clone();
@@ -131,38 +152,46 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     "window"
                 };
                 let nums: Vec<usize> = rest.split_whitespace().filter_map(|n| n.parse().ok()).collect();
-                let listed = |ws: &crate::workspace::Workspace, n: usize| ws.state.numbered(ws.state.board).get(n.wrapping_sub(1)).cloned();
-                ws.update(cx, |w, cx| match (verb, nums.as_slice()) {
+                let owner = crate::workspace::preferences(&ws, cx);
+                let catalog = ws.read(cx);
+                let listed = catalog.state.numbered(owner.read(cx).state.board);
+                let listed = |n: usize| listed.get(n.wrapping_sub(1)).cloned();
+                let target = view.read(cx).target();
+                let chats = catalog.state.chats().count();
+                let folders = catalog.state.folders.len();
+                let statuses = catalog.state.chats().map(|c| c.status.word()).collect::<Vec<_>>();
+                let editing = if verb == "row" { ws } else { owner };
+                editing.update(cx, |w, cx| match (verb, nums.as_slice()) {
                     ("row", [n]) => {
-                        if let Some(id) = listed(w, *n) {
+                        if let Some(id) = listed(*n) {
                             w.show_chat(&id, cx);
                         }
                     }
                     ("put", [pane, n]) => {
-                        if let Some(id) = listed(w, *n) {
-                            w.put(pane.wrapping_sub(1), &id, cx);
+                        if let Some(id) = listed(*n) {
+                            w.put(pane.wrapping_sub(1), crate::state::Place::new(&target, &id), cx);
                         }
                     }
                     ("swap", [a, b]) => w.swap(a.wrapping_sub(1), b.wrapping_sub(1), cx),
                     ("unseat", [pane]) => w.unseat(pane.wrapping_sub(1), cx),
                     ("toboard", []) => {
-                        if let Some(id) = w.state.peeked_chat().map(str::to_owned) {
+                        if let Some(id) = w.state.peeked_chat().cloned() {
                             w.to_board(&id, cx);
                         }
                     }
                     ("dump", []) => {
                         let s = &w.state;
-                        let seats: Vec<Option<&str>> = (0..s.layout()).map(|i| s.seat(i)).collect();
+                        let seats: Vec<Option<&str>> = (0..s.layout()).map(|i| s.seat(i).map(|p| p.id())).collect();
                         log::warn!(
                             "drive: board {} layout {} seats {:?} peek {:?} keyboard {keyboard} active pane {} chats {} folders {} statuses {:?}",
                             s.board + 1,
                             s.layout(),
                             seats,
-                            s.peeked_chat(),
+                            s.peeked_chat().map(|p| p.id()),
                             s.active_pane + 1,
-                            s.chats().count(),
-                            s.folders.len(),
-                            s.chats().map(|c| c.status.word()).collect::<Vec<_>>()
+                            chats,
+                            folders,
+                            statuses
                         );
                     }
                     _ => log::warn!("drive: {line}: not understood"),
@@ -231,6 +260,8 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                 log::warn!("drive: notices {notices:?}");
             }
             "quit" => crate::workspace::quit(cx),
+            #[cfg(luna_test)]
+            "tray-quit" => view.read(cx).models().host.test_tray_quit(),
             "notice" => {
                 let ws = view.read(cx).models().workspace.clone();
                 match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -253,4 +284,25 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
             }
         })
         .is_ok()
+}
+
+/// Only the newly provisioned guest of this run. No pane contents, paths or
+/// operator replies pass through drive.txt or the log.
+fn probe_login(rest: &str, window: &gpui::Window, cx: &mut App) -> Option<&'static str> {
+    use crate::identity::{EnvironmentId, Target};
+    let (id, what) = rest.split_once(' ')?;
+    let target = Target::Docker(EnvironmentId::try_from(id.to_owned()).ok()?);
+    let name = std::env::var("LUNA_TEST_PROVIDER_PROBE").ok()?;
+    if crate::target_name(&target, cx)? != name || std::env::var("LUNA_TEST_WINDOW").ok()? != "background" {
+        return None;
+    }
+    let models = crate::target_models(&target, cx)?;
+    let session = match what {
+        "claude" | "submit" => "login:claude:acceptance-claude",
+        "codex" | "publish" => "login:codex:acceptance-codex",
+        _ => return None,
+    };
+    let panes = models.panes_of(session, cx);
+    let [pane] = panes.as_slice() else { return None };
+    pane.update(cx, |p, cx| p.probe_login(what, window, cx))
 }

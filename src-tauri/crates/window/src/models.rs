@@ -105,6 +105,14 @@ pub struct NewEpoch;
 
 impl EventEmitter<NewEpoch> for CoreLink {}
 
+#[derive(Clone, Deserialize)]
+pub(crate) struct DeliveryChanged {
+    pub id: String,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+}
+impl EventEmitter<DeliveryChanged> for CoreLink {}
+
 /// The window's own furniture: for now the theme.
 pub struct Shell {
     pref: ThemePref,
@@ -194,15 +202,14 @@ impl Models {
     /// system's appearance as the window starts.
     pub fn new(host: Arc<dyn Host>, theme: ThemePref, system_dark: bool, cx: &mut App) -> Models {
         let shell = cx.new(|_| Shell { pref: theme, system_dark, cycled: false, active: true });
-        Self::with_shell(host, shell, cx)
+        Self::with_shell(host, shell, cx.focus_handle(), cx)
     }
 
-    pub(crate) fn with_shell(host: Arc<dyn Host>, shell: Entity<Shell>, cx: &mut App) -> Models {
+    pub(crate) fn with_shell(host: Arc<dyn Host>, shell: Entity<Shell>, home: gpui::FocusHandle, cx: &mut App) -> Models {
         let core = cx.new(|_| CoreLink { link: CoreState::default(), was_up: false, epoch: 0, last_up: None, left: false });
         let workspace = cx.new(|cx| Workspace::new(host.clone(), core.clone(), cx));
         let panes: Rc<RefCell<Vec<WeakEntity<TermPane>>>> = Rc::default();
         let status = cx.new(|cx| Vitals::new(host.clone(), workspace.clone(), core.clone(), panes.clone(), cx));
-        let home = cx.focus_handle();
         let viewer = cx.new(|cx| crate::viewer::Viewer::new(host.clone(), shell.clone(), workspace.clone(), home.clone(), cx));
         let to = shell.clone();
         cx.subscribe(&workspace, move |_, ThemeTaken(theme), cx| to.update(cx, |s, cx| s.take_imported(*theme, cx))).detach();
@@ -269,15 +276,37 @@ impl Models {
 pub(crate) fn deliver(models: &Models, message: Message, cx: &mut App) {
     match message {
         Message::Run(f) => f(),
+        Message::Toast(place, current) => {
+            if current()
+                && let Some(owner) = crate::target_models(&place.target(), cx)
+            {
+                owner.workspace.update(cx, |w, cx| w.open_chat(place.id(), cx));
+            }
+        }
         Message::Event { name, payload } => on_event(models, &name, payload, cx),
-        Message::Scoped { name, payload, current, _reservation } => {
-            if models.host.attachment_current() && current() {
-                on_event(models, &name, payload, cx);
+        Message::Scoped { origin, name, payload, current, _reservation } => {
+            if current()
+                && let Some(scope) = crate::host::Attachment::for_event(&models.host, origin.as_ref())
+            {
+                if name == event::DOCKER_HELD {
+                    crate::dialogs::held::event(payload, scope, cx);
+                } else if name == event::DOCKER_GUARD_ASK {
+                    crate::dialogs::docker_ask(payload, scope, cx);
+                } else {
+                    on_event(models, &name, payload, cx);
+                }
             }
         }
         Message::Request(request) => crate::desktop::on_request(request, &*models.host, cx),
         // The inbox hands these out as the event they stand for.
-        Message::Latest(_) | Message::TrustedLatest(_) | Message::Attachment(_) => {}
+        Message::Skipped
+        | Message::Ready(..)
+        | Message::Latest(_)
+        | Message::TrustedLatest(_)
+        | Message::Attachment(..)
+        | Message::Registry(_)
+        | Message::Removed(_)
+        | Message::Local(..) => {}
     }
 }
 
@@ -318,13 +347,25 @@ pub(crate) struct InputRefused {
     pub(crate) id: String,
     #[serde(default)]
     waiting_kb: u64,
+    #[serde(default)]
+    power_canceled: bool,
+    #[serde(default)]
+    power_committed: bool,
+    #[serde(default)]
+    closing: bool,
 }
 
 /// An event from the host, into the model or the panes it is about, or to
 /// the desktop's side of the window (desktop.rs).
 pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
     match name {
-        event::DOCKER_GUARD_ASK => crate::dialogs::docker_ask(payload, cx),
+        event::DOCKER_HELD => crate::dialogs::held::event(payload, crate::host::Attachment::capture(&models.host), cx),
+        event::DOCKER_GUARD_ASK => crate::dialogs::docker_ask(payload, crate::host::Attachment::capture(&models.host), cx),
+        event::LIBRARY_INCOMING if !models.host.session_paths().is_guest() => crate::panels::incoming(payload["request"].as_str(), cx),
+        event::ENVIRONMENT_DELIVERY => match serde_json::from_value::<DeliveryChanged>(payload) {
+            Ok(change) => models.core.update(cx, |_, cx| cx.emit(change)),
+            Err(e) => log::warn!("{name}: {e}"),
+        },
         event::CORE_STATE => match serde_json::from_value::<CoreState>(payload) {
             Ok(link) => models.core.update(cx, |c, cx| c.take(link, cx)),
             Err(e) => log::warn!("{name}: {e}"),
@@ -360,7 +401,9 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
         event::PTY_INPUT_REFUSED => match serde_json::from_value::<InputRefused>(payload) {
             Ok(refused) => {
                 for pane in models.panes_of(&refused.id, cx) {
-                    pane.update(cx, |p, cx| p.on_refused(refused.waiting_kb, cx));
+                    pane.update(cx, |p, cx| {
+                        p.on_refused(refused.waiting_kb, refused.closing, refused.power_canceled, refused.power_committed, cx)
+                    });
                 }
             }
             Err(e) => log::warn!("{name}: {e}"),
@@ -402,19 +445,20 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
                 Err(e) => log::warn!("{name}: {e}"),
             }
         }
+        event::NOTIFY if models.host.binding().target != crate::identity::Target::ThisPc => {}
         event::NOTIFY => match serde_json::from_value::<CoreNotice>(payload) {
-            Ok(n) => models.workspace.update(cx, |w, _| w.on_notice(n.title, n.body, n.chat_id)),
+            Ok(n) => models.workspace.update(cx, |w, cx| w.on_notice(n.title, n.body, n.chat_id, cx)),
             Err(e) => log::warn!("{name}: {e}"),
         },
         // `cli://status` is the panels' too (their Settings shows each CLI's
         // update pass): both are told.
         n if crate::status::event::ALL.contains(&n) => {
             if crate::panels::event::ALL.contains(&n) {
-                crate::panels::on_event(n, &payload, cx);
+                crate::panels::on_event(models, n, &payload, cx);
             }
             models.status.update(cx, |s, cx| s.on_event(n, payload, cx))
         }
-        _ if crate::panels::event::ALL.contains(&name) => crate::panels::on_event(name, &payload, cx),
+        _ if crate::panels::event::ALL.contains(&name) => crate::panels::on_event(models, name, &payload, cx),
         _ => crate::desktop::on_event(name, &payload, cx),
     }
 }

@@ -1,5 +1,6 @@
 //! The library window's tabs, source status, and file editor.
 
+mod incoming;
 mod scopes;
 
 use super::editor::{StatusKind, forget};
@@ -131,6 +132,7 @@ pub struct LibraryPanel {
     preview_account: Option<AccountRef>,
     preview_role: Role,
     preview_open: bool,
+    inbox: incoming::Inbox,
     show_overview: bool,
     show_problems: bool,
     scope_scroll: ScrollHandle,
@@ -193,6 +195,7 @@ impl LibraryPanel {
             preview_account: None,
             preview_role: Role::Chat,
             preview_open: false,
+            inbox: Default::default(),
             show_overview: false,
             show_problems: false,
             scope_scroll: ScrollHandle::new(),
@@ -220,6 +223,7 @@ impl LibraryPanel {
     fn reload(&mut self, cx: &mut Context<Self>) {
         // Old editors and in-flight work retain the original Library and
         // Attachment. Replace only the browsing model, not an unsaved editor.
+        self.inbox = Default::default();
         self.scope_host = Attachment::capture(&self.models.host);
         self.library = cx.new(|_| Library::new(self.scope_host.clone()));
         self.library_sub = cx.observe(&self.library, |_, _, cx| cx.notify());
@@ -235,6 +239,7 @@ impl LibraryPanel {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.refresh_incoming(cx);
         self.library.update(cx, |l, cx| l.load(cx));
         let scope = self.scope_host.clone();
         let kept = ask::<Option<Draft>>(&scope, cmd::LIBRARY_DRAFT, json!({}));
@@ -271,6 +276,7 @@ impl LibraryPanel {
     pub fn may_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         cx.notify();
         if self.ask.take().is_some()
+            || std::mem::take(&mut self.inbox.open)
             || std::mem::take(&mut self.show_overview)
             || std::mem::take(&mut self.show_problems)
             || self.creation.take().is_some()
@@ -769,7 +775,7 @@ impl Render for LibraryPanel {
                 .gap(u(6.))
                 .child(self.header(o, error.as_deref(), &sync, busy, &p, cx))
                 .children(self.browser.as_ref().map(|(browser, _)| browser.clone()))
-                .when(!self.show_overview && !self.show_problems && self.creation.is_none(), |d| {
+                .when(!self.inbox.open && !self.show_overview && !self.show_problems && self.creation.is_none(), |d| {
                     d.child(match self.tab {
                         Tab::Placement => self.placement(o, busy, window.viewport_size().height < u(520.), &p, cx),
                         Tab::Files | Tab::System => div()
@@ -815,6 +821,9 @@ impl Render for LibraryPanel {
         }
         if let Some(creation) = &self.creation {
             return frame.child(self.creation_sheet(creation, busy, &p, cx));
+        }
+        if self.inbox.open {
+            return frame.child(self.incoming_sheet(&p, cx));
         }
         frame.children(overview.as_ref().and_then(|o| {
             if self.show_overview {
@@ -966,8 +975,9 @@ impl LibraryPanel {
                     ))
                     .child(status),
             )
+            .children(self.incoming_banner(p, cx))
             .children(o.source_problem.as_ref().map(|problem| self.short_text("lib-source-problem", problem.clone(), Some(p.error), p)))
-            .children(o.removal_confirmation.as_ref().map(|pending| {
+            .children(o.removal_confirmation.as_ref().filter(|_| !self.models.host.session_paths().is_guest()).map(|pending| {
                 let token = pending.token.clone();
                 div()
                     .flex()

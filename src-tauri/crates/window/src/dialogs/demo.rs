@@ -162,6 +162,9 @@ pub fn answer_all(host: &FakeHost) {
 pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
     vec![
         ("dialog-new-chat", vec!["dialog new-chat"]),
+        ("dialog-new-chat-targets", vec!["dialog new-chat"]),
+        ("dialog-new-chat-starting", vec!["dialog new-chat", "newchat target staging"]),
+        ("dialog-new-chat-connecting", vec!["dialog new-chat"]),
         ("dialog-new-chat-guest-folder", vec!["dialog new-chat /work", "newchat browse"]),
         ("dialog-new-chat-codex", vec!["dialog new-chat", "newchat account 3"]),
         ("dialog-new-chat-accounts", vec!["dialog new-chat", "newchat menu account"]),
@@ -185,6 +188,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-helpers-badge-bottom", vec!["dialog helpers c-old pane-4-helpers/c-old"]),
         ("dialog-helpers-status", vec!["dialog helpers all status-background"]),
         ("dialog-crash", vec!["dialog crash"]),
+        ("dialog-docker-held", vec!["dialog docker-held"]),
         ("dialog-docker-guard", vec!["dialog docker-guard"]),
     ]
 }
