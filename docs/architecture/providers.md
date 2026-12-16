@@ -30,12 +30,12 @@ folder (`accounts.rs`), CLI downloads (`cli.rs`), the 429 cool-off
 
 ## What Luna applies
 
-In layout 2, both providers use the [filtered Docker socket](docker-proxy.md).
+Both providers use the [filtered Docker socket](docker-proxy.md) in current environments.
 The proxy handles approvals and reports refusals to the command. No
 Docker hook is configured in chats, helpers or sign-in panes. Ordinary
 provider permissions and status hooks are unchanged.
 
-In a legacy Docker environment, Luna installs a synchronous shell
+In the original Docker layout, Luna installed a synchronous shell
 hook on both providers' chats, the Claude Code sign-in pane, and helpers
 even without Luna MCP tools.
 The guard has its own credential and response, separate from status hooks.

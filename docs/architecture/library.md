@@ -7,7 +7,7 @@ User-facing behavior: [user guide](../user-guide/library.md).
 The window opens the Library on This PC from every board. Each core
 owns its own Library source, ledger and copies. An
 environment starts with Luna's built-in system texts and its own editable
-`<volume>/luna/library`. It does not import the desktop's Library, accounts,
+`/home/agent/library`. It does not import the desktop's Library, accounts,
 credentials or sync settings. A guest has the same editing and layout
 commands but cannot choose a different source folder or ask the desktop to
 open a path. Overview, editing, sync, and session launch use the same

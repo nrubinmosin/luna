@@ -457,7 +457,7 @@ processes and signal only the verified init child through a Linux pidfd.
 The host confirms that the same container stopped even if namespace exit
 cut off the reply. No guest PID is used as a host PID.
 
-The old container stays stopped and pins the same volume while Luna creates
+The old container stays stopped and pins both volumes while Luna creates
 a candidate at a fresh name and records the returned ID. The candidate's
 validation relay starts a probe core with command dispatch and session
 restore disabled. The host checks its handshake, executable hash, owned
@@ -481,7 +481,7 @@ the candidate is already absent and the original is running after rollback,
 recovery leaves it running.
 A verified journal can finish retirement after a crash. Once the original
 is absent, Luna journals the rename, checks that the canonical
-`<name>-luna-v2` name is free, and renames the replacement by its recorded ID.
+`<name>-luna` name is free, and renames the replacement by its recorded ID.
 If the rename already happened, Luna validates the canonical name against
 that same receipt. An occupant with any other ID prevents recovery.
 A missing receipt, ambiguous stop, changed daemon, or unknown process is

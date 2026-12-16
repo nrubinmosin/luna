@@ -221,10 +221,10 @@ luna_lib is the host (`src/native.rs`):
 | Turn off NVIDIA sync from a recovery offer | Window Call, This PC only | A guest cannot invoke this action |
 | Session output and UI events | `Outputs` and the window inbox | Attachment-specific output sinks. The transport must screen guest events |
 
-The Docker driver supplies `LUNA_ENVIRONMENT_VOLUME` to the guest relay
-when it starts the core. The value is the engine-visible named volume path,
-not a client argument. The core expects its data at `<volume>/luna` and
-does not pass the marker to the CLIs. The transport binds the window's
+The Docker driver supplies `LUNA_ENVIRONMENT_VOLUME=/home/agent` to the
+guest relay when it starts the core. The core checks its data at
+`/home/agent/.luna` and the separate mount at `/home/agent/projects`.
+The core strips the marker from CLI launches. The transport binds the window's
 guest request and send functions and output sinks to one attachment.
 Workspace writers survive a reader reconnect.
 
