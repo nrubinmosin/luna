@@ -875,10 +875,13 @@ fn forget_after_verified_cutover_accepts_an_absent_original() {
         f.edit(|e| {
             e.recovery = true;
             e.recovery_reason = Some(RecoveryReason::MissingSidecarReceipt);
-            let mut s = crate::environments::store::Sidecar::new().unwrap();
-            s.volumes = vec!["stamp".into(); 3];
-            s.network = Some("d".repeat(64));
-            e.sidecar = Some(s);
+            e.sidecar = Some(crate::environments::store::Sidecar {
+                version: 1,
+                work_created: None,
+                volumes: vec!["stamp".into(); 3],
+                network: Some("d".repeat(64)),
+                process: None,
+            });
         });
         f.act(Action::Forget).unwrap();
         assert!(f.actions().ends_with(&["rm new".into(), "rm volume".into()]));

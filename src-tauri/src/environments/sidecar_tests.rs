@@ -462,7 +462,7 @@ fn layout_container(e: &Entry, id: &str, seed: bool) -> Value {
 
 #[test]
 fn layout_three_verifies_nested_projects_and_isolates_the_data_volume() {
-    let mut e = crate::environments::driver::test_creation_entry("work");
+    let mut e = test_creation_entry("work");
     e.sidecar = Some(crate::environments::store::Sidecar::new());
     assert!(e.require_current().is_ok());
     let cfg: Value = serde_json::from_str(&config(&e)).unwrap();
