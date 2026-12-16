@@ -520,7 +520,8 @@ fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
         }
         Provider::Codex => {
             let mark = screen.cell(top, 0)?;
-            if mark.dim() || (first(top) == "»" && !mark.bold()) {
+            let ultra = first(top) == "»";
+            if mark.dim() || (ultra && !mark.bold()) {
                 return None;
             }
             // 0.177.4 frames the composer with rules. The footer follows
@@ -532,8 +533,9 @@ fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
                 run > 0 && cols - run <= 2 && (run..cols).all(|c| screen.cell(r, c).is_some_and(|x| x.contents().trim().is_empty()))
             };
             let framed = top > 0 && full_rule(top - 1);
-            let alternate = screen.alternate_screen() || modes.alternate;
-            if !framed && alternate {
+            // Only older primary-screen `›` prompts can stand alone.
+            let strict = ultra || screen.alternate_screen() || modes.alternate;
+            if !framed && strict {
                 // 0.178.0 can paint the composer instead of drawing rules.
                 // Its bold mark sits one row inside the block. Follow the
                 // fill down the left margin across blank lines in a draft.
@@ -542,11 +544,6 @@ fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
                 }
                 let bg = mark.bgcolor();
                 let end = if bg == vt100::Color::Default {
-                    // With 16 colors the padding is plain. A bare mark
-                    // without even the dim placeholder proves nothing.
-                    if !(2..cols).any(|c| screen.cell(top, c).is_some_and(|cell| !cell.contents().trim().is_empty())) {
-                        return None;
-                    }
                     (top + 1..rows).find(|&r| rule(r) || blank(r))?
                 } else {
                     let same = |r| screen.cell(r, 0).is_some_and(|cell| cell.bgcolor() == bg);
@@ -555,13 +552,13 @@ fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
                     }
                     (top + 1..rows).find(|&r| !same(r)).unwrap_or(rows) - 1
                 };
-                if end <= top || !blank(end) {
+                if end <= top || !blank(end) || !codex_padded_input(screen, top, end, cols, ultra) {
                     return None;
                 }
                 end
             } else {
                 let end = (top + 1..rows).find(|&r| rule(r) || (!framed && blank(r))).unwrap_or(rows);
-                if alternate && (end == rows || !full_rule(end)) {
+                if strict && (end == rows || !full_rule(end)) {
                     return None;
                 }
                 end
@@ -651,6 +648,21 @@ fn at_empty_prompt_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Pr
     // over it either: an empty mark there, nothing under it, is the prompt.
     let over = top == 0 || rule(top - 1);
     nothing(top, 1) && over && (top + 1..below).all(|r| nothing(r, 0))
+}
+
+/// A dim scroll arrow can stand over a draft that is out of view. Trust
+/// only visible input or the whole dim placeholder with the caret at its
+/// start. Ultra's mark needs evidence on its own row on either screen.
+fn codex_padded_input(screen: &vt100::Screen, top: u16, end: u16, cols: u16, ultra: bool) -> bool {
+    let input = |r| (2..cols).filter_map(|c| screen.cell(r, c)).any(|cell| !cell.dim() && !cell.contents().trim().is_empty());
+    if input(top) || (!ultra && (top + 1..end).any(input)) {
+        return true;
+    }
+    if end != top + 1 || screen.cursor_position() != (top, 2) {
+        return false;
+    }
+    let rest: String = (2..cols).filter_map(|c| screen.cell(top, c)).map(|c| if c.has_contents() { c.contents() } else { " " }).collect();
+    rest.trim_end() == "Ask Codex to do anything"
 }
 
 /// Whether row `top` of `screen` is Claude Code's composer showing its
@@ -1547,6 +1559,80 @@ mod tests {
     }
 
     #[test]
+    fn codex_0178_filled_prompt_moves_down_when_typing_hides_the_footer() {
+        // Guest PTY, 30 x 100, after the GPUI test pane answered OSC 10/11.
+        // Only the composer and footer of the first frame and the updates
+        // through the first draft. The live mark was the single chevron.
+        let empty = include_str!("../../fixtures/terminal/codex-0.178.0-filled-empty.ansi");
+        let draft = include_str!("../../fixtures/terminal/codex-0.178.0-filled-draft.ansi");
+        let read = |s: &str| read_composer(s.as_bytes(), 30, 100, Provider::Codex).map(|c| c.text);
+        assert_eq!(read(empty).as_deref(), Some(""));
+        assert_eq!(read(&format!("{empty}{draft}")).as_deref(), Some("draft178"));
+
+        for prefix in ["", "\x1b[?1049h"] {
+            let ultra = empty.replace("\x1b[?1049h", prefix).replace('›', "»");
+            assert_eq!(read(&ultra).as_deref(), Some(""));
+            assert_eq!(read(&format!("{ultra}{}", draft.replace('›', "»"))).as_deref(), Some("draft178"));
+            assert_eq!(read(&ultra.replace("Ask Codex to do anything", "↑")), None);
+            assert_eq!(read(&format!("{ultra}\x1b[28;4H")), None);
+        }
+    }
+
+    #[test]
+    fn codex_0178_a_lone_ultra_mark_on_the_primary_screen_is_inconclusive() {
+        let bytes = drawn(&[(5, 1, "\x1b[1m» ")], (5, 3));
+        assert_eq!(read_composer(&bytes, 10, 60, Provider::Codex), None);
+    }
+
+    #[test]
+    fn codex_0178_a_blank_ultra_prompt_above_a_draft_is_inconclusive() {
+        let padding = format!("\x1b[48;5;237m{}\x1b[m", " ".repeat(60));
+        let bytes = drawn(
+            &[
+                (3, 1, &padding),
+                (4, 1, "\x1b[48;5;237;1m» \x1b[m"),
+                (5, 1, &padding),
+                (6, 1, "\x1b[48;5;237m  draft\x1b[m"),
+                (7, 1, &padding),
+            ],
+            (4, 3),
+        );
+        assert_eq!(read_composer(&bytes, 10, 60, Provider::Codex), None);
+    }
+
+    fn padded_codex(input: &str, column: u16) -> Option<Composer> {
+        let prompt = format!("\x1b[1m› \x1b[22;2m{input}\x1b[m");
+        let bytes = drawn(&[(1, 1, "\x1b[?1049h"), (5, 1, &prompt)], (5, column));
+        read_composer(&bytes, 10, 60, Provider::Codex)
+    }
+
+    #[test]
+    fn codex_0178_a_search_is_not_a_placeholder() {
+        assert_eq!(padded_codex("reverse-i-search: ", 21), None);
+    }
+
+    #[test]
+    fn codex_0178_dim_text_at_the_caret_must_be_the_placeholder() {
+        assert_eq!(padded_codex("reverse-i-search: ", 3), None);
+    }
+
+    #[test]
+    fn codex_0178_the_empty_caret_must_be_at_the_start() {
+        assert_eq!(padded_codex("Ask Codex to do anything", 21), None);
+    }
+
+    #[test]
+    fn codex_0178_an_up_arrow_can_hide_a_draft() {
+        assert_eq!(padded_codex("↑", 3), None);
+    }
+
+    #[test]
+    fn codex_0178_plain_padding_cannot_identify_a_continuation_after_a_blank_line() {
+        let bytes = drawn(&[(1, 1, "\x1b[?1049h"), (4, 1, "\x1b[1m› \x1b[mfirst"), (6, 3, "second")], (6, 9));
+        assert_eq!(read_composer(&bytes, 10, 60, Provider::Codex), None);
+    }
+
+    #[test]
     fn codex_needs_more_than_a_mark_on_the_alternate_screen() {
         let rule = "─".repeat(60);
         let read = |above, prompt, below| {
@@ -1560,6 +1646,7 @@ mod tests {
         assert_eq!(read("", empty, &rule), None);
         assert_eq!(read(&rule, empty, ""), None);
         assert_eq!(read("─ Worked for 1m ───", empty, ""), None);
+        assert_eq!(read(&rule, "» draft", &rule), None);
     }
 
     #[test]

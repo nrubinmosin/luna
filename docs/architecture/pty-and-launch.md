@@ -435,16 +435,17 @@ configuration writes.
 - The composer and draft are read off the screen (`pty::read_composer`): the
   cursor stands at the caret in both CLIs. Claude Code's `❯` sits under
   a rule. Codex requires a visible cursor in the composer outside
-  synchronized output (`?2026`). On the alternate screen, Codex's `›`
-  or Ultra's bold `»` sits between two rules (each may leave up to two
-  blank cells at the right edge) or in a padded block. In the latter
-  case Luna requires a bold mark and blank padding above and below.
+  synchronized output (`?2026`). Older Codex on the primary screen can
+  show a lone `›` with the first blank row ending the input. On the
+  alternate screen, and for Ultra's bold `»` on either screen, Luna
+  requires two rules (each may leave up to two blank cells at the right
+  edge) or blank padding above and below a bold prompt.
+  In a padded composer the cursor must be in column 3 or later.
   A background fill identifies the block across blank input lines.
-  With plain padding the first blank row ends the input, as on older
-  Codex, and a bare mark without text or a placeholder is inconclusive.
-  The mode scanner
-  follows the same bytes as the emulator so a partial repaint cannot clear
-  a draft.
+  With plain padding the first blank row ends the input. An empty
+  padded prompt requires the dim `Ask Codex to do anything` placeholder
+  and the cursor in column 3 on that row. The mode scanner follows the
+  same bytes as the emulator so a partial repaint cannot clear a draft.
 
 ## Invariants
 
