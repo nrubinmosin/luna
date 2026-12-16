@@ -465,6 +465,10 @@ fn merge(provider: Provider, original: &str, updates: Document, from_windows: bo
             if path.len() == 2 && !before.is_object() {
                 return Err("A selected key would replace a target setting of a different shape.".into());
             }
+            let existing = path.get(1).map_or(Some(before), |key| before.get(key));
+            if existing.is_some_and(|value| forbidden(&path, value).is_some()) {
+                return Err("A selected key would replace account-specific target data.".into());
+            }
         }
     }
     if keys == 0 {
@@ -612,6 +616,9 @@ http_headers = { Authorization = "private-mcp-token" }
         }
         let state = Document::parse(Provider::Codex, "[hooks.state]\nallow=true").unwrap();
         assert!(merge(Provider::Codex, "", state, false, false).is_err());
+        let target = "[profiles.work.mcp_servers.local]\ncommand = 'tool'";
+        let patch = Document::parse(Provider::Codex, "[profiles.work]\nmodel = 'new'").unwrap();
+        assert!(merge(Provider::Codex, target, patch, false, false).is_err());
     }
 
     #[test]

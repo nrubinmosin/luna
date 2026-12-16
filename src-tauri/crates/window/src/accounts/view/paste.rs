@@ -322,8 +322,11 @@ async fn read_review(source: Source, target: Attachment, account: Account) -> Re
     let rows = source_file
         .rows
         .into_iter()
-        .map(|setting| {
+        .map(|mut setting| {
             let before = old.get(&setting.key);
+            if setting.reason.is_none() && before.is_some_and(|row| row.reason.is_some()) {
+                setting.reason = Some("The target has account-specific data here.".into());
+            }
             let hidden = setting.hidden || before.is_some_and(|row| row.hidden);
             let unchanged = !hidden && before.is_some_and(|row| row.value == setting.value);
             let available = setting.reason.is_none() && !unchanged;
