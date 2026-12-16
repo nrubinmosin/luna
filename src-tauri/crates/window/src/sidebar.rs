@@ -1,6 +1,7 @@
 //! The board's chats, by target and folder. The same pin holds the list beside the
 //! board or leaves a strip that opens over it under the pointer.
 
+use crate::chat_ids::ChatId;
 use crate::dto::LinkState;
 use crate::identity::Target;
 use crate::kit::paint::source_list_shadow;
@@ -45,10 +46,6 @@ fn chat_tip(chat: &Chat, live: &Live) -> Vec<SharedString> {
     lines
 }
 
-fn session_hint(chat: &Chat) -> Option<SharedString> {
-    chat.session_id.as_ref().map(|id| format!("#{}", id.chars().take(6).collect::<String>().to_ascii_lowercase()).into())
-}
-
 struct Slide {
     from: f32,
     open: bool,
@@ -85,7 +82,7 @@ struct RowFocus {
 enum RowAction {
     Properties,
     Rename,
-    CopyId,
+    Copy(ChatId),
     Delete,
 }
 
@@ -98,7 +95,7 @@ impl RowAction {
         match self {
             Self::Properties => ("properties", "Properties…"),
             Self::Rename => ("rename", "Rename…"),
-            Self::CopyId => ("copy-id", "Copy ID"),
+            Self::Copy(id) => id.item(),
             Self::Delete => ("delete", "Delete…"),
         }
     }
@@ -221,12 +218,13 @@ impl Sidebar {
         let Some(owner) = crate::target_models(&id.target(), cx) else { return };
         let online = connected(&owner, cx);
         let copy = owner.workspace.read(cx).state.find(id.id()).is_some_and(|chat| chat.session_id.is_some());
-        let items: Vec<_> = [RowAction::Properties, RowAction::Rename, RowAction::CopyId, RowAction::Delete]
-            .into_iter()
-            .filter(|action| *action != RowAction::CopyId || copy)
-            .filter(|action| online || !action.needs_link())
-            .map(|action| (action, cx.focus_handle()))
-            .collect();
+        let items: Vec<_> =
+            [RowAction::Properties, RowAction::Rename, RowAction::Copy(ChatId::Luna), RowAction::Copy(ChatId::Session), RowAction::Delete]
+                .into_iter()
+                .filter(|action| *action != RowAction::Copy(ChatId::Session) || copy)
+                .filter(|action| online || !action.needs_link())
+                .map(|action| (action, cx.focus_handle()))
+                .collect();
         items[0].1.focus(window, cx);
         self.menu = Some(RowMenu { chat: id.to_owned(), at, keyboard: Some(KeyboardMenu { restore, items }) });
         cx.notify();
@@ -285,16 +283,7 @@ impl Sidebar {
         match action {
             RowAction::Properties => crate::panels::properties_from_pane(owner, id, window, cx),
             RowAction::Rename => self.rename(place, window, cx),
-            RowAction::CopyId => {
-                let Some(session) = owner.workspace.read(cx).state.find(id).and_then(|c| c.session_id.clone()) else { return };
-                let written = owner.host.write_clipboard_text(session);
-                cx.background_spawn(async move {
-                    if let Err(e) = written.await {
-                        log::warn!("copy the session id: {e}");
-                    }
-                })
-                .detach();
-            }
+            RowAction::Copy(id) => id.copy(&owner, place, cx),
             RowAction::Delete => {
                 let seam = owner.workspace.read(cx).seams.delete_chat.clone();
                 match seam {
@@ -307,41 +296,38 @@ impl Sidebar {
 
     fn menu(&self, p: &Palette, menu_at: &RowMenu, chat: &Chat, cx: &mut Context<Self>) -> AnyElement {
         let online = crate::target_models(&menu_at.chat.target(), cx).is_some_and(|m| connected(&m, cx));
-        let item = |action: RowAction, enabled: bool| {
+        let item = |action: RowAction| {
             let (key, label) = action.item();
             let id = menu_at.chat.clone();
             let sidebar = cx.entity().downgrade();
-            Line::Item(
-                MenuItem::new(
-                    format!("sidebar-menu-{key}"),
-                    label,
-                    Rc::new(move |window, cx| {
-                        let _ = sidebar.update(cx, |this, cx| this.act(action, &id, window, cx));
-                    }),
-                )
-                .enabled(enabled && (online || !action.needs_link()))
-                .hint(if !online && action.needs_link() {
-                    Some(OFFLINE.into())
-                } else if action == RowAction::CopyId {
-                    session_hint(chat)
-                } else {
-                    None
-                })
-                .with_focus(
-                    menu_at
-                        .keyboard
-                        .as_ref()
-                        .and_then(|keys| keys.items.iter().find(|(key, _)| *key == action).map(|(_, focus)| focus.clone())),
-                )
-                .danger(matches!(action, RowAction::Delete)),
+            let item = MenuItem::new(
+                format!("sidebar-menu-{key}"),
+                label,
+                Rc::new(move |window, cx| {
+                    let _ = sidebar.update(cx, |this, cx| this.act(action, &id, window, cx));
+                }),
             )
+            .enabled(online || !action.needs_link())
+            .hint((!online && action.needs_link()).then(|| OFFLINE.into()))
+            .with_focus(
+                menu_at
+                    .keyboard
+                    .as_ref()
+                    .and_then(|keys| keys.items.iter().find(|(key, _)| *key == action).map(|(_, focus)| focus.clone())),
+            )
+            .danger(matches!(action, RowAction::Delete));
+            Line::Item(match action {
+                RowAction::Copy(id) => id.decorate(item, chat, self.tips),
+                _ => item,
+            })
         };
         let lines = vec![
-            item(RowAction::Properties, true),
-            item(RowAction::Rename, true),
-            item(RowAction::CopyId, chat.session_id.is_some()),
+            item(RowAction::Properties),
+            item(RowAction::Rename),
+            item(RowAction::Copy(ChatId::Luna)),
+            item(RowAction::Copy(ChatId::Session)),
             Line::Rule,
-            item(RowAction::Delete, true),
+            item(RowAction::Delete),
         ];
         div()
             .absolute()
@@ -349,7 +335,7 @@ impl Sidebar {
             .left_0()
             .child(
                 deferred(anchored().position(menu_at.at).snap_to_window_with_margin(u(4.)).child(
-                    menu("sidebar-menu", p, u(176.), lines).on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    menu("sidebar-menu", p, u(184.), lines).on_mouse_down_out(cx.listener(|this, _, window, cx| {
                         this.close_menu(window, cx);
                     })),
                 ))
@@ -979,17 +965,13 @@ mod tests {
     fn a_chats_tooltip_shows_its_name_account_and_draft() {
         use crate::workspace::Live;
         let state = crate::demo::chats_state(1, true);
-        let mut chat = state.find("c-parser").expect("the fixture's chat").clone();
+        let chat = state.find("c-parser").expect("the fixture's chat");
         let title = format!("{} · {}", chat.name, chat.account);
         let live = Live { draft: true, ..Default::default() };
-        assert_eq!(super::chat_tip(&chat, &live), [SharedString::from(title.clone()), "draft".into()]);
+        assert_eq!(super::chat_tip(chat, &live), [SharedString::from(title), "draft".into()]);
         let hidden = Live { held: 2, prompt_hidden: true, ..Default::default() };
-        let tip = super::chat_tip(&chat, &hidden);
+        let tip = super::chat_tip(chat, &hidden);
         assert_eq!(tip[1].as_ref(), "2 held · prompt not visible");
         assert!(tip[2].contains("press Esc"));
-        assert_eq!(super::session_hint(&chat).as_deref(), Some("#0d6f1c"));
-        chat.session_id = None;
-        assert_eq!(super::chat_tip(&chat, &Live::default()), [SharedString::from(title)]);
-        assert!(super::session_hint(&chat).is_none());
     }
 }

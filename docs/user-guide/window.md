@@ -202,9 +202,10 @@ number. With one pane, the number is its place in the focused target's list (wha
 **Ctrl+digit** reaches). Folded groups and folders have no row shortcuts. On the selected row or the row under the pointer,
 the pencil and bin take the place of the account. Use them to rename a
 chat or open the delete confirmation. The right-click menu also offers
-**Copy ID**, with a short ID as a hint. It copies the full Claude Code
-session ID or Codex thread ID. [Luna's tools](agents.md#talking-to-sessions)
-can use it to find the chat. Rest the
+**Copy Luna ID** and **Copy session ID**, each with an ID hint. The second
+item copies the full Claude Code session ID or Codex thread ID and is
+disabled until Luna knows that ID. [Luna's tools](agents.md#talking-to-sessions)
+can use either full ID to find the chat. Rest the
 pointer on a row or dot for the full chat name, account, and any draft
 badge, or on a folder header for its path.
 
@@ -221,7 +222,8 @@ Click the folder chip to open the launch folder, or hover for its label and
 full path. A Git folder's chip
 shows its repository name, with ⎇ for a worktree.
 
-The **…** menu always offers **Copy ID**, **Rename** and **Delete**. Use
+The **…** menu always offers **Copy Luna ID**, **Copy session ID**,
+**Rename** and **Delete**. Use
 **Move to pane N** and **Swap with pane N** to arrange chats on the board.
 **Minimize** takes the chat off the board. As a pane narrows, the helper
 counts shorten and effort, context, Minimize and then model move into **…**.

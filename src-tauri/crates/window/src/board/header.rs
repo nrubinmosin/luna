@@ -1,6 +1,7 @@
 //! A pane's responsive title bar and its overflow menu.
 
 use super::{Board, DIVIDER, MenuAt, Splits};
+use crate::chat_ids::ChatId;
 use crate::dialogs::rows::HelperCounts;
 use crate::host::cmd;
 use crate::kit::{
@@ -544,12 +545,15 @@ impl Board {
         if !lines.is_empty() {
             lines.push(Line::Rule);
         }
-        let copy_label = chat.session_id.as_ref().map_or_else(|| "Copy ID".to_owned(), |id| format!("Copy ID  {id}"));
-        let copied = place.clone();
-        if chat.session_id.is_some() {
-            lines.push(self.action("copy-id", copy_label, vec![], cx, move |b, _, cx| b.copy_id(&copied, cx)));
-        } else {
-            lines.push(Line::Item(MenuItem::new("menu-copy-id", copy_label, Rc::new(|_, _| {})).enabled(false)));
+        for id in [ChatId::Luna, ChatId::Session] {
+            let (key, label) = id.item();
+            let copied = place.clone();
+            let item = self.action_item(key, label.into(), cx, move |b, _, cx| {
+                if let Some(owner) = b.owner(&copied, cx) {
+                    id.copy(&owner, &copied, cx);
+                }
+            });
+            lines.push(Line::Item(id.decorate(item, chat, self.tips)));
         }
         let session = place.clone();
         lines.push(self.action("properties", "Properties…".into(), vec![], cx, move |_, window, cx| {
@@ -606,9 +610,9 @@ impl Board {
         .inset_0();
         let want = menu_height(&lines, u(320.));
         let inset = u(pad + (button_w + 2. + gap) * (usize::from(show_minimize) + usize::from(show_close)) as f32);
-        let (above, room, width) = self.menu_bar.get().map_or((false, want, u(160.)), |(bar, window)| {
+        let (above, room, width) = self.menu_bar.get().map_or((false, want, u(184.)), |(bar, window)| {
             let (above, room) = menu_side(bar, window, want);
-            (above, room, (bar.right() - inset - u(MENU_MARGIN)).max(u(160.)).min(u(260.)))
+            (above, room, (bar.right() - inset - u(MENU_MARGIN)).max(u(184.)).min(u(260.)))
         });
         let height = menu_height(&lines, room.min(u(320.)));
         let popup = menu_with_scroll("pane-menu", p, width, lines, Some((&self.menu_scroll, &self.menu_first)))
@@ -630,15 +634,22 @@ impl Board {
         &self,
         key: &str,
         label: String,
-        mut tips: Vec<SharedString>,
+        tips: Vec<SharedString>,
         cx: &mut Context<Self>,
         run: impl Fn(&mut Board, &mut Window, &mut Context<Board>) + 'static,
     ) -> Line {
-        if key == "copy-id" {
-            tips.push(label.clone().into());
-        }
+        Line::Item(self.action_item(key, label, cx, run).truncate(self.tips, tips))
+    }
+
+    fn action_item(
+        &self,
+        key: &str,
+        label: String,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Board, &mut Window, &mut Context<Board>) + 'static,
+    ) -> MenuItem {
         let board = cx.entity().downgrade();
-        let item = MenuItem::new(
+        MenuItem::new(
             format!("menu-{key}"),
             label,
             Rc::new(move |window, cx| {
@@ -654,8 +665,6 @@ impl Board {
         )
         .danger(key == "delete")
         .keyboard()
-        .truncate(self.tips, tips);
-        Line::Item(item)
     }
 }
 

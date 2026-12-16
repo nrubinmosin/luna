@@ -328,8 +328,11 @@ launch folder in the file manager, or hover for its label and full path. The chi
 shows the repository name for a folder in Git. For a worktree it shows the
 main repository's name with ⎇.
 
-Open **…** for **Copy ID**, **Rename**, **Delete**, and the details and
-controls that do not fit. **Minimize** takes the chat off the board.
+Open **…** for **Copy Luna ID**, **Copy session ID**, **Rename**,
+**Delete**, and the details and controls that do not fit. The copy items
+show ID hints and copy the full IDs. **Copy session ID** is disabled
+until the Claude Code session ID or Codex thread ID is known.
+**Minimize** takes the chat off the board.
 **Close** asks before deleting the chat.
 See [The window and panes](window.md#chats-and-boards) for board controls.
 

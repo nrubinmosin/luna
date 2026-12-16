@@ -830,14 +830,14 @@ pub fn scenes() -> Vec<Scene> {
         let folder = bottom_state.folders.last_mut().unwrap();
         folder.open = true;
         folder.chats.extend((1..=36).map(|n| crate::state::Chat {
-            id: format!("sidebar-chat-{n}"),
+            id: format!("a81a02c7-0000-4000-8000-{n:012}"),
             name: format!("Chat {n}"),
             session_id: None,
             ..example.clone()
         }));
         let mut bottom_menu = chats("sidebar-menu-bottom", bottom_state);
         bottom_menu.window_act = Some(|w, window, cx| {
-            w.sidebar.update(cx, |s, cx| s.demo_bottom_menu("sidebar-chat-36", window, cx));
+            w.sidebar.update(cx, |s, cx| s.demo_bottom_menu("a81a02c7-0000-4000-8000-000000000036", window, cx));
         });
         let mut renaming = chats("sidebar-rename", chats_state(2, true));
         renaming.window_act = Some(|w, window, cx| w.sidebar.update(cx, |s, cx| s.rename("c-notes", window, cx)));
