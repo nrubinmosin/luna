@@ -384,7 +384,7 @@ function Invoke-Switch {
                 'after-proxy-installer', 'after-proxy-create'
             } elseif ($Case -ceq 'Update') { 'after-create', 'failed-handshake' } else { @() }
             function Wait-IdleUpdateFixture {
-                Until 'guest idle before Update' {
+                Until 'guest to become idle for maintenance' {
                     try { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
                     catch {
                         if ($_.Exception.Message -cne 'Provision test driver failed: another Docker environment operation is in progress') { throw }
@@ -474,6 +474,7 @@ function Invoke-Switch {
                 Drive @("put 1 $chat", 'focus 1', 'text exit', 'keys enter')
             }
             Until 'reattached guest to become idle' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
+            if ($Case -ceq 'Update') { Drive @('unseat 1') }
             Drive @('board-target this-pc')
             Expect-Drive 'links' 'This PC Up.*board ThisPc'
             $beforeRefresh = Checkpoint
@@ -494,6 +495,12 @@ function Invoke-Switch {
             if ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/git', 'rev-parse', 'HEAD')) -cne $repoHead) { throw 'Git HEAD did not survive Refresh' }
             Record-Acceptance 'sameImageRefreshKeptBothVolumes' @{ container = $after; image = $updateImageId }
             if ($Case -ceq 'EndToEnd') {
+                Expect-Drive 'links' "This PC Up, $name Up" 60
+                Until 'visible Codex chat after Refresh' { (@(Guest-Fakes $after) -join ',') -match '^codex:[0-9]+$' }
+                Drive @('panel close', "board-target $name", 'put 1 2')
+                Expect-Drive 'dump' ('seats \[Some\("' + [regex]::Escape($acceptanceChats[1].id) + '"\)')
+                Drive @('focus 1', 'text exit', 'keys enter')
+                Wait-IdleUpdateFixture
                 Record-Acceptance 'cleanReplacementAttachment'
                 Drive @('board-target this-pc')
                 Expect-Drive 'links' 'This PC Up.*board ThisPc'
