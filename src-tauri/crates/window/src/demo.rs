@@ -329,6 +329,9 @@ impl Scene {
                 }),
             );
         }
+        if self.name.starts_with("accounts-paste-") {
+            crate::panels::demo::account_paste(&host);
+        }
         if self.name.starts_with("accounts-editor-") {
             crate::panels::demo::account_editor(&host, self.name);
         }
@@ -469,6 +472,9 @@ impl Scene {
             guest.answer(cmd::WINDOW_STATE, saved);
             if accounts_demo {
                 crate::panels::demo::answer_all(&guest);
+                if self.name.starts_with("accounts-paste-") {
+                    crate::panels::demo::account_paste(&guest);
+                }
                 guest.answer(
                     cmd::LIST_ACCOUNTS,
                     json!([

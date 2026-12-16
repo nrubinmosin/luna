@@ -204,8 +204,8 @@ impl Paste {
     }
 
     #[cfg(any(test, luna_test, feature = "shots"))]
-    pub fn pick_first(&mut self, cx: &mut Context<Self>) {
-        let source = self.groups.iter().find_map(|group| {
+    pub fn pick_first(&mut self, group_name: Option<&str>, cx: &mut Context<Self>) {
+        let source = self.groups.iter().filter(|group| group_name.is_none_or(|name| group.name == name)).find_map(|group| {
             let scope = group.scope.as_ref()?;
             let account = group.accounts.as_ref()?.iter().find(|a| scope.target() != self.scope.target() || a.name != self.account.name)?;
             Some(Source { group: group.name.clone(), scope: scope.clone(), account: account.clone() })
@@ -505,16 +505,17 @@ impl AccountsPanel {
 
     #[cfg(any(test, luna_test, feature = "shots"))]
     pub(crate) fn paste_drive(&mut self, action: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Ok(index) = action.parse::<usize>() {
-            if let Some(account) = self.accounts.as_ref().and_then(|accounts| accounts.get(index)).cloned() {
-                self.open_paste(account, window, cx);
-                return true;
-            }
+        if let Ok(index) = action.parse::<usize>()
+            && let Some(account) = self.accounts.as_ref().and_then(|accounts| accounts.get(index)).cloned()
+        {
+            self.open_paste(account, window, cx);
+            return true;
         }
         if let Some(paste) = &self.paste {
             match action {
-                "source" => paste.update(cx, Paste::pick_first),
+                "source" => paste.update(cx, |v, cx| v.pick_first(None, cx)),
                 "apply" => paste.update(cx, Paste::apply),
+                action if action.starts_with("source ") => paste.update(cx, |v, cx| v.pick_first(Some(&action[7..]), cx)),
                 _ => return false,
             }
             return true;

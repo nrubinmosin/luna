@@ -440,8 +440,6 @@ pub(super) fn live(entry: &Entry) {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Delivery {
     desired: Option<Revision>,
-    #[serde(skip)]
-    received: Option<Revision>,
     applied: Option<Revision>,
     state: DeliveryState,
     library: Option<String>,
@@ -475,7 +473,6 @@ impl Delivery {
 
     fn disconnect(&mut self) {
         self.library = None;
-        self.received = None;
         self.applied = None;
         if self.state == DeliveryState::Applied {
             self.state = DeliveryState::Pending;
@@ -521,19 +518,19 @@ impl Delivery {
         self.retry_after = None;
         self.desired = Some(snapshot.revision().clone());
         self.skipped = skipped;
-        self.state = if self.received == self.desired {
-            DeliveryState::Applied
-        } else {
-            match send(&snapshot)? {
-                Ok(rev) if &rev == snapshot.revision() => {
-                    self.received = Some(rev);
-                    DeliveryState::Applied
-                }
-                Ok(_) | Err(Failure::Busy) => DeliveryState::Pending,
-                Err(why) => self.defer(why),
+        if self.applied == self.desired {
+            self.state = DeliveryState::Applied;
+            return Ok(());
+        }
+        self.applied = None;
+        self.state = match send(&snapshot)? {
+            Ok(rev) if &rev == snapshot.revision() => {
+                self.applied = Some(rev);
+                DeliveryState::Applied
             }
+            Ok(_) | Err(Failure::Busy) => DeliveryState::Pending,
+            Err(why) => self.defer(why),
         };
-        self.applied = (self.state == DeliveryState::Applied).then(|| self.received.clone()).flatten();
         Ok(())
     }
 }

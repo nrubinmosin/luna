@@ -258,18 +258,7 @@ pub fn answer_all(host: &FakeHost) {
         json!({ "provider": "claude", "name": "office", "path": "C:\\Users\\me\\luna-accounts\\anthropic\\office" }),
     );
     host.answer(cmd::ACCOUNT_IDENTITY, json!({ "path": "C:\\Users\\me\\luna-accounts\\anthropic\\work", "id": "f00d:01" }));
-    host.respond(cmd::ACCOUNT_SETTINGS_PASTE, |args| {
-        json!({"revision":"preview","rows": if args["peerWindows"].is_boolean() { json!([
-        {"key":["model"],"value":"\"sonnet\"","hidden":false,"review":false},
-        {"key":["env","ANTHROPIC_API_KEY"],"hidden":true,"review":false},
-        {"key":["statusLine"],"value":"{\"command\":\"echo ready\"}","hidden":false,"review":true},
-        {"key":["logFile"],"hidden":false,"review":false,"reason":"Windows path"}
-    ]) } else { json!([{"key":["model"],"value":"\"opus\"","hidden":false,"review":false}]) }})
-    });
-    host.respond(
-        cmd::EDIT_ACCOUNT_IDENTITY,
-        |args| json!({ "path": accounts()[0]["path"], "id": if args["name"] == "home" { "f00d:02" } else { "f00d:01" } }),
-    );
+    host.answer(cmd::EDIT_ACCOUNT_IDENTITY, json!({ "path": accounts()[0]["path"], "id": "f00d:01" }));
     host.answer(cmd::DELETE_ACCOUNT_CHECKED, Value::Null);
     let sync = json!({ "claude": "work", "codex": null, "onStart": false });
     for c in [cmd::SETTINGS_SYNC_STATE, cmd::SET_SETTINGS_PARENT, cmd::SET_SETTINGS_SYNC_ON_START] {
@@ -334,7 +323,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("accounts-device", vec!["panel accounts", "accounts-target work", "signin 1"]),
         ("accounts-rules", vec!["panel accounts", "accounts-target This PC", "rename 0", "rename-to office"]),
         ("accounts-paste-sources", vec!["panel accounts", "paste-settings 0"]),
-        ("accounts-paste-review", vec!["panel accounts", "paste-settings 0", "paste-settings source"]),
+        ("accounts-paste-review", vec!["panel accounts", "paste-settings 0", "paste-settings source work"]),
         ("accounts-add", vec!["panel accounts", "adding"]),
         ("accounts-parent", vec!["panel accounts", "menu accounts-parent-claude"]),
         ("accounts-shared-single", vec!["panel accounts", "menu accounts-parent-codex"]),
@@ -349,6 +338,21 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("accounts-editor-recovery", vec!["panel accounts", "edit-account 0"]),
         ("accounts-editor-kept-draft", vec!["panel accounts", "edit-account 0", "config text {}", "config review-kept"]),
     ]
+}
+
+pub fn account_paste(host: &FakeHost) {
+    host.respond(cmd::ACCOUNT_SETTINGS_PASTE, |args| {
+        json!({"revision":"preview","rows": if args["peerWindows"].is_boolean() { json!([
+        {"key":["model"],"value":"\"sonnet\"","hidden":false,"review":false},
+        {"key":["env","ANTHROPIC_API_KEY"],"hidden":true,"review":false},
+        {"key":["statusLine"],"value":"{\"command\":\"echo ready\"}","hidden":false,"review":true},
+        {"key":["logFile"],"hidden":false,"review":false,"reason":"Windows path"}
+    ]) } else { json!([{"key":["model"],"value":"\"opus\"","hidden":false,"review":false}]) }})
+    });
+    host.respond(
+        cmd::EDIT_ACCOUNT_IDENTITY,
+        |args| json!({ "path": accounts()[0]["path"], "id": if args["name"] == "home" { "f00d:02" } else { "f00d:01" } }),
+    );
 }
 
 /// Settings editor fixtures are scoped to these scenes, leaving the shared
