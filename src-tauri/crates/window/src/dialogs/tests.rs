@@ -1306,7 +1306,7 @@ fn sidebar_folder_actions_stay_with_their_group_and_wait_for_its_link(cx: &mut T
     d.click(plus);
     let Some(Dialog::NewChat(dialog)) = d.dialog() else { panic!("missing folder dialog") };
     assert_eq!(d.state().focus_target(), Some(crate::identity::Target::ThisPc));
-    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
     assert!(dialog.read_with(d.cx, |v, cx| v.accounts(cx).is_empty()));
 }
 
@@ -1647,7 +1647,7 @@ fn quick_chat_uses_the_focused_copy_of_a_colliding_id_and_remembers_its_target(c
     d.settle();
     assert!(d.state().home_chat().is_none());
     let next = d.new_chat();
-    assert_eq!(next.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
+    assert_eq!(next.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
     d.escape();
     d.cx.update(|window, cx| crate::focus_target(d.models.clone(), Some("c-parser"), window, cx));
     d.settle();
@@ -1669,7 +1669,7 @@ fn changing_target_discards_consent_models_and_late_answers_even_on_a_round_trip
     let Some(Dialog::NewChat(second)) = d.dialog() else { panic!() };
     assert_ne!(first, second);
     assert!(!first.read_with(d.cx, |v, _| v.can_create()));
-    assert!(second.read_with(d.cx, |v, _| v.folder == "/work/site"
+    assert!(second.read_with(d.cx, |v, _| v.folder == "/home/agent/projects"
         && v.claude.touched.is_empty()
         && v.account.as_ref().unwrap().path == "/accounts/work"));
     guest.defer(cmd::CODEX_FOLDER_TRUSTED);
