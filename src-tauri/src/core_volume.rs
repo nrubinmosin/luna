@@ -31,8 +31,12 @@ pub(crate) fn init(data: &Path) -> Result<(), String> {
 
 fn check_layout(volume: &Path, data: &Path) -> Result<(), String> {
     let expected = || "The environment needs its data and projects volumes at /home/agent and /home/agent/projects".to_owned();
-    if volume != Path::new(crate::environments::HOME)
-        || data != Path::new(crate::environments::DATA)
+    #[cfg(luna_test)]
+    let fixture = relay_fixture_volume(volume);
+    #[cfg(not(luna_test))]
+    let fixture = false;
+    if (!fixture && volume != Path::new(crate::environments::HOME))
+        || data != volume.join(".luna")
         || volume.canonicalize().ok().as_deref() != Some(volume)
     {
         return Err(expected());
@@ -40,18 +44,35 @@ fn check_layout(volume: &Path, data: &Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         use crate::held::Dir;
-        let parent = Dir::viewer_root(Path::new("/home")).map_err(|_| expected())?;
-        let home = parent.browser_child("agent").map_err(|_| expected())?;
+        let home = Dir::viewer_root(volume).map_err(|_| expected())?;
         let projects = home.browser_child("projects").map_err(|_| expected())?;
         let data = home.browser_child(".luna").map_err(|_| expected())?;
-        if parent.same_mount(&home).map_err(|_| expected())?
-            || home.same_mount(&projects).map_err(|_| expected())?
-            || !home.same_mount(&data).map_err(|_| expected())?
-        {
+        if !home.same_mount(&data).map_err(|_| expected())? {
             return Err(expected());
+        }
+        if !fixture {
+            let parent = Dir::viewer_root(Path::new("/home")).map_err(|_| expected())?;
+            if parent.same_mount(&home).map_err(|_| expected())? || home.same_mount(&projects).map_err(|_| expected())? {
+                return Err(expected());
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(luna_test)]
+fn relay_fixture_volume(volume: &Path) -> bool {
+    // The test runner creates a private directory here as root. The
+    // unprivileged relay exercises guest startup without mounting volumes.
+    volume.parent().is_some_and(|parent| {
+        parent.parent() == Some(Path::new("/var/lib/docker/volumes"))
+            && volume.file_name().is_some_and(|name| name == "_data")
+            && parent.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                name.strip_prefix("lr-")
+                    .and_then(|name| name.strip_suffix("-luna-test"))
+                    .is_some_and(|nonce| !nonce.is_empty() && nonce.len() <= 16 && nonce.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+    })
 }
 
 /// Never take a persisted host override as authority to select a guest
