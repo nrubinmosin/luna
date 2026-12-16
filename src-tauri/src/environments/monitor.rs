@@ -1047,6 +1047,18 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_docker_guest_observations_keep_the_hold() {
+        let id = super::super::fresh_id();
+        let mut report = Observation::default();
+        for reason in ["Docker inspect timed out", "Docker container is paused", "Running guest could not be verified"] {
+            report.set(&id, Instant::now(), Some(FRESH), None);
+            assert!(report.fresh_idle());
+            report.failed(&id, Instant::now(), &ObserveError::Control(reason.into()));
+            assert!(!report.fresh_idle());
+        }
+    }
+
+    #[test]
     fn launch_or_loss_after_an_idle_heartbeat_vetoes_replacement() {
         for failure in [Some("a launch raced the seal"), None] {
             let id = super::super::fresh_id();

@@ -49,7 +49,11 @@ pub(super) fn status(engine: &Option<Engine<'_>>, e: &Entry, checking: bool) -> 
         && e.volume_created.is_some()
         && matches!(e.recovery_reason, Some(RecoveryReason::MissingContainerReceipt | RecoveryReason::MissingSeedReceipt));
     if recoverable_create && (result.is_ok() || result.as_ref().is_err_and(|error| error.blocked)) {
-        return ("Needs recovery", stopped_receipts(probe, e).is_ok(), false);
+        return if stopped_receipts(probe, e).is_ok() {
+            ("Needs recovery", true, false)
+        } else {
+            ("Docker guest state could not be verified as stopped. Retry.", false, false)
+        };
     }
     let blocked = result.as_ref().is_err_and(|error| error.blocked)
         || (result.is_ok() && (e.lost_candidate() || e.missing_receipt() && e.volume_created.is_none()))
@@ -63,11 +67,13 @@ pub(super) fn status(engine: &Option<Engine<'_>>, e: &Entry, checking: bool) -> 
     }
     if !e.layout3() {
         return match result {
-            Ok(Some(State::Running)) if e.ready && e.maintenance == logic::MAINTENANCE_VERSION && !e.recovery && e.update.is_none() => {
-                ("Running", true, false)
+            Ok(Some(State::Running)) if e.ready && e.maintenance == logic::MAINTENANCE_VERSION => {
+                ("Running", !e.recovery && e.update.is_none(), false)
             }
             Ok(Some(State::Running)) if e.ready => ("Docker guest is running. Check Docker Desktop and retry.", false, false),
-            Ok(_) if !e.recovery || e.source().is_some() || e.missing_receipt() => ("Older environment layout", true, false),
+            Ok(_) if !e.recovery || e.update.is_some() || e.source().is_some() || e.missing_receipt() => {
+                ("Older environment layout", true, false)
+            }
             _ => ("Docker resources could not be verified. Retry.", false, false),
         };
     }
@@ -123,6 +129,16 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
         e.require_current()?;
     }
     let legacy = e.require_current().is_err();
+    if action == Action::Stop && legacy && (e.recovery || e.update.is_some()) {
+        let docker = docker()?;
+        let engine = Engine::new(docker.borrow())?;
+        progress(Progress::CheckingActivity);
+        if preflight(&engine, e).map_err(|error| error.reason)? != Some(State::Running) {
+            return Err("The recorded guest could not be verified as running. Retry.".into());
+        }
+        // The candidate may still use the sidecar. Stop only the verified original.
+        return stop(&engine, e).map(|()| None);
+    }
     if action == Action::Remove && (e.source().is_some() || e.missing_receipt() || (legacy && e.update.is_some())) {
         let docker = docker()?;
         let engine = Engine::new(docker.borrow())?;

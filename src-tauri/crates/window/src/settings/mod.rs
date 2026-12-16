@@ -250,6 +250,7 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
         volume: "work-luna".into(),
         fingerprint: "old".into(),
         removable: true,
+        forget_resources: None,
         removing: false,
     };
     let removal = row.lifecycle(3, cmd::ENVIRONMENT_REMOVE).unwrap();

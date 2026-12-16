@@ -327,12 +327,12 @@ fn valid_candidate(next: &Entry, welcome: &Welcome) -> bool {
 }
 
 // Return the ID of an unverified candidate that has lost its rollback
-// target. Neither recovery nor Forget may destroy the only container.
+// target. Neither recovery nor removal may destroy the only unverified container.
 pub(super) fn discard_candidate(engine: &Engine<'_>, old: &Entry, journal: &Journal) -> Result<Option<String>, String> {
     let mut next = candidate(old, journal);
     if let Some(id) = &journal.candidate {
         if engine.has_container(id)? {
-            // Forget can follow a verified update past removal and even
+            // Explicit removal can follow a verified update past removal and even
             // rename. Only an exact full-ID lookup can prove absence.
             if engine.has_container(old.record.container_id.as_deref().ok_or(RECOVERY)?)? {
                 stopped(engine, old)?;

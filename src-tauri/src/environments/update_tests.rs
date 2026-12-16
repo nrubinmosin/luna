@@ -1369,7 +1369,10 @@ fn legacy_forget_requires_a_fresh_stopped_receipt_even_with_a_permanent_volume_m
         r.old = Some(false);
         r.fault = Fault::None;
     }
-    let notice = f.lifecycle(Action::Forget, &request).unwrap().unwrap();
+    let notice =
+        lifecycle::apply(Target::open(&f.driver.root, &request.id).unwrap(), || Ok(&f.driver.docker), Action::Forget, &request, &|_| {})
+            .unwrap()
+            .unwrap();
     assert!(notice.contains(OLD));
     assert!(notice.contains(&old.record.volume));
     assert!(f.actions().is_empty());
@@ -1392,8 +1395,9 @@ fn forget_after_journal_keeps_a_replacement_data_volume_and_docker_resources() {
     let status = lifecycle::status(&Some(Engine::new(&f.driver.docker).unwrap()), &saved, true);
     assert!(!status.1 && status.2);
     assert!(f.act(Action::Remove).is_err());
-    assert!(f.act(Action::Forget).unwrap().unwrap().contains(&saved.record.volume));
+    f.act(Action::Forget).unwrap();
     assert!(f.actions().is_empty());
     assert!(f.runtime.lock().unwrap().volume);
+    assert!(f.proxy.lock().unwrap().has_projects(&saved));
     assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
 }
