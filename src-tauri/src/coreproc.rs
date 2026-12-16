@@ -886,11 +886,12 @@ fn requests(
         }
         match req.cmd.as_str() {
             luna_window::guest_attachment::COMMAND => {
+                let refused = || Err("Attachments require a guest UI connection.".into());
                 #[cfg(target_os = "linux")]
-                let result = attachments.as_ref().map(|connection| connection.call(req.args));
+                let result = attachments.as_ref().map_or_else(refused, |connection| connection.call(req.args));
                 #[cfg(not(target_os = "linux"))]
-                let result: Option<Result<serde_json::Value, String>> = None;
-                answer(replies, req.id, result.unwrap_or_else(|| Err("Attachments require a guest UI connection.".into())));
+                let result = refused();
+                answer(replies, req.id, result);
             }
             "info" => answer(replies, req.id, serde_json::to_value(Welcome::of_this_process(started)).map_err(|e| e.to_string())),
             cmd if matches!(cmd, "shutdown" | "quit_all") || fixture_idle_shutdown(cmd) => {
