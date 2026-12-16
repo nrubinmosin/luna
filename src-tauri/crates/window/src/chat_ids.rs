@@ -1,7 +1,7 @@
 use crate::kit::MenuItem;
 use crate::models::Models;
 use crate::state::{Chat, Place};
-use gpui::Context;
+use gpui::{AppContext, Context};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChatId {

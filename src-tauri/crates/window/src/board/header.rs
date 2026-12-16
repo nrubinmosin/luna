@@ -553,7 +553,7 @@ impl Board {
                     id.copy(&owner, &copied, cx);
                 }
             });
-            lines.push(Line::Item(id.decorate(item, chat, self.tips)));
+            lines.push(Line::Item(id.decorate(item, &chat, self.tips)));
         }
         let session = place.clone();
         lines.push(self.action("properties", "Properties…".into(), vec![], cx, move |_, window, cx| {
