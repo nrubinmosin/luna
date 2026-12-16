@@ -78,4 +78,16 @@ mod tests {
             .collect();
         assert!(strays.is_empty(), "paint outside the kit (kit/paint.rs has the tokens): {strays:#?}");
     }
+
+    #[test]
+    fn window_animations_do_not_repeat() {
+        let mut files = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        for (path, text) in files {
+            let code: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            for repeating in [concat!(".repeat", "()"), concat!(".repeat_", "synced(")] {
+                assert!(!code.contains(repeating), "repeating animation in {path}");
+            }
+        }
+    }
 }

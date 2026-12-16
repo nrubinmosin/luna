@@ -2266,10 +2266,10 @@ child and the label draws over it. It keeps where it stands in its element
 state, keyed by the control's id, asks for a frame only while a change
 eases and redraws its view only when the hover or the press changes, so it
 handles no click and lets every event through, and an idle window still
-draws nothing; nothing loops. The shots set `reduce_motion` and catch each
-change at its end; the tests get none. (The working dot's pulse and the
-prompt's cursor blink of the mockup's table are not carried over: both
-would draw frames for as long as they last.)
+draws nothing. The crash report and incoming Docker questions appear
+immediately. A working chat uses a steady green dot, so its status alone
+requests no frames. The terminal and editor carets are steady too. The
+shots set `reduce_motion` and catch each change at its end.
 
 The kit (`kit/`) is the one place a face is painted. `paint.rs` holds the
 tokens: the control's height (22; 16 for a small one), the radius ladder,

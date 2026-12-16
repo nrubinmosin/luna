@@ -134,6 +134,10 @@ const QUEUE_MAX: usize = 256;
 /// copy; on macOS Cmd+C and Cmd+V as well.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
+        // Leave these to take_key so they use the same PTY input queue as
+        // the other terminal keys. Root still handles them outside a terminal.
+        KeyBinding::new("tab", gpui::NoAction, Some(CONTEXT)),
+        KeyBinding::new("shift-tab", gpui::NoAction, Some(CONTEXT)),
         KeyBinding::new("ctrl-c", CopyOrInterrupt, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-c", Copy, Some(CONTEXT)),
         KeyBinding::new("ctrl-insert", Copy, Some(CONTEXT)),
@@ -1106,15 +1110,18 @@ impl TermPane {
     /// Input typed into the session: the view goes back to the bottom and a
     /// selection is dropped.
     fn type_in(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        {
+        let changed = {
             let mut term = self.parser.term.lock();
-            if term.grid().display_offset() != 0 {
+            let scrolled = term.grid().display_offset() != 0;
+            if scrolled {
                 term.scroll_display(Scroll::Bottom);
             }
-            term.selection = None;
-        }
+            term.selection.take().is_some() || scrolled
+        };
         let sent = self.io.write(text);
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
         sent
     }
 
