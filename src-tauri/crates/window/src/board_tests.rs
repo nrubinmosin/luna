@@ -82,11 +82,15 @@ fn terminal_tab_reaches_the_pty_with_the_component_root(cx: &mut TestAppContext)
         assert_eq!(w.typed(id).concat(), "\t\x1b[Z\x03", "{id}");
         assert_eq!(w.focused_terminal().as_deref(), Some(id));
     }
-    w.ws(|ws, cx| ws.show_chat("c-notes", cx));
-    w.keys("x tab shift-tab");
-    assert_eq!(w.typed("c-notes").concat(), "x\t\x1b[Z");
-    assert_eq!(w.focused_terminal().as_deref(), Some("c-notes"));
-    w.keys("shift-escape");
+    for (key, bytes) in [("tab", "\t"), ("shift-tab", "\x1b[Z")] {
+        w.ws(|ws, cx| ws.show_chat("c-notes", cx));
+        assert!(w.peek_frame_focused());
+        let before = w.typed("c-notes").len();
+        w.keys(key);
+        assert_eq!(w.typed("c-notes")[before..].concat(), bytes);
+        assert_eq!(w.focused_terminal().as_deref(), Some("c-notes"));
+        w.keys("shift-escape");
+    }
 
     let (guest, host) = attach_catalog(&mut w, &demo::chats_state(2, true), up());
     for id in ["c-parser", "c-codex"] {
@@ -121,6 +125,15 @@ fn tab_moves_focus_outside_the_terminal_with_the_component_root(cx: &mut TestApp
     w.focus("c-parser");
     w.keys("shift-f6");
     check(&mut w, "pane controls");
+    w.ws(|ws, cx| ws.show_chat("c-notes", cx));
+    assert!(w.peek_frame_focused());
+    w.keys("shift-f6");
+    assert!(!w.peek_frame_focused());
+    let board = w.view.read_with(w.cx, |v, _| v.board.clone());
+    assert!(w.cx.update(|window, cx| board.read(cx).peek_focus.contains_focused(window, cx)));
+    check(&mut w, "peek controls");
+    assert!(w.typed("c-notes").is_empty());
+    w.keys("shift-escape");
     w.focus("c-parser");
     w.keys("f6 tab");
     check(&mut w, "chat list");
@@ -171,25 +184,21 @@ fn redraw_counts(cx: &mut TestAppContext, panes: usize) {
             draws
         })
     };
-    for guest in [false, true] {
-        if guest {
-            let _ = attach_catalog(&mut w, &demo::chats_state(1, true), up());
-            w.focus("c-parser");
-        }
+    let measure = |w: &mut W<'_>, guest| {
         for (working, typing) in [(false, false), (true, false), (false, true), (true, true)] {
             let rows = if working { json!([{ "id": "c-parser", "meta": { "status": "busy" } }]) } else { json!([]) };
             w.host.answer(cmd::SESSIONS_META, rows);
             w.tick();
             assert_eq!(w.state().find("c-parser").unwrap().status == Status::Working, working);
             w.keys("x");
-            let before = counts(&mut w);
+            let before = counts(w);
             let mut requests = 0;
             let mut keys = 0;
             for frame in 0..165 {
                 if typing && frame % 16 == 0 {
-                    let before_key = counts(&mut w)[0];
+                    let before_key = counts(w)[0];
                     w.keys("x");
-                    keys += counts(&mut w)[0] - before_key;
+                    keys += counts(w)[0] - before_key;
                     assert!(w.host.output("c-parser", b"x"));
                     terminals[0].read_with(w.cx, |p, _| p.parser().settle());
                     w.cx.run_until_parked();
@@ -197,7 +206,7 @@ fn redraw_counts(cx: &mut TestAppContext, panes: usize) {
                 requests += w.cx.update(|window, cx| window.simulate_next_frame(cx));
                 w.cx.run_until_parked();
             }
-            let after = counts(&mut w);
+            let after = counts(w);
             let draws: Vec<_> = after.iter().zip(before).map(|(after, before)| after - before).collect();
             eprintln!(
                 "panes={panes} guest={guest} working={working} typing={typing} requests={requests} key_frames={keys} draws={draws:?}"
@@ -207,6 +216,20 @@ fn redraw_counts(cx: &mut TestAppContext, panes: usize) {
             assert_eq!(draws[0], if typing { 11 } else { 0 }, "one draw per PTY echo");
             assert_eq!((draws[1], draws[3], draws[5]), (0, 0, 0), "title, sidebar and status stay cached");
             assert_eq!(draws[6], draws[0], "the active terminal draws its echo");
+        }
+    };
+    for guest in [false, true] {
+        if guest {
+            let _ = attach_catalog(&mut w, &demo::chats_state(1, true), up());
+            w.focus("c-parser");
+        }
+        if panes == 1 && !guest {
+            crate::motion::with_motion(|| {
+                w.cx.update(|_, cx| assert!(!crate::motion::still(cx)));
+                measure(&mut w, guest);
+            });
+        } else {
+            measure(&mut w, guest);
         }
     }
 }

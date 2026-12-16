@@ -26,11 +26,11 @@ pub use badge::{badge, capsule, capsule_gel, capsule_raised, dot, helper_pills, 
 pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, primary, segmented, segmented_tipped, toggle};
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
 pub use choice::{check, radio, stepper, switch};
-pub(crate) use frame::alert_content;
 pub use frame::{
     Confirm, Tone, account_meter, alert, card, field, frame, frame_title, frame_with_controls, inset, meter, note, path_text, row, section,
     setting_row, well,
 };
+pub(crate) use frame::{alert_content, frame_with_close_focus};
 pub use menu::{DropItem, Dropdown, Line, MenuItem, caret, menu};
 pub(crate) use menu::{key_target, menu_with_scroll, tab_controls};
 pub(crate) use paint::mix;

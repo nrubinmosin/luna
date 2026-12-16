@@ -253,6 +253,7 @@ pub struct Vitals {
     /// The second click's look again is under way.
     killing: bool,
     popover: Option<Popover>,
+    animate_update_panel: bool,
     arm: Arm,
     /// What the tray was last told of the awake hold (`tray_awake`'s
     /// status): None before the first time.
@@ -356,6 +357,7 @@ impl Vitals {
             scan_id: 0,
             killing: false,
             popover: None,
+            animate_update_panel: false,
             arm: Arm::default(),
             tray_told: None,
             usage_told: None,
@@ -549,6 +551,10 @@ impl Vitals {
 
     pub fn popover(&self) -> Option<Popover> {
         self.popover
+    }
+
+    pub fn animate_update_panel(&self) -> bool {
+        self.animate_update_panel
     }
 
     pub fn arm(&self) -> Arm {
@@ -1201,6 +1207,7 @@ impl Vitals {
             self.arm = Arm { action: armed.action, quiet_s: armed.quiet_s, drain: armed.drain };
         }
         self.popover = if self.popover == Some(which) { None } else { Some(which) };
+        self.animate_update_panel = self.popover == Some(Popover::Update);
         self.notify(cx);
     }
 
@@ -1523,6 +1530,7 @@ impl Vitals {
     fn unsaved(&mut self, offer: desktop::Offer, why: String, cx: &mut Context<Self>) {
         self.update = Update::Unsaved { offer, why, keep: !self.update_stopped };
         self.popover = Some(Popover::Update);
+        self.animate_update_panel = false;
         self.notify(cx);
     }
 

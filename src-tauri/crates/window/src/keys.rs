@@ -155,6 +155,9 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-w", NextWaiting, Some(CONTEXT)),
         KeyBinding::new("ctrl-tab", NextBoard, Some(CONTEXT)),
         KeyBinding::new("f6", FocusChatList, Some(CONTEXT)),
+        // The peek frame forwards its first key to the terminal.
+        KeyBinding::new("tab", gpui::NoAction, Some(crate::board::PEEK_FRAME_CONTEXT)),
+        KeyBinding::new("shift-tab", gpui::NoAction, Some(crate::board::PEEK_FRAME_CONTEXT)),
         // The sidebar's keyboard menu tabs through its own enabled items.
         KeyBinding::new("tab", gpui::NoAction, Some(crate::sidebar::MENU_CONTEXT)),
         KeyBinding::new("shift-tab", gpui::NoAction, Some(crate::sidebar::MENU_CONTEXT)),

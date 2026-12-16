@@ -479,7 +479,7 @@ the board, so the unpinned list can open across the board without changing
 the pane widths. The top-left pin stays in place. The frame expands or
 shrinks with its drop shadow in 150 ms, and the strip and list swap as soon
 as the frame can show the full controls. With reduced motion the frame is
-set straight to its destination and the working dots hold still. On
+set straight to its destination. Working dots are steady. On
 Windows the hover check also reads the window's pointer state, so leaving
 across the window edge collapses the list without a final mouse move.
 Older saves still supply the pin. The sidebar width follows the current

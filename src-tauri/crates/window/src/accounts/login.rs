@@ -16,14 +16,15 @@
 
 use super::{Account, badge, label};
 use crate::host::{Attachment, cmd};
+use crate::keys::FocusPaneControls;
 use crate::kit::{self as ui, OnClick};
 use crate::models::Models;
 use crate::panels::Provider;
 use crate::scale::u;
 use crate::term::{Exited, SessionSpec, TermPane};
 use gpui::{
-    App, AppContext, BorrowAppContext, Context, Entity, EventEmitter, Global, InteractiveElement, IntoElement, ParentElement, Render,
-    Styled, Subscription, Window, div,
+    App, AppContext, BorrowAppContext, Context, Entity, EventEmitter, FocusHandle, Global, InteractiveElement, IntoElement, ParentElement,
+    Render, Styled, Subscription, Window, div,
 };
 use serde_json::json;
 use std::collections::HashSet;
@@ -106,6 +107,7 @@ pub struct LoginWindow {
     /// account's first sign-in.
     bound: Option<String>,
     login: Login,
+    close_focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -127,7 +129,9 @@ impl LoginWindow {
             // closed): the session still ends.
             cx.on_release(|this, cx| this.end(cx)),
         ];
-        let mut login = LoginWindow { models, scope, account, bound, login: Login::Waiting, _subs: subs };
+        let close_focus = cx.focus_handle();
+        close_focus.focus(window, cx);
+        let mut login = LoginWindow { models, scope, account, bound, login: Login::Waiting, close_focus, _subs: subs };
         login.begin(window, cx);
         login
     }
@@ -267,7 +271,7 @@ impl Render for LoginWindow {
                 ui::note(&p, message).px(u(8.)).pb(u(4.)).flex_none()
             }))
             .child(screen);
-        let frame = ui::frame(&p, "login", "Sign in", u(680.), close, body).h(u(500.));
+        let frame = ui::frame_with_close_focus(&p, "login", "Sign in", u(680.), close, body, &self.close_focus).h(u(500.));
         // Give the background fixture enough terminal rows to show a whole
         // wrapped sign-in address alongside the CLI's onboarding banner.
         #[cfg(luna_test)]
@@ -293,6 +297,7 @@ impl Render for LoginWindow {
             .justify_center()
             .bg(ui::scrim(&p))
             .occlude()
+            .on_action(cx.listener(|this, _: &FocusPaneControls, window, cx| this.close_focus.focus(window, cx)))
             .child(frame)
     }
 }

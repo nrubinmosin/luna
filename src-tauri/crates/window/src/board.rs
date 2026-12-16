@@ -47,6 +47,8 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+pub(crate) const PEEK_FRAME_CONTEXT: &str = "LunaPeekFrame";
+
 /// How many terminals stay alive with no pane showing them.
 const WARM: usize = 3;
 
@@ -760,6 +762,7 @@ impl Board {
             .id("peek")
             .selector(|| "peek".into())
             .track_focus(&self.peek_focus)
+            .when(self.peek_focus.is_focused(window) && self.terms.contains_key(&id), |d| d.key_context(PEEK_FRAME_CONTEXT))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 // Only what reaches the frame itself: a key its terminal
                 // left alone bubbles here too. Esc is root.rs's.

@@ -1177,8 +1177,15 @@ impl TermPane {
         // Shift+PageUp/PageDown page through the scrollback, never the PTY.
         if mods == (Mods { shift: true, ..Mods::NONE }) && matches!(ks.key.as_str(), "pageup" | "pagedown") {
             let scroll = if ks.key == "pageup" { Scroll::PageUp } else { Scroll::PageDown };
-            self.parser.term.lock().scroll_display(scroll);
-            cx.notify();
+            let moved = {
+                let mut term = self.parser.term.lock();
+                let before = term.grid().display_offset();
+                term.scroll_display(scroll);
+                term.grid().display_offset() != before
+            };
+            if moved {
+                cx.notify();
+            }
             return true;
         }
         let key = keys::Key { key: &ks.key, key_char: ks.key_char.as_deref(), mods, prefer_text: ev.prefer_character_input };

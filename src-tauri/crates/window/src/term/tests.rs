@@ -296,6 +296,11 @@ impl Pane<'_> {
         self.view.read_with(self.cx, |p, _| p.parser().term.lock().grid().display_offset())
     }
 
+    fn renders(&mut self) -> usize {
+        self.cx.run_until_parked();
+        self.view.read_with(self.cx, |v, _| v.renders)
+    }
+
     fn scroll(&mut self, lines: f32, modifiers: Modifiers) {
         let position = self.at(2.0, 2.0);
         self.cx.simulate_event(ScrollEvent { position, delta: ScrollDelta::Lines(point(0., lines)), modifiers, ..Default::default() });
@@ -554,12 +559,6 @@ fn the_wheel_scrolls_back_reports_or_sends_arrows(cx: &mut TestAppContext) {
     assert!(p.display_offset() > 3);
     p.cx.simulate_keystrokes("shift-pagedown shift-pagedown");
     assert_eq!(p.display_offset(), 0);
-    // Typing goes back to the bottom.
-    p.scroll(5.0, Modifiers::none());
-    p.cx.simulate_input("z");
-    assert_eq!(p.take(), "z");
-    assert_eq!(p.display_offset(), 0);
-
     // The alternate screen with 1007: arrows, in the cursor keys' mode.
     p.output(b"\x1b[?1049h\x1b[?1007h");
     p.scroll(2.0, Modifiers::none());
@@ -572,6 +571,47 @@ fn the_wheel_scrolls_back_reports_or_sends_arrows(cx: &mut TestAppContext) {
     p.scroll(1.0, Modifiers::none());
     p.scroll(-1.0, Modifiers::none());
     assert_eq!(p.take(), "\x1b[<64;3;3M\x1b[<65;3;3M");
+}
+
+#[gpui::test]
+fn keyboard_scrolling_and_input_draw_only_when_the_view_changes(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.cx.simulate_keystrokes("shift-pageup");
+    let before = p.renders();
+    p.cx.simulate_keystrokes("shift-pageup shift-pagedown");
+    assert_eq!(p.renders(), before, "no scrollback");
+
+    p.output("line\r\n".repeat(200).as_bytes());
+    let bottom = p.renders();
+    p.cx.simulate_keystrokes("shift-pagedown");
+    assert_eq!(p.renders(), bottom, "already at the bottom");
+    p.cx.simulate_keystrokes("shift-pageup");
+    assert!(p.display_offset() > 0);
+    assert!(p.renders() > bottom, "scrolling changes the screen");
+    p.scroll(1_000.0, Modifiers::none());
+    let top = p.renders();
+    let offset = p.display_offset();
+    p.cx.simulate_keystrokes("shift-pageup");
+    assert_eq!(p.display_offset(), offset);
+    assert_eq!(p.renders(), top, "already at the top");
+
+    p.cx.simulate_input("z");
+    assert_eq!(p.take(), "z");
+    assert_eq!(p.display_offset(), 0);
+    assert!(p.renders() > top, "typing returns the viewport to the bottom before any echo");
+
+    p.output(b"hello world\r\n");
+    let from = p.at(-0.3, 0.0);
+    let to = p.at(3.0, 0.0);
+    p.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    p.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    p.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    assert!(p.view.read_with(p.cx, |v, _| v.selection().is_some()));
+    let selected = p.renders();
+    p.cx.simulate_input("z");
+    assert_eq!(p.take(), "z");
+    assert!(p.view.read_with(p.cx, |v, _| v.selection().is_none()));
+    assert!(p.renders() > selected, "typing clears the selection before any echo");
 }
 
 #[gpui::test]
@@ -618,6 +658,26 @@ fn ime_composition_is_marked_then_committed(cx: &mut TestAppContext) {
         ime.unmark_text(window, cx);
     });
     assert_eq!(p.take(), "日本語a😀b"); // lang-check: allow
+}
+
+#[gpui::test]
+fn committing_or_canceling_composition_draws_before_any_echo(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    let view = p.view.clone();
+    for (commit, sent) in [(true, "final"), (false, "")] {
+        p.cx.update(|window, cx| {
+            let mut ime = ElementInputHandler::new(Bounds::default(), view.clone());
+            ime.replace_and_mark_text_in_range(None, "draft", None, window, cx);
+        });
+        let before = p.renders();
+        p.cx.update(|window, cx| {
+            let mut ime = ElementInputHandler::new(Bounds::default(), view.clone());
+            ime.replace_text_in_range(None, sent, window, cx);
+            assert_eq!(ime.marked_text_range(window, cx), None);
+        });
+        assert_eq!(p.take(), sent);
+        assert!(p.renders() > before, "composition cleared, commit={commit}");
+    }
 }
 
 #[gpui::test]
