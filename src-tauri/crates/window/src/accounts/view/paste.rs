@@ -216,7 +216,7 @@ impl Paste {
     }
 
     fn groups(&self, p: &Palette, cx: &Context<Self>) -> Div {
-        let mut result = div().flex().flex_col().gap(u(8.)).p(u(10.));
+        let mut result = div().flex_1().min_h_0().flex().flex_col().gap(u(8.)).p(u(10.));
         for (i, group) in self.groups.iter().enumerate() {
             let mut rows = ui::card(p).child(div().flex_none().font_weight(FontWeight::BOLD).child(group.name.clone()));
             match (&group.scope, &group.accounts) {
@@ -245,7 +245,7 @@ impl Paste {
     }
 
     fn rows(&self, review: &Review, p: &Palette, cx: &Context<Self>) -> Div {
-        let mut area = div().flex().flex_col().gap(u(6.)).p(u(10.));
+        let mut area = div().flex_1().min_h_0().flex().flex_col().gap(u(6.)).p(u(10.));
         if review.guarded {
             area = area.child(ui::alert(p, Tone::Attention,
                 "Review each setting before copying to This PC. Hooks and commands can run here. Permissions, sandbox, and approval settings affect what the CLI can do.",
@@ -407,7 +407,7 @@ impl Render for Paste {
             .gap(u(6.))
             .p(u(10.))
             .child(div().truncate().font_weight(FontWeight::BOLD).child(header))
-            .child(div().flex_1().min_h_0().child(ui::scroll("paste-scroll", &p, area)))
+            .child(div().flex_1().min_h_0().flex().flex_col().child(ui::scroll("paste-scroll", &p, area)))
             .children(self.error.as_ref().map(|e| ui::alert(&p, Tone::Trouble, e.clone())));
         if let Some(review) = &self.review {
             let back = self.act(cx, |v, cx| {

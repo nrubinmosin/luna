@@ -828,6 +828,20 @@ fn caption_buttons_are_required_when_gpui_draws_them() {
     }
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_paste_review_scrolls_to_the_last_key_and_keeps_its_footer(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene = demo::scenes().into_iter().find(|s| s.name == "accounts-paste-review" && s.theme == ThemePref::Light).unwrap();
+    let at = *SIZES.last().unwrap();
+    let (_, vcx) = open(cx, &scene, at);
+    let bounds = size(px(at.0), px(at.1));
+    let footer = vcx.debug_bounds("paste-apply").unwrap();
+    assert!(vcx.debug_bounds("paste-key-3").is_some());
+    assert_eq!(out_of_reach(vcx, scene.name, &["paste-key-3"], bounds, Reach::Within("account-paste")), [],);
+    assert_eq!(vcx.debug_bounds("paste-apply"), Some(footer));
+}
+
 /// A frame with a Send button in it, for the check's own test: the frame on
 /// screen and `frame_h` tall, the button `button_w` wide where `button_top`
 /// puts it, which the frame clips or scrolls to; with `cover`, a box that
