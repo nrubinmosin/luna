@@ -43,10 +43,12 @@ pub struct Row {
     pub empty_table: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Public {
     pub data: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toml_value_hash: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]

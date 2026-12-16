@@ -105,12 +105,18 @@ fn serve(
 
 fn preview(target: &Target, provider: Provider) -> Result<Value, String> {
     let saved = target.read()?;
-    let doc = Document::parse(provider, text(provider, &saved)?)?.projection();
-    let rows = entries(&doc)?
+    let doc = Document::parse(provider, text(provider, &saved)?)?;
+    let view = doc.projection();
+    let rows = entries(&view)?
         .into_iter()
         .map(|(key, value)| {
             let empty_table = value.as_object().is_some_and(Object::is_empty);
-            let value = (!empty_table && private(&key, value).is_none() && !hidden(&key, value)).then(|| Public { data: value.clone() });
+            let value = (!empty_table && private(&key, value).is_none() && !hidden(&key, value)).then(|| Public {
+                data: value.clone(),
+                // A TOML date, nonfinite number and string may look the
+                // same in the preview's JSON projection.
+                toml_value_hash: doc.toml_text(&key).map(|text| format!("{:x}", Sha256::digest(text.as_bytes()))),
+            });
             Row { key, value, empty_table }
         })
         .collect();
@@ -316,6 +322,21 @@ impl Document {
         }
     }
 
+    fn toml_text(&self, path: &[String]) -> Option<String> {
+        let Self::Toml(table) = self else { return None };
+        let (key, rest) = path.split_first()?;
+        let item = rest.iter().try_fold(table.get(key)?, |node, key| node.get(key))?;
+        Some(item.to_string())
+    }
+
+    fn review_text(&self, path: &[String], value: &Value) -> String {
+        let redacted = masked(path, value);
+        if redacted != visible(&value.to_string()) {
+            return redacted;
+        }
+        self.toml_text(path).map_or(redacted, |text| visible(&text))
+    }
+
     fn select(&self, keys: &BTreeSet<Key>, from: Platform, to: Platform) -> Result<String, String> {
         validate_keys(keys)?;
         let view = self.projection();
@@ -405,8 +426,8 @@ fn effects(provider: Provider, target: &Document, updates: &Document, source_gue
             if before.is_some_and(|value| !bounded_value(value)) {
                 return Err(TOO_LARGE.into());
             }
-            let old = before.map(|before| masked(&key, before));
-            let new = masked(&key, value);
+            let old = before.map(|before| target.review_text(&key, before));
+            let new = updates.review_text(&key, value);
             if new.len() > 2 * MAX_VALUE || old.as_ref().is_some_and(|value| value.len() > 2 * MAX_VALUE) {
                 return Err(TOO_LARGE.into());
             }
@@ -622,6 +643,22 @@ mod tests {
             assert!(result.contains(fragment), "{fragment:?}");
         }
         assert!(!result.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn paste_distinguishes_toml_dates_from_strings_in_both_reviews() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, before, _) = account(root.path(), Provider::Codex, "target", "future = '1979-05-27'");
+        let (_, after, _) = account(root.path(), Provider::Codex, "source", "future = 1979-05-27");
+        let before_row = preview(&before, Provider::Codex).unwrap()["rows"][0]["value"].clone();
+        let after_row = preview(&after, Provider::Codex).unwrap()["rows"][0]["value"].clone();
+        assert_eq!(before_row["data"], after_row["data"]);
+        assert_ne!(before_row["toml_value_hash"], after_row["toml_value_hash"]);
+        let original = Document::parse(Provider::Codex, "future='1979-05-27'").unwrap();
+        let change = Document::parse(Provider::Codex, "future=1979-05-27").unwrap();
+        let rows = effects(Provider::Codex, &original, &change, true).unwrap();
+        assert_eq!(rows[0].old.as_deref(), Some("\"1979-05-27\""));
+        assert_eq!(rows[0].new, "1979-05-27");
     }
 
     #[test]

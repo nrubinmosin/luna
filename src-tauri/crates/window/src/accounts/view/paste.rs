@@ -408,7 +408,7 @@ async fn read_review(source: Source, target: Attachment, account: Account) -> Re
                 .or_else(|| old_value.and_then(|before| policy::private(key, before)))
                 .or_else(|| shape.then_some("The target has a different setting shape here"))
                 .or_else(|| value.and_then(|value| policy::portable(key, value, platform(&source.scope), platform(&target))));
-            let unchanged = !hidden && old_value.is_some() && old_value == value;
+            let unchanged = !hidden && before.is_some_and(|before| before.value == row.value);
             let available = reason.is_none() && !unchanged;
             let safe = !policy::needs_review(account.provider == Provider::Claude, key, value);
             let warning = guarded && !safe;

@@ -94,7 +94,11 @@ pub fn valid_paste_reply(action: &str, value: &Value) -> bool {
             v.revision.as_deref().is_none_or(hash)
                 && (v.rows.is_empty() || v.revision.is_some())
                 && valid_rows(v.rows.iter().map(|r| &r.key).collect())
-                && v.rows.iter().all(|row| row.value.as_ref().is_none_or(|value| !row.empty_table && bounded_value(&value.data)))
+                && v.rows.iter().all(|row| {
+                    row.value.as_ref().is_none_or(|value| {
+                        !row.empty_table && bounded_value(&value.data) && value.toml_value_hash.as_deref().is_none_or(hash)
+                    })
+                })
         }),
         "select" => value.as_str().is_some_and(|s| {
             !s.is_empty()
