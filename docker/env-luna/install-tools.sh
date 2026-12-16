@@ -32,6 +32,7 @@ fetch "https://raw.githubusercontent.com/pnpm/pnpm/v$pnpm/LICENSE" pnpm-LICENSE 
     4b8e2a57502758b2d034ece9cabf19dd098c5609003ed8dbdafd085274f25bd9
 install -D -m 644 pnpm-LICENSE /usr/local/share/doc/pnpm/LICENSE
 
+# Keep the CPython minor stable across updates in this image line.
 python=3.15.3
 python_build=20261215
 fetch "https://github.com/astral-sh/python-build-standalone/releases/download/$python_build/cpython-$python%2B$python_build-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz" python.tar.gz \
@@ -43,6 +44,8 @@ go=1.27.5
 fetch "https://go.dev/dl/go$go.linux-amd64.tar.gz" go.tar.gz \
     174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 tar -xzf go.tar.gz --no-same-owner -C /opt
+# These trees are fixtures for checking Go's own compiler and API releases.
+rm -rf /opt/go/test /opt/go/api
 
 rust=1.100.1
 rust_date=2026-11-27

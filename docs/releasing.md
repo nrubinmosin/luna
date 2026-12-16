@@ -337,19 +337,26 @@ keep the per-run tags for every digest still used by a supported app.
 Bump these pins by hand with their checksums in
 `docker/env-luna/install-tools.sh`, following
 [ADR-0029](adr/0029-dependencies-move-by-hand.md). Pick the Linux x86-64
-artifact and check its upstream digest independently before updating the
-recipe. The build downloads and verifies every archive before extracting it.
+artifact and compare its SHA-256 with the publisher's checksum or release
+asset digest before updating the recipe. Verify the signed checksum list or
+release attestation where listed below. The build checks each download
+against the digest committed in the recipe before using it.
 
 | What ships | Where to get the next version and checksum |
 | --- | --- |
 | Git, GCC, G++, make, libc headers, unzip, xz, and OpenSSH client | Use a new [Debian snapshot](https://snapshot.debian.org/) when refreshing Debian packages. Update both archive timestamps in the Dockerfile and record the checksums of the three authenticated suite indexes in `docker/env-luna/inrelease.sha256`. Review the installed versions and verify the corresponding Debian copyright files. |
-| Node.js LTS and its bundled npm | Use the active LTS in the [Node release index](https://nodejs.org/dist/index.json). Verify its signed `SHASUMS256.txt` and take the `linux-x64.tar.xz` entry. |
-| pnpm | Use the [pnpm release](https://github.com/pnpm/pnpm/releases) digest for `pnpm-linux-x64.tar.gz`. Verify and pin the tagged license file too. |
-| CPython, pip and venv | Use the latest stable CPython from the [Python Build Standalone releases](https://github.com/astral-sh/python-build-standalone/releases). Update the CPython version, release date and SHA-256 for the glibc `install_only_stripped` archive. The archive includes pip and the license texts. |
-| Go | Use the [Go download list](https://go.dev/dl/) and the listed checksum for `linux-amd64.tar.gz`. |
-| Rust | Take the release date and the five Linux `xz_hash` entries for rustc, rust-std, cargo, rustfmt and clippy from [Rust's stable channel manifest](https://static.rust-lang.org/dist/channel-rust-stable.toml). Verify its signature when moving the pin. |
-| GitHub CLI, uv, mise | Use the Linux release asset digests from [GitHub CLI](https://github.com/cli/cli/releases), [uv](https://github.com/astral-sh/uv/releases) and [mise](https://github.com/jdx/mise/releases). Check the tagged uv license files when moving uv. |
+| Node.js LTS and its bundled npm | Use the active LTS in the [Node release index](https://nodejs.org/dist/index.json). Follow [Node's binary verification instructions](https://github.com/nodejs/node#verifying-binaries) for `SHASUMS256.txt`, then take the `linux-x64.tar.xz` entry. |
+| pnpm | Use the [pnpm release](https://github.com/pnpm/pnpm/releases) digest for `pnpm-linux-x64.tar.gz` and verify the release asset attestation. Check and pin the tagged license file too. |
+| CPython, pip and venv | Keep CPython on **3.15 throughout layout 3**. Take patch updates from [Astral's Python Build Standalone releases](https://github.com/astral-sh/python-build-standalone/releases), which package upstream CPython with pip and license texts. Update the patch version, build date and SHA-256 of the glibc `install_only_stripped` archive and verify its release asset attestation. A minor change requires a new image line and a release note explaining which Python installs to recreate. |
+| Go | Use the [Go download list](https://go.dev/dl/) and the listed checksum for `linux-amd64.tar.gz`. The image omits Go's upstream compiler tests and API release checks. |
+| Rust | Verify the dated [stable channel manifest](https://forge.rust-lang.org/infra/channel-layout.html#channel-manifests) with its detached `.asc` signature and the [Rust release signing key](https://forge.rust-lang.org/infra/other-installation-methods.html#standalone-installers). Take the release date and the five Linux `xz_hash` entries for rustc, rust-std, cargo, rustfmt and clippy from the verified manifest. |
+| GitHub CLI, uv, mise | Use the Linux release asset digests from [GitHub CLI](https://github.com/cli/cli/releases), [uv](https://github.com/astral-sh/uv/releases) and [mise](https://github.com/jdx/mise/releases), and verify the release asset attestations. Check the tagged uv license files when moving uv. |
 | SBOM scanner | Update the [Syft](https://github.com/anchore/syft/releases) version and Linux amd64 image digest together in `scripts/env-image-sbom.ps1`. |
+
+For the GitHub release assets, run
+`gh release verify-asset <tag> <downloaded-file> --repo <publisher/repo>`
+against the named upstream release. This verifies the immutable release
+attestation and checks that it includes the downloaded file's digest.
 
 Debian's notices are under `/usr/share/doc`. The upstream archives retain
 their bundled notices under `/opt`, with copies of the notices for pnpm,
@@ -357,8 +364,8 @@ GitHub CLI, uv and mise under `/usr/local/share/doc`. The image's SPDX SBOM
 includes the scanned OS and application packages and the image recipe's tool
 inventory for executables the scanner cannot identify.
 The image smoke test uses a second Node.js release to check mise's project
-selection. Its version and SHA-256 are in `scripts/env-image-verify.ps1`
-and can be refreshed from the Node release checksums independently.
+selection. Its version and SHA-256 are in `scripts/env-image-verify.ps1`.
+Use the signed Node release checksums when refreshing the fixture.
 
 ### Bootstrap once
 

@@ -132,7 +132,7 @@ function Test-EnvImageRecipe([string]$Reference, [string]$Container, [string]$Sc
             --entrypoint /usr/local/bin/init-volume.sh $Reference
         if ($LASTEXITCODE) { throw 'Could not initialize the recipe test volumes' }
 
-        # Recreate the container with the same home and project volumes as Update does.
+        # Recreate the container from the same image and remount both volumes.
         foreach ($phase in 'install', 'persisted') {
             $id = docker container create --name $Container @common --tmpfs /tmp:exec --workdir /home/agent/projects `
                 --mount "type=volume,source=$($volumes[0]),target=/home/agent,volume-nocopy" `

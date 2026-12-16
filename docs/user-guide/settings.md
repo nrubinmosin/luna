@@ -277,9 +277,13 @@ shells run as `agent` in the environment.
 
 Use the package manager as usual. `npm install -g`, `pnpm add -g`,
 `pip install --user`, `uv tool install`, `cargo install` and `go install`
-put user executables in the home volume, where they stay available after
-an image update. Use `python -m venv .venv` for dependencies specific to a
-Python project.
+put user executables in the home volume. Luna reuses this volume when it
+updates the image. Use `python -m venv .venv` for dependencies specific to a
+Python project. Bundled Python stays on the same minor version within an
+image line. If a later image line changes it, reinstall packages you
+installed with `pip install --user` and tools you installed against the
+bundled Python with `uv tool install`. Recreate virtual environments made
+with the old bundled Python and reinstall their dependencies.
 
 To select another tool version for a project, run `mise use node@22`
 from the project directory. The project records the selection in
@@ -288,6 +292,12 @@ from the project directory. The project records the selection in
 project, the bundled Node.js is the fallback unless you choose another
 version. The image already puts the mise shims on PATH, including in
 noninteractive shells.
+
+When a cloned project's `mise.toml` needs trust, for example because it sets
+environment variables, a noninteractive shell using a mise shim exits with
+an error saying the config is untrusted. Review the file, then run
+`mise trust mise.toml` in the project and retry the command. A file that
+only pins ordinary tool versions can work without a trust step.
 
 ## Docker commands in an environment
 

@@ -115,6 +115,9 @@ mkdir luna-go-smoke
     cd luna-go-smoke
     go mod init example.test/luna-go-smoke
     printf 'package main\nimport "fmt"\nfunc main() { fmt.Println("ok") }\n' > main.go
+    printf 'package main\nimport "testing"\nfunc TestSmoke(t *testing.T) { main() }\n' > main_test.go
+    go test ./...
+    go doc fmt.Println >/dev/null
     test "$(go run .)" = ok
     go install .
 )
@@ -191,3 +194,26 @@ uv tool install --offline --no-index luna_uv_smoke-1.0-py3-none-any.whl
 cd "$HOME/projects"
 setup_path "$2"
 check_installs
+
+# Test the shim from a fresh clone whose configuration sets the environment.
+git init -q "$work/mise-source"
+cat > "$work/mise-source/mise.toml" <<EOF
+[tools]
+node = "${version#v}"
+[env]
+LUNA_MISE_SMOKE = "trusted"
+EOF
+git -C "$work/mise-source" add mise.toml
+git -C "$work/mise-source" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture
+git clone -q "$work/mise-source" "$work/mise-clone"
+(
+    cd "$work/mise-clone"
+    if node --version </dev/null > "$work/mise-untrusted.log" 2>&1; then
+        echo "mise ran Node with an untrusted config" >&2
+        exit 1
+    fi
+    grep -F 'not trusted' "$work/mise-untrusted.log"
+    mise trust mise.toml
+    test "$(node --version)" = "$version"
+    test "$(node -p 'process.env.LUNA_MISE_SMOKE')" = trusted
+)
