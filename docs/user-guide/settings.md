@@ -117,36 +117,17 @@ with it. The skipped list shows categories only.
   If the container was deleted in Docker Desktop, **Remove** is still
   available when Luna verifies the remaining volume and confirms the
   container is gone.
-- **Forget** deletes the registration and local chat list, freeing the
-  name. It is available in these cases.
-  - An older environment is in legacy recovery. Forget leaves its Docker
-    resources in place.
-  - Luna recorded a missing receipt, a conflict with the Docker proxy's
-    resources or a missing original during Update. On the original engine, Forget
-    removes verified resources, including the data volume and its accounts
-    and projects. Back up your work first. Once Luna has recorded the
-    data volume, Forget needs Docker Desktop running. Only a missing
-    receipt before that point can be forgotten offline. If another
-    container still uses the volume, Settings names the container and
-    volume left behind. That volume may hold your sign-ins. Inspect it
-    in Docker Desktop before deciding what to keep. Forget also lists
-    networks still in use. If the original disappeared before Update
-    verified its replacement, Luna keeps that replacement and its data
-    volume for inspection.
-  - **Different Docker engine** means Docker Desktop reported a different
-    engine ID, for example after a reset or a switch between Docker VMM
-    and WSL 2. Switch back to use the original environment if it still
-    exists. If you forget it, the container and volume may remain on
-    the other backend. You can remove them in Docker Desktop. An
-    unreachable engine alone never enables **Forget**.
+- **Forget** deletes the registration and local chat list. The dialog
+  names the Docker containers and volumes that stay in Docker Desktop.
+  Luna offers Forget when a lasting receipt or resource mismatch blocks
+  cleanup and the original engine confirms the guest and any replacement
+  are stopped or absent. A running or paused guest keeps its registration.
+  If Docker is unavailable, retry when it responds. If Settings reports
+  **Different Docker engine**, switch back to the original engine.
 
-On the same engine, a guest container name conflict, a wrong volume with a
-recorded creation time, a replaced volume, or an unknown recovery reason
-blocks **Forget**. In Docker Desktop, back up any data you need, then
-stop and remove only containers you recognize as yours. Remove the
-volume only if you are sure it is yours and no longer needed. This
-manual cleanup leaves the Luna registration in place. Choose a different
-name for a new environment.
+If a replaced volume blocks **Resume removal**, Forget can clear the
+registration after Docker confirms the guest is stopped or absent.
+The replaced volume stays in Docker Desktop.
 
 When Luna verifies a newer image, that row shows **Image update
 available**. Choose **Update** to replace the environment's container

@@ -53,6 +53,7 @@ pub(crate) struct Row {
     pub removing: bool,
     pub status: &'static str,
     pub removable: bool,
+    pub forget_resources: Option<Vec<String>>,
     pub recovery: Option<RecoveryOffer>,
     pub provisioning: Option<Provisioning>,
 }

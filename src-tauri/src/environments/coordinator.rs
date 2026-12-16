@@ -492,6 +492,7 @@ fn list_with_offer(
                 "id":rec.id,"name":rec.name.as_str(),"generation":targets.get(&rec.id).map_or(0, |state| state.generation),"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
                 "settingsDelivery":delivery,
                 "controlError":control_error,"status":row.status,"fingerprint":row.fingerprint,"volume":rec.volume,"removing":row.removing,"removable":row.removable,
+                "forgetResources":row.forget_resources,
                 "recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
             })
         }).collect::<Vec<_>>(),
@@ -540,6 +541,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
             removing: false,
             status: "Checking",
             removable: false,
+            forget_resources: None,
         }];
         let value = list_with_offer(None, true, Ok(rows), Ok(Some(offer)));
         let row = &value["environments"][0];
@@ -556,6 +558,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         removing: false,
         status: "Checking",
         removable: false,
+        forget_resources: None,
     }];
     let mut same = ImageDescriptor::update_test_offer(1);
     same.image_version = rows[0].record.image_version;

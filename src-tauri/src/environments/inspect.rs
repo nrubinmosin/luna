@@ -104,18 +104,20 @@ pub(crate) fn run(data: &Path) -> io::Result<()> {
         _ => return Err(io::Error::other("invalid inspection mode")),
     };
     if legacy {
-        legacy_layout(data)?;
-        let result = run_locked(data, mode);
-        if result.is_err() {
-            retire_inspector(data)?;
-        }
-        return result;
+        return retire_on_failure(legacy_layout(data).and_then(|()| run_locked(data, mode)), || retire_inspector(data));
     }
     crate::core_volume::init(data).map_err(io::Error::other)?;
     if crate::ipc::GuestIdentity::of_this_process().is_none() {
         return Err(io::Error::other("Missing Docker guest identity"));
     }
     run_locked(data, mode)
+}
+
+fn retire_on_failure(result: io::Result<()>, retire: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    if result.is_err() {
+        retire()?;
+    }
+    result
 }
 
 fn legacy_layout(data: &Path) -> io::Result<()> {
@@ -185,6 +187,16 @@ pub(crate) fn clear_probe(pid: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_legacy_layout_still_retires_the_inspector() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join(format!("luna-{}", "c".repeat(64)));
+        let running = File::create(&staged).unwrap();
+        let error = retire_on_failure(legacy_layout(root.path()), || retire(root.path(), &staged, &running)).unwrap_err();
+        assert_eq!(error.to_string(), "Invalid legacy environment inspection path");
+        assert!(!staged.exists());
+    }
 
     #[test]
     fn temporary_inspector_can_only_unlink_its_own_hash_named_file() {

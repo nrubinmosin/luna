@@ -1132,7 +1132,11 @@ fn owned(e: &Entry, labels: &Value, role: &str) -> bool {
     labels[OWNER] == e.record.id.as_str()
         && labels[FLAVOR_LABEL] == FLAVOR
         && labels[ROLE] == role
-        && (!e.layout3() || labels[LAYOUT_LABEL] == "3")
+        && if e.layout3() {
+            labels[LAYOUT_LABEL] == "3"
+        } else {
+            labels.get(LAYOUT_LABEL).is_none() || labels[LAYOUT_LABEL] == if e.layout2() { "2" } else { "1" }
+        }
 }
 
 const STAMP: &str = "io.github.nrubinmosin.luna.creation";
@@ -1301,7 +1305,11 @@ fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State,
     container_state(c)
 }
 fn container_state(c: &Value) -> Result<State, String> {
-    match (c["State"]["Status"].as_str(), c["State"]["Running"].as_bool()) {
+    let state = &c["State"];
+    if state["Paused"] == true || state["Restarting"] == true {
+        return Err("The Docker container is paused or restarting.".into());
+    }
+    match (state["Status"].as_str(), state["Running"].as_bool()) {
         (Some("created" | "exited"), Some(false)) => Ok(State::Stopped),
         (Some("running"), Some(true)) => Ok(State::Running),
         _ => Err("the Docker environment is not in a startable or running state".into()),

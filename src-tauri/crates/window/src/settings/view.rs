@@ -453,10 +453,9 @@ impl SettingsPanel {
             use crate::dialogs::environment_remove::{self, Action};
             let action = if command == cmd::ENVIRONMENT_REMOVE {
                 Action::Remove
-            } else if row.other_engine() && !matches!(row.provisioning, Some(super::Provisioning::MissingReceipt)) {
-                Action::ForgetOtherEngine
             } else {
-                Action::ForgetMissingReceipt
+                let Some(resources) = &row.forget_resources else { return };
+                Action::Forget(resources.clone())
             };
             environment_remove::open(
                 row.name.clone(),

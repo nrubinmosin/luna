@@ -457,6 +457,7 @@ pub(super) struct Delivery {
 #[serde(rename_all = "camelCase", tag = "status", content = "reason")]
 enum DeliveryState {
     Applied,
+    UnsupportedLayout,
     #[default]
     Pending,
     Failed(Failure),
@@ -466,6 +467,7 @@ impl Delivery {
     fn summary(&self) -> String {
         let mut line = match self.state {
             DeliveryState::Applied => "Settings applied".to_owned(),
+            DeliveryState::UnsupportedLayout => return "Settings and Library sync require a current environment".to_owned(),
             DeliveryState::Pending => "Settings pending".to_owned(),
             DeliveryState::Failed(error) => format!("Settings failed. {}", error.message()),
         };
@@ -597,6 +599,9 @@ pub(super) fn delivery(id: &EnvironmentId) -> Delivery {
         .and_then(|f| f.targets.get(id))
         .map(|t| t.report().delivery.clone())
         .unwrap_or_default();
+    if delivery.state == DeliveryState::UnsupportedLayout {
+        return delivery;
+    }
     match Snapshot::current() {
         Ok((doc, skipped)) => {
             if delivery.desired.as_ref() != Some(doc.revision()) {
@@ -617,6 +622,9 @@ fn poll(
     delivery: &mut Delivery,
     running: &mut bool,
 ) -> Result<(bool, Option<crate::power::Pulse>), ObserveError> {
+    if !entry.layout3() {
+        delivery.state = DeliveryState::UnsupportedLayout;
+    }
     if link.is_none() {
         delivery.disconnect();
         *link = Driver::observe(entry, true, running)?;
@@ -624,11 +632,7 @@ fn poll(
     match link {
         Some(link) => {
             let status = link.status()?;
-            if !entry.layout3() {
-                // Legacy guests retain power control, but receive no new
-                // settings or Library deliveries.
-                delivery.state = DeliveryState::Applied;
-            } else if !status.sealed {
+            if entry.layout3() && !status.sealed {
                 delivery.refresh(link)?;
                 delivery.library = Some(link.library(entry.record.id.as_str(), entry.record.name.as_str())?);
             }

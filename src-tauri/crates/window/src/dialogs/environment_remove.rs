@@ -7,11 +7,9 @@ use std::rc::Rc;
 
 type Submit = Box<dyn FnOnce(bool, &mut App)>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Remove,
-    ForgetMissingReceipt,
-    ForgetOtherEngine,
+    Forget(Vec<String>),
 }
 
 pub(crate) struct View {
@@ -60,14 +58,11 @@ impl Render for View {
             let _ = layer.update(cx, |l, cx| l.close(window, cx));
         });
         let view = cx.weak_entity();
-        let forget = self.action != Action::Remove;
+        let forget = matches!(self.action, Action::Forget(_));
         let action = if forget { "Forget" } else { "Remove" };
-        let explanation = match self.action {
-            Action::ForgetOtherEngine => {
-                "Luna will delete only the registry entry and the chat list on this PC. The container and volume may still exist on the other Docker backend. You can remove them in Docker Desktop."
-            }
-            Action::ForgetMissingReceipt => {
-                "Luna will delete the chat list on this PC and the registry entry. On the original Docker engine, Luna will remove resources with verified receipts, including the data volume. Unverified resources may remain."
+        let explanation = match &self.action {
+            Action::Forget(_) => {
+                "Luna will delete the registration and chat list on this PC. Docker containers and volumes, including any accounts and projects they contain, stay in Docker Desktop."
             }
             Action::Remove if self.discard => {
                 "Luna will skip the final Library export. Removing the volumes permanently discards unsaved edits, accounts, projects and Luna data. Luna also deletes the containers and local chat list."
@@ -82,12 +77,13 @@ impl Render for View {
             .gap(u(8.))
             .p(u(12.))
             .child(format!("{action} {}?", self.name))
-            .child(format!("Docker volume: {}", self.volume))
             .child(explanation)
             .child(div().font_weight(gpui::FontWeight::BOLD).child("This cannot be undone."));
-        if self.action == Action::Remove {
+        if let Action::Forget(resources) = &self.action {
+            body = body.child("Recorded Docker resources").children(resources.iter().cloned());
+        } else {
             let weak = view.clone();
-            body = body.child(ui::check(
+            body = body.child(format!("Docker data volume {}", self.volume)).child(ui::check(
                 "environment-discard",
                 &p,
                 "Discard unsaved Library edits",

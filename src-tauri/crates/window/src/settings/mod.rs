@@ -71,6 +71,7 @@ pub(super) struct Environment {
     pub fingerprint: String,
     #[serde(default)]
     pub removable: bool,
+    pub forget_resources: Option<Vec<String>>,
     #[serde(default)]
     pub removing: bool,
 }
@@ -116,8 +117,7 @@ impl Environment {
     }
 
     fn can_forget(&self) -> bool {
-        !self.volume.is_empty()
-            && (self.other_engine() || matches!(self.provisioning, Some(Provisioning::MissingReceipt)) || self.status == "Legacy recovery")
+        !self.volume.is_empty() && self.forget_resources.is_some()
     }
 
     fn can_attach(&self) -> bool {
@@ -211,9 +211,11 @@ fn lifecycle_actions_keep_local_status_when_the_offer_arrives() {
     row.status = "Running".into();
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_STOP).is_some());
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_none());
-    row.status = "Legacy recovery".into();
+    row.status = "Cleanup blocked by a receipt or resource mismatch".into();
     row.removable = false;
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_REMOVE).is_none());
+    assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_none());
+    row.forget_resources = Some(vec!["volume work-luna".into()]);
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_FORGET).is_some());
 }
 

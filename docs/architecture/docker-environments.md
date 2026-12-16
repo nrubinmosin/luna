@@ -550,28 +550,20 @@ before deletion. Only successful exact listings prove absence. A new
 confirmation can resume a partial deletion. No destructive call retries
 automatically.
 
-Forget requires a recorded missing receipt, including a sidecar conflict
-on an otherwise ready environment. On the original engine it removes
-verified resources by receipt before dropping the row, including any
-recorded data volume. A running guest must admit idle maintenance.
-During probing, a missing original prevents rollback. Record
-`MissingUpdateOriginal` and preserve the unverified candidate. Forget
-then reports that container and its volume for manual inspection.
-A verified cutover can already have removed the original. Confirm its
-absence by full ID before discarding the stopped replacement. If Docker
-reports a volume still in use, Forget lists all holders including stopped
-containers and returns their names and IDs and the retained volume to
-Settings. A bridge with active endpoints is also reported as retained.
-Other removal errors remain retryable. Only a missing receipt before any resources
-were recorded can be forgotten offline. An older recovery flag alone
-cannot authorize Forget.
+Forget only retires the registration and local chat list. A lasting receipt
+or resource mismatch must block cleanup, such as a replaced data volume
+after removal was journaled. Under the target lock, the host rechecks the
+original engine and verifies that the recorded guest, initializer and update
+replacement are stopped or absent. It also checks their exact names for
+unrecorded containers. A failed probe, paused or running container, or
+different engine keeps the registration and its monitor.
 
-A different Docker Desktop engine ID also allows Forget, even if a
-journal belongs to the previous backend. Settings derives this status
-from a successful probe each time. The host checks the ID again under
-the target lock before clearing the registration. A failed probe or
-a switch back to the original engine cannot establish a mismatch.
-On a different engine, Forget leaves Docker resources on both backends alone.
+Explicit Remove can clean up verifiable resources after an interrupted
+creation. A verified cutover can already have removed the original. Confirm
+its absence by full ID before discarding the stopped replacement. During
+probing, a missing original prevents rollback. Record `MissingUpdateOriginal`
+and preserve the unverified candidate for inspection. When Docker reports
+that a container pins a volume, Remove reports the retained resources.
 
 The window freezes and flushes the guest workspace writer before sending
 either action. It retires the writer only on success or confirmed absence.

@@ -33,6 +33,7 @@ fn settings_row(e: Entry, image_usable: bool) -> Row {
         removing: e.removal.is_some(),
         status: "Checking",
         removable: false,
+        forget_resources: None,
     }
 }
 
@@ -82,16 +83,21 @@ impl Driver {
         let resume = (!cfg!(luna_test) && entries.iter().any(|e| !e.ready && !e.recovery))
             .then(|| image::ResumeImages::compiled(&root).ok())
             .flatten();
-        let mut engine = probe.map(|(driver, id)| Engine { docker: &driver.docker, id: id.clone() });
+        let engine = probe.map(|(driver, id)| Engine { docker: &driver.docker, id: id.clone() });
         let pinned = entries.iter().filter_map(|e| e.source().map(|(id, _)| id.clone())).collect::<Vec<_>>();
         Ok(entries
             .into_iter()
             .map(|e| {
                 let image_usable = cfg!(luna_test) || resume.as_ref().is_some_and(|images| images.recorded(&e.record).is_ok());
-                let (status, removable) = lifecycle::status(&mut engine, &e, checking);
+                let (status, removable, forgettable) = lifecycle::status(&engine, &e, checking);
                 let pinned = pinned.contains(&e.record.id);
                 let status = if pinned { "Archived source in use" } else { status };
-                Row { status, removable: removable && !pinned, ..settings_row(e, image_usable) }
+                Row {
+                    status,
+                    removable: removable && !pinned,
+                    forget_resources: (forgettable && !pinned).then(|| lifecycle::resource_names(&e)),
+                    ..settings_row(e, image_usable)
+                }
             })
             .collect())
     }

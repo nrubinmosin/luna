@@ -1074,6 +1074,15 @@ own work and carry no authority to operate the host or other targets.
 | T | Guest text in a power report looks like an instruction to the calling agent | **Implemented.** In `luna_power_set` the host labels the target itself, places guest names, reasons and processes under `quotedData` with `guestAuthored` set, and quotes guest entries in summary lists. These values grant no authority. Tests in `power/commands.rs`. |
 | D, R | Build skew or a missing control link hides work or an incomplete Quit | **Implemented for control.** Independent protocol negotiation works across app builds and UI mismatch still requires Refresh. Incompatible links prevent automatic exit and replacement. Only old receipts use the old guest's fixed maintenance verb. **Implemented.** A same-user peer on a `ui-quit` connection can request `quit_all` with a matching claimed version and fingerprint. These claims do not authenticate the window executable. A dedicated Quit connection accepts only shutdown calls and never receives held frames. Refusal or timeout falls back to local shutdown and reports unconfirmed targets. Discovery retains admission through connection and Quit runs behind current polls. Guests persist the marker before cleanup and report delayed cleanup as unconfirmed. The coordinator freezes starts and retries, requests a bounded writer flush and waits for guest wind-down in parallel before stopping locally. The log names UI-only, missing and unsupported replies as unconfirmed. A guest UID can stop its own sessions and suppress automatic restart by writing its own Quit marker. Tests cover endpoint refusal, partial replies and deadlines. Docker EndToEnd checks both cores, container survival and startup. |
 
+Forget rechecks the original engine and requires positive stopped or absent
+container evidence under the lifecycle lock. A timeout, pause or running
+guest keeps the registration and its monitor. Forget leaves Docker resources
+in place even when a replaced volume blocks journaled removal.
+
+An older guest process runs as the same user as its inspector and can change
+the inspected executable between verification and execution, just as it can
+impersonate its own guest core.
+
 ### B11. Native core to Docker proxy sidecar
 
 | STRIDE | Threat | Status |
