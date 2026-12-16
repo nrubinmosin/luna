@@ -309,8 +309,8 @@ impl TermPane {
             Status::Running(run) => {
                 let total = run.progress.total.load(Relaxed);
                 let written = run.progress.written.load(Relaxed);
-                let progress = if total > 0 {
-                    format!("Sending attachments... {}%", (written * 100 / total).min(100))
+                let progress = if let Some(percent) = (written * 100).checked_div(total) {
+                    format!("Sending attachments... {}%", percent.min(100))
                 } else {
                     "Preparing attachments...".into()
                 };
