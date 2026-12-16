@@ -509,8 +509,9 @@ buttons. F6 moves focus between the sidebar and the board. Within the sidebar, T
 buttons. Enter opens the focused row, F2 renames it, and Delete asks for
 confirmation. Right-click opens the Aqua menu at the pointer. Shift+F10
 and the Menu key open it at the focused row. The menu paints above the
-status bar. Copy Luna ID and Copy session ID show short hints and copy
-the full IDs. Copy session ID is disabled until the CLI ID is known.
+status bar. Copy Luna ID and Copy session ID copy the full IDs and show
+short hints where space permits. Copy session ID is disabled until the CLI
+ID is known.
 Rename and Delete act on the target row without showing it on the board.
 
 The live list keeps folder-specific **+** controls and the draft and pane

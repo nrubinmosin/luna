@@ -777,6 +777,10 @@ pub fn scenes() -> Vec<Scene> {
         peek.click = Some("c-notes");
         let mut menu = chats("pane-menu", chats_state(2, true));
         menu.menu = Some(crate::board::MenuAt::Pane(0));
+        let mut narrow_left = chats_state(2, false);
+        narrow_left.set_split(0, 2, crate::state::Split::Col, crate::state::SPLIT_MIN);
+        let mut menu_narrow_left = chats("pane-menu-narrow-left", narrow_left);
+        menu_narrow_left.menu = Some(crate::board::MenuAt::Pane(0));
         // A bottom pane's, which opens over its bar where it does not fit
         // under it.
         let mut menu_bottom = chats("pane-menu-bottom", chats_state(4, true));
@@ -891,6 +895,7 @@ pub fn scenes() -> Vec<Scene> {
             bottom_menu,
             peek,
             menu,
+            menu_narrow_left,
             menu_bottom,
             peek_menu,
             pane_header("pane-header-wide", 1, false),

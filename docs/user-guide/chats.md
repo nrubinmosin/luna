@@ -330,7 +330,7 @@ main repository's name with ⎇.
 
 Open **…** for **Copy Luna ID**, **Copy session ID**, **Rename**,
 **Delete**, and the details and controls that do not fit. The copy items
-show ID hints and copy the full IDs. **Copy session ID** is disabled
+copy the full IDs and show hints where space permits. **Copy session ID** is disabled
 until the Claude Code session ID or Codex thread ID is known.
 **Minimize** takes the chat off the board.
 **Close** asks before deleting the chat.

@@ -512,6 +512,9 @@ impl Board {
             return bar.into_any_element();
         }
 
+        let inset = u(pad + (button_w + 2. + gap) * (usize::from(show_minimize) + usize::from(show_close)) as f32);
+        let menu_bar = self.menu_bar.get();
+        let width = menu_bar.map_or(u(160.), |(bar, _)| (bar.right() - inset - u(MENU_MARGIN)).min(u(260.)));
         let mut lines = Vec::new();
         for d in details.iter().filter(|d| !d.label.is_empty() && !look.shows(d.key, renaming)) {
             let label = if d.key == "ctx" { &context } else { d.label };
@@ -553,7 +556,7 @@ impl Board {
                     id.copy(&owner, &copied, cx);
                 }
             });
-            lines.push(Line::Item(id.decorate(item, &chat, self.tips)));
+            lines.push(Line::Item(id.decorate(item, &chat, self.tips, width >= u(208.))));
         }
         let session = place.clone();
         lines.push(self.action("properties", "Properties…".into(), vec![], cx, move |_, window, cx| {
@@ -609,11 +612,7 @@ impl Board {
         .absolute()
         .inset_0();
         let want = menu_height(&lines, u(320.));
-        let inset = u(pad + (button_w + 2. + gap) * (usize::from(show_minimize) + usize::from(show_close)) as f32);
-        let (above, room, width) = self.menu_bar.get().map_or((false, want, u(184.)), |(bar, window)| {
-            let (above, room) = menu_side(bar, window, want);
-            (above, room, (bar.right() - inset - u(MENU_MARGIN)).max(u(184.)).min(u(260.)))
-        });
+        let (above, room) = menu_bar.map_or((false, want), |(bar, window)| menu_side(bar, window, want));
         let height = menu_height(&lines, room.min(u(320.)));
         let popup = menu_with_scroll("pane-menu", p, width, lines, Some((&self.menu_scroll, &self.menu_first)))
             .w(width)

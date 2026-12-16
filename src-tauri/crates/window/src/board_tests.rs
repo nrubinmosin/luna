@@ -2898,6 +2898,27 @@ mod clicks {
         assert!(w.cx.debug_bounds("delete").is_some(), "Tab reaches the bin");
     }
 
+    #[gpui::test]
+    fn a_session_id_that_arrives_in_an_open_row_menu_is_keyboard_reachable(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        sidebar_keys(&mut w, "f6 tab");
+        for key in ["down", "tab"] {
+            w.ws(|ws, cx| {
+                ws.state.find_mut("c-parser").unwrap().session_id = None;
+                cx.notify();
+            });
+            sidebar_keys(&mut w, "shift-f10 down down");
+            let session = "0d6f1c2e-0000-4000-8000-000000000001";
+            w.ws(|ws, cx| {
+                ws.state.find_mut("c-parser").unwrap().session_id = Some(session.into());
+                cx.notify();
+            });
+            sidebar_keys(&mut w, &format!("{key} enter"));
+            assert!(w.cx.debug_bounds("sidebar-menu").is_none());
+            assert_eq!(w.host.desktop.written.lock().unwrap().pop().as_deref(), Some(session));
+        }
+    }
+
     fn sidebar_keys(w: &mut W<'_>, keys: &str) {
         use gpui::{KeyDownEvent, KeyUpEvent, Keystroke};
         let os = w.cx.update(|_, cx| cx.platform_info().os);
@@ -3212,6 +3233,23 @@ mod clicks {
         assert_eq!(*asked.lock().unwrap(), ["c-codex", "c-parser"]);
         assert_eq!(w.seats(), [s("c-parser"), s("c-codex")]);
         assert!(w.state().find("c-codex").is_some() && w.state().find("c-parser").is_some());
+    }
+
+    #[gpui::test]
+    fn a_minimum_width_left_pane_keeps_its_menu_inside_the_window(cx: &mut TestAppContext) {
+        use gpui::{px, size};
+        let mut state = demo::chats_state(2, false);
+        state.set_split(0, 2, crate::state::Split::Col, crate::state::SPLIT_MIN);
+        let mut w = open(cx, demo::kept(&state));
+        w.cx.simulate_resize(size(px(683.), px(400.)));
+        w.cx.run_until_parked();
+        let narrow = width(&mut w, "pane-1");
+        assert!(narrow > px(159.) && narrow < px(162.), "{narrow:?}");
+        click(&mut w, "pane-1-menu");
+        let menu = w.cx.debug_bounds("pane-menu").unwrap();
+        assert!(menu.left() >= px(0.) && menu.right() <= px(683.), "{menu:?}");
+        click(&mut w, "menu-copy-session-id");
+        assert_eq!(*w.host.desktop.written.lock().unwrap(), ["0d6f1c2e-0000-4000-8000-000000000001"]);
     }
 
     #[gpui::test]

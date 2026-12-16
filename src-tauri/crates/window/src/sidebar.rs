@@ -87,8 +87,14 @@ enum RowAction {
 }
 
 impl RowAction {
+    const MENU: [Self; 5] = [Self::Properties, Self::Rename, Self::Copy(ChatId::Luna), Self::Copy(ChatId::Session), Self::Delete];
+
     fn needs_link(self) -> bool {
         matches!(self, Self::Properties | Self::Delete)
+    }
+
+    fn enabled(self, online: bool, has_session: bool) -> bool {
+        (online || !self.needs_link()) && (has_session || self != Self::Copy(ChatId::Session))
     }
 
     fn item(self) -> (&'static str, &'static str) {
@@ -217,15 +223,10 @@ impl Sidebar {
     fn open_from_keyboard(&mut self, id: &Place, at: Point<Pixels>, restore: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
         let Some(owner) = crate::target_models(&id.target(), cx) else { return };
         let online = connected(&owner, cx);
-        let copy = owner.workspace.read(cx).state.find(id.id()).is_some_and(|chat| chat.session_id.is_some());
-        let items: Vec<_> =
-            [RowAction::Properties, RowAction::Rename, RowAction::Copy(ChatId::Luna), RowAction::Copy(ChatId::Session), RowAction::Delete]
-                .into_iter()
-                .filter(|action| *action != RowAction::Copy(ChatId::Session) || copy)
-                .filter(|action| online || !action.needs_link())
-                .map(|action| (action, cx.focus_handle()))
-                .collect();
-        items[0].1.focus(window, cx);
+        let items: Vec<_> = RowAction::MENU.into_iter().map(|action| (action, cx.focus_handle())).collect();
+        if let Some((_, focus)) = items.iter().find(|(action, _)| action.enabled(online, false)) {
+            focus.focus(window, cx);
+        }
         self.menu = Some(RowMenu { chat: id.to_owned(), at, keyboard: Some(KeyboardMenu { restore, items }) });
         cx.notify();
     }
@@ -235,13 +236,18 @@ impl Sidebar {
         let mods = ev.keystroke.modifiers;
         let tabs = key == "tab" && (mods == Modifiers::none() || mods == Modifiers { shift: true, ..Modifiers::none() });
         let arrows = (key == "up" || key == "down") && mods == Modifiers::none();
-        if let Some(menu) = self.menu.as_ref().and_then(|menu| menu.keyboard.as_ref())
+        if let Some((place, menu)) = self.menu.as_ref().and_then(|menu| menu.keyboard.as_ref().map(|keys| (&menu.chat, keys)))
             && (tabs || arrows)
         {
-            let len = menu.items.len();
-            let i = menu.items.iter().position(|(_, focus)| focus.is_focused(window)).unwrap_or(0);
+            let Some(owner) = crate::target_models(&place.target(), cx) else { return };
+            let online = connected(&owner, cx);
+            let has_session = owner.workspace.read(cx).state.find(place.id()).is_some_and(|chat| chat.session_id.is_some());
+            let items: Vec<_> =
+                menu.items.iter().filter(|(action, _)| action.enabled(online, has_session)).map(|(_, focus)| focus).collect();
+            let len = items.len();
+            let i = items.iter().position(|focus| focus.is_focused(window)).unwrap_or(0);
             let next = if mods.shift || key == "up" { (i + len - 1) % len } else { (i + 1) % len };
-            menu.items[next].1.focus(window, cx);
+            items[next].focus(window, cx);
         } else if tabs {
             if mods.shift {
                 window.focus_prev(cx);
@@ -297,6 +303,7 @@ impl Sidebar {
     fn menu(&self, p: &Palette, menu_at: &RowMenu, chat: &Chat, cx: &mut Context<Self>) -> AnyElement {
         let online = crate::target_models(&menu_at.chat.target(), cx).is_some_and(|m| connected(&m, cx));
         let item = |action: RowAction| {
+            let enabled = action.enabled(online, chat.session_id.is_some());
             let (key, label) = action.item();
             let id = menu_at.chat.clone();
             let sidebar = cx.entity().downgrade();
@@ -307,17 +314,18 @@ impl Sidebar {
                     let _ = sidebar.update(cx, |this, cx| this.act(action, &id, window, cx));
                 }),
             )
-            .enabled(online || !action.needs_link())
+            .enabled(enabled)
             .hint((!online && action.needs_link()).then(|| OFFLINE.into()))
             .with_focus(
                 menu_at
                     .keyboard
                     .as_ref()
+                    .filter(|_| enabled)
                     .and_then(|keys| keys.items.iter().find(|(key, _)| *key == action).map(|(_, focus)| focus.clone())),
             )
             .danger(matches!(action, RowAction::Delete));
             Line::Item(match action {
-                RowAction::Copy(id) => id.decorate(item, chat, self.tips),
+                RowAction::Copy(id) => id.decorate(item, chat, self.tips, true),
                 _ => item,
             })
         };

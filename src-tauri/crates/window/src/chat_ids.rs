@@ -1,3 +1,5 @@
+//! The Luna and CLI IDs offered by chat menus and copied to the desktop.
+
 use crate::kit::MenuItem;
 use crate::models::Models;
 use crate::state::{Chat, Place};
@@ -24,14 +26,17 @@ impl ChatId {
         }
     }
 
-    pub(crate) fn decorate(self, item: MenuItem, chat: &Chat, tips: bool) -> MenuItem {
+    pub(crate) fn decorate(self, item: MenuItem, chat: &Chat, tips: bool, show_hint: bool) -> MenuItem {
         let Some(id) = self.value(chat) else { return item.enabled(false) };
-        let mut chars = id.chars();
-        let mut hint: String = chars.by_ref().take(6).collect();
-        if chars.next().is_some() {
-            hint.push('…');
-        }
-        item.hint(Some(hint.into())).truncate(tips, vec![id.to_owned().into()])
+        let hint = show_hint.then(|| {
+            let mut chars = id.chars();
+            let mut hint: String = chars.by_ref().take(6).collect();
+            if chars.next().is_some() {
+                hint.push('…');
+            }
+            hint.into()
+        });
+        item.hint(hint).truncate(tips, vec![id.to_owned().into()])
     }
 
     pub(crate) fn copy<T: 'static>(self, owner: &Models, place: &Place, cx: &Context<T>) {
