@@ -547,7 +547,7 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
     let mut samples = Vec::new();
     for (index, size) in [MAX_FILE, MAX_FILE, MAX_FILE, MAX_BATCH - 3 * MAX_FILE].into_iter().enumerate() {
         for _ in 0..size / CHUNK as u64 {
-            let sample = sequence % 100 == 0;
+            let sample = sequence.is_multiple_of(100);
             let marker = format!("paste-probe-{sequence}");
             let at = Instant::now();
             ui.send(sequence, COMMAND, json!({"op":"chunk","ticket":ticket,"index":index,"data":encoded}));
