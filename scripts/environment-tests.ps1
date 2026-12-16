@@ -378,9 +378,18 @@ function Invoke-Switch {
             $failurePoints = if ($Sidecar) {
                 'after-proxy-installer', 'after-proxy-create'
             } elseif ($Case -ceq 'Update') { 'after-create', 'failed-handshake' } else { @() }
+            function Wait-IdleUpdateFixture {
+                Until 'guest idle before Update' {
+                    try { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
+                    catch {
+                        if ($_.Exception.Message -cne 'Provision test driver failed: another Docker environment operation is in progress') { throw }
+                        $false
+                    }
+                } 60
+            }
             foreach ($point in $failurePoints) {
                 [IO.File]::WriteAllText($interrupt, $point)
-                $null = Driver @('status', $entry.record.id)
+                Wait-IdleUpdateFixture
                 Drive @("environment update $name")
                 Expect-Drive 'environment state' "Interrupted at the $point checkpoint" 120
                 $rolledBack = Checkpoint
@@ -391,9 +400,9 @@ function Invoke-Switch {
                     Assert-Sidecar $rolledBack $id $imageId
                     Record-Acceptance "rollback-$point"
                 }
-                $null = Driver @('status', $entry.record.id)
             }
             [IO.File]::WriteAllText($interrupt, '')
+            Wait-IdleUpdateFixture
             $lastRefusal = 0
             $refusedUpdate = 'environment_update: .*maintenance refused:'
             if ($Case -ceq 'EndToEnd') {
