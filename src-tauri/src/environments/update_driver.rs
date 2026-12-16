@@ -57,7 +57,7 @@ fn settings_rows_distinguish_incomplete_creation_from_a_missing_receipt() {
 
 impl Driver {
     #[cfg(all(luna_test, windows))]
-    pub(in crate::environments) fn test_refresh(&self, id: &super::EnvironmentId) -> Result<EnvironmentRecord, String> {
+    pub(in crate::environments) fn test_refresh(&self, id: &EnvironmentId) -> Result<EnvironmentRecord, String> {
         let target = Target::open(&self.root, id)?;
         let record = &target.entry.record;
         let digest = record.image_digest.clone();
