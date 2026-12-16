@@ -1,1 +1,4 @@
-null
+{
+  "public_key": "8zZ66vOE2goH1XvF1HrLPgiKcs04rNejxzfER9VUQFs=",
+  "envelope": "{\"payload\":\"eyJzY2hlbWEiOjEsInB1cnBvc2UiOiJlbnZpcm9ubWVudC1pbWFnZSIsInZlcnNpb24iOjMsInJlcG9zaXRvcnkiOiJnaGNyLmlvL25ydWJpbm1vc2luL2Vudi1sdW5hIiwicGxhdGZvcm0iOiJsaW51eC9hbWQ2NCIsImRpZ2VzdCI6InNoYTI1Njo0NjY2Yjk3YWQyNmJjN2Q1MDZjYzllZjc1ZjEzNTJmNmQ2MGRkYmY1NmI3MzNmMjZmYjJlYjU0YWRjZjhiMDUzIiwiaW5zdGFsbGVyX2NvbnRyYWN0IjoxLCJtaW5fbHVuYSI6IjAuMjguMCIsInNpZ25lZF9hdCI6MTc5NzQzMjE1OH0=\",\"signature\":\"jGrtbp2pmCb7TBl7P3Avp/sukfBGfoy8eAhgtq+k4RgCZUJWtQINBraqJ1bu0GPRRdWYZsUJnOirL1x3dic2Aw==\"}"
+}
