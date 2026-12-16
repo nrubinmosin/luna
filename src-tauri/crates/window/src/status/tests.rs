@@ -839,7 +839,11 @@ fn an_install_refused_as_unsaved_offers_retry_install_anyway_or_cancel(cx: &mut 
         assert!(s.host.resolve(desktop::cmd::UPDATE_INSTALL, Err("unsaved: chats.json is locked (os error 32)".into())));
         s.cx.run_until_parked();
         assert_eq!(s.cx.update(|window, cx| window.simulate_next_frame(cx)), 0, "the Update panel reopens without motion");
+        s.do_v(|v, cx| assert!(v.close_popover(cx)));
+        s.do_v(|v, cx| v.open_popover(Popover::Update, cx));
+        assert!(s.cx.update(|window, cx| window.simulate_next_frame(cx)) > 0, "opening it by choice still animates");
     });
+    s.cx.run_until_parked();
     let Update::Unsaved { why, keep, .. } = s.phase() else { panic!("{:?}", s.phase()) };
     assert_eq!((why.as_str(), keep), ("chats.json is locked (os error 32)", false));
     assert_eq!(s.popover(), Some(Popover::Update), "the choice is put in front of the person");
