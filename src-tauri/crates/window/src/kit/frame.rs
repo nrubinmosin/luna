@@ -8,6 +8,7 @@
 use super::button::{Button, OnClick, close_box, id_of};
 use super::paint::{H, R_CARD, R_FRAME, R_WELL, card_shadow, cast, fade, head, hovered, scrim, sunk, sunk_deep, under_bar, vgrad};
 use super::tip::Tipped;
+use crate::SessionPaths;
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::theme::Palette;
@@ -15,6 +16,75 @@ use gpui::{
     BoxShadow, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful, Styled, div, hsla,
     point, px, relative,
 };
+use std::borrow::Cow;
+
+impl SessionPaths {
+    const HOME: &str = "/home/agent";
+    pub(crate) const PROJECTS: &str = "/home/agent/projects";
+
+    pub(crate) fn display(self, path: &str) -> Cow<'_, str> {
+        match self.abbreviate(path) {
+            Cow::Borrowed(path) => self.full_display(path),
+            Cow::Owned(path) => self.full_display(&path).into_owned().into(),
+        }
+    }
+
+    pub(crate) fn full_display(self, path: &str) -> Cow<'_, str> {
+        if self.is_guest() { super::text::visible(path).into() } else { path.into() }
+    }
+
+    /// The editable spelling still resolves to the same folder when submitted.
+    pub(crate) fn abbreviate(self, path: &str) -> Cow<'_, str> {
+        if self.is_guest() {
+            if path == Self::HOME {
+                return "~".into();
+            }
+            if let Some(tail) = path.strip_prefix(Self::HOME).filter(|tail| tail.starts_with('/')) {
+                return format!("~{tail}").into();
+            }
+        }
+        path.into()
+    }
+
+    pub(crate) fn expand(self, path: &str) -> Cow<'_, str> {
+        if self.is_guest() && (path == "~" || path.starts_with("~/")) {
+            return format!("{}{}", Self::HOME, &path[1..]).into();
+        }
+        path.into()
+    }
+
+    pub(crate) fn valid_reported_cwd(self, path: &str) -> bool {
+        !self.is_guest() || (path.starts_with('/') && !path.chars().any(char::is_control))
+    }
+
+    /// Shorten paths in an explanatory message without changing a larger path
+    /// containing the same substring or a folder whose name just starts with HOME.
+    pub(crate) fn display_message(self, message: &str) -> Cow<'_, str> {
+        if !self.is_guest() {
+            return message.into();
+        }
+        let delimiter =
+            |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '‘' | '’' | '“' | '”' | '(' | ')' | '[' | ']' | ':' | ',' | '=');
+        let mut shown = String::new();
+        let mut from = 0;
+        for (start, _) in message.match_indices(Self::HOME) {
+            let end = start + Self::HOME.len();
+            if message[..start].chars().next_back().is_some_and(|c| !delimiter(c))
+                || message[end..].chars().next().is_some_and(|c| c != '/' && !delimiter(c))
+            {
+                continue;
+            }
+            shown.push_str(&message[from..start]);
+            shown.push('~');
+            from = end;
+        }
+        if from == 0 {
+            return self.full_display(message);
+        }
+        shown.push_str(&message[from..]);
+        self.full_display(&shown).into_owned().into()
+    }
+}
 
 /// A window inside the window: a title bar with its title and a close box,
 /// over `body`, in a rounded frame casting a shadow. `width` fixed; as tall
@@ -290,9 +360,13 @@ pub fn inset(p: &Palette, content: impl IntoElement) -> Div {
     div().size_full().rounded(u(R_WELL)).bg(p.well).shadow(sunk_deep(p)).overflow_hidden().child(content)
 }
 
-/// A path that may not fit: its end kept in view, the whole of it on hover.
+/// A path that may not fit, with its end kept in view.
 pub fn path_text(p: &Palette, path: impl Into<SharedString>) -> Div {
     div().min_w_0().text_color(p.text_dim).text_ellipsis_start().whitespace_nowrap().overflow_hidden().child(path.into())
+}
+
+pub(crate) fn target_path(p: &Palette, paths: SessionPaths, path: &str) -> Div {
+    path_text(p, paths.display(path).into_owned())
 }
 
 #[cfg(test)]
@@ -352,5 +426,27 @@ mod tests {
         assert_eq!(ThisPc.leaf("/home/me/repo"), "repo");
         assert_eq!(ThisPc.leaf("/"), "/");
         assert_eq!(GuestLinux(1).leaf(r"/work/a\b"), r"a\b");
+    }
+
+    #[test]
+    fn only_a_guests_own_home_is_abbreviated_or_expanded() {
+        use crate::SessionPaths::{GuestLinux, ThisPc};
+        let paths = GuestLinux(1);
+        assert_eq!(paths.display("/home/agent"), "~");
+        assert_eq!(paths.display("/home/agent/projects/site"), "~/projects/site");
+        assert_eq!(paths.display("/home/agent2/projects/site"), "/home/agent2/projects/site");
+        assert_eq!(paths.display("/home/agent/projects/é\u{202e}\u{a0}\u{fe0f}"), r"~/projects/é\u{202e}\u{a0}\u{fe0f}");
+        assert_eq!(paths.full_display("/home/agent/projects/a\nb"), r"/home/agent/projects/a\u{a}b");
+        assert_eq!(paths.expand("~/projects/site"), "/home/agent/projects/site");
+        assert_eq!(paths.expand("~"), "/home/agent");
+        assert_eq!(paths.expand("~other/x"), "~other/x");
+        assert_eq!(ThisPc.display("/home/agent/projects/site"), "/home/agent/projects/site");
+        assert_eq!(ThisPc.expand("~/projects/site"), "~/projects/site");
+        assert_eq!(
+            paths.display_message(
+                "Cannot open '/home/agent/projects/site' under /home/agent: /tmp/home/agent and /home/agent2 are different"
+            ),
+            "Cannot open '~/projects/site' under ~: /tmp/home/agent and /home/agent2 are different",
+        );
     }
 }

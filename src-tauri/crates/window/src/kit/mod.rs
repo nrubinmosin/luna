@@ -18,6 +18,7 @@ pub mod list;
 mod menu;
 pub(crate) mod paint;
 mod scroll;
+pub(crate) mod text;
 pub mod tip;
 mod window_controls;
 
@@ -39,6 +40,8 @@ pub use paint::{Gel, H, R_CARD, R_FRAME, R_WELL, bar, card_shadow, cast, fade, h
 pub use scroll::scroll;
 pub use tip::{Tipped, tips_on};
 pub use window_controls::{Control, control, native_controls};
+
+pub(crate) use frame::target_path;
 
 // Not on Windows, whose tests are built in Docker and run elsewhere, away
 // from the sources; Linux runs them where it builds.

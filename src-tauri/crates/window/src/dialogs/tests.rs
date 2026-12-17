@@ -133,6 +133,66 @@ fn a_deferred_picker_result_cannot_cross_to_another_target(cx: &mut TestAppConte
     assert!(d.drawn("guest-folder-current"));
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_guest_browses_home_and_selects_the_folder_it_creates(cx: &mut TestAppContext) {
+    use crate::{
+        SessionPaths,
+        cmd::{FOLDER_CHILDREN, PROJECT_FOLDER_CREATE},
+    };
+    let mut d = open_as(cx, |host| {
+        host.session_paths_as(SessionPaths::GuestLinux(1));
+        host.answer(
+            FOLDER_CHILDREN,
+            json!({
+                "path":"/home/agent/projects","parent":"/home/agent","entries":[],"next":null,"id":"projects-id"
+            }),
+        );
+        host.defer(PROJECT_FOLDER_CREATE);
+    });
+    let dialog = d.new_chat();
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
+    d.drive("newchat", "browse");
+    assert_eq!(d.calls(FOLDER_CHILDREN), vec![json!({"path":"/home/agent/projects", "cursor":null})]);
+    d.drive("newchat", "new-folder");
+    d.cx.simulate_input("fresh");
+    d.settle();
+    d.click("guest-folder-create");
+    assert_eq!(
+        d.calls(PROJECT_FOLDER_CREATE),
+        vec![json!({
+            "parent":"/home/agent/projects","parent_id":"projects-id","name":"fresh"
+        })]
+    );
+    assert!(
+        d.host.resolve(
+            PROJECT_FOLDER_CREATE,
+            Err("The folder was created, but its parent moved. Open the parent again to select it.".into())
+        )
+    );
+    d.settle();
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
+    assert!(d.drawn("guest-folder-error"));
+    assert!(d.drawn("guest-folder-create"));
+    d.host.answer(
+        FOLDER_CHILDREN,
+        json!({
+            "path":"/home/agent/projects","parent":"/home/agent","entries":[],"next":null,"id":"reopened-id"
+        }),
+    );
+    d.drive("newchat", "browse");
+    d.drive("newchat", "browse");
+    d.drive("newchat", "new-folder");
+    d.cx.simulate_input("fresh");
+    d.settle();
+    d.click("guest-folder-create");
+    assert_eq!(d.calls(PROJECT_FOLDER_CREATE).last().unwrap()["parent_id"], "reopened-id");
+    assert!(d.host.resolve(PROJECT_FOLDER_CREATE, Ok(Value::Null)));
+    d.settle();
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects/fresh");
+    assert!(!d.drawn("guest-folder-create"));
+}
+
 #[gpui::test]
 fn lifecycle_ignores_a_status_read_from_before_start(cx: &mut TestAppContext) {
     use crate::panels::{self, cmd};
@@ -1597,7 +1657,7 @@ fn quick_chat_uses_the_focused_copy_of_a_colliding_id_and_remembers_its_target(c
     d.cx.update(|window, cx| crate::focus_target(models.clone(), Some("c-parser"), window, cx));
     d.settle();
     let dialog = d.new_chat();
-    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
     d.escape();
     d.cx.dispatch_action(crate::keys::QuickChat);
     d.settle();
@@ -1612,7 +1672,7 @@ fn quick_chat_uses_the_focused_copy_of_a_colliding_id_and_remembers_its_target(c
     d.settle();
     assert!(d.state().home_chat().is_none());
     let next = d.new_chat();
-    assert_eq!(next.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
+    assert_eq!(next.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
     d.escape();
     d.cx.update(|window, cx| crate::focus_target(d.models.clone(), Some("c-parser"), window, cx));
     d.settle();
@@ -1634,7 +1694,7 @@ fn changing_target_discards_consent_models_and_late_answers_even_on_a_round_trip
     let Some(Dialog::NewChat(second)) = d.dialog() else { panic!() };
     assert_ne!(first, second);
     assert!(!first.read_with(d.cx, |v, _| v.can_create()));
-    assert!(second.read_with(d.cx, |v, _| v.folder == "/work/site"
+    assert!(second.read_with(d.cx, |v, _| v.folder == "/home/agent/projects"
         && v.claude.touched.is_empty()
         && v.account.as_ref().unwrap().path == "/accounts/work"));
     guest.defer(cmd::CODEX_FOLDER_TRUSTED);

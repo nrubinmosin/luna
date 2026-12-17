@@ -705,7 +705,7 @@ impl Render for ConfigEditor {
             .child(div().flex_none().font_weight(FontWeight::BOLD).child("Edit settings"))
             .child(badge(p, self.account.provider))
             .child(label("config-account", p, self.account.name.as_str(), false, tips).max_w(u(140.)).font_weight(FontWeight::BOLD))
-            .child(label("config-path", p, path, true, tips).flex_1())
+            .child(super::path_label("config-path", p, self.host.session_paths(), &path, tips).flex_1())
             .children((dirty || self.recovery).then(|| ui::badge(p, Some(p.info), "Unsaved")));
         let toolbar = div()
             .flex()
