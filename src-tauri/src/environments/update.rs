@@ -446,6 +446,50 @@ fn verify_guest_relay(core: &std::path::Path, exe: &std::path::Path, argv: &[u8]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_mark_admits_the_shell_its_child_and_a_reparented_survivor() {
+        use std::{
+            io::BufRead,
+            path::PathBuf,
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+
+        let mut shell = Command::new("/bin/sh")
+            .args(["-c", "/usr/bin/sleep 8 & marked=$!; env -u LUNA_TERMINAL /usr/bin/sleep 8 & echo \"$marked $!\"; read -r line"])
+            .env("LUNA_TERMINAL", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = shell.stdin.take();
+        let parent = shell.id();
+        let pids = std::io::BufReader::new(shell.stdout.take().unwrap()).lines().next().unwrap().unwrap();
+        let children: Vec<u32> = pids.split_whitespace().map(|pid| pid.parse().unwrap()).collect();
+        let proc = |pid| PathBuf::from(format!("/proc/{pid}"));
+        let check = |pid| inspect_guest_process(pid, &proc(pid), &std::env::current_exe().unwrap(), "", &mut None);
+        let until = Instant::now() + Duration::from_secs(3);
+        for &pid in &children {
+            while !std::fs::read_link(proc(pid).join("exe")).is_ok_and(|exe| exe == std::path::Path::new("/usr/bin/sleep")) {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(terminal_process(&proc(parent)));
+        assert!(!terminal_process(&proc(children[1])));
+        for pid in [parent, children[0], children[1]] {
+            assert!(check(pid).is_ok());
+        }
+        drop(input);
+        shell.wait().unwrap();
+        assert!(!guest_ancestors(&proc(children[0])).any(|pid| pid == parent));
+        assert!(terminal_process(&proc(children[0])));
+        assert!(check(children[0]).is_ok());
+        assert!(check(children[1]).unwrap_err().starts_with(OUTSIDE_WORK));
+        // The two short-lived sleeps are reaped by the test container's init.
+    }
+
     #[test]
     fn terminal_mark_requires_a_complete_environment_entry() {
         assert!(has_terminal_mark(b"HOME=/home/agent\0LUNA_TERMINAL=1\0"));

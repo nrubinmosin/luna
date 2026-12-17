@@ -46,8 +46,9 @@ or **Removing...**. You can close Settings or use another environment
 while Luna works. A failure stays on the affected row after reopening
 Settings or restarting Luna and sends a notice. A successful check clears
 the failure once the environment is stopped or gone, as requested.
-If a status check takes too long or fails, Luna shows the reason and checks
-again.
+A new Remove attempt clears the previous Remove failure for that
+environment. Rows receive their status independently. If a check takes
+too long or fails, Luna shows the reason and retries that row.
 
 On Windows x64, **Open in Terminal** opens a login shell as `agent` in
 `~/projects` in the running environment. Luna verifies the recorded

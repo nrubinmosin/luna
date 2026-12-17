@@ -139,7 +139,6 @@ pub mod cmd {
     pub const ENVIRONMENT_STOP: &str = "environment_stop";
     pub const ENVIRONMENT_OPEN_TERMINAL: &str = "environment_open_terminal";
     pub const ENVIRONMENT_REMOVE: &str = "environment_remove";
-    pub const ENVIRONMENT_NOTE_LIFECYCLE_FAILURE: &str = "environment_note_lifecycle_failure";
     pub const ENVIRONMENT_FORGET: &str = "environment_forget";
     pub const ENVIRONMENT_UPDATE: &str = "environment_update";
     pub const ENVIRONMENT_RECOVER: &str = "environment_recover";
@@ -153,7 +152,6 @@ pub mod cmd {
         ENVIRONMENT_STOP,
         ENVIRONMENT_OPEN_TERMINAL,
         ENVIRONMENT_REMOVE,
-        ENVIRONMENT_NOTE_LIFECYCLE_FAILURE,
         ENVIRONMENT_FORGET,
         ENVIRONMENT_UPDATE,
         ENVIRONMENT_RECOVER,

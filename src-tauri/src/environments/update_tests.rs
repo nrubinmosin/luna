@@ -1119,6 +1119,34 @@ fn lifecycle_old_guest_and_stale_fingerprint_are_rejected_before_docker() {
 }
 
 #[test]
+fn attach_prepares_while_a_status_read_is_in_docker() {
+    let f = Fixture::new(Fault::None);
+    let id = &f.request.id;
+    let (entered, waiting) = std::sync::mpsc::channel();
+    let (finish, held) = std::sync::mpsc::channel();
+    let held = Mutex::new(held);
+    let probe = (
+        Driver {
+            root: f.driver.root.clone(),
+            docker: Docker::scripted(move |_| {
+                entered.send(()).unwrap();
+                held.lock().unwrap().recv_timeout(Duration::from_secs(8)).unwrap();
+                Err("status reader timed out".into())
+            }),
+        },
+        "fixture".into(),
+    );
+    std::thread::scope(|scope| {
+        let status = scope.spawn(|| Driver::update_rows(Some(&probe), true, Some(id)));
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        let attached = f.driver.prepare(id, OLD, || Ok(()));
+        finish.send(()).unwrap();
+        assert!(attached.is_ok(), "{attached:?}");
+        assert_eq!(status.join().unwrap().unwrap()[0].status, "Engine unavailable");
+    });
+}
+
+#[test]
 fn lifecycle_status_checks_the_same_resources_as_removal() {
     use crate::environments::store::{Removal, RemovalPhase};
     for (case, fault, expected) in [

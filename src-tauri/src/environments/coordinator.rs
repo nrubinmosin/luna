@@ -7,7 +7,7 @@ use super::{
         Driver,
     },
     image,
-    store::{LifecycleFailure, Store, Target},
+    store::{Store, Target},
     update as maintenance, EnvironmentId, EnvironmentName, ImageDescriptor,
 };
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,7 @@ pub(crate) enum Operation {
         updates: bool,
         refresh: Option<EnvironmentId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        only: Option<Vec<EnvironmentId>>,
+        only: Option<EnvironmentId>,
     },
     Create {
         name: EnvironmentName,
@@ -61,11 +61,6 @@ pub(crate) enum Operation {
     Lifecycle {
         action: Action,
         request: lifecycle::Request,
-    },
-    NoteLifecycleFailure {
-        id: EnvironmentId,
-        removal: bool,
-        message: String,
     },
     Update {
         request: maintenance::Request,
@@ -370,7 +365,13 @@ impl Connection {
             Operation::LibraryPage { id, view, index } => crate::library::exchange::page(&id, &view, index),
             Operation::LibraryInbox => crate::library::exchange::incoming(true),
             Operation::LibraryReview { id, view, accept } => crate::library::exchange::review(&id, &view, accept),
-            Operation::List { status, updates, refresh, only } => list(status, updates, refresh.as_ref(), only.as_deref()),
+            Operation::List { status: true, updates: false, refresh: None, only: Some(id) } => {
+                STATUS_READS.read(&id, || list(true, false, None, Some(&id)))
+            }
+            Operation::List { status: true, updates: true, .. } | Operation::List { status: true, refresh: Some(_), .. } => {
+                Err("Check environment status and image offers separately.".into())
+            }
+            Operation::List { status, updates, refresh, only } => list(status, updates, refresh.as_ref(), only.as_ref()),
             Operation::HeldAnswer { answer } => {
                 if self.closed.load(Ordering::Acquire) {
                     return Err(CHANGED.into());
@@ -427,23 +428,12 @@ impl Connection {
                     if self.closed.load(Ordering::Acquire) {
                         return Err(CHANGED.into());
                     }
-                    let result = lifecycle::run(target, action, &request, progress);
-                    if matches!(action, Action::Stop | Action::Remove) {
-                        let failure = result.as_ref().err().map(|message| lifecycle_failure(action == Action::Remove, message));
-                        if let Err(why) = Store::note_lifecycle(&crate::paths::data_dir(), &request.id, failure) {
-                            crate::log::warn("environment", &format!("Could not save the lifecycle outcome: {why}"));
-                        }
-                    }
-                    result
+                    lifecycle::run(target, action, &request, progress)
                 })?;
                 if matches!(action, Action::Remove | Action::Forget) {
                     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
                 }
                 Ok(json!({"cleanupNotice":notice}))
-            }
-            Operation::NoteLifecycleFailure { id, removal, message } => {
-                Store::note_lifecycle(&crate::paths::data_dir(), &id, Some(lifecycle_failure(removal, &message)))?;
-                Ok(Value::Null)
             }
             Operation::Update { request } => {
                 maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, |target, progress| {
@@ -461,8 +451,26 @@ impl Connection {
     }
 }
 
-fn lifecycle_failure(removal: bool, message: &str) -> LifecycleFailure {
-    LifecycleFailure { removal, message: message.chars().take(500).map(|c| if c.is_control() { ' ' } else { c }).collect() }
+pub(crate) fn record_lifecycle<T>(
+    root: &std::path::Path,
+    id: &EnvironmentId,
+    action: Action,
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let removal = action == Action::Remove;
+    let save = |failure| {
+        if let Err(why) = Store::note_lifecycle(root, id, removal, failure) {
+            crate::log::warn("environment", &format!("Could not save the lifecycle outcome: {why}"));
+        }
+    };
+    if removal {
+        save(None);
+    }
+    let result = run();
+    if matches!(action, Action::Stop | Action::Remove) {
+        save(result.as_ref().err().map(String::as_str));
+    }
+    result
 }
 
 fn registered(id: &EnvironmentId) -> Result<super::EnvironmentRecord, String> {
@@ -512,9 +520,79 @@ fn pending_maintenance() -> Vec<EnvironmentId> {
     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, s)| s.busy).map(|(id, _)| id.clone()).collect()
 }
 
-fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>, only: Option<&[EnvironmentId]>) -> Result<Value, String> {
+type StatusResult = Result<Value, String>;
+type StatusWaiters = Vec<std::sync::mpsc::Sender<StatusResult>>;
+
+#[derive(Default)]
+struct StatusReads(Mutex<HashMap<EnvironmentId, StatusWaiters>>);
+
+// The core owns each read through completion, including after a window
+// stops waiting for its reply. The control observer uses its own lane.
+static STATUS_READS: LazyLock<StatusReads> = LazyLock::new(Default::default);
+
+impl StatusReads {
+    fn read(&self, id: &EnvironmentId, inspect: impl FnOnce() -> StatusResult) -> StatusResult {
+        let joined = {
+            let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            match active.entry(id.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let (send, receive) = std::sync::mpsc::channel();
+                    entry.get_mut().push(send);
+                    Some(receive)
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(Vec::new());
+                    None
+                }
+            }
+        };
+        if let Some(joined) = joined {
+            return joined.recv().map_err(|_| "The environment status check closed.")?;
+        }
+        let result = inspect();
+        let waiters = self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(id).unwrap_or_default();
+        for waiter in waiters {
+            let _ = waiter.send(result.clone());
+        }
+        result
+    }
+}
+
+#[test]
+fn overlapping_status_calls_share_the_in_flight_answer() {
+    let active = StatusReads::default();
+    let id = EnvironmentId::try_from("5".repeat(32)).unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (entered, running) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            active.read(&id, move || {
+                entered.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(4)).map_err(|why| why.to_string())?;
+                Ok(json!("Running"))
+            })
+        });
+        running.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        let second = scope.spawn(|| active.read(&id, || Err("Duplicate inspection".into())));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while active.0.lock().unwrap()[&id].is_empty() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap(), "Running");
+        assert_eq!(second.join().unwrap().unwrap(), "Running");
+    });
+}
+
+fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>, only: Option<&EnvironmentId>) -> Result<Value, String> {
     // A snapshot, an engine check and the image channel have separate
     // deadlines. The window publishes each local result before asking for the offer.
+    let admission =
+        |id: &EnvironmentId| TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get(id).map(|state| (state.generation, state.busy));
+    let sampled = only.filter(|_| checking).map(|id| (id, admission(id)));
+    let root = crate::paths::data_dir();
+    let before = sampled.and_then(|_| Store::lifecycle_failures(&root).ok());
     let probe = checking.then(Driver::probe).and_then(Result::ok);
     let available = probe.is_some() || (!checking && cfg!(luna_test));
     // Sample before the registry. A removal may finish between reading
@@ -527,11 +605,31 @@ fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>, only: Op
         // An accepted offer may have raised the floor for an interrupted creation.
         rows = Driver::update_rows(None, false, only);
     }
+    if let (Some((id, admitted)), Ok(rows)) = (sampled, &mut rows) {
+        if let Some(row) = rows.first_mut() {
+            let current = Store::snapshot(&root).ok().and_then(|entries| entries.into_iter().find(|entry| &entry.record.id == id));
+            if admitted != admission(id)
+                || admitted.is_some_and(|(_, busy)| busy)
+                || !current.is_some_and(|entry| lifecycle::fingerprint(&entry) == row.fingerprint)
+            {
+                row.status = "Inspection in progress";
+                row.removable = false;
+                row.forget_resources = None;
+            } else if row.status == "Stopped" {
+                if let Some(message) = before.as_ref().and_then(|all| all.get(id.as_str())).and_then(|row| row.stop.as_deref()) {
+                    let _ = Store::clear_stopped_failure(&root, id, message);
+                }
+            }
+        }
+    }
     let mut result = list_with_offer(refresh, available, rows, offer.as_ref().map(Result::as_ref).transpose().map_err(String::as_str));
-    if let (Ok(failures), Some(rows)) = (Store::lifecycle_failures(&crate::paths::data_dir()), result["environments"].as_array_mut()) {
+    if let (Ok(failures), Some(rows)) = (Store::lifecycle_failures(&root), result["environments"].as_array_mut()) {
         for row in rows {
             if let Some(failure) = row["id"].as_str().and_then(|id| failures.get(id)) {
-                row["lifecycleFailure"] = json!(failure.message);
+                row["lifecycleFailure"] = json!(match (&failure.stop, &failure.remove) {
+                    (Some(stop), Some(remove)) => Some(format!("Stop failed. {stop}\nRemoval failed. {remove}")),
+                    (stop, remove) => stop.clone().or_else(|| remove.clone()),
+                });
             }
         }
     }

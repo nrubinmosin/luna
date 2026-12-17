@@ -17,16 +17,35 @@ const SCHEMA: u32 = 6;
 const NEWER: &str = "This Docker environment registry needs a newer version of Luna.";
 const FAILURES: &str = "lifecycleFailures";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct LifecycleFailure {
-    pub removal: bool,
-    pub message: String,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct LifecycleFailures {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove: Option<String>,
 }
 
-type Failures = std::collections::BTreeMap<String, LifecycleFailure>;
+type Failures = std::collections::BTreeMap<String, LifecycleFailures>;
 
 fn failures(extra: &Extra) -> Failures {
-    extra.get(FAILURES).and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default()
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Previous { removal: bool, message: String },
+        Current(LifecycleFailures),
+    }
+    let rows: std::collections::BTreeMap<String, Stored> =
+        extra.get(FAILURES).and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
+    rows.into_iter()
+        .map(|(id, row)| {
+            let row = match row {
+                Stored::Previous { removal: true, message } => LifecycleFailures { remove: Some(message), ..Default::default() },
+                Stored::Previous { removal: false, message } => LifecycleFailures { stop: Some(message), ..Default::default() },
+                Stored::Current(row) => row,
+            };
+            (id, row)
+        })
+        .collect()
 }
 
 // An additive field must survive another build's checkpoint. Sorted keys
@@ -345,27 +364,41 @@ impl Store {
         Ok(failures(&Self::read(root)?.current()?.extra))
     }
 
-    pub(super) fn note_lifecycle(root: &Path, id: &super::EnvironmentId, failure: Option<LifecycleFailure>) -> Result<(), String> {
+    pub(super) fn note_lifecycle(root: &Path, id: &super::EnvironmentId, removal: bool, failure: Option<&str>) -> Result<(), String> {
+        let failure = failure.map(|message| message.chars().take(500).map(|c| if c.is_control() { ' ' } else { c }).collect());
+        Self::edit_failures(root, id, |row| {
+            *if removal { &mut row.remove } else { &mut row.stop } = failure;
+        })
+    }
+
+    pub(super) fn clear_stopped_failure(root: &Path, id: &super::EnvironmentId, observed: &str) -> Result<(), String> {
+        Self::edit_failures(root, id, |row| {
+            if row.stop.as_deref() == Some(observed) {
+                row.stop = None;
+            }
+        })
+    }
+
+    fn edit_failures(root: &Path, id: &super::EnvironmentId, edit: impl FnOnce(&mut LifecycleFailures)) -> Result<(), String> {
         let mut store = Self::open(root)?;
         let mut all = failures(&store.extra);
-        if let Some(failure) = failure.filter(|_| store.entries.iter().any(|entry| &entry.record.id == id)) {
-            all.insert(id.as_str().into(), failure);
-        } else if all.remove(id.as_str()).is_none() {
+        let before = all.get(id.as_str()).cloned().unwrap_or_default();
+        let mut row = before.clone();
+        if store.entries.iter().any(|entry| &entry.record.id == id) {
+            edit(&mut row);
+        } else {
+            row = LifecycleFailures::default();
+        }
+        if row == before {
             return Ok(());
+        }
+        if row == LifecycleFailures::default() {
+            all.remove(id.as_str());
+        } else {
+            all.insert(id.as_str().into(), row);
         }
         store.extra.insert(FAILURES.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
         store.save()
-    }
-
-    pub(super) fn clear_stopped_failure(root: &Path, id: &super::EnvironmentId) -> Result<(), String> {
-        let mut store = Self::open(root)?;
-        let mut all = failures(&store.extra);
-        if all.get(id.as_str()).is_some_and(|failure| !failure.removal) {
-            all.remove(id.as_str());
-            store.extra.insert(FAILURES.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
-            store.save()?;
-        }
-        Ok(())
     }
     /// Settings only needs the last committed registry. The writer renames
     /// whole files into place, so an attach holding the lock cannot hide
@@ -622,17 +655,27 @@ mod tests {
 
     #[test]
     fn lifecycle_failure_survives_reopen_until_its_goal_is_verified() {
+        use super::super::{coordinator::record_lifecycle, driver::lifecycle::Action};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let entry = super::super::driver::test_creation_entry("work");
         let id = entry.record.id.clone();
         drop(Target::insert(root, entry).unwrap());
-        for removal in [false, true] {
-            Store::note_lifecycle(root, &id, Some(LifecycleFailure { removal, message: "Busy".into() })).unwrap();
-            assert_eq!(Store::lifecycle_failures(root).unwrap()[id.as_str()].message, "Busy");
-            Store::clear_stopped_failure(root, &id).unwrap();
-            assert_eq!(Store::lifecycle_failures(root).unwrap().contains_key(id.as_str()), removal);
-        }
+        let refused = record_lifecycle::<()>(root, &id, Action::Remove, || Err("Remove refused".into()));
+        assert_eq!(refused.unwrap_err(), "Remove refused");
+        let refused = record_lifecycle::<()>(root, &id, Action::Stop, || Err("Stop refused".into()));
+        assert_eq!(refused.unwrap_err(), "Stop refused");
+        Store::clear_stopped_failure(root, &id, "Earlier refusal").unwrap();
+        assert_eq!(Store::lifecycle_failures(root).unwrap()[id.as_str()].stop.as_deref(), Some("Stop refused"));
+        record_lifecycle(root, &id, Action::Stop, || Ok(())).unwrap();
+        let reopened = Store::open(root).unwrap();
+        let remembered = &failures(&reopened.extra)[id.as_str()];
+        assert_eq!(remembered.remove.as_deref(), Some("Remove refused"));
+        assert_eq!(remembered.stop, None);
+        drop(reopened);
+        Store::note_lifecycle(root, &id, true, None).unwrap();
+        assert!(Store::lifecycle_failures(root).unwrap().is_empty());
+        Store::note_lifecycle(root, &id, true, Some("Still busy")).unwrap();
         Target::open(root, &id).unwrap().remove().unwrap();
         assert!(Store::lifecycle_failures(root).unwrap().is_empty());
     }

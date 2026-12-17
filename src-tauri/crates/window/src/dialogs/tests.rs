@@ -210,17 +210,17 @@ fn lifecycle_ignores_a_status_read_from_before_start(cx: &mut TestAppContext) {
     });
     d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
     d.settle();
-    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Checking"))));
-    d.settle();
     assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Stopped"))));
     d.settle();
-    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["checkUpdates"], true);
+    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["id"], "env");
     d.cx.update(|window, cx| assert!(panels::drive("environment", "start work", window, cx)));
     d.settle();
     assert_eq!(d.calls(cmd::ENVIRONMENT_START).len(), 1);
+    assert!(d.host.resolve_newest(cmd::ENVIRONMENT_LIST, Ok(rows("Checking"))));
+    d.settle();
     assert!(d.host.resolve_newest(cmd::ENVIRONMENT_LIST, Ok(rows("Running"))));
     d.settle();
-    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Stopped"))));
+    assert!(!d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Stopped"))));
     d.settle();
     d.cx.update(|window, cx| assert!(panels::drive("environment", "stop work", window, cx)));
     d.settle();
@@ -245,17 +245,25 @@ fn lifecycle_retries_an_unanswered_status_check(cx: &mut TestAppContext) {
             {"id":"env","name":"work","volume":"work-luna","status":status,"fingerprint":"shown"}
         ]})
     };
-    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Checking"))));
+    let mut catalog = rows("Checking");
+    catalog["environments"].as_array_mut().unwrap().push(json!({
+        "id":"retry", "name":"staging", "status":"Checking"
+    }));
+    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(catalog)));
+    d.settle();
+    let calls = d.calls(cmd::ENVIRONMENT_LIST);
+    assert_eq!(calls[1]["id"], "env");
+    assert_eq!(calls[2]["id"], "retry");
+    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Stopped"))));
     assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Err("Timed out checking Docker".into())));
     d.settle();
     d.cx.executor().advance_clock(std::time::Duration::from_secs(3));
     d.settle();
-    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["checkStatus"], true);
-    let mut partial = rows("Stopped");
-    partial["environments"].as_array_mut().unwrap().push(json!({
-        "id":"retry", "name":"staging", "status":"Docker resources could not be verified. Retry.", "statusRetry":true
-    }));
-    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(partial)));
+    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["id"], "retry");
+    let mut retry = rows("Docker resources could not be verified. Retry.");
+    retry["environments"][0]["id"] = json!("retry");
+    retry["environments"][0]["statusRetry"] = json!(true);
+    assert!(d.host.resolve_newest(cmd::ENVIRONMENT_LIST, Ok(retry)));
     d.settle();
     let before = d.calls(cmd::ENVIRONMENT_LIST).len();
     d.cx.executor().advance_clock(std::time::Duration::from_secs(3));
@@ -263,12 +271,12 @@ fn lifecycle_retries_an_unanswered_status_check(cx: &mut TestAppContext) {
     assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).len(), before);
     d.cx.executor().advance_clock(std::time::Duration::from_secs(3));
     d.settle();
-    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["only"], json!(["retry"]));
+    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["id"], "retry");
     let mut settled = rows("Stopped");
     settled["environments"][0]["id"] = json!("retry");
-    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(settled)));
+    assert!(d.host.resolve_newest(cmd::ENVIRONMENT_LIST, Ok(settled)));
     d.settle();
-    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["checkUpdates"], true);
+    assert!(d.calls(cmd::ENVIRONMENT_LIST).iter().any(|args| args["checkUpdates"] == true));
 }
 
 #[gpui::test]

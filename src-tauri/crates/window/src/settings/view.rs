@@ -58,6 +58,8 @@ pub struct SettingsPanel {
     changing_environment: bool,
     environment_epoch: u64,
     environment_check: Option<gpui::Task<()>>,
+    environment_status_checks: Vec<gpui::Task<()>>,
+    environment_offers_requested: bool,
     image_update: Option<(String, Option<UpdateProgress>)>,
     /// Luna's version, as the host says it.
     pub version: Option<String>,
@@ -168,6 +170,8 @@ impl SettingsPanel {
             changing_environment: false,
             environment_epoch: 0,
             environment_check: None,
+            environment_status_checks: Vec::new(),
+            environment_offers_requested: false,
             image_update: None,
             version: None,
             helpers: None,
@@ -248,95 +252,140 @@ impl SettingsPanel {
 
     fn refresh_environments(&mut self, cx: &mut Context<Self>) {
         self.environment_epoch += 1;
+        self.environment_status_checks.clear();
+        self.environment_offers_requested = false;
         let epoch = self.environment_epoch;
         let scope = Attachment::capture(&self.models.host);
         self.environment_check = Some(cx.spawn(async move |this, cx| {
-            let mut only: Option<Vec<String>> = None;
             let mut delay = Duration::from_secs(3);
-            let mut checked_other_offers = false;
             loop {
-                let result = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkStatus":true,"only":only})).await;
+                let result = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({})).await;
                 let next = this.update(cx, |v, cx| {
                     if scope.ensure_current().is_err() || epoch != v.environment_epoch || v.changing_environment {
-                        return None;
+                        return false;
                     }
-                    let problem = match result {
-                        Ok(rows) if rows.registry_error.is_none() => {
-                            let retry: Vec<_> =
-                                rows.environments.iter().filter(|row| row.retry_status()).map(|row| row.id.clone()).collect();
-                            let available = rows.available;
-                            v.models.core.update(cx, |core, _| {
-                                core.environment_work.retain(|id, work| match work {
-                                    EnvironmentWork::Pending(_) => true,
-                                    EnvironmentWork::Failed { removal, .. } => {
-                                        if let Some(row) = rows.environments.iter().find(|row| &row.id == id) {
-                                            *removal || row.status != "Stopped"
-                                        } else {
-                                            only.as_ref().is_some_and(|ids| !ids.contains(id))
-                                        }
+                    match result {
+                        Ok(mut rows) if rows.registry_error.is_none() => {
+                            if let Some(local) = v.environments.as_ref().filter(|old| old.revision == rows.revision) {
+                                rows.available |= local.available;
+                                rows.can_create |= local.can_create;
+                                for row in &mut rows.environments {
+                                    if let Some(old) =
+                                        local.environments.iter().find(|old| old.id == row.id && old.fingerprint == row.fingerprint)
+                                    {
+                                        let failure = row.lifecycle_failure.take();
+                                        *row = old.clone();
+                                        row.lifecycle_failure = failure;
                                     }
-                                });
-                            });
-                            if let Some((ids, local)) = only.as_ref().zip(v.environments.as_mut()) {
-                                local.available = rows.available;
-                                local.can_create = rows.can_create;
-                                local.status_error = None;
-                                local.environments.retain_mut(|row| {
-                                    if !ids.contains(&row.id) {
-                                        return true;
-                                    }
-                                    let Some(checked) = rows.environments.iter().find(|r| r.id == row.id) else { return false };
-                                    *row = checked.clone();
-                                    true
-                                });
-                            } else {
-                                v.environments = Some(rows);
+                                }
+                            }
+                            let ids: Vec<_> = rows.environments.iter().map(|row| row.id.clone()).collect();
+                            v.environments = Some(rows);
+                            if ids.is_empty() {
+                                v.check_environment_status(None, scope.clone(), epoch, cx);
+                            }
+                            for id in ids {
+                                v.check_environment_status(Some(id), scope.clone(), epoch, cx);
                             }
                             v.refresh_guest_trust(cx);
                             cx.notify();
-                            if retry.is_empty() {
-                                let offers = v.environments.as_ref().is_some_and(|rows| !rows.environments.is_empty());
-                                return (available && offers).then_some(true);
-                            }
-                            if !checked_other_offers
-                                && available
-                                && v.environments.as_ref().is_some_and(|rows| {
-                                    rows.environments.iter().any(|row| row.container_id.is_some() && !row.retry_status())
-                                })
-                            {
-                                checked_other_offers = true;
-                                v.refresh_environment_offers(scope.clone(), epoch, cx);
-                            }
-                            only = Some(retry);
-                            "Waiting for Docker status. Luna will retry.".into()
+                            false
                         }
-                        Ok(rows) => rows.registry_error.unwrap_or_default(),
-                        Err(why) => why,
-                    };
-                    if let Some(rows) = v.environments.as_mut() {
-                        for row in &mut rows.environments {
-                            if row.status == "Checking" {
-                                row.status = "Status unavailable".into();
+                        failure => {
+                            let why = failure.map(|rows| rows.registry_error.unwrap_or_default()).unwrap_or_else(|why| why);
+                            if let Some(rows) = v.environments.as_mut() {
+                                rows.status_error = Some(why);
+                            } else {
+                                v.error = Some((Page::General, why));
                             }
+                            cx.notify();
+                            true
                         }
-                        rows.status_error = Some(problem);
                     }
-                    cx.notify();
-                    Some(false)
                 });
-                match next {
-                    Ok(Some(true)) => break,
-                    Ok(Some(false)) => {
-                        cx.background_executor().timer(delay).await;
-                        delay = (delay * 2).min(Duration::from_secs(30));
-                    }
-                    _ => return,
+                if !matches!(next, Ok(true)) {
+                    return;
                 }
+                cx.background_executor().timer(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+        }));
+    }
+
+    fn check_environment_status(&mut self, id: Option<String>, scope: Attachment, epoch: u64, cx: &mut Context<Self>) {
+        self.environment_status_checks.push(cx.spawn(async move |this, cx| {
+            let mut delay = Duration::from_secs(3);
+            loop {
+                let result = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkStatus":true,"id":id})).await;
+                let retry = this.update(cx, |v, cx| {
+                    if scope.ensure_current().is_err() || epoch != v.environment_epoch || v.changing_environment {
+                        return false;
+                    }
+                    let Some(local) = v.environments.as_mut() else { return false };
+                    let (status, problem) = match result {
+                        Ok(rows) if rows.registry_error.is_none() && rows.revision == local.revision => (Some(rows), None),
+                        Ok(rows) => (None, rows.registry_error),
+                        Err(why) => (None, Some(why)),
+                    };
+                    if let Some(rows) = &status {
+                        local.available |= rows.available;
+                        local.can_create |= rows.can_create;
+                    }
+                    let retry = if let Some(id) = &id {
+                        let Some(index) = local.environments.iter().position(|row| &row.id == id) else { return false };
+                        if let Some(rows) = status {
+                            let mut persisted = false;
+                            let mut stopped = false;
+                            if let Some(mut checked) = rows.environments.into_iter().find(|row| &row.id == id) {
+                                persisted = checked.lifecycle_failure.is_some();
+                                stopped = checked.status == "Stopped";
+                                let row = &mut local.environments[index];
+                                if checked.fingerprint == row.fingerprint {
+                                    checked.offered_digest = row.offered_digest.take();
+                                    checked.refresh_error = row.refresh_error.take();
+                                }
+                                *row = checked;
+                            } else {
+                                local.environments.remove(index);
+                            }
+                            let gone = local.environments.get(index).is_none_or(|row| &row.id != id);
+                            v.models.core.update(cx, |core, _| {
+                                if matches!(core.environment_work.get(id), Some(EnvironmentWork::Failed { removal, .. })
+                                    if persisted || gone || (stopped && !removal))
+                                {
+                                    core.environment_work.remove(id);
+                                }
+                            });
+                        } else {
+                            let row = &mut local.environments[index];
+                            row.status = problem.map_or_else(|| "Status unavailable".into(), |why| format!("Status unavailable. {why}"));
+                            row.status_retry = true;
+                        }
+                        local.environments.get(index).is_some_and(|row| &row.id == id && row.retry_status())
+                    } else {
+                        local.available = status.is_some_and(|rows| rows.available);
+                        local.can_create = local.available;
+                        !local.available
+                    };
+                    local.status_error = (retry || local.environments.iter().any(|row| row.status != "Checking" && row.retry_status()))
+                        .then(|| "Waiting for Docker status. Luna will retry.".into());
+                    if local.available && !local.environments.is_empty() && !v.environment_offers_requested {
+                        v.environment_offers_requested = true;
+                        v.refresh_environment_offers(scope.clone(), epoch, cx);
+                    }
+                    v.refresh_guest_trust(cx);
+                    cx.notify();
+                    retry
+                });
+                if !matches!(retry, Ok(true)) {
+                    return;
+                }
+                cx.background_executor().timer(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(30));
                 if !matches!(this.update(cx, |v, _| epoch == v.environment_epoch && !v.changing_environment), Ok(true)) {
                     return;
                 }
             }
-            let _ = this.update(cx, |v, cx| v.refresh_environment_offers(scope, epoch, cx));
         }));
     }
 
@@ -374,12 +423,6 @@ impl SettingsPanel {
     fn load_core(&mut self, cx: &mut Context<Self>) {
         if self.models.host.offers_environments() && !self.changing_environment {
             self.environments = None;
-            self.call(Page::General, cmd::ENVIRONMENT_LIST, json!({}), cx, |v, rows, cx| {
-                if v.environments.is_none() {
-                    v.environments = Some(rows);
-                    v.refresh_guest_trust(cx);
-                }
-            });
             self.refresh_environments(cx);
         }
         let scope = Attachment::capture(&self.models.host);
@@ -454,8 +497,9 @@ impl SettingsPanel {
         };
         let scope = Attachment::for_target(&self.models.host);
         let workspace = EnvironmentId::try_from(id.to_owned()).ok().and_then(|id| crate::target_models(&Target::Docker(id), cx));
+        let workspace_frozen = workspace.as_ref().is_some_and(|guest| guest.workspace.read(cx).frozen());
         if let Some(guest) = &workspace
-            && (guest.workspace.read(cx).frozen()
+            && ((shutdown.is_none() && workspace_frozen)
                 || (command == cmd::ENVIRONMENT_START && guest.workspace.read(cx).environment_start.pending()))
         {
             return;
@@ -473,7 +517,10 @@ impl SettingsPanel {
             cx.notify();
         });
         let (ready, saved) = futures::channel::oneshot::channel();
-        if let Some(guest) = &workspace {
+        let workspace = workspace.filter(|_| !workspace_frozen);
+        if workspace_frozen {
+            let _ = ready.send(Err("The environment workspace is busy.".into()));
+        } else if let Some(guest) = &workspace {
             if let Some(label) = shutdown {
                 guest.core.update(cx, |core, cx| {
                     core.expected_shutdown = Some(label);
@@ -504,18 +551,12 @@ impl SettingsPanel {
             let saved = saved.await.unwrap_or_else(|_| Err("The environment workspace closed.".into()));
             let reply = match saved {
                 Ok(()) => ask::<Environments>(&scope, command, args).await,
-                Err(why) => {
-                    if shutdown.is_some() {
-                        let message: String = why.chars().take(500).collect();
-                        let _ = scope
-                            .call(
-                                cmd::ENVIRONMENT_NOTE_LIFECYCLE_FAILURE,
-                                json!({"id":id,"removal":command == cmd::ENVIRONMENT_REMOVE,"message":message}),
-                            )
-                            .await;
-                    }
-                    Err(why)
+                Err(why) if shutdown.is_some() => {
+                    let mut args = args;
+                    args["workspaceError"] = why.chars().take(500).collect::<String>().into();
+                    ask::<Environments>(&scope, command, args).await
                 }
+                Err(why) => Err(why),
             };
             if let Some(guest) = workspace {
                 if shutdown.is_some() && (command != cmd::ENVIRONMENT_REMOVE || reply.is_err()) {

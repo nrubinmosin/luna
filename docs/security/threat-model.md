@@ -1017,6 +1017,12 @@ and reply paths are scoped to one attachment. The native UI link stays
 available even if the registry is unreadable.
 The host neither opens a guest Unix socket nor uses a guest PID in a local
 process operation.
+Settings status reads the committed receipt and observes Docker without
+claiming the guest inspection lock. It confers no authority to attach a
+reader or manage a container. Those actions recheck the receipt under
+their own gates. A confirmed Stop or Remove with a stale window revision
+can save a bounded refusal for the existing registration. The revision
+check still prevents the operation from reaching Docker.
 
 On Windows x64, the window can open a terminal for the verified running
 registration. This exec uses the same fixed local Docker endpoint and

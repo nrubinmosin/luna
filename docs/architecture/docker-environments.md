@@ -528,11 +528,20 @@ Closing Settings releases its view while the command and its workspace
 save continue. The native window suppresses guest disconnection during
 an expected shutdown and publishes Stopped after a successful Stop. A
 failure publishes the current link state, sends a notice, and stays on
-the Settings row. The coordinator persists the last Stop or Remove failure
-in the registry metadata. A verified stopped receipt clears a Stop failure,
-and deleting the registration clears a Remove failure. Per-target native busy entries and the coordinator's
+the Settings row. The native command records Stop and Remove failures
+independently in the registry metadata, including a refusal before guest
+maintenance. Stop success or a verified stopped receipt clears a Stop
+failure. A new Remove attempt or deletion clears a Remove failure.
+Per-target native busy entries and the coordinator's
 target lock exclude competing maintenance. Quit still uses the coordinator's
 existing shutdown admission and recovery journals.
+
+Settings loads the registry first and requests each Docker status
+independently. The native core shares an overlapping request for the same
+ID until its read finishes. Reading status does not take the guest's
+inspection lock. Settings applies its timeout and retry backoff per row.
+Attach gets its name and position from the registry and verifies its
+own container during preparation.
 
 `environment_open_terminal` is a Windows x64 native window command.
 It accepts a registration and the displayed full container ID at the
