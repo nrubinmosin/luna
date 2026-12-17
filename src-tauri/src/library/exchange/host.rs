@@ -6,6 +6,13 @@ use std::time::{Duration, Instant};
 const JOURNAL: &str = "incoming.json";
 const TTL: u64 = 120_000;
 const HISTORY: usize = 512;
+const LOCAL: &str = "this-pc";
+const LOCAL_BYTES: usize = 768 * 1024;
+const GUEST_BYTES: usize = 5 * 1024 * 1024;
+const TARGET_BYTES: usize = GUEST_BYTES / 8;
+const BLOB_BYTES: usize = 16 * 1024 * 1024;
+const ACK_BYTES: usize = 448;
+const INBOX_FULL: &str = "The Library inbox has reached its storage limit.";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +29,32 @@ struct Row {
     op: Operation,
     at: u64,
     prompt: Option<Prompt>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    first_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blob_bytes: Option<usize>,
+}
+impl Row {
+    fn item_label(&self, loaded: bool) -> String {
+        let mut label = match &self.op.from {
+            Some(from) => format!("{} → {}", escaped(from), escaped(&self.op.key)),
+            None => escaped(&self.op.key),
+        };
+        if !loaded && label.len() > 512 {
+            label.truncate(label.floor_char_boundary(512));
+            label.push('…');
+        }
+        label
+    }
+
+    fn budget_bytes(&self) -> Result<usize> {
+        let index = serde_json::to_vec(self)?.len() + 70;
+        // A window summary escapes names again and may include a notice.
+        // Charge the larger representation to the same target.
+        let summary = serde_json::to_vec(&(self.item_label(false), &self.name))?.len() + 384;
+        // A withdrawal can acknowledge the superseded submission and itself.
+        Ok(index.max(summary).max(2 * ACK_BYTES))
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +72,8 @@ struct Queue {
     recent: std::collections::VecDeque<String>,
     acks: BTreeMap<String, BTreeMap<String, Ack>>,
     layouts: BTreeMap<String, Layout>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    superseded: BTreeSet<String>,
 }
 
 fn identity(target: &str, id: &str) -> String {
@@ -67,6 +102,99 @@ impl Queue {
         Ok(queue)
     }
 
+    fn stage_local(&mut self, vault: &Vault, edit: Return) -> Result<Option<String>> {
+        let author = edit.op.proposal.as_ref().ok_or(INVALID)?;
+        if edit.op.reverted() {
+            let id = self
+                .pending
+                .iter()
+                .find(|(_, row)| row.target == LOCAL && row.op.key == edit.op.key && row.op.sessions().any(|id| id == author.session))
+                .map(|(id, _)| id.clone())
+                .ok_or("The proposal makes no change to this Library item.")?;
+            self.resolve_as(vault, &id, true)?;
+            return Ok(None);
+        }
+        let id = identity(LOCAL, &edit.op.id);
+        self.stage(vault, LOCAL, "This PC", edit, now())?;
+        Ok(Some(id))
+    }
+
+    fn pending_bytes(&self, target: &str, except: Option<&str>) -> Result<usize> {
+        self.pending
+            .iter()
+            .filter(|(id, row)| row.target == target && Some(id.as_str()) != except)
+            .try_fold(0, |sum, (_, row)| -> Result<_> { Ok(sum + row.budget_bytes()?) })
+    }
+
+    fn target_bytes(&self, target: &str) -> Result<usize> {
+        let acks = self.acks.get(target).map(|a| a.len()).unwrap_or_default();
+        let layout = self
+            .layouts
+            .get(target)
+            .map(|layout| -> Result<_> { Ok((serde_json::to_vec(layout)?.len() + 70).max(layout.name.len() + 384)) })
+            .transpose()?
+            .unwrap_or_default();
+        Ok(self.pending_bytes(target, None)? + layout + acks * ACK_BYTES)
+    }
+
+    fn targets(&self) -> BTreeSet<&str> {
+        self.pending
+            .values()
+            .map(|r| r.target.as_str())
+            .chain(self.acks.keys().map(String::as_str))
+            .chain(self.layouts.keys().map(String::as_str))
+            .filter(|&t| t != LOCAL)
+            .collect()
+    }
+
+    fn check_target_growth(&self, target: &str, before: usize) -> Result<()> {
+        let bytes = self.target_bytes(target)?;
+        if bytes <= before {
+            return Ok(());
+        }
+        let registered = crate::environments::driver::Driver::library_targets()?;
+        if bytes > GUEST_BYTES / registered.len().max(8) {
+            return Err(INBOX_FULL.into());
+        }
+        self.check_total()
+    }
+
+    fn forget_removed(&mut self, registered: &BTreeSet<String>) {
+        self.acks.retain(|target, acks| {
+            if registered.contains(target) {
+                return true;
+            }
+            for id in acks.keys() {
+                self.resolved.remove(id);
+                self.superseded.remove(id);
+            }
+            false
+        });
+        self.layouts.retain(|target, _| registered.contains(target));
+    }
+
+    fn pending_blobs(&self, vault: &Vault, target: &str, except: Option<&str>, submitted: &str, incoming: usize) -> Result<usize> {
+        let mut counted = BTreeSet::from([submitted]);
+        let mut size = incoming;
+        for (id, row) in &self.pending {
+            if row.target == target && Some(id.as_str()) != except && counted.insert(&row.op.submitted) {
+                size += match row.blob_bytes {
+                    Some(bytes) => bytes,
+                    None => blob_bytes(vault.blob(&row.op.submitted)?.as_ref())?,
+                };
+            }
+        }
+        Ok(size)
+    }
+
+    fn check_total(&self) -> Result<()> {
+        let total = self.targets().into_iter().try_fold(0, |sum, target| -> Result<_> { Ok(sum + self.target_bytes(target)?) })?;
+        if total > GUEST_BYTES || self.target_bytes(LOCAL)? > LOCAL_BYTES {
+            return Err(INBOX_FULL.into());
+        }
+        Ok(())
+    }
+
     fn stage(&mut self, vault: &Vault, target: &str, name: &str, edit: Return, at: u64) -> Result<()> {
         let Return { op, bytes } = edit;
         op.validate(bytes.as_ref())?;
@@ -80,17 +208,11 @@ impl Queue {
         if self.acks.get(target).is_some_and(|acks| acks.contains_key(&id)) {
             return if self.resolved.get(&id) == Some(&hash(&op)) { Ok(()) } else { Err(INVALID.into()) };
         }
-        // Reserve space for the decision before taking a new submission.
-        // One complete offline inventory plus tombstones can arrive while
-        // a previous batch still awaits its receipt.
-        let pending = self.pending.values().filter(|r| r.target == target).count();
-        if pending + self.acks.get(target).map_or(0, BTreeMap::len) >= MAX_ITEMS * 4 {
-            return Err("Library inbox is full.".into());
-        }
         if let Some(previous) = self.resolved.get(&id) {
             if previous != &hash(&op) {
                 return Err(INVALID.into());
             }
+            self.check_row_room(target, 1)?;
             // A guest may reconnect from a journal that predates the ack.
             self.recent.retain(|key| key != &id);
             self.acks.entry(target.into()).or_default().insert(id, Ack { id: op.id, submitted: op.submitted });
@@ -98,32 +220,112 @@ impl Queue {
         }
         // Never allow two buttons for different revisions of one item
         // from the same target. Archive the superseded version first.
-        let prior = self
-            .pending
-            .iter()
-            .find(|(_, r)| r.target == target && (r.op.original() == op.original() || r.op.key == op.key))
-            .map(|(i, _)| i.clone());
+        let prior = self.prior(target, &op);
+        if target != LOCAL && op.reverted() {
+            if let Some(key) = prior {
+                self.resolve_as(vault, &key, true)?;
+                self.acknowledge_later(target, id, op, true);
+                return Ok(());
+            }
+            self.check_row_room(target, 1)?;
+            self.acknowledge_later(target, id, op, true);
+            return Ok(());
+        }
+        self.check_row_room(target, if prior.is_some() { 1 } else { 2 })?;
+        for session in op.sessions() {
+            if self
+                .pending
+                .iter()
+                .filter(|(id, row)| {
+                    row.target == target && prior.as_ref() != Some(*id) && row.op.sessions().any(|author| author == session)
+                })
+                .count()
+                >= SESSION_PENDING
+            {
+                return Err(SESSION_LIMIT.into());
+            }
+        }
+        let size = blob_bytes(bytes.as_ref())?;
+        if self.pending_blobs(vault, target, prior.as_deref(), &op.submitted, size)? > BLOB_BYTES {
+            return Err("This target's Library Review has reached its 16 MiB pending file limit.".into());
+        }
+        let row = Row { target: target.into(), name: name.into(), op, at, prompt: None, first_source: false, blob_bytes: Some(size) };
+        let allowance = if target == LOCAL { LOCAL_BYTES } else { TARGET_BYTES };
+        if self.pending_bytes(target, prior.as_deref())? + row.budget_bytes()? > allowance {
+            return Err(INBOX_FULL.into());
+        }
         if let Some(key) = prior {
-            self.resolve(vault, &key)?;
-        } else if pending >= MAX_ITEMS * 2 {
+            self.resolve_as(vault, &key, true)?;
+        } else if self.pending.values().filter(|r| r.target == target).count() >= MAX_ITEMS * 2 {
             return Err("Library inbox is full.".into());
         }
         vault.stage(bytes.as_ref())?;
-        let row = Row { target: target.into(), name: name.into(), op, at, prompt: None };
         vault.put(&format!("return-{id}.json"), &row)?;
         self.pending.insert(id, row);
         Ok(())
     }
 
+    fn prior(&self, target: &str, op: &Operation) -> Option<String> {
+        self.pending
+            .iter()
+            .find(|(_, r)| {
+                r.target == target
+                    && (r.op.original() == op.original() || r.op.key == op.key)
+                    && (target != LOCAL || r.op.proposal.as_ref().map(|p| &p.session) == op.proposal.as_ref().map(|p| &p.session))
+            })
+            .map(|(id, _)| id.clone())
+    }
+
+    fn withdraw_first(&mut self, vault: &Vault, target: &str, name: &str, edits: Vec<Return>) -> Result<Vec<Return>> {
+        let mut remaining = Vec::new();
+        let before = self.pending.len();
+        let result = edits.into_iter().try_for_each(|edit| -> Result<()> {
+            if edit.op.reverted() && self.prior(target, &edit.op).is_some() {
+                self.stage(vault, target, name, edit, now())?;
+            } else {
+                remaining.push(edit);
+            }
+            Ok(())
+        });
+        // A later refusal in this batch cannot leave a withdrawn version actionable.
+        if self.pending.len() < before {
+            self.commit(vault)?;
+            updated(self);
+        }
+        result?;
+        Ok(remaining)
+    }
+
+    fn check_row_room(&self, target: &str, additional: usize) -> Result<()> {
+        let pending = self.pending.values().filter(|r| r.target == target).count();
+        if pending * 2 + self.acks.get(target).map_or(0, BTreeMap::len) + additional > MAX_ITEMS * 4 {
+            return Err(INBOX_FULL.into());
+        }
+        Ok(())
+    }
+
     fn resolve(&mut self, vault: &Vault, id: &str) -> Result<()> {
+        self.resolve_as(vault, id, false)
+    }
+
+    fn resolve_as(&mut self, vault: &Vault, id: &str, superseded: bool) -> Result<()> {
         let row = self.pending.get(id).ok_or(CHANGED)?;
         // Persist the losing or superseded submission before acknowledging
         // it, even when no replacement was made on this side.
         vault.archive(vault.blob(&row.op.submitted)?.as_ref())?;
         let row = self.pending.remove(id).ok_or(CHANGED)?;
-        self.resolved.insert(id.into(), hash(&row.op));
-        self.acks.entry(row.target).or_default().insert(id.into(), Ack { id: row.op.id, submitted: row.op.submitted });
+        if row.target != LOCAL {
+            self.acknowledge_later(&row.target, id.into(), row.op, superseded);
+        }
         Ok(())
+    }
+
+    fn acknowledge_later(&mut self, target: &str, id: String, op: Operation, superseded: bool) {
+        self.resolved.insert(id.clone(), hash(&op));
+        if superseded {
+            self.superseded.insert(id.clone());
+        }
+        self.acks.entry(target.into()).or_default().insert(id, Ack { id: op.id, submitted: op.submitted });
     }
 
     fn acknowledged(&mut self, target: &str, sent: &[Ack]) {
@@ -134,7 +336,11 @@ impl Queue {
             let id = identity(target, &ack.id);
             if acks.get(&id) == Some(ack) {
                 acks.remove(&id);
-                self.recent.push_back(id);
+                if self.superseded.remove(&id) {
+                    self.resolved.remove(&id);
+                } else {
+                    self.recent.push_back(id);
+                }
             }
         }
         if acks.is_empty() {
@@ -149,11 +355,15 @@ impl Queue {
 
     fn commit(&self, vault: &Vault) -> Result<()> {
         vault.put(JOURNAL, self)?;
+        self.prune_staging(vault);
+        Ok(())
+    }
+
+    fn prune_staging(&self, vault: &Vault) {
         let live = self.pending.iter().flat_map(|(id, r)| [id.as_str(), r.op.submitted.as_str()]).collect();
         if vault.prune(&live).is_err() {
             crate::log::warn("library", "Cannot prune old inbox files.");
         }
-        Ok(())
     }
 
     fn expire(&mut self, at: u64) -> bool {
@@ -183,12 +393,13 @@ impl Queue {
             accept,
             until: at.saturating_add(TTL),
         });
-        Ok(())
+        self.check_total()
     }
 
     fn view(row: &Row, current: &Manifest) -> String {
         hash(&(
-            row,
+            &row.op,
+            row.first_source,
             &current.source,
             current.excluded(row.op.original()),
             current.excluded(&row.op.key),
@@ -198,7 +409,13 @@ impl Queue {
     }
 
     fn decide(&mut self, dirs: &Dirs, vault: &Vault, id: &str, view: &str, accept: bool) -> Result<bool> {
-        let (root, current) = source(dirs)?;
+        let (root, current) = match verified_root(dirs)? {
+            Some(_) => {
+                let (root, current) = source(dirs)?;
+                (Some(root), current)
+            }
+            None => (None, absent(dirs)),
+        };
         if let Some(row) = self.pending.get(id) {
             if Self::view(row, &current) != view {
                 return Err(CHANGED.into());
@@ -223,6 +440,14 @@ impl Queue {
                     expected.remove(key);
                 }
                 Manifest::from_items(current.source, expected).validate()?;
+                let root = match root {
+                    Some(root) => root,
+                    None => {
+                        // Create the first Library only on the accepted write.
+                        std::fs::create_dir(&dirs.root)?;
+                        dirs.open_root()?
+                    }
+                };
                 let from = row.op.from.as_deref().filter(|k| current.items.contains_key(*k));
                 replace(dirs, &root, vault, key, from, &digest(current.items.get(row.op.original())), blob.as_ref())?;
             }
@@ -252,35 +477,52 @@ impl Queue {
                 return Err(CHANGED.into());
             }
             let ours = current.items.get(row.op.original());
-            let item = match &row.op.from {
-                Some(from) => format!("{} → {}", escaped(from), escaped(&row.op.key)),
-                None => escaped(&row.op.key),
-            };
+            let loaded = !window || page.is_some() || rows.is_empty();
+            let item = row.item_label(loaded);
             let mut shown = json!({
                 "id":id,"target":row.name,"item":item,
-                "conflict":current.source!=row.op.source || digest(ours)!=row.op.base || row.op.from.is_some() && current.items.contains_key(&row.op.key),
+                "conflict":(!row.first_source && current.source!=row.op.source) || digest(ours)!=row.op.base || row.op.from.is_some() && current.items.contains_key(&row.op.key),
                 "ageSeconds":now().saturating_sub(row.at)/1000,
             });
             if window {
                 shown["view"] = json!(view);
-                shown["request"] = json!(row.prompt.as_ref().map(|p| format!(
-                    "{} requested {}",
-                    escaped(&p.caller),
-                    if p.accept { "Accept" } else { "Reject" }
-                )));
+                shown["key"] = json!(hash(&(&row.target, row.op.original())));
+                shown["request"] = json!(row.prompt.as_ref().map(|p| if loaded {
+                    format!("{} requested {}", escaped(&p.caller), if p.accept { "Accept" } else { "Reject" })
+                } else {
+                    "Review requested".into()
+                }));
+                if loaded {
+                    if let Some(proposal) = &row.op.proposal {
+                        shown["session"] = json!(escaped(&proposal.label));
+                        shown["why"] = json!(escaped(&proposal.why));
+                        if row.target != LOCAL {
+                            shown["reportedSession"] = json!(true);
+                        }
+                    }
+                    if let Some(authors) = &row.op.attribution {
+                        shown["authors"] = json!(authors
+                            .reasons
+                            .iter()
+                            .map(|p| json!({"session":escaped(&p.label),"why":escaped(&p.why)}))
+                            .collect::<Vec<_>>());
+                        shown["moreAuthors"] = json!(authors.other_sessions.len());
+                        shown["directEdits"] = json!(authors.direct);
+                    }
+                }
             }
             // The window fetches other pages by view token. Never stuff
             // an entire multi-item backlog into a single IPC reply.
             if current.excluded(row.op.original()) || current.excluded(&row.op.key) {
                 shown["excluded"] = json!(true);
                 shown["diff"] = json!("Excluded on This PC. Check the item for size, links or unreadable files, then refresh.");
-            } else if !window || rows.is_empty() {
+            } else if !loaded {
+                shown["load"] = json!(true);
+            } else {
                 let theirs = vault.blob(&row.op.submitted)?;
                 row.op.validate(theirs.as_ref())?;
                 let review = diff(row.op.original(), ours, theirs.as_ref(), row.op.from.is_some())?;
                 review.show(&mut shown, page.map_or(0, |p| p.2), window)?;
-            } else {
-                shown["load"] = json!(true);
             }
             rows.push(shown);
         }
@@ -294,6 +536,11 @@ impl Queue {
                     return Err(CHANGED.into());
                 }
                 let mut shown = json!({"id":id,"target":layout.name,"item":"Layout confirmation","layout":true,"view":view});
+                if page.is_none() && !rows.is_empty() {
+                    shown["load"] = json!(true);
+                    rows.push(shown);
+                    continue;
+                }
                 let mut details = Review::default();
                 details.text.push_str(if layout.inventory.replacement {
                     "Confirm this replacement Library in the environment.\n"
@@ -310,11 +557,19 @@ impl Queue {
         if page.is_some() && rows.is_empty() {
             return Err(CHANGED.into());
         }
-        Ok(Value::Array(rows))
+        let reply = Value::Array(rows);
+        if serde_json::to_vec(&reply)?.len() > MAX_WIRE {
+            return Err(INBOX_FULL.into());
+        }
+        Ok(reply)
     }
 }
 
-fn escaped(text: &str) -> String {
+fn blob_bytes(content: Option<&Content>) -> Result<usize> {
+    content.map_or(Ok(0), |value| Ok(serde_json::to_vec(value)?.len()))
+}
+
+pub(super) fn escaped(text: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for c in text.chars() {
@@ -362,7 +617,7 @@ impl Review {
     }
 }
 
-fn decode(raw: &[u8]) -> Option<String> {
+pub(super) fn decode(raw: &[u8]) -> Option<String> {
     let be = raw.starts_with(&[0xfe, 0xff]);
     if be || raw.starts_with(&[0xff, 0xfe]) {
         if !raw.len().is_multiple_of(2) {
@@ -429,22 +684,52 @@ fn update<T>(work: impl FnOnce(&Dirs, &Vault, &mut Queue) -> Result<T>) -> Resul
     }
     let _guard = super::super::lock()?;
     let dirs = Dirs::current();
-    if dirs.is_default && !dirs.root.try_exists()? {
-        source(&dirs)?;
-    }
     let vault = Vault::open(&dirs)?;
     let mut queue = Queue::load(&vault)?;
-    if queue.expire(now()) {
-        vault.put(JOURNAL, &queue)?;
+    let loaded = hash(&queue);
+    let registered = crate::environments::driver::Driver::library_targets().ok();
+    if let Some(registered) = &registered {
+        queue.forget_removed(registered);
+    }
+    queue.expire(now());
+    if loaded != hash(&queue) {
+        queue.commit(&vault)?;
         updated(&queue);
     }
     let before = hash(&queue);
-    let result = work(&dirs, &vault, &mut queue)?;
+    let result = match work(&dirs, &vault, &mut queue) {
+        Ok(result) => result,
+        Err(error) => {
+            if before != hash(&queue) {
+                if let Ok(saved) = Queue::load(&vault) {
+                    if queue.pending.keys().ne(saved.pending.keys()) {
+                        saved.prune_staging(&vault);
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Some(registered) = &registered {
+        queue.forget_removed(registered);
+    }
     if before != hash(&queue) {
         queue.commit(&vault)?;
         updated(&queue);
     }
     Ok(result)
+}
+
+pub(crate) fn target_removed() {
+    let result = Vault::existing(&Dirs::current()).and_then(|vault| {
+        if vault.is_some() {
+            update(|_, _, _| Ok(()))?;
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        crate::log::warn("library", "Cannot release removed environment's inbox reservations. Will retry on the next inbox update.");
+    }
 }
 
 fn list(dirs: &Dirs, window: bool, page: Option<(&str, &str, usize)>) -> Result<Value> {
@@ -458,15 +743,36 @@ fn list(dirs: &Dirs, window: bool, page: Option<(&str, &str, usize)>) -> Result<
     // Reading does not create a source, write a lock, recover a move
     // or expire a decision. Inspect only the items named by the inbox.
     q.expire(now());
-    let root = dirs.open_root()?;
     let keys = q
         .pending
         .iter()
         .filter(|(id, _)| page.is_none_or(|p| p.0 == id.as_str()))
         .flat_map(|(_, row)| [row.op.original(), row.op.key.as_str()])
         .collect();
-    let current = selected(&root, incarnation(dirs, &root)?, keys)?;
+    let current = match super::super::open_source(dirs, dirs.is_default)? {
+        Some(root) => selected(&root, incarnation(dirs, &root)?, keys)?,
+        None => absent(dirs),
+    };
     q.show(&vault, &current, window, page)
+}
+
+pub(super) fn pending_keys(dirs: &Dirs) -> Result<BTreeSet<String>> {
+    let Some(vault) = Vault::existing(dirs)? else { return Ok(BTreeSet::new()) };
+    Ok(Queue::load(&vault)?.pending.into_values().flat_map(|row| row.op.from.into_iter().chain([row.op.key])).collect())
+}
+
+pub(super) fn propose(change: tools::Change, proposal: Proposal) -> Result<Option<String>> {
+    update(|dirs, vault, queue| {
+        let (root, current, _) = tools::read_source(dirs)?;
+        let edit = change.edit(&current, proposal)?;
+        let id = queue.stage_local(vault, edit)?;
+        if let Some(id) = id.as_ref().filter(|_| root.is_none()) {
+            let row = queue.pending.get_mut(id).ok_or(INVALID)?;
+            row.first_source = true;
+            vault.put(&format!("return-{id}.json"), row)?;
+        }
+        Ok(id)
+    })
 }
 fn read_list(window: bool, page: Option<(&str, &str, usize)>) -> std::result::Result<Value, String> {
     if crate::core_volume::root().is_some() {
@@ -528,29 +834,48 @@ pub(crate) fn request(caller: &str, id: &str, accept: bool) -> std::result::Resu
 mod tests;
 
 pub(crate) fn removal(target: &str, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
-    let pages: Vec<ExportPage> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-    if pages.len() > (MAX_ITEMS * 2).div_ceil(PAGE) {
+    if bytes.len() > MAX_WIRE * 2 {
         return Err(INVALID.into());
     }
+    let pages: Vec<ExportPage> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    let mut destinations = BTreeSet::new();
+    if target == LOCAL
+        || pages.len() > (MAX_ITEMS * 2).div_ceil(PAGE)
+        || pages.iter().flat_map(|p| &p.edits).any(|edit| !destinations.insert(&edit.op.key))
+    {
+        return Err(INVALID.into());
+    }
+    let proposed: BTreeSet<_> = pages
+        .iter()
+        .flat_map(|page| &page.edits)
+        .filter(|edit| edit.op.sessions().next().is_some())
+        .map(|edit| edit.op.key.clone())
+        .collect();
     for page in pages {
         if page.edits.len() > PAGE {
             return Err(INVALID.into());
         }
         update(|dirs, vault, q| {
+            let edits = q.withdraw_first(vault, target, name, page.edits)?;
+            let before = q.target_bytes(target)?;
             let first = page.first_seed.then(|| source(dirs).map(|(_, m)| m)).transpose()?;
-            for mut edit in page.edits {
+            for mut edit in edits {
                 edit.op.validate(edit.bytes.as_ref())?;
                 if first.as_ref().is_some_and(|m| m.items.get(&edit.op.key) == edit.bytes.as_ref()) {
                     continue;
                 }
-                if let Some((from, base)) = first.as_ref().and_then(|m| m.other_spelling(&edit.op.key)) {
+                if let Some((from, base)) = first
+                    .as_ref()
+                    .and_then(|m| m.other_spelling(&edit.op.key))
+                    .filter(|(from, _)| !proposed.contains(*from) && !proposed.contains(&edit.op.key))
+                {
                     edit.op.from = Some(from.clone());
                     edit.op.base.clone_from(base);
                     edit.op.id = hash(&edit.op)[..32].to_owned();
                 }
                 q.stage(vault, target, name, edit, now())?;
             }
-            Ok(())
+            q.check_target_growth(target, before)
         })
         .map_err(|e| e.to_string())?;
     }
@@ -603,6 +928,9 @@ pub(super) fn changed() {
 }
 
 pub(crate) fn outbound(target: &str, cursor: &mut Cursor) -> Result<Vec<u8>> {
+    if target == LOCAL {
+        return Err(INVALID.into());
+    }
     update(|dirs, _, q| {
         let generation = GENERATION.load(Ordering::Relaxed);
         let confirm = q.layouts.get(target).filter(|l| l.approved).map(|l| l.inventory.token.clone());
@@ -636,17 +964,25 @@ pub(crate) fn outbound(target: &str, cursor: &mut Cursor) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn received(target: &str, name: &str, cursor: &mut Cursor, bytes: &[u8]) -> Result<String> {
+    if bytes.len() > MAX_WIRE {
+        return Err(INVALID.into());
+    }
     let response: Receipt = serde_json::from_slice(bytes)?;
-    if response.revision != cursor.revision
+    let mut destinations = BTreeSet::new();
+    if target == LOCAL
+        || response.revision != cursor.revision
         || response.edits.len() > response.outstanding
         || response.edits.len() > PAGE
         || response.skipped.len() > MAX_ITEMS
+        || response.edits.iter().any(|edit| !destinations.insert(&edit.op.key))
     {
         return Err(INVALID.into());
     }
 
     update(|_, vault, q| {
         q.acknowledged(target, &cursor.sent);
+        let edits = q.withdraw_first(vault, target, name, response.edits)?;
+        let before = q.target_bytes(target)?;
         let same = q.layouts.get(target).filter(|l| l.approved).map(|l| &l.inventory.token) == cursor.layout.as_ref();
         if same {
             if let Some(inventory) = response.inventory {
@@ -659,9 +995,10 @@ pub(crate) fn received(target: &str, name: &str, cursor: &mut Cursor, bytes: &[u
                 q.layouts.remove(target);
             }
         }
-        for edit in response.edits {
+        for edit in edits {
             q.stage(vault, target, name, edit, now())?;
         }
+        q.check_target_growth(target, before)?;
         if cursor.offered {
             cursor.guest_skips = response.skipped;
             for (origin, names) in [("This PC", &cursor.skipped), ("guest", &cursor.guest_skips)] {

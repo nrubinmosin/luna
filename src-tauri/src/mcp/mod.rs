@@ -236,10 +236,13 @@ pub(crate) fn context_texts() -> Vec<(String, String)> {
         ("instructions".to_string(), INSTRUCTIONS.to_string()),
         ("tools".to_string(), bare(tools::tools())),
         ("tools-lead".to_string(), bare(tools::tools_as(false))),
+        ("tools-guest".to_string(), bare(tools::for_target(true, true))),
+        ("tools-guest-lead".to_string(), bare(tools::for_target(false, true))),
         ("guide-index".to_string(), guide::guide_text(None).unwrap_or_default()),
+        ("guide-index-guest".to_string(), guide::guide_for_target(None, true, true).unwrap_or_default()),
     ];
     for (title, text) in guide::sections() {
-        let word = title.split_whitespace().next().unwrap_or_default().to_lowercase();
+        let word = title.strip_prefix("The ").unwrap_or(title).split_whitespace().next().unwrap_or_default().to_lowercase();
         out.push((format!("guide-{word}"), text.to_string()));
     }
     out
@@ -306,6 +309,9 @@ mod tests {
                 "luna_guide_get",
                 "luna_notification_send",
                 "luna_power_set",
+                "luna_library_list",
+                "luna_library_get",
+                "luna_library_propose",
                 "luna_library_incoming_list",
                 "luna_library_incoming_decide"
             ]
@@ -836,7 +842,7 @@ mod tests {
         };
         let shared = size(tools::for_target(true, true));
         let native = size(tools());
-        assert!(shared < 9000, "shared tools/list is {shared} bytes");
+        assert!(shared < 10_200, "shared tools/list is {shared} bytes");
         assert!(native - shared < 650, "This PC adds {} bytes for Library review", native - shared);
         assert!(INSTRUCTIONS.len() < 1000, "instructions are {} bytes", INSTRUCTIONS.len());
         // Read a section at a time: none is to cost more than a couple of
