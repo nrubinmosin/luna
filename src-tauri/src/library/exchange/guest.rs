@@ -20,6 +20,17 @@ struct Journal {
     revision: String,
     bases: BTreeMap<String, String>,
     pending: BTreeMap<String, Operation>,
+    // Recorded before publish. A scan or stopped-volume export attaches
+    // the reason only if it finds exactly the bytes the session proposed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    proposed: BTreeMap<String, Proposed>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Proposed {
+    submitted: String,
+    author: Proposal,
 }
 
 // A spelling belongs to one snapshot. Compare logical items across
@@ -60,16 +71,19 @@ impl Journal {
     fn operations(&self, local: &Manifest, source: &str) -> BTreeMap<String, Operation> {
         let names = paired(&self.bases, &local.hashes, &self.pending);
         let mut result = BTreeMap::new();
-        for key in names.keys().chain(self.bases.keys()).chain(self.pending.keys()).collect::<BTreeSet<_>>() {
+        for key in names.keys().chain(self.bases.keys()).chain(self.pending.keys()).chain(self.proposed.keys()).collect::<BTreeSet<_>>() {
             let actual = names.get(key).unwrap_or(key);
             let submitted = local.hashes.get(actual).cloned().unwrap_or_default();
             let base = self.bases.get(key).cloned().unwrap_or_default();
             let prior = self.pending.get(key);
-            if prior.is_none() && base == submitted && key == actual {
+            let proposal = self.proposed.get(actual).filter(|p| p.submitted == submitted).map(|p| &p.author);
+            if prior.is_none() && proposal.is_none() && base == submitted && key == actual {
                 continue;
             }
             let op = match prior {
-                Some(op) if op.submitted == submitted && op.key == *actual => op.clone(),
+                Some(op) if op.submitted == submitted && op.key == *actual && (proposal.is_none() || op.proposal.as_ref() == proposal) => {
+                    op.clone()
+                }
                 _ => Operation {
                     // Stable even for an export between the edit and the
                     // next scan. A subsequent change has a different id.
@@ -79,6 +93,7 @@ impl Journal {
                     from: (key != actual).then(|| key.clone()),
                     base,
                     submitted,
+                    proposal: proposal.cloned(),
                 },
             };
             result.insert(key.clone(), op);
@@ -95,6 +110,7 @@ impl Journal {
         }
         let (root, local) = source(dirs)?;
         let before = hash(self);
+        self.proposed.retain(|key, p| local.excluded(key) || digest(local.items.get(key)) == p.submitted);
         if let Some(install) = vault.get::<Option<Installing>>(INSTALL)? {
             if install.before == before {
                 for (key, next) in install.next {
@@ -142,7 +158,7 @@ impl Journal {
             let equal = host.is_some() && at == dest && there == next;
             if let Some(op) = dirty.get(&key) {
                 let ack = host.is_some() && acks.iter().any(|a| a.id == op.id && a.submitted == op.submitted);
-                if !ack && (!equal || self.pending.contains_key(&key)) {
+                if !ack && (!equal || self.pending.contains_key(&key) || op.proposal.is_some()) {
                     if self.pending.get(&key) != Some(op) {
                         vault.archive(there)?;
                         let mut op = op.clone();
@@ -167,6 +183,7 @@ impl Journal {
                 }
             }
             self.pending.remove(&key);
+            self.proposed.remove(at);
             self.bases.remove(&key);
             if let Some(v) = next {
                 self.bases.insert(dest.clone(), hash(v));
@@ -213,6 +230,42 @@ impl Journal {
         }
         Ok(Receipt { revision: self.revision.clone(), edits, outstanding: self.pending.len(), inventory: None, skipped: vec![] })
     }
+}
+
+pub(super) fn pending_keys(dirs: &Dirs, local: &Manifest) -> Result<BTreeSet<String>> {
+    let Some(vault) = Vault::existing(dirs)? else { return Ok(BTreeSet::new()) };
+    let journal: Journal = vault.get(JOURNAL)?;
+    Ok(journal
+        .operations(local, &journal.source)
+        .into_iter()
+        .filter(|(_, op)| !journal.source.is_empty() || op.proposal.is_some())
+        .flat_map(|(original, op)| [original, op.key])
+        .collect())
+}
+
+pub(super) fn propose(dirs: &Dirs, change: tools::Change, proposal: Proposal) -> Result<()> {
+    let (root, local) = source(dirs)?;
+    let vault = Vault::open(dirs)?;
+    let mut journal: Journal = vault.get(JOURNAL)?;
+    let edit = change.edit(&local, proposal.clone())?;
+    let key = &edit.op.key;
+    let own: BTreeSet<_> = journal
+        .operations(&local, &journal.source)
+        .into_values()
+        .filter(|op| op.proposal.as_ref().is_some_and(|p| p.session == proposal.session))
+        .map(|op| op.key)
+        .collect();
+    if own.len() >= SESSION_PENDING && !own.contains(key) {
+        return Err(SESSION_LIMIT.into());
+    }
+    // Even before the first seed, bound the journal of offline edits.
+    journal.proposed.retain(|k, p| local.excluded(k) || digest(local.items.get(k)) == p.submitted);
+    if journal.proposed.len() >= MAX_ITEMS * 2 && !journal.proposed.contains_key(key) {
+        return Err("Library inbox is full.".into());
+    }
+    journal.proposed.insert(key.clone(), Proposed { submitted: edit.op.submitted, author: proposal });
+    vault.put(JOURNAL, &journal)?;
+    replace(dirs, &root, &vault, key, None, &edit.op.base, edit.bytes.as_ref())
 }
 
 pub(super) fn update(dirs: &Dirs, offer: &Offer) -> Result<Receipt> {

@@ -28,6 +28,140 @@ fn read(f: &Fixture) -> String {
     fs::read_to_string(f.dirs.instructions_file("one")).unwrap()
 }
 
+fn author() -> Proposal {
+    Proposal { session: "session-1".into(), label: "Reviewer".into(), why: "Reason\nA\u{202e}B\u{0007}".into() }
+}
+
+fn write(key: &str, base: Option<&str>, path: &str, text: &str) -> tools::Change {
+    tools::Change::parse(&json!({"key":key,"base":base,"action":"write","files":[{"path":path,"text":text}]})).unwrap()
+}
+
+#[test]
+fn mcp_library_host_proposal_is_durable_and_reviewed_with_its_source_and_reason() {
+    let pc = fixture("mcp-pc");
+    pc.skill("demo", "original");
+    let skill = pc.dirs.skills().join("demo");
+    fs::write(skill.join("data"), [0, 255]).unwrap();
+    fs::write(skill.join("remove"), "old").unwrap();
+    let original = snapshot(&pc);
+    let base = &original.hashes["skills/demo"];
+    let change = tools::Change::parse(&json!({"key":"skills/demo","base":base,"action":"write","files":[
+        {"path":"SKILL.md","text":"updated"},{"path":"remove","text":null}
+    ]}))
+    .unwrap();
+    let vault = Vault::open(&pc.dirs).unwrap();
+    let mut queue = Queue::default();
+    let id = queue.stage_local(&vault, change.edit(&original, author()).unwrap()).unwrap();
+    queue.commit(&vault).unwrap();
+    let mut queue = Queue::load(&vault).unwrap();
+    assert_eq!(snapshot(&pc), original);
+    let row = &rows(&queue, &vault, &pc)[0];
+    assert_eq!(row["target"], "This PC");
+    assert_eq!(row["session"], "Reviewer");
+    assert_eq!(row["why"], r"Reason\u{a}A\u{202e}B\u{7}");
+    assert!(queue.decide(&pc.dirs, &vault, &id, "no window view", true).is_err());
+    queue.ask("Reviewer", &id, true, 1).unwrap();
+    assert_eq!(snapshot(&pc), original);
+    pc.skill("demo", "changed on This PC");
+    let moved = snapshot(&pc);
+    let error = write("skills/demo", Some(base), "SKILL.md", "old").edit(&moved, author()).unwrap_err();
+    assert!(error.to_string().contains(&moved.hashes["skills/demo"]));
+    let row = &rows(&queue, &vault, &pc)[0];
+    assert_eq!(row["conflict"], true);
+    assert!(queue.decide(&pc.dirs, &vault, &id, row["view"].as_str().unwrap(), true).unwrap());
+    assert_eq!(fs::read(skill.join("data")).unwrap(), [0, 255]);
+    assert!(!skill.join("remove").exists());
+    assert_eq!(fs::read_to_string(skill.join("SKILL.md")).unwrap(), "updated");
+    assert!(queue.acks.is_empty());
+}
+
+#[test]
+fn mcp_library_host_caps_pending_per_session_and_supersedes_one_item() {
+    let pc = fixture("mcp-cap");
+    let vault = Vault::open(&pc.dirs).unwrap();
+    let current = snapshot(&pc);
+    let mut queue = Queue::default();
+    let stage = |queue: &mut Queue, n, text| {
+        let change = write(&format!("skills/item-{n}"), None, "SKILL.md", text);
+        queue.stage_local(&vault, change.edit(&current, author()).unwrap())
+    };
+    for n in 0..SESSION_PENDING {
+        stage(&mut queue, n, "first").unwrap();
+    }
+    queue.commit(&vault).unwrap();
+    let mut queue = Queue::load(&vault).unwrap();
+    assert_eq!(stage(&mut queue, SESSION_PENDING, "extra").unwrap_err().to_string(), SESSION_LIMIT);
+    stage(&mut queue, 0, "replacement").unwrap();
+    assert_eq!(queue.pending.len(), SESSION_PENDING);
+    assert!(queue.acks.is_empty());
+    assert_eq!(snapshot(&pc), current);
+}
+
+#[test]
+fn mcp_library_first_proposal_does_not_create_the_default_source_until_accept() {
+    let mut pc = fixture("mcp-first");
+    pc.dirs.root = pc.dirs.data.join("library");
+    pc.dirs.is_default = true;
+    let (_, current, _) = tools::read_source(&pc.dirs).unwrap();
+    let vault = Vault::open(&pc.dirs).unwrap();
+    let mut queue = Queue::default();
+    let edit = write("skills/demo", None, "SKILL.md", "first").edit(&current, author()).unwrap();
+    let id = queue.stage_local(&vault, edit).unwrap();
+    queue.commit(&vault).unwrap();
+    assert!(!pc.dirs.root.exists());
+    let listed = list(&pc.dirs, true, None).unwrap();
+    assert_eq!(listed[0]["conflict"], false);
+    assert!(queue.decide(&pc.dirs, &vault, &id, listed[0]["view"].as_str().unwrap(), true).unwrap());
+    assert_eq!(fs::read_to_string(pc.dirs.skills().join("demo/SKILL.md")).unwrap(), "first");
+}
+
+#[test]
+fn mcp_library_environment_proposal_uses_the_working_copy_and_normal_exchange() {
+    let pc = fixture("mcp-source");
+    let guest = fixture("mcp-copy");
+    pc.instructions("one", "original");
+    let host = snapshot(&pc);
+    deliver(&guest, host.clone(), vec![]);
+    let key = "instructions/one.md";
+    let base = &host.hashes[key];
+    guest::propose(&guest.dirs, write(key, Some(base), "one.md", "proposed locally"), author()).unwrap();
+    assert_eq!(read(&guest), "proposed locally");
+    assert_eq!(read(&pc), "original");
+    assert!(guest::pending_keys(&guest.dirs, &snapshot(&guest)).unwrap().contains(key));
+    let edit = guest_save(&guest);
+    assert_eq!(edit.op.proposal, Some(author()));
+    assert_eq!(edit.op.base, *base);
+    let vault = Vault::open(&pc.dirs).unwrap();
+    let mut queue = Queue::default();
+    let id = stage(&mut queue, &vault, edit);
+    let shown = rows(&queue, &vault, &pc);
+    assert_eq!(shown[0]["target"], "work");
+    assert_eq!(shown[0]["session"], "Reviewer");
+    assert!(!queue.decide(&pc.dirs, &vault, &id, shown[0]["view"].as_str().unwrap(), false).unwrap());
+    let ack = queue.acks["target"][&id].clone();
+    assert!(deliver(&guest, host, vec![ack]).is_none());
+    assert_eq!(read(&guest), "original");
+    guest.instructions("one", "a direct edit");
+    assert_eq!(guest_save(&guest).op.proposal, None);
+}
+
+#[test]
+fn mcp_library_environment_caps_pending_before_the_first_exchange() {
+    let guest = fixture("mcp-offline");
+    let propose = |n, text| guest::propose(&guest.dirs, write(&format!("skills/item-{n}"), None, "SKILL.md", text), author());
+    for n in 0..SESSION_PENDING {
+        propose(n, "first").unwrap();
+    }
+    assert_eq!(propose(SESSION_PENDING, "extra").unwrap_err().to_string(), SESSION_LIMIT);
+    let current = snapshot(&guest);
+    let pending = guest::pending_keys(&guest.dirs, &current).unwrap();
+    assert_eq!(pending.len(), SESSION_PENDING);
+    assert_eq!(current.items.len(), SESSION_PENDING);
+    let offer = Offer { manifest: Some(Manifest::empty()), ..Default::default() };
+    let receipt = guest::update(&guest.dirs, &offer).unwrap();
+    assert_eq!(receipt.edits.len(), SESSION_PENDING);
+    assert!(receipt.edits.iter().all(|edit| edit.op.proposal == Some(author())));
+}
 #[test]
 fn first_seed_preserves_existing_guest_content_and_reject_waits_for_matching_ack() {
     let pc = fixture("first-pc");

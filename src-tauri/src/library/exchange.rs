@@ -11,10 +11,12 @@ mod disk;
 #[cfg(any(test, target_os = "linux"))]
 pub(super) mod guest;
 mod host;
+mod tools;
 use disk::*;
 #[cfg(target_os = "linux")]
 pub(crate) use guest::{export, respond, seed};
 pub(crate) use host::{incoming, outbound, page, received, removal, request, review, Cursor};
+pub(crate) use tools::{get, list, propose};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const INVALID: &str = "Unsafe or invalid Library item.";
@@ -27,6 +29,9 @@ const MAX_ITEMS: usize = 512;
 const PAGE: usize = 128;
 const MAX_FILES: usize = 4096;
 const MAX_PATH: usize = 768;
+const SESSION_PENDING: usize = 8;
+const SESSION_LIMIT: &str =
+    "This session already has 8 Library proposals awaiting review. Wait for a decision or revise one of those proposals.";
 
 fn hex(s: &str, n: usize) -> bool {
     s.len() == n && s.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
@@ -54,6 +59,23 @@ enum Kind {
     Skill,
     Instructions,
     System,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Proposal {
+    session: String,
+    label: String,
+    why: String,
+}
+
+impl Proposal {
+    fn validate(&self) -> Result<()> {
+        if self.session.is_empty() || self.session.len() > 128 || self.label.chars().count() > 120 || self.why.chars().count() > 500 {
+            return Err(INVALID.into());
+        }
+        Ok(())
+    }
 }
 fn item(key: &str) -> Result<(Kind, &str)> {
     let (kind, name) = key.split_once('/').ok_or(INVALID)?;
@@ -205,6 +227,8 @@ struct Operation {
     from: Option<String>,
     base: String,
     submitted: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proposal: Option<Proposal>,
 }
 
 impl Operation {
@@ -212,6 +236,9 @@ impl Operation {
         self.from.as_deref().unwrap_or(&self.key)
     }
     fn validate(&self, bytes: Option<&Content>) -> Result<()> {
+        if let Some(proposal) = &self.proposal {
+            proposal.validate()?;
+        }
         let kind = item(&self.key)?.0;
         if let Some(from) = &self.from {
             if item(from)?.0 != kind || kind == Kind::System || self.base.is_empty() || self.key == *from || bytes.is_none() {

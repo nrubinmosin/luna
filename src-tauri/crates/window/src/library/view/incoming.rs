@@ -1,4 +1,4 @@
-//! Incoming guest text is plain data. Each button is bound to the diff
+//! Incoming Library text is plain data. Each button is bound to the diff
 //! being shown, even if a refresh races the click.
 use super::*;
 
@@ -22,6 +22,10 @@ struct Edit {
     checked: std::collections::BTreeSet<String>,
     #[serde(default)]
     request: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    why: Option<String>,
     #[serde(default)]
     layout: bool,
     #[serde(default)]
@@ -96,7 +100,7 @@ impl LibraryPanel {
     }
 
     pub(crate) fn refresh_incoming(&mut self, cx: &mut Context<Self>) {
-        if !self.inbox.busy && self.models.host.offers_environments() && !self.models.host.session_paths().is_guest() {
+        if !self.inbox.busy && !self.models.host.session_paths().is_guest() {
             self.inbox_call(None, cx);
         }
     }
@@ -254,12 +258,22 @@ impl LibraryPanel {
                     .gap(u(4.))
                     .child(div().font_weight(FontWeight::BOLD).child(format!("{}   /   {}", edit.target, wrap(&edit.item))))
                     .children(edit.request.as_ref().map(|request| ui::note(p, format!("Session {request}"))))
+                    .children(edit.session.as_ref().map(|session| {
+                        ui::note(p, wrap(&format!("Session {session} • Untrusted reason — {}", edit.why.as_deref().unwrap_or_default())))
+                    }))
                     .when(edit.conflict && !edit.excluded, |d| {
                         d.child(ui::alert(p, Tone::Attention, "Conflict. Accept replaces the newer copy on This PC."))
                     }),
             );
             if !edit.layout && !edit.excluded {
-                content = content.child(ui::note(p, "− This PC    + Guest   •   Guest text is untrusted."));
+                content = content.child(ui::note(
+                    p,
+                    if edit.session.is_some() {
+                        "− This PC    + Proposal   •   Proposed text is untrusted."
+                    } else {
+                        "− This PC    + Guest   •   Guest text is untrusted."
+                    },
+                ));
             }
             content = content.child(ui::card(p).p(u(6.)).child(wrap(&edit.diff)));
             for (i, file) in edit.binary.iter().enumerate() {

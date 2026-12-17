@@ -2,6 +2,8 @@
 //! passed to the OS as anything but one checked name on a held parent.
 use super::*;
 
+const FILE_LIMIT: &str = "File exceeds the 1 MiB Library limit.";
+
 pub(super) fn folder(dir: &Dir, name: &str, make: bool) -> Result<Option<Dir>> {
     let Some(child) = dir.child_dir(name, make)? else { return Ok(None) };
     if !dir.same_device(&child)? {
@@ -12,8 +14,11 @@ pub(super) fn folder(dir: &Dir, name: &str, make: bool) -> Result<Option<Dir>> {
 
 fn read(dir: &Dir, name: &str, cap: usize) -> Result<Option<Vec<u8>>> {
     let Some(file) = dir.open_file(name)? else { return Ok(None) };
-    if !Dir::single_link(&file)? || file.metadata()?.len() > cap as u64 {
+    if !Dir::single_link(&file)? {
         return Err(INVALID.into());
+    }
+    if file.metadata()?.len() > cap as u64 {
+        return Err(FILE_LIMIT.into());
     }
     let modified = file.metadata()?.modified()?;
     let mut bytes = Vec::new();
@@ -76,10 +81,17 @@ impl Vault {
     }
     pub fn open(dirs: &Dirs) -> Result<Self> {
         let parent = Dir::open_itself(&dirs.data)?;
+        let root = super::super::open_source(dirs, dirs.is_default)?;
+        let a = match &root {
+            Some(_) => dirs.root.canonicalize()?,
+            None => dirs.root.parent().ok_or(INVALID)?.canonicalize()?.join("library"),
+        };
+        let b = dirs.data.canonicalize()?.join("library-conflicts");
+        if super::super::within(&a, &b) || super::super::within(&b, &a) {
+            return Err(INVALID.into());
+        }
         let d = folder(&parent, "library-conflicts", true)?.ok_or(INVALID)?;
-        let a = dirs.root.canonicalize()?;
-        let b = dirs.data.join("library-conflicts").canonicalize()?;
-        if super::super::within(&a, &b) || super::super::within(&b, &a) || d.same_directory(&dirs.open_root()?) {
+        if root.as_ref().is_some_and(|r| d.same_directory(r)) {
             return Err(INVALID.into());
         }
         Ok(Self(d))
@@ -149,19 +161,40 @@ struct Budget {
     bytes: usize,
     files: usize,
     ignored: bool,
+    sizes: Option<BTreeMap<String, u64>>,
+    reason: Option<&'static str>,
 }
 impl Budget {
-    fn file(&mut self, dir: &Dir, name: &str) -> Result<Option<String>> {
-        let Some(bytes) = read(dir, name, MAX_FILE)? else { return Ok(None) };
+    fn file(&mut self, dir: &Dir, name: &str, path: &str) -> Result<Option<String>> {
+        if let Some(sizes) = &mut self.sizes {
+            if sizes.len() >= MAX_FILES {
+                return Err(INVALID.into());
+            }
+            let Some(file) = dir.open_file(name)? else { return Ok(None) };
+            if !Dir::single_link(&file)? {
+                return Err(INVALID.into());
+            }
+            sizes.insert(path.into(), file.metadata()?.len());
+            return Ok(Some(String::new()));
+        }
+        let Some(bytes) = read(dir, name, MAX_FILE).inspect_err(|e| {
+            self.reason =
+                Some(if e.to_string() == FILE_LIMIT { FILE_LIMIT } else { "File could not be read as a regular single-link file." });
+        })?
+        else {
+            return Ok(None);
+        };
         self.bytes += bytes.len();
         self.files += 1;
         if self.bytes > MAX_SOURCE || self.files > MAX_FILES {
+            self.reason = Some("Item exceeds the Library size or file-count limit.");
             return Err(INVALID.into());
         }
         Ok(Some(STANDARD.encode(bytes)))
     }
     fn walk(&mut self, dir: &Dir, prefix: &str, files: &mut Content) -> Result<()> {
         if prefix.len() > MAX_PATH || prefix.split('/').count() > 32 {
+            self.reason = Some("Item path exceeds the Library path limit.");
             return Err(INVALID.into());
         }
         let mut names = BTreeSet::new();
@@ -170,23 +203,28 @@ impl Budget {
                 self.ignored = true;
                 continue;
             }
-            portable(&name)?;
+            portable(&name).inspect_err(|_| self.reason = Some("Item has a nonportable file or folder name."))?;
             if !names.insert(name.to_uppercase()) {
+                self.reason = Some("Item has conflicting file or folder spellings.");
                 return Err(INVALID.into());
             }
             let rel = format!("{prefix}{name}");
             match kind {
                 EntryKind::Directory => self.walk(&folder(dir, &name, false)?.ok_or(CHANGED)?, &format!("{rel}/"), files)?,
                 EntryKind::File => {
-                    files.0.insert(rel, self.file(dir, &name)?.ok_or(CHANGED)?);
+                    let value = self.file(dir, &name, &rel)?.ok_or(CHANGED)?;
+                    files.0.insert(rel, value);
                 }
-                EntryKind::Link => return Err(INVALID.into()),
+                EntryKind::Link => {
+                    self.reason = Some("Item contains a link.");
+                    return Err(INVALID.into());
+                }
             }
         }
         Ok(())
     }
     fn one(&mut self, group: &Dir, key: &str) -> Result<Option<Content>> {
-        let (kind, name) = item(key)?;
+        let (kind, name) = item(key).inspect_err(|_| self.reason = Some("Item has an invalid Library name."))?;
         let mut content = Content::default();
         match kind {
             Kind::Skill => {
@@ -196,17 +234,41 @@ impl Budget {
             Kind::Instructions | Kind::System => {
                 let text = if kind == Kind::System {
                     let Some(dir) = folder(group, name, false)? else { return Ok(None) };
-                    self.file(&dir, "TEXT.md")?
+                    self.file(&dir, "TEXT.md", "")?
                 } else {
-                    self.file(group, name)?
+                    self.file(group, name, "")?
                 };
-                let Some(bytes) = text else { return Ok(None) };
+                let Some(bytes) = text else {
+                    self.reason = Some("Item's text file is missing.");
+                    return Ok(None);
+                };
                 content.0.insert(String::new(), bytes);
             }
         }
-        content.checked(key)?;
+        if self.sizes.is_none() {
+            if self.bytes > MAX_ITEM {
+                self.reason = Some("Item exceeds the 2 MiB Library limit.");
+            } else if kind == Kind::Skill && !content.0.contains_key("SKILL.md") {
+                self.reason = Some("Skill is missing SKILL.md.");
+            }
+            content.checked(key).inspect_err(|_| {
+                self.reason.get_or_insert("Item's text or paths failed Library validation.");
+            })?;
+        } else if kind == Kind::Skill {
+            let mut names = Names::default();
+            for path in content.0.keys() {
+                names.check(path)?;
+            }
+        }
         Ok(Some(content))
     }
+}
+
+pub(super) fn file_sizes(root: &Dir, key: &str) -> Result<BTreeMap<String, u64>> {
+    let group = folder(root, category(key)?, false)?.ok_or(INVALID)?;
+    let mut budget = Budget { sizes: Some(BTreeMap::new()), ..Default::default() };
+    budget.one(&group, key)?;
+    Ok(budget.sizes.unwrap_or_default())
 }
 
 fn category(key: &str) -> Result<&str> {
@@ -256,23 +318,35 @@ pub(super) fn incarnation(dirs: &Dirs, root: &Dir) -> Result<String> {
     Ok(hash(&(super::super::ident(&dirs.root), root.id()?)))
 }
 
-pub(super) fn source(dirs: &Dirs) -> Result<(Dir, Manifest)> {
-    if dirs.is_default && super::super::open_source(dirs, true)?.is_none() {
-        let (_, ledger) = super::super::Ledger::read(dirs)?;
-        if ledger.source.is_some() {
-            return Err(CHANGED.into());
-        }
-        std::fs::create_dir(&dirs.root)?;
-    }
-    let root = dirs.open_root()?;
+pub(super) fn verified_root(dirs: &Dirs) -> Result<Option<Dir>> {
+    let root = super::super::open_source(dirs, dirs.is_default)?;
     if crate::core_volume::root().is_none() {
         let (_, ledger) = super::super::Ledger::read(dirs)?;
-        let id = root.id()?;
-        check_inventory(dirs, &root, &ledger)?;
-        if ledger.source.as_ref().is_some_and(|s| !super::super::source_matches(dirs, &id, s)) {
+        if let Some(root) = &root {
+            let id = root.id()?;
+            check_inventory(dirs, root, &ledger)?;
+            if ledger.source.as_ref().is_some_and(|s| !super::super::source_matches(dirs, &id, s)) {
+                return Err(CHANGED.into());
+            }
+        } else if ledger.source.is_some() {
             return Err(CHANGED.into());
         }
     }
+    Ok(root)
+}
+
+pub(super) fn absent(dirs: &Dirs) -> Manifest {
+    Manifest::from_items(hash(&(super::super::ident(&dirs.root), "absent")), BTreeMap::new())
+}
+
+pub(super) fn source(dirs: &Dirs) -> Result<(Dir, Manifest)> {
+    let root = match verified_root(dirs)? {
+        Some(root) => root,
+        None => {
+            std::fs::create_dir(&dirs.root)?;
+            dirs.open_root()?
+        }
+    };
     let vault = Vault::open(dirs)?;
     recover(dirs, &root, &vault)?;
     let manifest = scan(&root, incarnation(dirs, &root)?)?;
@@ -301,8 +375,12 @@ fn check_inventory(dirs: &Dirs, root: &Dir, ledger: &super::super::Ledger) -> Re
 }
 
 pub(super) fn scan(root: &Dir, source: String) -> Result<Manifest> {
+    inventory(root, source).map(|(manifest, _)| manifest)
+}
+
+pub(super) fn inventory(root: &Dir, source: String) -> Result<(Manifest, BTreeMap<String, &'static str>)> {
     let mut items = BTreeMap::new();
-    let mut skipped = BTreeSet::new();
+    let mut skipped = BTreeMap::new();
     let mut total = 0;
     let mut count = 0;
     let mut wire = 0;
@@ -315,6 +393,10 @@ pub(super) fn scan(root: &Dir, source: String) -> Result<Manifest> {
             && !entries.iter().any(|(f, _)| f == &main)
             && entries.iter().any(|(f, _)| f.eq_ignore_ascii_case(&main))
             && dir.open_file(&main).is_ok_and(|f| f.is_some());
+        let mut folded = BTreeMap::new();
+        for (name, _) in &entries {
+            *folded.entry(name.to_uppercase()).or_insert(0_u32) += 1;
+        }
         for (mut name, kind) in entries {
             if name.starts_with('.') || name.ends_with(super::super::TMP_SUFFIX) {
                 continue;
@@ -331,8 +413,17 @@ pub(super) fn scan(root: &Dir, source: String) -> Result<Manifest> {
                 continue;
             }
             let key = format!("{group}/{name}");
+            if folded[&name.to_uppercase()] > 1 {
+                skipped.insert(key, "Name collides with another Library entry.");
+                continue;
+            }
             let mut budget = Budget::default();
-            let content = if kind == EntryKind::Link { None } else { budget.one(&dir, &key).ok().flatten() };
+            let content = if kind == EntryKind::Link {
+                budget.reason = Some("Item is a link.");
+                None
+            } else {
+                budget.one(&dir, &key).ok().flatten()
+            };
             if let Some(content) = content {
                 let size = serde_json::to_vec(&content)?.len() + key.len() * 2 + 100;
                 if items.len() < MAX_ITEMS
@@ -346,14 +437,16 @@ pub(super) fn scan(root: &Dir, source: String) -> Result<Manifest> {
                     items.insert(key, content);
                     continue;
                 }
+                skipped.insert(key, "Library snapshot limit exceeded.");
+            } else {
+                skipped.insert(key, budget.reason.unwrap_or("Item could not be read safely."));
             }
-            skipped.insert(key);
         }
     }
     let mut manifest = Manifest::from_items(source, items);
-    manifest.skipped = skipped;
+    manifest.skipped = skipped.keys().cloned().collect();
     manifest.validate()?;
-    Ok(manifest)
+    Ok((manifest, skipped))
 }
 
 #[cfg(test)]
@@ -522,7 +615,7 @@ fn finish(root: &Dir, vault: &Vault, op: WriteIntent) -> Result<()> {
         if skill {
             budget.walk(&folder(parent, &backup, false)?.ok_or(CHANGED)?, "", &mut moved)?;
         } else {
-            moved.0.insert(String::new(), budget.file(parent, &backup)?.ok_or(CHANGED)?);
+            moved.0.insert(String::new(), budget.file(parent, &backup, "")?.ok_or(CHANGED)?);
         }
         keep_backup = budget.ignored;
         if hash(&moved) != op.old {

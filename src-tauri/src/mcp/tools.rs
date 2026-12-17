@@ -244,6 +244,33 @@ pub(super) fn for_target(persons: bool, guest: bool) -> Value {
             }), &["action"]),
             "annotations": ends,
             "_meta": rare
+        },
+        {
+            "name": "luna_library_list",
+            "description": "The operator's Library: skills, instructions and system texts, with roles and versions.",
+            "inputSchema": s(json!({}), &[]),
+            "annotations": reads,
+            "_meta": rare
+        },
+        {
+            "name": "luna_library_get",
+            "description": "One Library item: its files and one file's text. path: another file of it.",
+            "inputSchema": s(json!({"key":string,"path":string}), &["key"]),
+            "annotations": reads,
+            "_meta": rare
+        },
+        {
+            "name": "luna_library_propose",
+            "description": "Suggest a change to the Library. Nothing on This PC changes until the operator accepts it in Luna's Library Review. base: the version you read; omit for a new item. files: only those that change; text null removes one. why: for the operator.",
+            "inputSchema": s(json!({
+                "key":string, "action":{"type":"string","enum":["write","delete"]}, "base":string, "why":string,
+                "files":{"type":"array","items":{
+                    "type":"object","properties":{"path":string,"text":{"type":["string","null"]}},
+                    "required":["path","text"],"additionalProperties":false
+                }}
+            }), &["key","action","why"]),
+            "annotations": ends,
+            "_meta": rare
         }
     ]);
     if !guest {
@@ -298,7 +325,7 @@ pub(super) fn tools_for(caller: &str) -> Value {
 mod tests {
     use super::*;
 
-    const RARE: [&str; 8] = [
+    const RARE: [&str; 11] = [
         NATIVE[0],
         NATIVE[1],
         "luna_run_list",
@@ -307,12 +334,21 @@ mod tests {
         "luna_guide_get",
         "luna_power_set",
         "luna_notification_send",
+        "luna_library_list",
+        "luna_library_get",
+        "luna_library_propose",
     ];
 
     #[test]
     fn guest_never_sees_or_calls_incoming_tools() {
         for persons in [true, false] {
             let guest = for_target(persons, true);
+            assert_eq!(names_in(&guest).len(), if persons { 19 } else { 17 });
+            for name in ["luna_library_list", "luna_library_get", "luna_library_propose"] {
+                let tool = guest.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+                assert_eq!(tool["_meta"], json!({ "anthropic/alwaysLoad": false }));
+                assert!(super::super::guide::guide_for_target(Some(name), persons, true).unwrap().starts_with("## The Library"));
+            }
             for name in NATIVE {
                 assert!(!guest.to_string().contains(name));
                 assert!(!available(name, true));
@@ -335,7 +371,7 @@ mod tests {
     fn a_chat_gets_every_tool_and_only_the_rare_ones_deferred() {
         let list = tools_as(true);
         assert_eq!(list, tools());
-        assert_eq!(names_in(&list).len(), 18);
+        assert_eq!(names_in(&list).len(), 21);
         for t in list.as_array().unwrap() {
             let name = t["name"].as_str().unwrap();
             if RARE.contains(&name) {
@@ -353,7 +389,7 @@ mod tests {
     fn a_lead_gets_no_persons_tool_and_no_scope() {
         let list = tools_as(false);
         let names = names_in(&list);
-        assert_eq!(names.len(), 16, "{names:?}");
+        assert_eq!(names.len(), 19, "{names:?}");
         assert!(PERSONS_ONLY.iter().all(|n| !names.contains(n)), "{names:?}");
         let text = list.to_string();
         assert!(!text.contains("scope"), "{text}");

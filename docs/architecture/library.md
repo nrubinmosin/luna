@@ -755,3 +755,33 @@ before additions. Receipts, decisions and final exports drain in pages
 of up to 128 edits. Each target can stage a full snapshot of additions
 and a full snapshot of deletions. The final read-only export includes
 all pages under a 14 MiB cap. A slow volume can still delay a start.
+
+### MCP reads and proposals
+
+The MCP dispatcher admits only chats and leads with Luna tools. It has no
+argument for the target, source directory, submitting session or review
+decision. List and get use the calling core's held exchange reader. The
+version is the existing item digest. For an excluded item, the reader
+reports the diagnostic and can enumerate safe file sizes without reading
+content. Each textual response returns at most 60,000 file bytes.
+
+Proposals apply the patch in memory against that item's current digest,
+then validate the whole result with the exchange's portable path, content
+and snapshot checks. The native core stages a return under its own inbox
+source, **This PC**, without installing or creating a Library entry.
+Competing sessions' proposals remain individually reviewable. A new
+proposal for the same item from the same native session archives and
+supersedes its previous version. The native source acknowledges its own
+resolved rows and uses the existing bounded replay history.
+
+The guest core uses the Library lock and the exchange's recoverable
+replacement to publish in its working copy. It records the session and
+reason in `guest.json` before publishing. The journal and stopped-volume
+export attach attribution only to the matching item digest (including a
+deletion). The ordinary return, receipt and supersession rules still
+apply. The authenticated connection determines the environment. The
+guest's own session label and reason are untrusted metadata. The host
+persists them with the queued operation and escapes invisible characters
+before showing them in Review. They are bound to the review token.
+A session can have at most eight pending proposals per target, subject
+also to the inbox's existing limits.

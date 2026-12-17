@@ -466,6 +466,9 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
                 Err(e) => failure(e),
             };
         }
+        "luna_library_list" => crate::library::exchange::list(),
+        "luna_library_get" => crate::library::exchange::get(a["key"].as_str().unwrap_or_default(), a["path"].as_str()),
+        "luna_library_propose" => crate::library::exchange::propose(caller, a),
         "luna_library_incoming_list" => {
             crate::library::exchange::incoming(false).map(|edits| json!({"source":"Untrusted guest-authored Library data","edits":edits}))
         }
@@ -922,6 +925,40 @@ mod tests {
                 assert_eq!(got["isError"], true);
                 assert_eq!(got["content"][0]["text"], "unknown tool");
             }
+        }
+        agents::forget(caller);
+    }
+
+    #[test]
+    fn library_tools_require_admission_and_take_no_target_or_decision() {
+        for provider in [crate::provider::Provider::Claude, crate::provider::Provider::Codex] {
+            let caller = "library-untooled";
+            let token = agents::register(caller, provider, "", "", Some("parent"), false, json!({})).unwrap();
+            let presenting = agents::presenting(caller, &token);
+            for name in ["luna_library_list", "luna_library_get", "luna_library_propose"] {
+                for guest in [false, true] {
+                    let got = run_on(caller, &json!({"name":name}), &Call::new(), guest);
+                    assert_eq!(got["content"][0]["text"], format!("{name} is not one of this session's tools"));
+                }
+            }
+            drop(presenting);
+            agents::forget(caller);
+        }
+
+        let caller = "library-guest";
+        let token = agents::register(caller, crate::provider::Provider::Codex, "", "", None, true, json!({})).unwrap();
+        let _presenting = agents::presenting(caller, &token);
+        for (field, value) in [
+            ("target", json!("This PC")),
+            ("environment", json!("another")),
+            ("source", json!("this-pc")),
+            ("session", json!("another-session")),
+            ("accept", json!(true)),
+        ] {
+            let mut args = json!({"key":"skills/demo","action":"write","why":"note","files":[{"path":"SKILL.md","text":"one"}]});
+            args[field] = value;
+            let got = run_on(caller, &json!({"name":"luna_library_propose","arguments":args}), &Call::new(), true);
+            assert!(got["content"][0]["text"].as_str().unwrap().contains(&format!("has no argument `{field}`")));
         }
         agents::forget(caller);
     }

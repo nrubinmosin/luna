@@ -45,9 +45,13 @@ mod tests {
         let sum = |names: &[&str]| names.iter().map(|n| out[*n]).sum::<usize>();
         let chat = sum(&["instructions", "tools"]);
         let lead = sum(&["instructions", "tools-lead", "role-lead"]);
+        let guest_chat = sum(&["instructions", "tools-guest"]);
+        let guest_lead = sum(&["instructions", "tools-guest-lead", "role-lead"]);
         let helper = sum(&["role-helper"]);
         out.insert("per-request-chat".into(), chat);
         out.insert("per-request-lead".into(), lead);
+        out.insert("per-request-guest-chat".into(), guest_chat);
+        out.insert("per-request-guest-lead".into(), guest_lead);
         out.insert("per-request-helper".into(), helper);
         out
     }

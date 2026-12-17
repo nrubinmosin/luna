@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 const JOURNAL: &str = "incoming.json";
 const TTL: u64 = 120_000;
 const HISTORY: usize = 512;
+const LOCAL: &str = "this-pc";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +68,18 @@ impl Queue {
         Ok(queue)
     }
 
+    fn stage_local(&mut self, vault: &Vault, edit: Return) -> Result<String> {
+        let session = &edit.op.proposal.as_ref().ok_or(INVALID)?.session;
+        let own: Vec<_> =
+            self.pending.values().filter(|r| r.target == LOCAL && r.op.proposal.as_ref().is_some_and(|p| &p.session == session)).collect();
+        if own.len() >= SESSION_PENDING && !own.iter().any(|r| r.op.key == edit.op.key) {
+            return Err(SESSION_LIMIT.into());
+        }
+        let id = identity(LOCAL, &edit.op.id);
+        self.stage(vault, LOCAL, "This PC", edit, now())?;
+        Ok(id)
+    }
+
     fn stage(&mut self, vault: &Vault, target: &str, name: &str, edit: Return, at: u64) -> Result<()> {
         let Return { op, bytes } = edit;
         op.validate(bytes.as_ref())?;
@@ -101,7 +114,11 @@ impl Queue {
         let prior = self
             .pending
             .iter()
-            .find(|(_, r)| r.target == target && (r.op.original() == op.original() || r.op.key == op.key))
+            .find(|(_, r)| {
+                r.target == target
+                    && (r.op.original() == op.original() || r.op.key == op.key)
+                    && (target != LOCAL || r.op.proposal.as_ref().map(|p| &p.session) == op.proposal.as_ref().map(|p| &p.session))
+            })
             .map(|(i, _)| i.clone());
         if let Some(key) = prior {
             self.resolve(vault, &key)?;
@@ -122,7 +139,12 @@ impl Queue {
         vault.archive(vault.blob(&row.op.submitted)?.as_ref())?;
         let row = self.pending.remove(id).ok_or(CHANGED)?;
         self.resolved.insert(id.into(), hash(&row.op));
-        self.acks.entry(row.target).or_default().insert(id.into(), Ack { id: row.op.id, submitted: row.op.submitted });
+        let ack = Ack { id: row.op.id, submitted: row.op.submitted };
+        let local = row.target == LOCAL;
+        self.acks.entry(row.target).or_default().insert(id.into(), ack.clone());
+        if local {
+            self.acknowledged(LOCAL, &[ack]);
+        }
         Ok(())
     }
 
@@ -198,7 +220,13 @@ impl Queue {
     }
 
     fn decide(&mut self, dirs: &Dirs, vault: &Vault, id: &str, view: &str, accept: bool) -> Result<bool> {
-        let (root, current) = source(dirs)?;
+        let (root, current) = match verified_root(dirs)? {
+            Some(_) => {
+                let (root, current) = source(dirs)?;
+                (Some(root), current)
+            }
+            None => (None, absent(dirs)),
+        };
         if let Some(row) = self.pending.get(id) {
             if Self::view(row, &current) != view {
                 return Err(CHANGED.into());
@@ -223,6 +251,14 @@ impl Queue {
                     expected.remove(key);
                 }
                 Manifest::from_items(current.source, expected).validate()?;
+                let root = match root {
+                    Some(root) => root,
+                    None => {
+                        // Create the first Library only on the accepted write.
+                        std::fs::create_dir(&dirs.root)?;
+                        dirs.open_root()?
+                    }
+                };
                 let from = row.op.from.as_deref().filter(|k| current.items.contains_key(*k));
                 replace(dirs, &root, vault, key, from, &digest(current.items.get(row.op.original())), blob.as_ref())?;
             }
@@ -268,6 +304,10 @@ impl Queue {
                     escaped(&p.caller),
                     if p.accept { "Accept" } else { "Reject" }
                 )));
+                if let Some(proposal) = &row.op.proposal {
+                    shown["session"] = json!(escaped(&proposal.label));
+                    shown["why"] = json!(escaped(&proposal.why));
+                }
             }
             // The window fetches other pages by view token. Never stuff
             // an entire multi-item backlog into a single IPC reply.
@@ -314,7 +354,7 @@ impl Queue {
     }
 }
 
-fn escaped(text: &str) -> String {
+pub(super) fn escaped(text: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for c in text.chars() {
@@ -362,7 +402,7 @@ impl Review {
     }
 }
 
-fn decode(raw: &[u8]) -> Option<String> {
+pub(super) fn decode(raw: &[u8]) -> Option<String> {
     let be = raw.starts_with(&[0xfe, 0xff]);
     if be || raw.starts_with(&[0xff, 0xfe]) {
         if !raw.len().is_multiple_of(2) {
@@ -429,9 +469,6 @@ fn update<T>(work: impl FnOnce(&Dirs, &Vault, &mut Queue) -> Result<T>) -> Resul
     }
     let _guard = super::super::lock()?;
     let dirs = Dirs::current();
-    if dirs.is_default && !dirs.root.try_exists()? {
-        source(&dirs)?;
-    }
     let vault = Vault::open(&dirs)?;
     let mut queue = Queue::load(&vault)?;
     if queue.expire(now()) {
@@ -458,15 +495,30 @@ fn list(dirs: &Dirs, window: bool, page: Option<(&str, &str, usize)>) -> Result<
     // Reading does not create a source, write a lock, recover a move
     // or expire a decision. Inspect only the items named by the inbox.
     q.expire(now());
-    let root = dirs.open_root()?;
     let keys = q
         .pending
         .iter()
         .filter(|(id, _)| page.is_none_or(|p| p.0 == id.as_str()))
         .flat_map(|(_, row)| [row.op.original(), row.op.key.as_str()])
         .collect();
-    let current = selected(&root, incarnation(dirs, &root)?, keys)?;
+    let current = match super::super::open_source(dirs, dirs.is_default)? {
+        Some(root) => selected(&root, incarnation(dirs, &root)?, keys)?,
+        None => absent(dirs),
+    };
     q.show(&vault, &current, window, page)
+}
+
+pub(super) fn pending_keys(dirs: &Dirs) -> Result<BTreeSet<String>> {
+    let Some(vault) = Vault::existing(dirs)? else { return Ok(BTreeSet::new()) };
+    Ok(Queue::load(&vault)?.pending.into_values().flat_map(|row| row.op.from.into_iter().chain([row.op.key])).collect())
+}
+
+pub(super) fn propose(change: tools::Change, proposal: Proposal) -> Result<String> {
+    update(|dirs, vault, queue| {
+        let (_, current, _) = tools::read_source(dirs)?;
+        let edit = change.edit(&current, proposal)?;
+        queue.stage_local(vault, edit)
+    })
 }
 fn read_list(window: bool, page: Option<(&str, &str, usize)>) -> std::result::Result<Value, String> {
     if crate::core_volume::root().is_some() {
@@ -540,7 +592,7 @@ pub(crate) fn removal(target: &str, name: &str, bytes: &[u8]) -> std::result::Re
             let first = page.first_seed.then(|| source(dirs).map(|(_, m)| m)).transpose()?;
             for mut edit in page.edits {
                 edit.op.validate(edit.bytes.as_ref())?;
-                if first.as_ref().is_some_and(|m| m.items.get(&edit.op.key) == edit.bytes.as_ref()) {
+                if edit.op.proposal.is_none() && first.as_ref().is_some_and(|m| m.items.get(&edit.op.key) == edit.bytes.as_ref()) {
                     continue;
                 }
                 if let Some((from, base)) = first.as_ref().and_then(|m| m.other_spelling(&edit.op.key)) {
