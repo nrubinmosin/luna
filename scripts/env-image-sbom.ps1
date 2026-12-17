@@ -13,6 +13,9 @@ $archive = Join-Path (Split-Path -Parent $output) "env-image-$([guid]::NewGuid()
 try {
     docker image save --output $archive $Reference
     if ($LASTEXITCODE) { throw 'Could not export the environment image for SBOM scanning' }
+    # Docker writes the archive for its owner alone. The scanner's root has no
+    # capabilities, so on Linux it can read only what everyone may.
+    if (!$IsWindows) { [IO.File]::SetUnixFileMode($archive, 'UserRead,UserWrite,GroupRead,OtherRead') }
     $scan = docker run --rm --platform $EnvImagePlatform --network none --read-only --cap-drop ALL `
         --security-opt no-new-privileges=true --cpus 4 --mount "type=bind,source=$archive,target=/image.tar,readonly" `
         --mount type=volume,target=/tmp -e XDG_CACHE_HOME=/tmp/cache -e SYFT_CHECK_FOR_APP_UPDATE=false `
