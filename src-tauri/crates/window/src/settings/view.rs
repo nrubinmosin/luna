@@ -113,13 +113,12 @@ impl SettingsPanel {
                 v.delivery.remove(&settled.id);
                 if let Some(rows) = &settled.rows
                     && let Some(local) = v.environments.as_mut().filter(|local| local.revision == rows.revision)
+                    && let Some(row) = local.environments.iter_mut().find(|r| r.id == settled.id)
                 {
-                    if let Some(row) = local.environments.iter_mut().find(|r| r.id == settled.id) {
-                        if let Some(current) = rows.environments.iter().find(|r| r.id == settled.id) {
-                            *row = current.clone();
-                        } else {
-                            local.environments.retain(|r| r.id != settled.id);
-                        }
+                    if let Some(current) = rows.environments.iter().find(|r| r.id == settled.id) {
+                        *row = current.clone();
+                    } else {
+                        local.environments.retain(|r| r.id != settled.id);
                     }
                 }
                 if !v.changing_environment {

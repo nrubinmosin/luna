@@ -515,7 +515,9 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions) {
         $busy = "environment_${action}: another Docker environment operation is in progress"
         $before = @(Select-String -LiteralPath $log -SimpleMatch $success).Count
         $observed = @{ busy = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count }
-        Drive @("environment $action $name")
+        $steps = @("environment $action $name")
+        if ($action -ceq 'stop') { $steps += 'environment-confirm yes' }
+        Drive $steps
         Until "$action to complete successfully" {
             if (@(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before) { return $true }
             $now = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count
@@ -525,7 +527,7 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions) {
                 $observed.busy = $now
                 Drive @('panel close', 'panel settings')
                 Expect-Drive 'environment state' 'status: "(Running|Stopped)"' 30
-                Drive @("environment $action $name")
+                Drive $steps
             }
             $false
         } 120
