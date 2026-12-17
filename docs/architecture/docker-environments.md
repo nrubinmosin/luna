@@ -94,15 +94,16 @@ After OS peer verification, a dedicated opening frame selects the
 and negotiates versions 1 through 4 independently of the app release.
 Version 1 retains status and maintenance across builds. Version 2
 negotiates power and Library support independently. Version 3 adds live
-settings. Version 4 lets Seal and Stop name a process outside Luna's
-sessions. A version 3 connection still uses the generic Busy reply.
+settings. Version 4 adds `SealForStop` and lets it and `Stop` name a
+process outside Luna's sessions. A version 3 connection still uses
+`Seal` followed by `Stop` and receives the generic Busy reply.
 Opening messages ignore extra fields. Requests after admission are
 strict. The reply
 echoes the native incarnation and names the guest incarnation. A scoped
 pipe carries one numbered request at a time, with distinct request and
 reply frame kinds and a 4 KiB limit. It never registers a window or
 enters ordinary command dispatch. Status reports the guest incarnation,
-idle state, pending launches and seal. Status, power and Quit consider
+idle state, pending launches and seal. Status, idle admission, power and Quit consider
 registered Luna activity, including sessions, helpers, removals and
 pending starts. The idle-only `WindDown` holds the guest shutdown gates
 while admitting the exit. Its requests expire after twelve
@@ -544,7 +545,7 @@ console. The fixed argv selects user `agent` and an interactive Bash login
 shell in `/home/agent/projects`. Terminal processes and their descendants
 carry `LUNA_TERMINAL=1`. The maintenance process scan exempts those
 processes, including survivors of a closed Docker client, so they end with
-the container. Seal checks under admission and Stop checks again before
+the container. Maintenance admission checks processes and Stop checks again before
 signaling the entrypoint. Other hosts omit the button.
 See [Windows Terminal command-line arguments](https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments).
 

@@ -103,6 +103,7 @@ impl Open {
 enum Action {
     Status,
     Seal,
+    SealForStop,
     Unseal,
     Stop,
     WindDown,
@@ -328,13 +329,17 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                 },
             },
             Action::Status => Outcome::State(status()),
-            Action::Seal => match Maintenance::for_stop(dir) {
-                Ok(held) => {
-                    seal = Some(held);
-                    Outcome::State(status())
+            Action::SealForStop if version < NAMED_REFUSAL => Outcome::Unsupported,
+            Action::Seal | Action::SealForStop => {
+                let admission = if action == Action::SealForStop { Maintenance::for_stop(dir) } else { Maintenance::take(dir) };
+                match admission {
+                    Ok(held) => {
+                        seal = Some(held);
+                        Outcome::State(status())
+                    }
+                    Err(error) => process_outcome(version, &error),
                 }
-                Err(error) => process_outcome(version, &error),
-            },
+            }
             Action::Unseal => {
                 drop(seal.take());
                 Outcome::State(status())
@@ -542,7 +547,8 @@ impl Link {
             &req,
             REPLY,
             match req.action {
-                Action::Seal => 11,
+                Action::SealForStop => 11,
+                Action::Seal => 9,
                 Action::Quit { .. } => 15,
                 Action::PowerCommit { .. } => 2,
                 _ => 6,
@@ -622,12 +628,21 @@ impl Link {
         stopping(self.ask(Action::WindDown)?)
     }
 
-    pub fn seal(mut self) -> Result<Sealed, String> {
+    pub fn seal(self) -> Result<Sealed, String> {
+        self.admit_seal(Action::Seal)
+    }
+
+    pub fn seal_for_stop(self) -> Result<Sealed, String> {
+        let action = if self.version >= NAMED_REFUSAL { Action::SealForStop } else { Action::Seal };
+        self.admit_seal(action)
+    }
+
+    fn admit_seal(mut self, action: Action) -> Result<Sealed, String> {
         if !self.status()?.free() {
             return Err(refused());
         }
         let sent = std::time::Instant::now();
-        match self.ask(Action::Seal)? {
+        match self.ask(action)? {
             Outcome::State(s) if s.acknowledged() => {}
             Outcome::State(_) => {
                 let _ = self.ask(Action::Unseal);

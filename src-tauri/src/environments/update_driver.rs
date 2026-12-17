@@ -554,7 +554,7 @@ fn stop_after(
         engine.call(&["exec", "-u", "agent", id, &exe, "relay-maintenance"], Input::None, Duration::from_secs(30)).map(drop)
     } else if state == Some(GuestState::Live) {
         let command = engine.control_command(entry)?;
-        let sealed = crate::environments::control::Link::connect(entry.record.id.clone(), command, None)?.seal()?;
+        let sealed = control::Link::connect(entry.record.id.clone(), command, None)?.seal_for_stop()?;
         checkpoint()?;
         sealed.stop()
     } else {

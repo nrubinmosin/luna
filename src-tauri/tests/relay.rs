@@ -380,11 +380,15 @@ fn an_outside_process_leaves_guest_idle_power_and_quit_available() {
     };
     let status = ask(1, json!("Status"));
     assert_eq!(status["State"]["idle"], true, "{status}");
-    let pulse = ask(2, json!({"Activity":{"epoch":1,"closing":true}}));
+    let idle_seal = ask(2, json!("Seal"));
+    assert_eq!(idle_seal["State"]["sealed"], true, "{idle_seal}");
+    let unsealed = ask(3, json!("Unseal"));
+    assert_eq!(unsealed["State"]["sealed"], false, "{unsealed}");
+    let pulse = ask(4, json!({"Activity":{"epoch":1,"closing":true}}));
     for field in ["active", "admitted", "pending"] {
         assert_eq!(pulse["Activity"][field], 0, "{pulse}");
     }
-    assert_eq!(ask(3, json!({"Quit":{"epoch":1,"persist":false}})), "Stopping");
+    assert_eq!(ask(5, json!({"Quit":{"epoch":1,"persist":false}})), "Stopping");
     guest_relay.wait();
     assert!(guest.discovery().is_none());
     assert!(outside.process.try_wait().unwrap().is_none());
