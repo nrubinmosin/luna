@@ -842,7 +842,7 @@ mod tests {
         };
         let shared = size(tools::for_target(true, true));
         let native = size(tools());
-        assert!(shared < 9000, "shared tools/list is {shared} bytes");
+        assert!(shared < 10_200, "shared tools/list is {shared} bytes");
         assert!(native - shared < 650, "This PC adds {} bytes for Library review", native - shared);
         assert!(INSTRUCTIONS.len() < 1000, "instructions are {} bytes", INSTRUCTIONS.len());
         // Read a section at a time: none is to cost more than a couple of

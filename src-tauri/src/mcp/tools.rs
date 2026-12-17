@@ -502,6 +502,6 @@ mod tests {
         assert!(arguments_fit("luna_session_list", &json!({ "scope": "all" }), false).is_ok());
         assert!(arguments_fit("luna_guide_get", &json!({ "topic": "luna_power_set" }), false).is_ok());
         assert!(arguments_fit("luna_power_set", &json!({ "action": "cancel" }), false).is_ok());
-        assert!(!names_as(false).iter().any(|n| PERSONS_ONLY.contains(&n.as_str())) && names_as(true).len() == 18);
+        assert!(!names_as(false).iter().any(|n| PERSONS_ONLY.contains(&n.as_str())) && names_as(true).len() == 21);
     }
 }

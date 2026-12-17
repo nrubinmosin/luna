@@ -933,15 +933,13 @@ mod tests {
     fn library_tools_require_admission_and_take_no_target_or_decision() {
         for provider in [crate::provider::Provider::Claude, crate::provider::Provider::Codex] {
             let caller = "library-untooled";
-            let token = agents::register(caller, provider, "", "", Some("parent"), false, json!({})).unwrap();
-            let presenting = agents::presenting(caller, &token);
+            assert!(agents::register(caller, provider, "", "", Some("parent"), false, json!({})).is_none());
             for name in ["luna_library_list", "luna_library_get", "luna_library_propose"] {
                 for guest in [false, true] {
                     let got = run_on(caller, &json!({"name":name}), &Call::new(), guest);
                     assert_eq!(got["content"][0]["text"], format!("{name} is not one of this session's tools"));
                 }
             }
-            drop(presenting);
             agents::forget(caller);
         }
 
