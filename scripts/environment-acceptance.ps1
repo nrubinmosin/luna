@@ -118,7 +118,9 @@ function Assert-AcceptanceAttachments($Chat) {
         } 40
         Drive @('keys enter')
         Until "fake CLI read the transferred $kind" {
-            (Observe @{ op = 'inspect'; id = $Chat.id; marker = "LUNA-FAKE-ATTACHMENT-$kind" }).screen
+            $receipt = Observe @{ op = 'inspect'; id = $Chat.id; marker = "LUNA-FAKE-ATTACHMENT-$kind" }
+            if (!$receipt.alive -and !$receipt.screen) { throw "The fake CLI exited while reading the transferred $kind" }
+            $receipt.screen
         }
         Record-Acceptance "attachmentRead$kind"
     }

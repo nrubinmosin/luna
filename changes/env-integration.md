@@ -1,3 +1,3 @@
-### None
+### Fixed
 
-This slice verifies how the Docker environment changes work together and updates the documentation.
+- Start a stopped Docker environment from New chat or the sidebar.

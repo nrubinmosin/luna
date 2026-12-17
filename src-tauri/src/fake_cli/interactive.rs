@@ -153,8 +153,8 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
 #[cfg(target_os = "linux")]
 fn read_attachment(input: &str, chat: &str) -> Result<String> {
     let path = Path::new(input.trim_matches('\''));
-    let root = crate::core_volume::root().ok_or("missing acceptance environment")?;
-    let relative = path.strip_prefix(root.join(".luna/attachments").join(chat))?;
+    // The fake CLI is a child process with its own executable's data directory.
+    let relative = path.strip_prefix(crate::paths::data_dir().join("attachments").join(chat))?;
     let parts: Vec<_> = relative.components().map(|p| p.as_os_str().to_str().unwrap_or_default()).collect();
     let [ticket, name] = parts.as_slice() else { return Err("invalid acceptance attachment path".into()) };
     if !luna_window::guest_attachment::valid_ticket(ticket) {
