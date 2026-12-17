@@ -208,10 +208,13 @@ mod attachments {
 
     #[gpui::test]
     fn guest_attachment_revokes_a_begin_that_times_out(cx: &mut TestAppContext) {
+        use crate::guest_attachment::BEGIN_WAIT;
+
         let mut p = guest(cx);
         p.paste_picture(1);
         assert_eq!(p.attachment_ops(), ["begin"]);
-        p.cx.executor().advance_clock(crate::guest_attachment::BEGIN_WAIT);
+        assert_eq!(p.host.calls_of(COMMAND)[0]["remaining_ms"].as_u64(), Some(BEGIN_WAIT.as_millis() as u64));
+        p.cx.executor().advance_clock(BEGIN_WAIT);
         p.cx.run_until_parked();
         assert_eq!(p.attachment_ops(), ["begin", "cancel"]);
         assert_eq!(p.host.calls_of(COMMAND)[1]["ticket"], p.ticket());

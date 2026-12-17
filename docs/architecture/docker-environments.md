@@ -565,8 +565,10 @@ the core checks the supplied generation. One worker owns the transfer state
 and handles storage and cleanup through a bounded queue. The request
 reader can revoke a ticket immediately and continues to dispatch keystrokes
 while the worker is in a filesystem operation. Cancellation, EOF or expiry
-removes staging. A queued Begin has a deadline, checked before staging
-and again before the worker hands back its ticket. Startup sweeps staging
+removes staging. The window sends its remaining Begin wait in milliseconds.
+The core caps it at ten seconds and starts the deadline on its monotonic
+clock when it receives the request. The worker checks it before staging
+and again before handing back the ticket. Startup sweeps staging
 left by an interrupted core. Quota scans identify completed batches by
 their directory names and include files added afterward. They skip entries
 outside the store's layout without logging names. Successful publication

@@ -145,6 +145,11 @@ impl Client {
 
 pub(crate) struct Connection(Arc<Client>);
 
+fn begin_deadline(received: Instant, args: &Value) -> Option<Instant> {
+    let remaining_ms = args["remaining_ms"].as_u64().filter(|&ms| ms > 0)?;
+    Some(received + Duration::from_millis(remaining_ms).min(wire::BEGIN_WAIT))
+}
+
 impl Connection {
     pub(crate) fn new() -> Self {
         Self(Arc::new(Client {
@@ -157,11 +162,11 @@ impl Connection {
         let ticket = args["ticket"].as_str().filter(|ticket| wire::valid_ticket(ticket)).ok_or("Invalid attachment ticket.")?.to_owned();
         let deadline = match args["op"].as_str() {
             Some("begin") => {
-                let left = args["expires_ms"].as_u64().unwrap_or_default().saturating_sub(wire::clock_ms());
-                if left == 0 || !self.0.register(&ticket) {
+                let deadline = begin_deadline(Instant::now(), &args).ok_or(PREPARATION_EXPIRED)?;
+                if !self.0.register(&ticket) {
                     return Err(PREPARATION_EXPIRED.into());
                 }
-                Some(Instant::now() + Duration::from_millis(left).min(wire::BEGIN_WAIT))
+                Some(deadline)
             }
             Some("cancel") if args.as_object().is_some_and(|fields| fields.len() == 2) => {
                 self.0.cancel(&ticket);
@@ -577,6 +582,19 @@ fn pause_store(step: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn guest_attachment_begin_budget_starts_on_monotonic_receipt() {
+        let first = Instant::now();
+        for received in [first, first + Duration::from_secs(3600)] {
+            assert_eq!(begin_deadline(received, &json!({"remaining_ms": 250})), Some(received + Duration::from_millis(250)));
+            assert_eq!(begin_deadline(received, &json!({"remaining_ms": u64::MAX})), Some(received + wire::BEGIN_WAIT));
+        }
+        for invalid in [json!({"remaining_ms": 0}), json!({"remaining_ms": -1}), json!({"expires_ms": 4_000_000_000_000_u64})] {
+            assert_eq!(begin_deadline(first, &invalid), None);
+        }
+    }
 
     fn stage(root: &Dir, chat: &str, size: u64) -> Transfer {
         Transfer::stage(root, chat.into(), 7, vec![Item { name: "photo.png".into(), size }], size, crate::secret::random_hex(16), &|| false)

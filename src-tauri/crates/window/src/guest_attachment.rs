@@ -23,7 +23,7 @@ pub struct Item {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    Begin { chat: String, generation: u64, files: Vec<Item>, ticket: String, expires_ms: u64 },
+    Begin { chat: String, generation: u64, files: Vec<Item>, ticket: String, remaining_ms: u64 },
     Chunk { ticket: String, index: usize, data: String },
     Publish { ticket: String },
     Cancel { ticket: String },
@@ -100,10 +100,6 @@ pub fn paths(chat: &str, ticket: &str, files: &[Item]) -> Vec<String> {
 
 pub fn verify_paths(chat: &str, ticket: &str, files: &[Item], reply: &Reply) -> bool {
     matches!(reply, Reply::Published { paths: proposed } if valid_chat(chat) && valid_ticket(ticket) && *proposed == paths(chat, ticket, files))
-}
-
-pub fn clock_ms() -> u64 {
-    std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64
 }
 
 /// Separate paste events let CLIs recognize each image path by itself.

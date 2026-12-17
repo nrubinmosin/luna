@@ -512,7 +512,7 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
         nonce += 1;
         json!({
             "op":"begin","chat":chat,"generation":generation,"files":files,"ticket":format!("{nonce:032x}"),
-            "expires_ms":luna_window::guest_attachment::clock_ms() + 10_000
+            "remaining_ms":luna_window::guest_attachment::BEGIN_WAIT.as_millis() as u64
         })
     };
     ui.send(3, COMMAND, begin(generation + 1, files.clone()));
@@ -586,7 +586,7 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
     echo_stalled(&mut ui, "begin");
     let mut queued = guest_ui();
     let mut expired = begin(generation, json!([{"name":"expired","size":0}]));
-    expired["expires_ms"] = json!(luna_window::guest_attachment::clock_ms() + 1_000);
+    expired["remaining_ms"] = json!(1_000);
     queued.send(2, COMMAND, expired.clone());
     echo(&mut queued, "begin-waits-in-queue");
     std::thread::sleep(Duration::from_millis(1_050));

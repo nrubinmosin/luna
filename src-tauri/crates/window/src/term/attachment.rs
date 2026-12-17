@@ -229,7 +229,7 @@ async fn upload(
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|_| REFUSED)?;
     let ticket = random.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let begin = {
+    let (begin, timer) = {
         let mut active = p.ticket.lock().unwrap();
         p.check()?;
         *active = Some(ticket.clone());
@@ -238,12 +238,12 @@ async fn upload(
             generation,
             files: files.clone(),
             ticket: ticket.clone(),
-            expires_ms: wire::clock_ms().saturating_add(wire::BEGIN_WAIT.as_millis() as u64),
+            remaining_ms: wire::BEGIN_WAIT.as_millis() as u64,
         };
         let args = serde_json::to_value(request).map_err(|_| REFUSED)?;
-        link.call(wire::COMMAND, args)
+        let timer = Box::pin(executor.timer(wire::BEGIN_WAIT));
+        (link.call(wire::COMMAND, args), timer)
     };
-    let timer = Box::pin(executor.timer(wire::BEGIN_WAIT));
     match select(begin, timer).await {
         Either::Left((Ok(value), _)) if matches!(serde_json::from_value(value.clone()), Ok(Reply::Begun { ticket: returned }) if returned == ticket) =>
             {}
