@@ -829,7 +829,7 @@ mod tests {
             assert!(operation.allowed_on(false, false));
             assert!(!operation.allowed_on(true, true));
         }
-        let docker = Operation::List { status: false, updates: false, refresh: None };
+        let docker = Operation::List { status: false, updates: false, refresh: None, only: None };
         assert!(docker.allowed_on(false, true));
         assert!(!docker.allowed_on(false, false));
         assert!(!docker.allowed_on(true, true));
