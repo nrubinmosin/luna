@@ -16,14 +16,15 @@
 
 use super::{Account, badge, label};
 use crate::host::{Attachment, cmd};
+use crate::keys::FocusPaneControls;
 use crate::kit::{self as ui, OnClick};
 use crate::models::Models;
 use crate::panels::Provider;
 use crate::scale::u;
 use crate::term::{Exited, SessionSpec, TermPane};
 use gpui::{
-    App, AppContext, BorrowAppContext, Context, Entity, EventEmitter, Global, InteractiveElement, IntoElement, ParentElement, Render,
-    Styled, Subscription, Window, div,
+    App, AppContext, BorrowAppContext, Context, Entity, EventEmitter, FocusHandle, Global, InteractiveElement, IntoElement, ParentElement,
+    Render, Styled, Subscription, Window, div,
 };
 use serde_json::json;
 use std::collections::HashSet;
@@ -106,6 +107,8 @@ pub struct LoginWindow {
     /// account's first sign-in.
     bound: Option<String>,
     login: Login,
+    frame_focus: FocusHandle,
+    close_focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -127,7 +130,11 @@ impl LoginWindow {
             // closed): the session still ends.
             cx.on_release(|this, cx| this.end(cx)),
         ];
-        let mut login = LoginWindow { models, scope, account, bound, login: Login::Waiting, _subs: subs };
+        let frame_focus = cx.focus_handle();
+        // A waiting window can appear while the key that opened it is held.
+        frame_focus.focus(window, cx);
+        let mut login =
+            LoginWindow { models, scope, account, bound, login: Login::Waiting, frame_focus, close_focus: cx.focus_handle(), _subs: subs };
         login.begin(window, cx);
         login
     }
@@ -267,7 +274,9 @@ impl Render for LoginWindow {
                 ui::note(&p, message).px(u(8.)).pb(u(4.)).flex_none()
             }))
             .child(screen);
-        let frame = ui::frame(&p, "login", "Sign in", u(680.), close, body).h(u(500.));
+        let frame = ui::frame_with_close_focus(&p, "login", "Sign in", u(680.), close, body, &self.close_focus)
+            .track_focus(&self.frame_focus)
+            .h(u(500.));
         // Give the background fixture enough terminal rows to show a whole
         // wrapped sign-in address alongside the CLI's onboarding banner.
         #[cfg(luna_test)]
@@ -293,6 +302,88 @@ impl Render for LoginWindow {
             .justify_center()
             .bg(ui::scrim(&p))
             .occlude()
+            .on_action(cx.listener(|this, _: &FocusPaneControls, window, cx| this.close_focus.focus(window, cx)))
             .child(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo::FakeHost;
+    use crate::dto::ThemePref;
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext};
+
+    struct SignIn {
+        models: Models,
+        account: Account,
+        opener: FocusHandle,
+        login: Option<Entity<LoginWindow>>,
+    }
+
+    impl Render for SignIn {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let p = self.models.shell.read(cx).palette();
+            let this = cx.weak_entity();
+            let sign_in = Rc::new(move |window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| {
+                    let scope = Attachment::capture(&this.models.host);
+                    let login = cx.new(|cx| LoginWindow::new(this.models.clone(), scope, this.account.clone(), None, window, cx));
+                    this.login = Some(login);
+                    cx.notify();
+                });
+            });
+            div()
+                .child(ui::primary("sign-in", &p, "Sign in", self.login.is_none(), sign_in).track_focus(&self.opener))
+                .children(self.login.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn opener_keys_do_not_close_a_waiting_login(cx: &mut TestAppContext) {
+        let host = FakeHost::new();
+        let (_, inbox) = crate::host::mailbox();
+        let models = cx.update(|cx| crate::start(host, inbox, ThemePref::Light, cx));
+        let scope = Attachment::capture(&models.host);
+        for (provider, key) in [(Provider::Claude, "enter"), (Provider::Codex, "space")] {
+            let account = Account { provider, name: "work".into(), path: "work".into(), blocked: None };
+            cx.update(|cx| {
+                cx.default_global::<Ending>().0.insert(crate::identity::Qualified(scope.target().clone(), session_id(&account)))
+            });
+            let models = models.clone();
+            let mut view = None;
+            let (_, cx) = cx.add_window_view(|window, cx| {
+                let fixture = cx.new(|cx| {
+                    let opener = cx.focus_handle();
+                    opener.focus(window, cx);
+                    SignIn { models, account, opener, login: None }
+                });
+                view = Some(fixture.clone());
+                gpui_component::Root::new(fixture, window, cx)
+            });
+            let view = view.unwrap();
+            cx.run_until_parked();
+
+            let stroke = |key| Keystroke::parse(key).unwrap();
+            let down = |key, is_held| KeyDownEvent { keystroke: stroke(key), is_held, prefer_character_input: false };
+            let up = |key| KeyUpEvent { keystroke: stroke(key) };
+            cx.simulate_event(down(key, false));
+            cx.simulate_event(down(key, true));
+            cx.simulate_event(up(key));
+            cx.run_until_parked();
+            let login = view.read_with(cx, |v, _| v.login.clone().expect("keyboard opened the sign-in window"));
+            let waiting = |cx: &mut gpui::VisualTestContext| login.read_with(cx, |v, _| matches!(v.login, Login::Waiting));
+            assert!(waiting(cx), "the opening key's release keeps the login open");
+
+            cx.simulate_event(down(key, true));
+            cx.simulate_event(up(key));
+            cx.run_until_parked();
+            assert!(waiting(cx), "a repeated opening key keeps the login open");
+
+            cx.simulate_event(down("enter", false));
+            cx.simulate_event(up("enter"));
+            cx.run_until_parked();
+            assert!(waiting(cx), "another Enter while waiting keeps the login open");
+        }
     }
 }

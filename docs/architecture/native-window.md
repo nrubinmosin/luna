@@ -465,10 +465,11 @@ the next board with chats. `Workspace` selects that board
 through the same method as the title bar buttons. With no other board to
 select, the current peek and focus stay in place.
 
-The title bar, the sidebar, the board, the status bar and each terminal are cached views
-(`Entity::cached`): a frame drawn for the banner reuses them, and they lay
-out again only when their own size changes. Frames come on demand (vendor/PATCHES.md, patch 3), so an idle window
-draws nothing, and no timer runs in it.
+The title bar, the sidebar, the board and the status bar are cached views
+(`Entity::cached`). A frame drawn for the banner can reuse those views. The
+board's cache contains all its panes, so output in one terminal invalidates
+the board. Frames come on demand (vendor/PATCHES.md, patch 3), so the window
+draws only when something changes.
 
 On a variable-refresh monitor (G-SYNC, FreeSync) whose refresh follows the
 window's presents, frames on demand alone let the refresh fall to the panel's
@@ -504,7 +505,7 @@ the board, so the unpinned list can open across the board without changing
 the pane widths. The top-left pin stays in place. The frame expands or
 shrinks with its drop shadow in 150 ms, and the strip and list swap as soon
 as the frame can show the full controls. With reduced motion the frame is
-set straight to its destination and the working dots hold still. On
+set straight to its destination. Working dots are steady. On
 Windows the hover check also reads the window's pointer state, so leaving
 across the window edge collapses the list without a final mouse move.
 Older saves still supply the pin. The sidebar width follows the current
@@ -1594,7 +1595,11 @@ program has as they go; pastes keep their order. At most 256 entries wait
 (`[input dropped: too much typed while a paste waits]`). A clipboard that
 does not answer within 5 s (`CLIPBOARD_WAIT`) loses its paste, said in the
 pane (`[paste dropped: the clipboard did not answer in 5 s]`), and what
-waited behind it goes; its answer, if it comes later, is dropped.
+waited behind it goes; its answer, if it comes later, is dropped. A write
+redraws the terminal immediately if it clears a selection or an IME
+composition, or returns the viewport to the bottom. Otherwise the
+session's output drives the next draw. The terminal key context reserves
+Tab and Shift+Tab for the same PTY input path as the other terminal keys.
 
 - Keys (`keys.rs`): xterm's encoding, from its control-sequence reference: the
   modifier parameter on cursor, editing and function keys, SS3 under DECCKM,
@@ -2295,10 +2300,10 @@ child and the label draws over it. It keeps where it stands in its element
 state, keyed by the control's id, asks for a frame only while a change
 eases and redraws its view only when the hover or the press changes, so it
 handles no click and lets every event through, and an idle window still
-draws nothing; nothing loops. The shots set `reduce_motion` and catch each
-change at its end; the tests get none. (The working dot's pulse and the
-prompt's cursor blink of the mockup's table are not carried over: both
-would draw frames for as long as they last.)
+draws nothing. The crash report and incoming Docker questions appear
+immediately. A working chat uses a steady green dot, so its status alone
+requests no frames. The terminal and editor carets are steady too. The
+shots set `reduce_motion` and catch each change at its end.
 
 The kit (`kit/`) is the one place a face is painted. `paint.rs` holds the
 tokens: the control's height (22; 16 for a small one), the radius ladder,

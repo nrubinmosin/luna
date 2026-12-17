@@ -193,7 +193,7 @@ new chat in that folder on that target. **+ New chat** lets you
 environment. The pin beside it keeps the list
 open. Unpin it for a narrow strip of status dots, with a marker on the
 selected chat. Hover over the strip to open the list across the board,
-then move away to close it. Green dots pulse while a chat is working.
+then move away to close it. A steady green dot marks a working chat.
 Yellow means waiting for you, aqua means busy in the background, and a
 plain dot means resting.
 
@@ -388,6 +388,9 @@ displayed foreground even when it comes from the theme. Concealed text
 stays hidden. Block graphics and matching colors set explicitly for both
 foreground and background keep their colors.
 
+- **Tab:** Tab and Shift+Tab go to the CLI when its terminal has the keyboard,
+  including in the peek. To move through the pane controls, press Shift+F6
+  first, then use Tab or Shift+Tab.
 - **Copy:** select with the mouse (drag; a double-click takes a word, a
   triple-click a line). Ctrl+C over a selection copies it and clears it; with
   nothing selected it interrupts the CLI. Ctrl+Shift+C and Ctrl+Insert also

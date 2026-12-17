@@ -11,7 +11,7 @@ use crate::panels::{Prefs, cmd as panels_cmd};
 use crate::root::LunaWindow;
 use crate::state::{Peek, Status, WindowState};
 use crate::workspace::{self, Workspace};
-use gpui::{Context, Entity, Focusable, TestAppContext, VisualTestContext};
+use gpui::{AppContext, Context, Entity, Focusable, TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +40,10 @@ fn open_with(cx: &mut TestAppContext, kept: Value, core: Value, looks: Value) ->
 
 /// As `open_with`, the host also answering as `setup` has it.
 fn open_as(cx: &mut TestAppContext, kept: Value, core: Value, looks: Value, setup: impl FnOnce(&FakeHost)) -> W<'_> {
+    open_window_as(cx, kept, core, looks, setup, false)
+}
+
+fn open_window_as(cx: &mut TestAppContext, kept: Value, core: Value, looks: Value, setup: impl FnOnce(&FakeHost), wrap: bool) -> W<'_> {
     cx.executor().allow_parking();
     let host = FakeHost::new();
     host.answer(cmd::CORE_STATE, core);
@@ -53,14 +57,197 @@ fn open_as(cx: &mut TestAppContext, kept: Value, core: Value, looks: Value, setu
     let (mailbox, inbox) = mailbox();
     let models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
     let window_models = models.clone();
-    let (view, cx) = cx.add_window_view(move |window, cx| LunaWindow::new(window_models, window, cx));
+    let (view, cx) = if wrap {
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let luna = cx.new(|cx| LunaWindow::new(window_models, window, cx));
+            view = Some(luna.clone());
+            gpui_component::Root::new(luna, window, cx)
+        });
+        (view.unwrap(), cx)
+    } else {
+        cx.add_window_view(move |window, cx| LunaWindow::new(window_models, window, cx))
+    };
     cx.run_until_parked();
     W { host, mailbox, models, view, cx }
+}
+
+#[gpui::test]
+fn terminal_tab_reaches_the_pty_with_the_component_root(cx: &mut TestAppContext) {
+    let mut w = open_window_as(cx, demo::kept(&demo::chats_state(2, true)), up(), json!([]), |_| {}, true);
+    for id in ["c-parser", "c-codex"] {
+        w.focus(id);
+        assert_eq!(w.focused_terminal().as_deref(), Some(id));
+        w.keys("tab shift-tab ctrl-c");
+        assert_eq!(w.typed(id).concat(), "\t\x1b[Z\x03", "{id}");
+        assert_eq!(w.focused_terminal().as_deref(), Some(id));
+    }
+    for (key, bytes) in [("tab", "\t"), ("shift-tab", "\x1b[Z")] {
+        w.ws(|ws, cx| ws.show_chat("c-notes", cx));
+        assert!(w.peek_frame_focused());
+        let before = w.typed("c-notes").len();
+        w.keys(key);
+        assert_eq!(w.typed("c-notes")[before..].concat(), bytes);
+        assert_eq!(w.focused_terminal().as_deref(), Some("c-notes"));
+        w.keys("shift-escape");
+    }
+
+    let (guest, host) = attach_catalog(&mut w, &demo::chats_state(2, true), up());
+    for id in ["c-parser", "c-codex"] {
+        guest.workspace.update(w.cx, |ws, cx| ws.open_chat(id, cx));
+        w.cx.run_until_parked();
+        let place = crate::state::Place::new(&guest.host.binding().target, id);
+        let board = w.view.read_with(w.cx, |v, _| v.board.clone());
+        w.cx.update(|window, cx| board.update(cx, |board, cx| board.focus_chat(&place, window, cx)));
+        w.cx.run_until_parked();
+        assert_eq!(w.focused_terminal().as_deref(), Some(id));
+        w.keys("tab shift-tab ctrl-c");
+        let typed: String =
+            host.sends_of(cmd::WRITE_SESSION).iter().filter(|a| a["id"] == id).map(|a| a["data"].as_str().unwrap()).collect();
+        assert_eq!(typed, "\t\x1b[Z\x03", "environment {id}");
+        assert_eq!(w.focused_terminal().as_deref(), Some(id));
+    }
+}
+
+#[gpui::test]
+fn tab_moves_focus_outside_the_terminal_with_the_component_root(cx: &mut TestAppContext) {
+    let mut w = open_window_as(cx, demo::kept(&demo::chats_state(2, true)), up(), json!([]), |_| {}, true);
+    let check = |w: &mut W<'_>, at| {
+        let before = w.cx.update(|window, cx| window.focused(cx)).expect(at);
+        w.keys("tab");
+        let after = w.cx.update(|window, cx| window.focused(cx)).expect(at);
+        assert_ne!(before, after, "{at}");
+        assert!(w.focused_terminal().is_none(), "{at}");
+        w.keys("shift-tab");
+        assert_eq!(w.cx.update(|window, cx| window.focused(cx)), Some(before), "{at}");
+    };
+
+    w.focus("c-parser");
+    w.keys("shift-f6");
+    check(&mut w, "pane controls");
+    w.ws(|ws, cx| ws.show_chat("c-notes", cx));
+    assert!(w.peek_frame_focused());
+    w.keys("shift-f6");
+    assert!(!w.peek_frame_focused());
+    let board = w.view.read_with(w.cx, |v, _| v.board.clone());
+    assert!(w.cx.update(|window, cx| board.read(cx).peek_focus.contains_focused(window, cx)));
+    check(&mut w, "peek controls");
+    assert!(w.typed("c-notes").is_empty());
+    w.keys("shift-escape");
+    w.focus("c-parser");
+    w.keys("f6 tab");
+    check(&mut w, "chat list");
+    sidebar_keys(&mut w, "shift-f10 tab tab enter");
+    assert_eq!(*w.host.desktop.written.lock().unwrap(), ["0d6f1c2e-0000-4000-8000-000000000001"]);
+    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+    w.cx.run_until_parked();
+    w.keys("tab");
+    check(&mut w, "Settings");
+    w.keys("escape");
+    w.cx.update(|window, cx| assert!(crate::dialogs::drive("dialog", "new-chat", window, cx)));
+    w.cx.run_until_parked();
+    w.keys("tab");
+    check(&mut w, "New chat");
+    assert!(w.typed("c-parser").is_empty());
+}
+
+#[gpui::test]
+fn redraw_counts_with_four_panes(cx: &mut TestAppContext) {
+    redraw_counts(cx, 4);
+}
+
+#[gpui::test]
+fn redraw_counts_with_one_pane(cx: &mut TestAppContext) {
+    redraw_counts(cx, 1);
+}
+
+fn redraw_counts(cx: &mut TestAppContext, panes: usize) {
+    let mut w = open_window_as(cx, demo::kept(&demo::chats_state(panes, true)), up(), json!([]), |_| {}, true);
+    w.focus("c-parser");
+    // Measure after the first key transfers focus styling from mouse to keyboard.
+    w.keys("x");
+    let terminals: Vec<_> = w.cx.update(|_, cx| {
+        let board = w.view.read(cx).board.read(cx);
+        (0..panes).map(|n| board.terminal_in(n, cx).unwrap()).collect()
+    });
+    let counts = |w: &mut W<'_>| {
+        w.view.read_with(w.cx, |v, cx| {
+            let mut draws = vec![
+                v.title_bar.read(cx).controls.painted.get(),
+                v.title_bar.read(cx).renders,
+                v.banner.read(cx).renders,
+                v.sidebar.read(cx).renders,
+                v.board.read(cx).renders,
+                v.status_bar.read(cx).renders,
+            ];
+            draws.extend(terminals.iter().map(|term| term.read(cx).renders));
+            draws
+        })
+    };
+    let measure = |w: &mut W<'_>, guest| {
+        for (working, typing) in [(false, false), (true, false), (false, true), (true, true)] {
+            let rows = if working { json!([{ "id": "c-parser", "meta": { "status": "busy" } }]) } else { json!([]) };
+            w.host.answer(cmd::SESSIONS_META, rows);
+            w.tick();
+            assert_eq!(w.state().find("c-parser").unwrap().status == Status::Working, working);
+            w.keys("x");
+            let before = counts(w);
+            let mut requests = 0;
+            let mut keys = 0;
+            for frame in 0..165 {
+                if typing && frame % 16 == 0 {
+                    let before_key = counts(w)[0];
+                    w.keys("x");
+                    keys += counts(w)[0] - before_key;
+                    assert!(w.host.output("c-parser", b"x"));
+                    terminals[0].read_with(w.cx, |p, _| p.parser().settle());
+                    w.cx.run_until_parked();
+                }
+                requests += w.cx.update(|window, cx| window.simulate_next_frame(cx));
+                w.cx.run_until_parked();
+            }
+            let after = counts(w);
+            let draws: Vec<_> = after.iter().zip(before).map(|(after, before)| after - before).collect();
+            eprintln!(
+                "panes={panes} guest={guest} working={working} typing={typing} requests={requests} key_frames={keys} draws={draws:?}"
+            );
+            assert_eq!(requests, 0, "a stable scene should never ask for the next refresh");
+            assert_eq!(keys, 0, "a key with no local change should draw nothing");
+            assert_eq!(draws[0], if typing { 11 } else { 0 }, "one draw per PTY echo");
+            assert_eq!((draws[1], draws[3], draws[5]), (0, 0, 0), "title, sidebar and status stay cached");
+            assert_eq!(draws[6], draws[0], "the active terminal draws its echo");
+        }
+    };
+    for guest in [false, true] {
+        if guest {
+            let _ = attach_catalog(&mut w, &demo::chats_state(1, true), up());
+            w.focus("c-parser");
+        }
+        if panes == 1 && !guest {
+            crate::motion::with_motion(|| {
+                w.cx.update(|_, cx| assert!(!crate::motion::still(cx)));
+                measure(&mut w, guest);
+            });
+        } else {
+            measure(&mut w, guest);
+        }
+    }
 }
 
 /// The fixture's chats kept, on board I in `layout`.
 fn chats(cx: &mut TestAppContext, layout: usize) -> W<'_> {
     open(cx, demo::kept(&demo::chats_state(layout, true)))
+}
+
+fn sidebar_keys(w: &mut W<'_>, keys: &str) {
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke};
+    let os = w.cx.update(|_, cx| cx.platform_info().os);
+    for key in keys.split_whitespace() {
+        let keystroke = Keystroke::parse_with_os(key, os).unwrap();
+        w.cx.simulate_event(KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+        w.cx.simulate_event(KeyUpEvent { keystroke });
+        w.cx.run_until_parked();
+    }
 }
 
 impl W<'_> {
@@ -318,6 +505,7 @@ fn attach_catalog(w: &mut W<'_>, catalog: &WindowState, core: Value) -> (Models,
     guest.answer(cmd::LIST_ACCOUNTS, demo::accounts());
     guest.answer(cmd::SESSIONS_META, json!([]));
     guest.answer(cmd::ENSURE_CLAUDE_SESSION, demo::attached("", 1));
+    guest.answer(cmd::ENSURE_CODEX_SESSION, demo::attached("", 1));
     assert!(w.mailbox.attachment(1, "guest".into(), guest.clone()));
     w.cx.run_until_parked();
     (w.cx.update(|_, cx| crate::target_models(&target, cx).unwrap()), guest)
@@ -2962,17 +3150,6 @@ mod clicks {
             sidebar_keys(&mut w, &format!("{key} enter"));
             assert!(w.cx.debug_bounds("sidebar-menu").is_none());
             assert_eq!(w.host.desktop.written.lock().unwrap().pop().as_deref(), Some(session));
-        }
-    }
-
-    fn sidebar_keys(w: &mut W<'_>, keys: &str) {
-        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke};
-        let os = w.cx.update(|_, cx| cx.platform_info().os);
-        for key in keys.split_whitespace() {
-            let keystroke = Keystroke::parse_with_os(key, os).unwrap();
-            w.cx.simulate_event(KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
-            w.cx.simulate_event(KeyUpEvent { keystroke });
-            w.cx.run_until_parked();
         }
     }
 

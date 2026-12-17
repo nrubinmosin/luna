@@ -8,6 +8,24 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-17
+
+Tab and Shift+Tab work in the terminal again: accept a Claude Code suggestion,
+switch its mode, or queue a message in Codex. Luna also uses much less CPU
+while chats are working.
+
+### Fixed
+
+- Tab and Shift+Tab reach Claude Code and Codex when the terminal has the
+  keyboard, including on the first key in the peek.
+- Shift+F6 takes you to Close from an Accounts sign-in terminal.
+- Working chats show a steady green dot and no longer redraw the window
+  continuously just to animate that dot.
+- Typing and paging through terminal scrollback skip redraws when the screen
+  stays the same.
+- The Update panel opens without motion when Luna needs a choice about unsaved
+  changes.
+
 ## [0.28.0] - 2026-12-16
 
 Docker environments arrive: run Claude Code and Codex chats inside Linux
@@ -2602,7 +2620,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.28.1...HEAD
+[0.28.1]: https://github.com/nrubinmosin/luna/compare/v0.28.0...v0.28.1
 [0.28.0]: https://github.com/nrubinmosin/luna/compare/v0.27.1...v0.28.0
 [0.27.1]: https://github.com/nrubinmosin/luna/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/nrubinmosin/luna/compare/v0.26.2...v0.27.0
