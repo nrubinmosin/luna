@@ -237,6 +237,7 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
     // exits, and leave the row retryable on I/O error.
     clear_workspace(&store.root, &request.id).map_err(|why| format!("The host chat list could not be deleted: {why}"))?;
     store.remove()?;
+    crate::library::exchange::target_removed();
     Ok((!retained.is_empty()).then(|| {
         format!(
             "{} Luna left these Docker resources in place: {}. The data volume may contain sign-ins.",

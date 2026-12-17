@@ -434,6 +434,22 @@ impl Dir {
         }
     }
 
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn remove_empty_child(&self, name: &str, id: &str) -> io::Result<()> {
+        one_name(name)?;
+        let opened = sys::child_dir(&self.file, name, false, true)?;
+        sys::plain_dir(&opened)?;
+        if sys::id(&opened)? != id || sys::device(&self.file)? != sys::device(&opened)? {
+            return Err(not_plain(name));
+        }
+        sys::remove_empty_dir(&self.file, &opened, name)
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self { file: self.file.try_clone()? })
+    }
+
     /// The folder `name` in this one and everything in it, removed as it is
     /// held: opened as itself (a link or any other reparse point there
     /// refused), held to `id` where one is given before anything goes, on
@@ -914,6 +930,11 @@ mod sys {
     pub fn remove_tree(_parent: &File, dir: File, _name: &str, top: u64) -> io::Result<()> {
         empty(&dir, top)?;
         delete(&dir)
+    }
+
+    #[cfg(test)]
+    pub fn remove_empty_dir(_parent: &File, dir: &File, _name: &str) -> io::Result<()> {
+        delete(dir)
     }
 
     fn empty(dir: &File, top: u64) -> io::Result<()> {
@@ -1411,6 +1432,16 @@ mod sys {
             return Err(io::Error::other(format!("{} was replaced while it was removed; its contents went", shown(&name))));
         }
         // SAFETY: the held folder's descriptor and a NUL-terminated name.
+        last(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }, ())
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub fn remove_empty_dir(parent: &File, dir: &File, name: &str) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        check_mount(parent, dir, name)?;
+        check_dir_entry(parent, dir, name)?;
+        let name = c(name)?;
+        // SAFETY: parent is held and name is NUL-terminated. AT_REMOVEDIR cannot remove files or a nonempty directory.
         last(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }, ())
     }
 }

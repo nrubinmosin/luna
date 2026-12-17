@@ -396,7 +396,7 @@ const DISABLED: &str = "Docker environments are unavailable in this build";
 
 fn dispatch_with(available: impl FnOnce() -> bool, generation: u64, name: &str, args: Value) -> Option<Result<Value, String>> {
     let (_, command) = COMMANDS.iter().find(|(command, _)| *command == name)?;
-    Some(if available() { command(generation, args) } else { Err(DISABLED.into()) })
+    Some(if matches!(name, "library_inbox" | "library_review") || available() { command(generation, args) } else { Err(DISABLED.into()) })
 }
 
 #[test]
@@ -562,18 +562,18 @@ fn lifecycle_rejects_stale_requests_and_unexpected_arguments() {
 }
 
 #[test]
-fn keyless_environment_dispatch_refuses_every_command_before_admission() {
+fn keyless_environment_dispatch_allows_only_library_review() {
+    let link = corelink::test_link::TestLink::new();
+    link.state(None);
     // Neither malformed arguments nor a stale generation can reach the
     // handlers. Listing would otherwise try the registry or platform probe.
-    for (name, _) in COMMANDS {
+    for (name, _) in COMMANDS.iter().filter(|(name, _)| !matches!(*name, "library_inbox" | "library_review")) {
         assert_eq!(dispatch_with(|| false, u64::MAX, name, Value::Null), Some(Err(DISABLED.into())), "{name}");
     }
     let id = "a".repeat(32);
     let digest = format!("sha256:{}", "b".repeat(64));
     let generation = 0;
     for (name, args) in [
-        ("library_inbox", json!({})),
-        ("library_review", json!({"id":"row","view":"shown","accept":true})),
         ("environment_list", json!({"checkUpdates":true})),
         ("environment_create", json!({"name":"work"})),
         ("environment_attach", json!({"id":id,"expectedRevision":generation})),
@@ -588,6 +588,13 @@ fn keyless_environment_dispatch_refuses_every_command_before_admission() {
         ("environment_update_progress", json!({"id":id,"expectedRevision":generation})),
     ] {
         assert_eq!(dispatch_with(|| false, generation, name, args), Some(Err(DISABLED.into())), "{name}");
+    }
+    for (name, args) in [
+        ("library_inbox", json!({})),
+        ("library_inbox", json!({"id":"row","view":"shown","page":0})),
+        ("library_review", json!({"id":"row","view":"shown","accept":true})),
+    ] {
+        assert_eq!(dispatch_with(|| false, generation, name, args), Some(Err("the core is not running".into())), "{name}");
     }
 }
 
