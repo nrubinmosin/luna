@@ -15,6 +15,8 @@ struct Edit {
     target: String,
     item: String,
     #[serde(default)]
+    key: String,
+    #[serde(default)]
     diff: String,
     #[serde(default)]
     load: bool,
@@ -30,12 +32,14 @@ struct Edit {
     request: Option<String>,
     #[serde(default)]
     session: Option<String>,
+    #[serde(default, rename = "reportedSession")]
+    reported_session: bool,
     #[serde(default)]
     why: Option<String>,
     #[serde(default)]
     authors: Vec<Author>,
     #[serde(default, rename = "moreAuthors")]
-    more_authors: bool,
+    more_authors: usize,
     #[serde(default, rename = "directEdits")]
     direct_edits: bool,
     #[serde(default)]
@@ -47,6 +51,10 @@ struct Edit {
 }
 
 impl Edit {
+    fn identity(&self) -> (String, String) {
+        (self.target.clone(), if self.key.is_empty() { self.item.clone() } else { self.key.clone() })
+    }
+
     fn confirmed(&self) -> bool {
         !self.load && self.binary.iter().all(|file| self.checked.contains(file))
     }
@@ -81,7 +89,7 @@ pub(super) struct Inbox {
     pub(super) open: bool,
     rows: Vec<Edit>,
     selected: Option<usize>,
-    replaced: bool,
+    replaced: Option<(String, String)>,
     epoch: u64,
     busy: bool,
     error: Option<String>,
@@ -112,19 +120,40 @@ impl Inbox {
             && let Some(index) = self.rows.iter().position(|r| r.id == shown.id && r.view == shown.view)
         {
             self.selected = Some(index);
-            self.replaced = false;
+            self.replaced = None;
         }
+    }
+
+    fn invalidate(&mut self) {
+        if let Some(row) = self.current() {
+            self.replaced = Some(row.identity());
+            self.selected = None;
+        }
+    }
+
+    fn next_row(&self) -> Option<&Edit> {
+        if let Some(index) = self.selected {
+            return self.rows.get(index + 1);
+        }
+        self.replaced.as_ref().and_then(|identity| self.rows.iter().find(|row| row.identity() == *identity)).or(self.rows.first())
     }
 
     fn show(&mut self, mut rows: Vec<Edit>) {
         let order: std::collections::BTreeMap<_, _> = self.rows.iter().enumerate().map(|(i, r)| (&r.id, i)).collect();
         rows.sort_by_key(|r| order.get(&r.id).copied().unwrap_or(usize::MAX));
         let selected = self.current().and_then(|r| rows.iter().position(|next| next.id == r.id && next.view == r.view));
-        self.replaced |= self.selected.is_some() && selected.is_none();
+        if selected.is_none() {
+            self.invalidate();
+        }
+        if rows.is_empty() {
+            self.replaced = None;
+        }
         self.selected = selected;
         for next in &mut rows {
             if let Some(old) = self.rows.iter().find(|r| !r.load && r.id == next.id && r.view == next.view) {
+                let request = next.request.take();
                 *next = old.clone();
+                next.request = request;
             }
         }
         self.rows = rows;
@@ -141,7 +170,7 @@ impl LibraryPanel {
         self.show_overview = false;
         self.show_problems = false;
         if !self.inbox.open
-            && !self.inbox.replaced
+            && self.inbox.replaced.is_none()
             && let Some(row) = self.inbox.rows.first().cloned()
         {
             self.inbox.select(&row);
@@ -198,12 +227,11 @@ impl LibraryPanel {
                     }
                     Err(e) => {
                         if cmd == cmd::LIBRARY_REVIEW && e.starts_with("The Library changed.") {
-                            v.inbox.selected = None;
-                            v.inbox.replaced = true;
+                            v.inbox.invalidate();
                             v.refresh_incoming(cx);
                         } else {
                             v.inbox.error = Some(e);
-                            v.inbox.replaced |= v.inbox.selected.take().is_some();
+                            v.inbox.invalidate();
                             v.inbox.rows.clear();
                         }
                     }
@@ -242,8 +270,7 @@ impl LibraryPanel {
                 match result.ok().and_then(|mut rows| rows.pop()) {
                     Some(next) if next.id == row.id && next.view == row.view && next.page == page && !next.load => *row = next,
                     _ => {
-                        v.inbox.selected = None;
-                        v.inbox.replaced = true;
+                        v.inbox.invalidate();
                         v.refresh_incoming(cx);
                     }
                 }
@@ -292,7 +319,7 @@ impl LibraryPanel {
         let n = self.inbox.rows.len();
         let index = self.inbox.selected;
         let previous = index.and_then(|i| i.checked_sub(1)).and_then(|i| self.inbox.rows.get(i)).cloned();
-        let next = self.inbox.rows.get(index.map_or(0, |i| i + 1)).cloned();
+        let next = self.inbox.next_row().cloned();
         let header = div()
             .flex()
             .items_center()
@@ -335,16 +362,24 @@ impl LibraryPanel {
                     .flex_col()
                     .gap(u(4.))
                     .child(div().font_weight(FontWeight::BOLD).child(format!("{}   /   {}", edit.target, wrap(&edit.item))))
-                    .children(edit.request.as_ref().map(|request| ui::note(p, format!("Session {request}"))))
-                    .children(edit.session.as_ref().map(|session| {
-                        ui::note(p, wrap(&format!("Session {session} • Untrusted reason — {}", edit.why.as_deref().unwrap_or_default())))
+                    .children(edit.request.as_ref().map(|request| {
+                        let label = if request == "Review requested" { request.clone() } else { format!("Session {request}") };
+                        ui::note(p, label)
                     }))
-                    .children(
-                        edit.authors
-                            .iter()
-                            .map(|author| ui::note(p, wrap(&format!("Session {} • Untrusted reason — {}", author.session, author.why)))),
-                    )
-                    .when(edit.more_authors, |d| d.child(ui::note(p, "and more")))
+                    .children(edit.session.as_ref().map(|session| {
+                        let source = if edit.reported_session { format!(" (reported by {})", edit.target) } else { String::new() };
+                        ui::note(
+                            p,
+                            wrap(&format!("Session {session}{source} • Untrusted reason — {}", edit.why.as_deref().unwrap_or_default())),
+                        )
+                    }))
+                    .children(edit.authors.iter().map(|author| {
+                        ui::note(
+                            p,
+                            wrap(&format!("Session {} (reported by {}) • Untrusted reason — {}", author.session, edit.target, author.why)),
+                        )
+                    }))
+                    .when(edit.more_authors > 0, |d| d.child(ui::note(p, format!("and more ({})", edit.more_authors))))
                     .when(edit.direct_edits, |d| d.child(ui::note(p, "and direct file edits")))
                     .when(edit.conflict && !edit.excluded, |d| {
                         d.child(ui::alert(p, Tone::Attention, "Conflict. Accept replaces the newer copy on This PC."))
@@ -419,7 +454,7 @@ impl LibraryPanel {
                         accept,
                     )),
             );
-        } else if self.inbox.replaced {
+        } else if self.inbox.replaced.is_some() {
             content = content.child(ui::alert(p, Tone::Attention, "This edit was replaced. Open the new version to review it."));
             footer = Some(
                 div()
@@ -490,7 +525,7 @@ mod tests {
             inbox.select(&chosen);
             assert!(inbox.can_decide(&chosen, true) && inbox.can_decide(&chosen, false));
             inbox.show(vec![replacement.clone(), row("other", "v1")]);
-            assert!(inbox.current().is_none() && inbox.replaced);
+            assert!(inbox.current().is_none() && inbox.replaced.is_some());
             for accept in [false, true] {
                 assert!(!inbox.can_decide(&chosen, accept));
                 assert!(!inbox.can_decide(&replacement, accept));
@@ -513,6 +548,42 @@ mod tests {
         inbox.show(vec![requested, b.clone(), a]);
         assert_eq!(inbox.rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["a", "b", "new"]);
         assert!(inbox.can_decide(&b, true));
+    }
+
+    #[test]
+    fn review_reopens_the_replaced_item_and_clears_the_empty_state() {
+        let other = row("other", "v1");
+        let chosen = row("chosen", "v1");
+        let mut inbox = Inbox { open: true, ..Default::default() };
+        inbox.show(vec![other.clone(), chosen.clone()]);
+        inbox.select(&chosen);
+        let mut replacement = row("replacement", "v2");
+        replacement.item.clone_from(&chosen.item);
+        inbox.show(vec![replacement.clone(), other]);
+        assert!(inbox.current().is_none());
+        assert_eq!(inbox.next_row().unwrap().id, replacement.id);
+        inbox.select(&replacement);
+        inbox.show(vec![]);
+        assert!(inbox.current().is_none() && inbox.next_row().is_none() && inbox.replaced.is_none());
+    }
+
+    #[test]
+    fn review_keeps_its_page_when_a_request_appears_and_expires() {
+        let mut shown = row("chosen", "v1");
+        shown.page = 2;
+        let mut inbox = Inbox { open: true, ..Default::default() };
+        inbox.show(vec![shown.clone()]);
+        inbox.select(&shown);
+        let mut refreshed = row("chosen", "v1");
+        refreshed.load = true;
+        refreshed.request = Some("Review requested".into());
+        inbox.show(vec![refreshed.clone()]);
+        assert_eq!(inbox.current().unwrap().page, 2);
+        assert_eq!(inbox.current().unwrap().request.as_deref(), Some("Review requested"));
+        refreshed.request = None;
+        inbox.show(vec![refreshed]);
+        assert!(inbox.current().unwrap().request.is_none());
+        assert!(inbox.can_decide(&shown, true));
     }
     #[test]
     fn excluded_review_cannot_be_accepted() {

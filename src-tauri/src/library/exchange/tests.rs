@@ -331,7 +331,7 @@ fn guest_review_keeps_each_author_and_direct_edits() {
     let reply = rows(&queue, &vault, &pc);
     assert_eq!(reply[0]["authors"].as_array().unwrap().len(), REASONS_PER_ITEM);
     assert_eq!(reply[0]["authors"][0]["why"], "Reason 0");
-    assert_eq!(reply[0]["moreAuthors"], true);
+    assert_eq!(reply[0]["moreAuthors"], 1);
     assert_eq!(reply[0]["directEdits"], true);
 }
 
@@ -401,6 +401,163 @@ fn hostile_guest_cannot_exhaust_the_inbox_or_attach_reasons_to_unloaded_rows() {
         .iter()
         .skip(1)
         .all(|row| row["load"] == true && row.get("authors").is_none() && row.get("why").is_none()));
+}
+
+#[test]
+fn rejection_and_later_delivery_patch_the_existing_guest_skill() {
+    let pc = fixture("patch-reject-pc");
+    let guest = fixture("patch-reject-guest");
+    let key = "skills/demo";
+    pc.skill("demo", "first");
+    fs::write(pc.dirs.root.join(key).join("script"), "first script").unwrap();
+    let before = snapshot(&pc);
+    deliver(&guest, before.clone(), vec![]);
+    let local = guest.dirs.root.join(key);
+    fs::create_dir(local.join(".git")).unwrap();
+    fs::write(local.join(".git/config"), "metadata").unwrap();
+    fs::create_dir(local.join("empty")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(local.join("script"), fs::Permissions::from_mode(0o751)).unwrap();
+    }
+    guest::propose(&guest.dirs, write(key, Some(&before.hashes[key]), "script", "proposed"), author()).unwrap();
+    let mut q = Queue::default();
+    let v = Vault::open(&pc.dirs).unwrap();
+    let id = stage(&mut q, &v, guest_save(&guest));
+    let view = rows(&q, &v, &pc)[0]["view"].as_str().unwrap().to_owned();
+    assert!(!q.decide(&pc.dirs, &v, &id, &view, false).unwrap());
+    assert!(deliver(&guest, before, q.acks["target"].values().cloned().collect()).is_none());
+    assert_eq!(fs::read_to_string(local.join("script")).unwrap(), "first script");
+    assert_eq!(fs::read_to_string(local.join(".git/config")).unwrap(), "metadata");
+    fs::write(pc.dirs.root.join(key).join("script"), "later delivery").unwrap();
+    assert!(deliver(&guest, snapshot(&pc), vec![]).is_none());
+    assert_eq!(fs::read_to_string(local.join("script")).unwrap(), "later delivery");
+    assert_eq!(fs::read_to_string(local.join(".git/config")).unwrap(), "metadata");
+    assert!(local.join("empty").is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(local.join("script")).unwrap().permissions().mode() & 0o777, 0o751);
+    }
+}
+
+#[test]
+fn full_inbox_commits_withdrawals_before_refusing_growth() {
+    let pc = fixture("full-withdraw");
+    let key = "instructions/demo.md";
+    pc.instructions("demo", "base");
+    let current = snapshot(&pc);
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let id = stage(&mut q, &v, write(key, Some(&current.hashes[key]), "demo.md", "staged").edit(&current, author()).unwrap());
+    let decided = stage(&mut q, &v, write("skills/decided", None, "SKILL.md", "another").edit(&current, author()).unwrap());
+    let shown = rows(&q, &v, &pc);
+    let view = |id: &str| shown.as_array().unwrap().iter().find(|row| row["id"] == id).unwrap()["view"].as_str().unwrap();
+    for i in 0..MAX_ITEMS * 4 - 4 {
+        q.acks.entry("target".into()).or_default().insert(format!("{i:064x}"), Ack { id: format!("{i:032x}"), submitted: "".into() });
+    }
+    let restore = write(key, Some(&current.hashes[key]), "demo.md", "base").edit(&current, author()).unwrap();
+    let overflow = write("skills/overflow", None, "SKILL.md", "would not fit").edit(&current, author()).unwrap();
+    let remaining = q.withdraw_first(&v, "target", "work", vec![overflow, restore]).unwrap();
+    assert!(q.stage(&v, "target", "work", remaining.into_iter().next().unwrap(), 1).is_err());
+    let mut q = Queue::load(&v).unwrap();
+    assert!(q.decide(&pc.dirs, &v, &id, view(&id), true).is_err());
+    assert!(!q.decide(&pc.dirs, &v, &decided, view(&decided), false).unwrap());
+    assert!(q.pending.is_empty());
+}
+
+#[test]
+fn guest_case_patch_prunes_only_empty_directories_and_refuses_type_changes() {
+    let g = fixture("case-patch");
+    let key = "skills/demo";
+    g.skill("demo", "content");
+    let path = g.dirs.root.join(key);
+    fs::create_dir_all(path.join("Data/sub")).unwrap();
+    fs::write(path.join("Data/sub/x"), "x").unwrap();
+    fs::create_dir(path.join("Data/.git")).unwrap();
+    let base = snapshot(&g).hashes[key].clone();
+    let rename = || {
+        tools::Change::parse(&json!({"key":key,"base":base,"action":"write","files":[
+            {"path":"Data/sub/x","text":null},{"path":"data/sub/x","text":"x"}
+        ]}))
+        .unwrap()
+    };
+    assert!(guest::propose(&g.dirs, rename(), author()).unwrap_err().to_string().contains("old Library path spelling"));
+    assert_eq!(fs::read_to_string(path.join("Data/sub/x")).unwrap(), "x");
+    fs::remove_dir(path.join("Data/.git")).unwrap();
+    let folder_to_file = tools::Change::parse(&json!({"key":key,"base":base,"action":"write","files":[
+        {"path":"Data/sub/x","text":null},{"path":"Data","text":"file"}
+    ]}))
+    .unwrap();
+    assert!(guest::propose(&g.dirs, folder_to_file, author()).unwrap_err().to_string().contains("folder into a file"));
+    guest::propose(&g.dirs, rename(), author()).unwrap();
+    assert!(snapshot(&g).items[key].0.contains_key("data/sub/x"));
+    fs::create_dir(path.join(".git")).unwrap();
+    let base = snapshot(&g).hashes[key].clone();
+    let delete = tools::Change::parse(&json!({"key":key,"base":base,"action":"delete"})).unwrap();
+    guest::propose(&g.dirs, delete, author()).unwrap();
+    assert!(!path.join("data").exists());
+    assert!(guest::propose(&g.dirs, write("skills/Demo", None, "SKILL.md", "new"), author())
+        .unwrap_err()
+        .to_string()
+        .contains("old Library item spelling"));
+    fs::remove_dir(path.join(".git")).unwrap();
+    fs::remove_dir(&path).unwrap();
+    guest::propose(&g.dirs, write("skills/Demo", None, "SKILL.md", "new"), author()).unwrap();
+    let clean = snapshot(&g);
+    let delete = tools::Change::parse(&json!({"key":"skills/Demo","base":clean.hashes["skills/Demo"],"action":"delete"})).unwrap();
+    guest::propose(&g.dirs, delete, author()).unwrap();
+    assert!(!g.dirs.skills().join("Demo").exists());
+    guest::propose(&g.dirs, write("skills/DEMO", None, "SKILL.md", "new spelling"), author()).unwrap();
+    assert!(snapshot(&g).items.contains_key("skills/DEMO"));
+}
+
+#[test]
+fn pending_blob_quota_is_per_target_and_removal_prunes_staging() {
+    let pc = fixture("blob-cap");
+    let current = snapshot(&pc);
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let large = "x".repeat(900_000);
+    let edit = |i| write(&format!("skills/item-{i}"), None, "SKILL.md", &format!("{i} {large}")).edit(&current, author()).unwrap();
+    let mut first = None;
+    for i in 0..13 {
+        let mut edit = edit(i);
+        edit.op.proposal = None;
+        let digest = edit.op.submitted.clone();
+        let id = stage(&mut q, &v, edit);
+        first.get_or_insert((id, digest));
+    }
+    let mut overflow = edit(13);
+    overflow.op.proposal = None;
+    assert!(q.stage(&v, "target", "work", overflow.clone(), 1).unwrap_err().to_string().contains("16 MiB"));
+    q.stage(&v, "other", "Other", overflow.clone(), 1).unwrap();
+    let (id, digest) = first.unwrap();
+    q.resolve(&v, &id).unwrap();
+    q.commit(&v).unwrap();
+    let storage = pc.dirs.data.join("library-conflicts");
+    assert!(!storage.join(format!("pending-{digest}.json")).exists());
+    assert!(storage.join(format!("{digest}.json")).exists());
+    stage(&mut q, &v, overflow);
+}
+
+#[test]
+fn removed_environment_releases_acknowledgments_and_layout_but_keeps_review() {
+    let pc = fixture("retired-target");
+    let current = snapshot(&pc);
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let id = stage(&mut q, &v, write("skills/first", None, "SKILL.md", "text").edit(&current, author()).unwrap());
+    q.resolve(&v, &id).unwrap();
+    let pending = stage(&mut q, &v, write("skills/second", None, "SKILL.md", "text").edit(&current, author()).unwrap());
+    q.layouts.insert(
+        "target".into(),
+        Layout { name: "work".into(), inventory: Inventory { token: "x".into(), items: vec![], replacement: false }, approved: false },
+    );
+    q.forget_removed(&BTreeSet::from(["other".into()]));
+    assert!(!q.resolved.contains_key(&id) && q.acks.is_empty() && q.layouts.is_empty());
+    assert!(q.pending.contains_key(&pending));
 }
 
 #[test]
@@ -502,10 +659,11 @@ fn tool_request_never_applies_and_expires_without_a_decision_even_if_the_window_
     assert!(!q.expire(100 + TTL - 1));
     assert!(q.expire(100 + TTL));
     assert!(q.pending[&id].prompt.is_none());
+    assert_eq!(rows(&q, &v, &pc)[0]["view"], shown[0]["view"]);
     q.ask("other", &id, true, 100 + TTL).unwrap();
-    assert!(q.decide(&pc.dirs, &v, &id, shown[0]["view"].as_str().unwrap(), true).is_err());
-    assert_eq!(read(&pc), "trusted");
-    assert!(q.acks.is_empty());
+    assert_eq!(rows(&q, &v, &pc)[0]["view"], shown[0]["view"]);
+    assert!(q.decide(&pc.dirs, &v, &id, shown[0]["view"].as_str().unwrap(), true).unwrap());
+    assert_eq!(read(&pc), "operator already agreed");
 }
 
 #[test]
@@ -784,6 +942,9 @@ fn full_target_defers_new_work_without_forgetting_a_decision() {
     assert!(q.pending.is_empty());
     assert_eq!(q.acks["target"][&id], ack);
     q.acknowledged("target", &[ack]);
+    assert!(q.stage(&v, "target", "work", next.clone(), 1).is_err());
+    let another = q.acks["target"].values().next().unwrap().clone();
+    q.acknowledged("target", &[another]);
     stage(&mut q, &v, next);
 }
 

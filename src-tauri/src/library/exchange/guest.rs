@@ -147,6 +147,10 @@ impl Journal {
         if let Some(install) = vault.get::<Option<Installing>>(INSTALL)? {
             if install.before == before {
                 for (key, next) in install.next {
+                    if next.is_empty() && local.excluded(&key) && empty_skill(&root, &key)? {
+                        local.skipped.remove(&key);
+                        self.preserved.insert(key.clone());
+                    }
                     if !local.excluded(&key) && digest(local.items.get(&key)) == next {
                         self.pending.remove(&key);
                         if next.is_empty() {
@@ -183,6 +187,7 @@ impl Journal {
         let mut wanted = local.items.clone();
         let mut removals = BTreeMap::new();
         let mut additions = BTreeMap::new();
+        let mut moves = Vec::new();
         for key in keys {
             let at = here.get(&key).unwrap_or(&key);
             let dest = incoming.get(&key).unwrap_or(&key);
@@ -214,11 +219,16 @@ impl Journal {
             if !equal {
                 if there.is_some() && (at != dest || next.is_none()) {
                     wanted.remove(at);
-                    removals.insert(at.clone(), digest(there));
                 }
                 if let Some(value) = next {
                     wanted.insert(dest.clone(), value.clone());
-                    additions.insert(dest.clone(), if at == dest { digest(there) } else { String::new() });
+                    if let Some(old) = there.filter(|_| at != dest) {
+                        moves.push((at.clone(), dest.clone(), old, value));
+                    } else {
+                        additions.insert(dest.clone(), (there, value));
+                    }
+                } else if let Some(old) = there {
+                    removals.insert(at.clone(), old);
                 }
             }
             self.pending.remove(&key);
@@ -234,18 +244,31 @@ impl Journal {
             // The combined inventory may contain both a full batch of
             // local edits and the incoming items. Validate each snapshot
             // independently, never use the union as a wire budget.
-            if !removals.is_empty() || !additions.is_empty() {
-                let next = removals.keys().chain(additions.keys()).map(|key| (key.clone(), digest(expected.items.get(key)))).collect();
+            if !removals.is_empty() || !additions.is_empty() || !moves.is_empty() {
+                let next = removals
+                    .keys()
+                    .chain(additions.keys())
+                    .chain(moves.iter().flat_map(|(from, to, _, _)| [from, to]))
+                    .map(|key| (key.clone(), digest(expected.items.get(key))))
+                    .collect();
                 vault.put(INSTALL, &Installing { before, next })?;
                 for (key, old) in removals {
-                    replace(dirs, &root, vault, &key, None, &old, None)?;
-                }
-                for (key, old) in additions {
-                    if self.preserved.contains(&key) && old.is_empty() && empty_skill(&root, &key)? {
-                        patch_item(dirs, &root, &key, None, host.items.get(&key), true)?;
-                    } else {
-                        replace(dirs, &root, vault, &key, None, &old, host.items.get(&key))?;
+                    vault.archive(Some(old))?;
+                    patch_item(dirs, &root, &key, Some(old), None, false, || Ok(()))?;
+                    if empty_skill(&root, &key)? {
+                        self.preserved.insert(key);
                     }
+                }
+                for (from, to, old, new) in moves {
+                    vault.archive(Some(old))?;
+                    vault.archive(Some(new))?;
+                    move_item(dirs, &root, &from, &to, old, new)?;
+                }
+                for (key, (old, new)) in additions {
+                    vault.archive(old)?;
+                    vault.archive(Some(new))?;
+                    patch_item(dirs, &root, &key, old, Some(new), self.preserved.contains(&key), || Ok(()))?;
+                    self.preserved.remove(&key);
                 }
                 let mut after = source(dirs)?.1;
                 self.unexclude_deleted(&root, &mut after);
@@ -263,7 +286,8 @@ impl Journal {
         let mut edits = Vec::new();
         let mut size = 0;
         let mut destinations = BTreeSet::new();
-        for op in self.pending.values().filter(|op| !known.contains(&op.id)).take(PAGE) {
+        let unseen = || self.pending.values().filter(|op| !known.contains(&op.id));
+        for op in unseen().filter(|op| op.reverted()).chain(unseen().filter(|op| !op.reverted())).take(PAGE) {
             if !destinations.insert(&op.key) {
                 return Err(INVALID.into());
             }
@@ -338,11 +362,27 @@ pub(super) fn propose(dirs: &Dirs, change: tools::Change, proposal: Proposal) ->
         journal.preserved.insert(key.clone());
     }
     let reverted = base == edit.op.submitted && (!journal.source.is_empty() || edit.bytes.is_none());
-    vault.archive(local.items.get(key))?;
-    vault.put(JOURNAL, &journal)?;
-    patch_item(dirs, &root, key, local.items.get(key), edit.bytes.as_ref(), shell)
-        .map_err(|error| format!("The Library patch failed. The next scan will report any files that changed. {error}"))?;
-    Ok((leaves_directory, reverted))
+    let mut started = false;
+    patch_item(dirs, &root, key, local.items.get(key), edit.bytes.as_ref(), shell, || {
+        vault.archive(local.items.get(key))?;
+        vault.put(JOURNAL, &journal)?;
+        started = true;
+        Ok(())
+    })
+    .map_err(|error| {
+        if started {
+            format!("The Library patch failed. The next scan will report any files that changed. {error}").into()
+        } else {
+            error
+        }
+    })?;
+    let keeps_local_files = if leaves_directory {
+        let (group, name) = key.split_once('/').ok_or(INVALID)?;
+        folder(&root, group, false)?.map(|group| folder(&group, name, false)).transpose()?.flatten().is_some()
+    } else {
+        false
+    };
+    Ok((keeps_local_files, reverted))
 }
 
 pub(super) fn update(dirs: &Dirs, offer: &Offer) -> Result<Receipt> {

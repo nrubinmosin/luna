@@ -15,7 +15,7 @@ mod tools;
 use disk::*;
 #[cfg(target_os = "linux")]
 pub(crate) use guest::{export, respond, seed};
-pub(crate) use host::{incoming, outbound, page, received, removal, request, review, Cursor};
+pub(crate) use host::{incoming, outbound, page, received, removal, request, review, target_removed, Cursor};
 pub(crate) use tools::{get, list, propose};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

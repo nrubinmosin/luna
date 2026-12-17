@@ -77,10 +77,13 @@ On This PC, a proposal goes straight to **Library → Review**. In an
 environment, it changes that environment's working copy at once and goes
 through the same exchange as a direct file edit. An environment proposal
 writes only its changed files. Deleting an item there removes its Library
-files and preserves local metadata such as `.git` and remaining folders.
+files and preserves local metadata such as `.git`. Deliveries and Reject
+also preserve that metadata in the environment. The inbox holds up to
+16 MiB of staged file content per target.
 Review shows the target and up to eight contributing sessions with their
-reasons as untrusted text. It also marks further authors and direct file
-edits. Returning an item to its base withdraws the pending row.
+reasons as untrusted text. It labels names reported by an environment,
+counts further authors, and marks direct file edits. Returning an item to
+its base withdraws the pending row.
 Proposals survive the session and a Luna restart. Accept or reject them using the same Review
 controls as edits from an environment. Only **Accept** applies a proposal
 to This PC and lets it reach other environments.

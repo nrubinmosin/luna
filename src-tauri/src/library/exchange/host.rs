@@ -10,6 +10,8 @@ const LOCAL: &str = "this-pc";
 const LOCAL_BYTES: usize = 768 * 1024;
 const GUEST_BYTES: usize = 5 * 1024 * 1024;
 const TARGET_BYTES: usize = GUEST_BYTES / 8;
+const BLOB_BYTES: usize = 16 * 1024 * 1024;
+const ACK_BYTES: usize = 448;
 const INBOX_FULL: &str = "The Library inbox has reached its storage limit.";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -29,6 +31,8 @@ struct Row {
     prompt: Option<Prompt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     first_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blob_bytes: Option<usize>,
 }
 impl Row {
     fn item_label(&self, loaded: bool) -> String {
@@ -48,7 +52,8 @@ impl Row {
         // A window summary escapes names again and may include a notice.
         // Charge the larger representation to the same target.
         let summary = serde_json::to_vec(&(self.item_label(false), &self.name))?.len() + 384;
-        Ok(index.max(summary))
+        // A withdrawal can acknowledge the superseded submission and itself.
+        Ok(index.max(summary).max(2 * ACK_BYTES))
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -129,7 +134,7 @@ impl Queue {
             .map(|layout| -> Result<_> { Ok((serde_json::to_vec(layout)?.len() + 70).max(layout.name.len() + 384)) })
             .transpose()?
             .unwrap_or_default();
-        Ok(self.pending_bytes(target, None)? + layout + acks * 448)
+        Ok(self.pending_bytes(target, None)? + layout + acks * ACK_BYTES)
     }
 
     fn targets(&self) -> BTreeSet<&str> {
@@ -147,14 +152,39 @@ impl Queue {
         if bytes <= before {
             return Ok(());
         }
-        let registered = crate::environments::driver::Driver::registered()?;
-        let mut targets = self.targets();
-        targets.insert(target);
-        targets.extend(registered.iter().map(|e| e.id.as_str()));
-        if bytes > GUEST_BYTES / targets.len().max(8) {
+        let registered = crate::environments::driver::Driver::library_targets()?;
+        if bytes > GUEST_BYTES / registered.len().max(8) {
             return Err(INBOX_FULL.into());
         }
         self.check_total()
+    }
+
+    fn forget_removed(&mut self, registered: &BTreeSet<String>) {
+        self.acks.retain(|target, acks| {
+            if registered.contains(target) {
+                return true;
+            }
+            for id in acks.keys() {
+                self.resolved.remove(id);
+                self.superseded.remove(id);
+            }
+            false
+        });
+        self.layouts.retain(|target, _| registered.contains(target));
+    }
+
+    fn pending_blobs(&self, vault: &Vault, target: &str, except: Option<&str>, submitted: &str, incoming: usize) -> Result<usize> {
+        let mut counted = BTreeSet::from([submitted]);
+        let mut size = incoming;
+        for (id, row) in &self.pending {
+            if row.target == target && Some(id.as_str()) != except && counted.insert(&row.op.submitted) {
+                size += match row.blob_bytes {
+                    Some(bytes) => bytes,
+                    None => blob_bytes(vault.blob(&row.op.submitted)?.as_ref())?,
+                };
+            }
+        }
+        Ok(size)
     }
 
     fn check_total(&self) -> Result<()> {
@@ -178,17 +208,11 @@ impl Queue {
         if self.acks.get(target).is_some_and(|acks| acks.contains_key(&id)) {
             return if self.resolved.get(&id) == Some(&hash(&op)) { Ok(()) } else { Err(INVALID.into()) };
         }
-        // Reserve space for the decision before taking a new submission.
-        // One complete offline inventory plus tombstones can arrive while
-        // a previous batch still awaits its receipt.
-        let pending = self.pending.values().filter(|r| r.target == target).count();
-        if pending + self.acks.get(target).map_or(0, BTreeMap::len) >= MAX_ITEMS * 4 {
-            return Err("Library inbox is full.".into());
-        }
         if let Some(previous) = self.resolved.get(&id) {
             if previous != &hash(&op) {
                 return Err(INVALID.into());
             }
+            self.check_row_room(target, 1)?;
             // A guest may reconnect from a journal that predates the ack.
             self.recent.retain(|key| key != &id);
             self.acks.entry(target.into()).or_default().insert(id, Ack { id: op.id, submitted: op.submitted });
@@ -196,22 +220,18 @@ impl Queue {
         }
         // Never allow two buttons for different revisions of one item
         // from the same target. Archive the superseded version first.
-        let prior = self
-            .pending
-            .iter()
-            .find(|(_, r)| {
-                r.target == target
-                    && (r.op.original() == op.original() || r.op.key == op.key)
-                    && (target != LOCAL || r.op.proposal.as_ref().map(|p| &p.session) == op.proposal.as_ref().map(|p| &p.session))
-            })
-            .map(|(i, _)| i.clone());
+        let prior = self.prior(target, &op);
         if target != LOCAL && op.reverted() {
             if let Some(key) = prior {
                 self.resolve_as(vault, &key, true)?;
+                self.acknowledge_later(target, id, op, true);
+                return Ok(());
             }
+            self.check_row_room(target, 1)?;
             self.acknowledge_later(target, id, op, true);
             return Ok(());
         }
+        self.check_row_room(target, if prior.is_some() { 1 } else { 2 })?;
         for session in op.sessions() {
             if self
                 .pending
@@ -225,19 +245,62 @@ impl Queue {
                 return Err(SESSION_LIMIT.into());
             }
         }
-        let row = Row { target: target.into(), name: name.into(), op, at, prompt: None, first_source: false };
+        let size = blob_bytes(bytes.as_ref())?;
+        if self.pending_blobs(vault, target, prior.as_deref(), &op.submitted, size)? > BLOB_BYTES {
+            return Err("This target's Library Review has reached its 16 MiB pending file limit.".into());
+        }
+        let row = Row { target: target.into(), name: name.into(), op, at, prompt: None, first_source: false, blob_bytes: Some(size) };
         let allowance = if target == LOCAL { LOCAL_BYTES } else { TARGET_BYTES };
         if self.pending_bytes(target, prior.as_deref())? + row.budget_bytes()? > allowance {
             return Err(INBOX_FULL.into());
         }
         if let Some(key) = prior {
             self.resolve_as(vault, &key, true)?;
-        } else if pending >= MAX_ITEMS * 2 {
+        } else if self.pending.values().filter(|r| r.target == target).count() >= MAX_ITEMS * 2 {
             return Err("Library inbox is full.".into());
         }
         vault.stage(bytes.as_ref())?;
         vault.put(&format!("return-{id}.json"), &row)?;
         self.pending.insert(id, row);
+        Ok(())
+    }
+
+    fn prior(&self, target: &str, op: &Operation) -> Option<String> {
+        self.pending
+            .iter()
+            .find(|(_, r)| {
+                r.target == target
+                    && (r.op.original() == op.original() || r.op.key == op.key)
+                    && (target != LOCAL || r.op.proposal.as_ref().map(|p| &p.session) == op.proposal.as_ref().map(|p| &p.session))
+            })
+            .map(|(id, _)| id.clone())
+    }
+
+    fn withdraw_first(&mut self, vault: &Vault, target: &str, name: &str, edits: Vec<Return>) -> Result<Vec<Return>> {
+        let mut remaining = Vec::new();
+        let before = self.pending.len();
+        let result = edits.into_iter().try_for_each(|edit| -> Result<()> {
+            if edit.op.reverted() && self.prior(target, &edit.op).is_some() {
+                self.stage(vault, target, name, edit, now())?;
+            } else {
+                remaining.push(edit);
+            }
+            Ok(())
+        });
+        // A later refusal in this batch cannot leave a withdrawn version actionable.
+        if self.pending.len() < before {
+            self.commit(vault)?;
+            updated(self);
+        }
+        result?;
+        Ok(remaining)
+    }
+
+    fn check_row_room(&self, target: &str, additional: usize) -> Result<()> {
+        let pending = self.pending.values().filter(|r| r.target == target).count();
+        if pending * 2 + self.acks.get(target).map_or(0, BTreeMap::len) + additional > MAX_ITEMS * 4 {
+            return Err(INBOX_FULL.into());
+        }
         Ok(())
     }
 
@@ -335,7 +398,8 @@ impl Queue {
 
     fn view(row: &Row, current: &Manifest) -> String {
         hash(&(
-            row,
+            &row.op,
+            row.first_source,
             &current.source,
             current.excluded(row.op.original()),
             current.excluded(&row.op.key),
@@ -422,6 +486,7 @@ impl Queue {
             });
             if window {
                 shown["view"] = json!(view);
+                shown["key"] = json!(hash(&(&row.target, row.op.original())));
                 shown["request"] = json!(row.prompt.as_ref().map(|p| if loaded {
                     format!("{} requested {}", escaped(&p.caller), if p.accept { "Accept" } else { "Reject" })
                 } else {
@@ -431,6 +496,9 @@ impl Queue {
                     if let Some(proposal) = &row.op.proposal {
                         shown["session"] = json!(escaped(&proposal.label));
                         shown["why"] = json!(escaped(&proposal.why));
+                        if row.target != LOCAL {
+                            shown["reportedSession"] = json!(true);
+                        }
                     }
                     if let Some(authors) = &row.op.attribution {
                         shown["authors"] = json!(authors
@@ -438,7 +506,7 @@ impl Queue {
                             .iter()
                             .map(|p| json!({"session":escaped(&p.label),"why":escaped(&p.why)}))
                             .collect::<Vec<_>>());
-                        shown["moreAuthors"] = json!(!authors.other_sessions.is_empty());
+                        shown["moreAuthors"] = json!(authors.other_sessions.len());
                         shown["directEdits"] = json!(authors.direct);
                     }
                 }
@@ -495,6 +563,10 @@ impl Queue {
         }
         Ok(reply)
     }
+}
+
+fn blob_bytes(content: Option<&Content>) -> Result<usize> {
+    content.map_or(Ok(0), |value| Ok(serde_json::to_vec(value)?.len()))
 }
 
 pub(super) fn escaped(text: &str) -> String {
@@ -614,8 +686,14 @@ fn update<T>(work: impl FnOnce(&Dirs, &Vault, &mut Queue) -> Result<T>) -> Resul
     let dirs = Dirs::current();
     let vault = Vault::open(&dirs)?;
     let mut queue = Queue::load(&vault)?;
-    if queue.expire(now()) {
-        vault.put(JOURNAL, &queue)?;
+    let loaded = hash(&queue);
+    let registered = crate::environments::driver::Driver::library_targets().ok();
+    if let Some(registered) = &registered {
+        queue.forget_removed(registered);
+    }
+    queue.expire(now());
+    if loaded != hash(&queue) {
+        queue.commit(&vault)?;
         updated(&queue);
     }
     let before = hash(&queue);
@@ -632,11 +710,26 @@ fn update<T>(work: impl FnOnce(&Dirs, &Vault, &mut Queue) -> Result<T>) -> Resul
             return Err(error);
         }
     };
+    if let Some(registered) = &registered {
+        queue.forget_removed(registered);
+    }
     if before != hash(&queue) {
         queue.commit(&vault)?;
         updated(&queue);
     }
     Ok(result)
+}
+
+pub(crate) fn target_removed() {
+    let result = Vault::existing(&Dirs::current()).and_then(|vault| {
+        if vault.is_some() {
+            update(|_, _, _| Ok(()))?;
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        crate::log::warn("library", "Cannot release removed environment's inbox reservations. Will retry on the next inbox update.");
+    }
 }
 
 fn list(dirs: &Dirs, window: bool, page: Option<(&str, &str, usize)>) -> Result<Value> {
@@ -763,9 +856,10 @@ pub(crate) fn removal(target: &str, name: &str, bytes: &[u8]) -> std::result::Re
             return Err(INVALID.into());
         }
         update(|dirs, vault, q| {
+            let edits = q.withdraw_first(vault, target, name, page.edits)?;
             let before = q.target_bytes(target)?;
             let first = page.first_seed.then(|| source(dirs).map(|(_, m)| m)).transpose()?;
-            for mut edit in page.edits {
+            for mut edit in edits {
                 edit.op.validate(edit.bytes.as_ref())?;
                 if first.as_ref().is_some_and(|m| m.items.get(&edit.op.key) == edit.bytes.as_ref()) {
                     continue;
@@ -886,8 +980,9 @@ pub(crate) fn received(target: &str, name: &str, cursor: &mut Cursor, bytes: &[u
     }
 
     update(|_, vault, q| {
-        let before = q.target_bytes(target)?;
         q.acknowledged(target, &cursor.sent);
+        let edits = q.withdraw_first(vault, target, name, response.edits)?;
+        let before = q.target_bytes(target)?;
         let same = q.layouts.get(target).filter(|l| l.approved).map(|l| &l.inventory.token) == cursor.layout.as_ref();
         if same {
             if let Some(inventory) = response.inventory {
@@ -900,7 +995,7 @@ pub(crate) fn received(target: &str, name: &str, cursor: &mut Cursor, bytes: &[u
                 q.layouts.remove(target);
             }
         }
-        for edit in response.edits {
+        for edit in edits {
             q.stage(vault, target, name, edit, now())?;
         }
         q.check_target_growth(target, before)?;

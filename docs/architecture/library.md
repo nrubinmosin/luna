@@ -783,8 +783,12 @@ supersedes its previous version. Native resolutions consume no guest
 replay history. Returning the item to its base withdraws the pending row.
 
 The guest core uses the Library lock, rechecks the base, and publishes
-each changed file through a temporary sibling and a held rename. It
-preserves the mode of an existing file. Deletion removes the known files
+each changed file through a temporary sibling and a held rename. Proposals,
+deliveries, and reconciliation after Reject use the same in-place patch.
+It preserves file modes and local metadata. It prunes only directories made
+empty by the patch, deepest first. It refuses a spelling change that would
+leave the old spelling on disk, and refuses file-and-folder swaps up front.
+Deletion removes the known files
 and records any remaining skill directory as absent from exchange while it
 contains only local files or empty folders. A system text override is
 absent when its `TEXT.md` is missing, so its directory can keep local
@@ -797,5 +801,10 @@ IDs for quota accounting, and an indicator for direct file edits. The
 return is still one operation per destination. The authenticated
 connection determines the environment. The host treats the attribution as
 untrusted metadata, binds it to the review token, and escapes invisible
-characters before displaying it. The limit is eight pending items per
-session and target.
+characters before displaying it. The window names the environment as the
+source of its labels and counts hidden contributors. The limit is eight
+pending items per session and target, with an independent 16 MiB limit on
+the encoded staged files per target. Decisions and withdrawals can release
+space in a full inbox. A removed environment keeps its reviewable edits
+and releases its acknowledgments and target share. The request mark can
+appear or expire while the content and its view token stay the same.

@@ -297,50 +297,247 @@ pub(super) fn empty_skill(root: &Dir, key: &str) -> Result<bool> {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-pub(super) fn patch_item(dirs: &Dirs, root: &Dir, key: &str, old: Option<&Content>, new: Option<&Content>, shell: bool) -> Result<()> {
+pub(super) fn move_item(dirs: &Dirs, root: &Dir, from: &str, to: &str, old: &Content, new: &Content) -> Result<()> {
+    let (kind, old_name) = item(from)?;
+    let (next_kind, name) = item(to)?;
+    if kind != next_kind || kind == Kind::System || read_one(root, from)?.as_ref() != Some(old) || !root.same_directory(&dirs.open_root()?)
+    {
+        return Err(CHANGED.into());
+    }
+    let parent = folder(root, category(from)?, false)?.ok_or(CHANGED)?;
+    if parent.entries()?.iter().any(|(entry, _)| entry != old_name && entry.to_uppercase() == name.to_uppercase()) {
+        return Err(CHANGED.into());
+    }
+    let dir_id = if kind == Kind::Skill { Some(folder(&parent, old_name, false)?.ok_or(CHANGED)?.id()?) } else { None };
+    let rename = |from: &str, to: &str| match &dir_id {
+        Some(id) => parent.rename_child_dir(from, to, id),
+        None => parent.move_file(from, &parent, to),
+    };
+    if cfg!(windows) && old_name.to_uppercase() == name.to_uppercase() {
+        let tmp = format!(".luna-{}{}", crate::secret::random_hex(16), super::super::TMP_SUFFIX);
+        rename(old_name, &tmp)?;
+        if let Err(error) = rename(&tmp, name) {
+            rename(&tmp, old_name)?;
+            return Err(error.into());
+        }
+    } else {
+        rename(old_name, name)?;
+    }
+    sync(&parent)?;
+    patch_item(dirs, root, to, Some(old), Some(new), false, || Ok(()))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn patch_item(
+    dirs: &Dirs,
+    root: &Dir,
+    key: &str,
+    old: Option<&Content>,
+    new: Option<&Content>,
+    shell: bool,
+    before_write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let (kind, name) = item(key)?;
+    let category = category(key)?;
+    let group = folder(root, category, false)?;
+    if let Some(group) = &group {
+        if new.is_some() && group.entries()?.iter().any(|(entry, _)| entry != name && entry.to_uppercase() == name.to_uppercase()) {
+            return Err(
+                "The old Library item spelling is still on disk. Move the remaining local files before using the new spelling.".into()
+            );
+        }
+    }
     let actual = if shell && empty_skill(root, key)? { None } else { read_one(root, key)? };
     if actual.as_ref() != old || !root.same_directory(&dirs.open_root()?) {
         return Err(CHANGED.into());
     }
-    let (kind, name) = item(key)?;
-    let group = folder(root, category(key)?, new.is_some())?.ok_or(CHANGED)?;
+    let empty = Content::default();
+    let (before, after) = (&old.unwrap_or(&empty).0, &new.unwrap_or(&empty).0);
+    let mut removed: Vec<_> = before.keys().filter(|path| !after.contains_key(*path)).collect();
+    let mut written: Vec<_> = after.keys().filter(|path| before.get(*path) != after.get(*path)).collect();
+    removed.sort_by_key(|path| path.as_str() == "SKILL.md");
+    written.sort_by_key(|path| path.as_str() != "SKILL.md");
+    let mut emptied = BTreeSet::new();
+    let mut renamed = BTreeSet::new();
+    let mut modes: BTreeMap<String, std::fs::Permissions> = BTreeMap::new();
+    if kind == Kind::Skill {
+        for path in &removed {
+            let mut prefix = path.as_str();
+            while let Some((parent, _)) = prefix.rsplit_once('/') {
+                emptied.insert(parent);
+                prefix = parent;
+            }
+        }
+        if let Some(dir) = group.as_ref().map(|group| folder(group, name, false)).transpose()?.flatten() {
+            let mut check = PatchPaths {
+                removed: removed.iter().map(|path| path.as_str()).collect(),
+                emptied: &emptied,
+                entries: BTreeMap::new(),
+                cleared: BTreeSet::new(),
+            };
+            for path in written.iter().filter(|path| !before.contains_key(**path)) {
+                check.check(&dir, path, "")?;
+            }
+            renamed = check.cleared;
+            #[cfg(unix)]
+            {
+                let destinations: BTreeSet<_> = written.iter().map(|dest| dest.to_uppercase()).collect();
+                for path in &removed {
+                    let folded = path.to_uppercase();
+                    if destinations.contains(&folded) {
+                        let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+                        let dir = patch_parent(&dir, parent, false)?.ok_or(CHANGED)?;
+                        let file = dir.open_file(leaf)?.ok_or(CHANGED)?;
+                        modes.insert(folded, file.metadata()?.permissions());
+                    }
+                }
+            }
+        }
+    }
+    before_write()?;
+    let group = match group {
+        Some(group) => group,
+        None => folder(root, category, new.is_some())?.ok_or(CHANGED)?,
+    };
     let sub = match kind {
         Kind::Skill | Kind::System => Some(folder(&group, name, new.is_some())?.ok_or(CHANGED)?),
         Kind::Instructions => None,
     };
     let item_dir = sub.as_ref().unwrap_or(&group);
-    let empty = Content::default();
-    let (before, after) = (&old.unwrap_or(&empty).0, &new.unwrap_or(&empty).0);
-    let mut paths: Vec<_> = before.keys().chain(after.keys()).collect::<BTreeSet<_>>().into_iter().collect();
-    // Keep SKILL.md until last on a delete so an interrupted patch is
-    // still visible as a smaller skill, and publish it first on creation.
-    paths.sort_by_key(|path| if new.is_some() { path.as_str() != "SKILL.md" } else { path.as_str() == "SKILL.md" });
-    for path in paths {
+    let apply = |path: &str, mode| -> Result<()> {
         let (expected, value) = (before.get(path), after.get(path));
-        if expected == value {
-            continue;
-        }
-        let mut nested = None;
-        let leaf = match kind {
+        let (parent, leaf) = match kind {
             Kind::Skill => {
-                let mut parts = path.split('/');
-                let leaf = parts.next_back().ok_or(INVALID)?;
-                for part in parts {
-                    nested = Some(folder(nested.as_ref().unwrap_or(item_dir), part, value.is_some())?.ok_or(CHANGED)?);
-                }
-                leaf
+                let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+                (patch_parent(item_dir, parent, value.is_some())?.ok_or(CHANGED)?, leaf)
             }
-            Kind::Instructions => name,
-            Kind::System => "TEXT.md",
+            Kind::Instructions => (item_dir.try_clone()?, name),
+            Kind::System => (item_dir.try_clone()?, "TEXT.md"),
         };
-        let parent = nested.as_ref().unwrap_or(item_dir);
-        patch_file(parent, leaf, expected, value)?;
+        patch_file(&parent, leaf, expected, value, mode)
+    };
+    for path in removed {
+        apply(path, None)?;
+    }
+    // A child's path sorts after its ancestors. Only the atomic empty-directory
+    // operation may remove it, even if a direct writer adds a file during the patch.
+    for path in emptied.into_iter().rev() {
+        let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = patch_parent(item_dir, parent, false)?.ok_or(CHANGED)?;
+        if !after.keys().any(|file| file.strip_prefix(path).is_some_and(|s| s.starts_with('/'))) {
+            prune_empty(&parent, leaf)?;
+        }
+    }
+    for path in renamed {
+        let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", &path));
+        if let Some(parent) = patch_parent(item_dir, parent, false)? {
+            if parent.entries()?.iter().any(|(name, _)| name == leaf) {
+                return Err(
+                    "The old Library path spelling is still on disk. Move the remaining local files before using the new spelling.".into(),
+                );
+            }
+        }
+    }
+    for path in written {
+        apply(path, modes.remove(&path.to_uppercase()))?;
+    }
+    if new.is_none() && sub.is_some() {
+        drop(sub);
+        prune_empty(&group, name)?;
     }
     Ok(())
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn patch_file(parent: &Dir, leaf: &str, expected: Option<&String>, value: Option<&String>) -> Result<()> {
+fn patch_parent(dir: &Dir, path: &str, make: bool) -> Result<Option<Dir>> {
+    let mut current = dir.try_clone()?;
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        let Some(child) = folder(&current, part, make)? else { return Ok(None) };
+        current = child;
+    }
+    Ok(Some(current))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn prune_empty(parent: &Dir, name: &str) -> Result<()> {
+    let Some(child) = folder(parent, name, false)? else { return Ok(()) };
+    if child.entries()?.is_empty() {
+        let id = child.id()?;
+        drop(child);
+        parent.remove_empty_child(name, &id)?;
+        sync(parent)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+struct PatchPaths<'a> {
+    removed: BTreeSet<&'a str>,
+    emptied: &'a BTreeSet<&'a str>,
+    entries: BTreeMap<String, BTreeMap<String, (String, EntryKind)>>,
+    cleared: BTreeSet<String>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl PatchPaths<'_> {
+    fn check(&mut self, dir: &Dir, path: &str, prefix: &str) -> Result<()> {
+        let (part, rest) = path.split_once('/').map_or((path, None), |(head, tail)| (head, Some(tail)));
+        if !self.entries.contains_key(prefix) {
+            self.entries
+                .insert(prefix.into(), dir.entries()?.into_iter().map(|(name, kind)| (name.to_uppercase(), (name, kind))).collect());
+        }
+        let Some((name, kind)) = self.entries[prefix].get(&part.to_uppercase()).cloned() else { return Ok(()) };
+        let old = format!("{prefix}{name}");
+        if (kind == EntryKind::Directory) != rest.is_some() || kind == EntryKind::Link {
+            return Err("The Library patch changes a file into a folder or a folder into a file. Move it out of the way first.".into());
+        }
+        if name != part {
+            if !self.cleared.contains(&old) {
+                let clears = if kind == EntryKind::Directory {
+                    self.clears_folder(&folder(dir, &name, false)?.ok_or(CHANGED)?, &old)?
+                } else {
+                    self.removed.contains(old.as_str())
+                };
+                if !clears {
+                    return Err(
+                        "The old Library path spelling still holds local files or folders. Move them before changing its spelling.".into(),
+                    );
+                }
+                self.cleared.insert(old);
+            }
+        } else if let Some(rest) = rest {
+            self.check(&folder(dir, &name, false)?.ok_or(CHANGED)?, rest, &format!("{old}/"))?;
+        }
+        Ok(())
+    }
+
+    fn clears_folder(&self, dir: &Dir, path: &str) -> Result<bool> {
+        if !self.emptied.contains(path) {
+            return Ok(false);
+        }
+        for (name, kind) in dir.entries()? {
+            let child = format!("{path}/{name}");
+            let cleared = match kind {
+                EntryKind::Directory => self.clears_folder(&folder(dir, &name, false)?.ok_or(CHANGED)?, &child)?,
+                EntryKind::File => self.removed.contains(child.as_str()),
+                EntryKind::Link => false,
+            };
+            if !cleared {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn patch_file(
+    parent: &Dir,
+    leaf: &str,
+    expected: Option<&String>,
+    value: Option<&String>,
+    mode: Option<std::fs::Permissions>,
+) -> Result<()> {
     #[cfg(test)]
     if FAIL_PATCH.with(|after| match after.get() {
         Some(0) => {
@@ -373,8 +570,9 @@ fn patch_file(parent: &Dir, leaf: &str, expected: Option<&String>, value: Option
     let file = create(parent, &tmp, &STANDARD.decode(value)?)?;
     let publish = || -> Result<()> {
         #[cfg(unix)]
-        if let Some(old) = parent.open_file(leaf)? {
-            file.set_permissions(old.metadata()?.permissions())?;
+        let mode = mode.or(parent.open_file(leaf)?.map(|old| old.metadata().map(|m| m.permissions())).transpose()?);
+        if let Some(mode) = mode {
+            file.set_permissions(mode)?;
             file.sync_all()?;
         }
         check()?;

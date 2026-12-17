@@ -1214,11 +1214,13 @@ existing B2 and R3 exception.
 The Library inbox keeps decisions until their target returns a matching
 receipt, then retains 512 recent review decisions for replay. Superseded
 returns do not evict review decisions. A much older
-replay after confirmation may require fresh review. Each target can
-hold 1,024 pending submissions and 2,048 pending and unconfirmed entries
-combined, within its encoded byte share, and the host enforces the session
-cap when admitting guest metadata. Unloaded window rows omit reasons.
-A full inbox defers new submissions. Cleanup after a durable
+replay after confirmation may require fresh review. Each target has up to
+2,048 slots for pending and unconfirmed entries, with two slots reserved for
+each pending row so a withdrawal can always be recorded. The host enforces
+the session cap and encoded metadata share when admitting guest metadata,
+and limits each target's staged files to 16 MiB. Unloaded window rows omit
+reasons. A full inbox defers new submissions while allowing decisions and
+withdrawals. Cleanup after a durable
 update prunes only unused staging files and skips an unfinished move.
 Archives of replaced, rejected and superseded versions on either side
 never expire automatically. Repeated edits, even from a single guest,
