@@ -8,6 +8,63 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-17
+
+Docker environments are ready for everyday work: short `~/projects` paths,
+Node, Go, Rust, Python and GitHub CLI inside, pasted screenshots and files,
+and account settings you copy where you want them. Environments from 0.28
+must be created again, so save your work from them before updating.
+
+### Added
+
+- Settings shows Codex trusted folders for This PC and each Docker environment.
+  New environments trust `~/projects` by default.
+- Running environments can open a terminal as `agent` on Windows.
+- Docker environments include Node.js LTS, npm, pnpm, Python, pip, venv,
+  uv, Go, Rust, GitHub CLI, C and C++ build tools, unzip, xz, SSH and mise.
+  The agent's tool installs live in the environment's home volume.
+- Paste a screenshot or copied files into a Docker chat, or drop files on
+  its terminal. Luna copies them into the environment and pastes their paths.
+  The terminal shows transfer progress and lets you cancel. You can keep
+  typing, paste text or focus another pane while the transfer runs.
+  Keys typed while Luna waits for the published paths follow the paste.
+  Leaving the board cancels the transfer and shows a notice.
+- Create a folder from the environment folder browser and start a chat in it.
+- Chats with Luna tools and leads can read the Library and propose edits on
+  This PC or in a Docker environment. Library Review shows who proposed
+  the change and why, with the environment named for reported authors.
+  A proposal reaches This PC only after you accept it.
+- Paste selected Claude Code or Codex settings from an account on any
+  connected target. Choose entries and review the exact changes before
+  applying them. Luna masks values that may contain secrets.
+- Luna records window freezes, slow typing and lost links in `luna.log`:
+  when, how long, where the time went and how busy the PC was. These lines
+  never hold typed text or terminal output.
+
+### Changed
+
+- **Environments created by Luna 0.28 cannot start in this version.** They
+  stay in Settings for removal. Push or copy out the work you need before
+  updating, then create a new environment.
+- Chat menus show and copy both the Luna ID and the CLI session ID. The
+  session ID item is disabled until its ID is known.
+- Luna keeps sign-ins, settings, and projects across image updates and
+  core refreshes in new Docker environments.
+- Forget leaves Docker resources in place. On the original engine, Luna
+  confirms the guest is stopped or absent before clearing its registration.
+- Stop and Remove continue after Settings closes. The row shows progress
+  and any failure, which also sends a notice.
+- Environment paths use `~` in the window, with full paths available on hover
+  and when copied. New chats in an environment start in `~/projects`.
+- Account settings and parent sync are local to each target. Shared Luna
+  settings and the Library still reach every environment.
+
+### Fixed
+
+- Docker approval prompts also open for environments with long names.
+- Settings retries a failed environment status check and shows why actions
+  are unavailable.
+
 ## [0.28.1] - 2026-12-17
 
 Tab and Shift+Tab work in the terminal again: accept a Claude Code suggestion,
@@ -2620,7 +2677,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.28.1...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/nrubinmosin/luna/compare/v0.28.1...v0.29.0
 [0.28.1]: https://github.com/nrubinmosin/luna/compare/v0.28.0...v0.28.1
 [0.28.0]: https://github.com/nrubinmosin/luna/compare/v0.27.1...v0.28.0
 [0.27.1]: https://github.com/nrubinmosin/luna/compare/v0.27.0...v0.27.1
